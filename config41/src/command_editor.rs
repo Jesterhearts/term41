@@ -8,8 +8,8 @@ use serde::Deserialize;
 use serde::Deserializer;
 
 use crate::dedupe_paths;
+use crate::deserialize::HistoryLimit;
 use crate::expand_path;
-use crate::usize_opt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandEditorConfig {
@@ -87,13 +87,11 @@ pub(crate) struct CommandEditorSettings {
     #[serde(deserialize_with = "crate::deserialize::bool_opt")]
     #[serde(default)]
     deep_history_integration: Option<bool>,
-    #[serde(deserialize_with = "usize_opt")]
     #[serde(default)]
-    max_history: Option<usize>,
+    pub(crate) max_history: HistoryLimit<usize>,
     /// Maximum persisted command-editor entries retained for one cwd key.
-    #[serde(deserialize_with = "usize_opt")]
     #[serde(default)]
-    max_persistent_history_per_dir: Option<usize>,
+    pub(crate) max_persistent_history_per_dir: HistoryLimit<usize>,
 }
 
 pub(crate) fn build_command_editor(raw: Option<CommandEditorSettings>) -> CommandEditorConfig {
@@ -127,9 +125,14 @@ pub(crate) fn build_command_editor(raw: Option<CommandEditorSettings>) -> Comman
         deep_history_integration: settings
             .deep_history_integration
             .unwrap_or(defaults.deep_history_integration),
-        max_history: settings.max_history.unwrap_or(defaults.max_history).max(1),
+        max_history: settings
+            .max_history
+            .value()
+            .unwrap_or(defaults.max_history)
+            .max(1),
         max_persistent_history_per_dir: settings
             .max_persistent_history_per_dir
+            .value()
             .unwrap_or(defaults.max_persistent_history_per_dir)
             .max(1),
     }
@@ -531,8 +534,8 @@ mod tests {
     #[test]
     fn history_limits_are_clamped_to_one() {
         let config = build_command_editor(Some(CommandEditorSettings {
-            max_history: Some(0),
-            max_persistent_history_per_dir: Some(0),
+            max_history: HistoryLimit::Valid(0),
+            max_persistent_history_per_dir: HistoryLimit::Valid(0),
             ..CommandEditorSettings::default()
         }));
 

@@ -19,6 +19,7 @@ use crate::Config;
 use crate::command_editor::CommandCompletionConfig;
 use crate::command_editor::CompletionCatalogs;
 use crate::command_editor::read_catalog;
+use crate::schema::ParsedConfig;
 use crate::schema::parse_config;
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
@@ -59,7 +60,7 @@ impl std::error::Error for ConfigLoadError {
     }
 }
 
-fn load_from(path: &Path) -> Result<Config, ConfigLoadError> {
+fn load_from(path: &Path) -> Result<ParsedConfig, ConfigLoadError> {
     let contents = crate::read_regular_text(path, MAX_CONFIG_BYTES).map_err(|source| {
         ConfigLoadError::Read {
             path: path.to_owned(),
@@ -72,7 +73,7 @@ fn load_from(path: &Path) -> Result<Config, ConfigLoadError> {
 fn parse_loaded_config(
     path: &Path,
     contents: &str,
-) -> Result<Config, ConfigLoadError> {
+) -> Result<ParsedConfig, ConfigLoadError> {
     parse_config(contents, &path.display()).map_err(|source| ConfigLoadError::Parse {
         path: path.to_owned(),
         source,
@@ -89,10 +90,11 @@ pub enum ConfigReload {
 
 fn install_config(
     current: &Mutex<Option<Config>>,
-    mut replacement: Config,
+    replacement: ParsedConfig,
     reload: ConfigReload,
 ) -> Vec<&'static str> {
     let mut current = current.lock();
+    let mut replacement = replacement.resolve(current.as_ref());
     let mut deferred = Vec::new();
     if let ConfigReload::Unconfirmed = reload
         && let Some(previous) = current.as_ref()
@@ -131,7 +133,7 @@ fn reload_from_with_catalogs(
     reload: ConfigReload,
 ) -> Result<(), ConfigLoadError> {
     let mut replacement = load_from(path)?;
-    catalogs.refresh(&mut replacement.command_editor, reload_catalog);
+    catalogs.refresh(&mut replacement.config.command_editor, reload_catalog);
     install_config(current, replacement, reload);
     Ok(())
 }
@@ -216,7 +218,7 @@ pub fn init_config(on_change: impl Fn() + Send + 'static) -> Config {
         paths.refresh(watcher, &config_path, None);
     }
     let config = match load_from(&config_path) {
-        Ok(config) => config,
+        Ok(config) => config.resolve(None),
         Err(ConfigLoadError::Read { source, .. })
             if source.kind() == std::io::ErrorKind::NotFound =>
         {
@@ -799,7 +801,7 @@ impl ReloadStatus {
     }
 }
 
-type ConfigReplacement = (Result<Config, ConfigLoadError>, ReloadStatus);
+type ConfigReplacement = (Result<ParsedConfig, ConfigLoadError>, ReloadStatus);
 
 struct ConfigBusy;
 
@@ -970,7 +972,7 @@ fn watch_config_events(
                 };
                 let changed = match replacement {
                     Some((Ok(mut replacement), status)) => {
-                        catalogs.update_editor(&mut replacement.command_editor);
+                        catalogs.update_editor(&mut replacement.config.command_editor);
                         let _deferred = install_config(current, replacement, status.confidence());
                         #[cfg(target_os = "linux")]
                         if let Some(warning) =
@@ -1516,12 +1518,10 @@ mod tests {
         use notify::event::RenameMode;
 
         let current = Mutex::new(Some(Config::default()));
-        let replacement = Config {
-            scrollback_lines: 5,
-            ..Config::default()
-        };
+        let replacement =
+            || parse_loaded_config(Path::new("config.toml"), "scrollback_lines = 5").unwrap();
         let data = EventKind::Modify(ModifyKind::Data(DataChange::Content));
-        install_config(&current, replacement.clone(), save_confidence(data));
+        install_config(&current, replacement(), save_confidence(data));
         {
             let current = current.lock();
             let config = current.as_ref().unwrap();
@@ -1535,11 +1535,79 @@ mod tests {
         }
 
         let rename = EventKind::Modify(ModifyKind::Name(RenameMode::To));
-        install_config(&current, replacement, save_confidence(rename));
+        install_config(&current, replacement(), save_confidence(rename));
         let current = current.lock();
         let config = current.as_ref().unwrap();
         assert_eq!(config.reload, ConfigReload::Confirmed);
         assert_eq!(config.scrollback_lines, 5);
+    }
+
+    #[test]
+    fn invalid_history_limits_use_defaults_at_startup() {
+        let path = Path::new("config.toml");
+        let parsed = parse_loaded_config(
+            path,
+            "scrollback_lines = '50000'\nopacity = 0.5\n[command_editor]\nmax_history = \
+             true\nmax_persistent_history_per_dir = [4000]",
+        )
+        .unwrap();
+        let config = parsed.resolve(None);
+        let defaults = Config::default();
+        assert_eq!(config.opacity, 0.5);
+        assert_eq!(config.scrollback_lines, defaults.scrollback_lines);
+        assert_eq!(
+            config.command_editor.max_history,
+            defaults.command_editor.max_history
+        );
+        assert_eq!(
+            config.command_editor.max_persistent_history_per_dir,
+            defaults.command_editor.max_persistent_history_per_dir
+        );
+    }
+
+    #[test]
+    fn confirmed_reload_keeps_only_explicitly_invalid_history_limits() {
+        let path = Path::new("config.toml");
+        let original = parse_loaded_config(
+            path,
+            "scrollback_lines = 50000\n[command_editor]\nmax_history = \
+             3000\nmax_persistent_history_per_dir = 4000",
+        )
+        .unwrap();
+        let current = Mutex::new(Some(original.resolve(None)));
+        let reload = |contents| {
+            let parsed = parse_loaded_config(path, contents).unwrap();
+            assert!(install_config(&current, parsed, ConfigReload::Confirmed).is_empty());
+            current.lock().as_ref().unwrap().clone()
+        };
+
+        let config = reload(
+            "scrollback_lines = '50'\nopacity = 0.5\n[command_editor]\nmax_history = \
+             2.5\nmax_persistent_history_per_dir = { limit = 2 }",
+        );
+        assert_eq!(config.reload, ConfigReload::Confirmed);
+        assert_eq!(config.opacity, 0.5);
+        assert_eq!(config.scrollback_lines, 50_000);
+        assert_eq!(config.command_editor.max_history, 3000);
+        assert_eq!(config.command_editor.max_persistent_history_per_dir, 4000);
+
+        let config =
+            reload("[command_editor]\nmax_history = -1\nmax_persistent_history_per_dir = 10");
+        assert_eq!(config.scrollback_lines, crate::DEFAULT_SCROLLBACK);
+        assert_eq!(config.command_editor.max_history, 3000);
+        assert_eq!(config.command_editor.max_persistent_history_per_dir, 10);
+
+        let config = reload("scrollback_lines = 0");
+        let defaults = Config::default();
+        assert_eq!(config.scrollback_lines, 0);
+        assert_eq!(
+            config.command_editor.max_history,
+            defaults.command_editor.max_history
+        );
+        assert_eq!(
+            config.command_editor.max_persistent_history_per_dir,
+            defaults.command_editor.max_persistent_history_per_dir
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -2060,7 +2128,7 @@ mod tests {
                      1000\nmax_persistent_history_per_dir = 2000",
                 )
                 .unwrap();
-                let current = Mutex::new(Some(load_from(&path).unwrap()));
+                let current = Mutex::new(Some(load_from(&path).unwrap().resolve(None)));
                 std::thread::scope(|scope| {
                     let (send, events) = watch_event_channel();
                     let (changed, changes) = mpsc::channel();

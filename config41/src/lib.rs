@@ -28,7 +28,6 @@ pub use command_editor::CommandEditorConfig;
 pub use compatibility::CompatibilityConfig;
 pub use compatibility::EmojiCompatibilityMode;
 pub use compatibility::ShellIntegrationConfig;
-pub(crate) use deserialize::usize_opt;
 pub use palette::ColorPalette;
 pub use palette::default_bg;
 pub use palette::default_fg;
@@ -277,7 +276,9 @@ mod tests {
     use crate::palette_crate::Srgb;
 
     fn parse(s: &str) -> Config {
-        crate::schema::parse_config(s, &"<test>").expect("valid test configuration")
+        crate::schema::parse_config(s, &"<test>")
+            .expect("valid test configuration")
+            .resolve(None)
     }
 
     #[test]

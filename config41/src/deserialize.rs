@@ -60,6 +60,42 @@ tolerant_options! {
     bool_opt: bool => "boolean",
 }
 
+#[derive(Default)]
+pub(crate) enum HistoryLimit<T> {
+    #[default]
+    Missing,
+    Valid(T),
+    Invalid(String),
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for HistoryLimit<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match T::deserialize(deserializer) {
+            Ok(value) => Self::Valid(value),
+            Err(error) => Self::Invalid(error.to_string()),
+        })
+    }
+}
+
+impl<T: Copy> HistoryLimit<T> {
+    pub(crate) fn value(&self) -> Option<T> {
+        match self {
+            Self::Valid(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn take_error(&mut self) -> Option<String> {
+        if let Self::Invalid(error) = self {
+            let error = std::mem::take(error);
+            *self = Self::Missing;
+            Some(error)
+        } else {
+            None
+        }
+    }
+}
+
 pub(crate) fn float_opt_clamp_0_1<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
 where
     D: serde::Deserializer<'de>,

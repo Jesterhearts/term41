@@ -19,6 +19,7 @@ use crate::compatibility::CompatibilitySettings;
 use crate::compatibility::ShellIntegrationSettings;
 use crate::compatibility::build_compatibility;
 use crate::compatibility::build_shell_integration;
+use crate::deserialize::HistoryLimit;
 use crate::deserialize::bell_mode_opt;
 use crate::deserialize::cursor_blink_opt;
 use crate::deserialize::cursor_shape_opt;
@@ -50,9 +51,8 @@ pub(crate) struct ConfigFile {
     #[serde(deserialize_with = "float_opt")]
     #[serde(default)]
     font_size: Option<f32>,
-    #[serde(deserialize_with = "u32_opt")]
     #[serde(default)]
-    scrollback_lines: Option<u32>,
+    scrollback_lines: HistoryLimit<u32>,
     /// Default DEC status-line mode on startup and after hard reset.
     /// `off` hides it; `indicator` shows the emulator-owned indicator line.
     #[serde(deserialize_with = "status_line_mode_opt")]
@@ -173,14 +173,53 @@ fn bounded_integer(
     value.clamp(min, max)
 }
 
+#[derive(Debug)]
+pub(crate) struct ParsedConfig {
+    pub(crate) config: Config,
+    invalid_history: InvalidHistoryLimits,
+}
+
+#[derive(Debug)]
+struct InvalidHistoryLimits {
+    scrollback_lines: Option<String>,
+    max_history: Option<String>,
+    max_persistent_history_per_dir: Option<String>,
+}
+
+impl ParsedConfig {
+    pub(crate) fn resolve(
+        mut self,
+        previous: Option<&Config>,
+    ) -> Config {
+        macro_rules! keep_previous {
+            ($error:ident; $field:ident $(.$nested:ident)*) => {
+                if let Some(error) = self.invalid_history.$error {
+                    let key = concat!(stringify!($field) $(, ".", stringify!($nested))*);
+                    let limit = &mut self.config.$field$(.$nested)*;
+                    if let Some(previous) = previous {
+                        *limit = previous.$field$(.$nested)*;
+                        warn!("invalid {key} in config: {error}; keeping previous value {limit}");
+                    } else {
+                        warn!("invalid {key} in config: {error}; using default {limit}");
+                    }
+                }
+            };
+        }
+        keep_previous!(scrollback_lines; scrollback_lines);
+        keep_previous!(max_history; command_editor.max_history);
+        keep_previous!(max_persistent_history_per_dir; command_editor.max_persistent_history_per_dir);
+        self.config
+    }
+}
+
 /// Parse a config TOML string into a [`Config`]. Split out from runtime file
 /// loading so tests can exercise the mapping logic without touching the
 /// filesystem.
 pub(crate) fn parse_config(
     contents: &str,
     source: &dyn Display,
-) -> Result<Config, toml::de::Error> {
-    let (file, ignored_keys) = parse_config_file(contents)?;
+) -> Result<ParsedConfig, toml::de::Error> {
+    let (mut file, ignored_keys) = parse_config_file(contents)?;
     for key in ignored_keys {
         warn!("ignored unknown config key: {key}");
     }
@@ -191,16 +230,27 @@ pub(crate) fn parse_config(
     let security = build_security(file.security);
     let compatibility = build_compatibility(file.compatibility);
     let shell_integration = build_shell_integration(file.shell_integration);
+    let invalid_history = InvalidHistoryLimits {
+        scrollback_lines: file.scrollback_lines.take_error(),
+        max_history: file
+            .command_editor
+            .as_mut()
+            .and_then(|editor| editor.max_history.take_error()),
+        max_persistent_history_per_dir: file
+            .command_editor
+            .as_mut()
+            .and_then(|editor| editor.max_persistent_history_per_dir.take_error()),
+    };
     let command_editor = build_command_editor(file.command_editor);
     let new_tab_text = file.new_tab_text.unwrap_or('⮒'.to_smolstr());
 
-    Ok(Config {
+    let config = Config {
         reload: crate::ConfigReload::default(),
         opacity: bounded_setting(file.opacity, "opacity", 1.0, 0.0, 1.0),
         fonts: file.fonts,
         font_size: bounded_setting(file.font_size, "font_size", 24.0, 1.0, 256.0),
         scrollback_lines: bounded_integer(
-            file.scrollback_lines,
+            file.scrollback_lines.value(),
             "scrollback_lines",
             DEFAULT_SCROLLBACK,
             0,
@@ -233,6 +283,10 @@ pub(crate) fn parse_config(
         shell_integration,
         command_editor,
         new_tab_text,
+    };
+    Ok(ParsedConfig {
+        config,
+        invalid_history,
     })
 }
 
