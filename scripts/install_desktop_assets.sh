@@ -57,15 +57,16 @@ default_exec_command() {
         return
     fi
 
-    if [ "${HOME:-}" != "" ] && [ -x "$HOME/.cargo/bin/$app_name" ]; then
-        printf '%s\n' "$HOME/.cargo/bin/$app_name"
-        return
-    fi
-
-    if [ -x "$root/target/release/$app_name" ]; then
-        printf '%s\n' "$root/target/release/$app_name"
-        return
-    fi
+    for candidate in \
+        ${CARGO_INSTALL_ROOT:+"$CARGO_INSTALL_ROOT/bin/$app_name"} \
+        ${CARGO_HOME:+"$CARGO_HOME/bin/$app_name"} \
+        ${HOME:+"$HOME/.cargo/bin/$app_name"} \
+        "$root/target/release/$app_name"; do
+        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+            printf '%s\n' "$candidate"
+            return
+        fi
+    done
 
     printf '%s\n' "$app_name"
 }

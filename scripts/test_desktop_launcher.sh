@@ -16,18 +16,59 @@ chmod +x "$executable"
 
 export XDG_DATA_HOME="$scratch/data"
 installer="$root/scripts/install_desktop_assets.sh"
-sh "$installer" --exec-path "$executable"
-for id in com.jesterhearts.term41 term41; do
-    gio launch "$XDG_DATA_HOME/applications/$id.desktop"
-    for _attempt in 1 2 3 4 5; do
-        if [ -s "$TERM41_LAUNCH_MARKER" ]; then
-            break
-        fi
-        sleep 1
+check_launchers() {
+    for id in com.jesterhearts.term41 term41; do
+        gio launch "$XDG_DATA_HOME/applications/$id.desktop"
+        for _attempt in 1 2 3 4 5; do
+            if [ -s "$TERM41_LAUNCH_MARKER" ]; then
+                break
+            fi
+            sleep 1
+        done
+        test "$(cat "$TERM41_LAUNCH_MARKER")" = "$1"
+        rm "$TERM41_LAUNCH_MARKER"
     done
-    test "$(cat "$TERM41_LAUNCH_MARKER")" = "$executable"
-    rm "$TERM41_LAUNCH_MARKER"
+}
+
+installer_path="$scratch/installer-path"
+cargo_root="$scratch/custom install root=1%2"
+cargo_home="$scratch/custom cargo home"
+fixture_home="$scratch/home"
+mkdir -p "$installer_path" "$cargo_root/bin" "$cargo_home/bin" "$fixture_home/.cargo/bin"
+for tool in awk cat chmod cp dirname flock install mkdir mktemp mv rm sh; do
+    ln -s "$(command -v "$tool")" "$installer_path/$tool"
 done
+for bin in "$cargo_root/bin" "$cargo_home/bin" "$fixture_home/.cargo/bin"; do
+    cp "$executable" "$bin/term41"
+done
+
+install_with_cargo_paths() {
+    PATH="$installer_path" HOME="$fixture_home" CARGO_INSTALL_ROOT="$cargo_root" CARGO_HOME="$cargo_home" \
+        sh "$installer" "$@"
+}
+
+install_with_cargo_paths
+check_launchers "$cargo_root/bin/term41"
+
+cp "$executable" "$installer_path/term41"
+install_with_cargo_paths
+check_launchers "$installer_path/term41"
+
+install_with_cargo_paths --exec '/bin/true'
+for id in com.jesterhearts.term41 term41; do
+    grep -Fx 'Exec=/bin/true' "$XDG_DATA_HOME/applications/$id.desktop"
+done
+install_with_cargo_paths --exec-path "$executable"
+check_launchers "$executable"
+
+rm "$installer_path/term41" "$cargo_root/bin/term41"
+mkdir "$cargo_root/bin/term41"
+install_with_cargo_paths
+check_launchers "$cargo_home/bin/term41"
+
+chmod -x "$cargo_home/bin/term41"
+install_with_cargo_paths
+check_launchers "$fixture_home/.cargo/bin/term41"
 
 svg=icons/hicolor/scalable/apps/term41.svg
 png=icons/hicolor/128x128/apps/term41.png
