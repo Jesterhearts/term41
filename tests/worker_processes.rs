@@ -130,7 +130,11 @@ fn lua_windows_shell_command_preserves_quoted_paths() {
 #[cfg(unix)]
 #[test]
 fn lua_worker_rejects_a_broken_input_frame() {
+    use std::io::BufRead;
+    use std::io::BufReader;
     use std::os::unix::process::CommandExt;
+    use std::thread;
+    use std::time::Instant;
 
     let dir = tempfile::tempdir().unwrap();
     let mut worker = Command::new(TERM41)
@@ -142,20 +146,69 @@ fn lua_worker_rejects_a_broken_input_frame() {
         .spawn()
         .unwrap();
     let mut input = worker.stdin.take().unwrap();
-    input.write_all(&0_u32.to_le_bytes()).unwrap();
-    input.write_all(b"{broken}\n").unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while worker.try_wait().unwrap().is_none() {
-        if std::time::Instant::now() >= deadline {
-            let _ = worker.kill();
-            let _ = worker.wait();
-            panic!("Lua worker did not exit after receiving a malformed frame");
+
+    let (send, ready) = mpsc::channel();
+    let output = worker.stdout.take().unwrap();
+    let reader = thread::spawn(move || {
+        let mut output = BufReader::new(output);
+        let mut first = String::new();
+        let _ = send.send(output.read_line(&mut first).map(|_| first));
+        let mut remaining = String::new();
+        output.read_to_string(&mut remaining).map(|_| remaining)
+    });
+
+    let mut exercise = || -> Result<_, Box<dyn std::error::Error>> {
+        let source =
+            b"local t = require('terminal'); t.set_current_tab_title(t.current_tab_title())";
+        input.write_all(&(source.len() as u32).to_le_bytes())?;
+        input.write_all(source)?;
+        serde_json::to_writer(
+            &mut input,
+            &scripting::ScriptInput {
+                tab_title: Some("ready".to_owned()),
+                ..Default::default()
+            },
+        )?;
+        input.write_all(b"\n")?;
+        let first = ready.recv_timeout(Duration::from_secs(5))??;
+        let reply: scripting::ScriptOutput = serde_json::from_str(&first)?;
+        if reply.title.as_deref() != Some("ready") || reply.error.is_some() {
+            return Err(format!("unexpected Lua worker readiness reply: {reply:?}").into());
         }
-        std::thread::sleep(Duration::from_millis(10));
+
+        input.write_all(b"{broken}\n")?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = worker.try_wait()? {
+                return Ok(status);
+            }
+            if Instant::now() >= deadline {
+                return Err("Lua worker did not exit after receiving a malformed frame".into());
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let status = exercise();
+    if status.is_err() {
+        let _ = worker.kill();
+        let _ = worker.wait();
     }
-    let output = worker.wait_with_output().unwrap();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    // Closing stdin before the exit would let the owner watcher kill the
+    // worker.
+    drop(input);
+    let remaining = reader.join().unwrap().unwrap();
+    assert_eq!(
+        status.expect("Lua worker frame test failed").code(),
+        Some(1),
+        "{remaining:?}"
+    );
+    for line in remaining.lines() {
+        // A periodic update may have already been written. No completion frame
+        // is expected.
+        let reply: scripting::ScriptOutput = serde_json::from_str(line).expect(line);
+        assert_eq!(reply.title.as_deref(), Some("ready"), "{reply:?}");
+        assert_eq!(reply.error, None);
+    }
 }
 
 #[test]

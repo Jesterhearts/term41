@@ -1653,18 +1653,18 @@ mod tests {
             writeln!(draft, "scrollback_lines = 50000").unwrap();
             writeln!(draft, "opacity = 0.7").unwrap();
             drop(draft);
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                changes
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .unwrap();
-                let current = current.lock();
-                let config = current.as_ref().unwrap();
-                if config.opacity == 0.7 {
-                    assert_eq!(config.scrollback_lines, 50_000);
-                    break;
-                }
-            }
+            wait_for_config(
+                current,
+                changes,
+                "opacity 0.7 after a split save",
+                |config| {
+                    let saved = config.opacity == 0.7;
+                    if saved {
+                        assert_eq!(config.scrollback_lines, 50_000);
+                    }
+                    saved
+                },
+            );
         });
     }
 
@@ -1712,23 +1712,7 @@ mod tests {
                 std::fs::remove_file(staged_catalog).unwrap();
                 std::fs::read(catalog).unwrap();
             }
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                changes
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .unwrap();
-                let config = current.lock();
-                if config
-                    .as_ref()
-                    .unwrap()
-                    .command_editor
-                    .command_completions
-                    .iter()
-                    .any(|entry| entry.command == "hardlinked")
-                {
-                    break;
-                }
-            }
+            wait_for_catalog_command(current, changes, "hardlinked");
         });
     }
 
@@ -2308,25 +2292,7 @@ mod tests {
                 ),
             )
             .unwrap();
-            let wait_for = |expected: &str| {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                loop {
-                    changes
-                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                        .unwrap();
-                    let config = current.lock();
-                    if config
-                        .as_ref()
-                        .unwrap()
-                        .command_editor
-                        .command_completions
-                        .first()
-                        .is_some_and(|entry| entry.command == expected)
-                    {
-                        break;
-                    }
-                }
-            };
+            let wait_for = |command| wait_for_first_catalog_command(current, changes, command);
             wait_for("initial");
             std::fs::remove_file(&entry).unwrap();
             std::os::unix::fs::symlink(&target, &entry).unwrap();
@@ -2420,43 +2386,36 @@ mod tests {
                 ),
             )
             .unwrap();
-            let commands = || {
-                current
-                    .lock()
-                    .as_ref()
-                    .unwrap()
+            let commands = |config: &Config| {
+                config
                     .command_editor
                     .command_completions
                     .iter()
                     .map(|entry| entry.command.clone())
                     .collect::<Vec<_>>()
             };
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while commands() != ["old-a", "old-b"] {
-                changes
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .unwrap();
+            if commands(current.lock().as_ref().unwrap()) != ["old-a", "old-b"] {
+                wait_for_config(current, changes, "catalogs [old-a, old-b]", |config| {
+                    commands(config) == ["old-a", "old-b"]
+                });
             }
 
             let mut draft = std::fs::File::create(&first).unwrap();
             draft.write_all(b"[]").unwrap();
             std::fs::write(&second, r#"{"command":"new-b"}"#).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                changes
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .unwrap();
-                let loaded = commands();
+            wait_for_config(current, changes, "catalogs [old-a, new-b]", |config| {
+                let loaded = commands(config);
                 assert_eq!(loaded.first().map(String::as_str), Some("old-a"));
-                if loaded == ["old-a", "new-b"] {
-                    break;
-                }
-            }
+                loaded == ["old-a", "new-b"]
+            });
 
             draft.write_all(b"{").unwrap();
             drop(draft);
             changes.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert_eq!(commands(), ["old-a", "new-b"]);
+            assert_eq!(
+                commands(current.lock().as_ref().unwrap()),
+                ["old-a", "new-b"]
+            );
         });
     }
 
@@ -2544,32 +2503,66 @@ mod tests {
         });
     }
 
+    #[track_caller]
+    fn wait_for_config(
+        current: &Mutex<Option<Config>>,
+        changes: &mpsc::Receiver<()>,
+        expected: &str,
+        matches: impl Fn(&Config) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                panic!("timed out waiting for {expected}");
+            };
+            if let Err(error) = changes.recv_timeout(remaining) {
+                panic!("waiting for {expected}: {error}");
+            }
+            if matches(current.lock().as_ref().unwrap()) {
+                return;
+            }
+        }
+    }
+
     #[cfg(unix)]
+    #[track_caller]
     fn wait_for_catalog_command(
         current: &Mutex<Option<Config>>,
         changes: &mpsc::Receiver<()>,
         command: &str,
     ) {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let remaining = deadline
-                .checked_duration_since(Instant::now())
-                .unwrap_or_else(|| panic!("timed out waiting for catalog command {command:?}"));
-            changes
-                .recv_timeout(remaining)
-                .unwrap_or_else(|error| panic!("waiting for catalog command {command:?}: {error}"));
-            if current
-                .lock()
-                .as_ref()
-                .unwrap()
-                .command_editor
-                .command_completions
-                .iter()
-                .any(|entry| entry.command == command)
-            {
-                return;
-            }
-        }
+        wait_for_config(
+            current,
+            changes,
+            &format!("catalog command {command:?}"),
+            |config| {
+                config
+                    .command_editor
+                    .command_completions
+                    .iter()
+                    .any(|entry| entry.command == command)
+            },
+        );
+    }
+
+    #[track_caller]
+    fn wait_for_first_catalog_command(
+        current: &Mutex<Option<Config>>,
+        changes: &mpsc::Receiver<()>,
+        command: &str,
+    ) {
+        wait_for_config(
+            current,
+            changes,
+            &format!("first catalog command {command:?}"),
+            |config| {
+                config
+                    .command_editor
+                    .command_completions
+                    .first()
+                    .is_some_and(|entry| entry.command == command)
+            },
+        );
     }
 
     #[test]
@@ -2660,15 +2653,12 @@ mod tests {
             assert_eq!(current.lock().as_ref().unwrap().font_size, 22.0);
 
             std::fs::write(external.join("new/config.toml"), "opacity = 0.7").unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                changes
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .unwrap();
-                if current.lock().as_ref().unwrap().opacity == 0.7 {
-                    break;
-                }
-            }
+            wait_for_config(
+                &current,
+                &changes,
+                "opacity 0.7 after editing the new target",
+                |config| config.opacity == 0.7,
+            );
         });
     }
 
@@ -2745,11 +2735,13 @@ mod tests {
             // The initial load may only have seen the directory appear.
             // Once watched, a complete save can also change the live grid.
             std::fs::write(&target, "font_size = 33").unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while current.lock().as_ref().unwrap().font_size != 33.0 {
-                changes
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .unwrap();
+            if current.lock().as_ref().unwrap().font_size != 33.0 {
+                wait_for_config(
+                    &current,
+                    &changes,
+                    "font size 33 after editing the target",
+                    |config| config.font_size == 33.0,
+                );
             }
         });
     }
@@ -2757,8 +2749,6 @@ mod tests {
     #[test]
     fn reloads_config_created_after_startup_without_a_config_directory() {
         use std::thread;
-        use std::time::Duration;
-        use std::time::Instant;
 
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("term41");
@@ -2797,15 +2787,12 @@ mod tests {
             assert!(!path.exists());
             std::fs::write(&path, "font_size = 37").unwrap();
 
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                changes
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .expect("config reload timed out");
-                if current.lock().as_ref().unwrap().font_size == 37.0 {
-                    break;
-                }
-            }
+            wait_for_config(
+                &current,
+                &changes,
+                "font size 37 from the new config",
+                |config| config.font_size == 37.0,
+            );
         });
     }
 
@@ -2938,23 +2925,7 @@ mod tests {
                 r#"[{"command":"example","subcommands":{"run":["--fast"]}}]"#,
             )
             .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                changes
-                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                    .unwrap();
-                let config = current.lock();
-                if config
-                    .as_ref()
-                    .unwrap()
-                    .command_editor
-                    .command_completions
-                    .first()
-                    .is_some_and(|entry| entry.command == "example")
-                {
-                    break;
-                }
-            }
+            wait_for_first_catalog_command(&current, &changes, "example");
         });
     }
 
