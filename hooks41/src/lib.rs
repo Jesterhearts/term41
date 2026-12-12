@@ -106,7 +106,11 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     fi
     local __term41_history_format=bash
     if [[ -z ${HISTTIMEFORMAT+x} ]]; then
-      __term41_history_format=bash-lines
+      if shopt -q lithist || ! shopt -q cmdhist; then
+        __term41_history_format=bash-unframed
+      else
+        __term41_history_format=bash-lines
+      fi
     fi
     local LC_ALL=C
     local __term41_histchars=${histchars-}
@@ -449,6 +453,16 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
     function __term41_preexec --on-event fish_preexec
         printf '\e]133;C\a'
         set -g __term41_command_running 1
+    end
+
+    function __term41_cancel --on-event fish_cancel
+        if test "$__term41_command_running" = 0
+            __term41_emit_cwd
+            set -g __term41_new_prompt 1
+            if status is-interactive
+                commandline -f repaint
+            end
+        end
     end
 
     function __term41_postexec --on-event fish_postexec
@@ -1717,31 +1731,58 @@ exit 0
 
     #[test]
     #[ignore = "requires fish on PATH; run the shell integration tests explicitly"]
-    fn fish_hook_reports_prompt_and_command_lifecycle() {
+    fn fish_hook_reports_prompt_cancel_and_command_lifecycle() {
+        let root = create_temp_dir().unwrap();
+        let hook = write_hook(&root, "term41.fish", FISH_HOOK, "test-token").unwrap();
         let script = format!(
             r#"
             set -e __TERM41_SHELL_INTEGRATION_INSTALLED
+            set -g fish_history ''
             function fish_prompt
                 printf 'test prompt (status %s)> ' $status
             end
-            {FISH_HOOK}
+            source {}
             false
             fish_prompt
-            emit fish_preexec 'true'
-            true
-            emit fish_postexec 'true'
             fish_prompt
-            "#
+            emit fish_cancel
+            fish_prompt
+            emit fish_preexec 'false'
+            emit fish_cancel
+            false
+            emit fish_postexec 'false'
+            fish_prompt
+            "#,
+            fish_quote(&hook),
         );
         let output = std::process::Command::new("fish")
             .args(["--no-config", "-c", &script])
+            .env_remove("ATUIN_SESSION")
+            .env_remove("ATUIN_HISTORY_ID")
             .current_dir(env!("CARGO_MANIFEST_DIR"))
             .output()
             .expect("run fish prompt hook test");
+        fs::remove_dir_all(root).unwrap();
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.contains("test prompt (status 1)> \x1b]133;B\x07"));
-        assert_eq!(osc133_markers(&stdout), ["A", "B", "C", "D;0", "A", "B"]);
+        let b = "B;term41=test-token";
+        assert!(stdout.contains("test prompt (status 1)> \x1b]133;B;term41=test-token\x07"));
+        assert_eq!(
+            osc133_markers(&stdout),
+            ["A", b, b, "A", b, "C", "D;1", "A", b]
+        );
+        assert_eq!(
+            stdout
+                .matches("\x1b]133;P;term41=test-token;file://localhost")
+                .count(),
+            3
+        );
+        assert_eq!(
+            stdout
+                .matches("\x1b]133;H;term41=test-token;disabled\x07")
+                .count(),
+            3
+        );
         assert!(stdout.split('\x07').any(|part| {
             part.contains("\x1b]7;file://localhost") && part.ends_with("/hooks41")
         }));
@@ -1812,13 +1853,58 @@ exit 0
 
     #[cfg(unix)]
     #[test]
+    #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
+    fn bash_hook_distinguishes_unframed_history_from_timestamped_and_line_history() {
+        let script = format!(
+            "{BASH_HOOK}\n{}",
+            r#"
+            set -o history
+            HISTFILE=sample
+            histchars='!^;'
+            unset HISTTIMEFORMAT
+            shopt -s cmdhist lithist
+            __term41_emit_history /work
+            HISTTIMEFORMAT=
+            __term41_emit_history /work
+            unset HISTTIMEFORMAT
+            shopt -u lithist
+            __term41_emit_history /work
+            shopt -u cmdhist
+            __term41_emit_history /work
+            "#,
+        );
+        let output = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .env_remove("BASH_ENV")
+            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+            .env_remove("ATUIN_SESSION")
+            .env_remove("ATUIN_HISTORY_ID")
+            .env("HISTSIZE", "100")
+            .env("HISTFILESIZE", "100")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let expected: String = [
+            "bash-unframed=3B",
+            "bash=3B",
+            "bash-lines=3B",
+            "bash-unframed=3B",
+        ]
+        .into_iter()
+        .map(|format| format!("\x1b]133;H;{format};file://localhost/work/sample\x07"))
+        .collect();
+        assert_eq!(output.stdout, expected.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
     #[ignore = "requires Bash and Zsh on PATH; run the shell integration tests explicitly"]
     fn bash_and_zsh_hooks_report_history_paths_and_disabled_state() {
         for (program, hook, enable, history_format) in [
             (
                 "bash",
                 BASH_HOOK,
-                "set -o history; unset HISTTIMEFORMAT histchars",
+                "set -o history; shopt -s cmdhist; shopt -u lithist; unset HISTTIMEFORMAT histchars",
                 "bash-lines",
             ),
             (
@@ -1836,7 +1922,7 @@ exit 0
             (
                 "bash",
                 BASH_HOOK,
-                "set -o history; unset HISTTIMEFORMAT; histchars='!^é'",
+                "set -o history; shopt -s cmdhist; shopt -u lithist; unset HISTTIMEFORMAT; histchars='!^é'",
                 "bash-lines=C3",
             ),
             ("zsh", ZSH_HOOK, "SAVEHIST=10", "zsh"),

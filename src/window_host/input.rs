@@ -859,6 +859,12 @@ fn handle_command_editor_input(
                 }
             }
             EditOutcome::Ignored => {
+                if control_c
+                    && editor_was_empty
+                    && super::shell_editing::owns_empty_fish_prompt(target, prompt)
+                {
+                    return Ok(true);
+                }
                 if ignored_command_editor_input_falls_through(
                     &input,
                     key,
@@ -4230,6 +4236,42 @@ mod tests {
         );
         handle_key_release(host, physical);
         host.keyboard.modifiers = ModifiersState::empty();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_fish_prompt_keeps_editor_ownership_after_ctrl_c() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+        let prompt = term.shell_prompt_id();
+        let (mut endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        endpoint.hooked_shell = Some(hooks41::Shell::Fish);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.render.input_state.lock().command_editor_config.enabled = true;
+
+        press_ctrl_c(&mut host);
+        let endpoint = &host.input.endpoints[&tab];
+        assert_eq!(endpoint.terminal.lock().shell_prompt_id(), prompt);
+        assert!(super::super::shell_editing_active(endpoint));
+        assert!(super::super::insert_command_editor_text(&mut host, tab, "draft".into()).unwrap());
+        assert_eq!(read_pty_until(&mut reader, b"draft", timeout), b"draft");
+
+        press_ctrl_c(&mut host);
+        assert!(!super::super::shell_editing_active(
+            &host.input.endpoints[&tab]
+        ));
+        assert_eq!(read_pty_until(&mut reader, b"\x03", timeout), b"\x03");
     }
 
     #[cfg(unix)]

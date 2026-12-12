@@ -113,7 +113,11 @@ fn forwarded_sessions_offer_only_their_own_shell_history() {
     ] {
         let cwd = root.join(index.to_string());
         std::fs::create_dir_all(&cwd).unwrap();
-        std::fs::write(cwd.join(file), format!("{command}\n")).unwrap();
+        std::fs::write(
+            cwd.join(file),
+            format!("#1700000000\n{command}\n#1700000001\n"),
+        )
+        .unwrap();
         let (mut host, events) = super::tests::headless_host();
         host.render.input_state.lock().command_editor_config = config.command_editor.clone();
         let tab_id = TabId(index);
@@ -278,6 +282,20 @@ fn bash_and_zsh_use_their_reported_history_files_and_formats() {
                 .as_slice(),
             &["echo plain prefix", "printf 'first\n#1700000001\nsecond'"][..],
         ),
+        (
+            TabId(6),
+            "bash-unframed",
+            b"printf '%s\\n' 'first\necho only quoted text\nlast'\n".as_slice(),
+            &[][..],
+        ),
+        (
+            TabId(7),
+            "bash-unframed=3B",
+            b"echo unframed prefix\n;1700000000\nprintf 'first\nsecond'\n;1700000001\n\
+              echo unframed tail\necho fragment\n"
+                .as_slice(),
+            &["printf 'first\nsecond'"][..],
+        ),
     ] {
         let path = root.path().join(format!("history-{}", id.0));
         std::fs::write(&path, contents).unwrap();
@@ -393,6 +411,7 @@ fn shell_history_entries(
     tab_id: TabId,
     config: &CommandEditorConfig,
 ) -> Vec<HistoryEntry> {
+    use shellhist41::BashHistoryFormat;
     use shellhist41::ShellHistorySource;
     use terminal41::ShellHistoryFile;
 
@@ -451,14 +470,29 @@ fn shell_history_entries(
                     ..shellhist41::ShellHistoryOptions::default()
                 };
                 match &reported {
-                    Some(ShellHistoryFile::BashLines(_)) => options.bash_history_lines = true,
+                    Some(ShellHistoryFile::Bash(_)) => {
+                        options.bash_history_format = BashHistoryFormat::Timestamped;
+                    }
+                    Some(ShellHistoryFile::BashLines(_)) => {
+                        options.bash_history_format = BashHistoryFormat::Lines;
+                    }
                     Some(ShellHistoryFile::BashCustom {
                         timestamp_marker,
                         history_lines,
                         ..
                     }) => {
                         options.bash_timestamp_marker = *timestamp_marker;
-                        options.bash_history_lines = *history_lines;
+                        options.bash_history_format = if *history_lines {
+                            BashHistoryFormat::Lines
+                        } else {
+                            BashHistoryFormat::Timestamped
+                        };
+                    }
+                    Some(ShellHistoryFile::BashUnframed {
+                        timestamp_marker, ..
+                    }) => {
+                        options.bash_timestamp_marker = *timestamp_marker;
+                        options.bash_history_format = BashHistoryFormat::Unframed;
                     }
                     _ => {}
                 }
@@ -473,6 +507,7 @@ fn shell_history_entries(
                     Some(
                         ShellHistoryFile::Bash(path)
                         | ShellHistoryFile::BashLines(path)
+                        | ShellHistoryFile::BashUnframed { path, .. }
                         | ShellHistoryFile::BashCustom { path, .. },
                     ) => shellhist41::load_reported_shell_history(
                         context,

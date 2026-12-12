@@ -84,6 +84,21 @@ pub(crate) fn shell_editing_active(target: &InputEndpoint) -> bool {
         && target.shell_editing.sent.is_some()
 }
 
+pub(super) fn owns_empty_fish_prompt(
+    target: &InputEndpoint,
+    prompt: Option<u64>,
+) -> bool {
+    target.hooked_shell == Some(hooks41::Shell::Fish)
+        && prompt.is_some()
+        && target.shell_editing.prompt == prompt
+        && shell_editing_active(target)
+        && target
+            .shell_editing
+            .sent
+            .as_ref()
+            .is_some_and(|(text, _)| text.is_empty())
+}
+
 pub(crate) fn suspend_shell_editing(target: &mut InputEndpoint) {
     let prompt = target.terminal.lock().shell_prompt_id();
     suspend_shell_editing_at(target, prompt);

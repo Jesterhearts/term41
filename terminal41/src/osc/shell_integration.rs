@@ -17,6 +17,10 @@ use crate::screen::grid::Viewport;
 pub enum ShellHistoryFile {
     Bash(PathBuf),
     BashLines(PathBuf),
+    BashUnframed {
+        path: PathBuf,
+        timestamp_marker: u8,
+    },
     BashCustom {
         path: PathBuf,
         timestamp_marker: u8,
@@ -34,6 +38,7 @@ impl ShellHistoryFile {
         match self {
             Self::Bash(path)
             | Self::BashLines(path)
+            | Self::BashUnframed { path, .. }
             | Self::BashCustom { path, .. }
             | Self::Zsh(path)
             | Self::Fish(path)
@@ -213,6 +218,10 @@ fn parse_history_file(value: &[u8]) -> Option<ShellHistoryFile> {
         b"disabled" if path.is_empty() => Some(ShellHistoryFile::Disabled),
         b"bash" => local_file_path(path).map(ShellHistoryFile::Bash),
         b"bash-lines" => local_file_path(path).map(ShellHistoryFile::BashLines),
+        b"bash-unframed" => Some(ShellHistoryFile::BashUnframed {
+            path: local_file_path(path)?,
+            timestamp_marker: b'#',
+        }),
         b"zsh" => local_file_path(path).map(ShellHistoryFile::Zsh),
         b"fish" => local_file_path(path).map(ShellHistoryFile::Fish),
         b"atuin" => local_file_path(path).map(ShellHistoryFile::Atuin),
@@ -221,6 +230,12 @@ fn parse_history_file(value: &[u8]) -> Option<ShellHistoryFile> {
                 path: local_file_path(path)?,
                 timestamp_marker: (hex_nibble(*high)? << 4) | hex_nibble(*low)?,
                 history_lines: kind == b"bash-lines",
+            })
+        }
+        [kind @ .., b'=', high, low] if kind == b"bash-unframed" => {
+            Some(ShellHistoryFile::BashUnframed {
+                path: local_file_path(path)?,
+                timestamp_marker: (hex_nibble(*high)? << 4) | hex_nibble(*low)?,
             })
         }
         // Older PowerShell hooks report the URI without a format field.
@@ -236,6 +251,24 @@ fn bash_history_reports_require_a_hex_byte_and_a_local_path() {
         parse_history_file(b"bash-lines;file://localhost/tmp/bash.history"),
         Some(ShellHistoryFile::BashLines(path.clone())),
     );
+    for (report, timestamp_marker) in [
+        (
+            b"bash-unframed;file://localhost/tmp/bash.history".as_slice(),
+            b'#',
+        ),
+        (
+            b"bash-unframed=3b;file://localhost/tmp/bash.history".as_slice(),
+            b';',
+        ),
+    ] {
+        assert_eq!(
+            parse_history_file(report),
+            Some(ShellHistoryFile::BashUnframed {
+                path: path.clone(),
+                timestamp_marker,
+            }),
+        );
+    }
     assert_eq!(
         parse_history_file(b"bash=3b;file://localhost/tmp/bash.history"),
         Some(ShellHistoryFile::BashCustom {
@@ -249,6 +282,8 @@ fn bash_history_reports_require_a_hex_byte_and_a_local_path() {
         b"bash=+3;file://localhost/tmp/bash.history",
         b"bash=3BB;file://localhost/tmp/bash.history",
         b"bash=3B;file://remote/tmp/bash.history",
+        b"bash-unframed=ZZ;file://localhost/tmp/bash.history",
+        b"bash-unframed;file://remote/tmp/bash.history",
     ] {
         assert_eq!(parse_history_file(report), None);
     }
