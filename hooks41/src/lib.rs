@@ -1530,9 +1530,12 @@ exit 0
                 let start = start(serial);
                 assert_eq!(stdout.matches(&start).count(), 1, "{stdout:?}");
                 assert_eq!(
-                    stderr.matches(&format!(
-                        "{start}\x1b]133;A\x07custom prompt> \x1b]133;B;aid=example\x1b\\\x1b]133;B;term41={token}\x07"
-                    )).count(),
+                    stderr
+                        .matches(&format!(
+                            "{start}\x1b]133;A\x07custom prompt> \
+                             \x1b]133;B;aid=example\x1b\\\x1b]133;B;term41={token}\x07"
+                        ))
+                        .count(),
                     1,
                     "{stderr:?}"
                 );

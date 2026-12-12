@@ -3489,15 +3489,16 @@ mod tests {
         std::fs::write(
             &rc_path,
             format!(
-                "cd {}\nunset PROMPT_COMMAND __TERM41_SHELL_INTEGRATION_INSTALLED\n\
-             PS0= PS1='primary> ' PS2='secondary> '\nset +o history\n. {}\n",
+                "cd {}\nunset PROMPT_COMMAND __TERM41_SHELL_INTEGRATION_INSTALLED\nPS0= \
+                 PS1='primary> ' PS2='secondary> '\nset +o history\n. {}\n",
                 quote(root.path()),
                 quote(&hook_path)
             ),
         )
         .unwrap();
         let script = format!(
-            "export TERM=xterm-256color INPUTRC=/dev/null; unset BASH_ENV ENV POSIXLY_CORRECT SHELLOPTS BASHOPTS; exec bash --noprofile --rcfile {} -i",
+            "export TERM=xterm-256color INPUTRC=/dev/null; unset BASH_ENV ENV POSIXLY_CORRECT \
+             SHELLOPTS BASHOPTS; exec bash --noprofile --rcfile {} -i",
             quote(&rc_path)
         );
         let id = TabId(1);
