@@ -59,6 +59,58 @@ pub struct RowSnapshot {
 }
 
 impl RowSnapshot {
+    /// Build a synthetic row with uniform colors and explicit source identity.
+    pub fn synthetic(
+        cells: Vec<smol_str::SmolStr>,
+        fg: Srgb<u8>,
+        bg: Srgb<u8>,
+        color_source: crate::ColorSource,
+    ) -> Self {
+        let cols = cells.len();
+        Self {
+            screen_row: 0,
+            generation: 0,
+            cells,
+            attrs: vec![CellAttrs::default(); cols],
+            fg: vec![fg; cols],
+            bg: vec![bg; cols],
+            fg_source: vec![color_source; cols],
+            bg_source: vec![color_source; cols],
+            underline_color: vec![None; cols],
+            has_link: vec![false; cols],
+            line_attr: LineAttr::Normal,
+            sized_text: Vec::new(),
+            selected: vec![false; cols],
+            matched: vec![false; cols],
+            active_match: vec![false; cols],
+            prompt_start: false,
+            exit_status: None,
+            block_separator: false,
+            sticky_prompt: false,
+            selection_row: None,
+        }
+    }
+
+    /// Build a blank row whose colors have default source identity.
+    pub fn blank(
+        screen_row: u32,
+        generation: u64,
+        cols: usize,
+        fg: Srgb<u8>,
+        bg: Srgb<u8>,
+    ) -> Self {
+        Self {
+            screen_row,
+            generation,
+            ..Self::synthetic(
+                vec![blank_cell(); cols],
+                fg,
+                bg,
+                crate::ColorSource::Default,
+            )
+        }
+    }
+
     pub fn sized_text_at(
         &self,
         col: usize,
@@ -790,11 +842,13 @@ fn blank_terminal_row(
     palette: &ColorPalette,
     generation: u64,
 ) -> RowSnapshot {
-    let mut row = blank_status_line_row(cols as usize, palette, screen_row);
-    row.generation = generation;
-    row.fg.fill(palette.fg);
-    row.bg.fill(palette.bg);
-    row
+    RowSnapshot::blank(
+        screen_row,
+        generation,
+        cols as usize,
+        palette.fg,
+        palette.bg,
+    )
 }
 
 fn blank_cell() -> smol_str::SmolStr {
@@ -815,8 +869,13 @@ fn status_line_indicator_row(
     screen_row: u32,
     generation: u64,
 ) -> RowSnapshot {
-    let mut row = blank_status_line_row(cols as usize, palette, screen_row);
-    row.generation = generation;
+    let mut row = RowSnapshot::blank(
+        screen_row,
+        generation,
+        cols as usize,
+        palette.status_line_fg,
+        palette.status_line_bg,
+    );
     let right = format_udk_indicator(udks);
     let right_width = status_text_width(&right);
     let left_budget = if right.is_empty() {
@@ -849,35 +908,6 @@ fn status_line_indicator_row(
     }
 
     row
-}
-
-fn blank_status_line_row(
-    cols: usize,
-    palette: &ColorPalette,
-    screen_row: u32,
-) -> RowSnapshot {
-    RowSnapshot {
-        screen_row,
-        generation: 0,
-        line_attr: LineAttr::Normal,
-        sized_text: Vec::new(),
-        fg: vec![palette.status_line_fg; cols],
-        bg: vec![palette.status_line_bg; cols],
-        fg_source: vec![crate::ColorSource::Default; cols],
-        bg_source: vec![crate::ColorSource::Default; cols],
-        attrs: vec![CellAttrs::default(); cols],
-        selected: vec![false; cols],
-        matched: vec![false; cols],
-        active_match: vec![false; cols],
-        cells: vec![smol_str::SmolStr::new_inline(" "); cols],
-        exit_status: None,
-        block_separator: false,
-        sticky_prompt: false,
-        selection_row: None,
-        has_link: vec![false; cols],
-        underline_color: vec![None; cols],
-        prompt_start: false,
-    }
 }
 
 fn set_status_cell(
@@ -2019,7 +2049,13 @@ mod tests {
         let snap = snapshot_terminal(&mut terminal);
 
         assert_eq!(snap.total_rows, terminal.viewport.rows + 1);
-        assert_eq!(snap.rows.last().unwrap().screen_row, terminal.viewport.rows);
+        let row = snap.rows.last().unwrap();
+        assert_eq!(row.screen_row, terminal.viewport.rows);
+        let cols = row.cells.len();
+        assert_eq!(row.fg, vec![terminal.palette.status_line_fg; cols]);
+        assert_eq!(row.bg, vec![terminal.palette.status_line_bg; cols]);
+        assert_eq!(row.fg_source, vec![crate::ColorSource::Default; cols]);
+        assert_eq!(row.bg_source, vec![crate::ColorSource::Default; cols]);
     }
 
     #[test]

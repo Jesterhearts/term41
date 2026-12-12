@@ -69,6 +69,12 @@ pub struct TabMenuLayout {
     cell_h: f32,
 }
 
+pub struct TabMenuPaintRow {
+    pub bounds: Rect,
+    pub label: &'static str,
+    pub highlighted: bool,
+}
+
 impl TabMenuLayout {
     /// Cell dimensions and the tab bar height are in whole window pixels.
     pub fn new(
@@ -103,6 +109,20 @@ impl TabMenuLayout {
             .iter()
             .enumerate()
             .map(move |(idx, item)| (item, (x, y + idx as f32 * self.cell_h, width, self.cell_h)))
+    }
+
+    /// Return the visible labels and highlights in hit-test order.
+    pub fn paint_rows(
+        &self,
+        hovered_item: Option<usize>,
+    ) -> impl Iterator<Item = TabMenuPaintRow> + '_ {
+        self.item_rows()
+            .enumerate()
+            .map(move |(idx, (item, bounds))| TabMenuPaintRow {
+                bounds,
+                label: item.display_label(),
+                highlighted: hovered_item == Some(idx),
+            })
     }
 
     /// Find the action and hover index within the menu's half-open row bounds.
@@ -173,6 +193,25 @@ mod tests {
 
         let narrow = TabMenuLayout::new(50.75, (8.0, 16.0), 24.0, 100.0);
         assert_eq!(narrow.bounds(), (0.0, 24.0, 192.0, 64.0));
+    }
+
+    #[test]
+    fn paint_rows_highlight_the_hit_item() {
+        let layout = TabMenuLayout::new(20.75, (8.0, 16.0), 24.0, 400.0);
+        let (_, hovered_item) = layout.item_at((21.0, 40.0)).unwrap();
+        let rows: Vec<_> = layout
+            .paint_rows(Some(hovered_item))
+            .map(|row| (row.label, row.bounds, row.highlighted))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("New tab", (21.0, 24.0, 192.0, 16.0), false),
+                ("Close tab", (21.0, 40.0, 192.0, 16.0), true),
+                ("Close others", (21.0, 56.0, 192.0, 16.0), false),
+                ("Move Tab to New Window", (21.0, 72.0, 192.0, 16.0), false),
+            ]
+        );
     }
 
     #[test]

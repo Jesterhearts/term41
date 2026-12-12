@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
 use config41::ColorPalette;
-use font41::attrs::CellAttrs;
-use terminal41::LineAttr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
@@ -125,29 +123,7 @@ pub fn blank_row(
     cols: u32,
     palette: &ColorPalette,
 ) -> RowSnapshot {
-    let cols = cols as usize;
-    RowSnapshot {
-        screen_row,
-        generation: 0,
-        cells: vec![smol_str::SmolStr::new_inline(" "); cols],
-        attrs: vec![CellAttrs::default(); cols],
-        fg: vec![palette.fg; cols],
-        bg: vec![palette.bg; cols],
-        fg_source: vec![terminal41::ColorSource::Default; cols],
-        bg_source: vec![terminal41::ColorSource::Default; cols],
-        underline_color: vec![None; cols],
-        has_link: vec![false; cols],
-        line_attr: LineAttr::Normal,
-        sized_text: Vec::new(),
-        selected: vec![false; cols],
-        matched: vec![false; cols],
-        active_match: vec![false; cols],
-        prompt_start: false,
-        exit_status: None,
-        block_separator: false,
-        sticky_prompt: false,
-        selection_row: None,
-    }
+    RowSnapshot::blank(screen_row, 0, cols as usize, palette.fg, palette.bg)
 }
 
 #[cfg(test)]

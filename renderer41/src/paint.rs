@@ -5,7 +5,6 @@ use palette::Srgb;
 use smol_str::SmolStr;
 use terminal41::ColorSource;
 use terminal41::DecColorLookupTable;
-use terminal41::LineAttr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
@@ -118,29 +117,7 @@ pub fn direct_color_row(
     fg: Srgb<u8>,
     bg: Srgb<u8>,
 ) -> RowSnapshot {
-    let len = cells.len();
-    RowSnapshot {
-        screen_row: 0,
-        generation: 0,
-        line_attr: LineAttr::Normal,
-        sized_text: Vec::new(),
-        fg: vec![fg; len],
-        bg: vec![bg; len],
-        fg_source: vec![ColorSource::Direct; len],
-        bg_source: vec![ColorSource::Direct; len],
-        attrs: vec![CellAttrs::default(); len],
-        selected: vec![false; len],
-        matched: vec![false; len],
-        active_match: vec![false; len],
-        cells,
-        exit_status: None,
-        block_separator: false,
-        sticky_prompt: false,
-        selection_row: None,
-        has_link: vec![false; len],
-        underline_color: vec![None; len],
-        prompt_start: false,
-    }
+    RowSnapshot::synthetic(cells, fg, bg, ColorSource::Direct)
 }
 
 pub fn row_paintable_cols(row: &RowSnapshot) -> usize {

@@ -137,10 +137,11 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         );
 
         let text_x = layout.text_x();
-        for (i, (item, bounds)) in layout.item_rows().enumerate() {
-            if hovered_idx == Some(i) {
+        let menu_label_fg = pack_color(&style.text, 255);
+        for row in layout.paint_rows(hovered_idx) {
+            if row.highlighted {
                 push_card_item(
-                    bounds,
+                    row.bounds,
                     &style,
                     style.highlight,
                     overlay_bg_vertices,
@@ -151,15 +152,15 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
             super::shape_and_render_label(
                 renderer,
                 font_system,
-                item.display_label(),
+                row.label,
                 CellAttrs::empty(),
                 text_x,
-                bounds.1,
+                row.bounds.1,
                 baseline,
                 cell_w,
                 None,
                 Some(cell_h),
-                label_fg,
+                menu_label_fg,
                 overlay_fg,
             );
         }

@@ -858,17 +858,17 @@ fn paint_tab_context_menu(
     paint_card_spans(buffer, width, height, card_paint(layout.bounds(), &style));
 
     let text_x = layout.text_x();
-    for (idx, (item, bounds)) in layout.item_rows().enumerate() {
-        if menu.hovered_item == Some(idx) {
+    for row in layout.paint_rows(menu.hovered_item) {
+        if row.highlighted {
             paint_card_spans(
                 buffer,
                 width,
                 height,
-                card_item_paint(bounds, &style, style.highlight),
+                card_item_paint(row.bounds, &style, style.highlight),
             );
         }
 
-        let row = label_row(item.display_label(), style.text, style.surface);
+        let label = label_row(row.label, style.text, style.surface);
         paint_shaped_label(
             font_system,
             glyph_cache,
@@ -876,9 +876,9 @@ fn paint_tab_context_menu(
             buffer,
             width,
             height,
-            &row,
+            &label,
             text_x,
-            bounds.1,
+            row.bounds.1,
         );
     }
 }
