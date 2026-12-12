@@ -100,6 +100,7 @@ pub struct TermSnapshot {
     pub search: Option<SearchSnapshot>,
     /// Cursor position (row, col) if visible and not scrolled off.
     pub cursor: Option<(u32, u32)>,
+    pub input_caret: Option<(u32, u32)>,
     pub cursor_style: crate::CursorStyle,
     /// DECSCNM - screen-wide reverse video. When true, default fg/bg are
     /// swapped and per-cell REVERSE is XORed with this.
@@ -373,9 +374,9 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         active_idx: if s.results_pending() { 0 } else { s.active_idx },
     });
 
-    let cursor = if terminal.active.offset == 0 && terminal.active.cursor_visible {
+    let input_caret = if terminal.active.offset == 0 {
         if terminal.active.active_display == ActiveDisplay::Status {
-            view::status_line_cursor_col(&terminal.active)
+            crate::lifecycle_ops::status_line_input_caret_col(&terminal.active)
                 .map(|col| (terminal_rows, col.min(vp_cols.saturating_sub(1))))
         } else {
             Some((
@@ -411,7 +412,8 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         palette: terminal.palette.clone(),
         search_active,
         search,
-        cursor,
+        cursor: input_caret.filter(|_| terminal.active.cursor_visible),
+        input_caret,
         cursor_style: terminal.cursor_style,
         screen_reverse: terminal.modes.screen_reverse,
         on_alt_screen: terminal.on_alt_screen,
@@ -976,7 +978,7 @@ mod tests {
         for next in *b"hr" {
             let mut terminal = crate::test_support::TestTerm::new_80x24().inner;
             let mut processor = TerminalProcessor::new();
-            let mut bytes = b"\x1b[?2026h\x1b[?2026sA\x1b[?2026l\x1b[?2026".to_vec();
+            let mut bytes = b"\x1b[?25l\x1b[?2026h\x1b[?2026sA\x1b[?2026l\x1b[?2026".to_vec();
             bytes.extend([next, b'B']);
             processor.process_bytes(&mut terminal, &bytes);
             let incoming = snapshot_terminal(&mut terminal);
@@ -985,6 +987,9 @@ mod tests {
             assert_eq!(scene.snapshot.rows[0].cells[0], "A");
             assert_eq!(scene.snapshot.rows[0].cells[1], " ");
             assert_eq!(incoming.rows[0].cells[1], "B");
+            assert_eq!(scene.snapshot.cursor, None);
+            assert_eq!(scene.snapshot.input_caret, Some((0, 1)));
+            assert_eq!(incoming.input_caret, Some((0, 2)));
         }
     }
     use crate::selection::SelectionMode;
@@ -1149,6 +1154,46 @@ mod tests {
         let snap = snapshot_terminal(&mut term.inner);
         assert_eq!(snap.cursor, Some((1, 1)));
         assert_eq!(snap.rows[1].cells[0], "X");
+    }
+
+    #[test]
+    fn hidden_cursor_keeps_the_live_caret_but_not_in_scrollback() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new(5, 3, 10, 16, 8);
+        term.process(b"a\r\nb\r\nc\r\n12345\x1b[?25l");
+        let hidden = snapshot_terminal(&mut term.inner);
+        assert_eq!(hidden.cursor, None);
+        assert_eq!(hidden.input_caret, Some((2, 4)));
+
+        term.inner.set_viewport_offset(1);
+        let scrolled = snapshot_terminal(&mut term.inner);
+        assert_eq!(scrolled.viewport_offset, 1);
+        assert_eq!(scrolled.cursor, None);
+        assert_eq!(scrolled.input_caret, None);
+
+        term.inner.set_viewport_offset(0);
+        term.process(b"\x1b[?25h");
+        let shown = snapshot_terminal(&mut term.inner);
+        assert_eq!(shown.cursor, hidden.input_caret);
+        assert_eq!(shown.input_caret, hidden.input_caret);
+    }
+
+    #[test]
+    fn hidden_status_cursor_keeps_the_status_input_caret() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"\x1b[2$~\x1b[1$}abc\x1b[?25l");
+        let hidden = snapshot_terminal(&mut term.inner);
+        assert_eq!(hidden.status_line_row, Some(3));
+        assert_eq!(hidden.cursor, None);
+        assert_eq!(hidden.input_caret, Some((3, 3)));
+
+        term.process(b"\x1b[?25h");
+        let shown = snapshot_terminal(&mut term.inner);
+        assert_eq!(shown.cursor, hidden.input_caret);
+        assert_eq!(shown.input_caret, hidden.input_caret);
     }
 
     #[test]

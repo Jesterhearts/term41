@@ -343,8 +343,8 @@ pub fn terminal_overlay(
     } else {
         Overlay {
             ime_anchor: snap
-                .cursor
-                .map(|cursor| crate::layout::cursor_cell_rect(snap, cursor, layout)),
+                .input_caret
+                .map(|caret| crate::layout::cursor_cell_rect(snap, caret, layout)),
             ..Overlay::default()
         }
     }
@@ -431,10 +431,10 @@ fn terminal_preedit(
     width: f32,
 ) -> Overlay {
     let mut overlay = Overlay::default();
-    let Some(cursor) = snap.cursor else {
+    let Some(caret) = snap.input_caret else {
         return overlay;
     };
-    let (cursor_x, y, cursor_width, h) = crate::layout::cursor_cell_rect(snap, cursor, layout);
+    let (cursor_x, y, cursor_width, h) = crate::layout::cursor_cell_rect(snap, caret, layout);
     let right = width.min(terminal_right(snap, layout));
     if right <= layout.gutter_px || layout.cell_w <= 0.0 {
         return overlay;
@@ -640,6 +640,15 @@ mod tests {
         assert_eq!(caret.0, 9.0 * layout.cell_w);
         assert_eq!((anchor.0, anchor.1), (caret.0, overlay.labels[1].y));
         assert_eq!(overlay.labels[1].cells.len(), 3);
+
+        let terminal_state = crate::PreeditState {
+            field: PreeditField::Terminal,
+            ..state
+        };
+        let idle = terminal_overlay(snap, &layout, width, None);
+        let wrong_field = terminal_overlay(snap, &layout, width, Some(&terminal_state));
+        assert_eq!(wrong_field.ime_anchor, idle.ime_anchor);
+        assert_eq!(wrong_field.labels.len(), idle.labels.len());
     }
 
     #[test]
@@ -762,12 +771,13 @@ mod tests {
     }
 
     #[test]
-    fn terminal_preedit_shifts_a_wide_grapheme_left_at_the_last_column() {
+    fn terminal_preedit_shifts_a_wide_grapheme_left_at_the_hidden_last_column_cursor() {
         let mut term = terminal41::test_support::TestTerm::new_80x24();
-        term.process(b"\x1b[1;80H");
+        term.process(b"\x1b[1;80H\x1b[?25l");
         let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = snapshots.read();
-        assert_eq!(snap.cursor, Some((0, 79)));
+        assert_eq!(snap.cursor, None);
+        assert_eq!(snap.input_caret, Some((0, 79)));
         let layout = FrameLayout {
             cell_w: 8.0,
             cell_h: 16.0,
