@@ -3235,6 +3235,46 @@ mod tests {
     }
 
     #[test]
+    fn iterm_ed2_clips_inline_images_at_the_scrollback_boundary() {
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+            "iZk9HQAAAABJRU5ErkJggg==",
+        );
+        for height in ["47px", "3"] {
+            let input =
+                format!("\x1b]1337;File=inline=1;width=23px;height={height}:{PNG}\x07\x1b[4;1H\n");
+            let mut term = TestTerm::new(10, 4, 1, 16, 8);
+            term.process(input.as_bytes());
+            let original = visible_images(&term).pop().unwrap();
+            assert_eq!(original.screen_row, -1);
+
+            term.process(b"\x1b[2J");
+            assert!(visible_images(&term).is_empty());
+            assert_eq!(term.scroll_viewport_up(1), 1);
+            let retained = visible_images(&term).pop().unwrap();
+            assert_eq!(retained.id, original.id);
+            assert_eq!(retained.screen_row, 0);
+            assert_eq!(retained.clip_bottom_row, Some(1));
+            assert_eq!(retained.display_width, original.display_width);
+            assert_eq!(retained.display_height, original.display_height);
+            assert_eq!(retained.cell_y_offset, original.cell_y_offset);
+            assert_eq!(retained.source_bounds(), original.source_bounds());
+            assert_eq!(retained.cell_fit.is_some(), height == "3");
+            assert_eq!(term.scroll_viewport_down(1), 1);
+
+            term.process(b"\x1b[3J");
+            assert!(visible_images(&term).is_empty());
+            assert!(term.active.images.is_empty());
+
+            let mut term = TestTerm::new(10, 4, 1, 16, 8);
+            term.process(input.as_bytes());
+            term.process(b"\x1b[H\x1b[2J\x1b[3J");
+            assert!(visible_images(&term).is_empty());
+            assert!(term.active.images.is_empty());
+        }
+    }
+
+    #[test]
     fn sixel_anchors_scroll_once_when_scrollback_is_full() {
         let show_images = |history| {
             let mut term = TestTerm::new(10, 3, history, 16, 8);

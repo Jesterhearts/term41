@@ -470,7 +470,14 @@ fn append_visible_physical_images<'a>(
             continue;
         };
         let rendered_row = rendered_base as i64 + row;
-        let clip_bottom = block_bottom.filter(|_| img.relative_to.is_none());
+        let clip_bottom = block_bottom
+            .filter(|_| img.relative_to.is_none())
+            .into_iter()
+            .chain(
+                img.iterm_clip_rows()
+                    .map(|rows| rendered_base + img.row + rows),
+            )
+            .min();
         if rendered_row >= viewport_bottom as i64
             || clip_bottom
                 .is_some_and(|bottom| bottom as i64 <= rendered_row.max(viewport_top as i64))

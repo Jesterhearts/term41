@@ -575,8 +575,19 @@ impl PlacedImage {
         let cell_height = if let Some(geometry) = &mut self.kitty_geometry {
             geometry.clipped_rows = geometry.clipped_rows.saturating_add(rows);
             geometry.cell_size.1
-        } else if let PlacedImageData::Iterm { cell_height, .. } = self.image {
-            cell_height
+        } else if let PlacedImageData::Iterm {
+            cell_height,
+            clip_rows,
+            ..
+        } = &mut self.image
+        {
+            if let Some(kept) = clip_rows {
+                *kept = kept.saturating_sub(rows as usize);
+                if *kept == 0 {
+                    return false;
+                }
+            }
+            *cell_height
         } else if let Some(geometry) = self.sixel_geometry {
             geometry.cell_height
         } else {
@@ -617,6 +628,7 @@ impl PlacedImage {
             image,
             cell_height,
             clipped_top_px,
+            ..
         } = &mut self.image
         {
             *cell_height = cell_size.1;
@@ -729,9 +741,17 @@ impl PlacedImage {
         &self,
         cell_height: u32,
     ) -> usize {
-        (u64::from(self.cell_y_offset) + u64::from(self.display_height))
+        let rows = (u64::from(self.cell_y_offset) + u64::from(self.display_height))
             .div_ceil(u64::from(cell_height))
-            .max(1) as usize
+            .max(1) as usize;
+        rows.min(self.iterm_clip_rows().unwrap_or(usize::MAX))
+    }
+
+    pub(crate) fn iterm_clip_rows(&self) -> Option<usize> {
+        match self.image {
+            PlacedImageData::Iterm { clip_rows, .. } => clip_rows,
+            _ => None,
+        }
     }
 }
 
@@ -742,6 +762,7 @@ pub enum PlacedImageData {
         image: Arc<InlineImage>,
         cell_height: u32,
         clipped_top_px: u32,
+        clip_rows: Option<usize>,
     },
     Kitty {
         /// Store identity prevents a stale placement from binding to a reused
@@ -1138,6 +1159,7 @@ pub(super) fn retain_iterm_replacement(
         image,
         cell_height,
         clipped_top_px: 0,
+        clip_rows: None,
     })
 }
 
@@ -1370,19 +1392,22 @@ pub(super) fn clear_anchored_cells(
     });
 }
 
-pub(super) fn clip_sixels_above_viewport(
+pub(super) fn clip_inline_images_above_viewport(
     images: &mut BTreeMap<u64, PlacedImage>,
     top_row: usize,
     cols: usize,
 ) {
     for image in images.values_mut() {
-        if image.row < top_row
-            && (image.col as usize) < cols
-            && let Some(geometry) = image.sixel_geometry
-        {
-            let pixels = (top_row - image.row) as u64 * u64::from(geometry.cell_height);
+        if image.row >= top_row || image.col as usize >= cols {
+            continue;
+        }
+        let rows = top_row - image.row;
+        if let Some(geometry) = image.sixel_geometry {
+            let pixels = rows as u64 * u64::from(geometry.cell_height);
             let height = pixels.saturating_sub(u64::from(image.cell_y_offset));
             image.display_height = u64::from(image.display_height).min(height) as u32;
+        } else if let PlacedImageData::Iterm { clip_rows, .. } = &mut image.image {
+            *clip_rows = Some(clip_rows.map_or(rows, |kept| kept.min(rows)));
         }
     }
 }

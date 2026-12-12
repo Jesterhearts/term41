@@ -5,7 +5,7 @@ use crate::Row;
 use crate::Viewport;
 use crate::image::PlacedImage;
 use crate::image::clear_anchored_cells;
-use crate::image::clip_sixels_above_viewport;
+use crate::image::clip_inline_images_above_viewport;
 use crate::image::shift_anchored_cells_left;
 use crate::image::shift_anchored_cells_right;
 use crate::screen::grid::Cursor;
@@ -123,7 +123,7 @@ pub(crate) fn erase_in_display(
                 reset_row_after_full_clear(&mut grid.rows[r]);
             }
             clear_anchored_cells(images, first_visible, visible_end, 0, cols);
-            clip_sixels_above_viewport(images, first_visible, cols);
+            clip_inline_images_above_viewport(images, first_visible, cols);
         }
         3 => {
             sized::erase_split_at(grid, first_visible);
