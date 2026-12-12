@@ -583,6 +583,8 @@ mod tests {
     #[cfg(unix)]
     use super::super::test_support::capture_pty_input;
     #[cfg(unix)]
+    use super::super::test_support::press_test_key;
+    #[cfg(unix)]
     use super::super::test_support::reserve_remaining_input;
     use super::*;
 
@@ -792,25 +794,9 @@ mod tests {
         let physical = PhysicalKey::Code(KeyCode::Backspace);
         for mods in [ModifiersState::CONTROL, ModifiersState::empty()] {
             handle_modifiers_changed(&mut host, mods);
-            handle_key_press(
-                &mut host,
-                key.clone(),
-                KeyLocation::Standard,
-                physical,
-                false,
-                key.clone(),
-                None,
-            );
+            press_test_key(&mut host, key.clone(), KeyCode::Backspace, false);
             handle_modifiers_changed(&mut host, ModifiersState::empty());
-            handle_key_press(
-                &mut host,
-                key.clone(),
-                KeyLocation::Standard,
-                physical,
-                true,
-                key.clone(),
-                None,
-            );
+            press_test_key(&mut host, key.clone(), KeyCode::Backspace, true);
             handle_key_release(&mut host, physical);
         }
         let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
@@ -841,22 +827,16 @@ mod tests {
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
 
-        let press = |host: &mut WindowHost, key: Key, physical| {
-            handle_key_press(
-                host,
-                key.clone(),
-                KeyLocation::Standard,
-                physical,
-                false,
-                key,
-                None,
-            );
-        };
         let held = PhysicalKey::Code(KeyCode::KeyA);
-        press(&mut host, Key::Character("a".into()), held);
+        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
         handle_modifiers_changed(&mut host, ModifiersState::SHIFT);
         let page_up = PhysicalKey::Code(KeyCode::PageUp);
-        press(&mut host, Key::Named(NamedKey::PageUp), page_up);
+        press_test_key(
+            &mut host,
+            Key::Named(NamedKey::PageUp),
+            KeyCode::PageUp,
+            false,
+        );
         handle_key_release(&mut host, page_up);
         handle_modifiers_changed(&mut host, ModifiersState::empty());
         let viewport_offset = |host: &WindowHost| {
@@ -1040,17 +1020,8 @@ mod tests {
         let timeout = Duration::from_secs(5);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        let key = Key::Character("a".into());
         let physical = PhysicalKey::Code(KeyCode::KeyA);
-        handle_key_press(
-            &mut host,
-            key.clone(),
-            KeyLocation::Standard,
-            physical,
-            false,
-            key.clone(),
-            None,
-        );
+        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
         let mut detached = host.take_input_endpoint(tab).unwrap();
         handle_key_release(&mut host, physical);
         assert_eq!(
@@ -1095,18 +1066,7 @@ mod tests {
         let timeout = Duration::from_secs(5);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        let press = |host: &mut WindowHost, key: Key, code| {
-            handle_key_press(
-                host,
-                key.clone(),
-                KeyLocation::Standard,
-                PhysicalKey::Code(code),
-                false,
-                key,
-                None,
-            );
-        };
-        press(&mut host, Key::Character("a".into()), KeyCode::KeyA);
+        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
         handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
         {
             let mut state = host.render.input_state.lock();
@@ -1130,7 +1090,12 @@ mod tests {
                 });
             }
         }
-        press(&mut host, Key::Named(NamedKey::Enter), KeyCode::Enter);
+        press_test_key(
+            &mut host,
+            Key::Named(NamedKey::Enter),
+            KeyCode::Enter,
+            false,
+        );
         handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
         handle_modifiers_changed(&mut host, ModifiersState::empty());
         handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA));
@@ -1141,7 +1106,12 @@ mod tests {
             false,
         );
         assert!(host.render.input_state.lock().preedit.is_none());
-        press(&mut host, Key::Named(NamedKey::Escape), KeyCode::Escape);
+        press_test_key(
+            &mut host,
+            Key::Named(NamedKey::Escape),
+            KeyCode::Escape,
+            false,
+        );
         {
             let state = host.render.input_state.lock();
             assert!(state.tab_context_menu.is_none() && state.gutter_popup.is_none());
@@ -1172,18 +1142,9 @@ mod tests {
             let timeout = Duration::from_secs(5);
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
-            let key = Key::Character("a".into());
             let physical = PhysicalKey::Code(KeyCode::KeyA);
             let press = |host: &mut WindowHost, repeat| {
-                handle_key_press(
-                    host,
-                    key.clone(),
-                    KeyLocation::Standard,
-                    physical,
-                    repeat,
-                    key.clone(),
-                    None,
-                );
+                press_test_key(host, Key::Character("a".into()), KeyCode::KeyA, repeat);
             };
             press(&mut host, false);
             host.input
@@ -1201,17 +1162,8 @@ mod tests {
             );
             let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
             let reservations = reserve_remaining_input(writer);
-            let rejected_key = Key::Character("b".into());
             let rejected_physical = PhysicalKey::Code(KeyCode::KeyB);
-            handle_key_press(
-                &mut host,
-                rejected_key.clone(),
-                KeyLocation::Standard,
-                rejected_physical,
-                false,
-                rejected_key.clone(),
-                None,
-            );
+            press_test_key(&mut host, Key::Character("b".into()), KeyCode::KeyB, false);
             assert!(
                 !host
                     .keyboard
@@ -1257,22 +1209,10 @@ mod tests {
         let timeout = Duration::from_secs(5);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        let key = Key::Character("a".into());
-        let press = |host: &mut WindowHost, repeat| {
-            handle_key_press(
-                host,
-                key.clone(),
-                KeyLocation::Standard,
-                PhysicalKey::Code(KeyCode::KeyA),
-                repeat,
-                key.clone(),
-                None,
-            );
-        };
-        press(&mut host, false);
+        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
         assert_eq!(read_pty_until(&mut reader, b"a", timeout), b"a");
         assert!(run_local_action(&mut host, Action::OpenSearch, tab));
-        press(&mut host, true);
+        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, true);
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
         assert!(endpoint.terminal.lock().search.query.is_empty());
         assert_eq!(
@@ -1296,18 +1236,8 @@ mod tests {
         let timeout = Duration::from_secs(5);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        let key = Key::Named(NamedKey::Enter);
-        let physical = PhysicalKey::Code(KeyCode::Enter);
         let press = |host: &mut WindowHost, repeat| {
-            handle_key_press(
-                host,
-                key.clone(),
-                KeyLocation::Standard,
-                physical,
-                repeat,
-                key.clone(),
-                None,
-            );
+            press_test_key(host, Key::Named(NamedKey::Enter), KeyCode::Enter, repeat);
         };
         press(&mut host, false);
         assert_eq!(read_pty_until(&mut reader, b"\r\n", timeout), b"\r\n");

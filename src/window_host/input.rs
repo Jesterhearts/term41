@@ -954,9 +954,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::super::test_support::hooked_bash_pty;
     #[cfg(unix)]
-    use super::super::test_support::paste_test_key;
-    #[cfg(unix)]
     use super::super::test_support::press_ctrl_c;
+    #[cfg(unix)]
+    use super::super::test_support::press_test_key;
     #[cfg(target_os = "linux")]
     use super::super::test_support::quote_shell_path;
     use super::*;
@@ -1182,7 +1182,7 @@ mod tests {
         host.render.input_state.lock().command_editor_config.enabled = true;
 
         handle_ime_commit(&mut host, "echo submitted");
-        paste_test_key(
+        press_test_key(
             &mut host,
             Key::Named(NamedKey::Enter),
             KeyCode::Enter,
@@ -1207,7 +1207,7 @@ mod tests {
               \x1b]133;A\x07$ \x1b]133;B;term41=ime-test\x07",
         );
         apply_terminal_effects(&mut host, tab, effects);
-        paste_test_key(
+        press_test_key(
             &mut host,
             Key::Named(NamedKey::ArrowUp),
             KeyCode::ArrowUp,
@@ -1719,14 +1719,14 @@ mod tests {
             } else {
                 handle_ime_commit(&mut host, draft);
             }
-            paste_test_key(
+            press_test_key(
                 &mut host,
                 Key::Named(NamedKey::ArrowUp),
                 KeyCode::ArrowUp,
                 false,
             );
             if deferred {
-                paste_test_key(
+                press_test_key(
                     &mut host,
                     Key::Named(NamedKey::Enter),
                     KeyCode::Enter,
@@ -1761,7 +1761,7 @@ mod tests {
                 );
             }
             handle_ime_commit(&mut host, " appended");
-            paste_test_key(
+            press_test_key(
                 &mut host,
                 Key::Named(NamedKey::Enter),
                 KeyCode::Enter,
@@ -1824,7 +1824,7 @@ mod tests {
                 state.command_editor_config.deep_history_integration = false;
             }
 
-            paste_test_key(
+            press_test_key(
                 &mut host,
                 Key::Named(NamedKey::ArrowUp),
                 KeyCode::ArrowUp,
@@ -1860,7 +1860,7 @@ mod tests {
         host.input.active_tab = Some(tab);
         host.render.input_state.lock().command_editor_config.enabled = true;
         let press = |host: &mut WindowHost, key, code| {
-            paste_test_key(host, Key::Named(key), code, false);
+            press_test_key(host, Key::Named(key), code, false);
             handle_key_release(host, PhysicalKey::Code(code));
         };
         handle_ime_commit(&mut host, "draft");
@@ -1920,7 +1920,7 @@ mod tests {
             host.input.active_tab = Some(tab);
             host.render.input_state.lock().command_editor_config.enabled = true;
             let press = |host: &mut WindowHost, key, code| {
-                paste_test_key(host, Key::Named(key), code, false);
+                press_test_key(host, Key::Named(key), code, false);
                 handle_key_release(host, PhysicalKey::Code(code));
             };
             let cursor = |host: &WindowHost| {
@@ -2011,7 +2011,7 @@ mod tests {
         host.input.active_tab = Some(tab);
         host.render.input_state.lock().command_editor_config.enabled = true;
         let press = |host: &mut WindowHost, key, code| {
-            paste_test_key(host, Key::Named(key), code, false);
+            press_test_key(host, Key::Named(key), code, false);
             handle_key_release(host, PhysicalKey::Code(code));
         };
         let up = |host: &mut WindowHost| press(host, NamedKey::ArrowUp, KeyCode::ArrowUp);
@@ -2194,7 +2194,7 @@ mod tests {
             host.input.active_tab = Some(tab);
             host.render.input_state.lock().command_editor_config.enabled = true;
             let press = |host: &mut WindowHost, key: NamedKey, code| {
-                paste_test_key(host, Key::Named(key), code, false);
+                press_test_key(host, Key::Named(key), code, false);
                 handle_key_release(host, PhysicalKey::Code(code));
             };
 
@@ -2311,7 +2311,7 @@ mod tests {
             );
             let echoed = read_pty_until(&mut reader, b"\x1b[27m", timeout);
             assert!(echoed.ends_with(b"\x1b[27m"), "{echoed:?}");
-            paste_test_key(
+            press_test_key(
                 &mut host,
                 Key::Named(NamedKey::Escape),
                 KeyCode::Escape,
@@ -2382,15 +2382,7 @@ mod tests {
             state.command_editor_config.vim_mode = true;
         }
         let press = |host: &mut WindowHost, key: Key, code| {
-            handle_key_press(
-                host,
-                key.clone(),
-                KeyLocation::Standard,
-                PhysicalKey::Code(code),
-                false,
-                key,
-                None,
-            );
+            press_test_key(host, key, code, false);
         };
         press(&mut host, Key::Character("i".into()), KeyCode::KeyI);
         handle_ime_commit(&mut host, "caf\u{e9}");
@@ -2454,15 +2446,7 @@ mod tests {
         toggle_command_editor(&mut host);
 
         let press = |host: &mut WindowHost, key: NamedKey, code| {
-            handle_key_press(
-                host,
-                Key::Named(key),
-                KeyLocation::Standard,
-                PhysicalKey::Code(code),
-                false,
-                Key::Named(key),
-                None,
-            );
+            press_test_key(host, Key::Named(key), code, false);
         };
         for id in [background, active] {
             activate_input_tab(&mut host, Some(id));
@@ -2609,7 +2593,7 @@ mod tests {
             command: &str,
         ) {
             handle_ime_commit(&mut self.host, command);
-            paste_test_key(
+            press_test_key(
                 &mut self.host,
                 Key::Named(NamedKey::Enter),
                 KeyCode::Enter,
@@ -2641,7 +2625,7 @@ mod tests {
         }
 
         fn recall_previous(&mut self) {
-            paste_test_key(
+            press_test_key(
                 &mut self.host,
                 Key::Named(NamedKey::ArrowUp),
                 KeyCode::ArrowUp,
@@ -3119,29 +3103,13 @@ mod tests {
             } else {
                 KeyCode::ArrowLeft
             };
-            handle_key_press(
-                &mut host,
-                Key::Named(key),
-                KeyLocation::Standard,
-                PhysicalKey::Code(physical),
-                false,
-                Key::Named(key),
-                None,
-            );
+            press_test_key(&mut host, Key::Named(key), physical, false);
         }
         assert!(host.render.input_state.lock().gutter_popup.is_none());
         assert_eq!(draft(&mut host), expected);
 
         host.keyboard.modifiers = ModifiersState::CONTROL;
-        handle_key_press(
-            &mut host,
-            Key::Character("k".into()),
-            KeyLocation::Standard,
-            PhysicalKey::Code(KeyCode::KeyK),
-            false,
-            Key::Character("k".into()),
-            None,
-        );
+        press_test_key(&mut host, Key::Character("k".into()), KeyCode::KeyK, false);
         assert!(search_active(
             &host.input.endpoints[&id].terminal.lock().search
         ));
@@ -3497,14 +3465,11 @@ mod tests {
         assert!(actions.try_recv().is_err());
         assert!(host.keyboard.forwarded_keys.is_empty());
         host.keyboard.modifiers = ModifiersState::empty();
-        handle_key_press(
+        press_test_key(
             &mut host,
             Key::Named(NamedKey::Enter),
-            KeyLocation::Standard,
-            PhysicalKey::Code(KeyCode::Enter),
+            KeyCode::Enter,
             false,
-            Key::Named(NamedKey::Enter),
-            None,
         );
         for repeat in [false, true, true] {
             handle_key_press(
@@ -3752,18 +3717,9 @@ mod tests {
         super::super::set_command_palette_query(&mut palette, "Toggle output recording".into());
         host.render.input_state.lock().command_palette = Some(palette);
 
-        let key = Key::Named(NamedKey::Enter);
         let physical = PhysicalKey::Code(KeyCode::Enter);
         let press = |host: &mut WindowHost, repeat| {
-            handle_key_press(
-                host,
-                key.clone(),
-                KeyLocation::Standard,
-                physical,
-                repeat,
-                key.clone(),
-                None,
-            );
+            press_test_key(host, Key::Named(NamedKey::Enter), KeyCode::Enter, repeat);
         };
         let size = host.metrics.window_size;
         host.metrics.window_size.1 = 40;

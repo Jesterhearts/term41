@@ -104,8 +104,11 @@ pub(super) fn drain_history_writer(host: &WindowHost) {
         .drain_and_join_for_test();
 }
 
+/// Send a press or repeat with the same logical and unmodified key and no
+/// separate text. This fixture uses the standard location except for numpad
+/// Enter.
 #[cfg(unix)]
-pub(super) fn paste_test_key(
+pub(super) fn press_test_key(
     host: &mut WindowHost,
     key: Key,
     code: KeyCode,

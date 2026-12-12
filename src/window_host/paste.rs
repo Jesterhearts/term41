@@ -835,9 +835,9 @@ mod tests {
     #[cfg(unix)]
     use super::super::test_support::capture_pty_input;
     #[cfg(unix)]
-    use super::super::test_support::paste_test_key;
-    #[cfg(unix)]
     use super::super::test_support::press_ctrl_c;
+    #[cfg(unix)]
+    use super::super::test_support::press_test_key;
     #[cfg(unix)]
     use super::super::test_support::write_pty_marker;
     use super::*;
@@ -926,14 +926,11 @@ mod tests {
                 ClipboardKind::Clipboard,
                 LocalPasteDestination::Terminal,
             );
-            handle_key_press(
+            press_test_key(
                 &mut host,
                 Key::Named(NamedKey::Enter),
-                KeyLocation::Standard,
-                PhysicalKey::Code(KeyCode::Enter),
+                KeyCode::Enter,
                 false,
-                Key::Named(NamedKey::Enter),
-                None,
             );
             if expire {
                 expire_local_pastes(&mut host, Instant::now() + LOCAL_PASTE_TIMEOUT);
@@ -946,31 +943,19 @@ mod tests {
                     break;
                 }
             }
-            let enter = Key::Named(NamedKey::Enter);
             let physical = PhysicalKey::Code(KeyCode::Enter);
             if expected == b"|" {
-                handle_key_press(
-                    &mut host,
-                    enter.clone(),
-                    KeyLocation::Standard,
-                    physical,
-                    true,
-                    enter.clone(),
-                    None,
-                );
+                press_test_key(&mut host, Key::Named(NamedKey::Enter), KeyCode::Enter, true);
             }
             handle_key_release(&mut host, physical);
             let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
             assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
         }
-        handle_key_press(
+        press_test_key(
             &mut host,
             Key::Named(NamedKey::Enter),
-            KeyLocation::Standard,
-            PhysicalKey::Code(KeyCode::Enter),
+            KeyCode::Enter,
             false,
-            Key::Named(NamedKey::Enter),
-            None,
         );
         assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"\r");
     }
@@ -1003,7 +988,7 @@ mod tests {
             ("one\r\ntwo\n", None, b"one\r\ntwo\nx|"),
         ] {
             let start = begin_raw_paste_test(&mut host, tab, text);
-            paste_test_key(&mut host, Key::Character("x".into()), KeyCode::KeyX, false);
+            press_test_key(&mut host, Key::Character("x".into()), KeyCode::KeyX, false);
             handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyX));
             dispatch_raw_paste_reply(&mut host, &replies, timeout);
             assert!(raw_paste_pending(&host.input, tab, start));
@@ -1021,7 +1006,7 @@ mod tests {
                     .feature()
                     .contains(&text.escape_debug().to_string().replace("\\n", "\\n\n"))
             );
-            paste_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
+            press_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
             handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyY));
             host.input
                 .endpoints
@@ -1038,7 +1023,7 @@ mod tests {
                 } else {
                     KeyCode::Escape
                 };
-                paste_test_key(&mut host, Key::Named(decision), code, false);
+                press_test_key(&mut host, Key::Named(decision), code, false);
                 handle_key_release(&mut host, PhysicalKey::Code(code));
             } else {
                 let state = host.render.input_state.lock();
@@ -1046,7 +1031,7 @@ mod tests {
                     super::super::interaction::consent_geometry(&state, host.metrics.window_size);
                 modal.acknowledge_if_readable(geometry, Instant::now() - timeout);
                 drop(state);
-                paste_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
+                press_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
                 handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyY));
             }
             assert!(host.modals.permission_modal.is_none());
@@ -1144,13 +1129,13 @@ mod tests {
         let (page, pages) = present(&host, now);
         assert!(pages > 2);
         assert_eq!(page, 1);
-        paste_test_key(
+        press_test_key(
             &mut host,
             Key::Named(NamedKey::PageDown),
             KeyCode::PageDown,
             true,
         );
-        paste_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
+        press_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
         assert!(host.modals.permission_modal.is_some());
         assert_eq!(present(&host, now).0, 1);
 
@@ -1187,7 +1172,7 @@ mod tests {
             expire_local_pastes(&mut host, now),
             Some(now + RAW_PASTE_REVIEW_IDLE)
         );
-        paste_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
+        press_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
         assert!(host.modals.permission_modal.is_none());
         assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
         assert_eq!(read(&mut reader, b"|"), text.as_bytes());
@@ -1215,7 +1200,7 @@ mod tests {
         };
         for scenario in 0..5 {
             let requested_at = begin_raw_paste_test(&mut host, tab, "one\ntwo");
-            paste_test_key(
+            press_test_key(
                 &mut host,
                 Key::Named(NamedKey::Enter),
                 KeyCode::Enter,
@@ -1348,20 +1333,20 @@ mod tests {
                 let (id, message) = reply.take().unwrap();
                 host.handle_tab_message(id, message);
             }
-            paste_test_key(
+            press_test_key(
                 &mut host,
                 Key::Named(NamedKey::Enter),
                 KeyCode::Enter,
                 false,
             );
-            paste_test_key(&mut host, Key::Named(NamedKey::Enter), KeyCode::Enter, true);
+            press_test_key(&mut host, Key::Named(NamedKey::Enter), KeyCode::Enter, true);
             handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
             if let Some((id, message)) = reply {
                 host.handle_tab_message(id, message);
             }
             let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
             assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"first|");
-            paste_test_key(
+            press_test_key(
                 &mut host,
                 Key::Named(NamedKey::Enter),
                 KeyCode::Enter,
@@ -1408,11 +1393,11 @@ mod tests {
             }
         };
         let enter = |host: &mut WindowHost| {
-            paste_test_key(host, Key::Named(NamedKey::Enter), KeyCode::Enter, false);
+            press_test_key(host, Key::Named(NamedKey::Enter), KeyCode::Enter, false);
             handle_key_release(host, PhysicalKey::Code(KeyCode::Enter));
         };
         reject(&mut host);
-        paste_test_key(
+        press_test_key(
             &mut host,
             Key::Named(NamedKey::Enter),
             KeyCode::NumpadEnter,
@@ -1430,7 +1415,7 @@ mod tests {
                 .contains("submission canceled")
         );
         enter(&mut host);
-        paste_test_key(
+        press_test_key(
             &mut host,
             Key::Character("|".into()),
             KeyCode::Backslash,
@@ -1439,7 +1424,7 @@ mod tests {
         assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"\r|");
 
         reject(&mut host);
-        paste_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
+        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
         enter(&mut host);
         assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"a\r");
 
@@ -1449,7 +1434,7 @@ mod tests {
             ClipboardKind::Clipboard,
             LocalPasteDestination::Terminal,
         );
-        paste_test_key(&mut host, Key::Character("x".into()), KeyCode::KeyX, false);
+        press_test_key(&mut host, Key::Character("x".into()), KeyCode::KeyX, false);
         loop {
             if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
                 replies.recv_timeout(timeout).unwrap()
@@ -1459,7 +1444,7 @@ mod tests {
             }
         }
         enter(&mut host);
-        paste_test_key(
+        press_test_key(
             &mut host,
             Key::Character("|".into()),
             KeyCode::Backslash,
@@ -1583,11 +1568,11 @@ mod tests {
             host.render.input_state.lock().command_editor_config.enabled = true;
 
             let quote = |host: &mut WindowHost| {
-                paste_test_key(host, Key::Character("'".into()), KeyCode::Quote, false);
+                press_test_key(host, Key::Character("'".into()), KeyCode::Quote, false);
                 handle_key_release(host, PhysicalKey::Code(KeyCode::Quote));
             };
             let enter = |host: &mut WindowHost| {
-                paste_test_key(host, Key::Named(NamedKey::Enter), KeyCode::Enter, false);
+                press_test_key(host, Key::Named(NamedKey::Enter), KeyCode::Enter, false);
                 handle_key_release(host, PhysicalKey::Code(KeyCode::Enter));
             };
             quote(&mut host);
@@ -1653,16 +1638,12 @@ mod tests {
             };
             paste(&mut host, clipboard);
             handle_ime_commit(&mut host, "discarded");
-            let enter = Key::Named(NamedKey::Enter);
             let enter_physical = PhysicalKey::Code(KeyCode::Enter);
-            handle_key_press(
+            press_test_key(
                 &mut host,
-                enter.clone(),
-                KeyLocation::Standard,
-                enter_physical,
+                Key::Named(NamedKey::Enter),
+                KeyCode::Enter,
                 false,
-                enter,
-                None,
             );
             press_ctrl_c(&mut host);
             assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
@@ -1731,7 +1712,7 @@ mod tests {
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
             let key = |host: &mut WindowHost, text: &str, code, repeat| {
-                paste_test_key(host, Key::Character(text.into()), code, repeat);
+                press_test_key(host, Key::Character(text.into()), code, repeat);
             };
             if kitty {
                 {
@@ -2155,7 +2136,7 @@ mod tests {
             ));
             if replay {
                 handle_ime_commit(&mut host, "dependent edit");
-                paste_test_key(
+                press_test_key(
                     &mut host,
                     Key::Named(NamedKey::Enter),
                     KeyCode::Enter,
@@ -2313,14 +2294,11 @@ mod tests {
         let mut palette = super::super::command_palette_view();
         super::super::set_command_palette_query(&mut palette, "Paste".into());
         host.render.input_state.lock().command_palette = Some(palette);
-        handle_key_press(
+        press_test_key(
             &mut host,
             Key::Named(NamedKey::Enter),
-            KeyLocation::Standard,
-            PhysicalKey::Code(KeyCode::Enter),
+            KeyCode::Enter,
             false,
-            Key::Named(NamedKey::Enter),
-            None,
         );
         assert_eq!(
             route_local_input(
