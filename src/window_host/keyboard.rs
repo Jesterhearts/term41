@@ -1082,14 +1082,36 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn context_menus_swallow_new_keys_but_preserve_owed_releases() {
+    fn tab_context_menu_blocks_input_and_preserves_owed_releases() {
+        check_context_menu_input(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gutter_popup_blocks_input_and_preserves_owed_releases() {
+        check_context_menu_input(false);
+    }
+
+    #[cfg(unix)]
+    fn check_context_menu_input(tab_menu: bool) {
+        use winit::event::Ime;
+        use winit::event::WindowEvent;
+
         use super::super::tests::headless_host;
         use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
-        term.process(b"\x1b[>11u");
+        let config = config41::Config {
+            feature_permissions: config41::FeaturePermissions {
+                udks: config41::ProgramAllowlist::AllowAll,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        term.apply_settings((&config).into());
+        term.process(b"\x1b[>11u\x1b[1;2+r\x1b[4;2+r");
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
         host.input.endpoints.insert(tab, endpoint);
@@ -1105,45 +1127,54 @@ mod tests {
                 None,
             );
         };
-        let held = Key::Character("a".into());
-        for tab_menu in [true, false] {
-            press(&mut host, held.clone(), KeyCode::KeyA);
-            {
-                let mut state = host.render.input_state.lock();
-                if tab_menu {
-                    state.tab_context_menu = Some(renderer41::TabContextMenu {
-                        tab_id: tab,
-                        x: 0.0,
-                        hovered_item: None,
-                    });
-                } else {
-                    state.gutter_popup = Some(crate::renderer::GutterPopup {
-                        tab_id: tab,
-                        prompt: terminal41::prompt::PromptRef {
-                            rendered_row: 0,
-                            active_abs_row: Some(0),
-                        },
-                        anchor_x: 0.0,
-                        anchor_y: 0.0,
-                        duration_text: None,
-                        hovered_item: None,
-                    });
-                }
+        press(&mut host, Key::Character("a".into()), KeyCode::KeyA);
+        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+        {
+            let mut state = host.render.input_state.lock();
+            if tab_menu {
+                state.tab_context_menu = Some(renderer41::TabContextMenu {
+                    tab_id: tab,
+                    x: 0.0,
+                    hovered_item: None,
+                });
+            } else {
+                state.gutter_popup = Some(crate::renderer::GutterPopup {
+                    tab_id: tab,
+                    prompt: terminal41::prompt::PromptRef {
+                        rendered_row: 0,
+                        active_abs_row: Some(0),
+                    },
+                    anchor_x: 0.0,
+                    anchor_y: 0.0,
+                    duration_text: None,
+                    hovered_item: None,
+                });
             }
-            let enter = Key::Named(NamedKey::Enter);
-            press(&mut host, enter.clone(), KeyCode::Enter);
-            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
-            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA));
-            press(&mut host, Key::Named(NamedKey::Escape), KeyCode::Escape);
+        }
+        press(&mut host, Key::Named(NamedKey::Enter), KeyCode::Enter);
+        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
+        handle_modifiers_changed(&mut host, ModifiersState::empty());
+        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA));
+        handle_modifiers_changed(&mut host, ModifiersState::SHIFT);
+        host.handle_window_event(WindowEvent::Ime(Ime::Commit("blocked".into())), false);
+        host.handle_window_event(
+            WindowEvent::Ime(Ime::Preedit("composing".into(), Some((0, 9)))),
+            false,
+        );
+        assert!(host.render.input_state.lock().preedit.is_none());
+        press(&mut host, Key::Named(NamedKey::Escape), KeyCode::Escape);
+        {
             let state = host.render.input_state.lock();
             assert!(state.tab_context_menu.is_none() && state.gutter_popup.is_none());
-            drop(state);
-            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-            assert_eq!(
-                capture_pty_input(writer, &mut reader, timeout),
-                b"\x1b[97;1:1u\x1b[97;1:3u|"
-            );
         }
+        handle_modifiers_changed(&mut host, ModifiersState::empty());
+        host.handle_window_event(WindowEvent::Ime(Ime::Commit("stale".into())), false);
+        host.handle_window_event(WindowEvent::Ime(Ime::Commit("allowed".into())), false);
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, timeout),
+            b"\x1b[97;1:1u\x1b_:0041\x1b\\\x1b_:0040\x1b\\\x1b[97;1:3uallowed|"
+        );
     }
 
     #[cfg(unix)]

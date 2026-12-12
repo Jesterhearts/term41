@@ -742,11 +742,35 @@ pub(crate) enum ModalInput {
     Recording,
 }
 
-pub(crate) fn modal_input_owner(host: &WindowHost) -> Option<ModalInput> {
-    host.render.input_state.lock().active_modal().or(host
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum InputOverlay {
+    Modal(ModalInput),
+    TabMenu,
+    GutterMenu,
+}
+
+pub(super) fn input_overlay(host: &WindowHost) -> Option<InputOverlay> {
+    let state = host.render.input_state.lock();
+    let modal = state.active_modal().or(host
         .modals
         .history_deletion_opening
-        .then_some(ModalInput::HistoryDeletion))
+        .then_some(ModalInput::HistoryDeletion));
+    if let Some(modal) = modal {
+        Some(InputOverlay::Modal(modal))
+    } else if state.tab_context_menu.is_some() {
+        Some(InputOverlay::TabMenu)
+    } else if state.gutter_popup.is_some() {
+        Some(InputOverlay::GutterMenu)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn modal_input_owner(host: &WindowHost) -> Option<ModalInput> {
+    match input_overlay(host) {
+        Some(InputOverlay::Modal(modal)) => Some(modal),
+        _ => None,
+    }
 }
 
 pub(crate) fn permission_key_decision(

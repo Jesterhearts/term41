@@ -24,6 +24,7 @@ use self::editor::handle_command_editor_input;
 use super::CommandPaletteInvocation;
 use super::ForwardedKeyEncoding;
 use super::InputEndpoint;
+use super::InputOverlay;
 use super::InputRuntime;
 use super::KeyboardRuntime;
 use super::PermissionDecision;
@@ -48,6 +49,7 @@ use super::dismiss_recording_popup;
 use super::enqueue_persistent_command_history;
 use super::history_actions::HistoryDeletionScroll;
 use super::history_deletion_is_open;
+use super::input_overlay;
 use super::keybindings;
 use super::keyboard::forward_key_press;
 use super::keyboard::forward_recorded_repeat;
@@ -652,22 +654,15 @@ pub(super) fn handle_key_press(
     } else {
         None
     };
-    let modal = super::modal_input_owner(host);
-    if modal.is_none() {
-        let (tab_menu, gutter_menu) = {
-            let state = host.render.input_state.lock();
-            (
-                state.tab_context_menu.is_some(),
-                state.gutter_popup.is_some(),
-            )
-        };
-        if tab_menu || gutter_menu {
+    let modal = match input_overlay(host) {
+        Some(InputOverlay::Modal(modal)) => Some(modal),
+        Some(menu @ (InputOverlay::TabMenu | InputOverlay::GutterMenu)) => {
             if fresh_non_modifier {
                 note_input_after_paste(host);
             }
             host.keyboard.local_keys.remove(&physical);
             if !repeat && key == Key::Named(NamedKey::Escape) {
-                if tab_menu {
+                if menu == InputOverlay::TabMenu {
                     super::update_tab_context_menu(&host.render, None);
                 } else {
                     super::close_gutter_popup(&host.render, &mut host.input);
@@ -681,7 +676,8 @@ pub(super) fn handle_key_press(
             }
             return;
         }
-    }
+        None => None,
+    };
     let find_tab = host.input.active_tab.filter(|id| {
         modal.is_none()
             && host
@@ -1029,7 +1025,11 @@ pub(super) fn route_local_input(
 ) -> Option<TabId> {
     use super::ModalInput;
     let modifiers = source.modifiers(&host.keyboard);
-    let owner = super::modal_input_owner(host);
+    let owner = match input_overlay(host) {
+        Some(InputOverlay::Modal(modal)) => Some(modal),
+        Some(InputOverlay::TabMenu | InputOverlay::GutterMenu) => return None,
+        None => None,
+    };
     if source != InputSource::Ime
         && host.keyboard.ime_preedit_active
         && host.keyboard.ime_owner == Some(active_ime_owner(host))
@@ -1075,12 +1075,6 @@ pub(super) fn route_local_input(
             _ => {}
         }
         return None;
-    }
-    {
-        let state = host.render.input_state.lock();
-        if state.tab_context_menu.is_some() || state.gutter_popup.is_some() {
-            return None;
-        }
     }
     let tab_id = host.input.active_tab?;
 
@@ -1130,6 +1124,13 @@ pub(super) fn route_local_input(
 pub(crate) fn active_ime_owner(host: &WindowHost) -> super::ImeOwner {
     use super::ImeOwner;
     use super::LocalKeyOwner;
+    let overlay = input_overlay(host);
+    if matches!(
+        overlay,
+        Some(InputOverlay::TabMenu | InputOverlay::GutterMenu)
+    ) {
+        return ImeOwner::Canceled;
+    }
     let Some(tab) = host.input.active_tab else {
         return if host.input.new_tab_input.is_some() {
             ImeOwner::PendingTab
@@ -1137,7 +1138,7 @@ pub(crate) fn active_ime_owner(host: &WindowHost) -> super::ImeOwner {
             ImeOwner::Canceled
         };
     };
-    let owner = if let Some(modal) = super::modal_input_owner(host) {
+    let owner = if let Some(InputOverlay::Modal(modal)) = overlay {
         LocalKeyOwner::Modal(modal)
     } else if let Some(endpoint) = host.input.endpoints.get(&tab) {
         let editor_enabled = host.render.input_state.lock().command_editor_config.enabled;
