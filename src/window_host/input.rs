@@ -2347,17 +2347,15 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn bash_multiline_history_replay_preserves_position_without_submitting() {
-        use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
-        use super::super::tests::reserve_remaining_input;
-        use super::super::tests::test_pty;
+    fn quote_shell_path(path: &std::path::Path) -> String {
+        format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
+    }
 
-        let timeout = Duration::from_secs(5);
-        let tab = TabId(1);
-        let root = tempfile::tempdir().unwrap();
-        let marker = root.path().join("executed");
+    #[cfg(target_os = "linux")]
+    fn hooked_bash_script(
+        root: &std::path::Path,
+        rc_setup: &str,
+    ) -> (hooks41::InstalledHooks, String) {
         let hooks = hooks41::install_shell_hooks_with_environment(
             hooks41::ShellDetection::Supported {
                 shell: hooks41::Shell::Bash,
@@ -2374,23 +2372,41 @@ mod tests {
             .find(|(key, _)| key == "__TERM41_BASH_INIT")
             .unwrap();
         let hook_path = std::path::Path::new(&hook_path.1).with_file_name("term41.bash");
-        let rc = root.path().join("bashrc");
+        let rc = root.join("interactive bash's rc");
         std::fs::write(
             &rc,
             format!(
-                "unset PROMPT_COMMAND HISTFILE ATUIN_SESSION ATUIN_HISTORY_ID\nPS1='test-prompt> \
-                 '\nbind 'set enable-bracketed-paste on'\nbind -x '\"\\e[99~\": printf \
-                 \"\\\\nPOINT:%s:LINE:%q:END\\\\n\" \"$READLINE_POINT\" \"$READLINE_LINE\"; \
-                 READLINE_LINE=; READLINE_POINT=0'\n. '{}'\n",
-                hook_path.display(),
+                "unset PROMPT_COMMAND ATUIN_SESSION ATUIN_HISTORY_ID\n{rc_setup}\n. {}\n",
+                quote_shell_path(&hook_path),
             ),
         )
         .unwrap();
         let script = format!(
             "export TERM=xterm-256color LC_ALL=C.UTF-8 INPUTRC=/dev/null; unset BASH_ENV ENV \
              POSIXLY_CORRECT SHELLOPTS BASHOPTS __TERM41_SHELL_INTEGRATION_INSTALLED; exec bash \
-             --noprofile --rcfile '{}' -i",
-            rc.display(),
+             --noprofile --rcfile {} -i",
+            quote_shell_path(&rc),
+        );
+        (hooks, script)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bash_multiline_history_replay_preserves_position_without_submitting() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::reserve_remaining_input;
+        use super::super::tests::test_pty;
+
+        let timeout = Duration::from_secs(5);
+        let tab = TabId(1);
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("executed");
+        let (hooks, script) = hooked_bash_script(
+            root.path(),
+            "unset HISTFILE\nPS1='test-prompt> '\nbind 'set enable-bracketed-paste on'\nbind -x \
+             '\"\\e[99~\": printf \"\\\\nPOINT:%s:LINE:%q:END\\\\n\" \"$READLINE_POINT\" \
+             \"$READLINE_LINE\"; READLINE_LINE=; READLINE_POINT=0'",
         );
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(hooks.prompt_token());
@@ -2421,7 +2437,7 @@ mod tests {
             return;
         }
         endpoint.hooked_shell = Some(hooks41::Shell::Bash);
-        let multiline = format!(": 'cafe\u{301}'\n\t: > '{}'\n", marker.display());
+        let multiline = format!(": 'cafe\u{301}'\n\t: > {}\n", quote_shell_path(&marker));
         let draft = ": abcd";
         let draft_cursor = 3;
         let single = ": older";
@@ -2911,42 +2927,14 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let history_path = root.path().join("history.sqlite3");
-        let hooks = hooks41::install_shell_hooks_with_environment(
-            hooks41::ShellDetection::Supported {
-                shell: hooks41::Shell::Bash,
-                path: "bash".into(),
-            },
-            Default::default(),
-        )
-        .unwrap()
-        .unwrap();
-        let bootstrap = hooks
-            .command()
-            .env
-            .iter()
-            .find(|(key, _)| key == "__TERM41_BASH_INIT")
-            .unwrap();
-        let hook_path = std::path::Path::new(&bootstrap.1).with_file_name("term41.bash");
-        let quote =
-            |path: &std::path::Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"));
-        let rc_path = root.path().join("bashrc");
-        std::fs::write(
-            &rc_path,
-            format!(
-                "cd {}\nunset PROMPT_COMMAND __TERM41_SHELL_INTEGRATION_INSTALLED ATUIN_SESSION \
-                 ATUIN_HISTORY_ID HISTIGNORE\nPS0= PS1='primary> ' PS2='secondary> '\nHISTFILE={} \
-                 HISTSIZE=100 HISTFILESIZE=100 HISTCONTROL=ignorespace\nset -o history\n. {}\n",
-                quote(root.path()),
-                quote(&root.path().join("bash.history")),
-                quote(&hook_path)
-            ),
-        )
-        .unwrap();
-        let script = format!(
-            "export TERM=xterm-256color INPUTRC=/dev/null; unset BASH_ENV ENV POSIXLY_CORRECT \
-             SHELLOPTS BASHOPTS; exec bash --noprofile --rcfile {} -i",
-            quote(&rc_path)
+        let bash_history = quote_shell_path(&root.path().join("bash.history"));
+        let rc_setup = format!(
+            "cd {}\nunset HISTIGNORE\nPS0= PS1='primary> ' PS2='secondary> \
+             '\nHISTFILE={bash_history} HISTSIZE=100 HISTFILESIZE=100 \
+             HISTCONTROL=ignorespace\nset -o history",
+            quote_shell_path(root.path()),
         );
+        let (hooks, script) = hooked_bash_script(root.path(), &rc_setup);
         let id = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(hooks.prompt_token());
@@ -3092,7 +3080,7 @@ mod tests {
         handle_ime_commit(&mut host, "echo discarded history");
         enter(&mut host);
         pump(&mut host, ready.as_bytes());
-        let restore = format!("HISTFILE={}\r", quote(&root.path().join("bash.history")));
+        let restore = format!("HISTFILE={bash_history}\r");
         host.input
             .endpoints
             .get_mut(&id)

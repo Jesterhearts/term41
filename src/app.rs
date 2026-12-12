@@ -51,6 +51,7 @@ use crate::session;
 use crate::session::LaunchEnvironment;
 use crate::unpark_thread_if_started;
 use crate::window_host::CommandRuntime;
+use crate::window_host::DetachedTab;
 use crate::window_host::InputRuntime;
 use crate::window_host::InputState;
 use crate::window_host::KeyboardRuntime;
@@ -59,6 +60,7 @@ use crate::window_host::MouseRuntime;
 use crate::window_host::RenderRuntime;
 use crate::window_host::StartupState;
 use crate::window_host::Tab;
+use crate::window_host::TabDestination;
 use crate::window_host::TabId;
 use crate::window_host::TabMessage;
 use crate::window_host::WindowHost;
@@ -89,11 +91,32 @@ pub(crate) enum AppEvent {
     ),
     SessionPrepared(WindowAddress, Result<Box<SpawnedSession>, LaunchReply>),
     Window(WindowAddress, WindowMessage),
+    WindowLifecycle(WindowAddress, WindowLifecycleEvent),
     Tab(TabId, TabMessage),
     ConfigChanged(config41::ConfigChange),
     HistoryChanged,
     PastedBackgroundCleared,
     LogToast,
+}
+
+/// Events addressed to the application that affect a window's lifecycle or tab
+/// ownership.
+pub(crate) enum WindowLifecycleEvent {
+    LaunchPresented,
+    OpenWindow(session::SessionLaunch),
+    MoveTab(TabId, TabDestination),
+    DropTab(TabId, (f64, f64)),
+    PickTabDestination(TabId),
+    TabDetached(TabId, Option<DetachedTab>),
+    TabAttached {
+        id: TabId,
+        activated_at: Option<u64>,
+    },
+    RenderStopped(Result<(), &'static str>),
+    #[cfg(any(target_os = "macos", test))]
+    QuitWindowCanceled,
+    #[cfg(any(target_os = "macos", test))]
+    QuitWindowApproved,
 }
 
 pub(crate) enum WindowPreparation {
@@ -162,6 +185,14 @@ impl WindowProxy {
         message: WindowMessage,
     ) {
         self.proxy.send(AppEvent::Window(self.address, message));
+    }
+
+    pub(crate) fn send_lifecycle_event(
+        &self,
+        event: WindowLifecycleEvent,
+    ) {
+        self.proxy
+            .send(AppEvent::WindowLifecycle(self.address, event));
     }
 
     pub(crate) fn send_tab_event(
@@ -1192,7 +1223,7 @@ impl AppHost {
                     renderer.run(window, display, startup_release_rx, start_time, app_started)
                 }))
                 .unwrap_or(Err("render thread panicked"));
-                proxy.send_event(WindowMessage::RenderStopped(result));
+                proxy.send_lifecycle_event(WindowLifecycleEvent::RenderStopped(result));
             })
             .map_err(|error| LaunchReply::PossiblyStarted(error.to_string()))?;
         self.running_renderers.insert(address);
@@ -1624,6 +1655,57 @@ impl AppHost {
         }
     }
 
+    fn live_window_mut(
+        &mut self,
+        address: WindowAddress,
+    ) -> Option<&mut WindowHost> {
+        self.windows
+            .get_mut(&address.id)
+            .filter(|host| host.render.event_proxy.address == address)
+    }
+
+    fn handle_window_lifecycle(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        address: WindowAddress,
+        event: WindowLifecycleEvent,
+    ) {
+        use WindowLifecycleEvent::*;
+
+        match (event, self.live_window_mut(address)) {
+            #[cfg(any(target_os = "macos", test))]
+            (QuitWindowApproved, _) => self.approve_quit_window(address),
+            #[cfg(any(target_os = "macos", test))]
+            (QuitWindowCanceled, _) => {
+                if self.cancel_quit(address) {
+                    #[cfg(target_os = "macos")]
+                    macos_quit::NativeQuit::reply(false);
+                }
+            }
+            (RenderStopped(result), _) => self.renderer_stopped(address, result),
+            (LaunchPresented, Some(host)) => {
+                host.startup.launch_presented = true;
+                self.window_presented(address);
+            }
+            (OpenWindow(launch), Some(host)) => {
+                let proxy = host.render.event_proxy.clone();
+                self.prepare_local_window_async(proxy, move |stopped| {
+                    prepare_local_window(launch, stopped)
+                });
+            }
+            (MoveTab(tab, destination), Some(_)) => {
+                self.begin_tab_move(address, tab, destination.into());
+            }
+            (DropTab(tab, position), Some(_)) => self.drop_tab(address, tab, position),
+            (TabDetached(id, tab), Some(_)) => self.finish_tab_detach(event_loop, address, id, tab),
+            (TabAttached { id, activated_at }, Some(_)) => {
+                self.finish_tab_attach(address, id, activated_at);
+            }
+            (PickTabDestination(tab), Some(_)) => self.pick_tab_destination(address, tab),
+            (_, None) => {}
+        }
+    }
+
     fn renderer_stopped(
         &mut self,
         address: WindowAddress,
@@ -1981,60 +2063,14 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     }
                 }
             }
-            #[cfg(any(target_os = "macos", test))]
-            AppEvent::Window(address, WindowMessage::QuitWindowApproved) => {
-                self.approve_quit_window(address);
-            }
-            #[cfg(any(target_os = "macos", test))]
-            AppEvent::Window(address, WindowMessage::QuitWindowCanceled) => {
-                if self.cancel_quit(address) {
-                    #[cfg(target_os = "macos")]
-                    macos_quit::NativeQuit::reply(false);
-                }
-            }
-            AppEvent::Window(address, WindowMessage::RenderStopped(result)) => {
-                self.renderer_stopped(address, result);
+            AppEvent::WindowLifecycle(address, event) => {
+                self.handle_window_lifecycle(event_loop, address, event);
             }
             AppEvent::Window(address, message) => {
-                let id = address.id;
-                let Some(host) = self
-                    .windows
-                    .get_mut(&id)
-                    .filter(|host| host.render.event_proxy.address == address)
-                else {
-                    return;
-                };
-                match message {
-                    WindowMessage::LaunchPresented => {
-                        host.startup.launch_presented = true;
-                        self.window_presented(address);
-                    }
-                    WindowMessage::OpenWindow(launch) => {
-                        let proxy = host.render.event_proxy.clone();
-                        self.prepare_local_window_async(proxy, move |stopped| {
-                            prepare_local_window(launch, stopped)
-                        });
-                    }
-                    WindowMessage::MoveTab(tab, destination) => {
-                        self.begin_tab_move(address, tab, destination.into());
-                    }
-                    WindowMessage::DropTab(tab, position) => {
-                        self.drop_tab(address, tab, position);
-                    }
-                    WindowMessage::TabDetached(id, tab) => {
-                        self.finish_tab_detach(event_loop, address, id, tab);
-                    }
-                    WindowMessage::TabAttached { id, activated_at } => {
-                        self.finish_tab_attach(address, id, activated_at);
-                    }
-                    WindowMessage::PickTabDestination(tab) => {
-                        self.pick_tab_destination(address, tab);
-                    }
-                    message => {
-                        if let Err(error) = host.handle_message(message) {
-                            self.close_window(id, Err(error));
-                        }
-                    }
+                if let Some(host) = self.live_window_mut(address)
+                    && let Err(error) = host.handle_message(message)
+                {
+                    self.close_window(address.id, Err(error));
                 }
             }
             AppEvent::Tab(id, message) => {
@@ -2857,7 +2893,7 @@ mod tests {
                 config41::keybindings::Action::OpenWindow,
                 id,
             ));
-            let AppEvent::Window(_, WindowMessage::OpenWindow(launch)) =
+            let AppEvent::WindowLifecycle(_, WindowLifecycleEvent::OpenWindow(launch)) =
                 requests.try_recv().unwrap()
             else {
                 panic!("expected follow-up window launch");

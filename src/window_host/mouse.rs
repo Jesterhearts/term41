@@ -82,6 +82,7 @@ use super::update_permission_hover;
 use super::update_tab_context_menu;
 use super::write_host_bytes;
 use crate::MULTI_CLICK_WINDOW;
+use crate::app::WindowLifecycleEvent;
 use crate::format_duration;
 use crate::mouse_report_position_from_pixels;
 use crate::popup_item_at;
@@ -421,7 +422,10 @@ pub(crate) fn handle_mouse_input(
             if over_another_bar || !tab_drop_in_bar(host, host.mouse.pos) {
                 host.render
                     .event_proxy
-                    .send_event(super::WindowMessage::DropTab(drag.tab_id, host.mouse.pos));
+                    .send_lifecycle_event(WindowLifecycleEvent::DropTab(
+                        drag.tab_id,
+                        host.mouse.pos,
+                    ));
             }
             return;
         }
@@ -1607,7 +1611,7 @@ pub(crate) fn execute_tab_menu_action(
         TabMenuAction::MoveTabToNewWindow => {
             host.render
                 .event_proxy
-                .send_event(super::WindowMessage::MoveTab(
+                .send_lifecycle_event(WindowLifecycleEvent::MoveTab(
                     tab_id,
                     super::TabDestination::NewWindow(None),
                 ));

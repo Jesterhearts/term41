@@ -495,6 +495,7 @@ mod tests {
     use crate::app::AppEvent;
     use crate::app::FontSystem;
     use crate::app::WindowEventSender;
+    use crate::app::WindowLifecycleEvent;
     use crate::renderer::RenderHost;
     use crate::window_host::TabRecordingClose;
     use crate::window_host::headless_host;
@@ -535,9 +536,9 @@ mod tests {
         events
             .try_iter()
             .find_map(|event| match event {
-                AppEvent::Window(
+                AppEvent::WindowLifecycle(
                     _,
-                    WindowMessage::TabAttached {
+                    WindowLifecycleEvent::TabAttached {
                         id: tab_id,
                         activated_at,
                     },
@@ -693,11 +694,10 @@ mod tests {
             let detached = source_events
                 .try_iter()
                 .find_map(|event| match event {
-                    AppEvent::Window(_, WindowMessage::TabDetached(id, Some(detached)))
-                        if id == moved =>
-                    {
-                        Some(detached)
-                    }
+                    AppEvent::WindowLifecycle(
+                        _,
+                        WindowLifecycleEvent::TabDetached(id, Some(detached)),
+                    ) if id == moved => Some(detached),
                     _ => None,
                 })
                 .unwrap();
@@ -894,11 +894,10 @@ mod tests {
             let detached = source_events
                 .try_iter()
                 .find_map(|event| match event {
-                    AppEvent::Window(_, WindowMessage::TabDetached(tab, Some(detached)))
-                        if tab == id =>
-                    {
-                        Some(detached)
-                    }
+                    AppEvent::WindowLifecycle(
+                        _,
+                        WindowLifecycleEvent::TabDetached(tab, Some(detached)),
+                    ) if tab == id => Some(detached),
                     _ => None,
                 })
                 .expect("detached tab");

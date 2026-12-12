@@ -233,17 +233,6 @@ impl WindowHost {
         event: WindowMessage,
     ) -> Result<(), &'static str> {
         match event {
-            WindowMessage::OpenWindow(_)
-            | WindowMessage::MoveTab(..)
-            | WindowMessage::DropTab(..)
-            | WindowMessage::PickTabDestination(_)
-            | WindowMessage::TabDetached(..)
-            | WindowMessage::TabAttached { .. }
-            | WindowMessage::RenderStopped(_)
-            | WindowMessage::LaunchPresented => {
-                debug_assert!(false, "window lifecycle messages belong to the application");
-                warn!("window host received an application lifecycle message");
-            }
             WindowMessage::SetTitle(title) => {
                 if let Some(w) = &self.window {
                     w.set_title(&title);
@@ -495,8 +484,6 @@ impl WindowHost {
             WindowMessage::DownloadFinished(approval, result) => {
                 super::downloads::finish_save(self, &approval, result);
             }
-            #[cfg(any(target_os = "macos", test))]
-            WindowMessage::QuitWindowCanceled | WindowMessage::QuitWindowApproved => {}
             #[cfg(any(target_os = "macos", test))]
             WindowMessage::ReviewQuitRecordings(tabs) => {
                 super::recording::review_quit_recordings(self, tabs);

@@ -45,6 +45,7 @@ use winit::window::Window;
 use self::sticky_prompt::apply_to_snapshot as apply_sticky_prompt;
 use crate::INITIAL_COLS;
 use crate::INITIAL_ROWS;
+use crate::app::WindowLifecycleEvent;
 use crate::app::WindowProxy;
 use crate::renderer::command_editor_config::CommandEditorConfigSync;
 use crate::renderer::command_editor_config::synced_command_editor_config;
@@ -914,7 +915,8 @@ impl RenderHost {
             match transfer {
                 TabTransfer::Detach(id) => {
                     if self.waiting_for_recordings {
-                        self.proxy.send_event(WindowMessage::TabDetached(id, None));
+                        self.proxy
+                            .send_lifecycle_event(WindowLifecycleEvent::TabDetached(id, None));
                         continue;
                     }
                     let tab = self.tabs.iter().position(|tab| tab.id == id).map(|idx| {
@@ -927,7 +929,8 @@ impl RenderHost {
                         self.sync_after_tabs_removed(idx);
                         crate::window_host::DetachedTab { tab, restore }
                     });
-                    self.proxy.send_event(WindowMessage::TabDetached(id, tab));
+                    self.proxy
+                        .send_lifecycle_event(WindowLifecycleEvent::TabDetached(id, tab));
                 }
                 TabTransfer::Attach {
                     tab,
@@ -970,7 +973,10 @@ impl RenderHost {
                     };
                     self.recalculate_grid_size();
                     self.proxy
-                        .send_event(WindowMessage::TabAttached { id, activated_at });
+                        .send_lifecycle_event(WindowLifecycleEvent::TabAttached {
+                            id,
+                            activated_at,
+                        });
                 }
                 TabTransfer::FinishDetach => {
                     self.pending_departures -= 1;
@@ -1163,7 +1169,8 @@ impl RenderHost {
             RenderEvent::QuitRecordingsApproved => {
                 if self.quit_window == Some(QuitWindow::Recordings) {
                     self.quit_window = Some(QuitWindow::Approved);
-                    self.proxy.send_event(WindowMessage::QuitWindowApproved);
+                    self.proxy
+                        .send_lifecycle_event(WindowLifecycleEvent::QuitWindowApproved);
                 }
             }
             #[cfg(any(target_os = "macos", test))]
@@ -1965,7 +1972,8 @@ impl RenderHost {
             if !self.launch_presented {
                 tracing::debug!("Presented first GPU frame");
                 self.launch_presented = true;
-                self.proxy.send_event(WindowMessage::LaunchPresented);
+                self.proxy
+                    .send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
             }
             self.update_ime_cursor_area(presented.ime_anchor);
         }
@@ -2293,7 +2301,8 @@ impl RenderHost {
             Some(QuitWindow::Waiting | QuitWindow::Sessions | QuitWindow::Recordings)
         ) {
             self.quit_window = Some(QuitWindow::Canceled);
-            self.proxy.send_event(WindowMessage::QuitWindowCanceled);
+            self.proxy
+                .send_lifecycle_event(WindowLifecycleEvent::QuitWindowCanceled);
         }
     }
 
@@ -2690,7 +2699,7 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
     assert_eq!(renderer.active_tab_id, original);
     assert!(messages.try_iter().any(|event| matches!(
         event,
-        AppEvent::Window(_, WindowMessage::TabAttached { id, activated_at: None }) if id == moved
+        AppEvent::WindowLifecycle(_, WindowLifecycleEvent::TabAttached { id, activated_at: None }) if id == moved
     )));
     let pty_matches_grid = |tab: &Tab, (cols, rows)| {
         let terminal = tab.terminal.lock();
@@ -3366,7 +3375,10 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
         if matches!(requested, RenderEvent::ReviewQuitWindow) {
             assert!(matches!(
                 messages.try_recv(),
-                Ok(AppEvent::Window(_, WindowMessage::QuitWindowCanceled))
+                Ok(AppEvent::WindowLifecycle(
+                    _,
+                    WindowLifecycleEvent::QuitWindowCanceled
+                ))
             ));
             renderer.handle_render_event(&RenderEvent::CancelQuitWindow);
         }
@@ -3624,7 +3636,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
         renderer.drain_render_events();
         assert!(messages.try_iter().any(|event| matches!(
             event,
-            AppEvent::Window(_, WindowMessage::QuitWindowCanceled)
+            AppEvent::WindowLifecycle(_, WindowLifecycleEvent::QuitWindowCanceled)
         )));
         assert!(!renderer.should_exit);
         assert!(window.input.endpoints[&id].recorder.is_capturing());
@@ -3644,7 +3656,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
         renderer.drain_render_events();
         assert!(messages.try_iter().any(|event| matches!(
             event,
-            AppEvent::Window(_, WindowMessage::QuitWindowApproved)
+            AppEvent::WindowLifecycle(_, WindowLifecycleEvent::QuitWindowApproved)
         )));
         assert!(window.input.endpoints[&id].recorder.is_capturing());
         assert!(!renderer.waiting_for_recordings);

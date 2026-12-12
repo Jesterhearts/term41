@@ -53,9 +53,8 @@ use crate::renderer::TabContextMenu;
 use crate::session::LaunchEnvironment;
 use crate::session::SessionRoute;
 
-/// Messages addressed to one window on the event loop thread.
+/// Messages handled by a live window host on the event loop thread.
 pub(crate) enum WindowMessage {
-    LaunchPresented,
     CancelTabClosures(Vec<TabId>),
     PreparedSoftwareBackground {
         path: PathBuf,
@@ -63,16 +62,6 @@ pub(crate) enum WindowMessage {
         playback: image41::background::BackgroundPlayback,
         first: Arc<image41::background::BackgroundFrame>,
     },
-    OpenWindow(crate::session::SessionLaunch),
-    MoveTab(TabId, TabDestination),
-    DropTab(TabId, (f64, f64)),
-    PickTabDestination(TabId),
-    TabDetached(TabId, Option<DetachedTab>),
-    TabAttached {
-        id: TabId,
-        activated_at: Option<u64>,
-    },
-    RenderStopped(Result<(), &'static str>),
     SetTitle(String),
     RequestUserAttention,
     RequestStartupRedraw,
@@ -138,10 +127,6 @@ pub(crate) enum WindowMessage {
         gutter: bool,
     },
     ShowCloseWindowConfirmation(Vec<TabId>),
-    #[cfg(any(target_os = "macos", test))]
-    QuitWindowCanceled,
-    #[cfg(any(target_os = "macos", test))]
-    QuitWindowApproved,
     #[cfg(any(target_os = "macos", test))]
     ReviewQuitRecordings(Vec<TabId>),
     #[cfg(any(target_os = "macos", test))]

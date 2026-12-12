@@ -14,7 +14,6 @@ use super::InputEndpoint;
 use super::RecordingStart;
 use super::TabId;
 use super::WindowHost;
-use super::WindowMessage;
 use super::command_editor_is_open_for_tab;
 use super::copy_active_selection_to_clipboard;
 use super::notify_interaction_changed;
@@ -31,6 +30,7 @@ use super::show_recording_start_popup;
 use super::show_toast;
 use super::stop_selection_drag;
 use super::toggle_command_editor;
+use crate::app::WindowLifecycleEvent;
 use crate::output_recording::next_recording_path;
 use crate::renderer::RenderEvent;
 
@@ -101,14 +101,18 @@ pub(crate) fn run_local_action(
         Action::PrevTab => select_adjacent_tab(host, tab_id, false),
         Action::OpenCommandPalette => open_command_palette(host),
         Action::ToggleCommandEditor => toggle_command_editor(host),
-        Action::MoveTabToNewWindow => host.render.event_proxy.send_event(WindowMessage::MoveTab(
-            tab_id,
-            super::TabDestination::NewWindow(None),
-        )),
+        Action::MoveTabToNewWindow => {
+            host.render
+                .event_proxy
+                .send_lifecycle_event(WindowLifecycleEvent::MoveTab(
+                    tab_id,
+                    super::TabDestination::NewWindow(None),
+                ))
+        }
         Action::MoveTabToWindow => host
             .render
             .event_proxy
-            .send_event(WindowMessage::PickTabDestination(tab_id)),
+            .send_lifecycle_event(WindowLifecycleEvent::PickTabDestination(tab_id)),
         Action::ClearAllHistory => open_clear_all_history_confirmation(host),
         Action::ClearDirectoryHistory => open_clear_directory_history_confirmation(host, tab_id),
         Action::ClearHistoryEntries => open_history_deletion(host),
@@ -150,7 +154,7 @@ pub(crate) fn run_local_action(
                 let launch = launch_from_endpoint(endpoint, None);
                 host.render
                     .event_proxy
-                    .send_event(WindowMessage::OpenWindow(launch));
+                    .send_lifecycle_event(WindowLifecycleEvent::OpenWindow(launch));
             }
         }
         Action::ToggleOutputRecording => toggle_output_recording(host, tab_id),
@@ -268,7 +272,7 @@ fn run_local_command_palette_invocation(
             if invocation.action == Action::OpenWindow {
                 host.render
                     .event_proxy
-                    .send_event(WindowMessage::OpenWindow(launch));
+                    .send_lifecycle_event(WindowLifecycleEvent::OpenWindow(launch));
             } else {
                 super::events::queue_input_tab(host, launch);
             }
@@ -397,7 +401,7 @@ mod tests {
                 tab,
             ));
         }
-        let AppEvent::Window(_, WindowMessage::OpenWindow(window_dir)) =
+        let AppEvent::WindowLifecycle(_, WindowLifecycleEvent::OpenWindow(window_dir)) =
             replies.recv_timeout(timeout).unwrap()
         else {
             panic!("expected a window launch")
@@ -433,7 +437,7 @@ mod tests {
                 tab,
             ));
         }
-        let AppEvent::Window(_, WindowMessage::OpenWindow(window_dir)) =
+        let AppEvent::WindowLifecycle(_, WindowLifecycleEvent::OpenWindow(window_dir)) =
             replies.recv_timeout(timeout).unwrap()
         else {
             panic!("expected a window launch in the session home");

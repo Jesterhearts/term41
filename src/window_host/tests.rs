@@ -1212,7 +1212,7 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
     );
     assert!(matches!(
         actions.try_recv(),
-        Ok(AppEvent::Window(_, WindowMessage::MoveTab(id, TabDestination::NewWindow(None))))
+        Ok(AppEvent::WindowLifecycle(_, crate::app::WindowLifecycleEvent::MoveTab(id, TabDestination::NewWindow(None))))
             if id == tab
     ));
 }

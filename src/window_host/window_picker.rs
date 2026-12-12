@@ -5,9 +5,9 @@ use winit::keyboard::NamedKey;
 use super::TabDestination;
 use super::TabId;
 use super::WindowHost;
-use super::WindowMessage;
 use super::notify_interaction_changed;
 use crate::app::WindowAddress;
+use crate::app::WindowLifecycleEvent;
 
 pub(crate) struct WindowPicker {
     id: TabId,
@@ -131,13 +131,15 @@ fn accept(
     selected: usize,
 ) {
     if let Some(&(window, _)) = picker.windows.get(selected) {
-        host.render.event_proxy.send_event(WindowMessage::MoveTab(
-            picker.id,
-            TabDestination::Existing {
-                window,
-                before: None,
-            },
-        ));
+        host.render
+            .event_proxy
+            .send_lifecycle_event(WindowLifecycleEvent::MoveTab(
+                picker.id,
+                TabDestination::Existing {
+                    window,
+                    before: None,
+                },
+            ));
     }
     refresh(host);
 }
@@ -174,6 +176,9 @@ fn enter_only_moves_the_tab_when_a_destination_is_visible() {
     ));
     assert!(matches!(
         events.try_recv(),
-        Ok(crate::app::AppEvent::Window(_, WindowMessage::MoveTab(..)))
+        Ok(crate::app::AppEvent::WindowLifecycle(
+            _,
+            WindowLifecycleEvent::MoveTab(..)
+        ))
     ));
 }

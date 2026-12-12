@@ -10,6 +10,7 @@ use super::StartupState;
 use super::TabId;
 use super::WindowHost;
 use super::command_editor_view_for_input_tab;
+use crate::app::WindowLifecycleEvent;
 use crate::renderer;
 use crate::renderer::TabContextMenu;
 use crate::renderer::grid::fit_startup_tab;
@@ -225,7 +226,7 @@ pub(crate) fn present_startup_frame(
             host.startup.launch_presented = true;
             host.render
                 .event_proxy
-                .send_event(super::WindowMessage::LaunchPresented);
+                .send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
         }
     }
     host.startup.next_redraw = match delay {
