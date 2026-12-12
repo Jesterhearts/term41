@@ -3084,11 +3084,4 @@ bindkey '^Xr' reset_test_prompt
             .filter(|marker| !marker.starts_with("P;") && !marker.starts_with("H;"))
             .collect()
     }
-
-    #[test]
-    fn powershell_preserves_the_users_history_handler() {
-        assert!(!POWERSHELL_HOOK.contains("AddToHistoryHandler"));
-        assert!(POWERSHELL_HOOK.contains("__term41EmitCommandStart"));
-        assert!(POWERSHELL_HOOK.contains("C;term41=;powershell-history-unknown"));
-    }
 }

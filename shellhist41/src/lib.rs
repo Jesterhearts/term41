@@ -546,7 +546,7 @@ fn complete_history_start(
         .map_or(bytes.len(), |newline| newline + 1)
 }
 
-fn bash_history_line(line: &[u8]) -> &[u8] {
+fn strip_line_ending(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\n")
         .map_or(line, |line| line.strip_suffix(b"\r").unwrap_or(line))
 }
@@ -769,18 +769,18 @@ fn parse_bash_history(
     };
     while let Some(line) = lines.next_if(|line| !is_bash_timestamp(line, marker)) {
         if format == BashHistoryFormat::Lines && line.ends_with(b"\n") {
-            push(bash_history_line(line));
+            push(strip_line_ending(line));
         }
     }
     let mut record = Vec::new();
     while lines.next().is_some() {
         if let Some(first) = lines.next_if(|line| !is_bash_timestamp(line, marker)) {
-            record.extend_from_slice(bash_history_line(first));
+            record.extend_from_slice(strip_line_ending(first));
             let mut multiline = false;
             while let Some(line) = lines.next_if(|line| !is_bash_timestamp(line, marker)) {
                 multiline = true;
                 record.push(b'\n');
-                record.extend_from_slice(bash_history_line(line));
+                record.extend_from_slice(strip_line_ending(line));
             }
             let eof_ends_record =
                 !multiline && first.ends_with(b"\n") && format != BashHistoryFormat::Unframed;
@@ -855,17 +855,18 @@ fn parse_powershell_history(raw: &str) -> Vec<String> {
 }
 
 fn parse_null_or_line_separated_history(raw: &[u8]) -> Vec<String> {
-    if raw.contains(&0) {
-        return raw
-            .split(|byte| *byte == 0)
-            .filter_map(|bytes| String::from_utf8(bytes.to_vec()).ok())
-            .filter(|command| !command.trim().is_empty())
-            .collect();
-    }
-    String::from_utf8_lossy(raw)
-        .lines()
-        .map(str::to_owned)
+    let delimiter = if raw.contains(&0) { 0 } else { b'\n' };
+    raw.split_inclusive(|&byte| byte == delimiter)
+        .map(|record| {
+            if delimiter == b'\n' {
+                strip_line_ending(record)
+            } else {
+                record.strip_suffix(b"\0").unwrap_or(record)
+            }
+        })
+        .filter_map(|record| str::from_utf8(record).ok())
         .filter(|command| !command.trim().is_empty())
+        .map(str::to_owned)
         .collect()
 }
 
@@ -874,7 +875,7 @@ fn is_bash_timestamp(
     marker: u8,
 ) -> bool {
     line.ends_with(b"\n")
-        && bash_history_line(line)
+        && strip_line_ending(line)
             .strip_prefix(&[marker])
             .is_some_and(|timestamp| {
                 !timestamp.is_empty() && timestamp.iter().all(u8::is_ascii_digit)
@@ -1533,6 +1534,22 @@ mod tests {
         assert_eq!(
             parse_null_or_line_separated_history(b"cargo check\0cargo test\0"),
             ["cargo check", "cargo test"]
+        );
+    }
+
+    #[test]
+    fn provider_history_skips_malformed_utf8_records() {
+        assert_eq!(
+            parse_null_or_line_separated_history(
+                b"first\r\nsecond\0invalid \xff\0 \0literal \xef\xbf\xbd"
+            ),
+            ["first\r\nsecond", "literal \u{fffd}"]
+        );
+        assert_eq!(
+            parse_null_or_line_separated_history(
+                b"first\r\ninvalid \xff\n \r\nliteral \xef\xbf\xbd\nlast\r"
+            ),
+            ["first", "literal \u{fffd}", "last\r"]
         );
     }
 

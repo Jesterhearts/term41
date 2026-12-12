@@ -483,7 +483,7 @@ fn read_u32(reader: &mut impl Read) -> io::Result<u32> {
     Ok(u32::from_le_bytes(bytes))
 }
 
-fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+fn read_frame_len(reader: &mut impl Read) -> io::Result<usize> {
     let len = read_u32(reader)? as usize;
     if len > FRAME_LIMIT {
         return Err(io::Error::new(
@@ -491,6 +491,11 @@ fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
             "Clipboard message too large",
         ));
     }
+    Ok(len)
+}
+
+fn read_frame(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let len = read_frame_len(reader)?;
     let mut bytes = vec![0; len];
     reader.read_exact(&mut bytes)?;
     Ok(bytes)
@@ -529,12 +534,11 @@ pub(super) fn image_too_large() -> Error {
 
 #[test]
 fn image_frame_limit_includes_the_status_and_dimensions() {
-    let image_len = crate::MAX_CLIPBOARD_IMAGE_BYTES;
-    let frame_len = (image_len + 9) as u32;
-    let mut full_frame = io::Cursor::new(frame_len.to_le_bytes()).chain(io::repeat(0));
-    assert_eq!(read_frame(&mut full_frame).unwrap().len(), image_len + 9);
+    let frame_len = crate::MAX_CLIPBOARD_IMAGE_BYTES + 9;
+    let mut max_header = io::Cursor::new((frame_len as u32).to_le_bytes());
+    assert_eq!(read_frame_len(&mut max_header).unwrap(), frame_len);
 
-    let mut oversized_header = io::Cursor::new((frame_len + 4).to_le_bytes());
+    let mut oversized_header = io::Cursor::new((frame_len as u32 + 1).to_le_bytes());
     let error = read_frame(&mut oversized_header).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }

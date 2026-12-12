@@ -574,7 +574,8 @@ pub fn recent_commands_in_directory(
 
     let mut conn = store.reader.lock();
     let transaction = conn.transaction()?;
-    let mut entries = recent_cwd_entries(&transaction, &key.0, query.limit)?;
+    let mut entries = HistoryEntryMap::with_capacity(query.limit.min(1024));
+    append_recent_cwd_entries(&transaction, &key.0, query.limit, &mut entries)?;
     if query.include_global_fallback && entries.len() < query.limit {
         append_global_fallback(&transaction, query.limit, &mut entries)?;
     }
@@ -975,12 +976,12 @@ fn insert_global_record(
     Ok(())
 }
 
-fn recent_cwd_entries(
+fn append_recent_cwd_entries(
     conn: &Connection,
     cwd_key: &str,
     limit: usize,
-) -> Result<HistoryEntryMap, HistoryError> {
-    let mut out = HistoryEntryMap::with_capacity(limit.min(1024));
+    out: &mut HistoryEntryMap,
+) -> Result<(), HistoryError> {
     let mut stmt = conn.prepare(
         "\
         SELECT display_cwd, command, submitted_millis
@@ -992,13 +993,7 @@ fn recent_cwd_entries(
     let rows = stmt.query_map(params![cwd_key], |row| {
         history_entry_from_row(row, HistoryEntrySource::Cwd)
     })?;
-    for row in rows {
-        push_unique_entry(&mut out, row?);
-        if out.len() >= limit {
-            return Ok(out);
-        }
-    }
-    Ok(out)
+    append_unique_entries(out, rows, limit)
 }
 
 fn append_global_fallback(
@@ -1016,10 +1011,22 @@ fn append_global_fallback(
     let rows = stmt.query_map([], |row| {
         history_entry_from_row(row, HistoryEntrySource::GlobalFallback)
     })?;
+    append_unique_entries(out, rows, limit)
+}
+
+fn append_unique_entries(
+    out: &mut HistoryEntryMap,
+    rows: impl Iterator<Item = rusqlite::Result<HistoryEntry>>,
+    limit: usize,
+) -> Result<(), HistoryError> {
     for row in rows {
-        push_unique_entry(out, row?);
+        let entry = row?;
+        if out.get(&entry.command).is_some() {
+            continue;
+        }
+        out.insert(entry.command.clone(), entry);
         if out.len() >= limit {
-            return Ok(());
+            break;
         }
     }
     Ok(())
@@ -1051,16 +1058,6 @@ fn stored_history_entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<St
         submitted_at: sql_millis_to_system_time(submitted_millis),
         key: HistoryEntryKey { cwd_key, command },
     })
-}
-
-fn push_unique_entry(
-    out: &mut HistoryEntryMap,
-    entry: HistoryEntry,
-) {
-    if out.get(&entry.command).is_some() {
-        return;
-    }
-    out.insert(entry.command.clone(), entry);
 }
 
 fn trim_cwd_table(
