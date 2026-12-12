@@ -409,14 +409,8 @@ fn ime_commits_only_to_the_active_modal_query() {
             .query
             .is_empty()
     );
-    host.input
-        .endpoints
-        .get_mut(&tab)
-        .unwrap()
-        .writer
-        .write(b"|")
-        .unwrap();
-    assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+    let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+    assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
 }
 
 #[cfg(unix)]
@@ -459,14 +453,8 @@ fn find_ime_preedit_is_not_committed_until_the_ime_sends_a_commit() {
         host.input.endpoints[&tab].terminal.lock().search.query,
         "界"
     );
-    host.input
-        .endpoints
-        .get_mut(&tab)
-        .unwrap()
-        .writer
-        .write(b"|")
-        .unwrap();
-    assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+    let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+    assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
 }
 
 #[cfg(unix)]
@@ -496,22 +484,15 @@ fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
     handle_mouse_input(&mut host, true, MouseButton::Left, false);
     handle_mouse_input(&mut host, false, MouseButton::Left, false);
     handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-    host.input
-        .endpoints
-        .get_mut(&tab)
-        .unwrap()
-        .writer
-        .write(b"|")
-        .unwrap();
-    assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+    let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+    assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
 
     handle_cursor_moved(&mut host, 12.0, 385.0, false);
     handle_mouse_input(&mut host, true, MouseButton::Left, false);
     let mut endpoint = host.take_input_endpoint(tab).unwrap();
     handle_mouse_input(&mut host, false, MouseButton::Left, false);
-    endpoint.writer.write(b"|").unwrap();
     assert_eq!(
-        read_pty_until(&mut reader, b"|", timeout),
+        capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
         b"\x1b[<35;2;24M\x1b[<0;2;24M\x1b[<0;2;24m|"
     );
 }
@@ -844,14 +825,11 @@ fn mouse_release_is_queued_even_when_all_other_input_capacity_is_reserved() {
     handle_mouse_input(&mut host, false, MouseButton::Left, false);
     handle_mouse_input(&mut host, false, MouseButton::Left, false);
     drop(other_input);
-    host.input
-        .endpoints
-        .get_mut(&tab)
-        .unwrap()
-        .writer
-        .write(b"|")
-        .unwrap();
-    assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"\x1b[<0;2;2m|");
+    let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+    assert_eq!(
+        capture_pty_input(writer, &mut reader, timeout),
+        b"\x1b[<0;2;2m|"
+    );
 }
 
 #[cfg(unix)]
@@ -912,14 +890,8 @@ fn canceled_paste_keeps_only_mouse_releases_the_child_is_owed() {
                 break;
             }
         }
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
-        let bytes = read_pty_until(&mut reader, b"|", timeout);
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        let bytes = capture_pty_input(writer, &mut reader, timeout);
         if !press_before_paste && !committed {
             assert_eq!(bytes, b"|");
             continue;
@@ -967,14 +939,11 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("late".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Preedit("next".into(), None)), false);
-    host.input
-        .endpoints
-        .get_mut(&original)
-        .unwrap()
-        .writer
-        .write(b"|")
-        .unwrap();
-    assert_eq!(read_pty_until(&mut original_reader, b"|", timeout), b"|");
+    let writer = &mut host.input.endpoints.get_mut(&original).unwrap().writer;
+    assert_eq!(
+        capture_pty_input(writer, &mut original_reader, timeout),
+        b"|"
+    );
 
     let (endpoint, _new_pty, mut new_reader) = spawn(new);
     host.handle_message(WindowMessage::OpenInputTab {
@@ -997,14 +966,8 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
     super::events::select_input_tab(&mut host, original);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("next".into())), false);
     for (id, reader) in [(original, &mut original_reader), (new, &mut new_reader)] {
-        host.input
-            .endpoints
-            .get_mut(&id)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
-        assert_eq!(read_pty_until(reader, b"|", timeout), b"|");
+        let writer = &mut host.input.endpoints.get_mut(&id).unwrap().writer;
+        assert_eq!(capture_pty_input(writer, reader, timeout), b"|");
     }
 }
 
@@ -1084,14 +1047,8 @@ fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
             assert!(host.input.endpoints[&id].pending_local_paste.is_none());
             assert!(host.mouse.reported_presses.is_empty());
         }
-        host.input
-            .endpoints
-            .get_mut(&id)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
-        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+        let writer = &mut host.input.endpoints.get_mut(&id).unwrap().writer;
+        assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
     }
 }
 
@@ -1832,6 +1789,25 @@ pub(crate) fn test_running_pty(
 }
 
 #[cfg(unix)]
+pub(super) const PTY_MARKER: &[u8] = b"|";
+
+#[cfg(unix)]
+pub(super) fn write_pty_marker(writer: &mut pty_pipe41::PtyWriter) {
+    writer.write(PTY_MARKER).unwrap();
+}
+
+#[cfg(unix)]
+pub(super) fn capture_pty_input(
+    writer: &mut pty_pipe41::PtyWriter,
+    reader: &mut pty_pipe41::PtyReader,
+    timeout: std::time::Duration,
+) -> Vec<u8> {
+    // The echoed marker follows the input already sent to this PTY.
+    write_pty_marker(writer);
+    read_pty_until(reader, PTY_MARKER, timeout)
+}
+
+#[cfg(unix)]
 pub(crate) fn read_pty_until(
     reader: &mut pty_pipe41::PtyReader,
     expected: &[u8],
@@ -1885,10 +1861,8 @@ fn focus_reports_follow_the_active_tab_without_resetting_its_viewport() {
 
     let check = |host: &mut WindowHost, id, reader: &mut pty_pipe41::PtyReader, expected: &[u8]| {
         let endpoint = host.input.endpoints.get_mut(&id).unwrap();
-        // The echoed marker arrives after all reports already sent to this PTY.
-        endpoint.writer.write(b"|").unwrap();
         assert_eq!(
-            read_pty_until(reader, b"|", Duration::from_secs(5)),
+            capture_pty_input(&mut endpoint.writer, reader, Duration::from_secs(5)),
             expected
         );
         assert_eq!(view::viewport_offset(endpoint.terminal.lock().active()), 6);
@@ -1989,14 +1963,8 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
         })
         .unwrap();
     assert_eq!(launch.environment.as_deref(), Some(environment.as_slice()));
-    host.input
-        .endpoints
-        .get_mut(&id)
-        .unwrap()
-        .writer
-        .write(b"|")
-        .unwrap();
-    assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"first|");
+    let writer = &mut host.input.endpoints.get_mut(&id).unwrap().writer;
+    assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"first|");
 }
 
 #[cfg(all(unix, feature = "hardware-accelerated"))]
@@ -2075,25 +2043,13 @@ fn palette_owns_mouse_motion_wheel_and_release_until_dismissed() {
     assert!(!host.mouse.mouse_buttons.left);
     assert!(!host.mouse.left_drag_active);
     assert!(host.mouse.selection_autoscroll_next.is_none());
-    host.input
-        .endpoints
-        .get_mut(&tab_id)
-        .unwrap()
-        .writer
-        .write(b"|")
-        .unwrap();
-    assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+    let writer = &mut host.input.endpoints.get_mut(&tab_id).unwrap().writer;
+    assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
 
     close_command_palette(&host.input, &mut host.render, &host.startup, None);
     handle_cursor_moved(&mut host, 48.0, 80.0, false);
-    host.input
-        .endpoints
-        .get_mut(&tab_id)
-        .unwrap()
-        .writer
-        .write(b"|")
-        .unwrap();
-    assert!(read_pty_until(&mut reader, b"|", timeout).starts_with(b"\x1b[<35;"));
+    let writer = &mut host.input.endpoints.get_mut(&tab_id).unwrap().writer;
+    assert!(capture_pty_input(writer, &mut reader, timeout).starts_with(b"\x1b[<35;"));
 
     host.mouse.left_drag_active = true;
     host.mouse.selection_autoscroll_next = Some(std::time::Instant::now());

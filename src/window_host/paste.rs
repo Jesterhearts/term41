@@ -26,7 +26,8 @@ use super::TabMessage;
 use super::WindowHost;
 use super::command_editor_config;
 use super::command_editor_input_context;
-use super::input::handle_command_editor_input;
+use super::input::editor::EditorInputOrigin;
+use super::input::editor::handle_command_editor_input;
 use super::input::handle_search_key;
 use super::keyboard::discard_unforwarded_input;
 use super::notify_interaction_changed;
@@ -120,17 +121,17 @@ impl PendingLocalPaste {
     }
 }
 
-pub(crate) enum DeferredEditorAction {
+pub(super) enum DeferredEditorAction {
     Key {
         key: Key,
         produced_text: Option<SmolStr>,
         modifiers: ModifiersState,
-        ime: bool,
+        origin: EditorInputOrigin,
     },
     Paste(String),
 }
 
-pub(crate) fn pending_editor_actions(
+pub(super) fn pending_editor_actions(
     endpoint: &mut InputEndpoint
 ) -> Option<&mut Vec<DeferredEditorAction>> {
     let pending = endpoint.pending_local_paste.as_mut()?;
@@ -774,16 +775,15 @@ fn replay_editor_actions(
             DeferredEditorAction::Key {
                 key,
                 modifiers,
-                ime,
+                origin,
                 produced_text,
             } => handle_command_editor_input(
                 host,
                 tab_id,
                 &key,
                 modifiers,
-                ime,
                 produced_text.as_ref(),
-                false,
+                origin.replayed(),
             ),
             DeferredEditorAction::Paste(text) => {
                 super::insert_command_editor_text(host, tab_id, text)
@@ -837,9 +837,15 @@ mod tests {
     #[cfg(unix)]
     use super::super::settle_permission_modal;
     #[cfg(unix)]
+    use super::super::tests::PTY_MARKER;
+    #[cfg(unix)]
+    use super::super::tests::capture_pty_input;
+    #[cfg(unix)]
     use super::super::tests::paste_test_key;
     #[cfg(unix)]
     use super::super::tests::press_ctrl_c;
+    #[cfg(unix)]
+    use super::super::tests::write_pty_marker;
     use super::*;
 
     #[test]
@@ -928,14 +934,8 @@ mod tests {
                 );
             }
             handle_key_release(&mut host, physical);
-            host.input
-                .endpoints
-                .get_mut(&tab)
-                .unwrap()
-                .writer
-                .write(b"|")
-                .unwrap();
-            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
         }
         handle_key_press(
             &mut host,
@@ -952,14 +952,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn raw_multiline_paste_requires_review_and_defaults_to_deny() {
+        use super::super::tests::read_pty_until;
+
         let (mut host, replies) = super::super::tests::headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.clipboard = clip41::Clipboard::in_memory();
         let (endpoint, _pty, mut reader) = super::super::tests::ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        let read =
-            |reader: &mut _, suffix| super::super::tests::read_pty_until(reader, suffix, timeout);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         host.input.window_focused = true;
@@ -1001,9 +1001,9 @@ mod tests {
                 .get_mut(&tab)
                 .unwrap()
                 .writer
-                .write_reply(b"|")
+                .write_reply(PTY_MARKER)
                 .unwrap();
-            assert_eq!(read(&mut reader, b"|"), b"|");
+            assert_eq!(read_pty_until(&mut reader, PTY_MARKER, timeout), b"|");
 
             if let Some(decision) = decision {
                 let code = if decision == NamedKey::Enter {
@@ -1024,14 +1024,8 @@ mod tests {
             }
             assert!(host.modals.permission_modal.is_none());
             assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
-            host.input
-                .endpoints
-                .get_mut(&tab)
-                .unwrap()
-                .writer
-                .write(b"|")
-                .unwrap();
-            assert_eq!(read(&mut reader, b"|"), expected);
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
         }
 
         terminal41::TerminalProcessor::new().process_bytes(
@@ -1041,14 +1035,11 @@ mod tests {
         begin_raw_paste_test(&mut host, tab, "one\ntwo");
         dispatch_raw_paste_reply(&mut host, &replies, timeout);
         assert!(host.modals.permission_modal.is_none());
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
-        assert_eq!(read(&mut reader, b"|"), b"\x1b[200~one\ntwo\x1b[201~|");
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, timeout),
+            b"\x1b[200~one\ntwo\x1b[201~|"
+        );
     }
 
     #[cfg(unix)]
@@ -1184,8 +1175,6 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
         let (endpoint, _pty, mut reader) = super::super::tests::ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        let read =
-            |reader: &mut _, suffix| super::super::tests::read_pty_until(reader, suffix, timeout);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         let mut processor = terminal41::TerminalProcessor::new();
@@ -1242,14 +1231,8 @@ mod tests {
             }
             assert!(host.modals.permission_modal.is_none());
             assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
-            host.input
-                .endpoints
-                .get_mut(&tab)
-                .unwrap()
-                .writer
-                .write(b"|")
-                .unwrap();
-            assert_eq!(read(&mut reader, b"|"), b"|");
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
         }
     }
 
@@ -1346,14 +1329,8 @@ mod tests {
             if let Some((id, message)) = reply {
                 host.handle_tab_message(id, message);
             }
-            host.input
-                .endpoints
-                .get_mut(&tab)
-                .unwrap()
-                .writer
-                .write(b"|")
-                .unwrap();
-            assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"first|");
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"first|");
             paste_test_key(
                 &mut host,
                 Key::Named(NamedKey::Enter),
@@ -1527,7 +1504,7 @@ mod tests {
             let destination = endpoint.pending_local_paste.as_ref().unwrap().destination();
             assert_eq!(destination == LocalPasteDestination::Terminal, native);
             if native {
-                endpoint.writer.write(b"|").unwrap();
+                write_pty_marker(&mut endpoint.writer);
             }
             loop {
                 if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
@@ -1541,9 +1518,9 @@ mod tests {
             assert!(endpoint.pending_local_paste.is_none());
             assert_eq!(super::super::shell_editing_active(endpoint), !native);
             if !native {
-                endpoint.writer.write(b"|").unwrap();
+                write_pty_marker(&mut endpoint.writer);
             }
-            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+            assert_eq!(read_pty_until(&mut reader, PTY_MARKER, timeout), expected);
         }
     }
 
@@ -1773,16 +1750,11 @@ mod tests {
                 handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA));
                 suffix.extend_from_slice(b"\x1b[97;1:3u");
             }
-            host.input
-                .endpoints
-                .get_mut(&tab)
-                .unwrap()
-                .writer
-                .write(b"|")
-                .unwrap();
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            write_pty_marker(writer);
             suffix.push(b'|');
             std::fs::write(&read, b"").unwrap();
-            let output = read_pty_until(&mut reader, b"|", timeout);
+            let output = read_pty_until(&mut reader, PTY_MARKER, timeout);
             let prefix = output.strip_suffix(suffix.as_slice()).unwrap();
             let body = if bracketed {
                 prefix
@@ -1863,14 +1835,8 @@ mod tests {
                 break;
             }
         }
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
-        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
     }
 
     #[cfg(unix)]
@@ -2208,7 +2174,7 @@ mod tests {
             handle_key_release(&mut host, PhysicalKey::Code(code));
             handle_modifiers_changed(&mut host, ModifiersState::empty());
         }
-        type_key(&mut host, Key::Character("wo".into()));
+        handle_ime_commit(&mut host, "wo");
         let enter = Key::Named(NamedKey::Enter);
         press(
             &mut host,
@@ -2242,7 +2208,6 @@ mod tests {
         use winit::event::MouseButton;
 
         use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
         use super::super::tests::ready_echo_pty;
         use crate::app::AppEvent;
 
@@ -2347,13 +2312,7 @@ mod tests {
                 .is_empty()
         );
 
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
-        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
     }
 }

@@ -1,8 +1,7 @@
+pub(super) mod editor;
+
 use std::time::Instant;
 
-use commands41::EditOutcome;
-use commands41::EditorInput;
-use commands41::apply_input;
 use config41::keybindings::Action;
 use terminal41::HostInput;
 use terminal41::TerminalEffects;
@@ -20,8 +19,9 @@ use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
+use self::editor::EditorInputOrigin;
+use self::editor::handle_command_editor_input;
 use super::CommandPaletteInvocation;
-use super::DeferredEditorAction;
 use super::ForwardedKeyEncoding;
 use super::InputEndpoint;
 use super::InputRuntime;
@@ -37,13 +37,9 @@ pub(crate) use super::actions::launch_from_endpoint;
 #[cfg(test)]
 pub(crate) use super::actions::run_local_action;
 use super::cancel_confirmation;
-use super::clear_terminal_selection_for_tab;
 use super::close_command_palette;
 use super::close_history_deletion;
-use super::command_editor_config;
-use super::command_editor_input;
 use super::command_editor_input_context;
-use super::command_editor_view;
 use super::command_palette_is_open;
 use super::complete_host_command_palette_selection;
 use super::confirm_dialog;
@@ -52,9 +48,7 @@ use super::dismiss_recording_popup;
 use super::enqueue_persistent_command_history;
 use super::history_actions::HistoryDeletionScroll;
 use super::history_deletion_is_open;
-use super::ignored_command_editor_input_falls_through;
 use super::keybindings;
-use super::keyboard::discard_unforwarded_input;
 use super::keyboard::forward_key_press;
 use super::keyboard::forward_recorded_repeat;
 use super::keyboard::handle_key_release;
@@ -70,11 +64,9 @@ use super::paste::pending_editor_actions;
 use super::paste::queue_search_key_during_paste;
 use super::permission_key_decision;
 use super::plain_control_character_key;
-use super::prepare_command_editor_settings;
 use super::refresh_command_editor_view_for_tab;
 use super::request_window_grid_size;
 use super::scroll_host_history_deletion;
-use super::set_command_editor_view;
 use super::settle_permission_modal;
 use super::show_toast;
 use super::update_command_palette_query;
@@ -83,7 +75,6 @@ use crate::renderer::KittyInput;
 use crate::renderer::KittyKeyEventType;
 use crate::renderer::kitty_encode_ime_commit;
 use crate::renderer::latin_shortcut_letter;
-use crate::reset_tab_viewport_and_invalidate;
 use crate::reset_viewport_and_invalidate;
 use crate::unpark_thread_if_started;
 
@@ -525,234 +516,6 @@ pub(super) fn handle_search_key(
         terminal.update_search(action);
     }
     true
-}
-
-pub(super) fn handle_command_editor_input(
-    host: &mut WindowHost,
-    tab_id: TabId,
-    key: &Key,
-    modifiers: ModifiersState,
-    ime: bool,
-    produced_text: Option<&smol_str::SmolStr>,
-    can_forward_key: bool,
-) -> Result<bool, &'static str> {
-    if let Some((request, key)) = host
-        .input
-        .endpoints
-        .get_mut(&tab_id)
-        .and_then(super::shell_editing::confirm_shell_submission)
-    {
-        enqueue_persistent_command_history(host, request, key);
-    }
-    let config = command_editor_config(&host.render);
-    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
-        return Ok(false);
-    };
-    let control_c = plain_control_character_key(key, modifiers, "c");
-    if control_c
-        && (target.terminal.lock().has_selection()
-            || target
-                .route
-                .captured_selection
-                .lock()
-                .as_ref()
-                .is_some_and(|selection| selection.text().is_some()))
-    {
-        return Ok(false);
-    }
-    // Even a key the editor does not recognize could submit to the shell.
-    if !is_standalone_modifier(key)
-        && let Some(actions) = pending_editor_actions(target)
-    {
-        actions.push(DeferredEditorAction::Key {
-            key: key.clone(),
-            produced_text: produced_text.cloned(),
-            modifiers,
-            ime,
-        });
-        return Ok(true);
-    }
-    if !config.enabled {
-        return Ok(false);
-    }
-    let input = match (ime, key, produced_text) {
-        (true, Key::Character(text), _) => Some(EditorInput::Insert(text.to_string())),
-        (_, _, Some(text)) if !config.vim_mode => Some(EditorInput::Insert(text.to_string())),
-        (_, _, Some(text)) if target.command_editor.is_vim_insert_mode() => {
-            Some(EditorInput::Vim(commands41::VimKey::Text(text.to_string())))
-        }
-        _ => command_editor_input(key, modifiers, config.vim_mode),
-    };
-    let Some(input) = input else { return Ok(false) };
-    super::adopt_shell_input(target);
-    if !super::shell_editing_active(target) {
-        return Ok(false);
-    }
-    let history_arrow = matches!(
-        input,
-        EditorInput::HistoryPrevious
-            | EditorInput::HistoryNext
-            | EditorInput::Vim(commands41::VimKey::ArrowUp | commands41::VimKey::ArrowDown)
-    );
-    let multiline_arrow = history_arrow && super::shell_editing::has_multiline_draft(target);
-    let (context, prompt) = {
-        let terminal = host.input.endpoints[&tab_id].terminal.lock();
-        let Some(context) = command_editor_input_context(&terminal) else {
-            return if multiline_arrow {
-                Err("The shell prompt is not ready for Up/Down movement")
-            } else {
-                Ok(false)
-            };
-        };
-        (context, terminal.shell_prompt_id())
-    };
-    let retry_path_completion = matches!(key, Key::Named(NamedKey::Tab));
-    let Some(settings) =
-        prepare_command_editor_settings(host, tab_id, &config, context, retry_path_completion)
-    else {
-        return Ok(false);
-    };
-    let mut write_error = None;
-    let (handled, view) = {
-        let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
-            return Ok(false);
-        };
-        let editor_was_empty = target.command_editor.is_empty();
-        let outcome = if matches!(
-            input,
-            EditorInput::Enter | EditorInput::Vim(commands41::VimKey::Enter)
-        ) {
-            EditOutcome::Submitted(target.command_editor.take_submission())
-        } else {
-            apply_input(&mut target.command_editor, input.clone(), &settings)
-        };
-        match outcome {
-            EditOutcome::Submitted(command) => {
-                if super::shell_editing::submit_shell_input(target, prompt, command, &config) {
-                    (true, None)
-                } else {
-                    write_error = Some("Could not submit: terminal input is full or closed");
-                    super::restore_shell_editor(target);
-                    let view =
-                        command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
-                    (true, view)
-                }
-            }
-            EditOutcome::NoCompletion => (false, None),
-            EditOutcome::Updated | EditOutcome::CompletionPending => {
-                let view =
-                    command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
-                (true, view)
-            }
-            EditOutcome::Canceled => {
-                if control_c {
-                    super::shell_editing::invalidate_shell_submission(target);
-                    let result = target.writer.write_interrupt(b"\x03", 0);
-                    discard_unforwarded_input((&mut host.keyboard, &mut host.mouse), tab_id);
-                    if result.is_ok() {
-                        super::shell_editing::interrupt_shell_editor_at(target, prompt);
-                        unpark_thread_if_started(&target.terminal_thread);
-                        (true, None)
-                    } else {
-                        write_error = Some("Could not cancel: terminal input is full or closed");
-                        super::restore_shell_editor(target);
-                        let view = command_editor_view(
-                            &mut target.command_editor,
-                            &settings,
-                            config.vim_mode,
-                        );
-                        (true, view)
-                    }
-                } else {
-                    let view =
-                        command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
-                    (true, view)
-                }
-            }
-            EditOutcome::Ignored => {
-                if control_c
-                    && editor_was_empty
-                    && super::shell_editing::owns_empty_fish_prompt(target, prompt)
-                    && !target.writer.has_pending_paste()
-                {
-                    return Ok(true);
-                }
-                if ignored_command_editor_input_falls_through(
-                    &input,
-                    key,
-                    modifiers,
-                    editor_was_empty,
-                ) || (can_forward_key
-                    && editor_was_empty
-                    && (target.hooked_shell == Some(hooks41::Shell::PowerShell)
-                        || target.terminal.lock().shell_prompt_history_file()
-                            == Some(&terminal41::ShellHistoryFile::Disabled))
-                    && modifiers.is_empty()
-                    && matches!(key, Key::Named(NamedKey::ArrowUp))
-                    && history_arrow)
-                {
-                    (false, None)
-                } else {
-                    let view =
-                        command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
-                    (true, view)
-                }
-            }
-        }
-    };
-    if handled {
-        reset_tab_viewport_and_invalidate(&host.input.endpoints, tab_id);
-        clear_terminal_selection_for_tab(host, tab_id);
-        let allow_handoff =
-            !multiline_arrow && can_forward_key && shell_handoff_key(key, modifiers);
-        let policy = match input {
-            EditorInput::Vim(commands41::VimKey::Escape) => {
-                super::shell_editing::ShellEditPolicy::KeepVimMode
-            }
-            EditorInput::Cancel if !control_c => super::shell_editing::ShellEditPolicy::ClearDraft,
-            _ if history_arrow => {
-                super::shell_editing::ShellEditPolicy::HistoryArrow { allow_handoff }
-            }
-            _ if allow_handoff => super::shell_editing::ShellEditPolicy::Handoff,
-            _ => super::shell_editing::ShellEditPolicy::Local,
-        };
-        let has_edit = view.is_some();
-        if !set_command_editor_view(host, tab_id, view, policy)? && has_edit && allow_handoff {
-            return Ok(false);
-        }
-    }
-    write_error.map_or(Ok(handled), Err)
-}
-
-fn shell_handoff_key(
-    key: &Key,
-    modifiers: ModifiersState,
-) -> bool {
-    // Recognize keys a shell can interpret in its own insertion keymap.
-    // In particular, a term41 Vim command like `x` must not become shell text.
-    matches!(
-        command_editor_input(key, modifiers, false),
-        Some(
-            EditorInput::Backspace
-                | EditorInput::Delete
-                | EditorInput::MoveLeft
-                | EditorInput::MoveRight
-                | EditorInput::MoveHome
-                | EditorInput::MoveEnd
-                | EditorInput::MoveLineStart
-                | EditorInput::MoveLineEnd
-                | EditorInput::MoveWordLeft
-                | EditorInput::MoveWordRight
-                | EditorInput::DeleteWordLeft
-                | EditorInput::DeleteWordRight
-                | EditorInput::KillToStart
-                | EditorInput::KillToEnd
-                | EditorInput::Yank
-                | EditorInput::HistoryPrevious
-                | EditorInput::HistoryNext
-                | EditorInput::Complete
-        )
-    )
 }
 
 pub(crate) fn handle_key_event(
@@ -1351,15 +1114,11 @@ pub(super) fn route_local_input(
     {
         super::permissions::discard_stale_raw_paste_permissions(host);
     }
-    match handle_command_editor_input(
-        host,
-        tab_id,
-        key,
-        modifiers,
-        source == InputSource::Ime,
-        produced_text,
-        source != InputSource::Ime,
-    ) {
+    let editor_origin = match source {
+        InputSource::Keyboard | InputSource::NativeOption => EditorInputOrigin::Keyboard,
+        InputSource::Ime => EditorInputOrigin::Ime,
+    };
+    match handle_command_editor_input(host, tab_id, key, modifiers, produced_text, editor_origin) {
         Ok(handled) => (!handled).then_some(tab_id),
         Err(error) => {
             show_toast(host, error);

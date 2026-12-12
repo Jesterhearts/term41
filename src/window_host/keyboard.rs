@@ -602,6 +602,8 @@ mod tests {
     #[cfg(unix)]
     use super::super::input::handle_modifiers_changed;
     #[cfg(unix)]
+    use super::super::tests::capture_pty_input;
+    #[cfg(unix)]
     use super::super::tests::reserve_remaining_input;
     use super::*;
 
@@ -695,7 +697,6 @@ mod tests {
     #[test]
     fn native_option_text_reaches_the_pty_and_keeps_kitty_key_identity() {
         use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
         use super::super::tests::ready_echo_pty;
 
         for (query, expected) in [
@@ -732,14 +733,8 @@ mod tests {
             }
             handle_modifiers_changed(&mut host, ModifiersState::ALT);
             handle_key_release(&mut host, physical);
-            host.input
-                .endpoints
-                .get_mut(&tab)
-                .unwrap()
-                .writer
-                .write(b"|")
-                .unwrap();
-            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
         }
     }
 
@@ -747,7 +742,6 @@ mod tests {
     #[test]
     fn kitty_repeats_a_modified_key_with_current_modifiers() {
         use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
         use super::super::tests::ready_echo_pty;
 
         for (query, disable_events, expected) in [
@@ -796,14 +790,8 @@ mod tests {
                 }
             }
             handle_key_release(&mut host, physical);
-            host.input
-                .endpoints
-                .get_mut(&tab)
-                .unwrap()
-                .writer
-                .write(b"|")
-                .unwrap();
-            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
         }
     }
 
@@ -811,7 +799,6 @@ mod tests {
     #[test]
     fn kitty_repeats_and_releases_a_modified_reset_key_with_current_modifiers() {
         use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
         use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
@@ -847,15 +834,9 @@ mod tests {
             );
             handle_key_release(&mut host, physical);
         }
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
         assert_eq!(
-            read_pty_until(&mut reader, b"|", timeout),
+            capture_pty_input(writer, &mut reader, timeout),
             b"\x1b[127;5:1u\x1b[127;1:2u\x1b[127;1:3u\x7f\x7f|"
         );
     }
@@ -866,7 +847,6 @@ mod tests {
         use config41::keybindings::Keybindings;
 
         use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
         use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
@@ -909,15 +889,9 @@ mod tests {
         assert_eq!(viewport_offset(&host), 24);
         assert!(!host.keyboard.forwarded_keys.contains_key(&held));
         assert!(!host.keyboard.local_keys.contains_key(&held));
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
         assert_eq!(
-            read_pty_until(&mut reader, b"|", timeout),
+            capture_pty_input(writer, &mut reader, timeout),
             b"\x1b[97;1:1u\x1b[97;1:3u|"
         );
     }
@@ -926,7 +900,6 @@ mod tests {
     #[test]
     fn application_keypad_uses_physical_keys_for_presses_and_repeats() {
         use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
         use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
@@ -996,15 +969,9 @@ mod tests {
         );
         keypad_up(&mut host);
         keypad_begin(&mut host);
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
         assert_eq!(
-            read_pty_until(&mut reader, b"|", timeout),
+            capture_pty_input(writer, &mut reader, timeout),
             b"\x1bOx\x1bOx\x1b[A\x1b[A\x1bOn\x1bOn\x1bOu\x1bOu88\x1b[A\x1b[A\x1b[57419;1:1u\x1b[57419;1:2u\x1b[57419;1:3u\
               \x1b[57427;1:1u\x1b[57427;1:2u\x1b[57427;1:3u|"
         );
@@ -1014,7 +981,6 @@ mod tests {
     #[test]
     fn vt52_key_presses_and_repeats_use_legacy_sequences() {
         use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
         use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
@@ -1074,15 +1040,9 @@ mod tests {
             KeyCode::ArrowUp,
             KeyLocation::Standard,
         );
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
         assert_eq!(
-            read_pty_until(&mut reader, b"|", timeout),
+            capture_pty_input(writer, &mut reader, timeout),
             b"\x1bA\x1bA\x1b?x\x1b?x\x1b?M\x1b?M77\x1b[1;1:1A\x1b[1;1:2A\x1b[1;1:3A|"
         );
     }
@@ -1091,7 +1051,6 @@ mod tests {
     #[test]
     fn detaching_a_tab_releases_its_held_kitty_key() {
         use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
         use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
@@ -1115,9 +1074,8 @@ mod tests {
         );
         let mut detached = host.take_input_endpoint(tab).unwrap();
         handle_key_release(&mut host, physical);
-        detached.writer.write(b"|").unwrap();
         assert_eq!(
-            read_pty_until(&mut reader, b"|", timeout),
+            capture_pty_input(&mut detached.writer, &mut reader, timeout),
             b"\x1b[97;1:1u\x1b[97;1:3u|"
         );
     }
@@ -1126,7 +1084,6 @@ mod tests {
     #[test]
     fn context_menus_swallow_new_keys_but_preserve_owed_releases() {
         use super::super::tests::headless_host;
-        use super::super::tests::read_pty_until;
         use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
@@ -1181,15 +1138,9 @@ mod tests {
             let state = host.render.input_state.lock();
             assert!(state.tab_context_menu.is_none() && state.gutter_popup.is_none());
             drop(state);
-            host.input
-                .endpoints
-                .get_mut(&tab)
-                .unwrap()
-                .writer
-                .write(b"|")
-                .unwrap();
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
             assert_eq!(
-                read_pty_until(&mut reader, b"|", timeout),
+                capture_pty_input(writer, &mut reader, timeout),
                 b"\x1b[97;1:1u\x1b[97;1:3u|"
             );
         }
@@ -1274,13 +1225,12 @@ mod tests {
             } else {
                 assert!(!writer.cancel_deferred_write());
             }
-            writer.write(b"|").unwrap();
             let expected = if committed {
                 b"paste|".as_slice()
             } else {
                 b"|".as_slice()
             };
-            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+            assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
         }
     }
 
@@ -1315,8 +1265,10 @@ mod tests {
         press(&mut host, true);
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
         assert!(endpoint.terminal.lock().search.query.is_empty());
-        endpoint.writer.write(b"|").unwrap();
-        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+        assert_eq!(
+            capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
+            b"|"
+        );
     }
 
     #[test]
@@ -1354,13 +1306,7 @@ mod tests {
         terminal41::TerminalProcessor::new()
             .process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b[20l");
         press(&mut host, true);
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
-        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"\r|");
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"\r|");
     }
 }
