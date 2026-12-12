@@ -708,6 +708,46 @@ mod tests {
     }
 
     #[test]
+    fn tab_accepts_one_word_from_selected_history_completion() {
+        let (mut editor, settings) = editor_with_selected_history_completion();
+
+        apply_input(&mut editor, EditorInput::Complete, &settings);
+
+        let view = editor.view(&settings);
+        assert_eq!(view.text, "cargo clippy");
+        assert_eq!(view.completion.as_deref(), Some(" --all"));
+    }
+
+    #[test]
+    fn right_arrow_accepts_full_selected_history_completion() {
+        let (mut editor, settings) = editor_with_selected_history_completion();
+
+        apply_input(&mut editor, EditorInput::MoveRight, &settings);
+
+        let view = editor.view(&settings);
+        assert_eq!(view.text, "cargo clippy --all");
+        assert!(view.completion.is_none());
+    }
+
+    fn editor_with_selected_history_completion() -> (CommandEditor, EditorSettings) {
+        let settings = EditorSettings {
+            history_entries: vec![
+                HistoryEntry::external("cargo clippy --all"),
+                HistoryEntry::external("cargo check --workspace"),
+            ],
+            ..EditorSettings::default()
+        };
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("cargo".to_owned()),
+            &settings,
+        );
+        apply_input(&mut editor, EditorInput::HistoryNext, &settings);
+        (editor, settings)
+    }
+
+    #[test]
     fn backspace_deletes_before_empty_selection() {
         assert_deletes_before_empty_selection(EditorInput::Backspace, "a", 1);
     }
