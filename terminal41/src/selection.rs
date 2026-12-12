@@ -167,6 +167,16 @@ mod integration_tests {
     }
 
     #[test]
+    fn explicit_line_feed_breaks_an_existing_wrap() {
+        let mut term = TestTerm::new(4, 4, 100, 16, 8);
+        term.process(b"ABCDE\x1b[H1234\r\nXYZ");
+
+        assert_copied_text(&mut term, 1, 2, "1234\nXYZ");
+        term.resize(8, 4);
+        assert_copied_text(&mut term, 1, 2, "1234\nXYZ");
+    }
+
+    #[test]
     fn inserting_a_line_keeps_it_separate_from_the_wrapped_line_above() {
         let mut term = TestTerm::new(4, 4, 100, 16, 8);
         term.process(b"ABCDE\x1b[2;1H\x1b[LXYZ");

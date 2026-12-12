@@ -36,6 +36,18 @@ pub(crate) fn execute_with_scrollback_policy(
         | AsciiControlBytes::VerticalTab
         | AsciiControlBytes::FormFeed => {
             screen::ensure_cursor_row_exists(screen, viewport);
+            let abs_row = screen::active_row_index(screen, viewport);
+            if screen
+                .grid
+                .rows
+                .get(abs_row)
+                .is_some_and(|row| row.wrapped || row.wrap_end.is_some())
+            {
+                screen.grid.track_selection_row(abs_row);
+                let row = &mut screen.grid.rows[abs_row];
+                row.wrapped = false;
+                row.wrap_end = None;
+            }
             screen.cursor.col = super::visible_cursor_column(screen, viewport);
             if newline_mode {
                 screen.cursor.col = carriage_return_column(screen);
