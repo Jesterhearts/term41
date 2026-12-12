@@ -80,6 +80,10 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   }
 
   __term41_emit_history() {
+    if [[ ${HISTFILE:-} == /dev/null || ${HISTFILE:-} -ef /dev/null ]]; then
+      printf '\033]133;H;disabled\007'
+      return
+    fi
     if [[ -n ${ATUIN_SESSION:-}${ATUIN_HISTORY_ID:-} ]]; then
       local __term41_atuin
       if __term41_atuin=$(type -P atuin); then
@@ -217,13 +221,25 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     builtin trap "$1"$'\n''__term41_after_user_debug "$?"' DEBUG
   }
 
+  __term41_bash_history_start() {
+    local __term41_entry
+    if [[ -n ${HISTIGNORE:-} ]]; then
+      __term41_emit_osc133 'C;term41=;bash-history-filtered'
+    elif __term41_entry=$(HISTTIMEFORMAT= builtin history 1 && printf .) &&
+         [[ ${__term41_entry%$'\n.'} =~ ^[[:space:]]*[0-9]+[[:space:]][[:space:]](.*)$ ]]; then
+      printf '\033]133;C;term41=;bash-history=%s\007' "$(__term41_percent_encode_path "${BASH_REMATCH[1]}")"
+    else
+      __term41_emit_osc133 'C;term41=;bash-history-unknown'
+    fi
+  }
+
   __term41_update_ps0() {
     # Remove only our contribution before honoring the current promptvars setting.
     PS0=${PS0-}
     PS0=${PS0#"$__term41_ps0_prefix"}
     __term41_ps0_prefix=
     if __term41_bash_supports_ps0 && shopt -q promptvars; then
-      __term41_ps0_prefix='\033]133;C;term41=;bash-history${HISTIGNORE:+-filtered}\007'
+      __term41_ps0_prefix='$(__term41_bash_history_start)'
       # shellcheck disable=SC2016
       __term41_ps0_prefix='${__term41_command_running:0:$((__term41_command_running=1,0))}'"$__term41_ps0_prefix"
       PS0="$__term41_ps0_prefix$PS0"
@@ -2242,7 +2258,7 @@ bindkey '^Xr' reset_test_prompt
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert_eq!(
             osc133_markers(&stdout),
-            ["A;bash=1", "B", "C;term41=;bash-history", "D;0"]
+            ["A;bash=1", "B", "C;term41=;bash-history-unknown", "D;0"]
         );
         assert!(stdout.contains("\x1b]7;file://localhost/term41%20test\x07"));
     }
@@ -2264,11 +2280,11 @@ bindkey '^Xr' reset_test_prompt
         assert_eq!(
             markers,
             [
-                "C;term41=;bash-history",
+                "C;term41=;bash-history=HISTIGNORE%3D%27echo%20sample%2A%27",
                 "C;term41=;bash-history-filtered",
                 "C;term41=;bash-history-filtered",
-                "C;term41=;bash-history",
-                "C;term41=;bash-history",
+                "C;term41=;bash-history=echo%20ordinary",
+                "C;term41=;bash-history=exit%200",
             ]
         );
     }
@@ -2550,6 +2566,59 @@ bindkey '^Xr' reset_test_prompt
             physical.canonicalize().unwrap().display()
         )));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_null_history_paths_disable_recording_without_opening_the_device() {
+        let root = create_temp_dir().unwrap();
+        std::os::unix::fs::symlink("/dev/null", root.join("null-alias")).unwrap();
+        let script = format!(
+            "{BASH_HOOK}\nset -o history\nHISTSIZE=100 HISTFILESIZE=100\nfor HISTFILE in /dev/null /dev/../dev/null null-alias ordinary; do __term41_emit_history \"$PWD\"; done\nunset HISTFILE"
+        );
+        let output = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script])
+            .current_dir(&root)
+            .env_remove("BASH_ENV")
+            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+            .env_remove("ATUIN_SESSION")
+            .env_remove("ATUIN_HISTORY_ID")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let markers: Vec<_> = stdout
+            .split("\x1b]133;")
+            .skip(1)
+            .filter_map(|part| part.split_once('\x07').map(|(marker, _)| marker))
+            .collect();
+        assert_eq!(&markers[..3], ["H;disabled", "H;disabled", "H;disabled"]);
+        assert!(markers[3].ends_with("/ordinary"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_native_history_is_encoded_without_evaluating_command_text() {
+        let command = "printf '%s' '!! $(printf unsafe) [*] \\ !'\nsecond line\n";
+        let script = format!(
+            "{BASH_HOOK}\nset -o history\nhistory -c\nHISTTIMEFORMAT='%s '\nbuiltin history -s -- \"$1\"; __term41_bash_history_start\nunset HISTFILE"
+        );
+        let output = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", &script, "bash", command])
+            .env_remove("BASH_ENV")
+            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+            .env_remove("HISTIGNORE")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            osc133_markers(&stdout),
+            [
+                "C;term41=;bash-history=printf%20%27%25s%27%20%27%21%21%20%24%28printf%20unsafe%29%20%5B%2A%5D%20%5C%20%21%27%0Asecond%20line%0A"
+            ]
+        );
     }
 
     #[cfg(unix)]

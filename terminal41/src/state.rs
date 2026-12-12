@@ -371,6 +371,19 @@ impl Terminal {
         self.shell_prompt_trust.executed_prompt == Some((prompt, true))
     }
 
+    pub fn shell_prompt_history_matches(
+        &self,
+        prompt: u64,
+        command: &str,
+    ) -> bool {
+        self.shell_prompt_allows_history(prompt)
+            && self
+                .shell_prompt_trust
+                .executed_bash_command
+                .as_deref()
+                .is_none_or(|accepted| accepted == command)
+    }
+
     pub fn fish_prompt_awaiting_history(&self) -> Option<u64> {
         self.shell_prompt_trust.fish_prompt_awaiting_history()
     }

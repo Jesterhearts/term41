@@ -1839,25 +1839,51 @@ pub(crate) fn launch_from_endpoint(
 pub(crate) fn handle_key_event(
     host: &mut WindowHost,
     event: KeyEvent,
-    key_without_modifiers: Key,
-    text_with_all_modifiers: Option<smol_str::SmolStr>,
 ) {
-    let KeyEvent {
-        logical_key: key,
-        location,
-        physical_key: physical,
-        repeat,
-        ..
-    } = event;
-    handle_key_press(
+    let key_without_modifiers = event.key_without_modifiers();
+    let modified_text = event.text_with_all_modifiers().map(smol_str::SmolStr::new);
+    handle_platform_key_press(
         host,
-        key,
-        location,
-        physical,
-        repeat,
+        event.logical_key,
+        event.location,
+        event.physical_key,
+        event.repeat,
         key_without_modifiers,
-        text_with_all_modifiers,
+        event.text,
+        modified_text,
     );
+}
+
+fn handle_platform_key_press(
+    host: &mut WindowHost,
+    key: Key,
+    location: KeyLocation,
+    physical: PhysicalKey,
+    repeat: bool,
+    key_without_modifiers: Key,
+    text: Option<smol_str::SmolStr>,
+    modified_text: Option<smol_str::SmolStr>,
+) {
+    if !matches!(key, Key::Character(_) | Key::Named(_) | Key::Unidentified(_)) {
+        return;
+    }
+    if cfg!(target_os = "linux")
+        && key == Key::Named(NamedKey::Space)
+        && text.is_none()
+        && modified_text.is_none()
+    {
+        return;
+    }
+    let text = if host
+        .keyboard
+        .modifiers
+        .intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER)
+    {
+        modified_text
+    } else {
+        text.or(modified_text)
+    };
+    handle_key_press(host, key, location, physical, repeat, key_without_modifiers, text);
 }
 
 fn lookup_binding(
@@ -4546,6 +4572,80 @@ mod tests {
             );
         }
 
+        for command in [
+            "!!",
+            "!echo",
+            "^HISTIGNORE^HISTIGNORE^",
+            "histchars='@~'",
+            "@@",
+            "~histchars~histchars~",
+            "unset histchars",
+        ] {
+            if command.starts_with("histchars=") || command == "unset histchars" {
+                host.input
+                    .endpoints
+                    .get_mut(&id)
+                    .unwrap()
+                    .writer
+                    .write(format!("{command}\r").as_bytes())
+                    .unwrap();
+            } else {
+                handle_ime_commit(&mut host, command);
+                enter(&mut host);
+            }
+            pump(&mut host, ready.as_bytes());
+        }
+        host.input
+            .endpoints
+            .get_mut(&id)
+            .unwrap()
+            .writer
+            .write(b"HISTFILE=/dev/null\r")
+            .unwrap();
+        pump(&mut host, ready.as_bytes());
+        handle_ime_commit(&mut host, "echo discarded history");
+        enter(&mut host);
+        pump(&mut host, ready.as_bytes());
+        let restore = format!("HISTFILE={}\r", quote(&root.path().join("bash.history")));
+        host.input
+            .endpoints
+            .get_mut(&id)
+            .unwrap()
+            .writer
+            .write(restore.as_bytes())
+            .unwrap();
+        pump(&mut host, ready.as_bytes());
+
+        std::os::unix::fs::symlink("/dev/null", root.path().join("null-alias")).unwrap();
+        host.input
+            .endpoints
+            .get_mut(&id)
+            .unwrap()
+            .writer
+            .write(b"HISTFILE=null-alias\r")
+            .unwrap();
+        pump(&mut host, ready.as_bytes());
+        handle_ime_commit(&mut host, "echo discarded alias history");
+        enter(&mut host);
+        pump(&mut host, ready.as_bytes());
+        host.input
+            .endpoints
+            .get_mut(&id)
+            .unwrap()
+            .writer
+            .write(restore.as_bytes())
+            .unwrap();
+        pump(&mut host, ready.as_bytes());
+        let ordinary = [
+            "echo ordinary accepted",
+            "printf '%s\\n' '!! $(printf literal) [*]'",
+        ];
+        for command in ordinary {
+            handle_ime_commit(&mut host, command);
+            enter(&mut host);
+            pump(&mut host, ready.as_bytes());
+        }
+
         std::fs::create_dir(root.path().join("changed")).unwrap();
         let accepted = "cd changed";
         handle_ime_commit(&mut host, accepted);
@@ -4569,7 +4669,7 @@ mod tests {
                 .iter()
                 .map(|entry| entry.command.as_str())
                 .collect::<Vec<_>>(),
-            [accepted]
+            [ordinary[0], ordinary[1], accepted]
         );
     }
 

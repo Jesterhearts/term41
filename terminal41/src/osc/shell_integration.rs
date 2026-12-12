@@ -62,6 +62,7 @@ pub(crate) struct ShellPromptTrust {
     pub(crate) authenticated: bool,
     pub(crate) prompt_id: u64,
     pub(crate) executed_prompt: Option<(u64, bool)>,
+    pub(crate) executed_bash_command: Option<String>,
     pub(crate) execution_prompt: Option<(u64, Option<PromptShell>)>,
     fish_execution_allows_history: Option<bool>,
     drawing_hooked_prompt: bool,
@@ -93,6 +94,7 @@ impl ShellPromptTrust {
             token: self.token.take(),
             prompt_id: self.prompt_id,
             executed_prompt: self.executed_prompt,
+            executed_bash_command: self.executed_bash_command.take(),
             ..Self::default()
         };
     }
@@ -229,14 +231,24 @@ impl ShellPromptTrust {
                             );
                             return true;
                         }
+                        self.executed_bash_command = None;
                         let record_history = match shell {
                             Some(PromptShell::Fish) => false,
-                            Some(PromptShell::Bash) => history == b"bash-history",
+                            Some(PromptShell::Bash) => {
+                                self.executed_bash_command =
+                                    history.strip_prefix(b"bash-history=").and_then(|command| {
+                                        percent_encoding::percent_decode(command)
+                                            .decode_utf8()
+                                            .ok()
+                                            .map(|command| command.into_owned())
+                                    });
+                                self.executed_bash_command.is_some()
+                            }
                             Some(PromptShell::Zsh) => history == b"zsh-history",
                             Some(PromptShell::PowerShell) => false,
                             None => history.is_empty(),
                         };
-                        self.executed_prompt = Some((prompt, record_history));
+                        self.executed_prompt = Some((prompt, history_enabled && record_history));
                     }
                 } else {
                     self.execution_prompt = execution_prompt;
@@ -357,7 +369,7 @@ fn bash_history_requires_permission_from_the_matching_execution_marker() {
     term.set_shell_prompt_token(Some("local"));
     let mut previous = None;
     for (serial, execution, recorded) in [
-        (1, "C;term41=local;bash-history", true),
+        (1, "C;term41=local;bash-history=echo%20ordinary", true),
         (2, "C;term41=local;bash-history-filtered", false),
         (3, "C;term41=local", false),
         (4, "C;term41=local;unknown", false),
@@ -371,6 +383,13 @@ fn bash_history_requires_permission_from_the_matching_execution_marker() {
         assert!(!term.shell_prompt_allows_history(prompt));
         term.process(format!("\x1b]133;{execution}\x07\x1b]133;D;0\x07").as_bytes());
         assert_eq!(term.shell_prompt_allows_history(prompt), recorded);
+        assert_eq!(
+            term.shell_prompt_history_matches(prompt, "echo ordinary"),
+            recorded
+        );
+        assert!(!term.shell_prompt_history_matches(prompt, "!!"));
+        assert!(!term.shell_prompt_history_matches(prompt, "!echo"));
+        assert!(!term.shell_prompt_history_matches(prompt, "^ordinary^other^"));
         if serial == 5 {
             assert_eq!(term.last_executed_shell_prompt(), previous);
         } else {
