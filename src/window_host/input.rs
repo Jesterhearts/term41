@@ -3489,9 +3489,11 @@ mod tests {
         std::fs::write(
             &rc_path,
             format!(
-                "cd {}\nunset PROMPT_COMMAND __TERM41_SHELL_INTEGRATION_INSTALLED\nPS0= \
-                 PS1='primary> ' PS2='secondary> '\nset +o history\n. {}\n",
+                "cd {}\nunset PROMPT_COMMAND __TERM41_SHELL_INTEGRATION_INSTALLED ATUIN_SESSION \
+                 ATUIN_HISTORY_ID\nPS0= PS1='primary> ' PS2='secondary> '\nHISTFILE={} \
+                 HISTSIZE=100 HISTFILESIZE=100 HISTCONTROL=ignorespace\nset -o history\n. {}\n",
                 quote(root.path()),
+                quote(&root.path().join("bash.history")),
                 quote(&hook_path)
             ),
         )

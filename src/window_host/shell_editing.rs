@@ -1,4 +1,5 @@
 use commands41::CommandLineView;
+use terminal41::ShellHistoryFile;
 use terminal41::ShellIntegrationPhase;
 
 use super::InputEndpoint;
@@ -39,6 +40,7 @@ pub(super) fn submit_shell_input(
     }
     target.shell_editing.submission = if !command.starts_with(char::is_whitespace)
         && !command.is_empty()
+        && terminal.shell_prompt_history_file() != Some(&ShellHistoryFile::Disabled)
     {
         let persistent = terminal
             .shell_prompt_directory()
@@ -432,6 +434,109 @@ mod tests {
         assert_eq!(
             read_pty_until(&mut reader, b"new draft", timeout),
             b"new draft"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn saves_history_only_when_the_submitted_prompt_does_not_disable_it() {
+        use std::time::Duration;
+
+        use super::super::TabId;
+        use super::super::input::apply_terminal_effects;
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("term41-history.sqlite3");
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        let tab = TabId(1);
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        let terminal = endpoint.terminal.clone();
+        let (mut host, _) = headless_host();
+        *host.command.history_writer.borrow_mut() =
+            crate::history_runtime::spawn_history_writer(path.clone(), || {});
+        assert!(host.command.history_writer.borrow().is_some());
+        host.input.endpoints.insert(tab, endpoint);
+        let mut processor = terminal41::TerminalProcessor::new();
+        let config = config41::CommandEditorConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        for (report, command, save) in [
+            ("", "echo no history report", true),
+            (
+                "\x1b]133;H;term41=test-token;unknown\x07",
+                "echo unknown report",
+                true,
+            ),
+            (
+                "\x1b]133;H;term41=wrong;disabled\x07",
+                "echo wrong token",
+                true,
+            ),
+            (
+                "\x1b]133;H;term41=test-token;disabled\x07",
+                "echo private",
+                false,
+            ),
+            ("", " echo leading space", false),
+        ] {
+            let prompt = format!(
+                "\r\n{report}\x1b]133;P;term41=test-token;file://localhost{}\x07\x1b]133;A\x07$ \
+                 \x1b]133;B;term41=test-token\x07",
+                root.path().display(),
+            );
+            processor.process_bytes(&mut terminal.lock(), prompt.as_bytes());
+            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+            adopt_shell_input(endpoint);
+            let prompt = terminal.lock().shell_prompt_id();
+            assert!(submit_shell_input(
+                endpoint,
+                prompt,
+                command.into(),
+                &config
+            ));
+            assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"\r");
+
+            let effects = processor.process_bytes(
+                &mut terminal.lock(),
+                b"\x1b]133;C;term41=test-token\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \
+                  \x1b]133;B;term41=test-token\x07",
+            );
+            assert_eq!(terminal.lock().last_executed_shell_prompt(), prompt);
+            apply_terminal_effects(&mut host, tab, effects);
+            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+            let mut editor = endpoint.command_editor.clone();
+            let settings = EditorSettings::default();
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
+            let recalled = editor.view(&settings).text;
+            if save {
+                assert_eq!(recalled, command);
+            } else {
+                assert_eq!(recalled, "echo wrong token");
+            }
+        }
+        drop(host);
+        let store = history41::open(&path).unwrap();
+        let mut saved: Vec<_> = history41::all_commands(&store)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.command)
+            .collect();
+        saved.sort_unstable();
+        assert_eq!(
+            saved,
+            [
+                "echo no history report",
+                "echo unknown report",
+                "echo wrong token"
+            ]
         );
     }
 
