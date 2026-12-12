@@ -325,7 +325,8 @@ pub(crate) fn command_editor_settings(
         current_dir: context.filesystem_dir,
         home_dir,
         max_history: config.max_history,
-        allow_multiline_history: context.bracketed_paste,
+        allow_multiline_history: context.bracketed_paste
+            && (shell != Some(hooks41::Shell::Bash) || context.bash_multiline_replay),
         escape_character: shell.map_or('\\', hooks41::Shell::escape_character),
         path_completion_syntax: path_completion_syntax(shell),
         path_completion,

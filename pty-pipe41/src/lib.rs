@@ -725,18 +725,22 @@ struct ActivePaste {
 }
 
 struct WriterPaste {
-    span: Range<usize>,
-    frame_len: usize,
+    spans: Vec<PasteSpan>,
     held: HeldInput,
 }
 
-impl WriterPaste {
+struct PasteSpan {
+    range: Range<usize>,
+    frame_len: usize,
+}
+
+impl PasteSpan {
     fn new(
         data: &[u8],
-        span: Range<usize>,
+        range: Range<usize>,
         bracketed: bool,
     ) -> io::Result<Self> {
-        let data = data.get(span.clone()).ok_or(io::ErrorKind::InvalidInput)?;
+        let data = data.get(range.clone()).ok_or(io::ErrorKind::InvalidInput)?;
         let frame_len = if !bracketed {
             0
         } else if data
@@ -752,9 +756,27 @@ impl WriterPaste {
         } else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
+        Ok(Self { range, frame_len })
+    }
+}
+
+impl WriterPaste {
+    fn new(
+        data: &[u8],
+        spans: impl IntoIterator<Item = Range<usize>>,
+        bracketed: bool,
+    ) -> io::Result<Self> {
+        let mut checked = Vec::new();
+        let mut end = 0;
+        for span in spans {
+            if span.start < end {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            end = span.end;
+            checked.push(PasteSpan::new(data, span, bracketed)?);
+        }
         Ok(Self {
-            span,
-            frame_len,
+            spans: checked,
             held: HeldInput::default(),
         })
     }
@@ -1612,10 +1634,26 @@ impl PtyWriter {
         span: Range<usize>,
         bracketed: bool,
     ) -> io::Result<InputDelivery> {
-        let mut paste = WriterPaste::new(&data, span, bracketed)?;
+        self.write_edit_with_pastes(data, std::iter::once(span), bracketed, None)
+    }
+
+    pub fn write_edit_with_pastes(
+        &mut self,
+        data: Vec<u8>,
+        spans: impl IntoIterator<Item = Range<usize>>,
+        bracketed: bool,
+        predecessor: Option<&InputDelivery>,
+    ) -> io::Result<InputDelivery> {
+        if predecessor.is_some_and(|delivery| !delivery.belongs_to(&self.queue)) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut paste = WriterPaste::new(&data, spans, bracketed)?;
         let mut queue = self.queue.lock();
         if queue.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if predecessor.is_some_and(InputDelivery::discarded) {
+            return Err(io::ErrorKind::Interrupted.into());
         }
         if queue.deferred.is_some() || data.len() > queue.available(self.capacity) {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -1649,7 +1687,7 @@ impl PtyWriter {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let deferred = queue.deferred.take().unwrap_or_default();
-        let mut paste = WriterPaste::new(data, 0..data.len(), bracketed)?;
+        let mut paste = WriterPaste::new(data, std::iter::once(0..data.len()), bracketed)?;
         if data.len() + deferred.bytes.len() > queue.available(self.capacity) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -1740,6 +1778,7 @@ fn pump_writer(
 
         let mut offset = 0;
         let mut canceled_at = None;
+        let mut paste_index = 0;
         while offset < chunk.bytes.len() {
             if chunk
                 .permitted
@@ -1761,23 +1800,24 @@ fn pump_writer(
             let mut limit = MAX_READ_CHUNK;
             if let Some(paste) = &chunk.paste {
                 limit = MAX_PASTE_WRITE;
-                if offset < paste.span.start {
-                    end = paste.span.start;
+                while paste
+                    .spans
+                    .get(paste_index)
+                    .is_some_and(|span| offset >= span.range.end)
+                {
+                    paste_index += 1;
+                    canceled_at = None;
+                }
+                let span = paste.spans.get(paste_index);
+                if let Some(span) = span.filter(|span| offset >= span.range.start) {
+                    end = span.range.end;
                     if canceled {
-                        end = end.min(paste_edit_key_end(&chunk.bytes[..offset], offset));
-                        if end == offset {
+                        if offset == span.range.start {
                             break;
                         }
-                    }
-                } else if offset < paste.span.end {
-                    end = paste.span.end;
-                    if canceled {
-                        if offset == paste.span.start {
-                            break;
-                        }
-                        let close = end - paste.frame_len;
+                        let close = end - span.frame_len;
                         let prefix_end = *canceled_at.get_or_insert_with(|| {
-                            let mut boundary = offset.max(paste.span.start + paste.frame_len);
+                            let mut boundary = offset.max(span.range.start + span.frame_len);
                             while boundary < close && chunk.bytes[boundary] & 0xc0 == 0x80 {
                                 boundary += 1;
                             }
@@ -1785,19 +1825,22 @@ fn pump_writer(
                         });
                         if offset < prefix_end {
                             end = prefix_end;
-                        } else if paste.frame_len == 0 {
+                        } else if span.frame_len == 0 {
                             break;
                         } else {
                             offset = offset.max(close);
                         }
                     }
-                } else if canceled {
-                    end = end.min(paste_edit_key_end(
-                        &chunk.bytes[paste.span.end..offset],
-                        offset,
-                    ));
-                    if end == offset {
-                        break;
+                } else {
+                    let start = paste_index
+                        .checked_sub(1)
+                        .map_or(0, |i| paste.spans[i].range.end);
+                    end = span.map_or(end, |span| span.range.start);
+                    if canceled {
+                        end = end.min(paste_edit_key_end(&chunk.bytes[start..offset], offset));
+                        if end == offset {
+                            break;
+                        }
                     }
                 }
             }
@@ -1840,6 +1883,8 @@ fn paste_edit_key_end(
         offset + 1
     } else if bytes.ends_with(b"\x1b") {
         offset + 2
+    } else if bytes.iter().rev().take_while(|&&byte| byte == 0x18).count() % 2 == 1 {
+        offset + 1
     } else {
         offset
     }
@@ -2667,6 +2712,36 @@ mod tests {
             assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
             respond.send(Ok(expected.len())).unwrap();
         }
+    }
+
+    #[test]
+    fn canceled_edit_closes_only_the_paste_in_progress() {
+        let (mut writer, attempted, respond) = stepped_writer(8192);
+        let prefix = b"\x01\x0b";
+        let first = b"\x1b[200~first\x1b[201~";
+        let second = b"\x1b[200~\xc3\xa9\nthird\x1b[201~";
+        let boundary = prefix.len() + first.len();
+        let delivery = writer
+            .write_edit_with_pastes(
+                [prefix.as_slice(), first, second, b"\x18\x18"].concat(),
+                [prefix.len()..boundary, boundary..boundary + second.len()],
+                true,
+                None,
+            )
+            .unwrap();
+        writer.write_followup(&delivery, b"\r", true).unwrap();
+        for expected in [prefix.as_slice(), first] {
+            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
+            respond.send(Ok(expected.len())).unwrap();
+        }
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), second);
+        writer.write_interrupt(b"\x03", 0).unwrap();
+        respond.send(Ok(7)).unwrap();
+        for expected in [b"\xa9".as_slice(), b"\x1b[201~", b"\x03"] {
+            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
+            respond.send(Ok(expected.len())).unwrap();
+        }
+        assert!(delivery.discarded());
     }
 
     #[test]

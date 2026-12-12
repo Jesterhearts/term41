@@ -22,6 +22,7 @@ pub(crate) struct CommandEditorContext {
     pub(crate) current_dir: Option<PathBuf>,
     pub(crate) filesystem_dir: Option<PathBuf>,
     pub(crate) bracketed_paste: bool,
+    pub(crate) bash_multiline_replay: bool,
 }
 
 pub(crate) fn completion_directory(terminal: &Terminal) -> Option<&std::path::Path> {
@@ -46,6 +47,7 @@ pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<Command
             .map(std::path::Path::to_owned),
         filesystem_dir: completion_directory(terminal).map(std::path::Path::to_owned),
         bracketed_paste: terminal.modes.bracketed_paste,
+        bash_multiline_replay: terminal.bash_multiline_replay(),
     })
 }
 

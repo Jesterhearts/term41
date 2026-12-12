@@ -119,7 +119,7 @@ pub(crate) enum ShellEditPolicy {
     Local,
     Paste,
     Handoff,
-    MultilineArrow,
+    HistoryArrow { allow_handoff: bool },
     ClearDraft,
     KeepVimMode,
 }
@@ -194,7 +194,7 @@ pub(super) fn has_multiline_draft(target: &InputEndpoint) -> bool {
         .shell_editing
         .sent
         .as_ref()
-        .is_some_and(|(text, _)| text.contains('\n'))
+        .is_some_and(|(text, _)| text.contains(['\n', '\t']))
 }
 
 pub(super) fn owns_empty_fish_prompt(
@@ -298,7 +298,7 @@ pub(crate) fn sync_shell_input(
             ShellEditPolicy::ClearDraft => {
                 Err("The shell prompt changed before Escape could clear it")
             }
-            ShellEditPolicy::MultilineArrow => {
+            ShellEditPolicy::HistoryArrow { .. } => {
                 Err("The shell prompt changed before Up/Down movement")
             }
             _ => Ok(false),
@@ -308,40 +308,35 @@ pub(crate) fn sync_shell_input(
         return Ok(false);
     }
     let bracketed_paste = terminal.modes.bracketed_paste;
+    let bash_replay = target.hooked_shell == Some(hooks41::Shell::Bash)
+        && bracketed_paste
+        && terminal.bash_multiline_replay();
     let app_cursor = terminal41::view::app_cursor_keys(terminal.active());
     drop(terminal);
     let (text, cursor) = target.shell_editing.sent.as_ref().unwrap();
-    let edit = super::shell_edit::shell_edit_bytes(
-        text,
-        *cursor,
-        &view.text,
-        view.cursor,
-        bracketed_paste,
-        app_cursor,
-    )
-    .or_else(|error| {
-        if error == ShellEditError::RequiresShell
-            && matches!(policy, ShellEditPolicy::MultilineArrow)
-            && target.hooked_shell == Some(hooks41::Shell::Bash)
-            && bracketed_paste
-            && *text == view.text
-            && let Some(edit) = super::shell_edit::bash_multiline_cursor_edit(
-                text,
-                *cursor,
-                view.cursor,
-                app_cursor,
-            )
-        {
-            Ok(edit)
-        } else {
-            Err(error)
-        }
-    });
+    let history_arrow = matches!(policy, ShellEditPolicy::HistoryArrow { .. });
+    let multiline_arrow =
+        history_arrow && (text.contains(['\n', '\t']) || view.text.contains(['\n', '\t']));
+    let replace = bash_replay && multiline_arrow && (text != &view.text || *cursor != view.cursor);
+    let edit = if replace {
+        super::shell_edit::bash_replace_buffer(&view.text, view.cursor)
+    } else {
+        super::shell_edit::shell_edit_bytes(
+            text,
+            *cursor,
+            &view.text,
+            view.cursor,
+            bracketed_paste,
+            app_cursor,
+        )
+        .map(|edit| (edit, 0..0))
+    };
     match edit {
-        Ok(edit) => {
+        Ok((edit, suffix)) => {
             let mut terminal = target.terminal.lock();
             if terminal.shell_prompt_id() != target.shell_editing.prompt
                 || terminal.modes.bracketed_paste != bracketed_paste
+                || (replace && !terminal.bash_multiline_replay())
                 || terminal41::view::app_cursor_keys(terminal.active()) != app_cursor
             {
                 drop(terminal);
@@ -349,12 +344,18 @@ pub(crate) fn sync_shell_input(
                 return Err("The shell input state changed before the edit could be sent");
             }
             let has_bytes = !edit.bytes.is_empty();
-            let written = if matches!(policy, ShellEditPolicy::Paste) && has_bytes {
-                let bracketed = bracketed_paste && !edit.insertion.is_empty();
-                match target
-                    .writer
-                    .write_edit_paste(edit.bytes, edit.insertion, bracketed)
-                {
+            let written = if (replace || matches!(policy, ShellEditPolicy::Paste)) && has_bytes {
+                let bracketed =
+                    bracketed_paste && (!edit.insertion.is_empty() || !suffix.is_empty());
+                let spans = [edit.insertion, suffix]
+                    .into_iter()
+                    .filter(|span| !span.is_empty());
+                match target.writer.write_edit_with_pastes(
+                    edit.bytes,
+                    spans,
+                    bracketed,
+                    target.shell_editing.paste.as_ref(),
+                ) {
                     Ok(delivery) => {
                         target.shell_editing.paste = Some(delivery);
                         true
@@ -396,14 +397,22 @@ pub(crate) fn sync_shell_input(
         {
             handoff_shell_cancel(target)
         }
-        Err(ShellEditError::RequiresShell) if matches!(policy, ShellEditPolicy::Handoff) => {
+        Err(ShellEditError::RequiresShell) if multiline_arrow => {
+            restore_shell_editor(target);
+            Err("Up/Down movement is limited for this multiline draft; input unchanged")
+        }
+        Err(ShellEditError::RequiresShell)
+            if matches!(
+                policy,
+                ShellEditPolicy::Handoff
+                    | ShellEditPolicy::HistoryArrow {
+                        allow_handoff: true
+                    }
+            ) =>
+        {
             restore_shell_editor(target);
             suspend_shell_editing(target);
             Ok(false)
-        }
-        Err(ShellEditError::RequiresShell) if matches!(policy, ShellEditPolicy::MultilineArrow) => {
-            restore_shell_editor(target);
-            Err("Up/Down movement is limited for this multiline draft; input unchanged")
         }
         Err(ShellEditError::RequiresShell) => {
             restore_shell_editor(target);

@@ -742,7 +742,14 @@ Notes:
   candidates also include fuzzy matches after prefix matches; fuzzy matches never create ghost text
   and require explicit Up/Down selection before Tab or Right accepts them. Suggestions appear at the
   live shell cursor. The shell handles wrapping, multi-line layout, and any shell syntax
-  highlighting. Up/Down move between input lines when possible.
+  highlighting. Up/Down move between input lines when possible. In hooked Bash 5.2 or newer,
+  term41 can also cycle past multiline history entries and restore the draft at its original cursor.
+  This requires bracketed paste and the standard Readline Emacs bindings for `Ctrl+A`, `Ctrl+K`,
+  `Ctrl+X Ctrl+X`, and `Ctrl+L`. The hook checks these at each prompt without rebinding any keys.
+  If the check fails, term41 omits multiline and tabbed Bash entries from inline history and
+  completion. An unsupported Up/Down edit leaves the live multiline draft unchanged; use the
+  shell's history search (`Ctrl+R`) or toggle off inline editing for native history. Bindings
+  changed by custom widgets while the same prompt is active are not rechecked until the next prompt.
 
   Mouse drag uses normal terminal selection, including command text. Copy and right-click copy the
   selected terminal text. Paste, middle-click primary selection paste, and right-click paste apply

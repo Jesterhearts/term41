@@ -823,12 +823,13 @@ fn handle_command_editor_input(
     if !super::shell_editing_active(target) {
         return Ok(false);
     }
-    let multiline_arrow = matches!(
+    let history_arrow = matches!(
         input,
         EditorInput::HistoryPrevious
             | EditorInput::HistoryNext
             | EditorInput::Vim(commands41::VimKey::ArrowUp | commands41::VimKey::ArrowDown)
-    ) && super::shell_editing::has_multiline_draft(target);
+    );
+    let multiline_arrow = history_arrow && super::shell_editing::has_multiline_draft(target);
     let command_words = super::editor_command_words(host, tab_id, &config);
     let (context, prompt) = {
         let terminal = host.input.endpoints[&tab_id].terminal.lock();
@@ -948,7 +949,9 @@ fn handle_command_editor_input(
                 super::shell_editing::ShellEditPolicy::KeepVimMode
             }
             EditorInput::Cancel if !control_c => super::shell_editing::ShellEditPolicy::ClearDraft,
-            _ if multiline_arrow => super::shell_editing::ShellEditPolicy::MultilineArrow,
+            _ if history_arrow => {
+                super::shell_editing::ShellEditPolicy::HistoryArrow { allow_handoff }
+            }
             _ if allow_handoff => super::shell_editing::ShellEditPolicy::Handoff,
             _ => super::shell_editing::ShellEditPolicy::Local,
         };
@@ -3769,7 +3772,7 @@ mod tests {
             let (mut host, _) = headless_host();
             let mut term = TestTerm::new_80x24();
             term.set_shell_prompt_token(Some("keyboard-test"));
-            term.process(b"\x1b[?2004h\x1b]133;A;term41=keyboard-test;bash=1\x07$ \x1b]133;B;term41=keyboard-test\x07");
+            term.process(b"\x1b[?2004h\x1b]133;A;term41=keyboard-test;bash=1;multiline-replay=1\x07$ \x1b]133;B;term41=keyboard-test\x07");
             if application_cursor {
                 term.process(b"\x1b[?1h");
             }
@@ -3821,6 +3824,161 @@ mod tests {
                 "{output:?}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bash_multiline_history_replay_preserves_position_without_submitting() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::reserve_remaining_input;
+        use super::super::tests::test_pty;
+
+        let timeout = Duration::from_secs(5);
+        let tab = TabId(1);
+        let root = tempfile::tempdir().unwrap();
+        let marker = root.path().join("executed");
+        let hooks = hooks41::install_shell_hooks_with_environment(
+            hooks41::ShellDetection::Supported {
+                shell: hooks41::Shell::Bash,
+                path: "bash".into(),
+            },
+            Default::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let hook_path = hooks
+            .command()
+            .env
+            .iter()
+            .find(|(key, _)| key == "__TERM41_BASH_INIT")
+            .unwrap();
+        let hook_path = std::path::Path::new(&hook_path.1).with_file_name("term41.bash");
+        let rc = root.path().join("bashrc");
+        std::fs::write(
+            &rc,
+            format!(
+                "unset PROMPT_COMMAND HISTFILE ATUIN_SESSION ATUIN_HISTORY_ID\nPS1='test-prompt> \
+                 '\nbind 'set enable-bracketed-paste on'\nbind -x '\"\\e[99~\": printf \
+                 \"\\\\nPOINT:%s:LINE:%q:END\\\\n\" \"$READLINE_POINT\" \"$READLINE_LINE\"; \
+                 READLINE_LINE=; READLINE_POINT=0'\n. '{}'\n",
+                hook_path.display(),
+            ),
+        )
+        .unwrap();
+        let script = format!(
+            "export TERM=xterm-256color LC_ALL=C.UTF-8 INPUTRC=/dev/null; unset BASH_ENV ENV \
+             POSIXLY_CORRECT SHELLOPTS BASHOPTS __TERM41_SHELL_INTEGRATION_INSTALLED; exec bash \
+             --noprofile --rcfile '{}' -i",
+            rc.display(),
+        );
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(hooks.prompt_token());
+        let (mut endpoint, _pty, mut reader) = test_pty(tab, term.inner, &script);
+        let ready = format!(
+            "test-prompt> \x1b]133;B;term41={}\x07",
+            hooks.prompt_token().unwrap()
+        );
+        let output = read_pty_until(&mut reader, ready.as_bytes(), timeout);
+        assert!(output.ends_with(ready.as_bytes()), "{output:?}");
+        let mut processor = terminal41::TerminalProcessor::new();
+        processor.process_bytes(&mut endpoint.terminal.lock(), &output);
+        if !endpoint.terminal.lock().bash_multiline_replay() {
+            assert!(
+                std::process::Command::new("bash")
+                    .args([
+                        "--noprofile",
+                        "--norc",
+                        "-c",
+                        "(( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < \
+                         2) ))"
+                    ])
+                    .status()
+                    .unwrap()
+                    .success(),
+                "{output:?}",
+            );
+            return;
+        }
+        endpoint.hooked_shell = Some(hooks41::Shell::Bash);
+        let multiline = format!(": 'cafe\u{301}'\n\t: > '{}'\n", marker.display());
+        let draft = ": abcd";
+        let draft_cursor = 3;
+        let single = ": older";
+        endpoint.command_editor.record_submission(single, 20);
+        endpoint.command_editor.record_submission(&multiline, 20);
+        let (mut host, _) = headless_host();
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.render.input_state.lock().command_editor_config.enabled = true;
+        let press = |host: &mut WindowHost, key, code| {
+            paste_test_key(host, Key::Named(key), code, false);
+            handle_key_release(host, PhysicalKey::Code(code));
+        };
+        let up = |host: &mut WindowHost| press(host, NamedKey::ArrowUp, KeyCode::ArrowUp);
+        let down = |host: &mut WindowHost| press(host, NamedKey::ArrowDown, KeyCode::ArrowDown);
+        let view =
+            |host: &WindowHost| host.render.input_state.lock().command_editor_views[&tab].clone();
+        handle_ime_commit(&mut host, draft);
+        for _ in draft_cursor..draft.len() {
+            press(&mut host, NamedKey::ArrowLeft, KeyCode::ArrowLeft);
+        }
+        up(&mut host);
+        assert_eq!(view(&host).text, multiline);
+        let deadline = Instant::now() + timeout;
+        while host.input.endpoints[&tab].writer.has_pending_paste() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let reservation =
+            reserve_remaining_input(&mut host.input.endpoints.get_mut(&tab).unwrap().writer);
+        up(&mut host);
+        assert_eq!(view(&host).text, multiline);
+        drop(reservation);
+        up(&mut host);
+        assert_eq!(view(&host).text, single);
+        down(&mut host);
+        assert_eq!(view(&host).text, multiline);
+        down(&mut host);
+        assert_eq!(
+            (view(&host).text.as_str(), view(&host).cursor),
+            (draft, draft_cursor)
+        );
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"\x1b[99~")
+            .unwrap();
+        let output = read_pty_until(&mut reader, ready.as_bytes(), timeout);
+        assert!(output.ends_with(ready.as_bytes()), "{output:?}");
+        assert!(
+            output
+                .windows(b"POINT:3:LINE::\\ abcd:END".len())
+                .any(|bytes| bytes == b"POINT:3:LINE::\\ abcd:END"),
+            "{output:?}"
+        );
+        assert!(
+            !output
+                .windows(b"\x1b]133;C;".len())
+                .any(|bytes| bytes == b"\x1b]133;C;"),
+            "{output:?}"
+        );
+        assert!(!marker.exists());
+
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+        endpoint
+            .writer
+            .write(b"bind '\"\\C-kx\": accept-line'\r")
+            .unwrap();
+        let output = read_pty_until(&mut reader, ready.as_bytes(), timeout);
+        assert!(output.ends_with(ready.as_bytes()), "{output:?}");
+        processor.process_bytes(&mut endpoint.terminal.lock(), &output);
+        assert!(!endpoint.terminal.lock().bash_multiline_replay());
+        up(&mut host);
+        assert_eq!(view(&host).text, single);
+        assert!(!marker.exists());
     }
 
     #[cfg(unix)]

@@ -66,6 +66,7 @@ pub(crate) struct ShellPromptTrust {
     fish_execution_allows_history: Option<bool>,
     drawing_hooked_prompt: bool,
     prompt_serial: Option<(PromptShell, u64)>,
+    pub(crate) bash_multiline_replay: bool,
     redrawing_prompt: bool,
     pending_directory: Option<(PathBuf, PathBuf)>,
     pub(crate) directory: Option<(PathBuf, PathBuf)>,
@@ -187,6 +188,7 @@ impl ShellPromptTrust {
             }
             Some(ShellIntegrationAction::PromptStart) => {
                 let (token, shell_serial) = split_osc(args);
+                let (shell_serial, capabilities) = split_osc(shell_serial);
                 let serial = (protocol == b"133" && self.matches_token(token))
                     .then(|| parse_prompt_serial(shell_serial))
                     .flatten();
@@ -202,6 +204,8 @@ impl ShellPromptTrust {
                     && serial.is_some()
                     && serial == self.prompt_serial;
                 self.prompt_serial = serial;
+                self.bash_multiline_replay = matches!(serial, Some((PromptShell::Bash, _)))
+                    && capabilities == b"multiline-replay=1";
                 self.authenticated = false;
                 if !self.redrawing_prompt {
                     self.execution_prompt = None;
@@ -323,6 +327,27 @@ fn execution_requires_an_authenticated_marker_for_the_submitted_prompt() {
     term.process(b"\x1b]133;D;130\x07\x1b]133;C;term41=local\x07");
     assert_eq!(term.last_executed_shell_prompt(), Some(first));
     assert_eq!(term.shell_prompt_awaiting_execution(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn multiline_replay_requires_an_authenticated_bash_prompt() {
+    let mut term = crate::test_support::TestTerm::new_80x24();
+    term.set_shell_prompt_token(Some("local"));
+    for (start, available) in [
+        ("133;A;term41=wrong;bash=1;multiline-replay=1", false),
+        ("633;A;term41=local;bash=1;multiline-replay=1", false),
+        ("133;A;term41=local;zsh=1;multiline-replay=1", false),
+        ("133;A;term41=local;bash=2;multiline-replay=1", true),
+        ("133;A;term41=local;bash=3", false),
+    ] {
+        term.process(format!("\x1b]{start}\x07").as_bytes());
+        assert!(!term.bash_multiline_replay());
+        term.process(b"$ \x1b]133;B;term41=local\x07");
+        assert_eq!(term.bash_multiline_replay(), available, "{start}");
+        term.process(b"\x1b]133;C;term41=local;bash-history\x07");
+        assert!(!term.bash_multiline_replay());
+    }
 }
 
 #[cfg(test)]

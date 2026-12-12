@@ -92,25 +92,28 @@ pub(super) fn shell_edit_bytes(
     Ok(ShellEdit { bytes, insertion })
 }
 
-pub(super) fn bash_multiline_cursor_edit(
+pub(super) fn bash_replace_buffer(
     text: &str,
-    from: usize,
-    to: usize,
-    app_cursor: bool,
-) -> Option<ShellEdit> {
-    if !text.contains('\n')
-        || !text.bytes().all(|byte| matches!(byte, b'\n' | b' '..=b'~'))
-        || from > text.len()
-        || to > text.len()
-    {
-        return None;
+    cursor: usize,
+) -> Result<(ShellEdit, Range<usize>), ShellEditError> {
+    if !text.is_char_boundary(cursor) {
+        return Err(ShellEditError::Invalid("invalid cursor boundary"));
     }
-    let mut bytes = Vec::new();
-    move_cursor(&mut bytes, from, to, app_cursor);
-    Some(ShellEdit {
-        bytes,
-        insertion: 0..0,
-    })
+    if text
+        .chars()
+        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    {
+        return Err(ShellEditError::Invalid(
+            "control characters cannot be inserted into shell input",
+        ));
+    }
+    let mut bytes = b"\x01\x0b".to_vec();
+    let insertion = insert_text(&mut bytes, &text[..cursor], true)?;
+    let suffix = insert_text(&mut bytes, &text[cursor..], true)?;
+    if cursor != text.len() {
+        bytes.extend_from_slice(b"\x18\x18");
+    }
+    Ok((ShellEdit { bytes, insertion }, suffix))
 }
 
 fn insert_text(
@@ -264,6 +267,7 @@ mod tests {
     fn controls_cannot_break_out_of_bracketed_paste() {
         for text in ["\x1b[201~\n", "\u{009b}201~\n", "a\rb"] {
             assert!(shell_edit_bytes("", 0, text, text.len(), true, false).is_err());
+            assert!(bash_replace_buffer(text, text.len()).is_err());
         }
     }
 }

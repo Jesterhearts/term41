@@ -132,6 +132,27 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     __term41_emit_cwd
   }
 
+  __term41_bash_multiline_replay() {
+    [[ $- == *i* && -t 0 && -t 2 ]] || return 1
+    (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 2) )) || return 1
+    local __term41_vars __term41_bindings __term41_binding __term41_key
+    __term41_vars=$(builtin bind -v 2>/dev/null) || return 1
+    [[ $'\n'$__term41_vars$'\n' == *$'\nset editing-mode emacs\n'* &&
+       $'\n'$__term41_vars$'\n' == *$'\nset keymap emacs\n'* &&
+       $'\n'$__term41_vars$'\n' == *$'\nset enable-bracketed-paste on\n'* ]] || return 1
+    __term41_bindings=$(builtin bind -p && builtin bind -s && builtin bind -X) 2>/dev/null || return 1
+    for __term41_binding in '"\C-a": beginning-of-line' '"\C-k": kill-line' \
+        '"\e[200~": bracketed-paste-begin' '"\C-x\C-x": exchange-point-and-mark' \
+        '"\C-l": clear-screen'; do
+      __term41_key=${__term41_binding%%\": *}
+      [[ $'\n'$__term41_bindings$'\n' == *$'\n'"$__term41_binding"$'\n'* &&
+         $'\n'$__term41_bindings$'\n' != *$'\n'"$__term41_key"[!\"]* ]] || return 1
+    done
+    for __term41_key in '"\e' '"\e[' '"\e[2' '"\e[20' '"\e[200' '"\C-x'; do
+      [[ $'\n'$__term41_bindings$'\n' != *$'\n'"$__term41_key"'"'* ]] || return 1
+    done
+  }
+
   __term41_wrap_prompt() {
     local __term41_old_prefix=${__term41_ps1_prefix-}
     local __term41_suffix='\[\033]133;B\007\]'
@@ -139,7 +160,11 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       PS1=${PS1//"$__term41_old_prefix"/}
     fi
     __term41_prompt_serial=$(( ${__term41_prompt_serial:-0} + 1 ))
-    __term41_ps1_prefix='\[\033]133;A;bash='"$__term41_prompt_serial"'\007\]'
+    local __term41_replay=
+    if __term41_bash_multiline_replay; then
+      __term41_replay=';multiline-replay=1'
+    fi
+    __term41_ps1_prefix='\[\033]133;A;bash='"$__term41_prompt_serial$__term41_replay"'\007\]'
     PS1="$__term41_ps1_prefix${PS1//"$__term41_suffix"/}$__term41_suffix"
   }
 

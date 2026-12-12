@@ -354,6 +354,10 @@ impl Terminal {
             .then_some(self.shell_prompt_trust.prompt_id)
     }
 
+    pub fn bash_multiline_replay(&self) -> bool {
+        self.trusted_shell_prompt() && self.shell_prompt_trust.bash_multiline_replay
+    }
+
     pub fn last_executed_shell_prompt(&self) -> Option<u64> {
         self.shell_prompt_trust
             .executed_prompt
