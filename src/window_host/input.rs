@@ -1058,6 +1058,19 @@ fn cancel_pending_paste(
     }
 }
 
+fn cancel_paste_for_interrupt(
+    endpoint: &mut InputEndpoint,
+    devices: (&mut KeyboardRuntime, &mut super::MouseRuntime),
+    tab_id: TabId,
+) {
+    if let Some(pending) = endpoint
+        .pending_local_paste
+        .take_if(|paste| paste.destination != LocalPasteDestination::Search)
+    {
+        cancel_pending_paste(endpoint, &pending, devices, tab_id);
+    }
+}
+
 fn settle_deferred_input(
     (keyboard, mouse): (&mut KeyboardRuntime, &mut super::MouseRuntime),
     tab_id: TabId,
@@ -2526,6 +2539,9 @@ fn route_local_input(
             host.window.as_ref(),
         );
         return None;
+    }
+    if plain_control_character_key(key, modifiers, "c") {
+        cancel_paste_for_interrupt(target, (&mut host.keyboard, &mut host.mouse), tab_id);
     }
     match handle_command_editor_input(
         host,
@@ -4123,6 +4139,97 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn press_ctrl_c(host: &mut WindowHost) {
+        let key = Key::Character("c".into());
+        let physical = PhysicalKey::Code(KeyCode::KeyC);
+        host.keyboard.modifiers = ModifiersState::CONTROL;
+        handle_key_press(
+            host,
+            key.clone(),
+            KeyLocation::Standard,
+            physical,
+            false,
+            key,
+            Some("\x03".into()),
+        );
+        handle_key_release(host, physical);
+        host.keyboard.modifiers = ModifiersState::empty();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_cancels_raw_paste_and_preserves_terminal_key_encoding() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        for (kitty, clipboard, interrupt) in [
+            (false, "", b"\x03".as_slice()),
+            (true, "stale", b"\x1b[99;5:1u\x1b[99;5:3u"),
+        ] {
+            let (mut host, replies) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new_80x24();
+            term.clipboard = clip41::Clipboard::in_memory();
+            if kitty {
+                term.process(b"\x1b[>11u");
+            }
+            let (endpoint, _pty, mut reader) =
+                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            let timeout = Duration::from_secs(5);
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+
+            let paste = |host: &mut WindowHost, text| {
+                host.input.endpoints[&tab]
+                    .terminal
+                    .lock()
+                    .clipboard
+                    .set(ClipboardKind::Clipboard, text);
+                request_local_paste(
+                    host,
+                    tab,
+                    ClipboardKind::Clipboard,
+                    LocalPasteDestination::Terminal,
+                );
+            };
+            let deliver_reply = |host: &mut WindowHost| loop {
+                if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                    replies.recv_timeout(timeout).unwrap()
+                {
+                    host.handle_tab_message(id, reply);
+                    break;
+                }
+            };
+            paste(&mut host, clipboard);
+            handle_ime_commit(&mut host, "discarded");
+            let enter = Key::Named(NamedKey::Enter);
+            let enter_physical = PhysicalKey::Code(KeyCode::Enter);
+            handle_key_press(
+                &mut host,
+                enter.clone(),
+                KeyLocation::Standard,
+                enter_physical,
+                false,
+                enter,
+                None,
+            );
+            press_ctrl_c(&mut host);
+            assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
+            handle_key_release(&mut host, enter_physical);
+            assert_eq!(read_pty_until(&mut reader, interrupt, timeout), interrupt);
+
+            paste(&mut host, "fresh");
+            deliver_reply(&mut host);
+            assert!(host.input.endpoints[&tab].pending_local_paste.is_some());
+            deliver_reply(&mut host);
+            assert_eq!(read_pty_until(&mut reader, b"fresh", timeout), b"fresh");
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn canceling_close_other_tabs_waits_for_the_renderer_before_routing_input() {
         use super::super::tests::headless_host;
@@ -4412,6 +4519,70 @@ mod tests {
     #[test]
     fn disabling_the_editor_cancels_a_pending_paste_and_dependent_enter() {
         check_editor_paste_ordering(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ctrl_c_cancels_editor_paste_and_the_live_command() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("paste-test"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07\x1b[>11u");
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.clipboard.set(ClipboardKind::Clipboard, "stale");
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.render.input_state.lock().command_editor_config.enabled = true;
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        let type_key = |host: &mut WindowHost, key: Key| {
+            assert_eq!(
+                route_local_input(host, &key, InputSource::Keyboard, None),
+                None
+            );
+        };
+        type_key(&mut host, Key::Character("command".into()));
+        assert_eq!(read_pty_until(&mut reader, b"command", timeout), b"command");
+        assert!(request_editor_paste(
+            &mut host,
+            tab,
+            ClipboardKind::Clipboard
+        ));
+        type_key(&mut host, Key::Character(" extra".into()));
+        type_key(&mut host, Key::Named(NamedKey::Enter));
+
+        press_ctrl_c(&mut host);
+        let endpoint = &host.input.endpoints[&tab];
+        assert!(endpoint.pending_local_paste.is_none());
+        assert!(endpoint.command_editor.is_empty());
+        assert!(!super::super::shell_editing_active(endpoint));
+        assert_eq!(read_pty_until(&mut reader, b"\x03", timeout), b"\x03");
+
+        loop {
+            if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                replies.recv_timeout(timeout).unwrap()
+            {
+                host.handle_tab_message(id, reply);
+                break;
+            }
+        }
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
     }
 
     #[cfg(unix)]
