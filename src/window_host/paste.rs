@@ -1808,15 +1808,250 @@ mod tests {
     }
 
     #[cfg(unix)]
+    struct EditorPastePty {
+        host: WindowHost,
+        tab: TabId,
+        replies: std::sync::mpsc::Receiver<crate::app::AppEvent>,
+        _pty: pty_pipe41::Pty,
+        reader: pty_pipe41::PtyReader,
+    }
+
+    #[cfg(unix)]
+    impl EditorPastePty {
+        const TIMEOUT: Duration = Duration::from_secs(5);
+
+        fn with_draft() -> Self {
+            use super::super::test_support::headless_host;
+            use super::super::test_support::ready_echo_pty;
+
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("paste-test"));
+            term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
+            term.clipboard = clip41::Clipboard::in_memory();
+            let tab = TabId(1);
+            let (endpoint, pty, reader) = ready_echo_pty(tab, term.inner);
+            let (mut host, replies) = headless_host();
+            host.render.input_state.lock().command_editor_config.enabled = true;
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            let mut fixture = Self {
+                host,
+                tab,
+                replies,
+                _pty: pty,
+                reader,
+            };
+            fixture.type_key(Key::Character("echo ".into()));
+            assert_eq!(fixture.capture_input(), b"echo |");
+            fixture
+        }
+
+        fn endpoint(&self) -> &InputEndpoint {
+            &self.host.input.endpoints[&self.tab]
+        }
+
+        fn capture_input(&mut self) -> Vec<u8> {
+            let writer = &mut self.host.input.endpoints.get_mut(&self.tab).unwrap().writer;
+            capture_pty_input(writer, &mut self.reader, Self::TIMEOUT)
+        }
+
+        fn type_key(
+            &mut self,
+            key: Key,
+        ) {
+            assert_eq!(
+                route_local_input(&mut self.host, &key, InputSource::Keyboard, None),
+                None
+            );
+        }
+
+        fn request_paste(
+            &mut self,
+            clipboard: &str,
+        ) {
+            self.endpoint()
+                .terminal
+                .lock()
+                .clipboard
+                .set(ClipboardKind::Clipboard, clipboard);
+            assert!(request_editor_paste(
+                &mut self.host,
+                self.tab,
+                ClipboardKind::Clipboard
+            ));
+        }
+
+        fn deliver_clipboard_reply(&mut self) {
+            use crate::app::AppEvent;
+
+            loop {
+                if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
+                    self.replies.recv_timeout(Self::TIMEOUT).unwrap()
+                {
+                    assert_eq!(id, self.tab);
+                    self.host.handle_tab_message(id, reply);
+                    break;
+                }
+            }
+        }
+
+        fn expect_toast(
+            &self,
+            expected: &str,
+        ) {
+            let state = self.host.render.input_state.lock();
+            assert_eq!(state.toast.as_ref().unwrap().text, expected);
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn editor_paste_reaches_the_pty_before_later_text_and_enter() {
-        check_editor_paste_ordering(false);
+        let mut fixture = EditorPastePty::with_draft();
+        fixture.request_paste("one");
+
+        // Hold the clipboard reply while the host processes later input.
+        fixture.type_key(Key::Named(NamedKey::Space));
+        let host = &mut fixture.host;
+        let press = |host: &mut WindowHost, key, code, location, unmodified, text| {
+            handle_key_press(
+                host,
+                key,
+                location,
+                PhysicalKey::Code(code),
+                false,
+                unmodified,
+                text,
+            );
+        };
+        for (modifier, code, mods) in [
+            (
+                NamedKey::Control,
+                KeyCode::ControlLeft,
+                ModifiersState::CONTROL,
+            ),
+            (NamedKey::Shift, KeyCode::ShiftLeft, ModifiersState::SHIFT),
+        ] {
+            let key = Key::Named(modifier);
+            handle_modifiers_changed(host, mods);
+            press(host, key.clone(), code, KeyLocation::Left, key, None);
+            if modifier == NamedKey::Shift {
+                press(
+                    host,
+                    Key::Character("T".into()),
+                    KeyCode::KeyT,
+                    KeyLocation::Standard,
+                    Key::Character("t".into()),
+                    Some("T".into()),
+                );
+                handle_key_release(host, PhysicalKey::Code(KeyCode::KeyT));
+            }
+            handle_key_release(host, PhysicalKey::Code(code));
+            handle_modifiers_changed(host, ModifiersState::empty());
+        }
+        handle_ime_commit(host, "wo");
+        let enter = Key::Named(NamedKey::Enter);
+        press(
+            host,
+            enter.clone(),
+            KeyCode::Enter,
+            KeyLocation::Standard,
+            enter,
+            Some("\r".into()),
+        );
+        fixture.type_key(Key::Character("after enter".into()));
+        assert!(super::super::shell_editing_active(fixture.endpoint()));
+        assert_eq!(fixture.capture_input(), PTY_MARKER);
+
+        fixture.deliver_clipboard_reply();
+        fixture.expect_toast("Queued editor actions canceled after leaving the editor");
+        assert_eq!(fixture.capture_input(), b"one Two\r|");
     }
 
     #[cfg(unix)]
     #[test]
     fn disabling_the_editor_cancels_a_pending_paste_and_dependent_input() {
-        check_editor_paste_ordering(true);
+        let mut fixture = EditorPastePty::with_draft();
+        fixture.request_paste("one");
+        super::super::command_runtime::toggle_command_editor(&mut fixture.host);
+        fixture.host.handle_window_event(
+            winit::event::WindowEvent::Ime(winit::event::Ime::Preedit("composing".into(), None)),
+            false,
+        );
+        fixture.type_key(Key::Named(NamedKey::Enter));
+        fixture.deliver_clipboard_reply();
+        fixture.expect_toast(
+            "Paste canceled because the command editor closed; queued input canceled",
+        );
+        fixture.host.handle_window_event(
+            winit::event::WindowEvent::Ime(winit::event::Ime::Commit("stale".into())),
+            false,
+        );
+        assert_eq!(fixture.capture_input(), PTY_MARKER);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_editor_paste_suppresses_ctrl_m() {
+        let mut fixture = EditorPastePty::with_draft();
+        let ctrl_m = |host: &mut WindowHost| {
+            let key = Key::Character("m".into());
+            host.keyboard.modifiers = ModifiersState::CONTROL;
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                PhysicalKey::Code(KeyCode::KeyM),
+                false,
+                key,
+                Some("\r".into()),
+            );
+            handle_key_release(host, PhysicalKey::Code(KeyCode::KeyM));
+            host.keyboard.modifiers = ModifiersState::empty();
+        };
+        for (clipboard, enter_before_reply) in [("", true), ("", false), ("\x1b", false)] {
+            fixture.request_paste(clipboard);
+            if enter_before_reply {
+                ctrl_m(&mut fixture.host);
+            }
+            fixture.deliver_clipboard_reply();
+            if !enter_before_reply {
+                ctrl_m(&mut fixture.host);
+            }
+            assert_eq!(fixture.capture_input(), PTY_MARKER);
+            assert!(super::super::shell_editing_active(fixture.endpoint()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn expired_editor_paste_cancels_dependent_input() {
+        let mut fixture = EditorPastePty::with_draft();
+        fixture.request_paste("one");
+        fixture.type_key(Key::Character(" discarded".into()));
+        fixture.type_key(Key::Named(NamedKey::Enter));
+        assert_eq!(
+            expire_local_pastes(&mut fixture.host, Instant::now() + LOCAL_PASTE_TIMEOUT),
+            None
+        );
+        fixture.deliver_clipboard_reply();
+        fixture.expect_toast("Clipboard paste request expired; queued input canceled");
+        assert_eq!(fixture.capture_input(), PTY_MARKER);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_state_change_cancels_editor_paste_and_dependent_input() {
+        let mut fixture = EditorPastePty::with_draft();
+        fixture.request_paste("one");
+        fixture.type_key(Key::Named(NamedKey::Enter));
+        terminal41::TerminalProcessor::new()
+            .process_bytes(&mut fixture.endpoint().terminal.lock(), b"\x1b[?2004h");
+        fixture.deliver_clipboard_reply();
+        fixture.expect_toast(
+            "Paste canceled because the terminal state changed; queued input canceled",
+        );
+        assert_eq!(fixture.capture_input(), PTY_MARKER);
     }
 
     #[cfg(unix)]
@@ -2020,224 +2255,6 @@ mod tests {
             read_pty_until(&mut reader, b"\x1b[201~", timeout),
             b"\x1b[200~ next\x1b[201~"
         );
-    }
-
-    #[cfg(unix)]
-    fn check_editor_paste_ordering(disable_editor: bool) {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::ready_echo_pty;
-        use crate::app::AppEvent;
-
-        let mut term = TestTerm::new_80x24();
-        term.set_shell_prompt_token(Some("paste-test"));
-        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
-        term.clipboard = clip41::Clipboard::in_memory();
-        let tab_id = TabId(1);
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab_id, term.inner);
-        let timeout = Duration::from_secs(5);
-        let (mut host, replies) = headless_host();
-        host.render.input_state.lock().command_editor_config.enabled = true;
-        host.input.endpoints.insert(tab_id, endpoint);
-        host.input.active_tab = Some(tab_id);
-        let mut capture_input = |host: &mut WindowHost| {
-            let writer = &mut host.input.endpoints.get_mut(&tab_id).unwrap().writer;
-            capture_pty_input(writer, &mut reader, timeout)
-        };
-        let type_key = |host: &mut WindowHost, key: Key| {
-            assert_eq!(
-                route_local_input(host, &key, InputSource::Keyboard, None),
-                None
-            );
-        };
-        let ctrl_m = |host: &mut WindowHost| {
-            let key = Key::Character("m".into());
-            host.keyboard.modifiers = ModifiersState::CONTROL;
-            handle_key_press(
-                host,
-                key.clone(),
-                KeyLocation::Standard,
-                PhysicalKey::Code(KeyCode::KeyM),
-                false,
-                key,
-                Some("\r".into()),
-            );
-            handle_key_release(host, PhysicalKey::Code(KeyCode::KeyM));
-            host.keyboard.modifiers = ModifiersState::empty();
-        };
-        let deliver_clipboard_reply = |host: &mut WindowHost| loop {
-            if let AppEvent::Tab(id, reply @ TabMessage::LocalPasteReady { .. }) =
-                replies.recv_timeout(timeout).unwrap()
-            {
-                host.handle_tab_message(id, reply);
-                break;
-            }
-        };
-
-        type_key(&mut host, Key::Character("echo ".into()));
-        assert_eq!(capture_input(&mut host), b"echo |");
-        for (clipboard, enter_before_reply) in [("", true), ("", false), ("\x1b", false)] {
-            host.input.endpoints[&tab_id]
-                .terminal
-                .lock()
-                .clipboard
-                .set(ClipboardKind::Clipboard, clipboard);
-            assert!(request_editor_paste(
-                &mut host,
-                tab_id,
-                ClipboardKind::Clipboard
-            ));
-            if enter_before_reply {
-                ctrl_m(&mut host);
-            }
-            deliver_clipboard_reply(&mut host);
-            if !enter_before_reply {
-                ctrl_m(&mut host);
-            }
-            assert_eq!(capture_input(&mut host), PTY_MARKER);
-        }
-        let endpoint = &host.input.endpoints[&tab_id];
-        assert!(super::super::shell_editing_active(endpoint));
-        endpoint
-            .terminal
-            .lock()
-            .clipboard
-            .set(ClipboardKind::Clipboard, "one");
-
-        let expect_toast = |host: &WindowHost, expected: &str| {
-            assert_eq!(
-                host.render.input_state.lock().toast.as_ref().unwrap().text,
-                expected
-            );
-        };
-        if disable_editor {
-            assert!(request_editor_paste(
-                &mut host,
-                tab_id,
-                ClipboardKind::Clipboard
-            ));
-            super::super::command_runtime::toggle_command_editor(&mut host);
-            host.handle_window_event(
-                winit::event::WindowEvent::Ime(winit::event::Ime::Preedit(
-                    "composing".into(),
-                    None,
-                )),
-                false,
-            );
-            type_key(&mut host, Key::Named(NamedKey::Enter));
-            deliver_clipboard_reply(&mut host);
-            expect_toast(
-                &host,
-                "Paste canceled because the command editor closed; queued input canceled",
-            );
-            host.handle_window_event(
-                winit::event::WindowEvent::Ime(winit::event::Ime::Commit("stale".into())),
-                false,
-            );
-            assert_eq!(capture_input(&mut host), PTY_MARKER);
-            return;
-        }
-        assert!(request_editor_paste(
-            &mut host,
-            tab_id,
-            ClipboardKind::Clipboard
-        ));
-        type_key(&mut host, Key::Character(" discarded".into()));
-        type_key(&mut host, Key::Named(NamedKey::Enter));
-        assert_eq!(
-            expire_local_pastes(&mut host, Instant::now() + LOCAL_PASTE_TIMEOUT),
-            None
-        );
-        deliver_clipboard_reply(&mut host);
-        expect_toast(
-            &host,
-            "Clipboard paste request expired; queued input canceled",
-        );
-
-        assert!(request_editor_paste(
-            &mut host,
-            tab_id,
-            ClipboardKind::Clipboard
-        ));
-        type_key(&mut host, Key::Named(NamedKey::Enter));
-        let mut processor = terminal41::TerminalProcessor::new();
-        let process =
-            |processor: &mut terminal41::TerminalProcessor, host: &WindowHost, bytes: &[u8]| {
-                processor.process_bytes(&mut host.input.endpoints[&tab_id].terminal.lock(), bytes);
-            };
-        process(&mut processor, &host, b"\x1b[?2004h");
-        deliver_clipboard_reply(&mut host);
-        expect_toast(
-            &host,
-            "Paste canceled because the terminal state changed; queued input canceled",
-        );
-        process(&mut processor, &host, b"\x1b[?2004l");
-
-        assert!(request_editor_paste(
-            &mut host,
-            tab_id,
-            ClipboardKind::Clipboard
-        ));
-
-        // Hold the clipboard reply while the host processes later input.
-        let press = |host: &mut WindowHost, key, code, location, unmodified, text| {
-            handle_key_press(
-                host,
-                key,
-                location,
-                PhysicalKey::Code(code),
-                false,
-                unmodified,
-                text,
-            );
-        };
-        type_key(&mut host, Key::Named(NamedKey::Space));
-        for (modifier, code, mods) in [
-            (
-                NamedKey::Control,
-                KeyCode::ControlLeft,
-                ModifiersState::CONTROL,
-            ),
-            (NamedKey::Shift, KeyCode::ShiftLeft, ModifiersState::SHIFT),
-        ] {
-            let key = Key::Named(modifier);
-            handle_modifiers_changed(&mut host, mods);
-            press(&mut host, key.clone(), code, KeyLocation::Left, key, None);
-            if modifier == NamedKey::Shift {
-                press(
-                    &mut host,
-                    Key::Character("T".into()),
-                    KeyCode::KeyT,
-                    KeyLocation::Standard,
-                    Key::Character("t".into()),
-                    Some("T".into()),
-                );
-                handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyT));
-            }
-            handle_key_release(&mut host, PhysicalKey::Code(code));
-            handle_modifiers_changed(&mut host, ModifiersState::empty());
-        }
-        handle_ime_commit(&mut host, "wo");
-        let enter = Key::Named(NamedKey::Enter);
-        press(
-            &mut host,
-            enter.clone(),
-            KeyCode::Enter,
-            KeyLocation::Standard,
-            enter,
-            Some("\r".into()),
-        );
-        type_key(&mut host, Key::Character("after enter".into()));
-        assert!(super::super::shell_editing_active(
-            &host.input.endpoints[&tab_id]
-        ));
-        assert_eq!(capture_input(&mut host), PTY_MARKER);
-
-        deliver_clipboard_reply(&mut host);
-        expect_toast(
-            &host,
-            "Queued editor actions canceled after leaving the editor",
-        );
-        assert_eq!(capture_input(&mut host), b"one Two\r|");
     }
 
     #[test]

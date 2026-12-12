@@ -3287,8 +3287,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn canceling_close_other_tabs_waits_for_the_renderer_before_routing_input() {
+        use super::super::test_support::capture_pty_input;
         use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
         use super::super::test_support::ready_echo_pty;
         use crate::app::AppEvent;
         use crate::output_recording::PreparedRecording;
@@ -3390,15 +3390,9 @@ mod tests {
             assert_eq!(host.input.active_tab, Some(original));
             press(&mut host, Key::Character("y".into()), KeyCode::KeyY);
             for (id, mut reader) in readers {
-                host.input
-                    .endpoints
-                    .get_mut(&id)
-                    .unwrap()
-                    .writer
-                    .write(b"|")
-                    .unwrap();
+                let writer = &mut host.input.endpoints.get_mut(&id).unwrap().writer;
                 let expected: &[u8] = if id == original { b"y|" } else { b"|" };
-                assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+                assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
             }
             recorder.stop();
         }
@@ -3407,8 +3401,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_tab_close_blocks_new_input_until_the_renderer_selects_a_successor() {
+        use super::super::test_support::capture_pty_input;
         use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
         use super::super::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
@@ -3493,22 +3487,13 @@ mod tests {
                 Some("x".into()),
             );
         }
-        host.input
-            .endpoints
-            .get_mut(&TabId(1))
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
-        assert_eq!(read_pty_until(&mut ptys[0].1, b"|", timeout), b"|");
-        host.input
-            .endpoints
-            .get_mut(&TabId(2))
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
-        assert_eq!(read_pty_until(&mut ptys[1].1, b"|", timeout), b"\rxxx|");
+        let writer = &mut host.input.endpoints.get_mut(&TabId(1)).unwrap().writer;
+        assert_eq!(capture_pty_input(writer, &mut ptys[0].1, timeout), b"|");
+        let writer = &mut host.input.endpoints.get_mut(&TabId(2)).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut ptys[1].1, timeout),
+            b"\rxxx|"
+        );
     }
 
     #[test]
@@ -3527,7 +3512,22 @@ mod tests {
         let (mut host, _) = super::super::test_support::headless_host();
         let (send, actions) = mpsc::channel();
         host.render.event_tx = send;
-        super::super::open_close_window_confirmation(&mut host, vec![TabId(1), TabId(2)]);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_count = 2;
+        }
+        let tabs = vec![TabId(1), TabId(2)];
+        super::super::open_close_window_confirmation(&mut host, tabs.clone());
+        {
+            let state = host.render.input_state.lock();
+            let geometry =
+                super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+            let view = state.history_confirmation.as_ref().unwrap();
+            view.acknowledge_if_readable(geometry, Instant::now());
+            assert!(view.was_presented_at(geometry));
+        }
         host.keyboard.modifiers = ModifiersState::CONTROL;
         let key = Key::Character("y".into());
         handle_key_press(
@@ -3539,8 +3539,26 @@ mod tests {
             key,
             None,
         );
+        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyY));
         assert!(host.modals.confirmation.is_some());
         assert!(actions.try_recv().is_err());
+
+        host.keyboard.modifiers = ModifiersState::empty();
+        let enter = Key::Named(NamedKey::Enter);
+        handle_key_press(
+            &mut host,
+            enter.clone(),
+            KeyLocation::Standard,
+            PhysicalKey::Code(KeyCode::Enter),
+            false,
+            enter,
+            None,
+        );
+        assert!(host.modals.confirmation.is_none());
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(RenderEvent::CloseWindowConfirmed(closed)) if closed == tabs
+        ));
     }
 
     #[cfg(unix)]

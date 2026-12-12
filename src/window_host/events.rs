@@ -64,6 +64,21 @@ use crate::renderer::RenderEvent;
 use crate::renderer::compute_gutter_width;
 use crate::unpark_thread_if_started;
 
+fn initial_window_dimensions(
+    cell_width: u32,
+    cell_height: u32,
+    gutter: bool,
+) -> (u32, u32) {
+    let gutter_width = if gutter {
+        compute_gutter_width(cell_width)
+    } else {
+        0
+    };
+    let width = INITIAL_COLS * cell_width + gutter_width;
+    let height = INITIAL_ROWS * cell_height + renderer41::layout::tab_bar_height(cell_height);
+    (width, height)
+}
+
 pub(crate) fn create_window(
     event_loop: &ActiveEventLoop,
     cell_width: u32,
@@ -73,20 +88,11 @@ pub(crate) fn create_window(
     fixed_pixels: bool,
     #[cfg(target_os = "linux")] activation: Option<winit::window::ActivationToken>,
 ) -> Result<Arc<Window>, OsError> {
-    let gutter_width = if gutter {
-        compute_gutter_width(cell_width)
-    } else {
-        0
-    };
-    let pixel_width = INITIAL_COLS * cell_width + gutter_width;
-    let pixel_height = INITIAL_ROWS * cell_height + renderer41::layout::tab_bar_height(cell_height);
+    let (width, height) = initial_window_dimensions(cell_width, cell_height, gutter);
     let size = if fixed_pixels {
-        winit::dpi::Size::Physical(winit::dpi::PhysicalSize::new(pixel_width, pixel_height))
+        winit::dpi::Size::Physical(PhysicalSize::new(width, height))
     } else {
-        winit::dpi::Size::Logical(winit::dpi::LogicalSize::new(
-            pixel_width.into(),
-            pixel_height.into(),
-        ))
+        winit::dpi::Size::Logical(winit::dpi::LogicalSize::new(width.into(), height.into()))
     };
     let attrs = Window::default_attributes()
         .with_decorations(false)
@@ -370,14 +376,8 @@ impl WindowHost {
                     && !window.is_maximized()
                     && window.fullscreen().is_none()
                 {
-                    let width = INITIAL_COLS * cell_width
-                        + if gutter {
-                            compute_gutter_width(cell_width)
-                        } else {
-                            0
-                        };
-                    let height = INITIAL_ROWS * cell_height
-                        + renderer41::layout::tab_bar_height(cell_height);
+                    let (width, height) =
+                        initial_window_dimensions(cell_width, cell_height, gutter);
                     self.request_inner_size(PhysicalSize::new(width, height));
                 }
             }
