@@ -549,27 +549,7 @@ fn bs_inside_csi_executes_and_sequence_completes() {
 }
 
 // ---------------------------------------------------------------------------
-// 19. OSC color queries
-// ---------------------------------------------------------------------------
-
-#[test]
-fn osc_10_query_returns_fg() {
-    let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b]10;?\x1b\\");
-    let out = t.take_pending_output();
-    assert!(out.starts_with(b"\x1b]10;rgb:"));
-}
-
-#[test]
-fn osc_11_query_returns_bg() {
-    let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b]11;?\x1b\\");
-    let out = t.take_pending_output();
-    assert!(out.starts_with(b"\x1b]11;rgb:"));
-}
-
-// ---------------------------------------------------------------------------
-// 20. vttest screen 2 simulation (DECALN + borders)
+// 19. vttest screen 2 simulation (DECALN + borders)
 // ---------------------------------------------------------------------------
 
 #[test]

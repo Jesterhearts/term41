@@ -520,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn osc_color_replies_match_bell_and_split_st_requests() {
+    fn osc_11_query_returns_default_background_with_bell_and_split_st() {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b]11;?\x07");
         assert_eq!(
@@ -978,19 +978,14 @@ mod tests {
     // ---- OSC 4 / OSC 10 / OSC 11 color controls ----
 
     #[test]
-    fn osc_10_query_returns_default_fg() {
-        let mut term = osc_terminal_with_clipboard();
-        dispatch_osc(&mut term, b"10;?");
-        // default_fg() = (204,204,204) -> 0xCCCC/0xCCCC/0xCCCC
-        assert_eq!(term.effects.host_bytes, b"\x1b]10;rgb:cccc/cccc/cccc\x1b\\");
-    }
+    fn osc_10_query_returns_default_foreground() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]10;?\x1b\\");
 
-    #[test]
-    fn osc_11_query_returns_default_bg() {
-        let mut term = osc_terminal_with_clipboard();
-        dispatch_osc(&mut term, b"11;?");
-        // default_bg() = (0,0,0) -> 0x0000/0x0000/0x0000
-        assert_eq!(term.effects.host_bytes, b"\x1b]11;rgb:0000/0000/0000\x1b\\");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b]10;rgb:cccc/cccc/cccc\x1b\\"
+        );
     }
 
     #[test]

@@ -6,10 +6,9 @@ use crate::EditorInput;
 use crate::EditorSettings;
 use crate::completion::clear_completion_state;
 use crate::editing::LineDirection;
+use crate::editing::adjacent_line_target;
 use crate::editing::apply_input;
 use crate::editing::begin_text_edit;
-use crate::editing::byte_index_at_grapheme_col;
-use crate::editing::grapheme_count;
 use crate::editing::line_index_at_cursor;
 use crate::editing::line_ranges;
 use crate::editing::next_grapheme_boundary;
@@ -370,8 +369,12 @@ fn vim_motion_target(
     match motion {
         VimMotion::Left => previous_grapheme_boundary(&editor.buffer, editor.cursor),
         VimMotion::Right => next_grapheme_boundary(&editor.buffer, editor.cursor),
-        VimMotion::LineUp => line_motion_target(editor, LineDirection::Previous),
-        VimMotion::LineDown => line_motion_target(editor, LineDirection::Next),
+        VimMotion::LineUp => {
+            adjacent_line_target(&editor.buffer, editor.cursor, LineDirection::Previous)
+        }
+        VimMotion::LineDown => {
+            adjacent_line_target(&editor.buffer, editor.cursor, LineDirection::Next)
+        }
         VimMotion::ParagraphPrevious => previous_paragraph_start(&editor.buffer, editor.cursor),
         VimMotion::ParagraphNext => next_paragraph_start(&editor.buffer, editor.cursor),
         VimMotion::WordStart => next_vim_word_start(&editor.buffer, editor.cursor, false),
@@ -390,32 +393,6 @@ fn vim_motion_target(
         VimMotion::Start => Some(0),
         VimMotion::End => Some(editor.buffer.len()),
     }
-}
-
-fn line_motion_target(
-    editor: &CommandEditor,
-    direction: LineDirection,
-) -> Option<usize> {
-    let lines = line_ranges(&editor.buffer);
-    if lines.len() <= 1 {
-        return None;
-    }
-    let current = line_index_at_cursor(&lines, editor.cursor);
-    let target = match direction {
-        LineDirection::Previous => current.checked_sub(1)?,
-        LineDirection::Next => {
-            let next = current + 1;
-            (next < lines.len()).then_some(next)?
-        }
-    };
-    let cursor_col = grapheme_count(&editor.buffer[lines[current].0..editor.cursor]);
-    let (target_start, target_end) = lines[target];
-    Some(byte_index_at_grapheme_col(
-        &editor.buffer,
-        target_start,
-        target_end,
-        cursor_col,
-    ))
 }
 
 fn vim_delete_current_line(editor: &mut CommandEditor) -> EditOutcome {
@@ -864,6 +841,24 @@ mod tests {
         assert_eq!(editor.view(&settings).cursor, "one\ntw".len());
         assert_eq!(vim_text(&mut editor, "l"), EditOutcome::Ignored);
         assert_eq!(editor.view(&settings).cursor, "one\ntw".len());
+    }
+
+    #[test]
+    fn vim_vertical_motions_stop_on_the_last_grapheme_or_an_empty_line() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        let text = "e\u{301}ab\nx\u{1f600}\n";
+        apply_input(&mut editor, EditorInput::Insert(text.to_owned()), &settings);
+        set_cursor(&mut editor, "e\u{301}a".len());
+
+        assert_eq!(vim_text(&mut editor, "j"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "e\u{301}ab\nx".len());
+        assert_eq!(vim_text(&mut editor, "j"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, text.len());
+        assert_eq!(vim_text(&mut editor, "j"), EditOutcome::Ignored);
+        assert_eq!(editor.view(&settings).cursor, text.len());
+        assert_eq!(vim_text(&mut editor, "k"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "e\u{301}ab\n".len());
     }
 
     #[test]

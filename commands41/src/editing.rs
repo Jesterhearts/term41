@@ -505,26 +505,33 @@ fn move_cursor_line(
     editor: &mut CommandEditor,
     direction: LineDirection,
 ) -> Option<EditOutcome> {
-    let lines = line_ranges(&editor.buffer);
-    if lines.len() <= 1 {
-        return None;
-    }
-    let current = line_index_at_cursor(&lines, editor.cursor);
-    let target = match direction {
-        LineDirection::Previous => current.checked_sub(1)?,
-        LineDirection::Next => {
-            let next = current + 1;
-            (next < lines.len()).then_some(next)?
-        }
-    };
-    let cursor_col = grapheme_count(&editor.buffer[lines[current].0..editor.cursor]);
-    let (target_start, target_end) = lines[target];
-    let target_cursor =
-        byte_index_at_grapheme_col(&editor.buffer, target_start, target_end, cursor_col);
+    let target = adjacent_line_target(&editor.buffer, editor.cursor, direction)?;
     completion::clear_completion_state(editor);
-    editor.cursor = target_cursor;
+    editor.cursor = target;
     editor.selection = None;
     Some(EditOutcome::Updated)
+}
+
+/// Keep the cursor's grapheme column on the adjacent line, clamping to its end.
+/// Returns no target at the first or last line when moving past the buffer.
+pub(crate) fn adjacent_line_target(
+    text: &str,
+    cursor: usize,
+    direction: LineDirection,
+) -> Option<usize> {
+    let lines = line_ranges(text);
+    let current = line_index_at_cursor(&lines, cursor);
+    let target = match direction {
+        LineDirection::Previous => current.checked_sub(1)?,
+        LineDirection::Next => current + 1,
+    };
+    let &(target_start, target_end) = lines.get(target)?;
+    let column = text[lines[current].0..cursor].graphemes(true).count();
+    let target_cursor = text[target_start..target_end]
+        .grapheme_indices(true)
+        .nth(column)
+        .map_or(target_end, |(offset, _)| target_start + offset);
+    Some(target_cursor)
 }
 
 pub(crate) fn line_ranges(text: &str) -> Vec<(usize, usize)> {
@@ -550,22 +557,6 @@ pub(crate) fn line_index_at_cursor(
         }
     }
     lines.len().saturating_sub(1)
-}
-
-pub(crate) fn byte_index_at_grapheme_col(
-    text: &str,
-    start: usize,
-    end: usize,
-    col: usize,
-) -> usize {
-    text[start..end]
-        .grapheme_indices(true)
-        .nth(col)
-        .map_or(end, |(idx, _)| start + idx)
-}
-
-pub(crate) fn grapheme_count(text: &str) -> usize {
-    text.graphemes(true).count()
 }
 
 fn submit(
@@ -606,6 +597,56 @@ mod tests {
                 EditOutcome::Submitted(command.to_owned())
             );
         }
+    }
+
+    #[test]
+    fn history_arrows_move_by_grapheme_column_and_clear_selection() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        let text = "xyzw\ne\u{301}ab\nx";
+        apply_input(&mut editor, EditorInput::Insert(text.to_owned()), &settings);
+        assert_eq!(select_range(&mut editor, 0, 2), EditOutcome::Updated);
+
+        for (input, before_cursor) in [
+            (EditorInput::HistoryNext, "xyzw\ne\u{301}a"),
+            (EditorInput::HistoryPrevious, "xy"),
+            (EditorInput::HistoryNext, "xyzw\ne\u{301}a"),
+            (EditorInput::HistoryNext, "xyzw\ne\u{301}ab\nx"),
+            (EditorInput::HistoryPrevious, "xyzw\ne\u{301}"),
+        ] {
+            assert_eq!(
+                apply_input(&mut editor, input, &settings),
+                EditOutcome::Updated
+            );
+            let view = editor.view(&settings);
+            assert_eq!(view.text, text);
+            assert_eq!(view.cursor, before_cursor.len());
+            assert_eq!(editor.selection(), None);
+        }
+    }
+
+    #[test]
+    fn multiline_vertical_movement_falls_back_to_history_at_edges() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("history".to_owned()),
+            &settings,
+        );
+        apply_input(&mut editor, EditorInput::Enter, &settings);
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("one\ntwo".to_owned()),
+            &settings,
+        );
+        apply_input(&mut editor, EditorInput::MoveHome, &settings);
+
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "history");
     }
 
     #[test]
