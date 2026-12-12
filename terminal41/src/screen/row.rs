@@ -419,6 +419,13 @@ impl Row {
         for range in [affected.start..dest, moved_end..affected.end] {
             self.clear_expanded_range(range, fg.0, fg.1, bg.0, bg.1);
         }
+        if let Some(end) = &mut self.wrap_end
+            && let Some(col) = (dest.max(*end)..moved_end)
+                .rev()
+                .find(|&col| self.cells[col] != " " || self.spaces[col] == CellSpace::Printed)
+        {
+            *end = col + 1;
+        }
     }
 
     #[cfg(test)]

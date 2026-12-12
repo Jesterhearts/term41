@@ -111,7 +111,6 @@ pub(crate) fn prepare_column_shift(
             slice.col = dest + (slice.col - kept.start);
         }
     }
-    grid.rows[row].wrap_end = None;
 }
 
 pub(crate) fn extend_text(

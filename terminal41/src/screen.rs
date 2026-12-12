@@ -3120,6 +3120,37 @@ mod integration_tests {
     }
 
     #[test]
+    fn insert_chars_preserves_logical_text_across_a_wide_wrap_gap() {
+        let insert = b"\x1b[1;1H\x1b[@X".as_slice();
+        let insert_with_margin = b"\x1b[?69h\x1b[1;5s\x1b[1;1H\x1b[@X".as_slice();
+        let insert_in_gap = b"\x1b[1;6H\x1b[@".as_slice();
+        for (text, edit, expected) in [
+            ("abcde界", insert, "Xabcde界"),
+            ("abcde界", insert_with_margin, "Xabcd界"),
+            ("abcde界", insert_in_gap, "abcde界"),
+            ("abcd 界", insert, "Xabcd 界"),
+        ] {
+            let mut term = TestTerm::new(6, 4, 100, 16, 8);
+            term.process(text.as_bytes());
+            term.process(edit);
+
+            let start =
+                start_selection(&term.active, &term.viewport, 0, 0, SelectionMode::Char).unwrap();
+            let selection = extend_selection(&start, &term.active, &term.viewport, 0, 1);
+            assert_eq!(
+                crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
+                Some(expected),
+            );
+            term.inner.update_search(crate::view::SearchAction::Open);
+            term.inner
+                .update_search(crate::view::SearchAction::Append(expected));
+            assert_eq!(term.search.matches.len(), 1);
+            term.resize(10, 4);
+            assert_eq!(visible_row_text(&term, 0).trim_end(), expected);
+        }
+    }
+
+    #[test]
     fn rectangle_edits_in_wide_wrap_gap_survive_copy_search_and_reflow() {
         let fill = b"\x1b[88;1;6;1;6$x".as_slice();
         let copy = b"\x1b[3;1;3;1;1;1;6;1$v".as_slice();
