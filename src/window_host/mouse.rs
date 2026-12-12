@@ -981,32 +981,25 @@ fn send_reported_mouse_button(
         mods,
     });
     let sent = if let Some(reservation) = reservation {
-        let mut terminal = target.terminal.lock();
-        let bytes = apply_host_input(&mut terminal, input).host_bytes;
-        if bytes.is_empty() {
-            false
-        } else if target
-            .writer
-            .write_reserved(reservation, &bytes, bypass_paste)
-            .is_ok()
-        {
-            reset_viewport_and_invalidate(&mut terminal);
+        let bytes = apply_host_input(&mut target.terminal.lock(), input).host_bytes;
+        let sent = !bytes.is_empty()
+            && target
+                .writer
+                .write_reserved(reservation, &bytes, bypass_paste)
+                .is_ok();
+        if sent {
             crate::unpark_thread_if_started(&target.terminal_thread);
-            true
-        } else {
-            false
         }
+        sent
     } else if bypass_paste {
-        let mut terminal = target.terminal.lock();
-        let bytes = apply_host_input(&mut terminal, input).host_bytes;
+        let bytes = apply_host_input(&mut target.terminal.lock(), input).host_bytes;
         let sent = target.writer.write_reply(&bytes).is_ok();
         if sent && !bytes.is_empty() {
-            reset_viewport_and_invalidate(&mut terminal);
             crate::unpark_thread_if_started(&target.terminal_thread);
         }
         sent
     } else {
-        emit_host_input(target, input, true)
+        emit_host_input(target, input, false)
     };
     notify_interaction_changed(
         &host.input,
@@ -1409,7 +1402,7 @@ pub(crate) fn handle_mouse_wheel(
             }
             effects
         };
-        write_host_bytes(target, effects.host_bytes, true);
+        write_host_bytes(target, effects.host_bytes, false);
         notify_interaction_changed(
             &host.input,
             &mut host.render,
@@ -2179,7 +2172,7 @@ mod tests {
         let tab = TabId(1);
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.clipboard = clip41::Clipboard::in_memory();
-        term.process(b"\x1b]133;A\x07one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1000h\x1b[?1006h");
+        term.process(b"\x1b]133;A\x07one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1002h\x1b[?1006h");
         assert_eq!(term.scroll_viewport_up(1), 1);
         let (endpoint, _pty, mut reader) =
             test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
@@ -2206,6 +2199,31 @@ mod tests {
         assert!(app_mouse_report_position_at(&mut host, 12.0, f64::from(tab_bar + 8)).is_none());
         handle_mouse_wheel(&mut host, 1.0, 0.0, false);
         handle_mouse_wheel(&mut host, -8.0, 0.0, true);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_cursor_moved(&mut host, 12.0, f64::from(tab_bar + 40), false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        let offset = |host: &WindowHost| {
+            view::viewport_offset(host.input.endpoints[&tab].terminal.lock().active())
+        };
+        assert_eq!(offset(&host), 1);
+
+        host.keyboard.modifiers = ModifiersState::SHIFT;
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        assert_eq!(offset(&host), 2);
+        handle_mouse_wheel(&mut host, 0.0, -1.0, false);
+        assert_eq!(offset(&host), 1);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_cursor_moved(&mut host, 28.0, f64::from(tab_bar + 40), false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert_eq!(
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .clipboard
+                .get(ClipboardKind::Primary)
+                .as_deref(),
+            Some("our")
+        );
         host.input
             .endpoints
             .get_mut(&tab)
@@ -2215,7 +2233,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             read_pty_until(&mut reader, b"|", timeout),
-            b"\x1b[<0;2;1M\x1b[<0;2;2m\x1b[<66;2;2M\x1b[<67;2;2M|"
+            b"\x1b[<0;2;1M\x1b[<0;2;1m\x1b[<66;2;1M\x1b[<67;2;1M\x1b[<0;2;1M\x1b[<32;2;2M\x1b[<0;2;2m|"
         );
     }
 
