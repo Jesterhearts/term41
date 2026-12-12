@@ -473,6 +473,9 @@ fn snapshot_rendered_row(
     rendered: RenderedRow<'_>,
 ) -> RowSnapshot {
     match rendered {
+        RenderedRow::Blank => {
+            blank_terminal_row(row, terminal.viewport.cols, &terminal.palette, generation)
+        }
         RenderedRow::Separator => {
             separator_terminal_row(row, terminal.viewport.cols, &terminal.palette, generation)
         }
@@ -605,6 +608,7 @@ pub fn snapshot_sticky_prompt(
 }
 
 enum RenderedRow<'a> {
+    Blank,
     Separator,
     History {
         rendered_row: u64,
@@ -633,14 +637,16 @@ fn rendered_row<'a>(
         }
         return RenderedRow::Separator;
     }
-    let local =
-        (document_row - active_base).min(terminal.active.grid.rows.len().saturating_sub(1) as u64);
+    let local = document_row - active_base;
+    let Some(grid_row) = terminal.active.grid.rows.get(local as usize) else {
+        return RenderedRow::Blank;
+    };
     let absolute_row = terminal.active.grid.total_popped as u64 + local;
     let rendered_row = active_base + absolute_row;
     RenderedRow::Active {
         rendered_row,
         absolute_row,
-        grid_row: &terminal.active.grid.rows[local as usize],
+        grid_row,
     }
 }
 

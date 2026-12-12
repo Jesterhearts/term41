@@ -384,6 +384,19 @@ pub(super) fn retain_image_roots(
     }
 }
 
+pub(super) fn physical_anchor(
+    image: &PlacedImage,
+    images: &BTreeMap<u64, PlacedImage>,
+) -> Option<(i64, i64)> {
+    let Some(relative) = image.relative_to else {
+        return Some((image.row as i64, i64::from(image.col)));
+    };
+    match walk_parent_anchors(images, relative, None, |_| true).ok()? {
+        PlacementAnchor::Grid(row, col) => Some((row, col)),
+        PlacementAnchor::Virtual(..) => None,
+    }
+}
+
 pub(crate) fn positioned_anchor(
     image: &PlacedImage,
     images: &BTreeMap<u64, PlacedImage>,
@@ -641,6 +654,7 @@ pub struct VisibleImage {
     /// Only draw the portion of this image inside this Unicode placeholder
     /// cell, given as (screen row, screen column).
     pub clip_cell: Option<(u32, u32)>,
+    pub clip_bottom_row: Option<u32>,
     /// Cell bounds and offsets to fit again at the renderer's actual row pitch.
     pub cell_fit: Option<ImageCellFit>,
     /// Pixel offset from the placement cell.

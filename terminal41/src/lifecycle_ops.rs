@@ -381,6 +381,7 @@ fn visible_physical_images(
             &screen.images,
             &screen.grid.rows,
             0,
+            None,
             cell_height,
             viewport_top,
             viewport_bottom,
@@ -393,11 +394,13 @@ fn visible_physical_images(
 
     let mut rendered_base = 0usize;
     for block in &screen.scrollback_blocks {
+        let block_bottom = rendered_base + screen::command_block_rendered_rows_len(block);
         append_visible_physical_images(
             &mut visible,
             &block.images,
             &block.grid.rows,
             rendered_base,
+            Some(block_bottom),
             cell_height,
             viewport_top,
             viewport_bottom,
@@ -405,13 +408,14 @@ fn visible_physical_images(
             virtual_anchors,
             now,
         );
-        rendered_base += screen::command_block_rendered_rows_len(block) + 1;
+        rendered_base = block_bottom + 1;
     }
     append_visible_physical_images(
         &mut visible,
         &screen.images,
         &screen.grid.rows,
         rendered_base,
+        None,
         cell_height,
         viewport_top,
         viewport_bottom,
@@ -428,6 +432,7 @@ fn append_visible_physical_images(
     images: &BTreeMap<u64, PlacedImage>,
     rows: &std::collections::VecDeque<crate::Row>,
     rendered_base: usize,
+    block_bottom: Option<usize>,
     cell_height: u32,
     viewport_top: usize,
     viewport_bottom: usize,
@@ -450,7 +455,12 @@ fn append_visible_physical_images(
         };
         let rendered_row = rendered_base as i64 + row;
         let img_bottom = rendered_row + img.rows_from_anchor(cell_height) as i64;
-        if rendered_row >= viewport_bottom as i64 || img_bottom <= viewport_top as i64 {
+        let clip_bottom = block_bottom.filter(|_| img.relative_to.is_none());
+        let bottom = clip_bottom.map_or(img_bottom, |bottom| img_bottom.min(bottom as i64));
+        if rendered_row >= viewport_bottom as i64
+            || bottom <= viewport_top as i64
+            || bottom <= rendered_row
+        {
             continue;
         }
         let scale = usize::try_from(row)
@@ -517,6 +527,7 @@ fn append_visible_physical_images(
             screen_row: (rendered_row - viewport_top as i64) as i32,
             screen_col: col.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
             clip_cell: None,
+            clip_bottom_row: clip_bottom.map(|row| (row - viewport_top) as u32),
             cell_fit: img.kitty_geometry.and_then(|geometry| {
                 let (columns, rows) = geometry.cell_span;
                 let (x_offset, y_offset) = geometry.offsets;
@@ -897,6 +908,7 @@ fn append_unicode_placeholder_images_from_rows<'a>(
                     screen_row: screen_row - cell.row as i32,
                     screen_col: col as i32 - cell.col as i32,
                     clip_cell: Some((screen_row as u32, col as u32)),
+                    clip_bottom_row: None,
                     cell_fit: Some(crate::image::ImageCellFit {
                         columns: placement.columns,
                         rows: placement.rows,
@@ -1585,6 +1597,7 @@ mod tests {
             screen_row,
             screen_col: screen_col as i32,
             clip_cell: None,
+            clip_bottom_row: None,
             cell_fit: None,
             cell_x_offset: 0,
             cell_y_offset: 0,

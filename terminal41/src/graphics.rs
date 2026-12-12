@@ -123,6 +123,7 @@ pub(crate) fn handle_kitty_graphics(
     let screen = &mut terminal.active;
     let stash = &mut terminal.stash;
     let viewport = &terminal.viewport;
+    let reading_position = screen::reading_position(screen, viewport);
     let palette = &terminal.palette;
     let (cell_width, cell_height) = (terminal.cell_width, terminal.cell_height);
     let limits = terminal.protocol.limits;
@@ -255,6 +256,7 @@ pub(crate) fn handle_kitty_graphics(
     if replaced_virtual.is_some_and(|id| store.virtual_placement(id, cmd.placement_id).is_none()) {
         remove_detached_screen_placements(stash, store);
     }
+    screen::restore_reading_position(screen, viewport, reading_position);
     for request in auto_approved {
         let decoded = access.without_lock(|| decode_kitty_file_request(&request));
         let terminal = access.terminal();
@@ -584,6 +586,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
     let screen = &mut terminal.active;
     let stash = &mut terminal.stash;
     let viewport = &terminal.viewport;
+    let reading_position = screen::reading_position(screen, viewport);
     let palette = &terminal.palette;
     let store = &mut terminal.images.kitty_images;
     let next_image_id = &mut terminal.images.next_image_id;
@@ -715,6 +718,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
             send_kitty_response(&cmd, id, false, "EINVAL", request.c1_mode, pending_output);
         }
     }
+    screen::restore_reading_position(screen, viewport, reading_position);
 }
 
 pub(crate) fn deny_kitty_file_request(
@@ -2030,6 +2034,7 @@ pub(crate) fn handle_iterm_graphics(
         image41::decode_image_bounded(&cmd.payload, limits.inline_graphics_decoded_bytes)
     }) {
         let terminal = access.terminal();
+        let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
         place_iterm_image(
             cmd,
             image,
@@ -2039,6 +2044,11 @@ pub(crate) fn handle_iterm_graphics(
             terminal.cell_height,
             terminal.cell_width,
             terminal.protocol.limits.inline_graphics_decoded_bytes,
+        );
+        screen::restore_reading_position(
+            &mut terminal.active,
+            &terminal.viewport,
+            reading_position,
         );
     }
 }

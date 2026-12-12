@@ -204,6 +204,7 @@ pub struct Screen {
     pub(crate) offset: u32,
     /// Images placed on this screen, keyed by terminal-local image id.
     pub(crate) images: BTreeMap<u64, PlacedImage>,
+    pub(crate) image_cell_size: (u32, u32),
     pub(crate) inline_image_budget: crate::image::InlineImageBudget,
     pub(crate) defer_palette_rows: bool,
     pub(crate) palette_rows_dirty: bool,
@@ -318,6 +319,7 @@ impl Screen {
             right_margin: cols.saturating_sub(1),
             offset: 0,
             images: BTreeMap::new(),
+            image_cell_size: (1, 1),
             inline_image_budget: crate::image::InlineImageBudget::default(),
             defer_palette_rows: false,
             palette_rows_dirty: false,
@@ -486,7 +488,7 @@ pub(super) fn start_command_block(
         }
         return false;
     }
-    if !active_block_has_pty_backed_content(screen) {
+    if !active_block_has_pty_backed_content(screen, viewport) {
         clear_command_block_metadata(&mut screen.grid);
         screen.active_command_block_started = true;
         return true;
@@ -514,6 +516,7 @@ pub(super) fn start_command_block(
         rebase_archived_selection(screen, selection);
     }
     let mut completed = std::mem::replace(&mut screen.grid, replacement);
+    completed.ensure_row_count(completed_rows, viewport.cols);
     grid::sized::erase_split_at(&mut completed, completed_rows);
     completed.rows.truncate(completed_rows);
     let images = completed_block_images(&mut screen.images, completed_rows);
@@ -804,8 +807,11 @@ pub(crate) fn restore_reading_position(
     changed
 }
 
-fn active_block_has_pty_backed_content(screen: &Screen) -> bool {
-    grid_has_pty_backed_content(&screen.grid)
+fn active_block_has_pty_backed_content(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> bool {
+    grid_has_pty_backed_content(&screen.grid) || active_image_rows_len(screen, viewport) > 0
 }
 
 /// Rendered-document row number of the first row of the active block.
@@ -916,10 +922,50 @@ pub(crate) fn active_block_rendered_rows_len_for_viewport(
     viewport: &Viewport,
 ) -> usize {
     let cursor_row = active_row_index(screen, viewport).saturating_add(1);
-    grid_content_rows_len(&screen.grid)
+    let rows = grid_content_rows_len(&screen.grid)
         .max(cursor_row)
         .max(1)
-        .min(screen.grid.rows.len())
+        .min(screen.grid.rows.len());
+    if rows >= screen.grid.rows.len().max(viewport.rows as usize) {
+        return rows;
+    }
+    rows.max(active_image_rows_len(screen, viewport))
+}
+
+fn active_image_rows_len(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> usize {
+    if page_memory_active(screen) {
+        return 0;
+    }
+    let bottom = screen.grid.rows.len().max(viewport.rows as usize);
+    let (cell_width, cell_height) = screen.image_cell_size;
+    screen
+        .images
+        .values()
+        .filter_map(|image| {
+            if image.display_width == 0 || image.display_height == 0 {
+                return None;
+            }
+            let (row, col) = crate::image::physical_anchor(image, &screen.images)?;
+            let scale = usize::try_from(row)
+                .ok()
+                .and_then(|row| screen.grid.rows.get(row))
+                .map_or(1, |row| row.line_attr.text_layout().0.columns_per_cell());
+            let image_left = i128::from(col) * i128::from(scale) * i128::from(cell_width)
+                + i128::from(image.cell_x_offset);
+            if row >= bottom as i64
+                || image_left >= i128::from(viewport.cols) * i128::from(cell_width)
+                || image_left + i128::from(image.display_width) <= 0
+            {
+                return None;
+            }
+            let image_bottom = row + image.rows_from_anchor(cell_height) as i64;
+            Some(image_bottom.clamp(0, bottom as i64) as usize)
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 fn grid_has_pty_backed_content(grid: &Grid) -> bool {
@@ -2525,6 +2571,115 @@ mod integration_tests {
         assert_eq!(term.active.grid.rows[1].cells.concat(), "def  ");
         assert_eq!(term.active.cursor.row, 1);
         assert_eq!(term.active.cursor.col, 3);
+    }
+
+    #[test]
+    fn stationary_physical_image_extends_a_compact_block_without_moving_the_cursor() {
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+            "iZk9HQAAAABJRU5ErkJggg==",
+        );
+        for image in [
+            "\x1b_Ga=T,f=32,s=1,v=1,r=3,C=1,q=2;/wAA/w==\x1b\\".to_string(),
+            format!("\x1b]1337;File=inline=1;doNotMoveCursor=1;width=48px;height=48px:{PNG}\x07"),
+        ] {
+            let mut term = TestTerm::new(10, 8, 100, 16, 8);
+            term.process(b"old\x1b]133;A\x07>");
+            assert_eq!(term.active.grid.rows.len(), 1);
+            let cursor = term.cursor();
+            term.process(image.as_bytes());
+            assert_eq!(term.cursor(), cursor);
+            assert_eq!(term.active.grid.rows.len(), 1);
+
+            let snap = crate::snapshot::snapshot_terminal(&mut term);
+            assert_eq!(snap.cursor, Some((2, 1)));
+            assert_eq!(snap.rows.len(), 5);
+            assert_eq!(&snap.rows[2].cells[0], ">");
+            assert!(
+                snap.rows[3..]
+                    .iter()
+                    .all(|row| row.cells.iter().all(|cell| cell == " "))
+            );
+            assert_eq!(
+                view::cursor_viewport_row(&term.active, &term.viewport, false),
+                5
+            );
+            let image = compact_block_images(&term).pop().unwrap();
+            assert_eq!((image.screen_row, image.display_height), (2, 48));
+            assert_eq!(image.clip_bottom_row, None);
+
+            term.process(b"\r\x1b]133;A\x07next");
+            let block = term.active.scrollback_blocks.last().unwrap();
+            assert_eq!(block.grid.rows.len(), 3);
+            assert_eq!(block.images.len(), 1);
+            assert_eq!(term.cursor(), (0, 4));
+        }
+    }
+
+    #[test]
+    fn oversized_stationary_image_is_bounded_when_an_image_only_block_is_archived() {
+        let mut term = TestTerm::new(10, 4, 100, 16, 8);
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,r=20,C=1,q=2;/wAA/w==\x1b\\");
+        assert_eq!(term.cursor(), (0, 0));
+        assert_eq!(
+            super::active_block_rendered_rows_len_for_viewport(&term.active, &term.viewport),
+            4
+        );
+
+        term.process(b"\x1b]133;A\x07next");
+        let block = term.active.scrollback_blocks.last().unwrap();
+        assert_eq!(block.grid.rows.len(), 4);
+        assert_eq!(block.images.len(), 1);
+        assert_eq!(term.active.completed_block_rows, 5);
+        assert_eq!(term.active.grid.rows.len(), 1);
+        assert_eq!(term.cursor(), (0, 4));
+
+        let image = compact_block_images(&term).pop().unwrap();
+        assert_eq!(image.screen_row, -2);
+        assert_eq!(image.display_height, 320);
+        assert_eq!(image.clip_bottom_row, Some(2));
+
+        let viewport = term.viewport;
+        assert_eq!(view::scroll_viewport_up(&mut term.active, &viewport, 2), 2);
+        let image = compact_block_images(&term).pop().unwrap();
+        assert_eq!(image.screen_row, 0);
+        assert_eq!(image.clip_bottom_row, Some(4));
+    }
+
+    #[test]
+    fn stationary_images_preserve_the_reading_position_while_growing_and_shrinking() {
+        let mut term = TestTerm::new(10, 4, 100, 16, 8);
+        term.process(b"zero\r\none\r\ntwo\r\nthree\x1b]133;A\x07next");
+        let viewport = term.viewport;
+        assert_eq!(view::scroll_viewport_up(&mut term.active, &viewport, 1), 1);
+        let top = crate::lifecycle_ops::rendered_view_top(&term.active, &viewport, 4);
+
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=99,r=4,C=1,q=2;/wAA/w==\x1b\\");
+        assert_eq!(term.active.offset, 4);
+        assert_eq!(
+            crate::lifecycle_ops::rendered_view_top(&term.active, &viewport, 4),
+            top
+        );
+
+        term.process(b"\x1b_Ga=d,d=i,i=99,q=2\x1b\\");
+        assert_eq!(term.active.offset, 1);
+        assert_eq!(
+            crate::lifecycle_ops::rendered_view_top(&term.active, &viewport, 4),
+            top
+        );
+    }
+
+    fn compact_block_images(term: &TestTerm) -> Vec<crate::VisibleImage> {
+        view::visible_images(
+            &term.active,
+            &term.viewport,
+            term.cell_height(),
+            term.cell_width(),
+            term.kitty_images(),
+            &term.palette,
+            std::time::Instant::now(),
+        )
+        .collect()
     }
 
     #[test]

@@ -2328,6 +2328,7 @@ mod tests {
             screen_row: 0,
             screen_col: 0,
             clip_cell: None,
+            clip_bottom_row: None,
             cell_fit: None,
             cell_x_offset: 0,
             cell_y_offset: 0,
@@ -2707,6 +2708,49 @@ mod tests {
     }
 
     #[test]
+    fn stationary_image_paints_its_full_compact_extent_but_not_into_the_next_block() {
+        let mut term = terminal41::test_support::TestTerm::new(10, 6, 100, 16, 8);
+        let paint = |term: &mut terminal41::test_support::TestTerm| {
+            let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+            let snap = output.read();
+            let images: Vec<_> = terminal41::view::visible_images(
+                term.active(),
+                term.viewport(),
+                term.cell_height(),
+                term.cell_width(),
+                term.kitty_images(),
+                term.palette(),
+                Instant::now(),
+            )
+            .collect();
+            let layout = FrameLayout {
+                cell_w: 8.0,
+                cell_h: 16.0,
+                baseline: 0.0,
+                gutter_px: 0.0,
+                tab_bar_h: 0.0,
+                block_y_offset: 16.0 * terminal_block_y_offset_rows(&snap.rows, snap) as f32,
+            };
+            let mut pixels = vec![0; 80 * 96];
+            let clip = layout.terminal_image_clip(snap, 80.0, 96.0);
+            paint_visible_images(&mut pixels, 80, 96, &images, &layout, clip);
+            pixels
+        };
+
+        term.process(b"old\x1b]133;A\x07>\x1b_Ga=T,f=32,s=1,v=1,r=3,C=1,q=2;/wAA/w==\x1b\\");
+        let pixels = paint(&mut term);
+        assert_eq!(pixels[47 * 80 + 8], 0);
+        assert_eq!(pixels[48 * 80 + 8], 0xff0000);
+        assert_eq!(pixels[95 * 80 + 8], 0xff0000);
+
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,r=20,C=1,q=2;/wAA/w==\x1b\\\r\x1b]133;A\x07next");
+        let pixels = paint(&mut term);
+        assert_eq!(pixels[63 * 80 + 8], 0xff0000);
+        assert_eq!(pixels[64 * 80 + 8], 0);
+        assert_eq!(pixels[95 * 80 + 8], 0);
+    }
+
+    #[test]
     fn physical_kitty_rows_use_the_same_fitted_pitch_as_placeholders() {
         let mut term = terminal41::test_support::TestTerm::new(5, 3, 10, 16, 8);
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,r=2,C=1;/wAA/w==\x1b\\\x1b[1;2H\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
@@ -3020,6 +3064,7 @@ mod tests {
             screen_row: 1,
             screen_col: 0,
             clip_cell: None,
+            clip_bottom_row: None,
             cell_fit: None,
             cell_x_offset: 0,
             cell_y_offset: 0,

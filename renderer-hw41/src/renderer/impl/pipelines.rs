@@ -688,6 +688,7 @@ mod tests {
             screen_row: 0,
             screen_col: 0,
             clip_cell: None,
+            clip_bottom_row: None,
             cell_fit: None,
             cell_x_offset: x,
             cell_y_offset: 0,

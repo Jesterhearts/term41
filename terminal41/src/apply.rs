@@ -292,6 +292,7 @@ pub(crate) fn apply(
         terminal.clear_selection();
         terminal.shell_prompt_trust.reset_prompt();
     }
+    terminal.invalidate_scrolled_selection();
     terminal
         .kitty_keyboard
         .set_alternate_screen(terminal.on_alt_screen);
@@ -328,6 +329,7 @@ pub(crate) fn apply_repeat_slice(
     );
     let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
     crate::parser::csi_apply(crate::control::ControlState::new(terminal), action, effects);
+    terminal.invalidate_scrolled_selection();
     if screen::restore_reading_position(&mut terminal.active, &terminal.viewport, reading_position)
     {
         terminal.snapshot.mark_all();

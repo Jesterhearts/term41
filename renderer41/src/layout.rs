@@ -107,6 +107,9 @@ impl ClipRect {
             let (_, y, _, _) = layout.image_rect(image);
             self.top = self.top.max(y + image.clipped_top_px as f32);
         }
+        if let Some(row) = image.clip_bottom_row {
+            self.bottom = self.bottom.min(terminal_row_y(row, layout));
+        }
         let Some((row, col)) = image.clip_cell else {
             return self;
         };

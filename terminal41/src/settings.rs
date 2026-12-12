@@ -17,6 +17,7 @@ use crate::dynamic_color::runtime_palette;
 use crate::feature;
 use crate::lifecycle_ops;
 use crate::report::write_color_scheme_report;
+use crate::screen;
 use crate::screen::palette_sync::apply_screen_palette;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
 
@@ -134,7 +135,9 @@ impl crate::Terminal {
     ) {
         let cell_size = (width.max(1), height.max(1));
         if (self.cell_width, self.cell_height) != cell_size {
+            let reading_position = screen::reading_position(&self.active, &self.viewport);
             for screen in [&mut self.active, &mut self.stash] {
+                screen.image_cell_size = cell_size;
                 for placement in screen.images.values_mut().chain(
                     screen
                         .scrollback_blocks
@@ -144,6 +147,7 @@ impl crate::Terminal {
                     placement.update_cell_size(cell_size);
                 }
             }
+            screen::restore_reading_position(&mut self.active, &self.viewport, reading_position);
         }
         (self.cell_width, self.cell_height) = cell_size;
         self.invalidate_snapshot_rows();
