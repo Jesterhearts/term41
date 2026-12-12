@@ -52,36 +52,49 @@ pub fn command_completion(
         return Vec::new();
     };
     let mut paint = Vec::new();
-    if let Some(text) = editor.completion.as_deref() {
-        paint.push(CompletionPaint::Label {
-            label: Label::new(
-                &truncate_command_label(text, completion.cols),
-                completion.x,
-                completion.y,
-                Srgb::new(125, 136, 155),
-            ),
-            background: snap.palette.bg,
-            ghost: true,
-        });
+    let preview = editor.completion.as_ref().filter(|text| !text.is_empty());
+    if let Some(text) = preview.filter(|_| editor.cursor == editor.text.len()) {
+        let label = Label::new(
+            &truncate_command_label(text, completion.cols),
+            completion.x,
+            completion.y,
+            Srgb::new(125, 136, 155),
+        );
+        if !label.cells.is_empty() && inline_preview_is_clear(snap, label.cells.len()) {
+            paint.push(CompletionPaint::Label {
+                label,
+                background: snap.palette.bg,
+                ghost: true,
+            });
+        }
     }
+    let (candidates, selected_index) = if editor.candidates.is_empty() {
+        let Some(preview) = preview.filter(|_| paint.is_empty()) else {
+            return paint;
+        };
+        (std::slice::from_ref(preview), 0)
+    } else {
+        (editor.candidates.as_slice(), editor.candidate_index)
+    };
     let Some((list_y, visible_rows)) =
-        command_completion_popup(&completion, editor.candidates.len(), snap, layout)
+        command_completion_popup(&completion, candidates.len(), snap, layout)
     else {
         return paint;
     };
-    let first_index = editor
-        .candidate_index
+    let first_index = selected_index
         .saturating_add(1)
         .saturating_sub(visible_rows)
-        .min(editor.candidates.len() - visible_rows);
-    let list_cells = editor
-        .candidates
+        .min(candidates.len() - visible_rows);
+    let list_cells = candidates
         .iter()
         .map(|candidate| candidate.as_str().width() + 2)
         .max()
         .unwrap_or(1)
-        .min(snap.viewport_cols as usize)
-        .max(1);
+        .min(snap.viewport_cols as usize);
+    if list_cells == 0 {
+        return paint;
+    }
+    let label_indent = usize::from(list_cells > 1);
     let list_w = list_cells as f32 * layout.cell_w;
     let list_h = visible_rows as f32 * layout.cell_h;
     let list_x = completion
@@ -106,12 +119,12 @@ pub fn command_completion(
         clipped_h > 0.0
     });
     paint.push(CompletionPaint::Rects(card));
-    for (row, candidate) in editor.candidates[first_index..first_index + visible_rows]
+    for (row, candidate) in candidates[first_index..first_index + visible_rows]
         .iter()
         .enumerate()
     {
         let y = list_y + row as f32 * layout.cell_h;
-        let color = if first_index + row == editor.candidate_index {
+        let color = if first_index + row == selected_index {
             paint.push(CompletionPaint::Rects(card_item_paint(
                 (list_x, y, list_w, layout.cell_h),
                 style,
@@ -123,8 +136,8 @@ pub fn command_completion(
         };
         paint.push(CompletionPaint::Label {
             label: Label::new(
-                &truncate_command_label(candidate, list_cells.saturating_sub(1)),
-                list_x + layout.cell_w,
+                &truncate_command_label(candidate, list_cells - label_indent),
+                list_x + label_indent as f32 * layout.cell_w,
                 y,
                 color,
             ),
@@ -135,9 +148,34 @@ pub fn command_completion(
     paint
 }
 
+fn inline_preview_is_clear(
+    snap: &TermSnapshot,
+    cells: usize,
+) -> bool {
+    let Some((row, col)) = snap.cursor else {
+        return false;
+    };
+    snap.rows
+        .iter()
+        .find(|item| item.screen_row == row)
+        .is_none_or(|row| {
+            let start = col as usize;
+            (start..start + cells).all(|col| {
+                row.cells.get(col).is_none_or(|cell| cell == " ")
+                    && row.sized_text_at(col).is_none()
+            })
+        })
+}
+
 #[cfg(test)]
 mod tests {
+    use commands41::CommandEditor;
     use commands41::CommandEditorCursorStyle;
+    use commands41::EditOutcome;
+    use commands41::EditorInput;
+    use commands41::EditorSettings;
+    use commands41::apply_input;
+    use commands41::set_cursor;
     use terminal41::terminal_snapshot_buffer;
     use terminal41::test_support::TestTerm;
 
@@ -371,6 +409,124 @@ mod tests {
                 y >= list_y && y + h <= list_y + layout.cell_h
             }));
         }
+    }
+
+    #[test]
+    fn single_completion_previews_off_the_shell_row_and_can_still_be_accepted() {
+        let (_, layout, _) = completion_fixture();
+        let mut term = TestTerm::new(32, 4, 0, 16, 8);
+        term.process(b"\x1b[4;1H$ cat rep tail\x1b[5D");
+        let (_, mut snapshots) = terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        assert_eq!(snap.cursor, Some((3, 9)));
+        assert_eq!(snap.rows[3].cells[9..14].concat(), " tail");
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
+        let settings = EditorSettings {
+            completion_words: vec!["report.txt".into()],
+            ..EditorSettings::default()
+        };
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("cat rep tail".into()),
+            &settings,
+        );
+        set_cursor(&mut editor, "cat rep".len());
+        let view = editor.displayed_view(&settings);
+        assert!(view.candidates.is_empty());
+        let paint = command_completion(snap, &view, &layout, &style);
+        let [
+            CompletionPaint::Rects(card),
+            CompletionPaint::Rects(highlight),
+            CompletionPaint::Label {
+                label,
+                ghost: false,
+                ..
+            },
+        ] = paint.as_slice()
+        else {
+            panic!("expected a single completion in a separate popup");
+        };
+        let cursor_y = layout.tab_bar_h + 3.0 * layout.cell_h;
+        assert_eq!(label.cells.concat(), "ort.txt");
+        assert_eq!(label.y, cursor_y - layout.cell_h);
+        assert!(
+            card.iter()
+                .chain(highlight)
+                .all(|span| span.rect.1 + span.rect.3 <= cursor_y)
+        );
+        for input in [EditorInput::MoveRight, EditorInput::Complete] {
+            let mut editor = editor.clone();
+            assert_eq!(
+                apply_input(&mut editor, input, &settings),
+                EditOutcome::Updated
+            );
+            let accepted = editor.view(&settings);
+            assert_eq!(accepted.text, "cat report.txt tail");
+            assert_eq!(accepted.cursor, "cat report.txt".len());
+        }
+    }
+
+    #[test]
+    fn existing_popup_keeps_the_active_candidate_without_painting_inline() {
+        let (mut snap, layout, mut editor) = completion_fixture();
+        snap.cursor = Some((0, 1));
+        editor.text = "foo  later".into();
+        editor.cursor = "foo".len();
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
+        let paint = command_completion(&snap, &editor, &layout, &style);
+        assert!(matches!(
+            paint.as_slice(),
+            [
+                CompletionPaint::Rects(_),
+                CompletionPaint::Label { ghost: false, .. },
+                CompletionPaint::Rects(_),
+                CompletionPaint::Label { label, ghost: false, .. },
+            ] if label.cells.concat() == "ne\u{2026}" && label.color == style.text
+        ));
+
+        snap.viewport_rows = 1;
+        assert!(command_completion(&snap, &editor, &layout, &style).is_empty());
+    }
+
+    #[test]
+    fn inline_preview_checks_live_cells_even_at_the_end_of_the_editor_buffer() {
+        let (_, layout, mut editor) = completion_fixture();
+        editor.text = "cat rep".into();
+        editor.cursor = editor.text.len();
+        editor.completion = Some("ort".into());
+        editor.candidates.clear();
+        let mut term = TestTerm::new(16, 4, 0, 16, 8);
+        term.process(b"$ cat rep   right\x1b[1;10H");
+        let (_, mut snapshots) = terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
+        let paint = command_completion(snap, &editor, &layout, &style);
+        assert!(
+            matches!(paint.as_slice(), [CompletionPaint::Label { label, ghost: true, .. }] if label.cells.concat() == "ort")
+        );
+
+        editor.completion = Some("ort.txt".into());
+        let paint = command_completion(snap, &editor, &layout, &style);
+        assert!(
+            matches!(paint.as_slice(), [CompletionPaint::Rects(_), CompletionPaint::Rects(_), CompletionPaint::Label { label, ghost: false, .. }] if label.cells.concat() == "ort.txt")
+        );
+    }
+
+    #[test]
+    fn single_column_popup_still_displays_a_preview() {
+        let (mut snap, layout, mut editor) = completion_fixture();
+        snap.viewport_cols = 1;
+        snap.cursor = Some((0, 0));
+        editor.text = " later".into();
+        editor.candidates.clear();
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
+        let paint = command_completion(&snap, &editor, &layout, &style);
+        assert!(matches!(
+            paint.last(),
+            Some(CompletionPaint::Label { label, ghost: false, .. })
+                if label.x == layout.gutter_px && label.cells.concat() == "\u{2026}"
+        ));
     }
 
     #[test]
