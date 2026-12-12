@@ -185,6 +185,7 @@ pub(crate) struct LocalPasteTarget {
 pub(crate) struct PendingLocalPaste {
     pub(crate) requested_at: Instant,
     pub(crate) destination: LocalPasteDestination,
+    pub(crate) skip_submit_guard: bool,
     pub(crate) editor_actions: Vec<DeferredEditorAction>,
     pub(crate) search_keys: Vec<(Key, ModifiersState)>,
 }
@@ -617,6 +618,7 @@ pub(crate) struct RenderRuntime {
 
 #[derive(Default)]
 pub(crate) struct KeyboardRuntime {
+    pub(crate) rejected_paste_submit: Option<(TabId, Instant)>,
     pub(crate) modifiers: ModifiersState,
     pub(crate) lock_keys: terminal41::KittyKeys,
     pub(crate) physical_modifiers: PhysicalModifierState,
