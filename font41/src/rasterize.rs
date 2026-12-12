@@ -6,6 +6,7 @@ use raqote::DrawTarget;
 use raqote::PathBuilder;
 use raqote::SolidSource;
 use raqote::Source;
+use raqote::Transform;
 use read_fonts::TableProvider;
 use read_fonts::types::GlyphId;
 
@@ -33,6 +34,7 @@ pub(crate) fn rasterize_glyph(
     drcs: Option<drcs::Context<'_>>,
     foreground: [u8; 3],
     synthetic_bold: bool,
+    x_scale: f32,
 ) -> RasterizedGlyph {
     if font_index == MISSING_FONT_INDEX {
         return missing_glyph(font_system);
@@ -135,7 +137,13 @@ pub(crate) fn rasterize_glyph(
     else {
         return empty_glyph();
     };
-    rasterize_outline(&outline, scale, font_system.supersample, synthetic_bold)
+    rasterize_outline(
+        &outline,
+        scale,
+        font_system.supersample,
+        synthetic_bold,
+        x_scale,
+    )
 }
 
 fn missing_glyph(font_system: &FontSystem) -> RasterizedGlyph {
@@ -272,6 +280,7 @@ pub(crate) fn outline_raster_x_bounds(
     font: &read_fonts::FontRef<'_>,
     glyph_id: u16,
     scale: f32,
+    x_scale: f32,
     supersample: u32,
 ) -> Option<(f32, f32)> {
     let [left, _, right, _] = outline_glyph_bounds(font, glyph_id, scale)?;
@@ -280,9 +289,21 @@ pub(crate) fn outline_raster_x_bounds(
     let inset = OUTLINE_INSET_SS_PX / supersample as f32;
     let darkening = 2.0 * STEM_DARKEN_SS_PX / supersample as f32;
     Some((
-        (left + inset - darkening).floor(),
-        (right + inset + darkening).ceil(),
+        ((left + inset - darkening) * x_scale).floor(),
+        ((right + inset + darkening) * x_scale).ceil(),
     ))
+}
+
+pub(crate) fn fit_outline_x(
+    left: f32,
+    right: f32,
+    capacity: f32,
+) -> (f32, f32) {
+    let inset = OUTLINE_INSET_SS_PX;
+    let darkening = 2.0 * (STEM_DARKEN_SS_PX + SYNTHETIC_BOLD_PX);
+    let margin = if capacity > 1.0 { 1.0 } else { 0.0 };
+    let scale = (capacity - margin) / (right - left + 2.0 * darkening);
+    (scale, margin + (darkening - inset - left) * scale)
 }
 
 pub(crate) fn empty_glyph() -> RasterizedGlyph {
@@ -301,6 +322,7 @@ fn rasterize_outline(
     scale: f32,
     supersample: u32,
     synthetic_bold: bool,
+    x_scale: f32,
 ) -> RasterizedGlyph {
     // 1x bounds -- these define the output size and bearing so the glyph
     // lands at the same position it would without supersampling.
@@ -314,9 +336,9 @@ fn rasterize_outline(
     } else {
         (0.0, 0.0)
     };
-    let x_min = left.floor() - padding;
+    let x_min = (left * x_scale).floor() - padding;
     let y_max = top.ceil() + padding;
-    let width = ((right.ceil() + padding - x_min) as i32).saturating_add(2);
+    let width = (((right * x_scale).ceil() + padding - x_min) as i32).saturating_add(2);
     let height = ((y_max - bottom.floor() + padding) as i32).saturating_add(2);
 
     let Some((ss_w, ss_h, ss)) =
@@ -328,16 +350,31 @@ fn rasterize_outline(
     // Rasterize at supersampled resolution then downsample.
     let ss_scale = scale * ss as f32;
     let darkening = STEM_DARKEN_SS_PX + extra_darkening * ss as f32;
+    let x_origin = if x_scale == 1.0 {
+        x_min * ss as f32
+    } else {
+        0.0
+    };
     let mut builder = PathBuilder::new();
     for contour in outline.contours() {
         let points = contour.iter().map(|point| {
-            let x = point.position.x * ss_scale - x_min * ss as f32 + OUTLINE_INSET_SS_PX;
+            let x = point.position.x * ss_scale - x_origin + OUTLINE_INSET_SS_PX;
             let y = y_max * ss as f32 - point.position.y * ss_scale + OUTLINE_INSET_SS_PX;
             (x, y, point.on_curve)
         });
         append_contour(&mut builder, points, darkening);
     }
-    let path = builder.finish();
+    let mut path = builder.finish();
+    if x_scale != 1.0 {
+        path = path.transform(&Transform::new(
+            x_scale,
+            0.0,
+            0.0,
+            1.0,
+            -x_min * ss as f32,
+            0.0,
+        ));
+    }
     let mut dt = DrawTarget::new(ss_w, ss_h);
     dt.fill(
         &path,
@@ -535,7 +572,7 @@ fn truetype_synthetic_bold_thickens_a_glyph_with_a_hole() {
         collect_outline(loca.get_glyf(id, &glyf).unwrap().unwrap(), &loca, &glyf).unwrap();
     let scale = 19.0 / f32::from(font.head().unwrap().units_per_em());
     let ink = |bold| {
-        rasterize_outline(&outline, scale, 4, bold)
+        rasterize_outline(&outline, scale, 4, bold, 1.0)
             .bitmap
             .into_iter()
             .map(u64::from)

@@ -122,6 +122,7 @@ fn render_label_cells(
             false,
             None,
             [red, green, blue],
+            sg.x_scale,
         ) {
             Some(e) => e,
             None => continue,

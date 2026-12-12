@@ -98,6 +98,7 @@ impl OverlayPainter<'_> {
                     false,
                     None,
                     [label.color.red, label.color.green, label.color.blue],
+                    glyph.x_scale,
                 );
                 let x = label.x
                     + glyph.col as f32 * layout.cell_w

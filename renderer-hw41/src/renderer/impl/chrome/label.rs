@@ -32,6 +32,7 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
             attrs.contains(CellAttrs::BOLD) && !font_system.font_is_bold(sg.font_index),
             None,
             [red, green, blue],
+            sg.x_scale,
         ) {
             Some(e) => e,
             None => continue,

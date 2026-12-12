@@ -483,8 +483,141 @@ fn installed_fallback_uses_the_available_cell_span() {
     let cells = [SmolStr::new("丁"), SmolStr::default()];
     let narrow = fonts.shape_row(&cells[..1], &[CellAttrs::empty()]);
     assert_eq!((narrow[0].font_index, narrow[0].cells_wide), (2, 1));
+    assert_eq!(narrow[0].x_scale, 1.0);
     let wide = fonts.shape_row(&cells, &[CellAttrs::empty(); 2]);
     assert_eq!((wide[0].font_index, wide[0].cells_wide), (1, 2));
+}
+
+#[test]
+fn oversized_system_outline_rasterizes_within_allocated_cell() {
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fixture_face("Wide", 0xe03e, true));
+    let mut fonts = fixture_system(db, None);
+    let cells = [
+        SmolStr::new("\u{e03e}"),
+        SmolStr::new("A"),
+        SmolStr::new("\u{0378}"),
+    ];
+    let attrs = [CellAttrs::empty(); 3];
+    let glyphs = fonts.shape_row(&cells, &attrs);
+    let at = |col| glyphs.iter().find(|glyph| glyph.col == col).unwrap();
+    let fitted = at(0);
+    assert_eq!(
+        (fitted.font_index, fitted.glyph_id, fitted.cells_wide),
+        (1, 1, 1)
+    );
+    assert!(fitted.x_scale > 0.0 && fitted.x_scale < 1.0);
+    assert_eq!(at(1).x_scale, 1.0);
+    assert_eq!(at(2).font_index, rasterize::MISSING_FONT_INDEX);
+
+    let natural = fonts.shape_row(&[cells[0].clone(), SmolStr::default()], &attrs[..2]);
+    let natural = &natural[0];
+    assert_eq!(
+        (natural.font_index, natural.glyph_id, natural.cells_wide),
+        (1, 1, 2)
+    );
+    assert_eq!(natural.x_scale, 1.0);
+    assert_eq!(natural.x_advance, fitted.x_advance);
+    assert_eq!(natural.y_offset, fitted.y_offset);
+    assert_eq!(fonts.grapheme_widths().columns(&cells[0], attrs[0]), 2);
+    let mut narrow_grid = fonts.fork();
+    narrow_grid.cell_width = 4;
+    let narrow = narrow_grid.shape_row(&[cells[0].clone(), SmolStr::default()], &attrs[..2]);
+    assert!(narrow[0].x_scale < 1.0);
+    assert_eq!(
+        narrow_grid.grapheme_widths().columns(&cells[0], attrs[0]),
+        1
+    );
+
+    for bold in [false, true] {
+        let rasterize = |glyph: &ShapedGlyph| {
+            fonts.rasterize_styled_glyph_with_x_scale(
+                glyph.font_index,
+                glyph.glyph_id,
+                glyph.cells_wide.into(),
+                None,
+                [0; 3],
+                bold,
+                glyph.x_scale,
+            )
+        };
+        let raster = rasterize(fitted);
+        let original = rasterize(natural);
+        assert!(raster.width < original.width);
+        assert_eq!(raster.height, original.height);
+        assert_eq!(raster.bearing_y, original.bearing_y);
+        assert_eq!(raster.ink_rows(), original.ink_rows());
+        assert!(raster.ink_rows().is_some());
+        let origin = (fitted.x_offset + raster.bearing_x as f32).floor() as i32;
+        for (i, pixel) in raster.bitmap.as_chunks::<4>().0.iter().enumerate() {
+            if pixel[3] != 0 {
+                let x = origin + (i % raster.width as usize) as i32;
+                assert!((0..fonts.cell_width as i32).contains(&x), "ink at {x}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fitted_system_cluster_keeps_script_glyph_order_and_relative_positions() {
+    use read_fonts::TableProvider;
+    use read_fonts::tables::cmap::CmapSubtable;
+
+    let mut data = include_bytes!("../resources/fonts/fallback-ligature-test.ttc").to_vec();
+    let font = read_fonts::FontRef::from_index(&data, 1).unwrap();
+    let (_, _, CmapSubtable::Format4(cmap)) = font.cmap().unwrap().best_subtable().unwrap() else {
+        panic!("expected format 4 fixture cmap");
+    };
+    let offset = cmap.offset_data().as_bytes().as_ptr() as usize - data.as_ptr() as usize;
+    let fields = [
+        cmap.start_code_byte_range(),
+        cmap.end_code_byte_range(),
+        cmap.id_delta_byte_range(),
+    ];
+    for (index, cp) in [0x0915_u16, 0x093f].into_iter().enumerate() {
+        let values = [cp, cp, (index as u16 + 1).wrapping_sub(cp)];
+        for (field, value) in fields.iter().zip(values) {
+            let pos = offset + field.start + 2 * index;
+            data[pos..pos + 2].copy_from_slice(&value.to_be_bytes());
+        }
+    }
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fontdb::FaceInfo {
+        index: 1,
+        source: fontdb::Source::Binary(Arc::new(data)),
+        ..face_info(
+            &["Installed"],
+            fontdb::Weight::NORMAL,
+            fontdb::Style::Normal,
+        )
+    });
+    let mut fonts = fixture_system(db, None);
+    let text = SmolStr::new("कि");
+    let attrs = [CellAttrs::empty(); 2];
+    let fitted = fonts.shape_row(std::slice::from_ref(&text), &attrs[..1]);
+    let natural = fonts.shape_row(&[text, SmolStr::default()], &attrs);
+    let ids = |glyphs: &[ShapedGlyph]| glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>();
+    assert_eq!(ids(&natural), [1, 2]);
+    assert_eq!(ids(&fitted), ids(&natural));
+    let scale = fitted[0].x_scale;
+    assert!(scale > 0.0 && scale < 1.0);
+    for (fitted, natural) in fitted.iter().zip(&natural) {
+        assert_eq!(
+            (fitted.col, fitted.cells_wide, fitted.font_index),
+            (0, 1, 1)
+        );
+        assert_eq!(
+            (natural.col, natural.cells_wide, natural.font_index),
+            (0, 2, 1)
+        );
+        assert_eq!(fitted.x_scale, scale);
+        assert_eq!(natural.x_scale, 1.0);
+        assert_eq!(fitted.x_advance, natural.x_advance);
+        assert_eq!(fitted.y_offset, natural.y_offset);
+    }
+    let step = |glyphs: &[ShapedGlyph]| glyphs[1].x_offset - glyphs[0].x_offset;
+    assert!(step(&natural) > 0.0);
+    assert!((step(&fitted) - step(&natural) * scale).abs() < 0.0001);
 }
 
 #[test]

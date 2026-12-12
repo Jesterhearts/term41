@@ -913,6 +913,7 @@ pub(super) fn append_row_glyphs(
             glyph.synth_bold,
             drcs_geometry_class(snap).map(|geometry| (geometry, snap.drcs_glyphs.clone())),
             [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
+            glyph.x_scale,
         ) {
             Some(e) => e,
             None => {

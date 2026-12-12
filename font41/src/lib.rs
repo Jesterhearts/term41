@@ -95,6 +95,7 @@ pub struct ShapedGlyph {
     /// cells the ligated cluster claims so colour rasterisers can scale the
     /// emoji to fit its visual footprint instead of squashing it into one cell.
     pub cells_wide: u8,
+    pub x_scale: f32,
     /// HarfBuzz horizontal positioning adjustment, in pixels.
     pub x_offset: f32,
     /// Horizontal advance supplied by the shaping font, in pixels.
@@ -153,12 +154,11 @@ impl GraphemeWidths {
             return width;
         }
         let cells = [key.0.clone(), SmolStr::default()];
-        let advance: f32 = self
-            .fonts
-            .shape_row(&cells, &[style; 2])
-            .iter()
-            .map(|glyph| glyph.x_advance)
-            .sum();
+        let advance: f32 =
+            shape::shape_row(&mut self.fonts, &cells, &[style; 2], None, None, false)
+                .iter()
+                .map(|glyph| glyph.x_advance)
+                .sum();
         let width = if advance >= self.fonts.cell_width as f32 * 1.5 {
             2
         } else {
@@ -288,8 +288,13 @@ impl FontSystem {
         }
         let font = loader::loaded_font_ref(loaded).ok()?;
         let scale = self.font_size / loaded.units_per_em;
-        let (left, right) =
-            rasterize::outline_raster_x_bounds(&font, glyph.glyph_id, scale, self.supersample)?;
+        let (left, right) = rasterize::outline_raster_x_bounds(
+            &font,
+            glyph.glyph_id,
+            scale,
+            glyph.x_scale,
+            self.supersample,
+        )?;
         Some((left + glyph.x_offset, right + glyph.x_offset))
     }
 
@@ -532,7 +537,7 @@ impl FontSystem {
         foregrounds: Option<&[u32]>,
         drcs: Option<DrcsContext<'_>>,
     ) -> Vec<ShapedGlyph> {
-        shape::shape_row(self, cells, attrs, foregrounds, drcs)
+        shape::shape_row(self, cells, attrs, foregrounds, drcs, true)
     }
 
     /// Rasterize a glyph from a specific font in the chain.
@@ -582,6 +587,27 @@ impl FontSystem {
         foreground: [u8; 3],
         synthetic_bold: bool,
     ) -> RasterizedGlyph {
+        self.rasterize_styled_glyph_with_x_scale(
+            font_index,
+            glyph_index,
+            cells_wide,
+            drcs,
+            foreground,
+            synthetic_bold,
+            1.0,
+        )
+    }
+
+    pub fn rasterize_styled_glyph_with_x_scale(
+        &self,
+        font_index: usize,
+        glyph_index: u16,
+        cells_wide: u32,
+        drcs: Option<DrcsContext<'_>>,
+        foreground: [u8; 3],
+        synthetic_bold: bool,
+        x_scale: f32,
+    ) -> RasterizedGlyph {
         let mut glyph = rasterize::rasterize_glyph(
             self,
             font_index,
@@ -590,6 +616,7 @@ impl FontSystem {
             drcs,
             foreground,
             synthetic_bold,
+            x_scale,
         );
         if synthetic_bold && glyph.is_color {
             rasterize::embolden_color_bitmap(&mut glyph);

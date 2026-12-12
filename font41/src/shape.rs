@@ -46,6 +46,7 @@ pub(crate) fn shape_row(
     attrs: &[CellAttrs],
     foregrounds: Option<&[u32]>,
     drcs: Option<drcs::Context<'_>>,
+    fit_oversized: bool,
 ) -> Vec<ShapedGlyph> {
     if cells.is_empty() {
         return vec![];
@@ -106,6 +107,7 @@ pub(crate) fn shape_row(
             wants_nerd_symbol: &wants_nerd_symbol,
             attrs,
             foregrounds,
+            fit_oversized,
         },
         ShapeFallbackState {
             has_glyph: &mut has_glyph,
@@ -124,6 +126,7 @@ pub(crate) fn shape_row(
                 font_index: crate::rasterize::MISSING_FONT_INDEX,
                 col: col as u16,
                 cells_wide: glyph_cells_wide(cells, col as u16, col as u16),
+                x_scale: 1.0,
                 x_offset: 0.0,
                 x_advance: font_system.cell_width as f32,
                 y_offset: 0.0,
@@ -144,6 +147,7 @@ struct ShapeFallbackInputs<'a> {
     wants_nerd_symbol: &'a [bool],
     attrs: &'a [CellAttrs],
     foregrounds: Option<&'a [u32]>,
+    fit_oversized: bool,
 }
 
 struct ShapeFallbackState<'a> {
@@ -169,12 +173,14 @@ enum ApplyMode {
     Fallback,
     SystemColor,
     SystemText,
+    SystemFit,
 }
 
 struct ApplyShapedState<'a> {
     has_glyph: &'a mut [bool],
     result: &'a mut Vec<ShapedGlyph>,
     partial: &'a mut BTreeMap<u16, PartialCluster>,
+    rejected_oversized: bool,
 }
 
 struct PartialCluster {
@@ -252,6 +258,7 @@ fn add_synthetic_glyphs(
                 font_index: legacy::FONT_INDEX,
                 col: col as u16,
                 cells_wide: 1,
+                x_scale: 1.0,
                 x_offset: 0.0,
                 x_advance: 0.0,
                 y_offset: 0.0,
@@ -263,6 +270,7 @@ fn add_synthetic_glyphs(
                 font_index: drcs::FONT_INDEX,
                 col: col as u16,
                 cells_wide: 1,
+                x_scale: 1.0,
                 x_offset: 0.0,
                 x_advance: 0.0,
                 y_offset: 0.0,
@@ -290,10 +298,17 @@ fn shape_with_font_fallback(
         has_glyph: state.has_glyph,
         result: state.result,
         partial: &mut partial,
+        rejected_oversized: false,
     };
     for pass in 0..2 {
         if pass == 1 {
-            shape_with_system_fonts(font_system, &inputs, &runs, true, &mut apply_state);
+            shape_with_system_fonts(
+                font_system,
+                &inputs,
+                &runs,
+                ApplyMode::SystemColor,
+                &mut apply_state,
+            );
             if all_visible_cells_covered(inputs.cells, apply_state.has_glyph) {
                 return;
             }
@@ -444,7 +459,25 @@ fn shape_with_font_fallback(
             }
         }
     }
-    shape_with_system_fonts(font_system, &inputs, &runs, false, &mut apply_state);
+    shape_with_system_fonts(
+        font_system,
+        &inputs,
+        &runs,
+        ApplyMode::SystemText,
+        &mut apply_state,
+    );
+    if inputs.fit_oversized
+        && apply_state.rejected_oversized
+        && !all_visible_cells_covered(inputs.cells, apply_state.has_glyph)
+    {
+        shape_with_system_fonts(
+            font_system,
+            &inputs,
+            &runs,
+            ApplyMode::SystemFit,
+            &mut apply_state,
+        );
+    }
     for (col, cluster) in partial {
         let covered = &mut state.has_glyph[usize::from(col)..=usize::from(cluster.last_col)];
         if !covered.contains(&true) {
@@ -458,12 +491,13 @@ fn shape_with_system_fonts(
     font_system: &mut FontSystem,
     inputs: &ShapeFallbackInputs<'_>,
     runs: &[Range<usize>],
-    color_only: bool,
+    mode: ApplyMode,
     state: &mut ApplyShapedState<'_>,
 ) {
     if inputs.fonts.system.faces.is_empty() {
         return;
     }
+    let color_only = mode == ApplyMode::SystemColor;
     for run in runs {
         let col_map = &inputs.col_map[run.clone()];
         let Some(&first) = col_map.first() else {
@@ -545,11 +579,7 @@ fn shape_with_system_fonts(
                         output: &buffer,
                         preferred: inputs.preferred,
                         wants_nerd_symbol: inputs.wants_nerd_symbol,
-                        mode: if color_only {
-                            ApplyMode::SystemColor
-                        } else {
-                            ApplyMode::SystemText
-                        },
+                        mode,
                     },
                     state,
                 );
@@ -786,7 +816,10 @@ fn apply_shaped_output(
         let mut missing_glyph = false;
         let needs_color = inputs.mode == ApplyMode::SystemColor
             || (inputs.mode == ApplyMode::Preferred && inputs.preferred[col as usize].is_none());
-        let fits_cell = matches!(inputs.mode, ApplyMode::SystemText | ApplyMode::SystemColor);
+        let fits_cell = matches!(
+            inputs.mode,
+            ApplyMode::SystemText | ApplyMode::SystemColor | ApplyMode::SystemFit
+        );
         let cells_wide = glyph_cells_wide(inputs.cells, col, max_col);
         let mut ink_left = f32::INFINITY;
         let mut ink_right = f32::NEG_INFINITY;
@@ -835,14 +868,23 @@ fn apply_shaped_output(
                 font_index: inputs.font_idx,
                 col,
                 cells_wide,
+                x_scale: 1.0,
                 x_offset,
                 x_advance,
                 y_offset,
             });
         }
         let capacity = font_system.cell_width as f32 * f32::from(cells_wide);
-        if (needs_color && !has_color_glyph) || (fits_cell && ink_right - ink_left > capacity + 1.0)
-        {
+        let oversized = fits_cell && ink_right - ink_left > capacity + 1.0;
+        if inputs.mode == ApplyMode::SystemText && oversized && !has_color_glyph && !missing_glyph {
+            state.rejected_oversized = true;
+        }
+        let rejected = if inputs.mode == ApplyMode::SystemFit {
+            has_color_glyph || missing_glyph
+        } else {
+            oversized || (needs_color && !has_color_glyph)
+        };
+        if rejected {
             state.result.truncate(output_before);
         } else if missing_glyph && state.result.len() != output_before {
             let glyphs = state.result.split_off(output_before);
@@ -852,11 +894,19 @@ fn apply_shaped_output(
             });
         } else if state.result.len() != output_before {
             if fits_cell && !has_color_glyph && ink_left.is_finite() && ink_right.is_finite() {
-                let shift = (-ink_left)
-                    .max(0.0)
-                    .min((capacity - ink_right).max(-ink_left));
+                let (x_scale, shift) = if oversized {
+                    crate::rasterize::fit_outline_x(ink_left, ink_right, capacity)
+                } else {
+                    (
+                        1.0,
+                        (-ink_left)
+                            .max(0.0)
+                            .min((capacity - ink_right).max(-ink_left)),
+                    )
+                };
                 for glyph in &mut state.result[output_before..] {
-                    glyph.x_offset += shift;
+                    glyph.x_scale = x_scale;
+                    glyph.x_offset = glyph.x_offset * x_scale + shift;
                 }
             }
             covered.fill(true);
@@ -1174,6 +1224,7 @@ mod tests {
                 wants_nerd_symbol: &[false],
                 attrs: &[CellAttrs::BOLD],
                 foregrounds: None,
+                fit_oversized: true,
             },
             ShapeFallbackState {
                 has_glyph: &mut [false],
@@ -1208,6 +1259,7 @@ mod tests {
                     wants_nerd_symbol: &[false; 3],
                     attrs: &[CellAttrs::empty(); 3],
                     foregrounds: None,
+                    fit_oversized: true,
                     family_variants: &[],
                 },
                 ShapeFallbackState {

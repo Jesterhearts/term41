@@ -42,6 +42,7 @@ pub type GlyphKey = (
     bool,
     Option<font41::DrcsGeometryClass>,
     Option<[u8; 3]>,
+    u32,
 );
 
 /// A cached glyph: its atlas region plus the font metrics needed to position
@@ -300,6 +301,7 @@ impl GlyphAtlas {
         synthetic_bold: bool,
         drcs: Option<(font41::DrcsGeometryClass, font41::DrcsGlyphMap)>,
         foreground: [u8; 3],
+        x_scale: f32,
     ) -> Option<GlyphSlot> {
         let drcs = drcs.filter(|_| font_index == font41::DRCS_FONT_INDEX);
         let key = (
@@ -309,6 +311,7 @@ impl GlyphAtlas {
             synthetic_bold,
             drcs.as_ref().map(|(g, _)| *g),
             font_system.colr_foreground(font_index, foreground),
+            x_scale.to_bits(),
         );
 
         if let Some(slot) = self.cache.get(&key).copied() {
@@ -325,13 +328,14 @@ impl GlyphAtlas {
             geometry: *geometry,
             glyphs,
         });
-        let glyph = font_system.rasterize_styled_glyph(
+        let glyph = font_system.rasterize_styled_glyph_with_x_scale(
             font_index,
             glyph_id,
             cells_wide as u32,
             context,
             foreground,
             synthetic_bold,
+            x_scale,
         );
 
         let dimensions = if glyph.width == 0 || glyph.height == 0 {
@@ -681,6 +685,7 @@ mod tests {
             false,
             Some((geometry, glyphs.clone())),
             [0; 3],
+            glyph.x_scale,
         )
     }
 
@@ -729,6 +734,7 @@ mod tests {
                 false,
                 None,
                 [0; 3],
+                glyph.x_scale,
             )
         };
         atlas.begin_frame(fonts.font_generation(), &glyphs);
@@ -788,6 +794,7 @@ mod tests {
                     bold,
                     None,
                     [0; 3],
+                    glyph.x_scale,
                 )
                 .unwrap()
         };

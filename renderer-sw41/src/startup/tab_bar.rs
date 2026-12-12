@@ -163,6 +163,7 @@ pub(super) fn paint_tab_label(
             attrs.contains(CellAttrs::BOLD) && !font_system.font_is_bold(glyph.font_index),
             None,
             [color.red, color.green, color.blue],
+            glyph.x_scale,
         );
         if raster.width == 0 || raster.height == 0 {
             continue;

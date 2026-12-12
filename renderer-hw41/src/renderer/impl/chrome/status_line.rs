@@ -68,6 +68,7 @@ pub(in crate::renderer::r#impl) fn render_status_line_chrome(
             false,
             None,
             [red, green, blue],
+            sg.x_scale,
         ) {
             Some(e) => e,
             None => continue,
