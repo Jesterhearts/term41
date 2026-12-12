@@ -620,7 +620,9 @@ fn retained_budget_rows(
     viewport: &Viewport,
 ) -> usize {
     let grid_rows = match &screen.page_memory {
-        Some(page) => page.page_starts.first().copied().unwrap_or_default() + viewport.rows as usize,
+        Some(page) => {
+            page.page_starts.first().copied().unwrap_or_default() + viewport.rows as usize
+        }
         None => screen.grid.rows.len(),
     };
     screen.completed_block_rows + grid_rows

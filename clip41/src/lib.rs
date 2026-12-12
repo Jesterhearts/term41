@@ -727,7 +727,8 @@ mod tests {
                 formats.push(args[2].to_owned());
                 match args {
                     ["--no-newline", "--type", "image/gif"] => shell_command(
-                        "echo 'Clipboard content is not available as requested type \"image/gif\"' >&2; exit 1",
+                        "echo 'Clipboard content is not available as requested type \
+                         \"image/gif\"' >&2; exit 1",
                     ),
                     ["--no-newline", "--type", "image/png"] => shell_command(png_script),
                     _ => unreachable!(),
