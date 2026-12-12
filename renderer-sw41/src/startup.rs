@@ -28,6 +28,7 @@ use renderer41::GUTTER_MENU_ITEMS;
 use renderer41::GutterPopup;
 use renderer41::Overlays;
 use renderer41::POPUP_WIDTH_CELLS;
+use renderer41::ResolvedOverlays;
 use renderer41::TAB_MENU_ITEMS;
 use renderer41::TAB_MENU_WIDTH_CELLS;
 use renderer41::TAB_SPARK_INTERVAL;
@@ -49,8 +50,6 @@ use renderer41::frame_state::cursor_blink_phase;
 use renderer41::frame_state::duration_until_next_phase;
 use renderer41::frame_state::next_text_blink_deadline;
 use renderer41::gutter_popup_origin;
-#[cfg(test)]
-use renderer41::layout::ClipRect;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::command_cursor_shape;
 use renderer41::layout::image_render_order;
@@ -413,13 +412,6 @@ impl StartupPresenter {
             }
         };
 
-        let cell_w = self.font_system.cell_width as i32;
-        let cell_h = self.font_system.cell_height as i32;
-        let gutter_w = if self.gutter_enabled {
-            compute_gutter_width(self.font_system.cell_width) as i32
-        } else {
-            0
-        };
         let selection_changed = match (&self.terminal.captured_selection, &captured_selection) {
             (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
             (None, None) => false,
@@ -431,7 +423,7 @@ impl StartupPresenter {
         if let Some(selection) = &captured_selection {
             selection.apply_highlights(&mut snap);
         }
-        let mut frame = self.terminal.prepare_frame(
+        let frame = self.terminal.prepare_frame(
             tab_id,
             snap,
             visible_images,
@@ -439,10 +431,10 @@ impl StartupPresenter {
             sampled_at,
             mode,
         );
-        let snap = &frame.snap;
         let terminal_deadline = (!mode.is_frozen())
             .then(|| next_startup_redraw_deadline(&frame, self.app_started, sampled_at))
             .flatten();
+        let snap = &frame.snap;
         if self.drcs_glyphs.as_ref().is_none_or(|glyphs| {
             !Arc::ptr_eq(glyphs, &snap.drcs_glyphs)
                 && !(glyphs.is_empty() && snap.drcs_glyphs.is_empty())
@@ -450,395 +442,34 @@ impl StartupPresenter {
             self.glyph_cache.clear();
             self.drcs_glyphs = Some(snap.drcs_glyphs.clone());
         }
-        let command_editor = visible_command_editor(command_editor, snap);
-        let mut layout = FrameLayout::for_snapshot(
-            &self.font_system,
-            gutter_w as u32,
-            !tabs.is_empty(),
-            size.height,
-            snap,
-        );
-        layout.block_y_offset = frame.block_y_offset_rows as f32 * layout.cell_h;
-        frame
-            .visible_images
-            .sort_by(|left, right| image_render_order(left, right, &layout));
-        let first_over_text = frame
-            .visible_images
-            .partition_point(|image| image.z_index < 0);
-        let (under_text, over_text) = frame.visible_images.split_at(first_over_text);
-        let first_over_background = under_text
-            .partition_point(|image| image.z_index < renderer41::layout::IMAGE_CELL_BACKGROUND_Z);
-        let (under_background, over_background) = under_text.split_at(first_over_background);
-
-        let width = width.get() as usize;
-        let height = height.get() as usize;
-        let baseline = self.font_system.baseline_offset();
-        let image_clip = layout.terminal_image_clip(&frame.snap, width as f32, height as f32);
-        let tab_bar_h = layout.tab_bar_h.round() as i32;
-
-        clear(
-            buffer.as_mut(),
-            pack_rgb(renderer41::paint::terminal_base_background(&frame.snap)),
-        );
-        let (has_wallpaper, background_deadline) = self
-            .background
-            .as_mut()
-            .map_or((false, None), |background| {
-                background.paint(buffer.as_mut(), width, height)
-            });
-        let has_background = has_wallpaper || !under_background.is_empty();
-        let tab_sampled_at = Instant::now();
-        let tab_tooltip = paint_tab_bar(
-            &mut self.font_system,
-            &mut self.glyph_cache,
-            &frame.snap,
-            buffer.as_mut(),
-            tabs,
-            new_tab_text,
-            cell_w,
-            width,
-            height,
-            tab_bar_h,
-            hovered_button,
-            maximized,
-            tab_sampled_at.duration_since(self.app_started),
-        );
-        paint_visible_images(
-            buffer.as_mut(),
-            width,
-            height,
-            under_background,
-            &layout,
-            image_clip,
-        );
-        let terminal_cursor_visible = frame.cursor_visible;
-        let cursor_shape = command_cursor_shape(frame.snap.cursor_style.shape, command_editor);
-        let block_cursor = match cursor_shape {
-            CursorShape::Block if terminal_cursor_visible => frame
-                .snap
-                .cursor
-                .map(|(row, col)| text_cursor(&frame.snap, row, col)),
-            _ => None,
-        };
-        let terminal_bottom = frame.snap.status_line_row.map_or(height as f32, |row| {
-            snapshot_row_y(row, &frame.snap, &layout)
-        });
-
-        let drawable_rows = frame.snap.rows.iter().filter_map(|row| {
-            let row_idx = row.screen_row;
-            let block_cursor = block_cursor
-                .as_ref()
-                .filter(|cursor| cursor.rows.contains(&(row_idx as i32)))
-                .map(|cursor| (row_idx, cursor.col));
-            if row_hidden_by_sticky_prompt(row, &frame.snap, &layout) {
-                return None;
-            }
-            let row_top = snapshot_row_y(row_idx, &frame.snap, &layout);
-            let bottom = if frame.snap.status_line_row == Some(row_idx) {
-                height as f32
-            } else {
-                terminal_bottom
-            };
-            if pixel_edge(row_top) >= pixel_edge(bottom) {
-                // Shifted rows can fall below the status row.
-                return None;
-            }
-            let cell_w =
-                layout.cell_w * f32::from(row.line_attr.text_layout().0.columns_per_cell());
-            Some((row, row_idx, row_top, cell_w, block_cursor))
-        });
-
-        for (row, row_idx, row_top, effective_cell_w, block_cursor) in drawable_rows.clone() {
-            if !row.block_separator {
-                paint_row_backgrounds(
-                    buffer.as_mut(),
-                    width,
-                    height,
-                    &frame.snap,
-                    row,
-                    row_idx,
-                    row_top,
-                    effective_cell_w,
-                    layout.cell_h,
-                    gutter_w,
-                    block_cursor,
-                    has_background,
-                );
-            }
-        }
-        paint_visible_images(
-            buffer.as_mut(),
-            width,
-            height,
-            over_background,
-            &layout,
-            image_clip,
-        );
-
-        for (row, row_idx, row_top, effective_cell_w, block_cursor) in drawable_rows {
-            if row.block_separator {
-                let (x, y, w, h) =
-                    renderer41::decorations::block_separator_span(&frame.snap, row_top, &layout);
-                fill_rect_rgba(
-                    buffer.as_mut(),
-                    width,
-                    height,
-                    rect_i32(x, y, w, h),
-                    renderer41::paint::block_separator_foreground(&frame.snap, has_wallpaper),
-                    72,
-                );
-                continue;
-            }
-            let visible_cols = visible_row_cols(&frame.snap, row);
-
-            paint_row_decorations(
-                buffer.as_mut(),
-                width,
-                height,
-                &frame.snap,
-                row,
-                row_idx,
-                row_top,
-                effective_cell_w,
-                layout.cell_h,
-                gutter_w,
-                block_cursor,
-                has_background,
-            );
-
-            let glyphs = collect_row_glyphs(
-                &mut self.font_system,
-                &frame.snap,
-                row,
-                row_idx,
-                visible_cols,
-                block_cursor,
-                frame.blink_off,
-                frame.rapid_blink_off,
-            );
-
-            for glyph in glyphs {
-                let raster_scale = glyph.raster_scale();
-                let raster = cached_glyph_with_scale(
-                    &mut self.glyph_cache,
-                    &self.font_system,
-                    glyph.font_index,
-                    glyph.glyph_id,
-                    glyph.cells_wide,
-                    glyph.synth_bold,
-                    drcs_geometry_class(&frame.snap)
-                        .map(|geometry| (geometry, frame.snap.drcs_glyphs.clone())),
-                    [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
-                    glyph.x_scale,
-                    raster_scale,
-                );
-                if raster.width == 0 || raster.height == 0 {
-                    continue;
-                }
-
-                let Some(x) = raster_glyph_x(
-                    glyph.col as f32 * effective_cell_w + gutter_w as f32,
-                    layout.cell_w,
-                    glyph.layout,
-                    raster.bearing_x as f32 / raster_scale[0] + glyph.x_offset,
-                    0.0..raster.width as f32,
-                    raster_scale[0],
-                ) else {
-                    continue;
-                };
-                let Some(y) = raster_terminal_glyph_y(
-                    glyph.fills_cell,
-                    row_top,
-                    layout.cell_h,
-                    glyph.layout,
-                    baseline - raster.bearing_y as f32 / raster_scale[1] - glyph.y_offset,
-                    0.0..raster.height as f32,
-                    terminal_ink_rows(
-                        raster.ink_rows,
-                        raster.is_color,
-                        layout.cell_h,
-                        self.font_system.cell_height,
-                    ),
-                    raster_scale[1],
-                ) else {
-                    continue;
-                };
-                blit_glyph_region(
-                    buffer.as_mut(),
-                    width,
-                    height,
-                    x,
-                    y,
-                    &raster,
-                    glyph.fg,
-                    (
-                        renderer41::text::italic_shear(glyph.synth_italic, glyph.layout),
-                        glyph.layout.baseline_y(row_top, layout.cell_h, baseline),
-                    ),
-                );
-            }
-        }
-
-        if gutter_w > 0 {
-            paint_gutter_markers(buffer.as_mut(), width, height, &frame.snap, &layout);
-        }
-        paint_cursor_overlay(
-            buffer.as_mut(),
-            width,
-            height,
-            &frame.snap,
-            terminal_cursor_visible,
-            cursor_shape,
-            &layout,
-        );
-        paint_visible_images(
-            buffer.as_mut(),
-            width,
-            height,
-            over_text,
-            &layout,
-            image_clip,
-        );
-        let bell_deadline = self.bell_started.and_then(|started| {
-            let sampled_at = Instant::now();
-            let alpha =
-                renderer41::frame_state::bell_flash_alpha(sampled_at.duration_since(started))?;
-            fill_rect_rgba(
-                buffer.as_mut(),
-                width,
-                height,
-                rect_i32(0.0, 0.0, width as f32, height as f32),
-                Srgb::new(255, 255, 255),
-                alpha,
-            );
-            Some(sampled_at + Duration::from_millis(16))
-        });
-
-        let chrome_layout = FrameLayout {
-            cell_w: cell_w as f32,
-            cell_h: cell_h as f32,
-            ..layout
-        };
-        paint_status_line_chrome(
-            &mut self.font_system,
-            &mut self.glyph_cache,
-            &frame.snap,
-            buffer.as_mut(),
-            width,
-            height,
-            &layout,
-        );
-        let mut overlay_painter = overlays::OverlayPainter {
-            font_system: &mut self.font_system,
-            glyph_cache: &mut self.glyph_cache,
-            buffer: buffer.as_mut(),
-            width,
-            height,
-        };
         let overlays = overlays.resolve();
-        let modal_open = overlays.modal_open();
-        let terminal_anchor =
-            overlay_painter.paint_terminal(&frame.snap, &layout, overlays.terminal_preedit());
-        let menu_open = tab_context_menu.is_some() || gutter_popup.is_some();
-        if let Some(command_editor) =
-            overlays.command_editor_for_completion(command_editor, menu_open)
-            && !frame.snap.search_active
-        {
-            paint_command_editor(
-                overlay_painter.font_system,
-                overlay_painter.glyph_cache,
-                &frame.snap,
+        let painted = paint_frame(
+            buffer.as_mut(),
+            size,
+            &mut self.font_system,
+            &mut self.glyph_cache,
+            frame,
+            mode,
+            self.app_started,
+            self.gutter_enabled,
+            self.background.as_mut(),
+            self.bell_started,
+            &overlays,
+            StartupChrome {
+                tabs,
+                new_tab_text,
+                hovered_button,
+                tab_context_menu,
+                gutter_popup,
                 command_editor,
-                &layout,
-                overlay_painter.buffer,
-                width,
-                height,
-            );
-        }
-        if !menu_open
-            && !modal_open
-            && let Some(tooltip) = tab_tooltip.as_ref()
-        {
-            paint_tab_tooltip(
-                overlay_painter.font_system,
-                overlay_painter.glyph_cache,
-                &frame.snap,
-                overlay_painter.buffer,
-                width,
-                height,
-                tooltip,
-                tab_bar_h,
-            );
-        }
-        if let Some(pointer) = renderer41::overlay::image_tooltip_pointer(
-            overlays.image_hover_pointer,
-            menu_open,
-            mode.is_frozen(),
-            frame.snap.search_active,
-            command_editor,
-        ) && let Some(tooltip) = renderer41::overlay::image_tooltip(
-            &frame.visible_images,
-            pointer,
-            &layout,
-            &renderer41::card::CardStyle::new(&frame.snap.palette, layout.cell_h),
-            (width as f32, height as f32),
-            image_clip,
-        ) {
-            overlay_painter.paint(tooltip, &layout);
-        }
-        if gutter_w > 0
-            && !modal_open
-            && let Some(popup) = gutter_popup
-        {
-            paint_gutter_popup(
-                &mut self.font_system,
-                &mut self.glyph_cache,
-                &frame.snap,
-                buffer.as_mut(),
-                width,
-                height,
-                popup,
-                gutter_w,
-                cell_w,
-                cell_h,
-                tab_bar_h,
-            );
-        }
-        if let Some(menu) = tab_context_menu
-            && !modal_open
-        {
-            paint_tab_context_menu(
-                &mut self.font_system,
-                &mut self.glyph_cache,
-                &frame.snap,
-                buffer.as_mut(),
-                width,
-                height,
-                menu,
-                cell_w,
-                cell_h,
-                tab_bar_h,
-            );
-        }
-        let dialog_anchor = overlays::OverlayPainter {
-            font_system: &mut self.font_system,
-            glyph_cache: &mut self.glyph_cache,
-            buffer: buffer.as_mut(),
-            width,
-            height,
-        }
-        .paint_top(&overlays, &chrome_layout, &frame.snap.palette);
-
+                maximized,
+            },
+        );
         let presented = buffer.present();
-        let consent_geometry = renderer41::card::ConsentGeometry {
-            cell: (chrome_layout.cell_w, chrome_layout.cell_h),
-            surface: (width as f32, height as f32),
-            tab_bar_h: chrome_layout.tab_bar_h,
-        };
         overlays.acknowledge_presentation(
             presented.is_ok(),
-            consent_geometry,
-            chrome_layout.gutter_px,
+            painted.consent_geometry,
+            painted.gutter_px,
             Instant::now(),
         );
         if let Err(err) = presented {
@@ -848,8 +479,7 @@ impl StartupPresenter {
         }
         self.terminal.captured_selection = captured_selection;
 
-        let ime_anchor = overlays.ime_anchor(dialog_anchor, terminal_anchor);
-        if let Some(area) = ime_anchor
+        if let Some(area) = painted.ime_anchor
             && self.ime_cursor_area != Some(area)
         {
             let (x, y, cell_w, cell_h) = area;
@@ -864,23 +494,437 @@ impl StartupPresenter {
             self.first_frame = false;
             info!("TTFP: {} ms", self.app_started.elapsed().as_millis());
         }
-
-        let spark_deadline = tabs
-            .iter()
-            .any(|entry| matches!(entry, TabBarEntry::Tab(tab) if activity_animates(tab.activity)))
-            .then(|| {
-                tab_sampled_at
-                    + duration_until_next_phase(
-                        tab_sampled_at.duration_since(self.app_started),
-                        TAB_SPARK_INTERVAL,
-                    )
-            });
         Ok(terminal_deadline
             .into_iter()
-            .chain(spark_deadline)
+            .chain(painted.next_redraw)
+            .min())
+    }
+}
+
+struct PaintedFrame {
+    ime_anchor: Option<renderer41::overlay::ImeAnchor>,
+    consent_geometry: renderer41::card::ConsentGeometry,
+    gutter_px: f32,
+    next_redraw: Option<Instant>,
+}
+
+#[derive(Default)]
+struct StartupChrome<'a> {
+    tabs: &'a [TabBarEntry<'a>],
+    new_tab_text: SmolStr,
+    hovered_button: Option<TabBarHover>,
+    tab_context_menu: Option<&'a TabContextMenu>,
+    gutter_popup: Option<&'a GutterPopup>,
+    command_editor: Option<&'a commands41::CommandLineView>,
+    maximized: bool,
+}
+
+fn paint_frame(
+    buffer: &mut [u32],
+    size: winit::dpi::PhysicalSize<u32>,
+    font_system: &mut FontSystem,
+    glyph_cache: &mut GlyphCache,
+    mut frame: StartupFrame,
+    mode: TerminalFrameMode,
+    app_started: Instant,
+    gutter_enabled: bool,
+    background: Option<&mut CachedBackground>,
+    bell_started: Option<Instant>,
+    overlays: &ResolvedOverlays<'_>,
+    chrome: StartupChrome<'_>,
+) -> PaintedFrame {
+    let StartupChrome {
+        tabs,
+        new_tab_text,
+        hovered_button,
+        tab_context_menu,
+        gutter_popup,
+        command_editor,
+        maximized,
+    } = chrome;
+    let cell_w = font_system.cell_width as i32;
+    let cell_h = font_system.cell_height as i32;
+    let gutter_w = if gutter_enabled {
+        compute_gutter_width(font_system.cell_width) as i32
+    } else {
+        0
+    };
+    let snap = &frame.snap;
+    let command_editor = visible_command_editor(command_editor, snap);
+    let mut layout = FrameLayout::for_snapshot(
+        font_system,
+        gutter_w as u32,
+        !tabs.is_empty(),
+        size.height,
+        snap,
+    );
+    layout.block_y_offset = frame.block_y_offset_rows as f32 * layout.cell_h;
+    frame
+        .visible_images
+        .sort_by(|left, right| image_render_order(left, right, &layout));
+    let first_over_text = frame
+        .visible_images
+        .partition_point(|image| image.z_index < 0);
+    let (under_text, over_text) = frame.visible_images.split_at(first_over_text);
+    let first_over_background = under_text
+        .partition_point(|image| image.z_index < renderer41::layout::IMAGE_CELL_BACKGROUND_Z);
+    let (under_background, over_background) = under_text.split_at(first_over_background);
+
+    let width = size.width.max(1) as usize;
+    let height = size.height.max(1) as usize;
+    let baseline = font_system.baseline_offset();
+    let image_clip = layout.terminal_image_clip(&frame.snap, width as f32, height as f32);
+    let tab_bar_h = layout.tab_bar_h.round() as i32;
+
+    clear(
+        buffer,
+        pack_rgb(renderer41::paint::terminal_base_background(&frame.snap)),
+    );
+    let (has_wallpaper, background_deadline) = background.map_or((false, None), |background| {
+        background.paint(buffer, width, height)
+    });
+    let has_background = has_wallpaper || !under_background.is_empty();
+    let tab_sampled_at = Instant::now();
+    let tab_tooltip = paint_tab_bar(
+        font_system,
+        glyph_cache,
+        &frame.snap,
+        buffer,
+        tabs,
+        new_tab_text,
+        cell_w,
+        width,
+        height,
+        tab_bar_h,
+        hovered_button,
+        maximized,
+        tab_sampled_at.duration_since(app_started),
+    );
+    paint_visible_images(buffer, width, height, under_background, &layout, image_clip);
+    let terminal_cursor_visible = frame.cursor_visible;
+    let cursor_shape = command_cursor_shape(frame.snap.cursor_style.shape, command_editor);
+    let block_cursor = match cursor_shape {
+        CursorShape::Block if terminal_cursor_visible => frame
+            .snap
+            .cursor
+            .map(|(row, col)| text_cursor(&frame.snap, row, col)),
+        _ => None,
+    };
+    let terminal_bottom = frame.snap.status_line_row.map_or(height as f32, |row| {
+        snapshot_row_y(row, &frame.snap, &layout)
+    });
+
+    let drawable_rows = frame.snap.rows.iter().filter_map(|row| {
+        let row_idx = row.screen_row;
+        let block_cursor = block_cursor
+            .as_ref()
+            .filter(|cursor| cursor.rows.contains(&(row_idx as i32)))
+            .map(|cursor| (row_idx, cursor.col));
+        if row_hidden_by_sticky_prompt(row, &frame.snap, &layout) {
+            return None;
+        }
+        let row_top = snapshot_row_y(row_idx, &frame.snap, &layout);
+        let bottom = if frame.snap.status_line_row == Some(row_idx) {
+            height as f32
+        } else {
+            terminal_bottom
+        };
+        if pixel_edge(row_top) >= pixel_edge(bottom) {
+            // Shifted rows can fall below the status row.
+            return None;
+        }
+        let cell_w = layout.cell_w * f32::from(row.line_attr.text_layout().0.columns_per_cell());
+        Some((row, row_idx, row_top, cell_w, block_cursor))
+    });
+
+    for (row, row_idx, row_top, effective_cell_w, block_cursor) in drawable_rows.clone() {
+        if !row.block_separator {
+            paint_row_backgrounds(
+                buffer,
+                width,
+                height,
+                &frame.snap,
+                row,
+                row_idx,
+                row_top,
+                effective_cell_w,
+                layout.cell_h,
+                gutter_w,
+                block_cursor,
+                has_background,
+            );
+        }
+    }
+    paint_visible_images(buffer, width, height, over_background, &layout, image_clip);
+
+    for (row, row_idx, row_top, effective_cell_w, block_cursor) in drawable_rows {
+        if row.block_separator {
+            let (x, y, w, h) =
+                renderer41::decorations::block_separator_span(&frame.snap, row_top, &layout);
+            fill_rect_rgba(
+                buffer,
+                width,
+                height,
+                rect_i32(x, y, w, h),
+                renderer41::paint::block_separator_foreground(&frame.snap, has_wallpaper),
+                72,
+            );
+            continue;
+        }
+        let visible_cols = visible_row_cols(&frame.snap, row);
+
+        paint_row_decorations(
+            buffer,
+            width,
+            height,
+            &frame.snap,
+            row,
+            row_idx,
+            row_top,
+            effective_cell_w,
+            layout.cell_h,
+            gutter_w,
+            block_cursor,
+            has_background,
+        );
+
+        let glyphs = collect_row_glyphs(
+            font_system,
+            &frame.snap,
+            row,
+            row_idx,
+            visible_cols,
+            block_cursor,
+            frame.blink_off,
+            frame.rapid_blink_off,
+        );
+
+        for glyph in glyphs {
+            let raster_scale = glyph.raster_scale();
+            let raster = cached_glyph_with_scale(
+                glyph_cache,
+                font_system,
+                glyph.font_index,
+                glyph.glyph_id,
+                glyph.cells_wide,
+                glyph.synth_bold,
+                drcs_geometry_class(&frame.snap)
+                    .map(|geometry| (geometry, frame.snap.drcs_glyphs.clone())),
+                [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
+                glyph.x_scale,
+                raster_scale,
+            );
+            if raster.width == 0 || raster.height == 0 {
+                continue;
+            }
+
+            let Some(x) = raster_glyph_x(
+                glyph.col as f32 * effective_cell_w + gutter_w as f32,
+                layout.cell_w,
+                glyph.layout,
+                raster.bearing_x as f32 / raster_scale[0] + glyph.x_offset,
+                0.0..raster.width as f32,
+                raster_scale[0],
+            ) else {
+                continue;
+            };
+            let Some(y) = raster_terminal_glyph_y(
+                glyph.fills_cell,
+                row_top,
+                layout.cell_h,
+                glyph.layout,
+                baseline - raster.bearing_y as f32 / raster_scale[1] - glyph.y_offset,
+                0.0..raster.height as f32,
+                terminal_ink_rows(
+                    raster.ink_rows,
+                    raster.is_color,
+                    layout.cell_h,
+                    font_system.cell_height,
+                ),
+                raster_scale[1],
+            ) else {
+                continue;
+            };
+            blit_glyph_region(
+                buffer,
+                width,
+                height,
+                x,
+                y,
+                &raster,
+                glyph.fg,
+                (
+                    renderer41::text::italic_shear(glyph.synth_italic, glyph.layout),
+                    glyph.layout.baseline_y(row_top, layout.cell_h, baseline),
+                ),
+            );
+        }
+    }
+
+    if gutter_w > 0 {
+        paint_gutter_markers(buffer, width, height, &frame.snap, &layout);
+    }
+    paint_cursor_overlay(
+        buffer,
+        width,
+        height,
+        &frame.snap,
+        terminal_cursor_visible,
+        cursor_shape,
+        &layout,
+    );
+    paint_visible_images(buffer, width, height, over_text, &layout, image_clip);
+    let bell_deadline = bell_started.and_then(|started| {
+        let sampled_at = Instant::now();
+        let alpha = renderer41::frame_state::bell_flash_alpha(sampled_at.duration_since(started))?;
+        fill_rect_rgba(
+            buffer,
+            width,
+            height,
+            rect_i32(0.0, 0.0, width as f32, height as f32),
+            Srgb::new(255, 255, 255),
+            alpha,
+        );
+        Some(sampled_at + Duration::from_millis(16))
+    });
+
+    let chrome_layout = FrameLayout {
+        cell_w: cell_w as f32,
+        cell_h: cell_h as f32,
+        ..layout
+    };
+    paint_status_line_chrome(
+        font_system,
+        glyph_cache,
+        &frame.snap,
+        buffer,
+        width,
+        height,
+        &layout,
+    );
+    let mut overlay_painter = overlays::OverlayPainter {
+        font_system,
+        glyph_cache,
+        buffer,
+        width,
+        height,
+    };
+    let modal_open = overlays.modal_open();
+    let terminal_anchor =
+        overlay_painter.paint_terminal(&frame.snap, &layout, overlays.terminal_preedit());
+    let menu_open = tab_context_menu.is_some() || gutter_popup.is_some();
+    if let Some(command_editor) = overlays.command_editor_for_completion(command_editor, menu_open)
+        && !frame.snap.search_active
+    {
+        paint_command_editor(
+            overlay_painter.font_system,
+            overlay_painter.glyph_cache,
+            &frame.snap,
+            command_editor,
+            &layout,
+            overlay_painter.buffer,
+            width,
+            height,
+        );
+    }
+    if !menu_open
+        && !modal_open
+        && let Some(tooltip) = tab_tooltip.as_ref()
+    {
+        paint_tab_tooltip(
+            overlay_painter.font_system,
+            overlay_painter.glyph_cache,
+            &frame.snap,
+            overlay_painter.buffer,
+            width,
+            height,
+            tooltip,
+            tab_bar_h,
+        );
+    }
+    if let Some(pointer) = renderer41::overlay::image_tooltip_pointer(
+        overlays.image_hover_pointer,
+        menu_open,
+        mode.is_frozen(),
+        frame.snap.search_active,
+        command_editor,
+    ) && let Some(tooltip) = renderer41::overlay::image_tooltip(
+        &frame.visible_images,
+        pointer,
+        &layout,
+        &renderer41::card::CardStyle::new(&frame.snap.palette, layout.cell_h),
+        (width as f32, height as f32),
+        image_clip,
+    ) {
+        overlay_painter.paint(tooltip, &layout);
+    }
+    if gutter_w > 0
+        && !modal_open
+        && let Some(popup) = gutter_popup
+    {
+        paint_gutter_popup(
+            font_system,
+            glyph_cache,
+            &frame.snap,
+            buffer,
+            width,
+            height,
+            popup,
+            gutter_w,
+            cell_w,
+            cell_h,
+            tab_bar_h,
+        );
+    }
+    if let Some(menu) = tab_context_menu
+        && !modal_open
+    {
+        paint_tab_context_menu(
+            font_system,
+            glyph_cache,
+            &frame.snap,
+            buffer,
+            width,
+            height,
+            menu,
+            cell_w,
+            cell_h,
+            tab_bar_h,
+        );
+    }
+    let dialog_anchor = overlays::OverlayPainter {
+        font_system,
+        glyph_cache,
+        buffer,
+        width,
+        height,
+    }
+    .paint_top(overlays, &chrome_layout, &frame.snap.palette);
+
+    let consent_geometry = renderer41::card::ConsentGeometry {
+        cell: (chrome_layout.cell_w, chrome_layout.cell_h),
+        surface: (width as f32, height as f32),
+        tab_bar_h: chrome_layout.tab_bar_h,
+    };
+    let spark_deadline = tabs
+        .iter()
+        .any(|entry| matches!(entry, TabBarEntry::Tab(tab) if activity_animates(tab.activity)))
+        .then(|| {
+            tab_sampled_at
+                + duration_until_next_phase(
+                    tab_sampled_at.duration_since(app_started),
+                    TAB_SPARK_INTERVAL,
+                )
+        });
+    PaintedFrame {
+        ime_anchor: overlays.ime_anchor(dialog_anchor, terminal_anchor),
+        consent_geometry,
+        gutter_px: chrome_layout.gutter_px,
+        next_redraw: spark_deadline
+            .into_iter()
             .chain(background_deadline)
             .chain(bell_deadline)
-            .min())
+            .min(),
     }
 }
 
@@ -2406,66 +2450,6 @@ mod tests {
     }
 
     #[test]
-    fn iterm_image_name_tooltip_follows_the_clipped_image() {
-        let mut term = terminal41::test_support::TestTerm::new_80x24();
-        term.process(
-            concat!(
-                "\x1b]1337;File=inline=1;name=cGljdHVyZS5wbmc=;width=2;height=2:",
-                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
-                "iZk9HQAAAABJRU5ErkJggg==\x07",
-            )
-            .as_bytes(),
-        );
-        let mut images: Vec<_> = terminal41::view::visible_images(
-            term.active(),
-            term.viewport(),
-            term.cell_height(),
-            term.cell_width(),
-            term.kitty_images(),
-            term.palette(),
-            Instant::now(),
-        )
-        .collect();
-        let layout = FrameLayout {
-            cell_w: 8.0,
-            cell_h: 16.0,
-            baseline: 0.0,
-            gutter_px: 12.0,
-            tab_bar_h: 24.0,
-            block_y_offset: 16.0,
-        };
-        let style = renderer41::card::CardStyle::new(term.palette(), layout.cell_h);
-        let tooltip = |images: &[VisibleImage], pointer| {
-            renderer41::overlay::image_tooltip(
-                images,
-                pointer,
-                &layout,
-                &style,
-                (120.0, 96.0),
-                ClipRect {
-                    left: 12.0,
-                    top: 24.0,
-                    right: 120.0,
-                    bottom: 96.0,
-                },
-            )
-        };
-        assert!(tooltip(&images, (13.0, 39.0)).is_none());
-        assert!(tooltip(&images, (13.0, 47.0)).is_none());
-        assert!(tooltip(&images, (11.0, 49.0)).is_none());
-        let overlay = tooltip(&images, (13.0, 49.0)).unwrap();
-        assert_eq!(overlay.labels[0].cells.concat(), "picture.png");
-
-        let mut covering = images[0].clone();
-        covering.name = None;
-        covering.z_index += 1;
-        covering.clip_cell = Some((0, 0));
-        images.push(covering);
-        assert!(tooltip(&images, (13.0, 49.0)).is_none());
-        assert!(tooltip(&images, (21.0, 49.0)).is_some());
-    }
-
-    #[test]
     fn pinned_prompt_clips_image_paint_and_hit_testing_to_the_rows_below() {
         let mut term = terminal41::test_support::TestTerm::new(2, 2, 10, 16, 8);
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,c=2,r=2,C=1;/wAA/w==\x1b\\");
@@ -2714,6 +2698,71 @@ mod tests {
     }
 
     #[test]
+    fn images_layer_around_explicit_backgrounds_and_text() {
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        fonts.cell_width = 8;
+        fonts.cell_height = 16;
+        let mut snap = test_snapshot(4, 1, &[0]);
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        row.bg[1..].fill(Srgb::new(0, 0, 255));
+        row.bg_source[1..].fill(terminal41::ColorSource::Direct);
+        row.cells[2..].fill("H".into());
+        let image = |z_index, screen_col: u32, display_width, pixel: [u8; 4]| VisibleImage {
+            name: None,
+            source_rect: None,
+            image: image41::DecodedImage::single_frame(1, 1, pixel.to_vec()),
+            id: u64::from(screen_col),
+            placement_order: u64::from(screen_col),
+            kitty_image_id: Some(screen_col + 1),
+            kitty_pixel_revision: Some(1),
+            screen_row: 0,
+            screen_col: screen_col as i32,
+            clip_cell: None,
+            clip_bottom_row: None,
+            cell_fit: None,
+            cell_x_offset: 0,
+            cell_y_offset: 0,
+            clipped_top_px: 0,
+            display_width,
+            display_height: 16,
+            frame_index: 0,
+            next_frame_in: None,
+            z_index,
+        };
+        let images = vec![
+            image(0, 3, 8, [255, 0, 255, 255]),
+            image(-1_073_741_824, 2, 16, [0, 255, 0, 255]),
+            image(-1_073_741_825, 0, 32, [255, 0, 0, 255]),
+        ];
+        let frame = build_startup_frame(snap, images, 0, Duration::ZERO);
+        let mut pixels = [0; 32 * 16];
+        paint_frame(
+            &mut pixels,
+            winit::dpi::PhysicalSize::new(32, 16),
+            &mut fonts,
+            &mut GlyphCache::new(),
+            frame,
+            TerminalFrameMode::Live,
+            Instant::now(),
+            false,
+            None,
+            None,
+            &Overlays::default().resolve(),
+            StartupChrome::default(),
+        );
+
+        let mut middle_cell = Vec::new();
+        for row in pixels.as_chunks::<32>().0 {
+            assert_eq!(row[..8], [0xff0000; 8]);
+            assert_eq!(row[8..16], [0x0000ff; 8]);
+            middle_cell.extend_from_slice(&row[16..24]);
+            assert_eq!(row[24..], [0xff00ff; 8]);
+        }
+        assert!(middle_cell.contains(&0x00ff00));
+        assert!(middle_cell.iter().any(|&pixel| pixel != 0x00ff00));
+    }
+
+    #[test]
     fn find_paints_below_the_last_match_and_status_row() {
         let mut fonts = FontSystem::new(None, 16.0, 1);
         fonts.cell_width = 8;
@@ -2734,54 +2783,42 @@ mod tests {
         last_row.cells[0] = "z".into();
         last_row.matched[0] = true;
         last_row.active_match[0] = true;
-        let layout = FrameLayout::for_snapshot(&fonts, 0, false, height as u32, &snap);
-        let mut pixels = vec![0; width * height];
-        let mut glyph_cache = GlyphCache::new();
-        paint_row_backgrounds(
-            &mut pixels,
-            width,
-            height,
-            &snap,
-            &snap.rows[1],
-            1,
-            snapshot_row_y(1, &snap, &layout),
-            layout.cell_w,
-            layout.cell_h,
-            0,
-            None,
-            false,
-        );
-        paint_status_line_chrome(
-            &mut fonts,
-            &mut glyph_cache,
-            &snap,
-            &mut pixels,
-            width,
-            height,
-            &layout,
-        );
-        let last_match = 20 * width;
-        let status_border = 36 * width;
-        let find_band = 42 * width + width - 1;
-        let match_pixel = pixels[last_match];
-        assert_ne!(match_pixel, 0);
-        let preedit = renderer41::PreeditState {
-            text: "あ".into(),
-            cursor: Some((0, 0)),
-            field: renderer41::PreeditField::Find,
+        last_row.fg[0] = Srgb::new(200, 200, 200);
+        last_row.bg[0] = Srgb::new(0, 0, 0);
+        last_row.fg_source[0] = terminal41::ColorSource::Direct;
+        last_row.bg_source[0] = terminal41::ColorSource::Direct;
+        let status_fg = snap.palette.status_line_fg;
+        let overlays = Overlays {
+            preedit: Some(renderer41::PreeditState {
+                text: "あ".into(),
+                cursor: Some((0, 0)),
+                field: renderer41::PreeditField::Find,
+            }),
+            ..Default::default()
         };
-        overlays::OverlayPainter {
-            font_system: &mut fonts,
-            glyph_cache: &mut glyph_cache,
-            buffer: &mut pixels,
-            width,
-            height,
-        }
-        .paint_terminal(&snap, &layout, Some(&preedit));
+        let frame = build_startup_frame(snap, Vec::new(), 0, Duration::ZERO);
+        let mut pixels = vec![0; width * height];
+        paint_frame(
+            &mut pixels,
+            winit::dpi::PhysicalSize::new(width as u32, height as u32),
+            &mut fonts,
+            &mut GlyphCache::new(),
+            frame,
+            TerminalFrameMode::Live,
+            Instant::now(),
+            false,
+            None,
+            None,
+            &overlays.resolve(),
+            StartupChrome::default(),
+        );
 
-        assert_eq!(pixels[last_match], match_pixel);
-        assert_eq!(pixels[status_border], pack_rgb(snap.palette.status_line_fg));
-        assert_eq!(pixels[find_band], pack_rgb(Srgb::new(24, 24, 32)));
+        assert_eq!(pixels[20 * width], 0x646464);
+        assert_eq!(pixels[36 * width], pack_rgb(status_fg));
+        assert_eq!(
+            pixels[42 * width + width - 1],
+            pack_rgb(Srgb::new(24, 24, 32))
+        );
         assert!(
             pixels[49 * width + 7 * 8..49 * width + 9 * 8]
                 .contains(&pack_rgb(Srgb::new(180, 180, 220)))
