@@ -134,6 +134,56 @@ mod tests {
     }
 
     #[test]
+    fn resetting_inactive_mouse_encoding_preserves_pixel_reports() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1000h\x1b[?1006h\x1b[?1016h\x1b[?1006l\x1b[?1006$p\x1b[?1016$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?1006;2$y\x1b[?1016;1$y");
+
+        let press = HostInput::Mouse(HostMouse {
+            kind: MouseEventKind::Press,
+            button: MouseButton::Left,
+            col: 4,
+            row: 9,
+            pixel_x: 39,
+            pixel_y: 79,
+            mods: MouseModifiers::default(),
+        });
+        let effects = apply_host_input(&mut term.inner, press);
+        assert_eq!(effects.host_bytes, b"\x1b[<0;40;80M");
+
+        term.process(b"\x1b[?1006h\x1b[?1016h\x1b[?1016l\x1b[?1006$p\x1b[?1016$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?1006;2$y\x1b[?1016;2$y");
+        let effects = apply_host_input(&mut term.inner, press);
+        assert_eq!(effects.host_bytes, b"\x1b[M %*");
+    }
+
+    #[test]
+    fn resetting_inactive_mouse_tracking_preserves_unbuttoned_motion_reports() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1006h\x1b[?1000h\x1b[?1003h\x1b[?1000l\x1b[?1000$p\x1b[?1003$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?1000;2$y\x1b[?1003;1$y");
+        assert!(term.mouse_report(
+            MouseEventKind::Motion,
+            MouseButton::None,
+            4,
+            9,
+            MouseModifiers::default(),
+        ));
+        assert_eq!(term.take_pending_output(), b"\x1b[<35;5;10M");
+
+        term.process(b"\x1b[?1000h\x1b[?1003h\x1b[?1003l\x1b[?1000$p\x1b[?1003$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?1000;2$y\x1b[?1003;2$y");
+        assert!(!term.mouse_report(
+            MouseEventKind::Press,
+            MouseButton::Left,
+            4,
+            9,
+            MouseModifiers::default(),
+        ));
+        assert!(term.take_pending_output().is_empty());
+    }
+
+    #[test]
     fn mouse_report_emits_into_pending_output() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[?1000h\x1b[?1006h");

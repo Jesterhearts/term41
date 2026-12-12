@@ -96,10 +96,6 @@ pub struct MouseModifiers {
 /// Handle DECSET/DECRST bits that drive mouse tracking. Returns true when
 /// the mode was a mouse-related one, so the caller knows not to fall
 /// through to the generic private-mode handler.
-///
-/// Tracking modes are modeled as a single state (enabling a new tracking
-/// mode replaces the prior one; disabling the tracking bit turns it fully
-/// off). That matches how xterm-compatible apps actually use these flags.
 pub fn apply_mouse_mode(
     mode: mode::PrivateMode,
     enable: bool,
@@ -114,7 +110,11 @@ pub fn apply_mouse_mode(
         _ => None,
     };
     if let Some(target) = tracking_target {
-        *tracking = if enable { target } else { MouseTracking::Off };
+        if enable {
+            *tracking = target;
+        } else if *tracking == target {
+            *tracking = MouseTracking::Off;
+        }
         return true;
     }
 
@@ -126,11 +126,11 @@ pub fn apply_mouse_mode(
         _ => None,
     };
     if let Some(target) = encoding_target {
-        *encoding = if enable {
-            target
-        } else {
-            MouseEncoding::Default
-        };
+        if enable {
+            *encoding = target;
+        } else if *encoding == target {
+            *encoding = MouseEncoding::Default;
+        }
         return true;
     }
 
