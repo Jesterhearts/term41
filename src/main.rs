@@ -24,7 +24,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use pty_pipe41::LaunchCommand;
-use renderer41::POPUP_WIDTH_CELLS;
 use term41::scripting;
 use terminal41::PasteMode;
 use terminal41::Terminal;
@@ -152,43 +151,6 @@ fn reset_tab_viewport_and_invalidate(
         return;
     };
     reset_viewport_and_invalidate(&mut target.terminal.lock());
-}
-
-fn popup_item_at(
-    popup: Option<&renderer::GutterPopup>,
-    x: f64,
-    y: f64,
-    cell_width: u32,
-    cell_height: u32,
-    gutter_width: u32,
-    window_width: u32,
-    window_height: u32,
-) -> Option<usize> {
-    let popup = popup?;
-    let cell_w = cell_width as f32;
-    let cell_h = cell_height as f32;
-    let total_rows = popup.duration_text.is_some() as usize + 4;
-    let popup_w = cell_w * POPUP_WIDTH_CELLS;
-    let popup_h = total_rows as f32 * cell_h;
-    let (popup_x, popup_y) = renderer::gutter_popup_origin(
-        popup,
-        popup_w,
-        popup_h,
-        cell_w,
-        renderer41::layout::tab_bar_height(cell_height) as f32,
-        gutter_width as f32,
-        window_width as f32,
-        window_height as f32,
-    );
-    let x = x as f32;
-    let y = y as f32;
-    if x < popup_x || x > popup_x + popup_w || y < popup_y || y > popup_y + popup_h {
-        return None;
-    }
-    let row_in_popup = ((y - popup_y) / cell_h) as usize;
-    let header = if popup.duration_text.is_some() { 1 } else { 0 };
-    let item_idx = row_in_popup.checked_sub(header)?;
-    (item_idx < 4).then_some(item_idx)
 }
 
 fn format_duration(d: Duration) -> String {

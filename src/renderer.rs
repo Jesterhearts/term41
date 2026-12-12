@@ -37,7 +37,6 @@ pub(crate) use renderer41::compute_gutter_width;
 use renderer41::frame_state::TerminalFrameMode;
 #[cfg(not(any(feature = "hardware-accelerated", test)))]
 use renderer41::frame_state::apply_sticky_prompt;
-pub(crate) use renderer41::gutter_popup_origin;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 

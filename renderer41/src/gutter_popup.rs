@@ -1,17 +1,37 @@
 pub struct GutterMenuItem {
     pub label: &'static str,
+    pub action: GutterMenuAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GutterMenuAction {
+    Rerun,
+    Copy(GutterCopyAction),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GutterCopyAction {
+    Command,
+    CommandAndOutput,
+    Output,
 }
 
 pub const GUTTER_MENU_ITEMS: &[GutterMenuItem] = &[
-    GutterMenuItem { label: "Rerun" },
+    GutterMenuItem {
+        label: "Rerun",
+        action: GutterMenuAction::Rerun,
+    },
     GutterMenuItem {
         label: "Copy command",
+        action: GutterMenuAction::Copy(GutterCopyAction::Command),
     },
     GutterMenuItem {
         label: "Copy cmd+output",
+        action: GutterMenuAction::Copy(GutterCopyAction::CommandAndOutput),
     },
     GutterMenuItem {
         label: "Copy output",
+        action: GutterMenuAction::Copy(GutterCopyAction::Output),
     },
 ];
 
@@ -33,19 +53,114 @@ pub struct GutterPopup {
     pub hovered_item: Option<usize>,
 }
 
-pub fn gutter_popup_origin(
-    popup: &GutterPopup,
-    popup_w: f32,
-    popup_h: f32,
+type Rect = (f32, f32, f32, f32);
+
+pub struct GutterPopupLayout {
+    bounds: Rect,
     cell_w: f32,
-    tab_bar_h: f32,
-    gutter_w: f32,
-    window_w: f32,
-    window_h: f32,
-) -> (f32, f32) {
-    let max_x = (window_w - popup_w).max(gutter_w);
-    let x = (popup.anchor_x + cell_w * 0.5).max(gutter_w).min(max_x);
-    let max_y = (window_h - popup_h).max(tab_bar_h);
-    let y = popup.anchor_y.clamp(tab_bar_h, max_y);
-    (x, y)
+    cell_h: f32,
+    header_rows: usize,
+}
+
+impl GutterPopupLayout {
+    pub fn new(
+        popup: &GutterPopup,
+        (cell_w, cell_h): (f32, f32),
+        tab_bar_h: f32,
+        gutter_w: f32,
+        (window_w, window_h): (f32, f32),
+    ) -> Self {
+        let header_rows = usize::from(popup.duration_text.is_some());
+        let width = cell_w * POPUP_WIDTH_CELLS;
+        let height = (header_rows + GUTTER_MENU_ITEMS.len()) as f32 * cell_h;
+        let max_x = (window_w - width).max(gutter_w);
+        let x = (popup.anchor_x + cell_w * 0.5).max(gutter_w).min(max_x);
+        let max_y = (window_h - height).max(tab_bar_h);
+        let y = popup.anchor_y.clamp(tab_bar_h, max_y);
+        Self {
+            // Match the pixel-aligned card and item backgrounds in both
+            // backends.
+            bounds: (x.round(), y.round(), width, height),
+            cell_w,
+            cell_h,
+            header_rows,
+        }
+    }
+
+    pub fn bounds(&self) -> Rect {
+        self.bounds
+    }
+
+    pub fn text_x(&self) -> f32 {
+        self.bounds.0 + self.cell_w * 0.5
+    }
+
+    pub fn max_label_chars(&self) -> usize {
+        (self.bounds.2 / self.cell_w - 1.0).max(1.0) as usize
+    }
+
+    pub fn item_rows(&self) -> impl Iterator<Item = (&'static GutterMenuItem, Rect)> + '_ {
+        let (x, y, w, _) = self.bounds;
+        GUTTER_MENU_ITEMS
+            .iter()
+            .enumerate()
+            .map(move |(idx, item)| {
+                let row_y = y + (self.header_rows + idx) as f32 * self.cell_h;
+                (item, (x, row_y, w, self.cell_h))
+            })
+    }
+
+    /// Find the action and hover index at a window position. The header has no
+    /// action.
+    pub fn item_at(
+        &self,
+        (x, y): (f32, f32),
+    ) -> Option<(GutterMenuAction, usize)> {
+        self.item_rows()
+            .enumerate()
+            .find_map(|(idx, (item, (left, top, w, h)))| {
+                ((left..left + w).contains(&x) && (top..top + h).contains(&y))
+                    .then_some((item.action, idx))
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_testing_uses_the_visible_action_rows_with_or_without_a_header() {
+        for duration in [None, Some("1s".to_owned())] {
+            let popup = GutterPopup {
+                tab_id: crate::TabId(1),
+                prompt: terminal41::prompt::PromptRef {
+                    rendered_row: 0,
+                    active_abs_row: Some(0),
+                },
+                anchor_x: 3.0,
+                anchor_y: 51.75,
+                duration_text: duration,
+                hovered_item: None,
+            };
+            let layout = GutterPopupLayout::new(&popup, (8.0, 16.0), 24.0, 12.0, (200.0, 128.0));
+            let (left, top, width, height) = layout.bounds();
+            assert_eq!(left, 12.0);
+            if popup.duration_text.is_some() {
+                assert_eq!(top, 48.0);
+                assert_eq!(layout.item_at((left, top)), None);
+            } else {
+                assert_eq!(top, 52.0);
+            }
+            for (idx, (item, (x, y, w, h))) in layout.item_rows().enumerate() {
+                assert_eq!(layout.item_at((x, y)), Some((item.action, idx)));
+                assert_eq!(
+                    layout.item_at((x + w - 1.0, y + h - 1.0)),
+                    Some((item.action, idx))
+                );
+                assert_eq!(layout.item_at((left + width, y)), None);
+            }
+            assert_eq!(layout.item_at((left, top + height)), None);
+        }
+    }
 }

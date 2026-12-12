@@ -203,6 +203,8 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
 fn open_menus_emit_no_completion_foreground_or_background_geometry() {
     use commands41::CommandEditorCursorStyle;
     use commands41::CommandLineView;
+    use renderer41::GUTTER_MENU_ITEMS;
+    use renderer41::POPUP_WIDTH_CELLS;
     use renderer41::TabInfo;
     use terminal41::prompt::PromptRef;
     use terminal41::test_support::TestTerm;

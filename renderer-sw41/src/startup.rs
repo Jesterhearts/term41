@@ -27,10 +27,9 @@ use images::paint_cached_background;
 use images::paint_visible_images;
 use palette::Srgb;
 use renderer41::CURSOR_BLINK_HALF_PERIOD;
-use renderer41::GUTTER_MENU_ITEMS;
 use renderer41::GutterPopup;
+use renderer41::GutterPopupLayout;
 use renderer41::Overlays;
-use renderer41::POPUP_WIDTH_CELLS;
 use renderer41::ResolvedOverlays;
 use renderer41::TAB_MENU_ITEMS;
 use renderer41::TAB_MENU_WIDTH_CELLS;
@@ -52,7 +51,6 @@ use renderer41::frame_state::blink_phase_off;
 use renderer41::frame_state::cursor_blink_phase;
 use renderer41::frame_state::duration_until_next_phase;
 use renderer41::frame_state::next_text_blink_deadline;
-use renderer41::gutter_popup_origin;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::command_cursor_shape;
 use renderer41::layout::image_render_order;
@@ -968,41 +966,19 @@ fn paint_gutter_popup(
     cell_h: i32,
     tab_bar_h: i32,
 ) {
-    let header_rows = usize::from(popup.duration_text.is_some());
-    let total_rows = header_rows + GUTTER_MENU_ITEMS.len();
-    let popup_w = (cell_w as f32 * POPUP_WIDTH_CELLS).round() as i32;
-    let popup_h = total_rows as i32 * cell_h;
-    let (popup_x, popup_y) = gutter_popup_origin(
+    let layout = GutterPopupLayout::new(
         popup,
-        popup_w as f32,
-        popup_h as f32,
-        cell_w as f32,
+        (cell_w as f32, cell_h as f32),
         tab_bar_h as f32,
         gutter_w as f32,
-        width as f32,
-        height as f32,
+        (width as f32, height as f32),
     );
-    let popup_x = popup_x.round() as i32;
-    let popup_y = popup_y.round() as i32;
 
     let style = CardStyle::new(&snap.palette, cell_h as f32);
-    paint_card_spans(
-        buffer,
-        width,
-        height,
-        card_paint(
-            (
-                popup_x as f32,
-                popup_y as f32,
-                popup_w as f32,
-                popup_h as f32,
-            ),
-            &style,
-        ),
-    );
+    paint_card_spans(buffer, width, height, card_paint(layout.bounds(), &style));
 
-    let margin = cell_w as f32 * 0.5;
-    let max_chars = ((popup_w as f32 - margin * 2.0) / cell_w as f32).max(1.0) as usize;
+    let text_x = layout.text_x();
+    let max_chars = layout.max_label_chars();
     if let Some(duration) = popup.duration_text.as_ref() {
         let label: String = duration.chars().take(max_chars).collect();
         let row = label_row(&label, style.muted, style.surface, false);
@@ -1014,23 +990,18 @@ fn paint_gutter_popup(
             width,
             height,
             &row,
-            popup_x as f32 + margin,
-            popup_y as f32,
+            text_x,
+            layout.bounds().1,
         );
     }
 
-    for (idx, item) in GUTTER_MENU_ITEMS.iter().enumerate() {
-        let row_y = popup_y + (header_rows + idx) as i32 * cell_h;
+    for (idx, (item, bounds)) in layout.item_rows().enumerate() {
         if popup.hovered_item == Some(idx) {
             paint_card_spans(
                 buffer,
                 width,
                 height,
-                card_item_paint(
-                    (popup_x as f32, row_y as f32, popup_w as f32, cell_h as f32),
-                    &style,
-                    style.highlight,
-                ),
+                card_item_paint(bounds, &style, style.highlight),
             );
         }
 
@@ -1044,8 +1015,8 @@ fn paint_gutter_popup(
             width,
             height,
             &row,
-            popup_x as f32 + margin,
-            row_y as f32,
+            text_x,
+            bounds.1,
         );
     }
 }

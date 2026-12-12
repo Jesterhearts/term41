@@ -4,6 +4,9 @@ use std::time::Instant;
 use clip41::ClipboardKind;
 use commands41::apply_input;
 use config41::keybindings::Action;
+use renderer41::GutterCopyAction;
+use renderer41::GutterMenuAction;
+use renderer41::GutterPopupLayout;
 use renderer41::TAB_MENU_ITEMS;
 use renderer41::TAB_MENU_WIDTH_CELLS;
 use renderer41::TabMenuAction;
@@ -85,7 +88,6 @@ use crate::MULTI_CLICK_WINDOW;
 use crate::app::WindowLifecycleEvent;
 use crate::format_duration;
 use crate::mouse_report_position_from_pixels;
-use crate::popup_item_at;
 use crate::popup_rerun_command_text;
 use crate::popup_rerun_paste;
 use crate::renderer;
@@ -153,7 +155,7 @@ pub(crate) fn handle_cursor_moved(
         }
         if let Some(popup) = state.gutter_popup.as_mut() {
             let hovered_item = match hit {
-                PointerHit::Popup(PopupHit::Gutter(idx)) => Some(idx),
+                PointerHit::Popup(PopupHit::Gutter(_, idx)) => Some(idx),
                 _ => None,
             };
             changed |= popup.hovered_item != hovered_item;
@@ -778,7 +780,7 @@ fn handle_popup_mouse_input(
                         host.window.as_ref(),
                     );
                 }
-                PopupHit::Gutter(item) => execute_popup_action(host, item),
+                PopupHit::Gutter(action, _) => execute_popup_action(host, action),
             }
         }
         return MouseHandling::Handled;
@@ -1693,9 +1695,9 @@ fn popup_rerun_command_for_tab(
     Some((command, bracketed_paste_enabled))
 }
 
-pub(crate) fn execute_popup_action(
+fn execute_popup_action(
     host: &mut WindowHost,
-    item_idx: usize,
+    action: GutterMenuAction,
 ) {
     let popup = host.render.input_state.lock().gutter_popup.take();
     let Some(popup) = popup else {
@@ -1705,8 +1707,8 @@ pub(crate) fn execute_popup_action(
     if host.input.active_tab != Some(tab_id) {
         return;
     }
-    match item_idx {
-        0 => {
+    match action {
+        GutterMenuAction::Rerun => {
             let Some((cmd, bracketed_paste_enabled)) =
                 popup_rerun_command_for_tab(host, tab_id, popup.prompt)
             else {
@@ -1749,7 +1751,7 @@ pub(crate) fn execute_popup_action(
                 );
             }
         }
-        1..=3 => {
+        GutterMenuAction::Copy(copy) => {
             let proxy = host.render.event_proxy.clone();
             let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
                 return;
@@ -1758,11 +1760,15 @@ pub(crate) fn execute_popup_action(
                 let mut terminal = target.terminal.lock();
                 let metas = &terminal.metadata.command_metas;
                 let screen = terminal.active();
-                let text = match item_idx {
-                    1 => command_block_command_for_prompt(popup.prompt, metas, screen)
-                        .map(popup_rerun_command_text),
-                    2 => command_and_output_text_for_prompt(popup.prompt, metas, screen),
-                    _ => output_text_for_prompt(popup.prompt, metas, screen),
+                let text = match copy {
+                    GutterCopyAction::Command => {
+                        command_block_command_for_prompt(popup.prompt, metas, screen)
+                            .map(popup_rerun_command_text)
+                    }
+                    GutterCopyAction::CommandAndOutput => {
+                        command_and_output_text_for_prompt(popup.prompt, metas, screen)
+                    }
+                    GutterCopyAction::Output => output_text_for_prompt(popup.prompt, metas, screen),
                 };
                 let clear = terminal.selection().cloned().and_then(|selection| {
                     let text = terminal41::selection::selection_text(Some(&selection), screen)?;
@@ -1791,7 +1797,6 @@ pub(crate) fn execute_popup_action(
                 show_toast(host, "Could not copy the command block");
             }
         }
-        _ => return,
     }
     notify_interaction_changed(
         &host.input,
@@ -2301,7 +2306,7 @@ fn status_line_contains_y(
 #[derive(Clone, Copy)]
 enum PopupHit {
     Tab(TabMenuAction, TabId, usize),
-    Gutter(usize),
+    Gutter(GutterMenuAction, usize),
 }
 
 fn popup_hit_at(
@@ -2315,17 +2320,16 @@ fn popup_hit_at(
     if state.gutter_width == 0 {
         return None;
     }
-    popup_item_at(
-        state.gutter_popup.as_ref(),
-        x,
-        y,
-        state.cell_width,
-        state.cell_height,
-        state.gutter_width,
-        metrics.window_size.0,
-        metrics.window_size.1,
-    )
-    .map(PopupHit::Gutter)
+    let (window_w, window_h) = metrics.window_size;
+    let layout = GutterPopupLayout::new(
+        state.gutter_popup.as_ref()?,
+        (state.cell_width as f32, state.cell_height as f32),
+        renderer41::layout::tab_bar_height(state.cell_height) as f32,
+        state.gutter_width as f32,
+        (window_w as f32, window_h as f32),
+    );
+    let (action, idx) = layout.item_at((x as f32, y as f32))?;
+    Some(PopupHit::Gutter(action, idx))
 }
 
 fn tab_menu_item_at(
