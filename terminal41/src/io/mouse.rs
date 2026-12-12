@@ -2,7 +2,6 @@
 
 use crate::C1Mode;
 use crate::conformance;
-use crate::mode;
 
 /// DEC mouse-tracking mode currently requested by the foreground app.
 ///
@@ -93,48 +92,28 @@ pub struct MouseModifiers {
     pub ctrl: bool,
 }
 
-/// Handle DECSET/DECRST bits that drive mouse tracking. Returns true when
-/// the mode was a mouse-related one, so the caller knows not to fall
-/// through to the generic private-mode handler.
-pub fn apply_mouse_mode(
-    mode: mode::PrivateMode,
-    enable: bool,
+pub(crate) fn set_tracking_mode(
     tracking: &mut MouseTracking,
+    target: MouseTracking,
+    enable: bool,
+) {
+    if enable {
+        *tracking = target;
+    } else if *tracking == target {
+        *tracking = MouseTracking::Off;
+    }
+}
+
+pub(crate) fn set_encoding_mode(
     encoding: &mut MouseEncoding,
-) -> bool {
-    let tracking_target = match mode {
-        mode::PrivateMode::X10Mouse => Some(MouseTracking::X10),
-        mode::PrivateMode::NormalMouse => Some(MouseTracking::Normal),
-        mode::PrivateMode::ButtonEventMouse => Some(MouseTracking::ButtonEvent),
-        mode::PrivateMode::AnyEventMouse => Some(MouseTracking::AnyEvent),
-        _ => None,
-    };
-    if let Some(target) = tracking_target {
-        if enable {
-            *tracking = target;
-        } else if *tracking == target {
-            *tracking = MouseTracking::Off;
-        }
-        return true;
+    target: MouseEncoding,
+    enable: bool,
+) {
+    if enable {
+        *encoding = target;
+    } else if *encoding == target {
+        *encoding = MouseEncoding::Default;
     }
-
-    let encoding_target = match mode {
-        mode::PrivateMode::Utf8Mouse => Some(MouseEncoding::Utf8),
-        mode::PrivateMode::SgrMouse => Some(MouseEncoding::Sgr),
-        mode::PrivateMode::UrxvtMouse => Some(MouseEncoding::Urxvt),
-        mode::PrivateMode::SgrPixelsMouse => Some(MouseEncoding::SgrPixels),
-        _ => None,
-    };
-    if let Some(target) = encoding_target {
-        if enable {
-            *encoding = target;
-        } else if *encoding == target {
-            *encoding = MouseEncoding::Default;
-        }
-        return true;
-    }
-
-    false
 }
 
 /// Decide whether the given event should be forwarded under the current

@@ -2,7 +2,6 @@
 
 use std::time::Instant;
 
-use crate::ColorPalette;
 use crate::CursorStyle;
 use crate::DecColorState;
 use crate::MouseEncoding;
@@ -14,7 +13,8 @@ use crate::Viewport;
 use crate::charset;
 use crate::control::ControlState;
 use crate::control::ScreenBuffers;
-use crate::io::mouse::apply_mouse_mode;
+use crate::io::mouse::set_encoding_mode;
+use crate::io::mouse::set_tracking_mode;
 use crate::metadata::TerminalMetadata;
 use crate::mode;
 use crate::mode::PrivateMode;
@@ -23,6 +23,7 @@ use crate::parser::sync_screen_erase_defaults;
 use crate::report::TextAreaSize;
 use crate::report::write_visibility_report;
 use crate::screen;
+use crate::screen::ScreenPrivateMode;
 
 pub(super) enum PrivateModeOperation {
     Set(bool),
@@ -55,19 +56,7 @@ pub(super) fn apply_private_modes(
                 enable
             }
         };
-        if mode == PrivateMode::Deccolm {
-            if state.protocol.feature_permissions.host_resize {
-                apply_deccolm(
-                    &mut state.screens,
-                    state.modes,
-                    state.metadata,
-                    enable,
-                    &mut effects.resize_request,
-                );
-            }
-        } else {
-            apply_private_mode(&mut state, mode, enable, &mut effects.host_bytes);
-        }
+        apply_private_mode(&mut state, mode, enable, effects);
     }
 }
 
@@ -186,142 +175,165 @@ fn apply_private_mode(
     state: &mut ControlState<'_>,
     mode: PrivateMode,
     enable: bool,
-    output: &mut Vec<u8>,
+    effects: &mut TerminalEffects,
 ) {
     let modes = &mut *state.modes;
-    let ScreenBuffers {
-        active: screen,
-        stash,
-        viewport,
-        on_alt_screen,
-        cell_width,
-        cell_height,
-        ..
-    } = &mut state.screens;
-    let cursor_style = &mut *state.cursor.current;
-    let saved_alt_cursor_style = &mut *state.cursor.saved_alt;
+    let screens = &mut state.screens;
     let dec_color = &mut *state.colors.dec;
-    if mode == mode::PrivateMode::Decanm {
-        modes.vt52_mode = !enable;
-    } else if mode == mode::PrivateMode::Decscnm {
-        modes.screen_reverse = enable;
-    } else if mode == mode::PrivateMode::Decarm {
-        modes.decarm = enable;
-    } else if mode == mode::PrivateMode::Att610Blink {
-        cursor_style.blink = enable;
-    } else if mode == mode::PrivateMode::Decncsm {
-        modes.decncsm = enable;
-    } else if mode == mode::PrivateMode::Declrmm {
-        set_left_right_margin_mode(modes, [screen, stash], viewport, enable);
-    } else if mode == mode::PrivateMode::Decnrcm {
-        set_national_replacement_mode(modes, [screen, stash], enable);
-    } else if mode == mode::PrivateMode::BracketedPaste {
-        modes.bracketed_paste = enable;
-    } else if mode == mode::PrivateMode::AlternateScroll {
-        modes.alternate_scroll = enable;
-    } else if mode == mode::PrivateMode::FocusReporting {
-        modes.focus_reporting = enable;
-    } else if mode == mode::PrivateMode::SynchronizedUpdate {
-        if enable {
-            modes
-                .synchronized_update_since
-                .get_or_insert_with(Instant::now);
-        } else {
-            modes.synchronized_update_since = None;
+    match mode {
+        PrivateMode::Decanm => modes.vt52_mode = !enable,
+        PrivateMode::Deccolm => {
+            if state.protocol.feature_permissions.host_resize {
+                apply_deccolm(
+                    screens,
+                    modes,
+                    state.metadata,
+                    enable,
+                    &mut effects.resize_request,
+                );
+            }
         }
-    } else if mode == mode::PrivateMode::Grapheme {
-        modes.grapheme_mode = enable;
-    } else if mode == mode::PrivateMode::ColorSchemeReporting {
-        modes.color_scheme_reporting = enable;
-    } else if mode == mode::PrivateMode::VisibilityReporting {
-        modes.visibility_reporting = enable;
-        if enable {
-            write_visibility_report(output, modes.c1_mode, state.view_hidden);
+        PrivateMode::Decscnm => modes.screen_reverse = enable,
+        PrivateMode::Decarm => modes.decarm = enable,
+        PrivateMode::Att610Blink => state.cursor.current.blink = enable,
+        PrivateMode::Decncsm => modes.decncsm = enable,
+        PrivateMode::Declrmm => {
+            set_left_right_margin_mode(
+                modes,
+                [screens.active, screens.stash],
+                screens.viewport,
+                enable,
+            );
         }
-    } else if mode == mode::PrivateMode::InBandResize {
-        modes.in_band_resize =
-            enable.then(|| TextAreaSize::new(viewport, (*cell_width, *cell_height)));
-        if let Some(size) = modes.in_band_resize {
-            size.write_resize_report(modes.c1_mode, output);
+        PrivateMode::Decnrcm => {
+            set_national_replacement_mode(modes, [screens.active, screens.stash], enable);
         }
-    } else if mode == mode::PrivateMode::AllowDeccolm {
-        modes.allow_deccolm = enable;
-    } else if mode == mode::PrivateMode::Decatcum {
-        dec_color.alternate_underline_text = enable;
-    } else if mode == mode::PrivateMode::Decatcbm {
-        dec_color.alternate_blink_text = enable;
-    } else if mode == mode::PrivateMode::Decbbsm {
-        dec_color.bold_blink_affects_background = enable;
-    } else if mode == mode::PrivateMode::Dececm {
-        dec_color.erase_to_screen = enable;
-        for screen in [&mut **screen, &mut **stash] {
-            sync_screen_erase_defaults(screen, dec_color);
+        PrivateMode::BracketedPaste => modes.bracketed_paste = enable,
+        PrivateMode::AlternateScroll => modes.alternate_scroll = enable,
+        PrivateMode::FocusReporting => modes.focus_reporting = enable,
+        PrivateMode::SynchronizedUpdate => {
+            if enable {
+                modes
+                    .synchronized_update_since
+                    .get_or_insert_with(Instant::now);
+            } else {
+                modes.synchronized_update_since = None;
+            }
         }
-    } else if !apply_mouse_mode(
-        mode,
-        enable,
-        &mut modes.mouse_tracking,
-        &mut modes.mouse_encoding,
-    ) {
-        apply_screen_private_mode(
-            mode,
+        PrivateMode::Grapheme => modes.grapheme_mode = enable,
+        PrivateMode::ColorSchemeReporting => modes.color_scheme_reporting = enable,
+        PrivateMode::VisibilityReporting => {
+            modes.visibility_reporting = enable;
+            if enable {
+                write_visibility_report(&mut effects.host_bytes, modes.c1_mode, state.view_hidden);
+            }
+        }
+        PrivateMode::InBandResize => {
+            modes.in_band_resize = enable.then(|| {
+                TextAreaSize::new(screens.viewport, (screens.cell_width, screens.cell_height))
+            });
+            if let Some(size) = modes.in_band_resize {
+                size.write_resize_report(modes.c1_mode, &mut effects.host_bytes);
+            }
+        }
+        PrivateMode::AllowDeccolm => modes.allow_deccolm = enable,
+        PrivateMode::Decatcum => dec_color.alternate_underline_text = enable,
+        PrivateMode::Decatcbm => dec_color.alternate_blink_text = enable,
+        PrivateMode::Decbbsm => dec_color.bold_blink_affects_background = enable,
+        PrivateMode::Dececm => {
+            dec_color.erase_to_screen = enable;
+            sync_erase_defaults(screens, dec_color);
+        }
+        PrivateMode::X10Mouse => {
+            set_tracking_mode(&mut modes.mouse_tracking, MouseTracking::X10, enable)
+        }
+        PrivateMode::NormalMouse => {
+            set_tracking_mode(&mut modes.mouse_tracking, MouseTracking::Normal, enable)
+        }
+        PrivateMode::ButtonEventMouse => set_tracking_mode(
+            &mut modes.mouse_tracking,
+            MouseTracking::ButtonEvent,
             enable,
-            screen,
-            stash,
-            viewport,
-            on_alt_screen,
-            saved_alt_cursor_style,
-            cursor_style,
-            state.colors.palette,
-        );
-        for screen in [&mut **screen, &mut **stash] {
-            sync_screen_erase_defaults(screen, dec_color);
+        ),
+        PrivateMode::AnyEventMouse => {
+            set_tracking_mode(&mut modes.mouse_tracking, MouseTracking::AnyEvent, enable)
+        }
+        PrivateMode::Utf8Mouse => {
+            set_encoding_mode(&mut modes.mouse_encoding, MouseEncoding::Utf8, enable)
+        }
+        PrivateMode::SgrMouse => {
+            set_encoding_mode(&mut modes.mouse_encoding, MouseEncoding::Sgr, enable)
+        }
+        PrivateMode::UrxvtMouse => {
+            set_encoding_mode(&mut modes.mouse_encoding, MouseEncoding::Urxvt, enable)
+        }
+        PrivateMode::SgrPixelsMouse => {
+            set_encoding_mode(&mut modes.mouse_encoding, MouseEncoding::SgrPixels, enable)
+        }
+        PrivateMode::Decckm => {
+            apply_screen_private_mode(state, ScreenPrivateMode::CursorKeys, enable)
+        }
+        PrivateMode::Decom => apply_screen_private_mode(state, ScreenPrivateMode::Origin, enable),
+        PrivateMode::Decawm => {
+            apply_screen_private_mode(state, ScreenPrivateMode::Autowrap, enable)
+        }
+        PrivateMode::Decnkm => apply_screen_private_mode(state, ScreenPrivateMode::Keypad, enable),
+        PrivateMode::Dectcem => {
+            apply_screen_private_mode(state, ScreenPrivateMode::CursorVisible, enable)
+        }
+        PrivateMode::AltScreen => {
+            apply_screen_private_mode(state, ScreenPrivateMode::AltScreen, enable)
+        }
+        PrivateMode::AltScreenClear => {
+            apply_screen_private_mode(state, ScreenPrivateMode::AltScreenClear, enable)
+        }
+        PrivateMode::SaveCursor => {
+            apply_screen_private_mode(state, ScreenPrivateMode::SaveCursor, enable)
+        }
+        PrivateMode::AltScreenSave => {
+            apply_screen_private_mode(state, ScreenPrivateMode::AltScreenSave, enable)
         }
     }
 }
 
-fn apply_screen_private_mode(
-    mode: mode::PrivateMode,
-    enable: bool,
-    screen: &mut Screen,
-    stash: &mut Screen,
-    viewport: &mut Viewport,
-    on_alt_screen: &mut bool,
-    saved_alt_cursor_style: &mut Option<CursorStyle>,
-    cursor_style: &mut CursorStyle,
-    palette: &ColorPalette,
+fn sync_erase_defaults(
+    screens: &mut ScreenBuffers<'_>,
+    dec_color: &DecColorState,
 ) {
-    if mode != mode::PrivateMode::AltScreenSave {
-        screen::set_private_mode(
-            mode,
-            enable,
-            screen,
-            stash,
-            viewport,
-            on_alt_screen,
-            palette,
-        );
-        return;
+    for screen in [&mut *screens.active, &mut *screens.stash] {
+        sync_screen_erase_defaults(screen, dec_color);
     }
+}
 
-    if enable && !*on_alt_screen {
-        *saved_alt_cursor_style = Some(*cursor_style);
+fn apply_screen_private_mode(
+    state: &mut ControlState<'_>,
+    mode: ScreenPrivateMode,
+    enable: bool,
+) {
+    let screens = &mut state.screens;
+    let switching_with_cursor_save = mode == ScreenPrivateMode::AltScreenSave;
+    if switching_with_cursor_save && enable && !*screens.on_alt_screen {
+        *state.cursor.saved_alt = Some(*state.cursor.current);
     }
-    let saved = (!enable && *on_alt_screen)
-        .then(|| saved_alt_cursor_style.take())
-        .flatten();
+    let saved = if switching_with_cursor_save && !enable && *screens.on_alt_screen {
+        state.cursor.saved_alt.take()
+    } else {
+        None
+    };
+
     screen::set_private_mode(
         mode,
         enable,
-        screen,
-        stash,
-        viewport,
-        on_alt_screen,
-        palette,
+        screens.active,
+        screens.stash,
+        screens.viewport,
+        screens.on_alt_screen,
+        state.colors.palette,
     );
     if let Some(style) = saved {
-        *cursor_style = style;
+        *state.cursor.current = style;
     }
+    sync_erase_defaults(screens, state.colors.dec);
 }
 
 fn is_private_mode_enabled(

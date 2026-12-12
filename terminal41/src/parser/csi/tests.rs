@@ -47,7 +47,8 @@ fn line_edits_home_only_inside_the_active_margins() {
                 assert_eq!(term.row_text(row as u32), text);
             }
         }
-        term.process(b"\x1b[2;3H");
+        term.process(b"\x1b[2;4HI");
+        assert_eq!(term.cursor(), (1, 4));
         term.process(edit);
         assert_eq!(term.cursor(), (1, 1));
         for (row, text) in expected.into_iter().enumerate() {

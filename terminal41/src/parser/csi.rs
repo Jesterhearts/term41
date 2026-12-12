@@ -707,66 +707,22 @@ fn apply_main_csi(
             screen.cursor.row = (screen.cursor.row + n).min(bottom);
             clamp_cursor_to_row_width(screen, &viewport);
         }
-        MainCsiAction::InsertLines { count } | MainCsiAction::DeleteLines { count } => {
-            let n = count.max(1) as u32;
-            let top = screen.cursor.row;
-            let insert = matches!(action, MainCsiAction::InsertLines { .. });
-            if modes.declrmm {
-                let scroll = if insert {
-                    grid::scroll_down_in_rect
-                } else {
-                    grid::scroll_up_in_rect
-                };
-                scroll(
-                    &mut screen.grid,
-                    &viewport,
-                    &mut screen.images,
-                    top,
-                    screen.scroll_bottom,
-                    screen.left_margin,
-                    screen.right_margin,
-                    n,
-                );
-                screen.cursor.col = screen.left_margin;
-            } else {
-                if insert {
-                    grid::scroll_down_in_region(
-                        &mut screen.grid,
-                        &viewport,
-                        &mut screen.images,
-                        top,
-                        screen.scroll_bottom,
-                        n,
-                    );
-                } else {
-                    screen
-                        .grid
-                        .clear_scroll_bottom_wrap(&viewport, screen.scroll_bottom);
-                    if top == 0 && preserve_top_origin_scrollback {
-                        let first = screen.grid.ensure_viewport_rows(&viewport);
-                        let end = first + n.min(screen.scroll_bottom + 1) as usize;
-                        for row in first..end {
-                            grid::sized::erase_intersecting(
-                                &mut screen.grid,
-                                row,
-                                0..usize::MAX,
-                                false,
-                            );
-                        }
-                    }
-                    grid::scroll_up_in_region_with_scrollback_policy(
-                        &mut screen.grid,
-                        &viewport,
-                        &mut screen.images,
-                        top,
-                        screen.scroll_bottom,
-                        n,
-                        preserve_top_origin_scrollback,
-                    );
-                }
-                screen.cursor.col = 0;
-            }
-        }
+        MainCsiAction::InsertLines { count } => edit_lines(
+            screen,
+            &viewport,
+            LineEdit::Insert,
+            count,
+            modes.declrmm,
+            preserve_top_origin_scrollback,
+        ),
+        MainCsiAction::DeleteLines { count } => edit_lines(
+            screen,
+            &viewport,
+            LineEdit::Delete,
+            count,
+            modes.declrmm,
+            preserve_top_origin_scrollback,
+        ),
         MainCsiAction::DeleteChars { count } => {
             if !(screen.left_margin..=screen.right_margin).contains(&screen.cursor.col) {
                 return;
@@ -981,13 +937,82 @@ fn finish_vertical_move(
     clamp_cursor_to_row_width(screen, viewport);
 }
 
-fn cursor_inside_line_edit_region(
-    screen: &Screen,
-    col: u32,
+enum LineEdit {
+    Insert,
+    Delete,
+}
+
+fn edit_lines(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    edit: LineEdit,
+    count: u16,
     horizontal_margins: bool,
-) -> bool {
-    (screen.scroll_top..=screen.scroll_bottom).contains(&screen.cursor.row)
-        && (!horizontal_margins || (screen.left_margin..=screen.right_margin).contains(&col))
+    preserve_top_origin_scrollback: bool,
+) {
+    let top = screen.cursor.row;
+    let bottom = screen.scroll_bottom;
+    let left = screen.left_margin;
+    let right = screen.right_margin;
+    let col = super::visible_cursor_column(screen, viewport);
+    if !(screen.scroll_top..=bottom).contains(&top)
+        || (horizontal_margins && !(left..=right).contains(&col))
+    {
+        return;
+    }
+
+    // Homing the column cancels pending wrap only when the edit is eligible.
+    screen.cursor.col = if horizontal_margins { left } else { 0 };
+    screen.last_char = None;
+
+    let count = u32::from(count.max(1));
+    if horizontal_margins {
+        let scroll = match edit {
+            LineEdit::Insert => grid::scroll_down_in_rect,
+            LineEdit::Delete => grid::scroll_up_in_rect,
+        };
+        scroll(
+            &mut screen.grid,
+            viewport,
+            &mut screen.images,
+            top,
+            bottom,
+            left,
+            right,
+            count,
+        );
+        return;
+    }
+
+    match edit {
+        LineEdit::Insert => grid::scroll_down_in_region(
+            &mut screen.grid,
+            viewport,
+            &mut screen.images,
+            top,
+            bottom,
+            count,
+        ),
+        LineEdit::Delete => {
+            screen.grid.clear_scroll_bottom_wrap(viewport, bottom);
+            if top == 0 && preserve_top_origin_scrollback {
+                let first = screen.grid.ensure_viewport_rows(viewport);
+                let end = first + count.min(bottom + 1) as usize;
+                for row in first..end {
+                    grid::sized::erase_intersecting(&mut screen.grid, row, 0..usize::MAX, false);
+                }
+            }
+            grid::scroll_up_in_region_with_scrollback_policy(
+                &mut screen.grid,
+                viewport,
+                &mut screen.images,
+                top,
+                bottom,
+                count,
+                preserve_top_origin_scrollback,
+            );
+        }
+    }
 }
 
 fn cancels_pending_wrap(action: &ParsedCsiAction<'_>) -> bool {
@@ -1007,8 +1032,6 @@ fn cancels_pending_wrap(action: &ParsedCsiAction<'_>) -> bool {
                 | MainCsiAction::CursorHorizontalAbsolute { .. }
                 | MainCsiAction::CursorForwardRelative { .. }
                 | MainCsiAction::CursorVerticalRelative { .. }
-                | MainCsiAction::InsertLines { .. }
-                | MainCsiAction::DeleteLines { .. }
                 | MainCsiAction::DeleteChars { .. }
                 | MainCsiAction::InsertChars { .. }
                 | MainCsiAction::EraseChars { .. }
@@ -1033,17 +1056,7 @@ pub(crate) fn csi_apply(
 ) {
     if cancels_pending_wrap(&action) {
         let screen = &mut *state.screens.active;
-        let col = super::visible_cursor_column(screen, state.screens.viewport);
-        if matches!(
-            action,
-            ParsedCsiAction::Main(
-                MainCsiAction::InsertLines { .. } | MainCsiAction::DeleteLines { .. }
-            )
-        ) && !cursor_inside_line_edit_region(screen, col, state.modes.declrmm)
-        {
-            return;
-        }
-        screen.cursor.col = col;
+        screen.cursor.col = super::visible_cursor_column(screen, state.screens.viewport);
         screen.last_char = None;
     }
     let action = match action {

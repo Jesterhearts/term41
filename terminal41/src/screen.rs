@@ -21,7 +21,6 @@ use crate::image::track_image_positions;
 use crate::metadata::TerminalMetadata;
 use crate::metadata::restore_command_meta_positions;
 use crate::metadata::track_command_meta_positions;
-use crate::mode;
 use crate::screen::grid::AttrChangeExtent;
 use crate::screen::grid::Cursor;
 use crate::screen::grid::Grid;
@@ -1485,11 +1484,22 @@ fn switch_screen(
     // scrolled back before the app hijacked the terminal.
 }
 
-/// Handle a DECSET/DECRST private mode. `enable` is true for `h` (set),
-/// false for `l` (reset). Only the alt-screen family (47/1047/1048/1049)
-/// is currently recognized; unknown modes are ignored.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ScreenPrivateMode {
+    CursorKeys,
+    Origin,
+    Autowrap,
+    Keypad,
+    CursorVisible,
+    AltScreen,
+    AltScreenClear,
+    SaveCursor,
+    AltScreenSave,
+}
+
+/// Apply the screen state changes for DECSET or DECRST.
 pub(super) fn set_private_mode(
-    mode: mode::PrivateMode,
+    mode: ScreenPrivateMode,
     enable: bool,
     active: &mut Screen,
     stash: &mut Screen,
@@ -1498,27 +1508,23 @@ pub(super) fn set_private_mode(
     palette: &ColorPalette,
 ) {
     match mode {
-        mode::PrivateMode::Decckm => active.app_cursor_keys = enable,
-        // DECCOLM is handled in csi_dispatch where mutable viewport
-        // access is available for the resize.
-        mode::PrivateMode::Decom => {
+        ScreenPrivateMode::CursorKeys => active.app_cursor_keys = enable,
+        ScreenPrivateMode::Origin => {
             active.origin_mode = enable;
             // Entering/leaving origin mode homes the cursor per DEC spec.
             active.cursor.row = if enable { active.scroll_top } else { 0 };
             active.cursor.col = if enable { active.left_margin } else { 0 };
         }
-        mode::PrivateMode::Decawm => {
+        ScreenPrivateMode::Autowrap => {
             if enable && !active.autowrap {
                 active.cursor.col = crate::parser::visible_cursor_column(active, viewport);
             }
             active.autowrap = enable;
         }
-        mode::PrivateMode::Decnkm => active.app_keypad = enable,
-        mode::PrivateMode::Dectcem => active.cursor_visible = enable,
-        // DECLRMM does not need action here - the `declrmm` bool lives
-        // on TerminalModes and is handled at the csi_dispatch level.
-        mode::PrivateMode::AltScreen => switch_screen(enable, active, stash, viewport, on_alt),
-        mode::PrivateMode::AltScreenClear => {
+        ScreenPrivateMode::Keypad => active.app_keypad = enable,
+        ScreenPrivateMode::CursorVisible => active.cursor_visible = enable,
+        ScreenPrivateMode::AltScreen => switch_screen(enable, active, stash, viewport, on_alt),
+        ScreenPrivateMode::AltScreenClear => {
             // xterm clears the alt buffer when leaving via 1047l so stale
             // content isn't re-shown the next time it's entered.
             if !enable && *on_alt {
@@ -1530,14 +1536,14 @@ pub(super) fn set_private_mode(
                 reset_alt_entry_state(active);
             }
         }
-        mode::PrivateMode::SaveCursor => {
+        ScreenPrivateMode::SaveCursor => {
             if enable {
                 save_cursor_slot(active);
             } else {
                 restore_cursor_slot(active, viewport, palette);
             }
         }
-        mode::PrivateMode::AltScreenSave => {
+        ScreenPrivateMode::AltScreenSave => {
             if enable {
                 // Save into primary's DECSC slot before swapping, so the
                 // slot rides with primary into the stash and is there for
@@ -1558,7 +1564,6 @@ pub(super) fn set_private_mode(
                 restore_cursor_slot(active, viewport, palette);
             }
         }
-        _ => {}
     }
 }
 
