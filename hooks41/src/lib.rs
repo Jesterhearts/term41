@@ -218,6 +218,7 @@ __term41_prompt_command_end'
   else
     PROMPT_COMMAND='__term41_prompt_command || :; __term41_prompt_command_end'
   fi
+  builtin export -n PROMPT_COMMAND
   unset __term41_prompt_decl
 
   __term41_update_ps0
@@ -1997,6 +1998,74 @@ bindkey '^Xr' reset_test_prompt
         )
         .unwrap();
         bash.wait_with_output().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
+    fn bash_prompt_wrapper_stays_out_of_child_environments() {
+        for (label, startup) in [
+            (
+                "exported unset",
+                "unset PROMPT_COMMAND; export PROMPT_COMMAND",
+            ),
+            ("exported empty", "export PROMPT_COMMAND="),
+            (
+                "exported scalar",
+                r#"export PROMPT_COMMAND='printf "parent-callback:%s:%s\n" "$?" "${PIPESTATUS[*]}"'"#,
+            ),
+            (
+                "exported array",
+                r#"if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 1) )); then
+                    exit 77
+                fi
+                PROMPT_COMMAND=([2]='printf "parent-callback:%s:%s\n" "$?" "${PIPESTATUS[*]}"'
+                                [5]='printf "parent-second\n"')
+                export PROMPT_COMMAND"#,
+            ),
+            (
+                "allexport",
+                r#"PROMPT_COMMAND='printf "parent-callback:%s:%s\n" "$?" "${PIPESTATUS[*]}"'
+                set -a"#,
+            ),
+        ] {
+            let output = run_interactive_bash(
+                startup,
+                concat!(
+                    "false | true\n",
+                    "bash --noprofile --norc -i <<< 'echo child-command; exit'\n",
+                    "bash --noprofile --norc -c 'printf \"child-env:%s\\n\" ",
+                    "\"${PROMPT_COMMAND-unset}\"'\nexit 0\n",
+                ),
+            );
+            if label == "exported array" && output.status.code() == Some(77) {
+                continue;
+            }
+            assert!(output.status.success(), "{label}: {output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(stdout.contains("child-command\n"), "{label}: {stdout:?}");
+            assert!(stdout.contains("child-env:unset\n"), "{label}: {stdout:?}");
+            assert!(!stderr.contains("command not found"), "{label}: {stderr:?}");
+            assert!(stdout.contains("\x1b]133;D;0\x07"), "{label}: {stdout:?}");
+            if matches!(label, "exported scalar" | "exported array" | "allexport") {
+                assert!(
+                    stdout.contains("parent-callback:0:1 0\n"),
+                    "{label}: {stdout:?}"
+                );
+                assert_eq!(
+                    stdout.matches("parent-callback:").count(),
+                    4,
+                    "{label}: {stdout:?}"
+                );
+            }
+            if label == "exported array" {
+                assert!(
+                    stdout.contains("parent-callback:0:1 0\nparent-second\n"),
+                    "{stdout:?}"
+                );
+            }
+        }
     }
 
     #[cfg(unix)]
