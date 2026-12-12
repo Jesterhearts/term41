@@ -217,7 +217,7 @@ pub(crate) fn current_selection_autoscroll_direction(
         mouse_y,
         cell_height,
         viewport_rows,
-        host.metrics.window_size.1,
+        super::mouse::terminal_cell_pitch(&terminal, cell_height, host.metrics.window_size.1),
     )
 }
 

@@ -25,7 +25,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use renderer41::POPUP_WIDTH_CELLS;
-use renderer41::fitted_cell_pitch;
 use terminal41::PasteMode;
 use terminal41::Terminal;
 use terminal41::prompt::CommandBlockCommand;
@@ -246,7 +245,7 @@ fn selection_autoscroll_direction(
     mouse_y: f64,
     cell_height: u32,
     viewport_rows: u32,
-    window_height: u32,
+    cell_pitch: f32,
 ) -> Option<SelectionAutoscroll> {
     if cell_height == 0 || viewport_rows == 0 {
         return None;
@@ -254,10 +253,7 @@ fn selection_autoscroll_direction(
 
     let tab_bar = renderer41::layout::tab_bar_height(cell_height);
     let terminal_top = f64::from(tab_bar);
-    let cell_height = f64::from(fitted_cell_pitch(
-        window_height.saturating_sub(tab_bar),
-        cell_height,
-    ));
+    let cell_height = f64::from(cell_pitch);
     let terminal_bottom = terminal_top + viewport_rows as f64 * cell_height;
     let top_edge = terminal_top + cell_height;
     let bottom_edge = terminal_bottom - cell_height;
@@ -303,14 +299,13 @@ fn mouse_report_position_from_pixels(
     cols: u32,
     rows: u32,
     terminal_row_offset: u32,
-    window_height: u32,
+    pitch_y: f32,
 ) -> MouseReportPosition {
     let cell_w = cell_w.max(1);
     let cell_h = cell_h.max(1);
     let cols = cols.max(1);
     let rows = rows.max(1);
     let tab_bar = renderer41::layout::tab_bar_height(cell_h);
-    let pitch_y = fitted_cell_pitch(window_height.saturating_sub(tab_bar), cell_h);
     let pixel_x = raw_x
         .saturating_sub(gutter_w)
         .min(cols.saturating_mul(cell_w).saturating_sub(1));

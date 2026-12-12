@@ -398,6 +398,14 @@ impl RecorderControl {
         }
     }
 
+    pub(crate) fn is_capturing(&self) -> bool {
+        self.state
+            .lock()
+            .active
+            .as_ref()
+            .is_some_and(|active| active.sender.is_some())
+    }
+
     pub(crate) fn begin_finish(&self) -> Option<ClosingRecording> {
         let state = self.state.lock();
         let active = state.active.as_ref()?;
@@ -953,6 +961,9 @@ mod tests {
 
     #[test]
     fn flush_failure_reports_partial_recording() {
+        use winit::keyboard::Key;
+        use winit::keyboard::NamedKey;
+
         struct FailingFlush;
         impl Write for FailingFlush {
             fn write(
@@ -975,7 +986,7 @@ mod tests {
         host.render.event_tx = send;
         host.modals.recording_popup =
             Some(crate::window_host::RecordingPopupState::FinishingWindow {
-                confirmed: Vec::new(),
+                tabs: Vec::new(),
                 recordings: vec![closing],
                 failed: false,
             });
@@ -985,16 +996,35 @@ mod tests {
         ));
         crate::window_host::settle_close_recording(&mut host, &result);
         assert!(render_events.try_recv().is_err());
-        assert!(
-            host.render
-                .input_state
-                .lock()
-                .recording_popup
-                .as_ref()
-                .unwrap()
-                .lines[1]
-                .contains("test flush failure")
-        );
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            let view = state.recording_popup.as_ref().unwrap();
+            assert!(view.lines[1].contains("test flush failure"));
+            view.acknowledge_if_readable(
+                renderer41::card::ConsentGeometry {
+                    cell: (8.0, 16.0),
+                    surface: (640.0, 384.0),
+                    tab_bar_h: 0.0,
+                },
+                0.0,
+                Instant::now(),
+            );
+        }
+        assert!(crate::window_host::input::handle_recording_popup_key(
+            &mut host,
+            &Key::Named(NamedKey::Escape),
+        ));
+        assert!(render_events.try_recv().is_err());
+        assert!(crate::window_host::input::handle_recording_popup_key(
+            &mut host,
+            &Key::Named(NamedKey::Enter),
+        ));
+        assert!(matches!(
+            render_events.try_recv(),
+            Ok(crate::renderer::RenderEvent::CloseWindowAfterRecordings(tabs)) if tabs.is_empty()
+        ));
     }
 
     #[test]

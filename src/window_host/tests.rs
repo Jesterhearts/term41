@@ -95,7 +95,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             app_started: std::time::Instant::now(),
         },
         input: InputRuntime {
-            pending_tab_changes: 0,
+            pending_tab_focus: None,
             new_tab_input: None,
             endpoints: HashMap::new(),
             closing_tabs: Default::default(),
@@ -183,11 +183,12 @@ fn a_failed_tab_launch_reports_the_discarded_input() {
         false,
     );
     host.handle_message(WindowMessage::NewInputTabFailed {
+        focus_request: host.input.pending_tab_focus.unwrap(),
         tab_id: None,
         error: std::io::Error::other("test launch error"),
     })
     .unwrap();
-    assert_eq!(host.input.pending_tab_changes, 0);
+    assert!(host.input.pending_tab_focus.is_none());
     assert!(host.input.new_tab_input.is_none());
     assert_eq!(
         host.render.input_state.lock().toast.as_ref().unwrap().text,
@@ -319,6 +320,58 @@ fn ime_composition_does_not_move_from_a_dismissed_palette_to_the_child() {
 
 #[cfg(unix)]
 #[test]
+fn find_ime_preedit_is_not_committed_until_the_ime_sends_a_commit() {
+    use std::time::Duration;
+
+    use winit::event::Ime;
+    use winit::event::WindowEvent;
+
+    let (mut host, _) = headless_host();
+    let tab = TabId(1);
+    let mut term = TestTerm::new_80x24();
+    term.update_search(view::SearchAction::Open);
+    let (endpoint, _pty, mut reader) =
+        test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+    let timeout = Duration::from_secs(5);
+    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+    host.input.endpoints.insert(tab, endpoint);
+    host.input.active_tab = Some(tab);
+
+    host.handle_window_event(
+        WindowEvent::Ime(Ime::Preedit("界".into(), Some((3, 3)))),
+        false,
+    );
+    let preedit = host.render.input_state.lock().overlays().preedit.unwrap();
+    assert!(preedit.in_find);
+    assert_eq!(preedit.text, "界");
+    assert_eq!(preedit.cursor, Some((3, 3)));
+    assert!(
+        host.input.endpoints[&tab]
+            .terminal
+            .lock()
+            .search
+            .query
+            .is_empty()
+    );
+
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("界".into())), false);
+    assert!(host.render.input_state.lock().overlays().preedit.is_none());
+    assert_eq!(
+        host.input.endpoints[&tab].terminal.lock().search.query,
+        "界"
+    );
+    host.input
+        .endpoints
+        .get_mut(&tab)
+        .unwrap()
+        .writer
+        .write(b"|")
+        .unwrap();
+    assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+}
+
+#[cfg(unix)]
+#[test]
 fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
     use std::time::Duration;
 
@@ -355,14 +408,14 @@ fn find_owns_its_row_and_detaching_a_tab_releases_its_reported_mouse_press() {
         .unwrap();
     assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
 
-    handle_cursor_moved(&mut host, 12.0, 384.0, false);
+    handle_cursor_moved(&mut host, 12.0, 385.0, false);
     handle_mouse_input(&mut host, true, MouseButton::Left, false);
     let mut endpoint = host.take_input_endpoint(tab).unwrap();
     handle_mouse_input(&mut host, false, MouseButton::Left, false);
     endpoint.writer.write(b"|").unwrap();
     assert_eq!(
         read_pty_until(&mut reader, b"|", timeout),
-        b"\x1b[<35;2;23M\x1b[<0;2;23M\x1b[<0;2;23m|"
+        b"\x1b[<35;2;24M\x1b[<0;2;24M\x1b[<0;2;24m|"
     );
 }
 
@@ -389,7 +442,7 @@ fn finishing_a_single_tab_close_does_not_close_a_newly_attached_tab() {
         .insert(newly_attached, attached_endpoint);
     host.input.active_tab = Some(newly_attached);
     host.input.closing_tabs.insert(original);
-    super::recording::finalize_recordings_before_close(&mut host, vec![original], vec![original]);
+    super::recording::finalize_recordings_before_close(&mut host, vec![original]);
     assert!(matches!(
         actions.try_recv(),
         Ok(RenderEvent::CloseTabAfterRecordings(tab)) if tab == original
@@ -519,6 +572,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
                 host.handle_message(message).unwrap();
             }
         }
+        super::confirm_recording_close(&mut host);
         assert!(matches!(
             host.modals.recording_popup,
             Some(RecordingPopupState::FinishingWindow { .. })
@@ -824,10 +878,10 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
     host.input.active_tab = Some(original);
     host.handle_window_event(WindowEvent::Ime(Ime::Preedit("old".into(), None)), false);
     super::events::open_input_tab(&mut host);
-    assert!(matches!(
-        actions.try_recv(),
-        Ok(crate::renderer::RenderEvent::SpawnNewTab(_))
-    ));
+    let crate::renderer::RenderEvent::SpawnNewTab(_, focus_request) = actions.try_recv().unwrap()
+    else {
+        panic!("expected a tab launch");
+    };
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("late".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Preedit("next".into(), None)), false);
@@ -843,6 +897,7 @@ fn pending_new_tab_holds_ime_input_for_its_own_endpoint() {
     let (endpoint, _new_pty, mut new_reader) = spawn(new);
     assert_eq!(read_pty_until(&mut new_reader, b"ready", timeout), b"ready");
     host.handle_message(WindowMessage::OpenInputTab {
+        focus_request,
         tab_id: new,
         endpoint: Box::new(endpoint),
         start_terminal: Box::new(|| Ok(())),
@@ -1585,17 +1640,13 @@ fn download_overflow_from_both_queues_is_reported_together() {
 
 #[cfg(unix)]
 #[test]
-fn canceling_recording_finalization_resumes_pending_permissions() {
+fn canceling_recording_close_resumes_pending_permissions() {
     let (mut host, _) = headless_host();
     let id = TabId(1);
     let (endpoint, _pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
     host.input.endpoints.insert(id, endpoint);
     host.input.active_tab = Some(id);
-    host.modals.recording_popup = Some(RecordingPopupState::FinishingWindow {
-        confirmed: vec![id],
-        recordings: Vec::new(),
-        failed: false,
-    });
+    host.modals.recording_popup = Some(RecordingPopupState::PendingClose { tabs: vec![id] });
     request_permission(
         &mut host,
         id,
@@ -1632,7 +1683,7 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
     assert!(
         actions
             .try_iter()
-            .all(|action| !matches!(action, crate::renderer::RenderEvent::SpawnNewTab(_)))
+            .all(|action| !matches!(action, crate::renderer::RenderEvent::SpawnNewTab(..)))
     );
     host.finish_input_transfer(TabId(2));
     assert!(
@@ -1660,7 +1711,7 @@ fn a_new_transfer_window_delivers_queued_text_only_when_its_tab_attaches() {
     let launch = actions
         .try_iter()
         .find_map(|action| match action {
-            crate::renderer::RenderEvent::SpawnNewTab(launch) => Some(launch),
+            crate::renderer::RenderEvent::SpawnNewTab(launch, _) => Some(launch),
             _ => None,
         })
         .unwrap();
@@ -1780,34 +1831,34 @@ mod selection_autoscroll_tests {
     #[test]
     fn selection_autoscroll_detects_terminal_edges() {
         assert_eq!(
-            selection_autoscroll_direction(25.0, 20, 5, 130),
+            selection_autoscroll_direction(25.0, 20, 5, 20.0),
             Some(SelectionAutoscroll::Up)
         );
         assert_eq!(
-            selection_autoscroll_direction(49.0, 20, 5, 130),
+            selection_autoscroll_direction(49.0, 20, 5, 20.0),
             Some(SelectionAutoscroll::Up)
         );
-        assert_eq!(selection_autoscroll_direction(50.0, 20, 5, 130), None);
+        assert_eq!(selection_autoscroll_direction(50.0, 20, 5, 20.0), None);
         assert_eq!(
-            selection_autoscroll_direction(110.0, 20, 5, 130),
+            selection_autoscroll_direction(110.0, 20, 5, 20.0),
             Some(SelectionAutoscroll::Down)
         );
         assert_eq!(
-            selection_autoscroll_direction(135.0, 20, 5, 130),
+            selection_autoscroll_direction(135.0, 20, 5, 20.0),
             Some(SelectionAutoscroll::Down)
         );
     }
 
     #[test]
     fn selection_autoscroll_ignores_empty_viewports() {
-        assert_eq!(selection_autoscroll_direction(0.0, 0, 5, 120), None);
-        assert_eq!(selection_autoscroll_direction(0.0, 20, 0, 120), None);
+        assert_eq!(selection_autoscroll_direction(0.0, 0, 5, 22.5), None);
+        assert_eq!(selection_autoscroll_direction(0.0, 20, 0, 22.5), None);
     }
 
     #[test]
     fn extra_pixels_preserve_columns_and_adjust_rows() {
         // After the gutter and tab bar, 43 x 65 pixels hold 4 x 3 cells.
-        let hit = |x, y| mouse_report_position_from_pixels(x, y, 10, 20, 8, 4, 3, 0, 95);
+        let hit = |x, y| mouse_report_position_from_pixels(x, y, 10, 20, 8, 4, 3, 0, 65.0 / 3.0);
         assert_eq!((hit(17, 51).col, hit(17, 51).row), (0, 0));
         assert_eq!((hit(18, 52).col, hit(18, 52).row), (1, 1));
         assert_eq!((hit(50, 94).col, hit(50, 94).row), (3, 2));
@@ -1816,7 +1867,7 @@ mod selection_autoscroll_tests {
     #[test]
     fn mouse_position_adds_visible_terminal_row_offset() {
         assert_eq!(
-            mouse_report_position_from_pixels(28, 30, 10, 20, 8, 80, 24, 0, 510),
+            mouse_report_position_from_pixels(28, 30, 10, 20, 8, 80, 24, 0, 20.0),
             MouseReportPosition {
                 col: 2,
                 row: 0,
@@ -1825,7 +1876,7 @@ mod selection_autoscroll_tests {
             }
         );
         assert_eq!(
-            mouse_report_position_from_pixels(28, 30, 10, 20, 8, 80, 24, 3, 510),
+            mouse_report_position_from_pixels(28, 30, 10, 20, 8, 80, 24, 3, 20.0),
             MouseReportPosition {
                 col: 2,
                 row: 3,

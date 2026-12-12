@@ -203,6 +203,7 @@ pub struct Renderer {
     terminal_row_generations: Vec<u64>,
     terminal_snapshot_applied: Option<(TabId, u64)>,
     terminal_block_y_offset_rows: u32,
+    terminal_cell_pitch: f32,
     row_geometry_cache: Vec<Option<CachedRowKey>>,
     cursor_blink_deadline: Instant,
     text_blink_deadline: Option<Instant>,
@@ -682,6 +683,7 @@ impl Renderer {
             terminal_row_generations: Vec::new(),
             terminal_snapshot_applied: None,
             terminal_block_y_offset_rows: 0,
+            terminal_cell_pitch: 0.0,
             row_geometry_cache: Vec::new(),
             cursor_blink_deadline: app_started,
             text_blink_deadline: None,
@@ -1000,13 +1002,17 @@ impl Renderer {
         command_editor: Option<&commands41::CommandLineView>,
         suspend_terminal_area: bool,
         blink_sampled_at: Instant,
-    ) {
-        let mut layout = frame::frame_layout(self, font_system, tabs);
+    ) -> Option<(f32, f32, f32, f32)> {
+        let mut layout = frame::frame_layout(self, font_system, tabs, snap);
         let command_editor = visible_command_editor(command_editor, snap);
         let block_y_offset_rows = apply_terminal_layout_offsets(&mut layout, snap);
         if suspend_terminal_area {
             frame::apply_terminal_snapshot_status_row(self, snap);
         } else {
+            if self.terminal_cell_pitch != layout.cell_h {
+                self.terminal_cell_pitch = layout.cell_h;
+                self.invalidate_terminal_rows();
+            }
             frame::apply_terminal_snapshot_rows(self, tab_id, snap, block_y_offset_rows);
         }
         let terminal_rows = std::mem::take(&mut self.terminal_rows);
@@ -1110,6 +1116,7 @@ impl Renderer {
         }
         self.image_atlas.end_frame();
         self.glyph_atlas.end_frame();
+        renderer41::overlay::ime_anchor(snap, &layout, preedit)
     }
 
     /// Clear all cached glyphs so they are re-rasterized at the current

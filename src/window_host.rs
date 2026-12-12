@@ -36,6 +36,8 @@ pub(crate) use mouse::tab_drop_before;
 pub(crate) use mouse::tab_drop_in_bar;
 use mouse::*;
 use permissions::*;
+#[cfg(test)]
+pub(crate) use recording::confirm_recording_close;
 pub(crate) use recording::recording_result_message;
 pub(crate) use recording::settle_close_recording;
 use recording::*;

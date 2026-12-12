@@ -16,7 +16,7 @@ pub(in crate::renderer::r#impl) fn render_overlay(
 ) {
     push_card_paint(overlay.rects, bg_vertices, bg_indices);
     for label in overlay.labels {
-        render_overlay_label(renderer, font_system, &label, layout, fg);
+        render_banded_overlay_label(renderer, font_system, &label, layout, overlay.text_band, fg);
     }
 }
 
@@ -25,6 +25,17 @@ pub(super) fn render_overlay_label(
     font_system: &mut FontSystem,
     label: &renderer41::overlay::Label,
     layout: &FrameLayout,
+    fg: &mut FgGeometry,
+) {
+    render_banded_overlay_label(renderer, font_system, label, layout, None, fg);
+}
+
+fn render_banded_overlay_label(
+    renderer: &mut Renderer,
+    font_system: &mut FontSystem,
+    label: &renderer41::overlay::Label,
+    layout: &FrameLayout,
+    text_band: Option<(f32, f32)>,
     fg: &mut FgGeometry,
 ) {
     render_label_cells(
@@ -39,6 +50,7 @@ pub(super) fn render_overlay_label(
         layout.cell_w,
         pack_color(&label.color, 255),
         label.round_y_up,
+        text_band,
         fg,
     );
 }
@@ -75,6 +87,7 @@ pub(in crate::renderer::r#impl) fn shape_popup_line(
         cell_w,
         color,
         false,
+        None,
         fg,
     );
 }
@@ -91,6 +104,7 @@ fn render_label_cells(
     cell_w: f32,
     color: u32,
     round_y_up: bool,
+    text_band: Option<(f32, f32)>,
     fg: &mut FgGeometry,
 ) {
     let attrs = vec![CellAttrs::default(); cells.len()];
@@ -119,10 +133,32 @@ fn render_label_cells(
         let gx = x + sg.col as f32 * cell_w + slot.bearing_x as f32 + sg.x_offset;
         let gx = gx.floor();
 
-        let gy = y + baseline - slot.bearing_y as f32 - sg.y_offset;
-        let gy = if round_y_up { gy.ceil() } else { gy.floor() };
-
-        super::super::geometry::push_label_quad(fg, slot, gx, gy, color);
+        let offset = baseline - slot.bearing_y as f32 - sg.y_offset;
+        if let Some(band) = text_band {
+            let v = slot.y() as f32;
+            let Some((y, v)) = renderer41::text::overlay_glyph_y(
+                offset,
+                v..v + slot.height() as f32,
+                band,
+                font_system.cell_height as f32,
+            ) else {
+                continue;
+            };
+            let u = slot.x() as f32;
+            let right = gx + slot.width() as f32;
+            super::super::geometry::push_fg_quad(
+                fg,
+                slot.page_index,
+                [[gx, y.start], [right, y.start], [gx, y.end], [right, y.end]],
+                [u, v.start, u + slot.width() as f32, v.end],
+                color,
+                slot.is_color,
+            );
+        } else {
+            let gy = y + offset;
+            let gy = if round_y_up { gy.ceil() } else { gy.floor() };
+            super::super::geometry::push_label_quad(fg, slot, gx, gy, color);
+        }
     }
 }
 
@@ -160,6 +196,7 @@ fn gpu_toast_shapes_the_truncated_wide_path() {
             layout.cell_w,
             pack_color(&label.color, 255),
             label.round_y_up,
+            overlay.text_band,
             &mut geometry,
         );
         geometry

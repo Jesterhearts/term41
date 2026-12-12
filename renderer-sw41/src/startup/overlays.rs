@@ -5,14 +5,13 @@ use renderer41::Overlays;
 use renderer41::PreeditState;
 use renderer41::card::CardStyle;
 use renderer41::layout::FrameLayout;
+use renderer41::overlay;
 use renderer41::overlay::Overlay;
-use renderer41::overlay::{
-    self,
-};
 use terminal41::TermSnapshot;
 
 use super::GlyphCache;
 use super::blit_glyph;
+use super::blit_glyph_region;
 use super::cached_glyph;
 use super::paint_card_spans;
 
@@ -31,12 +30,10 @@ impl OverlayPainter<'_> {
         layout: &FrameLayout,
         preedit: Option<&PreeditState>,
     ) {
-        self.paint(overlay::search_bar(snap, layout, self.width as f32), layout);
-        if !snap.search_active
-            && let Some(preedit) = preedit
-        {
-            self.paint(overlay::preedit(snap, preedit, layout), layout);
-        }
+        self.paint(
+            overlay::terminal_overlay(snap, layout, self.width as f32, preedit),
+            layout,
+        );
     }
 
     pub(super) fn paint_popups(
@@ -116,21 +113,45 @@ impl OverlayPainter<'_> {
                     + glyph.col as f32 * layout.cell_w
                     + raster.bearing_x as f32
                     + glyph.x_offset;
-                let y = label.y + layout.baseline - raster.bearing_y as f32 - glyph.y_offset;
-                let y = if label.round_y_up {
-                    y.ceil()
+                let offset = layout.baseline - raster.bearing_y as f32 - glyph.y_offset;
+                if let Some(band) = overlay.text_band {
+                    let x = x.floor();
+                    let glyph_w = raster.width as f32;
+                    let Some(y) = renderer41::text::overlay_glyph_y(
+                        offset,
+                        0.0..raster.height as f32,
+                        band,
+                        self.font_system.cell_height as f32,
+                    ) else {
+                        continue;
+                    };
+                    blit_glyph_region(
+                        self.buffer,
+                        self.width,
+                        self.height,
+                        (x..x + glyph_w, 0.0..glyph_w),
+                        y,
+                        &raster,
+                        label.color,
+                        (0.0, 0.0),
+                    );
                 } else {
-                    y.floor()
-                };
-                blit_glyph(
-                    self.buffer,
-                    self.width,
-                    self.height,
-                    x.floor() as i32,
-                    y as i32,
-                    &raster,
-                    label.color,
-                );
+                    let y = label.y + offset;
+                    let y = if label.round_y_up {
+                        y.ceil()
+                    } else {
+                        y.floor()
+                    };
+                    blit_glyph(
+                        self.buffer,
+                        self.width,
+                        self.height,
+                        x.floor() as i32,
+                        y as i32,
+                        &raster,
+                        label.color,
+                    );
+                }
             }
         }
     }

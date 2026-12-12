@@ -72,6 +72,7 @@ pub(crate) enum WindowMessage {
     #[cfg(feature = "hardware-accelerated")]
     ReleaseStartupSurface,
     OpenInputTab {
+        focus_request: u64,
         tab_id: TabId,
         endpoint: Box<InputEndpoint>,
         start_terminal: Box<dyn FnOnce() -> std::io::Result<()> + Send>,
@@ -93,9 +94,10 @@ pub(crate) enum WindowMessage {
     },
     SetActiveInputTab {
         tab_id: Option<TabId>,
-        requested: bool,
+        focus_request: Option<u64>,
     },
     NewInputTabFailed {
+        focus_request: u64,
         tab_id: Option<TabId>,
         error: std::io::Error,
     },
@@ -121,7 +123,6 @@ pub(crate) enum WindowMessage {
     },
     ShowCloseWindowConfirmation(Vec<TabId>),
     FinalizeRecordingsBeforeClose {
-        confirmed: Vec<TabId>,
         tabs: Vec<TabId>,
     },
     FinalizeTabRecordings(TabRecordingClose),
@@ -338,8 +339,11 @@ pub(crate) enum RecordingPopupState {
         tab_id: TabId,
         path: PathBuf,
     },
+    PendingClose {
+        tabs: Vec<TabId>,
+    },
     FinishingWindow {
-        confirmed: Vec<TabId>,
+        tabs: Vec<TabId>,
         recordings: Vec<crate::output_recording::ClosingRecording>,
         failed: bool,
     },
@@ -366,6 +370,7 @@ pub(crate) struct InputState {
     pub(crate) command_editor_views: HashMap<TabId, CommandLineView>,
     pub(crate) tab_count: usize,
     pub(crate) tab_order: Vec<TabId>,
+    pub(crate) tab_focus_generation: u64,
     pub(crate) tab_drag: Option<TabDrag>,
     pub(crate) tab_drop_slot: Option<super::TabDropSlot>,
     pub(crate) cell_width: u32,
@@ -505,7 +510,7 @@ pub(crate) struct InputRuntime {
     pub(crate) endpoints: HashMap<TabId, InputEndpoint>,
     pub(crate) closing_tabs: HashSet<TabId>,
     pub(crate) active_tab: Option<TabId>,
-    pub(crate) pending_tab_changes: usize,
+    pub(crate) pending_tab_focus: Option<u64>,
     pub(crate) new_tab_input: Option<NewTabInput>,
     pub(crate) window_hidden: bool,
     pub(crate) window_focused: bool,
@@ -841,6 +846,7 @@ mod tests {
             command_editor_views: HashMap::new(),
             tab_count: 1,
             tab_order: vec![TabId(0)],
+            tab_focus_generation: 0,
             tab_drag: None,
             tab_drop_slot: None,
             cell_width: 10,
@@ -879,6 +885,7 @@ mod tests {
         state.preedit = Some(PreeditState {
             text: "abc".into(),
             cursor: None,
+            in_find: false,
         });
         assert_eq!(state.overlays().image_hover_pointer, None);
     }

@@ -193,12 +193,14 @@ pub(super) fn frame_layout(
     renderer: &Renderer,
     font_system: &FontSystem,
     tabs: &[TabBarEntry],
+    snap: &TermSnapshot,
 ) -> FrameLayout {
-    FrameLayout::new(
+    FrameLayout::for_snapshot(
         font_system,
         renderer.gutter_width_px(font_system.cell_width),
         !tabs.is_empty(),
         renderer.surface_config.height,
+        snap,
     )
 }
 
@@ -413,21 +415,6 @@ pub(super) fn build_render_geometry(
             }
             continue;
         }
-        if snap.search_active && row == snap.viewport_rows - 1 {
-            renderer.terminal_layer.cell_background_rects[row as usize].clear();
-            push_terminal_dirty_rect(
-                &mut geometry,
-                snap,
-                row,
-                layout,
-                renderer.surface_config.width,
-                renderer.surface_config.height,
-            );
-            if let Some(cache) = renderer.row_geometry_cache.get_mut(row as usize) {
-                *cache = None;
-            }
-            continue;
-        }
         let blink_attrs = row_blink_attrs(snap, snap_row);
         visible_blink_attrs |= blink_attrs;
         let blink_key = row_blink_key(blink_attrs, blink_off, rapid_blink_off);
@@ -524,25 +511,17 @@ pub(super) fn build_render_geometry(
     render_overlay(
         renderer,
         font_system,
-        renderer41::overlay::search_bar(snap, layout, renderer.surface_config.width as f32),
+        renderer41::overlay::terminal_overlay(
+            snap,
+            layout,
+            renderer.surface_config.width as f32,
+            preedit,
+        ),
         layout,
         &mut geometry.terminal_overlay_bg_vertices,
         &mut geometry.terminal_overlay_bg_indices,
         &mut geometry.terminal_overlay_fg,
     );
-    if let Some(preedit) = preedit
-        && !snap.search_active
-    {
-        render_overlay(
-            renderer,
-            font_system,
-            renderer41::overlay::preedit(snap, preedit, layout),
-            layout,
-            &mut geometry.terminal_overlay_bg_vertices,
-            &mut geometry.terminal_overlay_bg_indices,
-            &mut geometry.terminal_overlay_fg,
-        );
-    }
 
     let surface_size = (
         renderer.surface_config.width as f32,

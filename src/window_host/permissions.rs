@@ -106,7 +106,10 @@ pub(super) fn queue_permission_request(
         || host.modals.pending_download.is_some()
         || matches!(
             host.modals.recording_popup,
-            Some(super::RecordingPopupState::FinishingWindow { .. })
+            Some(
+                super::RecordingPopupState::PendingClose { .. }
+                    | super::RecordingPopupState::FinishingWindow { .. }
+            )
         )
         || matches!(
             host.modals.confirmation,
@@ -203,7 +206,10 @@ pub(crate) fn show_next_permission(host: &mut WindowHost) {
         && host.modals.pending_download.is_none()
         && !matches!(
             host.modals.recording_popup,
-            Some(super::RecordingPopupState::FinishingWindow { .. })
+            Some(
+                super::RecordingPopupState::PendingClose { .. }
+                    | super::RecordingPopupState::FinishingWindow { .. }
+            )
         )
         && !matches!(
             host.modals.confirmation,

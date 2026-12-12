@@ -100,6 +100,7 @@ pub struct Toast {
 pub struct PreeditState {
     pub text: String,
     pub cursor: Option<(usize, usize)>,
+    pub in_find: bool,
 }
 
 /// Text and selection for the command palette in display order.

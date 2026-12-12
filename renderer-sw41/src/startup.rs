@@ -393,11 +393,12 @@ impl StartupPresenter {
             self.drcs_glyphs = Some(snap.drcs_glyphs.clone());
         }
         let command_editor = visible_command_editor(command_editor, snap);
-        let mut layout = FrameLayout::new(
+        let mut layout = FrameLayout::for_snapshot(
             &self.font_system,
             gutter_w as u32,
             !tabs.is_empty(),
             size.height,
+            snap,
         );
         layout.block_y_offset = frame.block_y_offset_rows as f32 * layout.cell_h;
         frame
@@ -788,16 +789,16 @@ impl StartupPresenter {
             modal.acknowledge_if_readable(consent_geometry, Instant::now());
         }
 
-        if let Some(cursor) = frame.snap.cursor {
-            let area = renderer41::layout::cursor_cell_rect(&frame.snap, cursor, &layout);
-            if self.ime_cursor_area != Some(area) {
-                let (x, y, cell_w, cell_h) = area;
-                window.set_ime_cursor_area(
-                    winit::dpi::PhysicalPosition::new(x as f64, y as f64),
-                    winit::dpi::PhysicalSize::new(cell_w as f64, cell_h as f64),
-                );
-                self.ime_cursor_area = Some(area);
-            }
+        if let Some(area) =
+            renderer41::overlay::ime_anchor(&frame.snap, &layout, overlays.preedit.as_ref())
+            && self.ime_cursor_area != Some(area)
+        {
+            let (x, y, cell_w, cell_h) = area;
+            window.set_ime_cursor_area(
+                winit::dpi::PhysicalPosition::new(x as f64, y as f64),
+                winit::dpi::PhysicalSize::new(cell_w as f64, cell_h as f64),
+            );
+            self.ime_cursor_area = Some(area);
         }
 
         if self.first_frame {
@@ -2354,6 +2355,7 @@ mod tests {
             &renderer41::PreeditState {
                 text: "abc".into(),
                 cursor: None,
+                in_find: false,
             },
             &layout,
         );
@@ -2699,7 +2701,7 @@ mod tests {
                 active_idx: 0,
             });
             let overlay =
-                renderer41::overlay::search_bar(&snap, &layout, cols as f32 * layout.cell_w);
+                renderer41::overlay::search_bar(&snap, &layout, cols as f32 * layout.cell_w, None);
             assert_eq!(overlay.labels[0].cells.concat(), expected);
             assert_eq!(overlay.rects[1].rect.0, caret as f32 * layout.cell_w);
         }
@@ -2816,23 +2818,78 @@ mod tests {
     }
 
     #[test]
-    fn a_fractional_find_bar_does_not_overpaint_the_status_border() {
-        let mut pixels = [0; 50];
-        let status_border = 0x11_22_33;
-        pixels[33] = status_border;
-        let row_height = 33.5 / 2.0;
-        paint_card_spans(
+    fn find_paints_below_the_last_match_and_status_row() {
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        fonts.cell_width = 8;
+        fonts.cell_height = 16;
+        let (width, height) = (80, 50);
+        let mut snap = test_snapshot(10, 2, &[0, 1, 2]);
+        snap.total_rows = 3;
+        snap.status_line_row = Some(2);
+        snap.search_active = true;
+        snap.search = Some(terminal41::SearchSnapshot {
+            query: "z".into(),
+            pending: false,
+            active_idx: 0,
+            match_count: 1,
+        });
+        snap.cursor = None;
+        let last_row = Arc::make_mut(&mut snap.rows[1]);
+        last_row.cells[0] = "z".into();
+        last_row.matched[0] = true;
+        last_row.active_match[0] = true;
+        let layout = FrameLayout::for_snapshot(&fonts, 0, false, height as u32, &snap);
+        let mut pixels = vec![0; width * height];
+        let mut glyph_cache = GlyphCache::new();
+        paint_row_backgrounds(
             &mut pixels,
+            width,
+            height,
+            &snap,
+            &snap.rows[1],
             1,
-            50,
-            vec![CardPaint {
-                rect: (0.0, row_height, 1.0, row_height),
-                color: Srgb::new(21, 45, 67),
-                alpha: 255,
-            }],
+            snapshot_row_y(1, &snap, &layout),
+            layout.cell_w,
+            layout.cell_h,
+            0,
+            None,
+            false,
         );
-        assert_ne!(pixels[32], 0);
-        assert_eq!(pixels[33], status_border);
+        paint_status_line_chrome(
+            &mut fonts,
+            &mut glyph_cache,
+            &snap,
+            &mut pixels,
+            width,
+            height,
+            &layout,
+        );
+        let last_match = 20 * width;
+        let status_border = 36 * width;
+        let find_band = 42 * width + width - 1;
+        let match_pixel = pixels[last_match];
+        assert_ne!(match_pixel, 0);
+        let preedit = renderer41::PreeditState {
+            text: "あ".into(),
+            cursor: Some((0, 0)),
+            in_find: true,
+        };
+        overlays::OverlayPainter {
+            font_system: &mut fonts,
+            glyph_cache: &mut glyph_cache,
+            buffer: &mut pixels,
+            width,
+            height,
+        }
+        .paint_terminal(&snap, &layout, Some(&preedit));
+
+        assert_eq!(pixels[last_match], match_pixel);
+        assert_eq!(pixels[status_border], pack_rgb(snap.palette.status_line_fg));
+        assert_eq!(pixels[find_band], pack_rgb(Srgb::new(24, 24, 32)));
+        assert!(
+            pixels[49 * width + 7 * 8..49 * width + 9 * 8]
+                .contains(&pack_rgb(Srgb::new(180, 180, 220)))
+        );
     }
 
     #[test]
@@ -2971,6 +3028,7 @@ mod tests {
                 &renderer41::PreeditState {
                     text: "abc".into(),
                     cursor: None,
+                    in_find: false,
                 },
                 &layout,
             );

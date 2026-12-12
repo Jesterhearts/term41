@@ -144,15 +144,23 @@ pub(crate) fn handle_recording_popup_key(
             }
             _ => false,
         },
-        RecordingPopupState::FinishingWindow { .. } => match key {
+        RecordingPopupState::PendingClose { .. } => match key {
             Key::Named(NamedKey::Enter) => {
-                super::recording::abandon_recordings_and_close(host);
+                super::recording::confirm_recording_close(host);
                 true
             }
             Key::Named(NamedKey::Escape) => {
                 super::recording::cancel_recording_close(host);
                 true
             }
+            _ => false,
+        },
+        RecordingPopupState::FinishingWindow { .. } => match key {
+            Key::Named(NamedKey::Enter) => {
+                super::recording::abandon_recordings_and_close(host);
+                true
+            }
+            Key::Named(NamedKey::Escape) => true,
             _ => false,
         },
     }
@@ -3686,7 +3694,7 @@ mod tests {
         else {
             panic!("expected a window launch")
         };
-        let RenderEvent::SpawnNewTab(tab_launch) = actions.recv_timeout(timeout).unwrap() else {
+        let RenderEvent::SpawnNewTab(tab_launch, _) = actions.recv_timeout(timeout).unwrap() else {
             panic!("expected a tab launch")
         };
         let window_dir = window_dir.prepare().unwrap();
@@ -3722,7 +3730,7 @@ mod tests {
         else {
             panic!("expected a window launch in the session home");
         };
-        let RenderEvent::SpawnNewTab(tab_launch) = actions.recv_timeout(timeout).unwrap() else {
+        let RenderEvent::SpawnNewTab(tab_launch, _) = actions.recv_timeout(timeout).unwrap() else {
             panic!("expected a tab launch in the session home");
         };
         let window_dir = window_dir.prepare().unwrap();
@@ -3994,7 +4002,7 @@ mod tests {
         assert!(host.input.active_tab.is_none());
         host.handle_message(WindowMessage::SetActiveInputTab {
             tab_id: Some(TabId(1)),
-            requested: false,
+            focus_request: None,
         })
         .unwrap();
         press(&mut host, false);
@@ -4012,7 +4020,7 @@ mod tests {
         );
         host.handle_message(WindowMessage::SetActiveInputTab {
             tab_id: Some(TabId(2)),
-            requested: false,
+            focus_request: None,
         })
         .unwrap();
         host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
@@ -4102,7 +4110,7 @@ mod tests {
         for (repeat, expected) in [(false, tabs[1]), (true, tabs[2]), (true, tabs[0])] {
             press(&mut host, repeat);
             assert!(
-                matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id)) if id == expected)
+                matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id, _)) if id == expected)
             );
             host.input.active_tab = Some(expected);
         }
@@ -4555,7 +4563,7 @@ mod tests {
                 None,
             );
         }
-        assert!(matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id)) if id == other));
+        assert!(matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id, _)) if id == other));
         assert_eq!(host.input.active_tab, Some(other));
         host.input.endpoints[&other]
             .terminal
@@ -4594,7 +4602,7 @@ mod tests {
         );
         assert!(matches!(
             actions.try_recv(),
-            Ok(RenderEvent::SpawnNewTab(_))
+            Ok(RenderEvent::SpawnNewTab(..))
         ));
         assert!(actions.try_recv().is_err());
         assert!(

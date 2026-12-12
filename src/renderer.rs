@@ -34,8 +34,6 @@ pub(crate) use renderer41::TabContextMenu;
 pub(crate) use renderer41::TabInfo;
 pub(crate) use renderer41::compute_gutter_width;
 pub(crate) use renderer41::gutter_popup_origin;
-#[cfg(feature = "hardware-accelerated")]
-use renderer41::ime_cursor_rect;
 pub(crate) use renderer41::permission_modal_button_at;
 use terminal41::settings;
 use winit::event_loop::OwnedDisplayHandle;
@@ -111,8 +109,8 @@ pub(crate) enum RenderEvent {
         height: u32,
     },
     Action(Action),
-    SpawnNewTab(session::SessionLaunch),
-    SetActiveTab(TabId),
+    SpawnNewTab(session::SessionLaunch, u64),
+    SetActiveTab(TabId, u64),
     ReorderTab {
         tab_id: TabId,
         to_idx: usize,
@@ -196,7 +194,7 @@ pub struct RenderHost {
     ime_cursor_area: Option<(f32, f32, f32, f32)>,
 
     wallpaper_paste: Option<WallpaperPasteWorker>,
-    queued_tab_launches: VecDeque<session::SessionLaunch>,
+    queued_tab_launches: VecDeque<(session::SessionLaunch, u64)>,
     tab_launch: Option<PendingTabLaunch>,
     input_state: Arc<Mutex<InputState>>,
 
@@ -221,6 +219,7 @@ impl Drop for TabLaunchWorker {
 }
 
 struct PendingTabLaunch {
+    focus_request: u64,
     canceled: Arc<AtomicBool>,
     result: mpsc::Receiver<std::io::Result<session::Session>>,
 }
@@ -439,7 +438,6 @@ impl RenderHost {
             }
             self.renderer.as_mut().unwrap().advance_background_frame();
             self.render_frame();
-            self.update_ime_cursor_area();
 
             frames += 1;
             if frames.is_multiple_of(100) {
@@ -757,20 +755,24 @@ impl RenderHost {
             RenderEvent::Action(action) => {
                 self.run_action(*action);
             }
-            RenderEvent::SpawnNewTab(launch) => {
+            RenderEvent::SpawnNewTab(launch, focus_request) => {
                 if self.queued_tab_launches.len() < 128 {
-                    self.queued_tab_launches.push_back(launch.clone());
+                    self.queued_tab_launches
+                        .push_back((launch.clone(), *focus_request));
                 } else {
-                    self.report_tab_launch_failure(std::io::Error::other("too many pending tabs"));
+                    self.report_tab_launch_failure(
+                        *focus_request,
+                        std::io::Error::other("too many pending tabs"),
+                    );
                 }
             }
-            RenderEvent::SetActiveTab(tab_id) => {
+            RenderEvent::SetActiveTab(tab_id, focus_request) => {
                 if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
                     self.activate_tab_idx(idx);
                 }
                 self.proxy.send_event(WindowMessage::SetActiveInputTab {
                     tab_id: self.active_tab().map(|tab| tab.id),
-                    requested: true,
+                    focus_request: Some(*focus_request),
                 });
             }
             RenderEvent::ReorderTab { tab_id, to_idx } => {
@@ -805,10 +807,21 @@ impl RenderHost {
                 self.waiting_for_recordings = false;
                 self.close_selected_tabs(*keep, closing);
             }
-            RenderEvent::CloseWindowConfirmed(tabs) => self.request_close_window(Some(tabs), false),
+            RenderEvent::CloseWindowConfirmed(tabs) => self.request_close_window(Some(tabs)),
             RenderEvent::CloseWindowAfterRecordings(tabs) => {
                 self.waiting_for_recordings = false;
-                self.request_close_window(Some(tabs), true)
+                let has_later_tabs = self.tabs.iter().any(|tab| !tabs.contains(&tab.id));
+                for idx in (0..self.tabs.len()).rev() {
+                    let id = self.tabs[idx].id;
+                    if tabs.contains(&id) && !self.has_uncommitted_attachment(id) {
+                        self.take_tab(idx, true);
+                    }
+                }
+                if has_later_tabs {
+                    self.sync_after_tabs_removed(0);
+                } else {
+                    self.should_exit = true;
+                }
             }
             RenderEvent::CloseTabAfterRecordings(id) => {
                 self.waiting_for_recordings = false;
@@ -824,7 +837,7 @@ impl RenderHost {
             RenderEvent::CloseTab(tab_id) => {
                 if self.tabs.iter().any(|tab| tab.id == *tab_id) {
                     if self.tabs.len() == 1 && !self.waiting_for_recordings {
-                        self.request_close_window(None, false);
+                        self.request_close_window(None);
                     } else {
                         self.request_tab_recording_close(TabRecordingClose::Tab(*tab_id));
                     }
@@ -838,40 +851,13 @@ impl RenderHost {
         }
     }
 
-    /// Tell winit where the IME should anchor its candidate popup: the
-    /// pixel rect of the terminal's current cursor cell. Skipped when the
-    /// cursor is scrolled off-screen or hidden, and deduplicated against
-    /// the last value so we don't queue a request every frame.
     #[cfg(feature = "hardware-accelerated")]
-    fn update_ime_cursor_area(&mut self) {
-        let Some(window) = self.window.clone() else {
+    fn update_ime_cursor_area(
+        &mut self,
+        new_area: Option<(f32, f32, f32, f32)>,
+    ) {
+        let (Some(window), Some(new_area)) = (self.window.as_ref(), new_area) else {
             return;
-        };
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
-        let gutter_px = if self.config.gutter {
-            compute_gutter_width(self.font_system.cell_width)
-        } else {
-            0
-        };
-        let new_area = {
-            let presented = tab.route.presented.lock();
-            let Some(scene) = presented.as_ref() else {
-                return;
-            };
-            let snap = &scene.snapshot;
-            let Some(cursor) = snap.cursor else {
-                return;
-            };
-            ime_cursor_rect(
-                &self.font_system,
-                gutter_px,
-                true,
-                self.window_size.1,
-                cursor,
-                snap,
-            )
         };
         if self.ime_cursor_area == Some(new_area) {
             return;
@@ -901,7 +887,7 @@ impl RenderHost {
         }
 
         match action {
-            Action::CloseWindow => self.request_close_window(None, false),
+            Action::CloseWindow => self.request_close_window(None),
             Action::PasteAsBackground => {
                 self.handle_paste_as_background();
             }
@@ -1145,28 +1131,31 @@ impl RenderHost {
                     Err(std::io::Error::other("tab setup worker stopped"))
                 }
             };
+            let focus_request = pending.focus_request;
             self.tab_launch.take();
             match result {
-                Ok(session) => self.install_new_tab(session),
-                Err(error) => self.report_tab_launch_failure(error),
+                Ok(session) => self.install_new_tab(session, focus_request),
+                Err(error) => self.report_tab_launch_failure(focus_request, error),
             }
         }
-        while let Some(launch) = self.queued_tab_launches.pop_front() {
-            match self.start_tab_launch(launch) {
+        while let Some((launch, focus_request)) = self.queued_tab_launches.pop_front() {
+            match self.start_tab_launch(launch, focus_request) {
                 Ok(pending) => {
                     self.tab_launch = Some(pending);
                     break;
                 }
-                Err(error) => self.report_tab_launch_failure(error),
+                Err(error) => self.report_tab_launch_failure(focus_request, error),
             }
         }
     }
 
     fn report_tab_launch_failure(
         &self,
+        focus_request: u64,
         error: std::io::Error,
     ) {
         self.proxy.send_event(WindowMessage::NewInputTabFailed {
+            focus_request,
             tab_id: self.active_tab().map(|tab| tab.id),
             error,
         });
@@ -1175,6 +1164,7 @@ impl RenderHost {
     fn start_tab_launch(
         &self,
         launch: session::SessionLaunch,
+        focus_request: u64,
     ) -> std::io::Result<PendingTabLaunch> {
         let id = session::next_tab_id();
         let (cols, rows) = self
@@ -1232,24 +1222,41 @@ impl RenderHost {
                     crate::unpark_thread_if_started(&wake);
                 }
             })?;
-        Ok(PendingTabLaunch { canceled, result })
+        Ok(PendingTabLaunch {
+            focus_request,
+            canceled,
+            result,
+        })
     }
 
     fn install_new_tab(
         &mut self,
         session: session::Session,
+        focus_request: u64,
     ) {
         let id = session.tab.id;
         let latest = config();
         grid::apply_tab_settings(&session.tab, settings::RuntimeSettings::from(&latest));
         update_terminal_cell_dimensions(&session.tab, &self.font_system);
         self.tabs.push(session.tab);
-        self.active_tab_id = id;
-        self.recalculate_grid_size();
+        let foreground = {
+            let state = self.input_state.lock();
+            let foreground = state.tab_focus_generation == focus_request;
+            if foreground {
+                self.active_tab_id = id;
+            }
+            foreground
+        };
+        if foreground {
+            self.recalculate_grid_size();
+        } else {
+            self.sync_input_state();
+        }
 
         // The window thread installs the input endpoint and sets visibility
         // before the child can query its new terminal.
         self.proxy.send_event(WindowMessage::OpenInputTab {
+            focus_request,
             tab_id: id,
             endpoint: Box::new(session.endpoint),
             start_terminal: session.start_terminal,
@@ -1274,7 +1281,7 @@ impl RenderHost {
                 return;
             }
             if self.tabs.len() == 1 {
-                self.request_close_window(None, false);
+                self.request_close_window(None);
                 return;
             }
             self.take_tab(idx, true);
@@ -1586,7 +1593,7 @@ impl RenderHost {
         let blink_sampled_at = frozen_scene
             .as_ref()
             .map_or_else(Instant::now, |scene| scene.blink_sampled_at);
-        renderer.render(
+        let ime_anchor = renderer.render(
             acquired,
             &mut self.font_system,
             active_tab_id,
@@ -1622,6 +1629,7 @@ impl RenderHost {
                 blink_sampled_at,
             });
         }
+        self.update_ime_cursor_area(ime_anchor);
     }
 
     fn update_script_status(
@@ -1812,7 +1820,7 @@ impl RenderHost {
     fn sync_active_input_tab(&self) {
         self.proxy.send_event(WindowMessage::SetActiveInputTab {
             tab_id: self.active_tab().map(|tab| tab.id),
-            requested: false,
+            focus_request: None,
         });
     }
 
@@ -1889,7 +1897,6 @@ impl RenderHost {
     fn request_close_window(
         &mut self,
         confirmed: Option<&[TabId]>,
-        recordings_finished: bool,
     ) {
         if self.waiting_for_recordings {
             return;
@@ -1905,21 +1912,11 @@ impl RenderHost {
                 .send_event(WindowMessage::ShowCloseWindowConfirmation(live_tabs));
             return;
         }
-        if !recordings_finished {
-            self.waiting_for_recordings = true;
-            self.proxy
-                .send_event(WindowMessage::FinalizeRecordingsBeforeClose {
-                    confirmed: live_tabs,
-                    tabs: self.tabs.iter().map(|tab| tab.id).collect(),
-                });
-            return;
-        }
-        for idx in (0..self.tabs.len()).rev() {
-            if !self.has_uncommitted_attachment(self.tabs[idx].id) {
-                self.take_tab(idx, true);
-            }
-        }
-        self.should_exit = true;
+        self.waiting_for_recordings = true;
+        self.proxy
+            .send_event(WindowMessage::FinalizeRecordingsBeforeClose {
+                tabs: self.tabs.iter().map(|tab| tab.id).collect(),
+            });
     }
 
     fn has_uncommitted_attachment(
@@ -2118,6 +2115,150 @@ fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn a_slow_new_tab_does_not_override_a_newer_tab_selection() {
+    use std::time::Duration;
+
+    use terminal41::test_support::TestTerm;
+    use winit::event::Ime;
+    use winit::event::WindowEvent;
+
+    use crate::app::AppEvent;
+    use crate::window_host::headless_host;
+    use crate::window_host::read_pty_until;
+    use crate::window_host::test_pty;
+
+    for selection_reaches_renderer_first in [true, false] {
+        let (mut window, messages) = headless_host();
+        let (send, actions) = mpsc::channel();
+        window.render.event_tx = send;
+        let [original, selected, opened] = [TabId(1), TabId(2), TabId(3)];
+        let mut renderer = RenderHost::new(
+            actions,
+            mpsc::channel().1,
+            Default::default(),
+            window.render.event_proxy.clone(),
+            FontSystem::new(None, 16.0, 1),
+            Config::default(),
+            window.render.input_state.clone(),
+            Default::default(),
+            original,
+            None,
+        );
+        let deliver_messages = |window: &mut crate::window_host::WindowHost| {
+            for message in messages.try_iter() {
+                if let AppEvent::Window(_, message) = message {
+                    window.handle_message(message).unwrap();
+                }
+            }
+        };
+        let timeout = Duration::from_secs(5);
+        let make_session = |id| {
+            let (endpoint, pty, mut reader) = test_pty(
+                id,
+                TestTerm::new_80x24().inner,
+                "stty raw -echo; printf ready; exec cat",
+            );
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            let tab = Tab {
+                id,
+                terminal: endpoint.terminal.clone(),
+                #[cfg(feature = "hardware-accelerated")]
+                snapshot_output: endpoint.snapshot_output.clone(),
+                route: endpoint.route.clone(),
+                pty,
+                window_sync_epoch: 0,
+                terminal_thread: Arc::new(terminal41::TerminalThread::new()),
+            };
+            (tab, endpoint, reader)
+        };
+        let (original_tab, original_endpoint, _original_reader) = make_session(original);
+        let (selected_tab, selected_endpoint, mut selected_reader) = make_session(selected);
+        window.input.endpoints.insert(original, original_endpoint);
+        window.input.endpoints.insert(selected, selected_endpoint);
+        renderer.accept_startup_tabs(vec![original_tab, selected_tab]);
+        deliver_messages(&mut window);
+        assert_eq!(window.input.active_tab, Some(original));
+
+        assert!(crate::window_host::input::run_local_action(
+            &mut window,
+            Action::NewTab,
+            original
+        ));
+        window.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
+        let event = renderer.event_rx.try_recv().unwrap();
+        renderer.handle_render_event(&event);
+        let (_, focus_request) = renderer.queued_tab_launches.pop_front().unwrap();
+        let (finish, result) = mpsc::channel();
+        renderer.tab_launch = Some(PendingTabLaunch {
+            focus_request,
+            canceled: Default::default(),
+            result,
+        });
+
+        assert!(crate::window_host::input::run_local_action(
+            &mut window,
+            Action::NextTab,
+            original
+        ));
+        assert_eq!(window.input.active_tab, Some(selected));
+        if selection_reaches_renderer_first {
+            renderer.drain_render_events();
+            deliver_messages(&mut window);
+        }
+
+        let (tab, endpoint, mut opened_reader) = make_session(opened);
+        let (started, start) = mpsc::channel();
+        finish
+            .send(Ok(session::Session {
+                tab,
+                endpoint,
+                start_terminal: Box::new(move || {
+                    started.send(()).unwrap();
+                    Ok(())
+                }),
+            }))
+            .unwrap();
+        renderer.advance_tab_launches();
+        assert_eq!(
+            renderer.active_tab_id,
+            if selection_reaches_renderer_first {
+                selected
+            } else {
+                original
+            }
+        );
+        deliver_messages(&mut window);
+        assert_eq!(window.input.active_tab, Some(selected));
+        start.try_recv().unwrap();
+
+        renderer.drain_render_events();
+        deliver_messages(&mut window);
+        assert_eq!(renderer.active_tab_id, selected);
+        assert_eq!(window.input.active_tab, Some(selected));
+        assert!(window.input.pending_tab_focus.is_none());
+        assert_eq!(
+            window.render.input_state.lock().tab_order,
+            [original, selected, opened]
+        );
+        window.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
+        window
+            .input
+            .endpoints
+            .get_mut(&opened)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(read_pty_until(&mut opened_reader, b"|", timeout), b"|");
+        assert_eq!(
+            read_pty_until(&mut selected_reader, b"fresh", timeout),
+            b"fresh"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn new_tabs_install_hooks_after_enabling_the_command_editor_at_runtime() {
     let (mut window, events) = crate::window_host::headless_host();
     let id = TabId(1);
@@ -2145,25 +2286,30 @@ fn new_tabs_install_hooks_after_enabling_the_command_editor_at_runtime() {
     crate::window_host::input::run_local_action(&mut window, Action::ToggleCommandEditor, id);
     let home = tempfile::tempdir().unwrap();
     let pending = renderer
-        .start_tab_launch(session::SessionLaunch {
-            environment: Some(
-                vec![
-                    ("SHELL".into(), "/bin/bash".into()),
-                    ("HOME".into(), home.path().as_os_str().to_owned()),
-                    ("PATH".into(), "/usr/bin:/bin".into()),
-                ]
-                .into(),
-            ),
-            umask: Some(0o077),
-            ..Default::default()
-        })
+        .start_tab_launch(
+            session::SessionLaunch {
+                environment: Some(
+                    vec![
+                        ("SHELL".into(), "/bin/bash".into()),
+                        ("HOME".into(), home.path().as_os_str().to_owned()),
+                        ("PATH".into(), "/usr/bin:/bin".into()),
+                    ]
+                    .into(),
+                ),
+                umask: Some(0o077),
+                ..Default::default()
+            },
+            0,
+        )
         .unwrap();
     let session = pending
         .result
         .recv_timeout(std::time::Duration::from_secs(5))
         .unwrap()
         .unwrap();
-    renderer.install_new_tab(session);
+    let id = session.tab.id;
+    renderer.install_new_tab(session, pending.focus_request);
+    assert_eq!(renderer.active_tab_id, id);
     let endpoint = events
         .try_iter()
         .find_map(|event| match event {
@@ -2246,12 +2392,68 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
         endpoints.push(endpoint);
     }
 
-    renderer.request_close_window(None, false);
+    renderer.request_close_window(None);
     let message = messages.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(
         matches!(message, AppEvent::Window(_, WindowMessage::ShowCloseWindowConfirmation(tabs)) if tabs == ids)
     );
     drop(endpoints);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab() {
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+    use crate::window_host::headless_host;
+    use crate::window_host::test_pty;
+
+    let (window, messages) = headless_host();
+    let [closing, later] = [TabId(1), TabId(2)];
+    let mut renderer = RenderHost::new(
+        mpsc::channel().1,
+        mpsc::channel().1,
+        Default::default(),
+        window.render.event_proxy.clone(),
+        FontSystem::new(None, 16.0, 1),
+        Config::default(),
+        window.render.input_state.clone(),
+        Default::default(),
+        closing,
+        None,
+    );
+    for id in [closing, later] {
+        let (endpoint, pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+        renderer.tabs.push(Tab {
+            id,
+            terminal: endpoint.terminal,
+            #[cfg(feature = "hardware-accelerated")]
+            snapshot_output: endpoint.snapshot_output,
+            route: endpoint.route,
+            pty,
+            window_sync_epoch: 0,
+            terminal_thread: Arc::new(terminal41::TerminalThread::new()),
+        });
+        if id == closing {
+            renderer.request_close_window(None);
+            assert!(matches!(
+                messages.try_recv(),
+                Ok(AppEvent::Window(_, WindowMessage::FinalizeRecordingsBeforeClose { tabs }))
+                    if tabs == [closing]
+            ));
+        }
+    }
+    renderer.handle_render_event(&RenderEvent::CloseWindowAfterRecordings(vec![closing]));
+    assert!(!renderer.should_exit);
+    assert!(!renderer.waiting_for_recordings);
+    assert_eq!(renderer.tabs.len(), 1);
+    assert_eq!(renderer.tabs[0].id, later);
+    assert_eq!(renderer.active_tab_id, later);
+    assert!(messages.try_iter().all(|message| !matches!(
+        message,
+        AppEvent::Window(_, WindowMessage::ShowCloseWindowConfirmation(_))
+    )));
 }
 
 #[cfg(all(test, unix))]
@@ -2421,6 +2623,9 @@ fn check_last_tab_recording_close(child_exited: bool) {
         }
     }
     assert!(window.modals.recording_popup.is_some());
+    if !child_exited {
+        crate::window_host::confirm_recording_close(&mut window);
+    }
     assert!(matches!(
         completed.recv_timeout(Duration::from_millis(2100)),
         Err(mpsc::RecvTimeoutError::Timeout)

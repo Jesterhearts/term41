@@ -320,7 +320,7 @@ impl AppHost {
             }
         }
         let host = self.windows.get_mut(&target.id).unwrap();
-        if host.input.pending_tab_changes == 0
+        if host.input.pending_tab_focus.is_none()
             && (source != target || pending.restore.is_some_and(|restore| restore.was_active))
         {
             activate_input_tab(host, Some(id));

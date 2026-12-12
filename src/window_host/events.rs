@@ -371,15 +371,14 @@ impl WindowHost {
                 }
             }
             WindowMessage::OpenInputTab {
+                focus_request,
                 tab_id,
                 endpoint,
                 start_terminal,
             } => {
                 self.input.endpoints.insert(tab_id, *endpoint);
-                let composing_for_new_tab = self.input.new_tab_input.is_some()
-                    && self.keyboard.ime_owner == Some(ImeOwner::PendingTab);
-                let input = self.finish_tab_change(Some(tab_id));
-                if composing_for_new_tab {
+                let input = self.finish_tab_focus(focus_request, Some(tab_id));
+                if input.is_some() && self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
                     self.keyboard.ime_owner = Some(super::input::active_ime_owner(self));
                 }
                 sync_tab_visibility(&self.input, tab_id);
@@ -444,25 +443,30 @@ impl WindowHost {
             } => {
                 super::finish_path_completion(self, tab_id, generation, result);
             }
-            WindowMessage::SetActiveInputTab { tab_id, requested } => {
-                if requested {
-                    let already_active = self.input.active_tab == tab_id;
-                    self.finish_tab_change(tab_id);
-                    if already_active
-                        && self.input.pending_tab_changes == 0
-                        && let Some(id) = tab_id
-                    {
+            WindowMessage::SetActiveInputTab {
+                tab_id,
+                focus_request,
+            } => {
+                if let Some(focus_request) = focus_request {
+                    let should_fit = self.input.pending_tab_focus == Some(focus_request)
+                        && self.input.active_tab == tab_id;
+                    self.finish_tab_focus(focus_request, tab_id);
+                    if should_fit && let Some(id) = tab_id {
                         request_window_size_for_tab(self, id);
                     }
-                } else if self.input.pending_tab_changes == 0 {
+                } else if self.input.pending_tab_focus.is_none() {
                     activate_input_tab(self, tab_id);
                 }
             }
-            WindowMessage::NewInputTabFailed { tab_id, error } => {
-                if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
+            WindowMessage::NewInputTabFailed {
+                focus_request,
+                tab_id,
+                error,
+            } => {
+                let input = self.finish_tab_focus(focus_request, tab_id);
+                if input.is_some() && self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
                     self.keyboard.ime_owner = Some(ImeOwner::Canceled);
                 }
-                let input = self.finish_tab_change(tab_id);
                 show_tab_open_error(self, "Could not open tab", error, input);
             }
             WindowMessage::ShowToast(message) => {
@@ -474,8 +478,8 @@ impl WindowHost {
             WindowMessage::ShowCloseWindowConfirmation(tabs) => {
                 super::open_close_window_confirmation(self, tabs);
             }
-            WindowMessage::FinalizeRecordingsBeforeClose { confirmed, tabs } => {
-                super::recording::finalize_recordings_before_close(self, confirmed, tabs);
+            WindowMessage::FinalizeRecordingsBeforeClose { tabs } => {
+                super::recording::finalize_recordings_before_close(self, tabs);
             }
             WindowMessage::FinalizeTabRecordings(close) => {
                 super::recording::finalize_tab_recordings(self, close);
@@ -484,14 +488,22 @@ impl WindowHost {
         Ok(())
     }
 
-    fn finish_tab_change(
+    fn begin_tab_focus(&mut self) -> u64 {
+        let mut state = self.render.input_state.lock();
+        state.tab_focus_generation += 1;
+        self.input.pending_tab_focus = Some(state.tab_focus_generation);
+        state.tab_focus_generation
+    }
+
+    fn finish_tab_focus(
         &mut self,
+        focus_request: u64,
         tab_id: Option<TabId>,
     ) -> Option<super::NewTabInput> {
-        self.input.pending_tab_changes -= 1;
-        if self.input.pending_tab_changes != 0 {
+        if self.input.pending_tab_focus != Some(focus_request) {
             return None;
         }
+        self.input.pending_tab_focus = None;
         let input = self.input.new_tab_input.take();
         activate_input_tab(self, tab_id);
         input
@@ -882,7 +894,14 @@ impl WindowHost {
                     let preedit = (!text.is_empty()
                         && matches!(recipient, ImeOwner::Tab(..))
                         && self.keyboard.ime_owner == Some(recipient))
-                    .then_some(PreeditState { text, cursor });
+                    .then_some(PreeditState {
+                        text,
+                        cursor,
+                        in_find: matches!(
+                            recipient,
+                            ImeOwner::Tab(_, super::LocalKeyOwner::Find(_))
+                        ),
+                    });
                     update_preedit(self, preedit);
                     return;
                 }
@@ -1007,9 +1026,10 @@ pub(crate) fn select_input_tab(
     if !host.input.endpoints.contains_key(&tab_id) || host.input.closing_tabs.contains(&tab_id) {
         return;
     }
-    if host.input.active_tab == Some(tab_id) && host.input.pending_tab_changes == 0 {
+    if host.input.active_tab == Some(tab_id) && host.input.pending_tab_focus.is_none() {
         return;
     }
+    let focus_request = host.begin_tab_focus();
     if host
         .input
         .new_tab_input
@@ -1022,11 +1042,13 @@ pub(crate) fn select_input_tab(
     if host.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
         host.keyboard.ime_owner = Some(ImeOwner::Canceled);
     }
-    host.input.pending_tab_changes += 1;
     // Route keys now, but fit the window only after the renderer reconciles
     // the selected tab's grid with any intervening resize.
     set_input_tab(host, Some(tab_id));
-    send(&mut host.render, RenderEvent::SetActiveTab(tab_id));
+    send(
+        &mut host.render,
+        RenderEvent::SetActiveTab(tab_id, focus_request),
+    );
 }
 
 pub(crate) fn request_close_tab(
@@ -1135,9 +1157,12 @@ pub(crate) fn queue_input_tab(
             launch: launch.clone(),
             ..Default::default()
         });
-        host.input.pending_tab_changes += 1;
+        let focus_request = host.begin_tab_focus();
         activate_input_tab(host, None);
-        send(&mut host.render, RenderEvent::SpawnNewTab(launch));
+        send(
+            &mut host.render,
+            RenderEvent::SpawnNewTab(launch, focus_request),
+        );
     }
 }
 

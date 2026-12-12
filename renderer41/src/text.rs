@@ -134,6 +134,19 @@ fn glyph_axis(
     Some((start..end, sample(start)..sample(end)))
 }
 
+pub fn overlay_glyph_y(
+    offset: f32,
+    texture: Range<f32>,
+    band: (f32, f32),
+    font_cell_h: f32,
+) -> Option<(Range<f32>, Range<f32>)> {
+    let scale = ((band.1 - band.0) / font_cell_h.max(1.0)).min(1.0);
+    if scale <= 0.0 {
+        return None;
+    }
+    glyph_axis(band.0 + offset * scale, scale, texture, band.0..band.1)
+}
+
 pub fn glyph_y(
     row_top: f32,
     cell_h: f32,
@@ -168,6 +181,13 @@ pub fn terminal_glyph_y(
     } else {
         glyph_y(row_top, cell_h, layout, offset, texture)
     }
+}
+
+#[test]
+fn find_text_fits_inside_its_band_without_covering_the_row_above() {
+    let (position, texture) = overlay_glyph_y(-2.0, 0.0..18.0, (27.0, 37.0), 20.0).unwrap();
+    assert_eq!(position, 27.0..35.0);
+    assert_eq!(texture, 2.0..18.0);
 }
 
 #[test]

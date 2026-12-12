@@ -18,6 +18,19 @@ pub fn fitted_cell_pitch(
     }
 }
 
+pub fn terminal_cell_pitch(
+    available: u32,
+    nominal: u32,
+    total_rows: u32,
+    find_open: bool,
+) -> f32 {
+    if find_open {
+        available.max(1) as f32 / total_rows.saturating_add(1) as f32
+    } else {
+        fitted_cell_pitch(available, nominal)
+    }
+}
+
 pub fn compute_gutter_width(cell_width: u32) -> u32 {
     (cell_width / 3).max(12)
 }
@@ -117,9 +130,7 @@ impl FrameLayout {
         width: f32,
         height: f32,
     ) -> ClipRect {
-        let rows = snap
-            .viewport_rows
-            .saturating_sub(u32::from(snap.search_active));
+        let rows = snap.viewport_rows;
         let top = if sticky_prompt_row_at_top(0, snap) {
             self.tab_bar_h + self.cell_h
         } else {
@@ -177,6 +188,23 @@ impl FrameLayout {
         )
     }
 
+    pub fn for_snapshot(
+        fonts: &font41::FontSystem,
+        gutter: u32,
+        tab_bar_visible: bool,
+        window_height: u32,
+        snap: &TermSnapshot,
+    ) -> Self {
+        let mut layout = Self::new(fonts, gutter, tab_bar_visible, window_height);
+        layout.cell_h = terminal_cell_pitch(
+            window_height.saturating_sub(layout.tab_bar_h as u32),
+            fonts.cell_height,
+            snap.total_rows,
+            snap.search_active,
+        );
+        layout
+    }
+
     pub fn new(
         fonts: &font41::FontSystem,
         gutter: u32,
@@ -208,7 +236,7 @@ pub fn ime_cursor_rect(
     cursor: (u32, u32),
     snap: &TermSnapshot,
 ) -> (f32, f32, f32, f32) {
-    let mut layout = FrameLayout::new(fonts, gutter, tab_bar_visible, window_height);
+    let mut layout = FrameLayout::for_snapshot(fonts, gutter, tab_bar_visible, window_height, snap);
     apply_terminal_layout_offsets(&mut layout, snap);
     cursor_cell_rect(snap, cursor, &layout)
 }

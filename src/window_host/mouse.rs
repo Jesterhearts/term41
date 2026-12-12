@@ -870,7 +870,7 @@ fn search_bar_tab_at_pointer(host: &WindowHost) -> Option<TabId> {
         if !terminal41::selection::search_active(&terminal.search) {
             return None;
         }
-        terminal.viewport().rows
+        terminal41::view::total_rows(terminal.active(), terminal.viewport())
     };
     let (_, cell_h, _, tab_count) = layout_snapshot(&host.render);
     let tab_bar = if tab_count > 0 {
@@ -879,7 +879,7 @@ fn search_bar_tab_at_pointer(host: &WindowHost) -> Option<TabId> {
         0
     };
     let available_h = host.metrics.window_size.1.saturating_sub(tab_bar);
-    let pitch = renderer41::layout::fitted_cell_pitch(available_h, cell_h);
+    let pitch = renderer41::layout::terminal_cell_pitch(available_h, cell_h, rows, true);
     let bounds = renderer41::overlay::search_bar_y(rows, pitch, tab_bar as f32);
     ((0.0..f64::from(host.metrics.window_size.0)).contains(&host.mouse.pos.0)
         && (f64::from(bounds.start)..f64::from(bounds.end)).contains(&host.mouse.pos.1))
@@ -1744,7 +1744,20 @@ pub(crate) fn mouse_report_position_at(
         cols,
         rows,
         0,
-        host.metrics.window_size.1,
+        terminal_cell_pitch(&terminal, cell_h, host.metrics.window_size.1),
+    )
+}
+
+pub(crate) fn terminal_cell_pitch(
+    terminal: &terminal41::Terminal,
+    cell_h: u32,
+    window_height: u32,
+) -> f32 {
+    renderer41::layout::terminal_cell_pitch(
+        window_height.saturating_sub(renderer41::layout::tab_bar_height(cell_h)),
+        cell_h,
+        terminal41::view::total_rows(terminal.active(), terminal.viewport()),
+        terminal41::selection::search_active(&terminal.search),
     )
 }
 
@@ -1756,9 +1769,9 @@ pub(crate) fn app_mouse_report_position_at(
     let (cell_w, cell_h, gutter_w, _) = layout_snapshot(&host.render);
     let tab_bar = renderer41::layout::tab_bar_height(cell_h);
     let available_h = host.metrics.window_size.1.saturating_sub(tab_bar);
-    let pitch = renderer41::layout::fitted_cell_pitch(available_h, cell_h);
     let target = active_input_target(&mut host.input)?;
     let terminal = target.terminal.lock();
+    let pitch = terminal_cell_pitch(&terminal, cell_h, host.metrics.window_size.1);
     let viewport = terminal.viewport();
     if !(f64::from(gutter_w)
         ..f64::from(gutter_w.saturating_add(cell_w.saturating_mul(viewport.cols))))
@@ -1779,7 +1792,7 @@ pub(crate) fn app_mouse_report_position_at(
         viewport.cols,
         viewport.rows,
         0,
-        host.metrics.window_size.1,
+        pitch,
     );
     let report_pos = app_mouse_report_position_for_terminal(&terminal, pos, cell_h)?;
     if sticky_prompt_at_pointer(target, &terminal, pos.row).is_some() {

@@ -829,7 +829,7 @@ impl AppHost {
                 app_started: self.start_time,
             },
             input: InputRuntime {
-                pending_tab_changes: 0,
+                pending_tab_focus: None,
                 new_tab_input: active_tab
                     .is_none()
                     .then(|| crate::window_host::NewTabInput {
