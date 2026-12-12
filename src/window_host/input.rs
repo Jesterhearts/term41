@@ -2572,6 +2572,17 @@ fn legacy_encode_key(
             }
         }
         Key::Named(named) => {
+            if cfg!(target_os = "linux")
+                && *named == NamedKey::Space
+                && !modifiers.intersects(
+                    ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER,
+                )
+                && let Some(composed) = text.filter(|text| {
+                    !text.is_empty() && *text != " " && !text.chars().any(char::is_control)
+                })
+            {
+                return Some(composed.as_bytes().to_vec());
+            }
             let mut bytes =
                 legacy_encode_named(*named, modifiers, app_cursor_keys, c1_mode, vt52_mode)?;
             if newline_mode
@@ -4157,6 +4168,90 @@ mod tests {
         assert_eq!(encode(ModifiersState::empty()), "\u{00b4}x".as_bytes());
         assert_eq!(encode(ModifiersState::ALT), b"\x1bx");
         assert_eq!(encode(ModifiersState::CONTROL), b"\x18");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_space_distinguishes_compose_text_from_literal_and_modified_space() {
+        use ModifiersState as M;
+
+        let encode = |text, modifiers| {
+            legacy_encode_key(
+                &Key::Named(NamedKey::Space),
+                text,
+                KeyLocation::Standard,
+                PhysicalKey::Code(KeyCode::Space),
+                modifiers,
+                false,
+                false,
+                false,
+                terminal41::C1Mode::SevenBit,
+                false,
+                false,
+            )
+            .unwrap()
+        };
+        assert_eq!(encode(Some("^"), M::empty()), b"^");
+        assert_eq!(encode(Some("´"), M::empty()), "´".as_bytes());
+        assert_eq!(encode(Some("e\u{301}"), M::SHIFT), "e\u{301}".as_bytes());
+        for text in [None, Some(""), Some(" "), Some("\0"), Some("\x1b[")] {
+            assert_eq!(encode(text, M::empty()), b" ");
+        }
+        assert_eq!(encode(Some(" "), M::SHIFT), b" ");
+        assert_eq!(encode(Some("´"), M::SUPER), b" ");
+        assert_eq!(encode(Some("´"), M::ALT), b"\x1b ");
+        assert_eq!(encode(Some("\0"), M::CONTROL), b"\0");
+        assert_eq!(encode(Some("´"), M::CONTROL | M::ALT), b"\x1b\0");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn composed_space_keeps_raw_text_and_kitty_space_identity() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        for (mode, expected) in [
+            (b"".as_slice(), "´ |".as_bytes()),
+            (b"\x1b[>3u", "´ |".as_bytes()),
+            (
+                b"\x1b[>31u",
+                b"\x1b[32;1:1;180u\x1b[32;1:2;32u\x1b[32;1:3u|",
+            ),
+        ] {
+            let (mut host, _) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new_80x24();
+            term.process(mode);
+            let (endpoint, _pty, mut reader) =
+                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            let timeout = Duration::from_secs(5);
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            let key = Key::Named(NamedKey::Space);
+            let physical = PhysicalKey::Code(KeyCode::Space);
+            for (repeat, text) in [(false, "´"), (true, " ")] {
+                handle_key_press(
+                    &mut host,
+                    key.clone(),
+                    KeyLocation::Standard,
+                    physical,
+                    repeat,
+                    key.clone(),
+                    Some(text.into()),
+                );
+            }
+            handle_key_release(&mut host, physical);
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .writer
+                .write(b"|")
+                .unwrap();
+            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+        }
     }
 
     #[cfg(unix)]
