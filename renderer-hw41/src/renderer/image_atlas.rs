@@ -1041,8 +1041,24 @@ mod tests {
 
     #[test]
     fn tiles_cover_whole_image_without_overlap() {
-        let tiles: Vec<_> = tile_regions(5000, 3000, 2048).collect();
-        let total: u64 = tiles.iter().map(|t| t.width as u64 * t.height as u64).sum();
-        assert_eq!(total, 5000u64 * 3000u64);
+        let extents: Vec<_> = tile_regions(5000, 3000, 2048)
+            .map(|tile| {
+                (
+                    tile.src_x..tile.src_x + tile.width,
+                    tile.src_y..tile.src_y + tile.height,
+                )
+            })
+            .collect();
+        assert_eq!(
+            extents,
+            [
+                (0..2047, 0..2047),
+                (2047..4093, 0..2047),
+                (4093..5000, 0..2047),
+                (0..2047, 2047..3000),
+                (2047..4093, 2047..3000),
+                (4093..5000, 2047..3000),
+            ]
+        );
     }
 }

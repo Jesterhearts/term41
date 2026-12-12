@@ -1,0 +1,1274 @@
+use std::time::Duration;
+
+use config41::ColorPalette;
+use font41::attrs::CellAttrs;
+use palette::Srgb;
+use smol_str::SmolStr;
+use terminal41::ActivityState;
+use terminal41::TabActivity;
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::TabBarEntry;
+use crate::TabBarHover;
+use crate::card::card_gap;
+use crate::tab_ui::BUTTON_CELLS;
+use crate::tab_ui::BUTTONS_REGION_CELLS;
+use crate::tab_ui::MIN_TITLEBAR_DRAG_CELLS;
+use crate::text::blend;
+
+const MAX_TAB_WIDTH: f32 = 30.0;
+
+pub struct TabBarPlan {
+    base_bg: Srgb<u8>,
+    divider: Srgb<u8>,
+    pub tabs: Vec<TabVisual>,
+    pub dragged_tab: Option<TabVisual>,
+    drop_slot: Option<(TabBarRegion, Srgb<u8>)>,
+    pub new_tab_button: TabBarButtonVisual,
+    pub buttons: [WindowButtonVisual; 3],
+    pub tooltip: Option<TabTooltip>,
+}
+
+pub struct TabTooltip {
+    pub x: f32,
+    pub width: f32,
+    pub lines: Vec<String>,
+    pub bold_title_lines: usize,
+}
+
+impl TabTooltip {
+    pub fn line_attrs(
+        &self,
+        index: usize,
+    ) -> CellAttrs {
+        if index < self.bold_title_lines {
+            CellAttrs::BOLD
+        } else {
+            CellAttrs::empty()
+        }
+    }
+}
+
+/// Keep the tooltip below the hovered tab. Use any room left over after the
+/// card itself fits for the gap, so short windows keep more text visible.
+pub fn tab_tooltip_y(
+    tab_bar_h: f32,
+    panel_h: f32,
+    surface_h: f32,
+    cell_h: f32,
+) -> f32 {
+    tab_bar_h + (surface_h - tab_bar_h - panel_h).clamp(0.0, card_gap(cell_h))
+}
+
+#[derive(Clone, Copy)]
+pub struct TabBarRegion {
+    pub x: f32,
+    pub width: f32,
+    pub button: Option<TabBarHover>,
+}
+
+pub struct TabBarLayout {
+    pub tabs: Vec<TabBarRegion>,
+    pub new_tab_button: TabBarRegion,
+    pub buttons: [TabBarRegion; 3],
+}
+
+impl TabBarLayout {
+    pub fn hover_at(
+        &self,
+        x: f32,
+    ) -> Option<TabBarHover> {
+        self.buttons
+            .iter()
+            .chain(std::iter::once(&self.new_tab_button))
+            .chain(&self.tabs)
+            .find(|region| x >= region.x && x < region.x + region.width)
+            .and_then(|region| region.button)
+    }
+}
+
+pub struct TabVisual {
+    pub x: f32,
+    pub width: f32,
+    bg: Srgb<u8>,
+    active: bool,
+    pub label: String,
+    pub label_x: f32,
+    activity: Option<ActivityVisual>,
+}
+
+struct ActivityVisual {
+    state: ActivityState,
+    progress: Option<u8>,
+    color: Srgb<u8>,
+    track: Srgb<u8>,
+}
+
+pub struct ChromeRect {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub color: Srgb<u8>,
+}
+
+pub const TAB_SPARK_INTERVAL: Duration = Duration::from_millis(25);
+const TAB_PROGRESS_INSET: f32 = 3.0;
+
+/// Paint the title bar as opaque, pixel-aligned rectangles so both backends
+/// use the same edge coverage, including on translucent windows.
+pub fn tab_bar_rects(
+    plan: &TabBarPlan,
+    width: f32,
+    cell_w: f32,
+    height: f32,
+    elapsed: Duration,
+) -> Vec<ChromeRect> {
+    if width < 1.0 || height < 1.0 {
+        return Vec::new();
+    }
+    let mut rects = vec![
+        ChromeRect {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+            color: plan.base_bg,
+        },
+        ChromeRect {
+            x: 0.0,
+            y: height - 1.0,
+            width,
+            height: 1.0,
+            color: plan.divider,
+        },
+    ];
+    for tab in &plan.tabs {
+        push_tab_rects(&mut rects, plan, tab, cell_w, height, elapsed);
+    }
+    if let Some((slot, accent)) = plan.drop_slot {
+        push_chrome_button(
+            &mut rects,
+            slot.x,
+            slot.width,
+            height,
+            blend(plan.base_bg, accent, 0.12),
+            plan.base_bg,
+        );
+        if slot.width >= 4.0 {
+            rects.push(ChromeRect {
+                x: slot.x.round() + 2.0,
+                y: (height - 4.0).max(0.0),
+                width: slot.width.floor() - 4.0,
+                height: 2.0,
+                color: accent,
+            });
+        }
+    }
+    if let Some(bg) = plan.new_tab_button.bg {
+        push_chrome_button(
+            &mut rects,
+            plan.new_tab_button.x,
+            plan.new_tab_button.width,
+            height,
+            bg,
+            plan.base_bg,
+        );
+    }
+    for button in &plan.buttons {
+        if let Some(bg) = button.bg {
+            push_chrome_button(&mut rects, button.x, button.width, height, bg, plan.base_bg);
+        }
+    }
+    rects
+}
+
+/// Paint the dragged tab above both the background and labels of the tab bar.
+pub fn dragged_tab_rects(
+    plan: &TabBarPlan,
+    cell_w: f32,
+    height: f32,
+    elapsed: Duration,
+) -> Vec<ChromeRect> {
+    let mut rects = Vec::new();
+    if let Some(tab) = &plan.dragged_tab {
+        push_tab_rects(&mut rects, plan, tab, cell_w, height, elapsed);
+    }
+    rects
+}
+
+fn push_tab_rects(
+    rects: &mut Vec<ChromeRect>,
+    plan: &TabBarPlan,
+    tab: &TabVisual,
+    cell_w: f32,
+    height: f32,
+    elapsed: Duration,
+) {
+    let top = (height * 0.15).round();
+    let left = tab.x.round();
+    let right = (tab.x + tab.width).round();
+    let gap = (height * 0.04).min((right - left) * 0.15);
+    let flare = (right - left - 2.0 * gap).min(2.0 * cell_w) * 0.3;
+    let bottom = height - if tab.active { 0.0 } else { 1.0 };
+    let side_length = (bottom - top).hypot(flare);
+    let top_left = left + gap + flare;
+    let top_width = right - gap - flare - top_left;
+    let path_length = 2.0 * side_length + top_width;
+    let activity_rects = tab_activity_rects(tab, cell_w, height, bottom);
+    let spark = tab
+        .activity
+        .as_ref()
+        .filter(|a| a.state == ActivityState::Working)
+        .map(|activity| {
+            let radius = height.max(6.0);
+            let phase = (elapsed.as_secs_f64() / 1.8).fract() as f32;
+            TabSpark {
+                color: activity.color,
+                head: phase * (path_length + 2.0 * radius) - radius,
+                radius,
+                side_length,
+                top_left,
+                top_width,
+            }
+        });
+    for y in top as i32..bottom as i32 {
+        let y = y as f32;
+        // The curved ends ease the flat top and sloping sides into the
+        // foot.
+        let t = (y + 0.5 - top) / (bottom - top);
+        let inset = gap + flare * (0.5 + (1.0 - 2.0 * t).asin() / std::f32::consts::PI);
+        let under = if y == height - 1.0 {
+            plan.divider
+        } else {
+            plan.base_bg
+        };
+        let left = left + inset;
+        let right = right - inset;
+        push_chrome_span(rects, left, right, y, tab.bg, under);
+        if let Some(spark) = &spark {
+            push_tab_spark(rects, spark, left, right, y, y - top, t, tab.bg, under);
+        }
+        for activity in &activity_rects {
+            if y < activity.y || y >= activity.y + activity.height {
+                continue;
+            }
+            let x = activity.x.max(left.ceil());
+            let width = (activity.x + activity.width).min(right.floor()) - x;
+            if width > 0.0 {
+                rects.push(ChromeRect {
+                    x,
+                    y,
+                    width,
+                    height: 1.0,
+                    color: activity.color,
+                });
+            }
+        }
+    }
+}
+
+fn push_chrome_button(
+    rects: &mut Vec<ChromeRect>,
+    x: f32,
+    width: f32,
+    height: f32,
+    fill: Srgb<u8>,
+    under: Srgb<u8>,
+) {
+    let margin = (height * 0.18).round().max(1.0);
+    let left = x.round() + margin;
+    let right = (x + width).round() - margin;
+    let bottom = height - margin;
+    let radius = ((bottom - margin).min(right - left) * 0.3).max(0.0);
+    for y in margin as i32..bottom as i32 {
+        let y = y as f32;
+        let corner = (radius - (y + 0.5 - margin).min(bottom - y - 0.5)).max(0.0);
+        let inset = radius - (radius * radius - corner * corner).sqrt();
+        push_chrome_span(rects, left + inset, right - inset, y, fill, under);
+    }
+}
+
+fn push_chrome_span(
+    rects: &mut Vec<ChromeRect>,
+    left: f32,
+    right: f32,
+    y: f32,
+    fill: Srgb<u8>,
+    under: Srgb<u8>,
+) {
+    if right <= left {
+        return;
+    }
+    let first = left.floor();
+    let last = right.ceil() - 1.0;
+    for edge in [first, last] {
+        let coverage = right.min(edge + 1.0) - left.max(edge);
+        rects.push(ChromeRect {
+            x: edge,
+            y,
+            width: 1.0,
+            height: 1.0,
+            color: blend(under, fill, coverage),
+        });
+        if first == last {
+            return;
+        }
+    }
+    let width = last - first - 1.0;
+    if width > 0.0 {
+        rects.push(ChromeRect {
+            x: first + 1.0,
+            y,
+            width,
+            height: 1.0,
+            color: fill,
+        });
+    }
+}
+
+struct TabSpark {
+    color: Srgb<u8>,
+    head: f32,
+    radius: f32,
+    side_length: f32,
+    top_left: f32,
+    top_width: f32,
+}
+
+fn push_tab_spark(
+    rects: &mut Vec<ChromeRect>,
+    spark: &TabSpark,
+    left: f32,
+    right: f32,
+    y: f32,
+    top_distance: f32,
+    side_fraction: f32,
+    fill: Srgb<u8>,
+    under: Srgb<u8>,
+) {
+    const GLOW_WIDTH: f32 = 3.0;
+    if right <= left {
+        return;
+    }
+    let first = left.floor() as i32;
+    let last = right.ceil() as i32;
+    let left_end = ((left + GLOW_WIDTH).ceil() as i32).min(last);
+    let right_start = ((right - GLOW_WIDTH).floor() as i32).max(left_end);
+    let (left_end, right_start) = if top_distance < GLOW_WIDTH {
+        (last, last)
+    } else {
+        (left_end, right_start)
+    };
+    let left_phase = spark.side_length * (1.0 - side_fraction);
+    let right_phase = spark.side_length * (1.0 + side_fraction) + spark.top_width;
+    let light = |distance: f32, phase: f32| {
+        let falloff = (1.0 - (phase - spark.head).abs() / spark.radius).max(0.0);
+        (1.0 - distance / GLOW_WIDTH).clamp(0.0, 1.0) * falloff * falloff
+    };
+    for x in (first..left_end).chain(right_start..last) {
+        let x = x as f32;
+        let center = x + 0.5;
+        let top_phase = spark.side_length + (center - spark.top_left).clamp(0.0, spark.top_width);
+        let glow = light(center - left, left_phase)
+            .max(light(right - center, right_phase))
+            .max(light(top_distance, top_phase));
+        if glow > 0.0 {
+            let coverage = right.min(x + 1.0) - left.max(x);
+            let color = blend(under, blend(fill, spark.color, glow), coverage);
+            rects.push(ChromeRect {
+                x,
+                y,
+                width: 1.0,
+                height: 1.0,
+                color,
+            });
+        }
+    }
+}
+
+pub fn activity_animates(activity: Option<&TabActivity>) -> bool {
+    activity.is_some_and(|activity| activity.state == ActivityState::Working)
+}
+
+fn tab_activity_rects(
+    tab: &TabVisual,
+    cell_w: f32,
+    bar_h: f32,
+    bottom: f32,
+) -> Vec<ChromeRect> {
+    let Some(activity) = &tab.activity else {
+        return Vec::new();
+    };
+    let icon_slot = tab.width.min(cell_w);
+    if icon_slot < 6.0 || bar_h < 8.0 {
+        return Vec::new();
+    }
+    let left = (tab.x + 0.75 * icon_slot).ceil();
+    let right = (tab.x + (1.5 * icon_slot).min(tab.width) - 1.0).floor();
+    let icon_width = right - left;
+    let bar_height = activity
+        .progress
+        .map_or(0.0, |_| (bar_h / 10.0).round().clamp(1.0, 3.0));
+    let bar_y = bottom - bar_height;
+    let mut rects = if activity.state == ActivityState::Working || icon_width < 1.0 {
+        Vec::new()
+    } else {
+        let icon_size = icon_width.min(bar_y * 0.6);
+        let dot = (icon_size / 5.0).round().max(1.0);
+        let unit = (icon_size - dot) / 4.0;
+        let x = left + (icon_width - icon_size) / 2.0;
+        let y = (bar_y - icon_size) / 2.0;
+        let pixels: &[(i16, i16)] = match activity.state {
+            ActivityState::Paused => &[(1, 1), (1, 2), (1, 3), (3, 1), (3, 2), (3, 3)],
+            ActivityState::Blocked => &[(1, 0), (2, 0), (3, 0), (3, 1), (2, 2), (2, 4)],
+            ActivityState::Done => &[(0, 2), (1, 3), (2, 2), (3, 1), (4, 0)],
+            ActivityState::Error => &[(2, 0), (2, 1), (2, 2), (2, 4)],
+            ActivityState::Working => unreachable!(),
+        };
+        pixels
+            .iter()
+            .map(|&(col, row)| ChromeRect {
+                x: (x + f32::from(col) * unit).round(),
+                y: (y + f32::from(row) * unit).round(),
+                width: dot,
+                height: dot,
+                color: activity.color,
+            })
+            .collect()
+    };
+    if let Some(progress) = activity.progress {
+        let x = (tab.x + TAB_PROGRESS_INSET).round();
+        let width = (tab.x + tab.width - TAB_PROGRESS_INSET).round() - x;
+        if width <= 0.0 {
+            return rects;
+        }
+        rects.push(ChromeRect {
+            x,
+            y: bar_y,
+            width,
+            height: bar_height,
+            color: activity.track,
+        });
+        if progress > 0 {
+            let width = (width * f32::from(progress) / 100.0).round().max(1.0);
+            rects.push(ChromeRect {
+                x,
+                y: bar_y,
+                width,
+                height: bar_height,
+                color: activity.color,
+            });
+        }
+    }
+    rects
+}
+
+pub struct TabBarButtonVisual {
+    pub x: f32,
+    pub width: f32,
+    pub bg: Option<Srgb<u8>>,
+    pub label: SmolStr,
+}
+
+pub struct WindowButtonVisual {
+    pub x: f32,
+    pub width: f32,
+    pub bg: Option<Srgb<u8>>,
+    pub label: &'static str,
+}
+
+pub fn build_tab_bar_plan(
+    entries: &[TabBarEntry<'_>],
+    palette: &ColorPalette,
+    new_tab_text: SmolStr,
+    hovered_button: Option<TabBarHover>,
+    maximized: bool,
+    surface_w: f32,
+    cell_w: f32,
+) -> TabBarPlan {
+    let active_bg = palette.bg;
+    let base_bg = blend(palette.bg, palette.fg, 0.06);
+    let inactive_bg = blend(palette.bg, palette.fg, 0.13);
+    let hover_bg = blend(palette.bg, palette.fg, 0.21);
+    let layout = build_tab_bar_layout(entries.len(), surface_w, cell_w);
+    let margin = cell_w;
+    let mut tooltip = None;
+    let mut dragged_tab = None;
+    let mut drop_slot = None;
+
+    let tabs = entries
+        .iter()
+        .zip(layout.tabs.iter().copied())
+        .enumerate()
+        .filter_map(|(idx, (entry, region))| {
+            let TabBarEntry::Tab(tab) = entry else {
+                drop_slot = Some((region, palette.ansi[12]));
+                return None;
+            };
+            let has_status_icon = tab
+                .activity
+                .is_some_and(|a| a.state != ActivityState::Working);
+            let label_inset = if has_status_icon {
+                1.5 * margin
+            } else {
+                margin
+            };
+            let max_label_chars =
+                ((region.width - label_inset - margin) / cell_w).max(0.0) as usize;
+            let label = truncate_label(tab.label, max_label_chars);
+            if hovered_button == Some(TabBarHover::Tab(idx)) && region.width > 0.0 {
+                let title_truncated = label != tab.label;
+                if title_truncated || tab.activity.is_some() {
+                    tooltip = Some(build_tab_tooltip(
+                        tab.label,
+                        tab.activity,
+                        region.x,
+                        surface_w,
+                        cell_w,
+                    ));
+                }
+            }
+            let bg = if tab.active {
+                active_bg
+            } else if hovered_button == Some(TabBarHover::Tab(idx)) {
+                hover_bg
+            } else {
+                inactive_bg
+            };
+            let drag_left = tab.drag_left.filter(|_| region.width > 0.0);
+            let x = drag_left.map_or(region.x, |left| {
+                left.clamp(0.0, (layout.new_tab_button.x - region.width).max(0.0))
+            });
+            let visual = TabVisual {
+                x,
+                width: region.width,
+                bg,
+                active: tab.active,
+                label_x: x + label_inset,
+                label,
+                activity: tab.activity.map(|activity| {
+                    let color = match activity.state {
+                        ActivityState::Working => palette.fg,
+                        ActivityState::Paused | ActivityState::Blocked => palette.ansi[11],
+                        ActivityState::Done => palette.ansi[10],
+                        ActivityState::Error => palette.ansi[9],
+                    };
+                    ActivityVisual {
+                        state: activity.state,
+                        progress: activity.progress,
+                        color,
+                        track: blend(bg, color, 0.35),
+                    }
+                }),
+            };
+            if drag_left.is_some() {
+                dragged_tab = Some(visual);
+                None
+            } else {
+                Some(visual)
+            }
+        })
+        .collect();
+
+    let new_tab_button = TabBarButtonVisual {
+        x: layout.new_tab_button.x,
+        width: layout.new_tab_button.width,
+        bg: Some(match hovered_button {
+            Some(TabBarHover::NewTab) => hover_bg,
+            _ => inactive_bg,
+        }),
+        label: crate::layout::truncate_command_label(
+            &new_tab_text,
+            (layout.new_tab_button.width / cell_w).floor() as usize,
+        )
+        .into(),
+    };
+
+    let button_labels = [
+        "\u{1F5D5}",
+        if maximized { "\u{1F5D7}" } else { "\u{1F5D6}" },
+        "\u{1F5D9}",
+    ];
+    let buttons = core::array::from_fn(|i| WindowButtonVisual {
+        x: layout.buttons[i].x,
+        width: layout.buttons[i].width,
+        bg: hovered_button
+            .and_then(|hover| match hover {
+                TabBarHover::Tab(_) | TabBarHover::NewTab => None,
+                TabBarHover::Minimize => Some(0),
+                TabBarHover::Maximize => Some(1),
+                TabBarHover::Close => Some(2),
+            })
+            .filter(|&idx| idx == i)
+            .map(|_| {
+                if i == 2 {
+                    Srgb::new(200, 50, 50)
+                } else {
+                    hover_bg
+                }
+            }),
+        label: button_labels[i],
+    });
+
+    TabBarPlan {
+        base_bg,
+        divider: blend(palette.bg, palette.fg, 0.24),
+        tabs,
+        dragged_tab,
+        drop_slot,
+        new_tab_button,
+        buttons,
+        tooltip,
+    }
+}
+
+fn build_tab_tooltip(
+    label: &str,
+    activity: Option<&TabActivity>,
+    tab_x: f32,
+    surface_w: f32,
+    cell_w: f32,
+) -> TabTooltip {
+    let edge = (cell_w * 0.35)
+        .round()
+        .clamp(1.0, 6.0)
+        .min(((surface_w - 2.0 * cell_w) * 0.5).max(0.0));
+    let available_w = surface_w - 2.0 * edge;
+    let max_chars = ((available_w - cell_w) / cell_w).max(1.0) as usize;
+    let mut text = vec![truncate_label(label, max_chars.saturating_mul(8))];
+    if let Some(activity) = activity {
+        let state = match activity.state {
+            ActivityState::Working => "Working",
+            ActivityState::Paused => "Paused",
+            ActivityState::Blocked => "Blocked",
+            ActivityState::Done => "Done",
+            ActivityState::Error => "Error",
+        };
+        text.push(
+            activity
+                .progress
+                .map_or_else(|| state.to_owned(), |p| format!("{state} ({p}%)")),
+        );
+        if let Some(detail) = &activity.detail {
+            text.push(truncate_label(detail, max_chars.saturating_mul(3)));
+        }
+    }
+    let mut width_chars = 0;
+    let mut lines = Vec::new();
+    let mut bold_title_lines = 0;
+    let emphasize_title = activity.is_some_and(|activity| {
+        activity.state == ActivityState::Working || activity.progress.is_some()
+    });
+    for (index, text) in text.into_iter().enumerate() {
+        let mut line = String::new();
+        let mut line_width = 0;
+        for grapheme in text.graphemes(true) {
+            let width = crate::text::chrome_grapheme_width(grapheme);
+            if line_width + width > max_chars && !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                line_width = 0;
+            }
+            if width <= max_chars {
+                line.push_str(grapheme);
+                line_width += width;
+            } else {
+                line.push('\u{2026}');
+                line_width += 1;
+            }
+            width_chars = width_chars.max(line_width);
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        if index == 0 && emphasize_title {
+            bold_title_lines = lines.len();
+        }
+    }
+    let width = ((width_chars + 1) as f32 * cell_w).min(available_w);
+    TabTooltip {
+        x: tab_x.clamp(edge, (surface_w - edge - width).max(edge)),
+        width,
+        lines,
+        bold_title_lines,
+    }
+}
+
+pub fn build_tab_bar_layout(
+    tab_count: usize,
+    surface_w: f32,
+    cell_w: f32,
+) -> TabBarLayout {
+    let buttons_region_w = (cell_w * BUTTONS_REGION_CELLS).min(surface_w);
+    let min_drag_region_w = cell_w * MIN_TITLEBAR_DRAG_CELLS;
+    let tabs_region_w = (surface_w - buttons_region_w - min_drag_region_w).max(0.0);
+    let new_tab_button_w = if tabs_region_w >= 4.0 * cell_w {
+        4.0 * cell_w
+    } else {
+        0.0
+    };
+    let tabs_available_w = tabs_region_w - new_tab_button_w;
+    let max_tab_w = (cell_w * MAX_TAB_WIDTH).min(tabs_available_w);
+    let tab_w = if tab_count == 0 {
+        0.0
+    } else {
+        (tabs_available_w / tab_count as f32).min(max_tab_w)
+    };
+    let tabs = (0..tab_count)
+        .map(|i| TabBarRegion {
+            x: i as f32 * tab_w,
+            width: tab_w,
+            button: Some(TabBarHover::Tab(i)),
+        })
+        .collect();
+    let new_tab_button = TabBarRegion {
+        x: tab_count as f32 * tab_w,
+        width: new_tab_button_w,
+        button: Some(TabBarHover::NewTab),
+    };
+    let button_w = (cell_w * BUTTON_CELLS).min(surface_w / 3.0);
+    let buttons_x = surface_w - buttons_region_w;
+    let buttons = core::array::from_fn(|i| TabBarRegion {
+        x: buttons_x + i as f32 * button_w,
+        width: button_w,
+        button: match i {
+            0 => Some(TabBarHover::Minimize),
+            1 => Some(TabBarHover::Maximize),
+            2 => Some(TabBarHover::Close),
+            _ => None,
+        },
+    });
+
+    TabBarLayout {
+        tabs,
+        new_tab_button,
+        buttons,
+    }
+}
+
+/// The reserved position uses the same slot widths as the bar with the
+/// incoming tab in place, so shifting the other tabs does not move the hit
+/// area.
+pub fn tab_drop_slot_index(
+    other_tabs: usize,
+    surface_w: f32,
+    cell_w: f32,
+    x: f32,
+) -> usize {
+    build_tab_bar_layout(other_tabs + 1, surface_w, cell_w)
+        .tabs
+        .iter()
+        .position(|slot| x < slot.x + slot.width)
+        .unwrap_or(other_tabs)
+}
+
+pub fn tab_title_offset(cell_height: f32) -> f32 {
+    // Most title glyphs carry more ink above the baseline.
+    (cell_height * 0.1).round()
+}
+
+pub fn centered_ink_origin_x(
+    region_x: f32,
+    region_w: f32,
+    ink_left: f32,
+    ink_right: f32,
+) -> f32 {
+    region_x + (region_w - (ink_right - ink_left)) * 0.5 - ink_left
+}
+
+/// Clip a glyph to the horizontal extent of a centered control label.
+pub fn label_glyph_span(
+    x: f32,
+    width: f32,
+    control: Option<(f32, f32)>,
+) -> Option<std::ops::Range<f32>> {
+    let mut span = x..x + width;
+    if let Some((left, right)) = control {
+        span.start = span.start.max(left);
+        span.end = span.end.min(right);
+    }
+    (span.start < span.end).then_some(span)
+}
+
+pub fn shape_chrome_label(
+    font_system: &mut font41::FontSystem,
+    text: &str,
+    attrs: CellAttrs,
+) -> Vec<font41::ShapedGlyph> {
+    let cells = crate::text::chrome_cells(text, usize::MAX);
+    font_system.shape_row(&cells, &vec![attrs; cells.len()])
+}
+
+pub fn fitted_ink_origin_y(
+    origin_y: f32,
+    region_h: f32,
+    ink_top: f32,
+    ink_bottom: f32,
+) -> f32 {
+    const EDGE_INSET: f32 = 1.0;
+
+    if region_h <= EDGE_INSET * 2.0 || ink_bottom <= ink_top {
+        return origin_y;
+    }
+    let minimum_offset = EDGE_INSET - ink_top;
+    let maximum_offset = (region_h - EDGE_INSET - ink_bottom).max(minimum_offset);
+    origin_y + 0.0_f32.clamp(minimum_offset, maximum_offset)
+}
+
+fn truncate_label(
+    label: &str,
+    max_chars: usize,
+) -> String {
+    let mut width = 0;
+    let mut truncated_end = 0;
+    let mut complete = true;
+    for (start, grapheme) in label.grapheme_indices(true) {
+        width += crate::text::chrome_grapheme_width(grapheme);
+        if width > max_chars {
+            complete = false;
+            break;
+        }
+        if width <= max_chars.saturating_sub(2) {
+            truncated_end = start + grapheme.len();
+        }
+    }
+    if complete {
+        return label.to_string();
+    }
+    if max_chars <= 1 {
+        return "\u{2026}".repeat(max_chars);
+    }
+    format!("{}\u{2026} ", &label[..truncated_end])
+}
+
+#[cfg(test)]
+mod tests {
+    use smol_str::ToSmolStr;
+
+    use super::*;
+
+    #[test]
+    fn centered_ink_origin_centers_visible_bounds_in_region() {
+        let origin = centered_ink_origin_x(100.0, 40.0, 3.0, 11.0);
+
+        assert_eq!(origin, 113.0);
+        assert_eq!(origin + (3.0 + 11.0) * 0.5, 120.0);
+    }
+
+    #[test]
+    fn only_the_reporting_tab_has_activity_geometry() {
+        let activity = TabActivity {
+            state: ActivityState::Working,
+            progress: Some(50),
+            detail: Some("Building".to_owned()),
+        };
+        let palette = ColorPalette::default();
+        let narrow_surface = (BUTTONS_REGION_CELLS + MIN_TITLEBAR_DRAG_CELLS + 4.0) * 10.0 + 12.5;
+        for surface_w in [narrow_surface, 450.0] {
+            let plan = build_tab_bar_plan(
+                &[
+                    TabBarEntry::Tab(crate::TabInfo {
+                        label: "Idle tab",
+                        active: true,
+                        activity: None,
+                        drag_left: None,
+                    }),
+                    TabBarEntry::Tab(crate::TabInfo {
+                        label: "Build tab",
+                        active: false,
+                        activity: Some(&activity),
+                        drag_left: None,
+                    }),
+                ],
+                &palette,
+                SmolStr::new_inline("+"),
+                Some(TabBarHover::Tab(1)),
+                false,
+                surface_w,
+                10.0,
+            );
+            let [idle, busy] = plan.tabs.as_slice() else {
+                panic!("expected two tabs");
+            };
+            assert!(tab_activity_rects(idle, 10.0, 20.0, 20.0).is_empty());
+            let rects = tab_activity_rects(busy, 10.0, 20.0, 19.0);
+            let [track, fill] = rects.as_slice() else {
+                panic!("expected a progress bar without dots");
+            };
+            assert_eq!(fill.color, palette.fg);
+            assert_eq!(track.x, fill.x);
+            assert_eq!(fill.width, (track.width / 2.0).round());
+            assert!(track.x + track.width <= busy.x + busy.width);
+            assert_eq!(
+                plan.tooltip.unwrap().lines,
+                ["Build tab", "Working (50%)", "Building"]
+            );
+        }
+    }
+
+    #[test]
+    fn new_tab_button_hover_uses_window_button_hover_strength() {
+        let palette = ColorPalette::default();
+        let normal = build_tab_bar_plan(&[], &palette, '🞦'.to_smolstr(), None, false, 200.0, 10.0);
+        let hovered = build_tab_bar_plan(
+            &[],
+            &palette,
+            '🞦'.to_smolstr(),
+            Some(TabBarHover::NewTab),
+            false,
+            200.0,
+            10.0,
+        );
+
+        assert_ne!(normal.new_tab_button.bg, hovered.new_tab_button.bg);
+        let window_hover = build_tab_bar_plan(
+            &[],
+            &palette,
+            "+".into(),
+            Some(TabBarHover::Maximize),
+            false,
+            200.0,
+            10.0,
+        );
+        assert_eq!(hovered.new_tab_button.bg, window_hover.buttons[1].bg);
+    }
+
+    #[test]
+    fn new_tab_labels_and_their_ink_fit_the_hit_region() {
+        let palette = ColorPalette::default();
+        for label in ["Open new tab", "\u{754c}\u{754c}\u{754c}"] {
+            let plan = build_tab_bar_plan(&[], &palette, label.into(), None, false, 200.0, 10.0);
+            let button = plan.new_tab_button;
+            assert!(button.label.ends_with('\u{2026}'));
+            assert!(crate::text::chrome_cells(&button.label, usize::MAX).len() <= 4);
+            let left = button.x;
+            let right = left + button.width;
+            assert_eq!(
+                label_glyph_span(left - 2.0, button.width + 4.0, Some((left, right))),
+                Some(left..right)
+            );
+        }
+    }
+
+    #[test]
+    fn narrow_title_bars_keep_every_visible_control_clickable() {
+        for cells in [1, 8, 9, 10, 12, 13, 16, 24] {
+            let width = cells as f32 * 10.0;
+            let layout = build_tab_bar_layout(2, width, 10.0);
+            for region in layout
+                .buttons
+                .iter()
+                .chain(std::iter::once(&layout.new_tab_button))
+            {
+                if region.width > 0.0 {
+                    let center = region.x + region.width * 0.5;
+                    assert!((0.0..width).contains(&center));
+                    assert_eq!(layout.hover_at(center), region.button);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn full_tab_bar_reserves_a_window_drag_region() {
+        let cell_w = 10.0;
+        let layout = build_tab_bar_layout(3, 460.0, cell_w);
+        let new_tab_end = layout.new_tab_button.x + layout.new_tab_button.width;
+        let window_controls_start = layout.buttons[0].x;
+
+        assert_eq!(
+            window_controls_start - new_tab_end,
+            cell_w * MIN_TITLEBAR_DRAG_CELLS
+        );
+    }
+
+    #[test]
+    fn dragged_tab_keeps_its_position_when_the_order_changes() {
+        let palette = ColorPalette::default();
+        let mut tabs = [
+            TabBarEntry::Tab(crate::TabInfo {
+                label: "Dragged",
+                active: true,
+                activity: None,
+                drag_left: Some(45.0),
+            }),
+            TabBarEntry::Tab(crate::TabInfo {
+                label: "Neighbor",
+                active: false,
+                activity: None,
+                drag_left: None,
+            }),
+        ];
+        let build = |tabs: &[TabBarEntry<'_>]| {
+            build_tab_bar_plan(tabs, &palette, "+".into(), None, false, 360.0, 10.0)
+        };
+        let check_drag = |tabs: &[TabBarEntry<'_>], neighbor_x| {
+            let plan = build(tabs);
+            assert_eq!(plan.tabs.len(), 1);
+            assert_eq!(plan.tabs[0].x, neighbor_x);
+            let dragged = plan.dragged_tab.unwrap();
+            assert_eq!(dragged.x, 45.0);
+            assert_eq!(dragged.label_x, 55.0);
+        };
+
+        check_drag(&tabs, 100.0);
+        tabs.swap(0, 1);
+        check_drag(&tabs, 0.0);
+
+        let TabBarEntry::Tab(tab) = &mut tabs[1] else {
+            unreachable!();
+        };
+        tab.drag_left = Some(300.0);
+        let plan = build(&tabs);
+        let dragged = plan.dragged_tab.unwrap();
+        assert_eq!(dragged.x + dragged.width, plan.new_tab_button.x);
+
+        let TabBarEntry::Tab(tab) = &mut tabs[1] else {
+            unreachable!();
+        };
+        tab.drag_left = None;
+        let plan = build(&tabs);
+        assert!(plan.dragged_tab.is_none());
+        assert_eq!(plan.tabs[1].x, 100.0);
+    }
+
+    #[test]
+    fn drop_preview_reserves_the_slot_under_the_pointer() {
+        let palette = ColorPalette::default();
+        let before = TabBarEntry::Tab(crate::TabInfo {
+            label: "Before",
+            active: true,
+            activity: None,
+            drag_left: None,
+        });
+        let after = TabBarEntry::Tab(crate::TabInfo {
+            label: "After",
+            active: false,
+            activity: None,
+            drag_left: None,
+        });
+        let entries = [before, TabBarEntry::DropSlot, after];
+        let plan = build_tab_bar_plan(&entries, &palette, "+".into(), None, false, 460.0, 10.0);
+        let (slot, _) = plan.drop_slot.unwrap();
+        assert_eq!((slot.x, slot.width), (100.0, 100.0));
+        assert_eq!(plan.tabs[1].x, 200.0);
+        assert_eq!(plan.new_tab_button.x, 300.0);
+        assert_eq!(tab_drop_slot_index(2, 460.0, 10.0, 99.0), 0);
+        assert_eq!(tab_drop_slot_index(2, 460.0, 10.0, 100.0), 1);
+        assert_eq!(tab_drop_slot_index(2, 460.0, 10.0, 199.0), 1);
+        assert_eq!(tab_drop_slot_index(2, 460.0, 10.0, 200.0), 2);
+    }
+
+    #[test]
+    fn tab_hover_hit_testing_preserves_buttons_and_drag_region() {
+        let layout = build_tab_bar_layout(3, 460.0, 10.0);
+        for (x, expected) in [
+            (-1.0, None),
+            (0.0, Some(TabBarHover::Tab(0))),
+            (99.9, Some(TabBarHover::Tab(0))),
+            (100.0, Some(TabBarHover::Tab(1))),
+            (299.9, Some(TabBarHover::Tab(2))),
+            (300.0, Some(TabBarHover::NewTab)),
+            (340.0, None),
+            (370.0, Some(TabBarHover::Minimize)),
+            (400.0, Some(TabBarHover::Maximize)),
+            (430.0, Some(TabBarHover::Close)),
+            (460.0, None),
+        ] {
+            assert_eq!(layout.hover_at(x), expected, "x={x}");
+        }
+    }
+
+    #[test]
+    fn tab_tooltip_only_shows_for_the_hovered_truncated_title() {
+        let palette = ColorPalette::default();
+        let title = "a".repeat(29);
+        let tabs = [
+            TabBarEntry::Tab(crate::TabInfo {
+                label: "Shell",
+                active: true,
+                activity: None,
+                drag_left: None,
+            }),
+            TabBarEntry::Tab(crate::TabInfo {
+                label: &title,
+                active: false,
+                activity: None,
+                drag_left: None,
+            }),
+        ];
+        for hover in [
+            None,
+            Some(TabBarHover::Tab(0)),
+            Some(TabBarHover::Tab(1)),
+            Some(TabBarHover::Tab(2)),
+            Some(TabBarHover::NewTab),
+            Some(TabBarHover::Close),
+        ] {
+            let plan = build_tab_bar_plan(&tabs, &palette, "+".into(), hover, false, 1000.0, 10.0);
+            assert_eq!(plan.tabs[0].label, "Shell");
+            assert_ne!(plan.tabs[1].label, title);
+            assert_eq!(plan.tooltip.is_some(), hover == Some(TabBarHover::Tab(1)));
+            if let Some(tooltip) = plan.tooltip {
+                assert_eq!(tooltip.lines, [title.as_str()]);
+                assert_eq!(tooltip.x, plan.tabs[1].x);
+            }
+        }
+    }
+
+    #[test]
+    fn tab_tooltip_tracks_available_title_width() {
+        let palette = ColorPalette::default();
+        for (title, width, clipped) in [
+            ("a".repeat(28), 1000.0, false),
+            ("a".repeat(29), 1000.0, true),
+            ("a".repeat(28), 400.0, true),
+            ("e\u{301}".repeat(28), 1000.0, false),
+            ("e\u{301}".repeat(29), 1000.0, true),
+            (String::new(), 1000.0, false),
+        ] {
+            let tabs = [TabBarEntry::Tab(crate::TabInfo {
+                label: &title,
+                active: true,
+                activity: None,
+                drag_left: None,
+            })];
+            let plan = build_tab_bar_plan(
+                &tabs,
+                &palette,
+                "+".into(),
+                Some(TabBarHover::Tab(0)),
+                false,
+                width,
+                10.0,
+            );
+            assert_eq!(
+                plan.tooltip.is_some(),
+                clipped,
+                "title={title:?}, width={width}"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_tooltip_wraps_full_title_without_splitting_graphemes() {
+        let title = "e\u{301}\u{1f469}\u{200d}\u{1f4bb}".repeat(50);
+        let tabs = [TabBarEntry::Tab(crate::TabInfo {
+            label: &title,
+            active: true,
+            activity: None,
+            drag_left: None,
+        })];
+        let plan = build_tab_bar_plan(
+            &tabs,
+            &ColorPalette::default(),
+            "+".into(),
+            Some(TabBarHover::Tab(0)),
+            false,
+            400.0,
+            10.0,
+        );
+        let tooltip = plan.tooltip.unwrap();
+        assert_eq!(tooltip.lines.concat(), title);
+        assert_eq!(tooltip.lines.len(), 4);
+        assert_eq!(tooltip.width, 390.0);
+        let original: Vec<_> = title.graphemes(true).collect();
+        let wrapped: Vec<_> = tooltip
+            .lines
+            .iter()
+            .flat_map(|line| line.graphemes(true))
+            .collect();
+        assert_eq!(wrapped, original);
+        assert!(
+            tooltip
+                .lines
+                .iter()
+                .all(|line| crate::text::chrome_cells(line, usize::MAX).len() <= 38)
+        );
+    }
+
+    #[test]
+    fn tab_tooltip_bolds_only_wrapped_title_lines_for_work_or_progress() {
+        let title = "A title that wraps";
+        for (state, progress, status, bold) in [
+            (ActivityState::Working, Some(0), "Working (0%)", true),
+            (ActivityState::Working, None, "Working", true),
+            (ActivityState::Paused, Some(50), "Paused (50%)", true),
+            (ActivityState::Paused, None, "Paused", false),
+        ] {
+            let activity = TabActivity {
+                state,
+                progress,
+                detail: Some("Building".to_owned()),
+            };
+            let tooltip = build_tab_tooltip(title, Some(&activity), 0.0, 100.0, 10.0);
+            assert_eq!(tooltip.lines[..3].concat(), title);
+            assert_eq!(tooltip.lines[3..].concat(), format!("{status}Building"));
+            for index in 0..tooltip.lines.len() {
+                assert_eq!(
+                    tooltip.line_attrs(index).contains(CellAttrs::BOLD),
+                    bold && index < 3,
+                    "{status}, line {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tab_tooltip_stays_inside_the_right_window_edge() {
+        let title = "a".repeat(35);
+        let tabs = [
+            TabBarEntry::Tab(crate::TabInfo {
+                label: "Shell",
+                active: true,
+                activity: None,
+                drag_left: None,
+            }),
+            TabBarEntry::Tab(crate::TabInfo {
+                label: &title,
+                active: false,
+                activity: None,
+                drag_left: None,
+            }),
+        ];
+        let plan = build_tab_bar_plan(
+            &tabs,
+            &ColorPalette::default(),
+            "+".into(),
+            Some(TabBarHover::Tab(1)),
+            false,
+            500.0,
+            10.0,
+        );
+        let tooltip = plan.tooltip.unwrap();
+        assert_eq!(tooltip.lines, [title]);
+        assert_eq!(tooltip.x + tooltip.width, 496.0);
+        assert!(tooltip.x < plan.tabs[1].x);
+    }
+
+    #[test]
+    fn narrow_tabs_keep_labels_within_their_text_budget() {
+        for max_chars in 0..=3 {
+            assert!(truncate_label("title", max_chars).graphemes(true).count() <= max_chars);
+        }
+        let tabs = [TabBarEntry::Tab(crate::TabInfo {
+            label: "title",
+            active: true,
+            activity: None,
+            drag_left: None,
+        })];
+        for (width, visible) in [(160.0, false), (170.0, true)] {
+            let plan = build_tab_bar_plan(
+                &tabs,
+                &ColorPalette::default(),
+                "+".into(),
+                Some(TabBarHover::Tab(0)),
+                false,
+                width,
+                10.0,
+            );
+            assert!(plan.tabs[0].label.is_empty());
+            assert_eq!(plan.tooltip.is_some(), visible);
+        }
+    }
+}
