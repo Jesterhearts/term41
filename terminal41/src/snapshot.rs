@@ -1603,6 +1603,28 @@ mod tests {
     }
 
     #[test]
+    fn widening_keeps_the_background_of_an_erased_blank_row() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"123456789\r\n\x1b[44m\x1b[2K\x1b[0m\r\nend");
+        term.resize(12, 4);
+        let snap = snapshot_terminal(&mut term.inner);
+        let end = snap
+            .rows
+            .iter()
+            .position(|row| snapshot_row_text(row).trim_end() == "end")
+            .unwrap();
+        assert_eq!(
+            snapshot_row_text(&snap.rows[end - 2]).trim_end(),
+            "123456789"
+        );
+        let row = &snap.rows[end - 1];
+        assert!(snapshot_row_text(row).trim_end().is_empty());
+        assert_eq!(row.bg[..8], [term.palette.ansi[4]; 8]);
+    }
+
+    #[test]
     fn relative_cursor_motion_cannot_cross_the_margin_it_moves_toward() {
         use crate::test_support::TestTerm;
 

@@ -178,10 +178,16 @@ fn grow(
         }
         let target_cols = d.line_attr.display_cols(new_width as u32) as usize;
         let s_content = s.reflow_len();
-        let limit = (src_col + target_cols.saturating_sub(dst_col)).min(s_content);
+        let available_end = src_col + target_cols.saturating_sub(dst_col);
+        let limit = available_end.min(s_content);
         let boundary = s.block_boundary(limit);
         let n = boundary - src_col;
-        d.copy_cells_from(s, src_col..boundary, dst_col);
+        let copy_end = if !s.wrapped && boundary == s_content {
+            s.cells.len().min(available_end)
+        } else {
+            boundary
+        };
+        d.copy_cells_from(s, src_col..copy_end, dst_col);
         move_positions_in_copied_range(
             positions,
             src,
