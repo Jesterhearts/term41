@@ -59,7 +59,11 @@ fn rc_string_path(path: &Path) -> String {
 }
 
 fn compile_windows_resource(resource_rc: &Path) -> io::Result<()> {
-    embed_resource::compile_for(resource_rc, ["term41"], embed_resource::NONE)
+    let mut binaries = vec!["term41"];
+    if env::var_os("CARGO_FEATURE_WINDOWS_DESKTOP_LAUNCHER").is_some() {
+        binaries.push("term41-desktop");
+    }
+    embed_resource::compile_for(resource_rc, binaries, embed_resource::NONE)
         .manifest_required()
         .map_err(|err| io::Error::other(format!("failed to compile Windows resources: {err}")))
 }

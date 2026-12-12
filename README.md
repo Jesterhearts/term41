@@ -224,7 +224,19 @@ cargo install --path . --locked
 default features, install with
 `cargo install --path . --locked --no-default-features --features hardware-accelerated`.
 
-To install the desktop launcher and icon assets for the current user:
+On Windows, install both executables from a current checkout with:
+
+```powershell
+cargo install --path . --locked --features windows-desktop-launcher
+```
+
+Open `term41-desktop.exe` from File Explorer or make it the target of your desktop or Start menu
+shortcut. It starts the adjacent `term41.exe` without a console window. Keep the two executables in
+the same directory, and continue using `term41.exe` from shells and scripts for normal console I/O
+and exit status. For a local build instead of an install, use
+`cargo build --release --features windows-desktop-launcher`.
+
+On Linux, install the desktop launcher and icon assets for the current user with:
 
 ```sh
 scripts/install_desktop_assets.sh

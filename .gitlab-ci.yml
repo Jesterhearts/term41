@@ -88,7 +88,8 @@ windows:
   inherit:
     default: false
   script:
-    - cargo check --locked -p term41 -p selftest41 --all-targets
+    - cargo check --locked -p term41 -p selftest41 --all-targets --features windows-desktop-launcher
+    - cargo test --locked -p term41 --no-default-features --features windows-desktop-launcher --test windows_launch
     - 'cargo test --locked -p term41 --no-default-features --bin term41 instance::'
     - 'cargo test --locked -p term41 --no-default-features --bin term41 command_catalog::'
     - cargo test --locked -p commands41 --lib
