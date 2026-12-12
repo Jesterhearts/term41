@@ -154,7 +154,6 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
     (host, app_rx)
 }
 
-#[cfg(unix)]
 pub(super) fn drain_history_writer(host: &WindowHost) {
     host.command
         .history_writer

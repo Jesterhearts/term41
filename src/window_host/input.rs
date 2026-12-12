@@ -1697,6 +1697,7 @@ mod tests {
 
     #[test]
     fn history_deletion_requires_fresh_results_and_separate_consent() {
+        use super::super::tests::drain_history_writer;
         use super::super::tests::headless_host;
         use crate::app::AppEvent;
         use crate::history_runtime;
@@ -1704,15 +1705,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.sqlite3");
         let store = history41::open(&path).unwrap();
+        // The filter also searches directory labels, so keep the fixture's
+        // working directory independent of the database's temporary path.
+        let cwd = std::path::Path::new("/work");
+        let directory_key = history41::DirectoryKey::from_physical_path(cwd);
         let long_command = format!("cargo test {}\nTAIL", "a".repeat(160));
         for command in [long_command.as_str(), "cargo build"] {
-            history41::store_command(
+            history41::store_command_in_directory(
                 &store,
                 history_runtime::store_request(
                     command.into(),
-                    dir.path().to_owned(),
+                    cwd.to_owned(),
                     &config41::CommandEditorConfig::default(),
                 ),
+                directory_key.clone(),
             )
             .unwrap();
         }
@@ -1838,11 +1844,15 @@ mod tests {
         release(&mut host);
         press(&mut host);
         assert!(host.modals.confirmation.is_none());
+        drain_history_writer(&host);
         loop {
-            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            let event = events
+                .try_recv()
+                .expect("expected a history mutation result");
+            match event {
                 AppEvent::HistoryChanged => {}
                 AppEvent::Window(_, WindowMessage::HistoryMutationFinished(result)) => {
-                    assert!(result.is_ok());
+                    result.expect("history mutation failed");
                     break;
                 }
                 _ => panic!("unexpected event"),
