@@ -911,26 +911,34 @@ mod geometry_tests {
     }
 
     #[test]
-    fn double_height_glyph_halves_meet_at_the_same_atlas_coordinate() {
-        let top = glyph_y(
+    fn double_height_glyph_halves_meet_at_the_same_target_resolution_atlas_coordinate() {
+        use renderer41::text::raster_terminal_glyph_y;
+
+        let top = raster_terminal_glyph_y(
+            false,
             0.0,
             20.25,
             GlyphLayout::line(LineAttr::DoubleHeightTop),
             1.125,
-            64.0..84.0,
+            64.0..104.0,
+            None,
+            2.0,
         )
         .expect("top half");
-        let bottom = glyph_y(
+        let bottom = raster_terminal_glyph_y(
+            false,
             20.25,
             20.25,
             GlyphLayout::line(LineAttr::DoubleHeightBottom),
             1.125,
-            64.0..84.0,
+            64.0..104.0,
+            None,
+            2.0,
         )
         .expect("bottom half");
 
-        assert_eq!(top, (2.25..20.25, 64.0..73.0));
-        assert_eq!(bottom, (20.25..40.5, 73.0..83.125));
+        assert_eq!(top, (2.25..20.25, 64.0..82.0));
+        assert_eq!(bottom, (20.25..40.5, 82.0..102.25));
     }
 
     #[test]

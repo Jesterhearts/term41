@@ -88,6 +88,43 @@ fn shaped_glyphs_rasterize() {
 }
 
 #[test]
+fn double_width_outline_has_independent_coverage_at_each_output_pixel() {
+    let mut fonts = FontSystem::new(None, 16.0, 4);
+    let glyph = fonts
+        .shape_row(&["O".into()], &[CellAttrs::empty()])
+        .remove(0);
+    let rasterize = |layout_scale| {
+        fonts.rasterize_styled_glyph_with_scale(
+            glyph.font_index,
+            glyph.glyph_id,
+            1,
+            None,
+            [0; 3],
+            false,
+            glyph.x_scale,
+            layout_scale,
+        )
+    };
+    let normal = rasterize([1.0; 2]);
+    let wide = rasterize([2.0, 1.0]);
+    assert!(wide.width > normal.width);
+    assert_eq!(
+        (wide.height, wide.bearing_y),
+        (normal.height, normal.bearing_y)
+    );
+    let rows = wide.bitmap.chunks_exact(wide.width as usize * 4);
+    for phase in [0, 4] {
+        assert!(rows.clone().any(|row| {
+            row[phase..]
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .any(|pair| pair[3] != pair[7])
+        }));
+    }
+}
+
+#[test]
 fn ready_fonts_wait_for_sync_and_do_not_change_other_instances() {
     let mut first = FontSystem::new(None, 18.0, 1);
     let mut second = FontSystem::new(None, 18.0, 1);

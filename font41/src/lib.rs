@@ -608,6 +608,29 @@ impl FontSystem {
         synthetic_bold: bool,
         x_scale: f32,
     ) -> RasterizedGlyph {
+        self.rasterize_styled_glyph_with_scale(
+            font_index,
+            glyph_index,
+            cells_wide,
+            drcs,
+            foreground,
+            synthetic_bold,
+            x_scale,
+            [1.0, 1.0],
+        )
+    }
+
+    pub fn rasterize_styled_glyph_with_scale(
+        &self,
+        font_index: usize,
+        glyph_index: u16,
+        cells_wide: u32,
+        drcs: Option<DrcsContext<'_>>,
+        foreground: [u8; 3],
+        synthetic_bold: bool,
+        x_scale: f32,
+        layout_scale: [f32; 2],
+    ) -> RasterizedGlyph {
         let mut glyph = rasterize::rasterize_glyph(
             self,
             font_index,
@@ -617,6 +640,7 @@ impl FontSystem {
             foreground,
             synthetic_bold,
             x_scale,
+            layout_scale,
         );
         if synthetic_bold && glyph.is_color {
             rasterize::embolden_color_bitmap(&mut glyph);

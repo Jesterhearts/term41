@@ -50,6 +50,7 @@ use renderer41::paint::status_line_label_row;
 use renderer41::paint::visible_row_cols;
 use renderer41::text::collect_row_glyphs;
 use renderer41::text::drcs_geometry_class;
+#[cfg(test)]
 use renderer41::text::glyph_x;
 #[cfg(test)]
 use renderer41::text::glyph_y;

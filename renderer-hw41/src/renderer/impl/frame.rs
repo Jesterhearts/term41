@@ -20,7 +20,8 @@ use renderer41::frame_state::blink_phase_off;
 use renderer41::frame_state::next_text_blink_deadline;
 use renderer41::overlay::ImeAnchor;
 use renderer41::paint::cell_background_spans;
-use renderer41::text::terminal_glyph_y;
+use renderer41::text::raster_glyph_x;
+use renderer41::text::raster_terminal_glyph_y;
 use renderer41::text::terminal_ink_rows;
 use smol_str::SmolStr;
 use terminal41::RowSnapshot;
@@ -64,7 +65,6 @@ use super::collect_row_glyphs;
 use super::dirty_rect_clear_geometry;
 use super::drcs_geometry_class;
 use super::geometry::LayerRect;
-use super::glyph_x;
 use super::gutter_fill_bg_for_col0;
 use super::image_batch_for_page;
 use super::image_render_order;
@@ -903,7 +903,8 @@ pub(super) fn append_row_glyphs(
         rapid_blink_off,
     );
     for glyph in glyphs {
-        let slot = match renderer.glyph_atlas.ensure_cached(
+        let raster_scale = glyph.raster_scale();
+        let slot = match renderer.glyph_atlas.ensure_cached_with_scale(
             &renderer.device,
             &renderer.queue,
             font_system,
@@ -914,6 +915,7 @@ pub(super) fn append_row_glyphs(
             drcs_geometry_class(snap).map(|geometry| (geometry, snap.drcs_glyphs.clone())),
             [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
             glyph.x_scale,
+            raster_scale,
         ) {
             Some(e) => e,
             None => {
@@ -929,18 +931,20 @@ pub(super) fn append_row_glyphs(
         let sy = slot.y();
         let sw = slot.width();
         let sh = slot.height();
-        let Some((glyph_x, atlas_x)) = glyph_x(
+        let Some((glyph_x, atlas_x)) = raster_glyph_x(
             glyph.col as f32 * effective_cell_w + layout.gutter_px,
             layout.cell_w,
             glyph.layout,
-            slot.bearing_x as f32 + glyph.x_offset,
+            slot.bearing_x as f32 / raster_scale[0] + glyph.x_offset,
             sx as f32..(sx + sw) as f32,
+            raster_scale[0],
         ) else {
             continue;
         };
 
-        let glyph_offset = layout.baseline - slot.bearing_y as f32 - glyph.y_offset;
-        let Some((glyph_y, atlas_y)) = terminal_glyph_y(
+        let glyph_offset =
+            layout.baseline - slot.bearing_y as f32 / raster_scale[1] - glyph.y_offset;
+        let Some((glyph_y, atlas_y)) = raster_terminal_glyph_y(
             glyph.fills_cell,
             y,
             layout.cell_h,
@@ -953,6 +957,7 @@ pub(super) fn append_row_glyphs(
                 layout.cell_h,
                 font_system.cell_height,
             ),
+            raster_scale[1],
         ) else {
             continue;
         };

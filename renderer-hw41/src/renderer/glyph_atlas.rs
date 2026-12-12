@@ -43,6 +43,7 @@ pub type GlyphKey = (
     Option<font41::DrcsGeometryClass>,
     Option<[u8; 3]>,
     u32,
+    [u32; 2],
 );
 
 /// A cached glyph: its atlas region plus the font metrics needed to position
@@ -303,6 +304,35 @@ impl GlyphAtlas {
         foreground: [u8; 3],
         x_scale: f32,
     ) -> Option<GlyphSlot> {
+        self.ensure_cached_with_scale(
+            device,
+            queue,
+            font_system,
+            font_index,
+            glyph_id,
+            cells_wide,
+            synthetic_bold,
+            drcs,
+            foreground,
+            x_scale,
+            [1.0, 1.0],
+        )
+    }
+
+    pub fn ensure_cached_with_scale(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        font_system: &FontSystem,
+        font_index: usize,
+        glyph_id: u16,
+        cells_wide: u8,
+        synthetic_bold: bool,
+        drcs: Option<(font41::DrcsGeometryClass, font41::DrcsGlyphMap)>,
+        foreground: [u8; 3],
+        x_scale: f32,
+        raster_scale: [f32; 2],
+    ) -> Option<GlyphSlot> {
         let drcs = drcs.filter(|_| font_index == font41::DRCS_FONT_INDEX);
         let key = (
             font_index,
@@ -312,6 +342,7 @@ impl GlyphAtlas {
             drcs.as_ref().map(|(g, _)| *g),
             font_system.colr_foreground(font_index, foreground),
             x_scale.to_bits(),
+            raster_scale.map(f32::to_bits),
         );
 
         if let Some(slot) = self.cache.get(&key).copied() {
@@ -328,7 +359,7 @@ impl GlyphAtlas {
             geometry: *geometry,
             glyphs,
         });
-        let glyph = font_system.rasterize_styled_glyph_with_x_scale(
+        let glyph = font_system.rasterize_styled_glyph_with_scale(
             font_index,
             glyph_id,
             cells_wide as u32,
@@ -336,6 +367,7 @@ impl GlyphAtlas {
             foreground,
             synthetic_bold,
             x_scale,
+            raster_scale,
         );
 
         let dimensions = if glyph.width == 0 || glyph.height == 0 {
@@ -769,6 +801,57 @@ mod tests {
             (hit.page_index, hit.x(), hit.y()),
             (slot.page_index, slot.x(), slot.y())
         );
+        queue.submit([]);
+        atlas.end_frame();
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn terminal_atlas_distinguishes_raster_axes_and_reuses_double_height_halves() {
+        let (device, queue) = graphics_device();
+        let mut atlas = GlyphAtlas::new(&device);
+        let mut fonts = FontSystem::new(None, 20.0, 1);
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"H\r\n\x1b#6H\r\n\x1b#3H\r\n\x1b#4H");
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        atlas.begin_frame(fonts.font_generation(), &snap.drcs_glyphs);
+        let [normal, wide, top, bottom] = [0, 1, 2, 3].map(|row| {
+            let glyph = renderer41::text::collect_row_glyphs(
+                &mut fonts,
+                snap,
+                &snap.rows[row as usize],
+                row,
+                1,
+                None,
+                false,
+                false,
+            )
+            .remove(0);
+            atlas
+                .ensure_cached_with_scale(
+                    &device,
+                    &queue,
+                    &fonts,
+                    glyph.font_index,
+                    glyph.glyph_id,
+                    glyph.cells_wide,
+                    glyph.synth_bold,
+                    None,
+                    [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
+                    glyph.x_scale,
+                    glyph.raster_scale(),
+                )
+                .unwrap()
+        });
+        let location = |slot: GlyphSlot| (slot.page_index, slot.x(), slot.y());
+        assert_eq!(atlas.cache.len(), 3);
+        assert_ne!(location(normal), location(wide));
+        assert_ne!(location(wide), location(top));
+        assert_eq!(location(top), location(bottom));
+        assert!(wide.width() > normal.width());
+        assert_eq!(wide.height(), normal.height());
+        assert!(top.height() > wide.height());
         queue.submit([]);
         atlas.end_frame();
     }

@@ -36,8 +36,8 @@ use read_fonts::tables::loca::Loca;
 use read_fonts::types::GlyphId;
 
 use super::RasterizedGlyph;
-use crate::rasterize::COLOR_BITMAP_PAD;
 use crate::rasterize::ColorRasterSize;
+use crate::rasterize::color_raster_dimensions;
 
 const MAX_COLR_PIXELS: u32 = 1024 * 1024;
 
@@ -66,6 +66,7 @@ pub fn rasterize_colr(
     cell_height: u32,
     supersample: u32,
     foreground: [u8; 3],
+    layout_scale: [f32; 2],
 ) -> Option<RasterizedGlyph> {
     let colr = font.colr().ok()?;
     let loca = font.loca(None).ok()?;
@@ -75,7 +76,7 @@ pub fn rasterize_colr(
         entries: load_palette(font)?,
         foreground: [red, green, blue, 255],
     };
-    let layout = colr_layout(font, cell_width, cell_height, supersample)?;
+    let layout = colr_layout(font, cell_width, cell_height, supersample, layout_scale)?;
 
     rasterize_colr_v1(
         colr.clone(),
@@ -91,6 +92,7 @@ pub fn rasterize_colr(
 struct ColrLayout {
     size: ColorRasterSize,
     base_transform: Transform,
+    layout_scale: [f32; 2],
 }
 
 fn colr_layout(
@@ -98,6 +100,7 @@ fn colr_layout(
     cell_width: u32,
     cell_height: u32,
     supersample: u32,
+    layout_scale: [f32; 2],
 ) -> Option<ColrLayout> {
     // Emoji font's own horizontal metrics. We fit the emoji's natural line
     // height (ascent + |descent|) to `cell_height`, and additionally cap the
@@ -114,22 +117,32 @@ fn colr_layout(
     let scale_w = cell_width as f32 / ascent_units.max(1.0);
     let scale = scale_h.min(scale_w);
     // COLR composites can allocate several render targets per glyph.
-    let size = ColorRasterSize::new(cell_width, cell_height, supersample, MAX_COLR_PIXELS)?;
+    let size = ColorRasterSize::new(
+        cell_width,
+        cell_height,
+        supersample,
+        MAX_COLR_PIXELS,
+        layout_scale,
+    )?;
+    let (_, _, pad_x, pad_y) = color_raster_dimensions(cell_width, cell_height, layout_scale)?;
 
     // Base transform: font units (y-up) -> pixel coords (y-down). Center the
     // approximate ink box (ascent-sized, square) inside the cell. The em
     // box would leave an unused descender strip that biases the glyph
     // upward; the ascent box is a better fit for where the ink actually is.
     let ink_box = ascent_units * scale;
-    let x_origin = COLOR_BITMAP_PAD as f32 + ((cell_width as f32 - ink_box) * 0.5).max(0.0);
-    let y_origin =
-        COLOR_BITMAP_PAD as f32 + ((cell_height as f32 - ink_box) * 0.5).max(0.0) + ink_box;
+    let [layout_x, layout_y] = layout_scale;
+    let x_center = ((cell_width as f32 - ink_box) * 0.5).max(0.0);
+    let y_center = ((cell_height as f32 - ink_box) * 0.5).max(0.0);
+    let x_origin = pad_x as f32 + x_center * layout_x;
+    let y_origin = pad_y as f32 + y_center * layout_y + ink_box * layout_y;
     let samples = size.samples_per_axis as f32;
-    let base_transform = Transform::scale(scale * samples, -scale * samples)
+    let base_transform = Transform::scale(scale * layout_x * samples, -scale * layout_y * samples)
         .then_translate(raqote::Vector::new(x_origin * samples, y_origin * samples));
     Some(ColrLayout {
         size,
         base_transform,
+        layout_scale,
     })
 }
 
@@ -155,6 +168,7 @@ fn rasterize_colr_v1<'a>(
         width,
         height,
         transforms: vec![layout.base_transform],
+        layout_scale: layout.layout_scale,
         current_path: clip,
         outer_paths: Vec::new(),
         visited: HashSet::new(),
@@ -208,6 +222,7 @@ fn rasterize_colr_v0<'a>(
         width,
         height,
         transforms: vec![layout.base_transform],
+        layout_scale: layout.layout_scale,
         current_path: None,
         outer_paths: Vec::new(),
         visited: HashSet::new(),
@@ -243,6 +258,7 @@ struct Painter<'a> {
     width: i32,
     height: i32,
     transforms: Vec<Transform>,
+    layout_scale: [f32; 2],
     /// Base clip box or the current `PaintGlyph` outline.
     current_path: Option<Path>,
     outer_paths: Vec<Path>,
@@ -769,10 +785,16 @@ impl<'a> Painter<'a> {
         if stops.is_empty() {
             return;
         }
-        let tfm = self.current_transform();
+        let [layout_x, layout_y] = self.layout_scale;
+        let unstretch = if layout_x == layout_y {
+            Transform::identity()
+        } else {
+            Transform::scale(layout_x.recip(), layout_y.recip())
+        };
+        let tfm = self.current_transform().then(&unstretch);
         let [p0, p1, p2] = points.map(|[x, y]| tfm.transform_point(raqote::Point::new(x, y)));
-        // The line from p0 to p2 has constant color. Project p1 onto
-        // its normal in device space so skewed paints keep that property.
+        // Project p1 onto the normal of the constant-color line p0–p2 in
+        // unstretched device space.
         let normal = raqote::Point::new(p2.y - p0.y, p0.x - p2.x);
         let length_squared = normal.x * normal.x + normal.y * normal.y;
         let end = if length_squared == 0.0 {
@@ -789,12 +811,13 @@ impl<'a> Painter<'a> {
             return;
         }
         let grad = raqote_gradient(&stops, first, last);
-        let src = Source::new_linear_gradient(
-            grad,
-            p0.lerp(end, first),
-            p0.lerp(end, last),
-            extend_spread(extend),
-        );
+        let spread = extend_spread(extend);
+        let Source::LinearGradient(grad, spread, to_gradient) =
+            Source::new_linear_gradient(grad, p0.lerp(end, first), p0.lerp(end, last), spread)
+        else {
+            unreachable!();
+        };
+        let src = Source::LinearGradient(grad, spread, unstretch.then(&to_gradient));
         self.fill_clipped(path, &src);
     }
 
@@ -1386,6 +1409,7 @@ mod tests {
                     width: 2,
                     height: 2,
                     transforms: vec![Transform::identity()],
+                    layout_scale: [1.0; 2],
                     current_path: None,
                     outer_paths: Vec::new(),
                     visited: HashSet::new(),
@@ -1415,8 +1439,8 @@ mod tests {
         // Both glyphs use the same solid paint and rectangle in font units.
         // Glyph 1 defines the rectangle as a ClipBox; glyph 2 uses PaintGlyph.
         let font = FontRef::new(include_bytes!("../resources/fonts/colr-clip-test.ttf")).unwrap();
-        let clipped = rasterize_colr(&font, 1, 16, 16, 2, [0; 3]).unwrap();
-        let outlined = rasterize_colr(&font, 2, 16, 16, 2, [0; 3]).unwrap();
+        let clipped = rasterize_colr(&font, 1, 16, 16, 2, [0; 3], [1.0; 2]).unwrap();
+        let outlined = rasterize_colr(&font, 2, 16, 16, 2, [0; 3], [1.0; 2]).unwrap();
         assert_eq!(clipped.bitmap, outlined.bitmap);
         let pixel = |x, y| {
             let offset = ((y * clipped.width + x) * 4) as usize;
@@ -1425,5 +1449,80 @@ mod tests {
         assert_eq!(pixel(0, 0), [0, 0, 0, 0]);
         assert_eq!(pixel(10, 9), [255, 0, 0, 255]);
         assert_eq!(pixel(clipped.width - 1, clipped.height - 1), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn anisotropic_layout_stretches_linear_gradient_colors_with_the_glyph() {
+        let font = FontRef::new(include_bytes!("../resources/fonts/colr-clip-test.ttf")).unwrap();
+        let render = |layout_scale: [f32; 2]| {
+            let [sx, sy] = layout_scale;
+            let width = (4.0 * sx) as i32;
+            let height = (4.0 * sy) as i32;
+            let mut painter = Painter {
+                colr: font.colr().unwrap(),
+                palette: ColrPalette {
+                    entries: Vec::new(),
+                    foreground: [0; 4],
+                },
+                loca: font.loca(None).unwrap(),
+                glyf: font.glyf().unwrap(),
+                dt: DrawTarget::new(width, height),
+                width,
+                height,
+                transforms: vec![Transform::scale(sx, sy)],
+                layout_scale,
+                current_path: None,
+                outer_paths: Vec::new(),
+                visited: HashSet::new(),
+                paint_depth: 0,
+                paints_left: 1024,
+            };
+            let mut path = PathBuilder::new();
+            path.rect(0.0, 0.0, width as f32, height as f32);
+            let stops = vec![
+                ColrStop {
+                    position: 0.0,
+                    rgba: [255, 0, 0, 255],
+                },
+                ColrStop {
+                    position: 1.0,
+                    rgba: [0, 0, 255, 255],
+                },
+            ];
+            painter.fill_linear_gradient(
+                &path.finish(),
+                stops,
+                Extend::Pad,
+                [[0.0, 0.0], [4.0, 0.0], [-4.0, 4.0]],
+            );
+            painter.dt.into_vec()
+        };
+        let base = render([1.0, 1.0]);
+        let scaled = render([3.0, 1.0]);
+        for y in 0..4 {
+            for x in 0..4 {
+                assert_eq!(base[y * 4 + x], scaled[y * 12 + x * 3 + 1]);
+            }
+        }
+    }
+
+    #[test]
+    fn colr_scales_clips_and_outlines_at_target_resolution() {
+        let font = FontRef::new(include_bytes!("../resources/fonts/colr-clip-test.ttf")).unwrap();
+        let native = colr_layout(&font, 16, 16, 1, [1.0; 2]).unwrap();
+        let scaled = colr_layout(&font, 16, 16, 1, [1.25, 2.0]).unwrap();
+        let point = raqote::Point::new(250.0, 350.0);
+        let base_point = native.base_transform.transform_point(point);
+        let scaled_point = scaled.base_transform.transform_point(point);
+        assert!((scaled_point.x - ((base_point.x - 2.0) * 1.25 + 3.0)).abs() < 0.0001);
+        assert!((scaled_point.y - base_point.y * 2.0).abs() < 0.0001);
+
+        let clipped = rasterize_colr(&font, 1, 16, 16, 2, [0; 3], [1.25, 2.0]).unwrap();
+        let outlined = rasterize_colr(&font, 2, 16, 16, 2, [0; 3], [1.25, 2.0]).unwrap();
+        assert_eq!((clipped.width, clipped.height), (26, 40));
+        assert_eq!(clipped.bitmap, outlined.bitmap);
+        let pixels = clipped.bitmap.as_chunks::<4>().0;
+        assert_eq!(pixels[0], [0; 4]);
+        assert_eq!(pixels[18 * 26 + 13], [255, 0, 0, 255]);
     }
 }

@@ -35,9 +35,17 @@ pub(crate) fn rasterize_glyph(
     foreground: [u8; 3],
     synthetic_bold: bool,
     x_scale: f32,
+    layout_scale: [f32; 2],
 ) -> RasterizedGlyph {
+    let [layout_x, layout_y] = layout_scale;
+    if !layout_scale
+        .into_iter()
+        .all(|scale| scale.is_finite() && scale > 0.0)
+    {
+        return empty_glyph();
+    }
     if font_index == MISSING_FONT_INDEX {
-        return missing_glyph(font_system);
+        return missing_glyph(font_system, layout_scale);
     }
     // Legacy shapes (block elements, braille, sextants, SFLC 1/8 blocks)
     // bypass the font entirely -- they render as cell-filling solid tiles
@@ -47,9 +55,9 @@ pub(crate) fn rasterize_glyph(
         debug!("rasterizing legacy glyph {glyph_index} for cell span {cells_wide}");
         return legacy::rasterize(
             glyph_index,
-            font_system.cell_width,
-            font_system.cell_height,
-            font_system.ascent,
+            scaled_dimension(font_system.cell_width, layout_x),
+            scaled_dimension(font_system.cell_height, layout_y),
+            (font_system.ascent.floor() * layout_y).round(),
             font_system.supersample,
         );
     }
@@ -90,9 +98,10 @@ pub(crate) fn rasterize_glyph(
         font_system.cell_height,
         font_system.supersample,
         foreground,
+        layout_scale,
     ) {
         debug!("rasterized COLR glyph {glyph_index} for cell span {cells_wide}");
-        return position_color_bitmap(glyph, font_system.ascent);
+        return position_color_bitmap(glyph, font_system.ascent, layout_scale);
     }
     if let Some(glyph) = svg::rasterize_svg(
         &font,
@@ -102,21 +111,30 @@ pub(crate) fn rasterize_glyph(
         font_system.cell_height,
         font_system.supersample,
         foreground,
+        layout_scale,
     ) {
         debug!("rasterized SVG glyph {glyph_index} for cell span {cells_wide}");
-        return position_color_bitmap(glyph, font_system.ascent);
+        return position_color_bitmap(glyph, font_system.ascent, layout_scale);
     }
-    if let Some(glyph) =
-        bitmap::rasterize_sbix(&font, glyph_index, target_w, font_system.cell_height)
-    {
+    if let Some(glyph) = bitmap::rasterize_sbix(
+        &font,
+        glyph_index,
+        target_w,
+        font_system.cell_height,
+        layout_scale,
+    ) {
         debug!("rasterized sbix glyph {glyph_index} for cell span {cells_wide}");
-        return position_color_bitmap(glyph, font_system.ascent);
+        return position_color_bitmap(glyph, font_system.ascent, layout_scale);
     }
-    if let Some(glyph) =
-        bitmap::rasterize_cbdt(&font, glyph_index, target_w, font_system.cell_height)
-    {
+    if let Some(glyph) = bitmap::rasterize_cbdt(
+        &font,
+        glyph_index,
+        target_w,
+        font_system.cell_height,
+        layout_scale,
+    ) {
         debug!("rasterized CBDT glyph {glyph_index} for cell span {cells_wide}");
-        return position_color_bitmap(glyph, font_system.ascent);
+        return position_color_bitmap(glyph, font_system.ascent, layout_scale);
     }
 
     let loca = match font.loca(None) {
@@ -143,12 +161,25 @@ pub(crate) fn rasterize_glyph(
         font_system.supersample,
         synthetic_bold,
         x_scale,
+        layout_scale,
     )
 }
 
-fn missing_glyph(font_system: &FontSystem) -> RasterizedGlyph {
-    let width = (font_system.cell_width / 2).max(1);
-    let height = (font_system.cell_height / 2).max(1);
+fn scaled_dimension(
+    base: u32,
+    scale: f32,
+) -> u32 {
+    (base as f32 * scale).ceil() as u32
+}
+
+fn missing_glyph(
+    font_system: &FontSystem,
+    [scale_x, scale_y]: [f32; 2],
+) -> RasterizedGlyph {
+    let base_width = (font_system.cell_width / 2).max(1);
+    let base_height = (font_system.cell_height / 2).max(1);
+    let width = scaled_dimension(base_width, scale_x);
+    let height = scaled_dimension(base_height, scale_y);
     let Some(area) = width
         .checked_mul(height)
         .filter(|&area| area <= MAX_GLYPH_PIXELS)
@@ -166,9 +197,11 @@ fn missing_glyph(font_system: &FontSystem) -> RasterizedGlyph {
         bitmap: pixels,
         width,
         height,
-        bearing_x: ((font_system.cell_width - width) / 2) as i32,
-        bearing_y: font_system.ascent.round() as i32
-            - ((font_system.cell_height - height) / 2) as i32,
+        bearing_x: (((font_system.cell_width - base_width) / 2) as f32 * scale_x).round() as i32,
+        bearing_y: ((font_system.ascent.round()
+            - ((font_system.cell_height - base_height) / 2) as f32)
+            * scale_y)
+            .round() as i32,
         is_color: false,
     }
 }
@@ -190,12 +223,27 @@ pub(crate) fn has_standalone_color_glyph(
 fn position_color_bitmap(
     mut glyph: RasterizedGlyph,
     ascent: f32,
+    [scale_x, scale_y]: [f32; 2],
 ) -> RasterizedGlyph {
     // The color glyph paths draw within a cell box with equal padding on
     // each edge. Align that box to the terminal baseline, which can differ
     // from the emoji font's own ascent.
-    glyph.bearing_y = ascent.floor() as i32 + COLOR_BITMAP_PAD as i32;
+    glyph.bearing_x = -(scaled_dimension(COLOR_BITMAP_PAD, scale_x) as i32);
+    glyph.bearing_y = (ascent.floor() * scale_y).round() as i32
+        + scaled_dimension(COLOR_BITMAP_PAD, scale_y) as i32;
     glyph
+}
+
+pub(crate) fn color_raster_dimensions(
+    cell_width: u32,
+    cell_height: u32,
+    [scale_x, scale_y]: [f32; 2],
+) -> Option<(u32, u32, u32, u32)> {
+    let pad_x = scaled_dimension(COLOR_BITMAP_PAD, scale_x);
+    let pad_y = scaled_dimension(COLOR_BITMAP_PAD, scale_y);
+    let width = scaled_dimension(cell_width, scale_x).checked_add(pad_x.checked_mul(2)?)?;
+    let height = scaled_dimension(cell_height, scale_y).checked_add(pad_y.checked_mul(2)?)?;
+    Some((width, height, pad_x, pad_y))
 }
 
 pub(crate) struct ColorRasterSize {
@@ -212,9 +260,11 @@ impl ColorRasterSize {
         cell_height: u32,
         supersample: u32,
         pixel_limit: u32,
+        layout_scale: [f32; 2],
     ) -> Option<Self> {
-        let width = i32::try_from(cell_width.checked_add(2 * COLOR_BITMAP_PAD)?).ok()?;
-        let height = i32::try_from(cell_height.checked_add(2 * COLOR_BITMAP_PAD)?).ok()?;
+        let (width, height, _, _) = color_raster_dimensions(cell_width, cell_height, layout_scale)?;
+        let width = i32::try_from(width).ok()?;
+        let height = i32::try_from(height).ok()?;
         let (sample_width, sample_height, samples_per_axis) =
             supersampled_dimensions(width, height, supersample, pixel_limit)?;
         Some(Self {
@@ -323,10 +373,11 @@ fn rasterize_outline(
     supersample: u32,
     synthetic_bold: bool,
     x_scale: f32,
+    [layout_x, layout_y]: [f32; 2],
 ) -> RasterizedGlyph {
-    // 1x bounds -- these define the output size and bearing so the glyph
-    // lands at the same position it would without supersampling.
-    let Some([left, bottom, right, top]) = outline.bounds(scale) else {
+    let scale_x = scale * layout_x;
+    let scale_y = scale * layout_y;
+    let Some([left, bottom, right, top]) = outline.bounds(1.0) else {
         return empty_glyph();
     };
     // Extra padding keeps expanded contours away from the bitmap edges.
@@ -336,10 +387,10 @@ fn rasterize_outline(
     } else {
         (0.0, 0.0)
     };
-    let x_min = (left * x_scale).floor() - padding;
-    let y_max = top.ceil() + padding;
-    let width = (((right * x_scale).ceil() + padding - x_min) as i32).saturating_add(2);
-    let height = ((y_max - bottom.floor() + padding) as i32).saturating_add(2);
+    let x_min = (left * scale_x * x_scale).floor() - padding;
+    let y_max = (top * scale_y).ceil() + padding;
+    let width = (((right * scale_x * x_scale).ceil() + padding - x_min) as i32).saturating_add(2);
+    let height = ((y_max - (bottom * scale_y).floor() + padding) as i32).saturating_add(2);
 
     let Some((ss_w, ss_h, ss)) =
         supersampled_dimensions(width, height, supersample, MAX_GLYPH_PIXELS)
@@ -348,18 +399,20 @@ fn rasterize_outline(
     };
 
     // Rasterize at supersampled resolution then downsample.
-    let ss_scale = scale * ss as f32;
+    let ss_scale_x = scale_x * ss as f32;
+    let ss_scale_y = scale_y * ss as f32;
     let darkening = STEM_DARKEN_SS_PX + extra_darkening * ss as f32;
     let x_origin = if x_scale == 1.0 {
         x_min * ss as f32
     } else {
         0.0
     };
+    let y_origin = y_max * ss as f32;
     let mut builder = PathBuilder::new();
     for contour in outline.contours() {
         let points = contour.iter().map(|point| {
-            let x = point.position.x * ss_scale - x_origin + OUTLINE_INSET_SS_PX;
-            let y = y_max * ss as f32 - point.position.y * ss_scale + OUTLINE_INSET_SS_PX;
+            let x = point.position.x * ss_scale_x - x_origin + OUTLINE_INSET_SS_PX;
+            let y = y_origin - point.position.y * ss_scale_y + OUTLINE_INSET_SS_PX;
             (x, y, point.on_curve)
         });
         append_contour(&mut builder, points, darkening);
@@ -563,6 +616,26 @@ fn emboldening_grows_outer_outline_and_shrinks_hole() {
 
 #[cfg(test)]
 #[test]
+fn scaled_outline_matches_rasterizing_at_the_target_font_size() {
+    let font = read_fonts::FontRef::new(crate::FAIRFAX_HD).unwrap();
+    let loca = font.loca(None).unwrap();
+    let glyf = font.glyf().unwrap();
+    let id = GlyphId::new(crate::charmap::charmap_lookup(&font, 'O'));
+    let outline =
+        collect_outline(loca.get_glyf(id, &glyf).unwrap().unwrap(), &loca, &glyf).unwrap();
+    let scale = 16.0 / f32::from(font.head().unwrap().units_per_em());
+    for (samples, bold, fit) in [(1, false, 1.0), (4, true, 0.75)] {
+        let scaled = rasterize_outline(&outline, scale, samples, bold, fit, [4.0; 2]);
+        let native = rasterize_outline(&outline, scale * 4.0, samples, bold, fit, [1.0; 2]);
+        assert_eq!((scaled.width, scaled.height), (native.width, native.height));
+        assert_eq!(scaled.bearing_x, native.bearing_x);
+        assert_eq!(scaled.bearing_y, native.bearing_y);
+        assert!(scaled.bitmap == native.bitmap);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn truetype_synthetic_bold_thickens_a_glyph_with_a_hole() {
     let font = read_fonts::FontRef::new(crate::FAIRFAX_HD).unwrap();
     let loca = font.loca(None).unwrap();
@@ -572,7 +645,7 @@ fn truetype_synthetic_bold_thickens_a_glyph_with_a_hole() {
         collect_outline(loca.get_glyf(id, &glyf).unwrap().unwrap(), &loca, &glyf).unwrap();
     let scale = 19.0 / f32::from(font.head().unwrap().units_per_em());
     let ink = |bold| {
-        rasterize_outline(&outline, scale, 4, bold, 1.0)
+        rasterize_outline(&outline, scale, 4, bold, 1.0, [1.0, 1.0])
             .bitmap
             .into_iter()
             .map(u64::from)

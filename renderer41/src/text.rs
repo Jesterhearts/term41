@@ -76,6 +76,17 @@ pub struct CollectedGlyph {
     pub fills_cell: bool,
 }
 
+impl CollectedGlyph {
+    pub fn raster_scale(&self) -> [f32; 2] {
+        if self.font_index == font41::DRCS_FONT_INDEX {
+            return [1.0; 2];
+        }
+        let (_, scale_x, _) = self.layout.horizontal_layout();
+        let (_, scale_y) = self.layout.size.vertical_layout(self.layout.row_offset);
+        [scale_x.max(1.0), scale_y.max(1.0)]
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct GlyphLayout {
     pub size: TextSize,
@@ -108,6 +119,14 @@ impl GlyphLayout {
     pub fn line(line_attr: terminal41::LineAttr) -> Self {
         let (size, row_offset) = line_attr.text_layout();
         Self::new(size, row_offset, None)
+    }
+
+    fn horizontal_layout(self) -> (f32, f32, f32) {
+        let (left, base_scale) = self.size.horizontal_layout(self.columns.unwrap_or(0));
+        let (scale, shift) = self.horizontal_fit.map_or((base_scale, 0.0), |fit| {
+            (base_scale * fit.scale, fit.shift_px)
+        });
+        (left, scale, shift)
     }
 
     pub fn baseline_y(
@@ -177,6 +196,21 @@ pub fn terminal_glyph_y(
     texture: Range<f32>,
     ink_rows: Option<(u32, u32)>,
 ) -> Option<(Range<f32>, Range<f32>)> {
+    raster_terminal_glyph_y(
+        fills_cell, row_top, cell_h, layout, offset, texture, ink_rows, 1.0,
+    )
+}
+
+pub fn raster_terminal_glyph_y(
+    fills_cell: bool,
+    row_top: f32,
+    cell_h: f32,
+    layout: GlyphLayout,
+    offset: f32,
+    texture: Range<f32>,
+    ink_rows: Option<(u32, u32)>,
+    raster_scale: f32,
+) -> Option<(Range<f32>, Range<f32>)> {
     let (top, scale) = layout.size.vertical_layout(layout.row_offset);
     let origin = row_top + top * cell_h;
     let row = row_top..row_top + cell_h;
@@ -191,6 +225,7 @@ pub fn terminal_glyph_y(
     } else {
         y
     };
+    let scale = scale / raster_scale;
     let (y, scale) = if layout.columns.is_none()
         && layout.size.rows() == 1
         && let Some((first, end)) = ink_rows
@@ -243,18 +278,25 @@ pub fn glyph_x(
     offset: f32,
     texture: Range<f32>,
 ) -> Option<(Range<f32>, Range<f32>)> {
-    let columns = layout.columns.unwrap_or(0);
-    let (left, base_scale) = layout.size.horizontal_layout(columns);
-    let (scale, shift) = layout.horizontal_fit.map_or((base_scale, 0.0), |fit| {
-        (base_scale * fit.scale, fit.shift_px)
-    });
+    raster_glyph_x(cell_left, cell_w, layout, offset, texture, 1.0)
+}
+
+pub fn raster_glyph_x(
+    cell_left: f32,
+    cell_w: f32,
+    layout: GlyphLayout,
+    offset: f32,
+    texture: Range<f32>,
+    raster_scale: f32,
+) -> Option<(Range<f32>, Range<f32>)> {
+    let (left, scale, shift) = layout.horizontal_layout();
     let x = cell_left + left * cell_w + offset * scale + shift;
-    let (x, clip) = if layout.columns.is_some() {
+    let (x, clip) = if let Some(columns) = layout.columns {
         (x, cell_left..cell_left + columns as f32 * cell_w)
     } else {
         (x.floor(), f32::NEG_INFINITY..f32::INFINITY)
     };
-    glyph_axis(x, scale, texture, clip)
+    glyph_axis(x, scale / raster_scale, texture, clip)
 }
 
 pub fn italic_shear(
@@ -579,6 +621,81 @@ mod tests {
             };
             assert!(coverage(bold) > coverage(regular));
         }
+    }
+
+    #[test]
+    fn kitty_scaled_outline_uses_native_pixels_across_row_slices() {
+        let mut fonts = FontSystem::new(None, 16.0, 4);
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b]66;s=3:n=1:d=2;O\x07");
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        let cell_w = fonts.cell_width as f32;
+        let cell_h = fonts.cell_height as f32;
+        let mut previous = None;
+        let mut visible_rows = 0;
+        for row in 0..3 {
+            let glyphs = collect_row_glyphs(
+                &mut fonts,
+                snap,
+                &snap.rows[row as usize],
+                row,
+                3,
+                None,
+                false,
+                false,
+            );
+            let [glyph] = glyphs.as_slice() else {
+                panic!("expected one scaled glyph per slice");
+            };
+            let scale = glyph.raster_scale();
+            assert_eq!(scale, [1.5; 2]);
+            let raster = fonts.rasterize_styled_glyph_with_scale(
+                glyph.font_index,
+                glyph.glyph_id,
+                glyph.cells_wide.into(),
+                None,
+                [0; 3],
+                glyph.synth_bold,
+                glyph.x_scale,
+                scale,
+            );
+            let base =
+                fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, glyph.cells_wide.into());
+            assert!(raster.width > base.width && raster.height > base.height);
+            let (draw_x, tex_x) = raster_glyph_x(
+                0.0,
+                cell_w,
+                glyph.layout,
+                raster.bearing_x as f32 / scale[0] + glyph.x_offset,
+                0.0..raster.width as f32,
+                scale[0],
+            )
+            .unwrap();
+            assert_eq!(draw_x.end - draw_x.start, tex_x.end - tex_x.start);
+            assert!(draw_x.start >= 0.0 && draw_x.end <= 3.0 * cell_w);
+            let row_top = row as f32 * cell_h;
+            if let Some((draw_y, tex_y)) = raster_terminal_glyph_y(
+                false,
+                row_top,
+                cell_h,
+                glyph.layout,
+                fonts.baseline_offset() - raster.bearing_y as f32 / scale[1] - glyph.y_offset,
+                0.0..raster.height as f32,
+                raster.ink_rows(),
+                scale[1],
+            ) {
+                assert!((draw_y.end - draw_y.start - (tex_y.end - tex_y.start)).abs() < 0.001);
+                assert!(draw_y.start >= row_top && draw_y.end <= row_top + cell_h);
+                if let Some((draw_end, tex_end)) = previous {
+                    assert_eq!(draw_y.start, draw_end);
+                    assert_eq!(tex_y.start, tex_end);
+                }
+                previous = Some((draw_y.end, tex_y.end));
+                visible_rows += 1;
+            }
+        }
+        assert_eq!(visible_rows, 2);
     }
 
     #[test]

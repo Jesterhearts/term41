@@ -20,9 +20,9 @@ use resvg::tiny_skia::Transform;
 use resvg::usvg;
 
 use super::RasterizedGlyph;
-use crate::rasterize::COLOR_BITMAP_PAD;
 use crate::rasterize::ColorRasterSize;
 use crate::rasterize::MAX_GLYPH_PIXELS;
+use crate::rasterize::color_raster_dimensions;
 
 const MAX_SVG_BYTES: usize = 1024 * 1024;
 
@@ -66,6 +66,7 @@ pub(crate) fn rasterize_svg(
     cell_height: u32,
     supersample: u32,
     foreground: [u8; 3],
+    layout_scale: [f32; 2],
 ) -> Option<RasterizedGlyph> {
     let svg = font.svg().ok()?;
     let raw = svg.glyph_data(GlyphId::new(glyph_id as u32))?;
@@ -79,6 +80,7 @@ pub(crate) fn rasterize_svg(
         cell_width,
         cell_height,
         supersample,
+        layout_scale,
     )
 }
 
@@ -144,6 +146,7 @@ fn render_svg(
     cell_width: u32,
     cell_height: u32,
     supersample: u32,
+    layout_scale: [f32; 2],
 ) -> Option<RasterizedGlyph> {
     // `render_node` translates the node so its bounding box starts at the
     // origin. Without a glyph node, fit the entire SVG viewport instead.
@@ -157,12 +160,22 @@ fn render_svg(
     let scale = clamp_scale(scale, src_w, src_h, cell_width, cell_height);
     let scaled_w = (src_w * scale).round() as u32;
     let scaled_h = (src_h * scale).round() as u32;
-    let x_off = COLOR_BITMAP_PAD as f32 + ((cell_width as f32 - scaled_w as f32) * 0.5).max(0.0);
-    let y_off = COLOR_BITMAP_PAD as f32 + ((cell_height as f32 - scaled_h as f32) * 0.5).max(0.0);
-    let size = ColorRasterSize::new(cell_width, cell_height, supersample, MAX_GLYPH_PIXELS)?;
+    let size = ColorRasterSize::new(
+        cell_width,
+        cell_height,
+        supersample,
+        MAX_GLYPH_PIXELS,
+        layout_scale,
+    )?;
+    let (_, _, pad_x, pad_y) = color_raster_dimensions(cell_width, cell_height, layout_scale)?;
+    let [layout_x, layout_y] = layout_scale;
+    let x_center = ((cell_width as f32 - scaled_w as f32) * 0.5).max(0.0);
+    let y_center = ((cell_height as f32 - scaled_h as f32) * 0.5).max(0.0);
+    let x_off = pad_x as f32 + x_center * layout_x;
+    let y_off = pad_y as f32 + y_center * layout_y;
     let samples = size.samples_per_axis as f32;
     let transform = Transform::from_translate(x_off * samples, y_off * samples)
-        .pre_scale(scale * samples, scale * samples);
+        .pre_scale(scale * layout_x * samples, scale * layout_y * samples);
     let mut pixmap = Pixmap::new(size.sample_width as u32, size.sample_height as u32)?;
     match node {
         Some(node) => {
@@ -212,6 +225,7 @@ fn font_scale(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rasterize::COLOR_BITMAP_PAD;
 
     #[test]
     fn current_color_follows_foreground_across_cached_renders() {
@@ -222,7 +236,7 @@ mod tests {
         let cache = SvgCache::default();
         for rgb in [[255, 0, 0], [0, 0, 255], [255, 0, 0]] {
             let tree = cache.tree(svg, rgb).unwrap();
-            let glyph = render_svg(&tree, None, 1.0, 8, 4, 1).unwrap();
+            let glyph = render_svg(&tree, None, 1.0, 8, 4, 1, [1.0; 2]).unwrap();
             let pixel = |x, y| glyph.bitmap.as_chunks::<4>().0[y * glyph.width as usize + x];
             let pad = COLOR_BITMAP_PAD as usize;
             assert_eq!(pixel(pad + 1, pad + 1), [0, 128, 0, 255]);
@@ -243,14 +257,36 @@ mod tests {
     }
 
     #[test]
+    fn scaled_svg_preserves_base_fit_and_resolves_subpixel_detail() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4">
+            <g id="glyph1">
+                <rect width="8" height="4" fill="red"/>
+                <rect x="1" width="1" height="4" fill="blue"/>
+            </g>
+        </svg>"#;
+        let tree = parse_svg(svg, [0; 3]).unwrap();
+        for node in [None, Some(tree.node_by_id("glyph1").unwrap())] {
+            let glyph = render_svg(&tree, node, 1.0, 4, 4, 1, [2.0, 3.0]).unwrap();
+            assert_eq!((glyph.width, glyph.height), (16, 24));
+            let pixel = |x: usize, y: usize| glyph.bitmap.as_chunks::<4>().0[y * 16 + x];
+            assert_eq!(pixel(5, 8), [0; 4]);
+            assert_eq!(pixel(4, 9), [255, 0, 0, 255]);
+            assert_eq!(pixel(5, 9), [0, 0, 255, 255]);
+            assert_eq!(pixel(6, 9), [255, 0, 0, 255]);
+            assert_eq!(pixel(5, 14), [0, 0, 255, 255]);
+            assert_eq!(pixel(5, 15), [0; 4]);
+        }
+    }
+
+    #[test]
     fn supersampling_preserves_svg_layout_and_premultiplied_color() {
         let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
             <path id="glyph1" d="M0 0 L8 1.7 L3.4 8 Z" fill="red" fill-opacity=".5"/>
         </svg>"#;
         let tree = parse_svg(svg, [0; 3]).unwrap();
         for node in [None, Some(tree.node_by_id("glyph1").unwrap())] {
-            let native = render_svg(&tree, node, 1.0, 10, 8, 1).unwrap();
-            let sampled = render_svg(&tree, node, 1.0, 10, 8, 4).unwrap();
+            let native = render_svg(&tree, node, 1.0, 10, 8, 1, [1.0; 2]).unwrap();
+            let sampled = render_svg(&tree, node, 1.0, 10, 8, 4, [1.0; 2]).unwrap();
             assert_eq!(
                 (sampled.width, sampled.height),
                 (native.width, native.height)

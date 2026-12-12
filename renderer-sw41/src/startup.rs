@@ -62,8 +62,8 @@ use renderer41::paint::text_cursor;
 use renderer41::paint::visible_row_cols;
 use renderer41::text::collect_row_glyphs;
 use renderer41::text::drcs_geometry_class;
-use renderer41::text::glyph_x;
-use renderer41::text::terminal_glyph_y;
+use renderer41::text::raster_glyph_x;
+use renderer41::text::raster_terminal_glyph_y;
 use renderer41::text::terminal_ink_rows;
 use smol_str::SmolStr;
 use softbuffer::Context;
@@ -84,6 +84,7 @@ type StartupGlyphKey = (
     Option<font41::DrcsGeometryClass>,
     Option<[u8; 3]>,
     u32,
+    [u32; 2],
 );
 
 const GLYPH_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -629,7 +630,8 @@ impl StartupPresenter {
             );
 
             for glyph in glyphs {
-                let raster = cached_glyph(
+                let raster_scale = glyph.raster_scale();
+                let raster = cached_glyph_with_scale(
                     &mut self.glyph_cache,
                     &self.font_system,
                     glyph.font_index,
@@ -640,26 +642,28 @@ impl StartupPresenter {
                         .map(|geometry| (geometry, frame.snap.drcs_glyphs.clone())),
                     [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
                     glyph.x_scale,
+                    raster_scale,
                 );
                 if raster.width == 0 || raster.height == 0 {
                     continue;
                 }
 
-                let Some(x) = glyph_x(
+                let Some(x) = raster_glyph_x(
                     glyph.col as f32 * effective_cell_w + gutter_w as f32,
                     layout.cell_w,
                     glyph.layout,
-                    raster.bearing_x as f32 + glyph.x_offset,
+                    raster.bearing_x as f32 / raster_scale[0] + glyph.x_offset,
                     0.0..raster.width as f32,
+                    raster_scale[0],
                 ) else {
                     continue;
                 };
-                let Some(y) = terminal_glyph_y(
+                let Some(y) = raster_terminal_glyph_y(
                     glyph.fills_cell,
                     row_top,
                     layout.cell_h,
                     glyph.layout,
-                    baseline - raster.bearing_y as f32 - glyph.y_offset,
+                    baseline - raster.bearing_y as f32 / raster_scale[1] - glyph.y_offset,
                     0.0..raster.height as f32,
                     terminal_ink_rows(
                         raster.ink_rows,
@@ -667,6 +671,7 @@ impl StartupPresenter {
                         layout.cell_h,
                         self.font_system.cell_height,
                     ),
+                    raster_scale[1],
                 ) else {
                     continue;
                 };
@@ -1913,6 +1918,32 @@ fn cached_glyph(
     foreground: [u8; 3],
     x_scale: f32,
 ) -> Arc<CachedGlyph> {
+    cached_glyph_with_scale(
+        cache,
+        font_system,
+        font_index,
+        glyph_id,
+        cells_wide,
+        synthetic_bold,
+        drcs,
+        foreground,
+        x_scale,
+        [1.0; 2],
+    )
+}
+
+fn cached_glyph_with_scale(
+    cache: &mut GlyphCache,
+    font_system: &FontSystem,
+    font_index: usize,
+    glyph_id: u16,
+    cells_wide: u8,
+    synthetic_bold: bool,
+    drcs: Option<(font41::DrcsGeometryClass, font41::DrcsGlyphMap)>,
+    foreground: [u8; 3],
+    x_scale: f32,
+    raster_scale: [f32; 2],
+) -> Arc<CachedGlyph> {
     let drcs = drcs.filter(|_| font_index == font41::DRCS_FONT_INDEX);
     let key = (
         font_index,
@@ -1922,6 +1953,7 @@ fn cached_glyph(
         drcs.as_ref().map(|(geometry, _)| *geometry),
         font_system.colr_foreground(font_index, foreground),
         x_scale.to_bits(),
+        raster_scale.map(f32::to_bits),
     );
     if let Some(glyph) = cache.rasters.get(&key) {
         return glyph.clone();
@@ -1931,7 +1963,7 @@ fn cached_glyph(
         geometry: *geometry,
         glyphs,
     });
-    let raster = font_system.rasterize_styled_glyph_with_x_scale(
+    let raster = font_system.rasterize_styled_glyph_with_scale(
         font_index,
         glyph_id,
         cells_wide as u32,
@@ -1939,6 +1971,7 @@ fn cached_glyph(
         foreground,
         synthetic_bold,
         x_scale,
+        raster_scale,
     );
     let ink_rows = if font_index == font41::DRCS_FONT_INDEX {
         None
@@ -2140,6 +2173,8 @@ fn pack_rgb(color: Srgb<u8>) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use renderer41::text::terminal_glyph_y;
+
     use super::*;
 
     #[test]
@@ -2300,6 +2335,140 @@ mod tests {
             buffer[(row_height + 1) * width..]
                 .iter()
                 .all(|&pixel| pixel == 0)
+        );
+    }
+
+    #[test]
+    fn target_resolution_axes_have_distinct_software_cache_entries() {
+        let mut fonts = FontSystem::new(None, 16.0, 2);
+        let glyph = fonts
+            .shape_row(&["H".into()], &[CellAttrs::empty()])
+            .remove(0);
+        let mut cache = GlyphCache::new();
+        let mut lookup = |raster_scale| {
+            cached_glyph_with_scale(
+                &mut cache,
+                &fonts,
+                glyph.font_index,
+                glyph.glyph_id,
+                glyph.cells_wide,
+                false,
+                None,
+                [0; 3],
+                glyph.x_scale,
+                raster_scale,
+            )
+        };
+        let natural = lookup([1.0; 2]);
+        let wide = lookup([2.0, 1.0]);
+        let tall = lookup([1.0, 2.0]);
+        let doubled = lookup([2.0; 2]);
+        assert!(wide.width > natural.width);
+        assert_eq!(wide.height, natural.height);
+        assert_eq!(tall.width, natural.width);
+        assert!(tall.height > natural.height);
+        assert_eq!(doubled.width, wide.width);
+        assert_eq!(doubled.height, tall.height);
+        for (scale, raster) in [
+            ([1.0; 2], &natural),
+            ([2.0, 1.0], &wide),
+            ([1.0, 2.0], &tall),
+            ([2.0; 2], &doubled),
+        ] {
+            assert!(Arc::ptr_eq(raster, &lookup(scale)));
+        }
+        let chrome = cached_glyph(
+            &mut cache,
+            &fonts,
+            glyph.font_index,
+            glyph.glyph_id,
+            glyph.cells_wide,
+            false,
+            None,
+            [0; 3],
+            glyph.x_scale,
+        );
+        assert!(Arc::ptr_eq(&natural, &chrome));
+        assert_eq!(cache.rasters.len(), 4);
+    }
+
+    #[test]
+    fn double_height_halves_share_a_target_resolution_software_raster() {
+        let mut fonts = FontSystem::new(None, 16.0, 2);
+        let mut snap = test_snapshot(2, 2, &[0, 1]);
+        let mut cache = GlyphCache::new();
+        let mut rasters = Vec::new();
+        for (index, line_attr) in [LineAttr::DoubleHeightTop, LineAttr::DoubleHeightBottom]
+            .into_iter()
+            .enumerate()
+        {
+            let row = Arc::make_mut(&mut snap.rows[index]);
+            row.cells[0] = "H".into();
+            row.line_attr = line_attr;
+            let glyph = collect_row_glyphs(
+                &mut fonts,
+                &snap,
+                &snap.rows[index],
+                index as u32,
+                1,
+                None,
+                false,
+                false,
+            )
+            .remove(0);
+            assert_eq!(glyph.raster_scale(), [2.0; 2]);
+            rasters.push(cached_glyph_with_scale(
+                &mut cache,
+                &fonts,
+                glyph.font_index,
+                glyph.glyph_id,
+                glyph.cells_wide,
+                glyph.synth_bold,
+                None,
+                [glyph.fg.red, glyph.fg.green, glyph.fg.blue],
+                glyph.x_scale,
+                glyph.raster_scale(),
+            ));
+        }
+        assert!(Arc::ptr_eq(&rasters[0], &rasters[1]));
+        assert_eq!(cache.rasters.len(), 1);
+    }
+
+    #[test]
+    fn target_resolution_blit_samples_each_physical_pixel_across_row_halves() {
+        let raster = RasterizedGlyph {
+            bitmap: (1..=16).flat_map(|red| [red, 0, 0, 255]).collect(),
+            width: 4,
+            height: 4,
+            bearing_x: 0,
+            bearing_y: 0,
+            is_color: true,
+        };
+        let mut buffer = [0; 16];
+        for (row_top, attr) in [
+            (0.0, LineAttr::DoubleHeightTop),
+            (2.0, LineAttr::DoubleHeightBottom),
+        ] {
+            let layout = renderer41::text::GlyphLayout::line(attr);
+            let x = raster_glyph_x(0.0, 2.0, layout, 0.0, 0.0..4.0, 2.0).unwrap();
+            let y = raster_terminal_glyph_y(false, row_top, 2.0, layout, 0.0, 0.0..4.0, None, 2.0)
+                .unwrap();
+            assert_eq!(x, (0.0..4.0, 0.0..4.0));
+            assert_eq!(y, (row_top..row_top + 2.0, row_top..row_top + 2.0));
+            blit_glyph_region(
+                &mut buffer,
+                4,
+                4,
+                x,
+                y,
+                &raster,
+                Srgb::new(255, 255, 255),
+                (0.0, 0.0),
+            );
+        }
+        assert_eq!(
+            buffer,
+            std::array::from_fn(|index| ((index + 1) as u32) << 16)
         );
     }
 
@@ -2688,7 +2857,18 @@ mod tests {
             ink_rows: None,
         });
         let mut cache = GlyphCache::new();
-        let key = |id| (0, id, 1, false, None, None, 1.0_f32.to_bits());
+        let key = |id| {
+            (
+                0,
+                id,
+                1,
+                false,
+                None,
+                None,
+                1.0_f32.to_bits(),
+                [1.0_f32.to_bits(); 2],
+            )
+        };
         let capacity = (GLYPH_CACHE_BYTES / glyph_cache_cost(&glyph)) as u16;
         for id in 0..capacity {
             cache.insert_miss(key(id), &glyph);
