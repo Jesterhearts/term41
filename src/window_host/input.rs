@@ -798,7 +798,9 @@ fn handle_command_editor_input(
         return Ok(false);
     }
     // Even a key the editor does not recognize could submit to the shell.
-    if let Some(actions) = pending_editor_actions(target) {
+    if !is_standalone_modifier(key)
+        && let Some(actions) = pending_editor_actions(target)
+    {
         actions.push(DeferredEditorAction::Key {
             key: key.clone(),
             produced_text: produced_text.cloned(),
@@ -1940,6 +1942,21 @@ pub(super) fn is_new_tab_shortcut(
     ) == Some(Action::NewTab)
 }
 
+fn is_standalone_modifier(key: &Key) -> bool {
+    matches!(
+        key,
+        Key::Named(
+            NamedKey::Alt
+                | NamedKey::AltGraph
+                | NamedKey::Control
+                | NamedKey::Hyper
+                | NamedKey::Meta
+                | NamedKey::Shift
+                | NamedKey::Super
+        )
+    )
+}
+
 fn handle_key_press(
     host: &mut WindowHost,
     key: Key,
@@ -1949,19 +1966,7 @@ fn handle_key_press(
     key_without_modifiers: Key,
     text_with_all_modifiers: Option<smol_str::SmolStr>,
 ) {
-    let fresh_non_modifier = !repeat
-        && !matches!(
-            key,
-            Key::Named(
-                NamedKey::Alt
-                    | NamedKey::AltGraph
-                    | NamedKey::Control
-                    | NamedKey::Hyper
-                    | NamedKey::Meta
-                    | NamedKey::Shift
-                    | NamedKey::Super
-            )
-        );
+    let fresh_non_modifier = !repeat && !is_standalone_modifier(&key);
     let rejected_paste_submit = if fresh_non_modifier {
         host.keyboard.rejected_paste_submit.take()
     } else {
@@ -7553,8 +7558,53 @@ mod tests {
         ));
 
         // Hold the clipboard reply while the host processes later input.
-        type_key(&mut host, Key::Character(" two".into()));
-        ctrl_m(&mut host);
+        let press = |host: &mut WindowHost, key, code, location, unmodified, text| {
+            handle_key_press(
+                host,
+                key,
+                location,
+                PhysicalKey::Code(code),
+                false,
+                unmodified,
+                text,
+            );
+        };
+        type_key(&mut host, Key::Named(NamedKey::Space));
+        for (modifier, code, mods) in [
+            (
+                NamedKey::Control,
+                KeyCode::ControlLeft,
+                ModifiersState::CONTROL,
+            ),
+            (NamedKey::Shift, KeyCode::ShiftLeft, ModifiersState::SHIFT),
+        ] {
+            let key = Key::Named(modifier);
+            handle_modifiers_changed(&mut host, mods);
+            press(&mut host, key.clone(), code, KeyLocation::Left, key, None);
+            if modifier == NamedKey::Shift {
+                press(
+                    &mut host,
+                    Key::Character("T".into()),
+                    KeyCode::KeyT,
+                    KeyLocation::Standard,
+                    Key::Character("t".into()),
+                    Some("T".into()),
+                );
+                handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyT));
+            }
+            handle_key_release(&mut host, PhysicalKey::Code(code));
+            handle_modifiers_changed(&mut host, ModifiersState::empty());
+        }
+        type_key(&mut host, Key::Character("wo".into()));
+        let enter = Key::Named(NamedKey::Enter);
+        press(
+            &mut host,
+            enter.clone(),
+            KeyCode::Enter,
+            KeyLocation::Standard,
+            enter,
+            Some("\r".into()),
+        );
         type_key(&mut host, Key::Character("after enter".into()));
         assert!(super::super::shell_editing_active(
             &host.input.endpoints[&tab_id]
@@ -7568,7 +7618,7 @@ mod tests {
         );
         assert_eq!(
             read_pty_until(&mut reader, b"\r\n", timeout),
-            b"<echo one two>\r\n"
+            b"<echo one Two>\r\n"
         );
         assert!(read_pty_until(&mut reader, b"", Duration::from_millis(30)).is_empty());
     }
