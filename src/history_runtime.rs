@@ -88,6 +88,21 @@ impl HistoryWriter {
         assert!(self.enqueue_for_directory(request, None, |_| {}));
     }
 
+    #[cfg(all(test, unix))]
+    pub(crate) fn wait_for_pending_jobs(&self) {
+        let (complete, completed) = mpsc::channel();
+        assert!(
+            self.submit(move |store| {
+                let _ = complete.send(store.map(|_| ()).map_err(ToString::to_string));
+            }),
+            "could not enqueue history writer barrier"
+        );
+        completed
+            .recv_timeout(HISTORY_TEST_TIMEOUT)
+            .expect("history writer barrier did not complete")
+            .expect("history store unavailable at writer barrier");
+    }
+
     pub(crate) fn enqueue_for_directory(
         &mut self,
         request: StoreCommandRequest,

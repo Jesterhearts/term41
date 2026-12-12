@@ -3798,6 +3798,7 @@ mod tests {
                 .text,
             accepted
         );
+        super::super::tests::wait_for_history_writer(&host);
         drop(host);
         let store = history41::open(&history_path).unwrap();
         let entries = history41::all_commands(&store).unwrap();
@@ -3928,7 +3929,8 @@ mod tests {
             }
             host.input.endpoints.remove(&id);
         }
-        drop(host); // The writer drains queued history before the store is read.
+        super::super::tests::wait_for_history_writer(&host);
+        drop(host);
         let store = history41::open(&history_path).unwrap();
         let entries =
             history41::recent_commands(&store, history41::HistoryQuery::cwd(root.path(), 10))

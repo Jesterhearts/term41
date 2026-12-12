@@ -150,6 +150,16 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
     (host, app_rx)
 }
 
+#[cfg(unix)]
+pub(super) fn wait_for_history_writer(host: &WindowHost) {
+    host.command
+        .history_writer
+        .borrow()
+        .as_ref()
+        .expect("history writer was not installed")
+        .wait_for_pending_jobs();
+}
+
 #[test]
 fn becoming_visible_wakes_the_parked_renderer() {
     use std::sync::mpsc;

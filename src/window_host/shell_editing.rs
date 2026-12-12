@@ -539,6 +539,7 @@ mod tests {
                 assert_eq!(recalled, "echo wrong token");
             }
         }
+        super::super::tests::wait_for_history_writer(&host);
         drop(host);
         let store = history41::open(&path).unwrap();
         let mut saved: Vec<_> = history41::all_commands(&store)
