@@ -155,9 +155,8 @@ fn kitty_encode_event(
 
     let (identity, accepts_text) = match input.key {
         Key::Character(text) => {
-            if input.location == KeyLocation::Numpad
-                && (all_as_escape || disambiguate && !produces_text)
-                && let Some(code) = kitty_numpad_code(input.key, input.physical)
+            if (all_as_escape || disambiguate && !produces_text)
+                && let Some(code) = kitty_numpad_code(input.key, input.location, input.physical)
             {
                 (KittyKeyIdentity::csi_u(code), true)
             } else {
@@ -201,6 +200,11 @@ fn kitty_encode_event(
             mod_bits,
             flags,
         )?,
+        Key::Unidentified(_)
+            if disambiguate && input.physical == PhysicalKey::Code(KeyCode::Numpad5) =>
+        {
+            (KittyKeyIdentity::csi_u(57427), false)
+        }
         _ => return None,
     };
     let text = if report_text && accepts_text {
@@ -367,10 +371,7 @@ fn kitty_named_identity(
     let disambiguate = all_as_escape || flags.contains(KittyFlags::DISAMBIGUATE_ESCAPE_CODES);
     let report_events = flags.contains(KittyFlags::REPORT_EVENT_TYPES);
 
-    if location == KeyLocation::Numpad
-        && disambiguate
-        && let Some(code) = kitty_numpad_code(&Key::Named(named), physical)
-    {
+    if disambiguate && let Some(code) = kitty_numpad_code(&Key::Named(named), location, physical) {
         return Some((KittyKeyIdentity::csi_u(code), false));
     }
 
@@ -591,8 +592,13 @@ fn kitty_base_layout_code(physical: PhysicalKey) -> Option<u32> {
 
 fn kitty_numpad_code(
     key: &Key,
+    location: KeyLocation,
     physical: PhysicalKey,
 ) -> Option<u32> {
+    let physical_code = kitty_numpad_physical_code(physical);
+    if location != KeyLocation::Numpad && physical_code.is_none() {
+        return None;
+    }
     let navigation = match key {
         Key::Named(NamedKey::ArrowLeft) => Some(57417),
         Key::Named(NamedKey::ArrowRight) => Some(57418),
@@ -607,9 +613,10 @@ fn kitty_numpad_code(
         Key::Named(NamedKey::Clear) => Some(57427),
         _ => None,
     };
-    if navigation.is_some() {
-        return navigation;
-    }
+    navigation.or(physical_code)
+}
+
+fn kitty_numpad_physical_code(physical: PhysicalKey) -> Option<u32> {
     let PhysicalKey::Code(code) = physical else {
         return None;
     };
@@ -641,9 +648,7 @@ fn kitty_named_code(
     location: KeyLocation,
     physical: PhysicalKey,
 ) -> Option<u32> {
-    if location == KeyLocation::Numpad
-        && let Some(code) = kitty_numpad_code(&Key::Named(named), physical)
-    {
+    if let Some(code) = kitty_numpad_code(&Key::Named(named), location, physical) {
         return Some(code);
     }
     Some(match named {
@@ -724,23 +729,12 @@ fn kitty_named_code(
 /// mod = 1 + Shift(1) + Alt(2) + Ctrl(4).
 pub(crate) fn legacy_encode_named(
     key: NamedKey,
-    location: KeyLocation,
     mods: ModifiersState,
     app_cursor_keys: bool,
-    app_keypad: bool,
     c1_mode: C1Mode,
     vt52_mode: bool,
 ) -> Option<Vec<u8>> {
     let mod_param = legacy_modifier_param(mods);
-
-    if !vt52_mode
-        && mod_param == 0
-        && app_keypad
-        && location == KeyLocation::Numpad
-        && let Some(ch) = application_keypad_final(key)
-    {
-        return Some(encode_ss3_bytes(ch, c1_mode));
-    }
 
     if let Some(mut bytes) = legacy_direct_key(key, mods, c1_mode) {
         if mods.alt_key() {
@@ -865,24 +859,7 @@ fn legacy_direct_key(
     }
 }
 
-fn application_keypad_final(key: NamedKey) -> Option<char> {
-    match key {
-        NamedKey::Enter => Some('M'),
-        NamedKey::ArrowUp => Some('A'),
-        NamedKey::ArrowDown => Some('B'),
-        NamedKey::ArrowRight => Some('C'),
-        NamedKey::ArrowLeft => Some('D'),
-        NamedKey::PageUp => Some('I'),
-        NamedKey::PageDown => Some('G'),
-        NamedKey::Home => Some('H'),
-        NamedKey::End => Some('F'),
-        NamedKey::Insert => Some('L'),
-        NamedKey::Delete => Some('N'),
-        _ => None,
-    }
-}
-
-fn application_keypad_character_final(code: KeyCode) -> Option<char> {
+fn application_keypad_final(code: KeyCode) -> Option<char> {
     Some(match code {
         KeyCode::Numpad0 => 'p',
         KeyCode::Numpad1 => 'q',
@@ -900,60 +877,52 @@ fn application_keypad_character_final(code: KeyCode) -> Option<char> {
         KeyCode::NumpadMultiply => 'j',
         KeyCode::NumpadSubtract => 'm',
         KeyCode::NumpadAdd => 'k',
+        KeyCode::NumpadEnter => 'M',
+        KeyCode::NumpadEqual => 'X',
         _ => return None,
     })
 }
 
-pub(crate) fn vt52_encode_keypad(
+pub(crate) fn legacy_encode_keypad(
     key: &Key,
-    physical: PhysicalKey,
-    app_keypad: bool,
-    num_lock: bool,
-) -> Option<Vec<u8>> {
-    let code = match physical {
-        PhysicalKey::Code(code) => code,
-        _ if *key == Key::Named(NamedKey::Enter) => KeyCode::NumpadEnter,
-        _ => return None,
-    };
-    let final_byte = match code {
-        KeyCode::NumpadEnter => 'M',
-        KeyCode::NumpadEqual => 'X',
-        _ => application_keypad_character_final(code)?,
-    };
-    if app_keypad && (!num_lock || !matches!(key, Key::Character(_))) {
-        return Some(vec![0x1b, b'?', final_byte as u8]);
-    }
-    let text = match key {
-        Key::Character(text) => text.as_str(),
-        _ => "",
-    };
-    Some(numeric_keypad_bytes(code, text))
-}
-
-pub(crate) fn legacy_encode_numpad_character(
-    text: &str,
     location: KeyLocation,
     physical: PhysicalKey,
     mods: ModifiersState,
     app_keypad: bool,
     num_lock: bool,
     c1_mode: C1Mode,
+    vt52_mode: bool,
 ) -> Option<Vec<u8>> {
-    if location != KeyLocation::Numpad || legacy_modifier_param(mods) != 0 {
+    if !vt52_mode && legacy_modifier_param(mods) != 0 {
         return None;
     }
 
     let code = match physical {
         PhysicalKey::Code(code) => code,
+        _ if location == KeyLocation::Numpad && *key == Key::Named(NamedKey::Enter) => {
+            KeyCode::NumpadEnter
+        }
         _ => return None,
     };
-
-    if app_keypad && !num_lock {
-        let ch = application_keypad_character_final(code)?;
-        Some(encode_ss3_bytes(ch, c1_mode))
-    } else {
-        Some(numeric_keypad_bytes(code, text))
+    let final_byte = application_keypad_final(code)?;
+    if app_keypad
+        && (!num_lock
+            || code == KeyCode::NumpadEnter
+            || vt52_mode && !matches!(key, Key::Character(_)))
+    {
+        return Some(if vt52_mode {
+            vec![0x1b, b'?', final_byte as u8]
+        } else {
+            encode_ss3_bytes(final_byte, c1_mode)
+        });
     }
+
+    let text = match key {
+        Key::Character(text) => text.as_str(),
+        _ if vt52_mode || code == KeyCode::NumpadEnter => "",
+        _ => return None,
+    };
+    Some(numeric_keypad_bytes(code, text))
 }
 
 fn numeric_keypad_bytes(
@@ -1470,15 +1439,8 @@ mod kitty_encode_tests {
             (NamedKey::F3, b"\x1bR"),
             (NamedKey::F4, b"\x1bS"),
         ] {
-            let bytes = legacy_encode_named(
-                key,
-                KeyLocation::Standard,
-                ModifiersState::SHIFT,
-                true,
-                true,
-                C1Mode::EightBit,
-                true,
-            );
+            let bytes =
+                legacy_encode_named(key, ModifiersState::SHIFT, true, C1Mode::EightBit, true);
             assert_eq!(bytes.as_deref(), Some(expected.as_slice()));
         }
     }
@@ -1487,10 +1449,8 @@ mod kitty_encode_tests {
     fn legacy_app_cursor_keys_use_8bit_ss3_when_requested() {
         let bytes = legacy_encode_named(
             NamedKey::ArrowUp,
-            KeyLocation::Standard,
             ModifiersState::empty(),
             true,
-            false,
             C1Mode::EightBit,
             false,
         )
@@ -1509,7 +1469,7 @@ mod kitty_encode_tests {
         };
         terminal.process(b"\x1b[?1h\x1b=");
         let app_cursor = terminal41::view::app_cursor_keys(terminal.active());
-        let app_keypad = terminal41::view::app_keypad(terminal.active());
+        assert!(terminal41::view::app_keypad(terminal.active()));
         for (name, key, normal) in [
             ("kcuu1", NamedKey::ArrowUp, b"\x1b[A"),
             ("kcud1", NamedKey::ArrowDown, b"\x1b[B"),
@@ -1527,20 +1487,18 @@ mod kitty_encode_tests {
                 .unwrap()
                 .strip_suffix(b"\x1b\\")
                 .unwrap();
-            let encode = |app_cursor, app_keypad| {
+            let encode = |app_cursor| {
                 legacy_encode_named(
                     key,
-                    KeyLocation::Standard,
                     ModifiersState::empty(),
                     app_cursor,
-                    app_keypad,
                     C1Mode::SevenBit,
                     false,
                 )
                 .unwrap()
             };
-            assert!(value.eq_ignore_ascii_case(hex(&encode(app_cursor, app_keypad)).as_bytes()));
-            assert_eq!(encode(false, false), normal);
+            assert!(value.eq_ignore_ascii_case(hex(&encode(app_cursor)).as_bytes()));
+            assert_eq!(encode(false), normal);
         }
     }
 
@@ -1549,9 +1507,7 @@ mod kitty_encode_tests {
         assert_eq!(
             legacy_encode_named(
                 NamedKey::Enter,
-                KeyLocation::Standard,
                 ModifiersState::ALT | ModifiersState::SHIFT,
-                false,
                 false,
                 C1Mode::SevenBit,
                 false,
@@ -1561,9 +1517,7 @@ mod kitty_encode_tests {
         assert_eq!(
             legacy_encode_named(
                 NamedKey::Backspace,
-                KeyLocation::Standard,
                 ModifiersState::CONTROL,
-                false,
                 false,
                 C1Mode::SevenBit,
                 false,
@@ -1573,9 +1527,7 @@ mod kitty_encode_tests {
         assert_eq!(
             legacy_encode_named(
                 NamedKey::Tab,
-                KeyLocation::Standard,
                 ModifiersState::ALT | ModifiersState::SHIFT,
-                false,
                 false,
                 C1Mode::SevenBit,
                 false,
@@ -1636,11 +1588,12 @@ mod kitty_encode_tests {
 
     #[test]
     fn legacy_app_keypad_encodes_numpad_named_keys_as_ss3() {
-        let bytes = legacy_encode_named(
-            NamedKey::Enter,
+        let bytes = legacy_encode_keypad(
+            &Key::Named(NamedKey::Enter),
             KeyLocation::Numpad,
+            PhysicalKey::Code(KeyCode::NumpadEnter),
             ModifiersState::empty(),
-            false,
+            true,
             true,
             C1Mode::SevenBit,
             false,
@@ -1651,14 +1604,15 @@ mod kitty_encode_tests {
 
     #[test]
     fn legacy_app_keypad_encodes_numpad_digits_as_ss3() {
-        let bytes = legacy_encode_numpad_character(
-            "7",
+        let bytes = legacy_encode_keypad(
+            &char_key("7"),
             KeyLocation::Numpad,
             PhysicalKey::Code(KeyCode::Numpad7),
             ModifiersState::empty(),
             true,
             false,
             C1Mode::SevenBit,
+            false,
         )
         .expect("encoded");
         assert_eq!(bytes, b"\x1bOw");
@@ -1666,14 +1620,15 @@ mod kitty_encode_tests {
 
     #[test]
     fn legacy_numeric_keypad_uses_physical_numpad_digit_even_if_logical_key_varies() {
-        let bytes = legacy_encode_numpad_character(
-            "Home",
+        let bytes = legacy_encode_keypad(
+            &char_key("Home"),
             KeyLocation::Numpad,
             PhysicalKey::Code(KeyCode::Numpad7),
             ModifiersState::empty(),
             true,
             true,
             C1Mode::SevenBit,
+            false,
         )
         .expect("encoded");
         assert_eq!(bytes, b"7");

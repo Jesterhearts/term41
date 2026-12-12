@@ -104,9 +104,8 @@ use crate::renderer::kitty_encode_ime_commit;
 use crate::renderer::kitty_encode_input;
 use crate::renderer::kitty_encode_press;
 use crate::renderer::latin_shortcut_letter;
+use crate::renderer::legacy_encode_keypad;
 use crate::renderer::legacy_encode_named;
-use crate::renderer::legacy_encode_numpad_character;
-use crate::renderer::vt52_encode_keypad;
 use crate::reset_tab_viewport_and_invalidate;
 use crate::reset_viewport_and_invalidate;
 use crate::unpark_thread_if_started;
@@ -2170,10 +2169,9 @@ fn legacy_encode_key(
     newline_mode: bool,
     vt52_mode: bool,
 ) -> Option<Vec<u8>> {
-    if vt52_mode
-        && location == KeyLocation::Numpad
-        && let Some(bytes) = vt52_encode_keypad(key, physical, app_keypad, num_lock)
-    {
+    if let Some(bytes) = legacy_encode_keypad(
+        key, location, physical, modifiers, app_keypad, num_lock, c1_mode, vt52_mode,
+    ) {
         return Some(bytes);
     }
 
@@ -2196,16 +2194,7 @@ fn legacy_encode_key(
     }
 
     match key {
-        Key::Character(c) => legacy_encode_numpad_character(
-            c,
-            location,
-            physical,
-            modifiers,
-            app_keypad && !vt52_mode,
-            num_lock,
-            c1_mode,
-        )
-        .or_else(|| {
+        Key::Character(c) => {
             if modifiers.alt_key() {
                 let mut bytes = vec![0x1b];
                 bytes.extend_from_slice(c.as_bytes());
@@ -2220,18 +2209,15 @@ fn legacy_encode_key(
                 };
                 Some(text.as_bytes().to_vec())
             }
-        }),
+        }
         Key::Named(named) => {
-            let mut bytes = legacy_encode_named(
-                *named,
-                location,
-                modifiers,
-                app_cursor_keys,
-                app_keypad,
-                c1_mode,
-                vt52_mode,
-            )?;
-            if newline_mode && *named == NamedKey::Enter && location != KeyLocation::Numpad {
+            let mut bytes =
+                legacy_encode_named(*named, modifiers, app_cursor_keys, c1_mode, vt52_mode)?;
+            if newline_mode
+                && *named == NamedKey::Enter
+                && location != KeyLocation::Numpad
+                && physical != PhysicalKey::Code(KeyCode::NumpadEnter)
+            {
                 bytes.push(b'\n');
             }
             Some(bytes)
@@ -3678,6 +3664,96 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn application_keypad_uses_physical_keys_for_presses_and_repeats() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b=");
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        let press = |host: &mut WindowHost, key: Key, code, location| {
+            let physical = PhysicalKey::Code(code);
+            for repeat in [false, true] {
+                handle_key_press(
+                    host,
+                    key.clone(),
+                    location,
+                    physical,
+                    repeat,
+                    key.clone(),
+                    key.to_text().map(Into::into),
+                );
+            }
+            handle_key_release(host, physical);
+        };
+        let up = Key::Named(NamedKey::ArrowUp);
+        let keypad_up = |host: &mut WindowHost| {
+            press(host, up.clone(), KeyCode::Numpad8, KeyLocation::Standard);
+        };
+        keypad_up(&mut host);
+        press(
+            &mut host,
+            up.clone(),
+            KeyCode::ArrowUp,
+            KeyLocation::Standard,
+        );
+        press(
+            &mut host,
+            Key::Named(NamedKey::Delete),
+            KeyCode::NumpadDecimal,
+            KeyLocation::Standard,
+        );
+        let keypad_begin = |host: &mut WindowHost| {
+            press(
+                host,
+                Key::Unidentified(winit::keyboard::NativeKey::Unidentified),
+                KeyCode::Numpad5,
+                KeyLocation::Numpad,
+            );
+        };
+        keypad_begin(&mut host);
+        host.keyboard.lock_keys = terminal41::KittyKeys::NUM_LOCK;
+        press(
+            &mut host,
+            Key::Character("8".into()),
+            KeyCode::Numpad8,
+            KeyLocation::Numpad,
+        );
+        host.keyboard.lock_keys = terminal41::KittyKeys::empty();
+        let mut processor = terminal41::TerminalProcessor::new();
+        processor.process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b>");
+        keypad_up(&mut host);
+        processor.process_bytes(
+            &mut host.input.endpoints[&tab].terminal.lock(),
+            b"\x1b=\x1b[>3u",
+        );
+        keypad_up(&mut host);
+        keypad_begin(&mut host);
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(
+            read_pty_until(&mut reader, b"|", timeout),
+            b"\x1bOx\x1bOx\x1b[A\x1b[A\x1bOn\x1bOn\x1bOu\x1bOu88\x1b[A\x1b[A\x1b[57419;1:1u\x1b[57419;1:2u\x1b[57419;1:3u\
+              \x1b[57427;1:1u\x1b[57427;1:2u\x1b[57427;1:3u|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn vt52_key_presses_and_repeats_use_legacy_sequences() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
@@ -3719,7 +3795,7 @@ mod tests {
             &mut host,
             NamedKey::ArrowUp,
             KeyCode::Numpad8,
-            KeyLocation::Numpad,
+            KeyLocation::Standard,
         );
         press(
             &mut host,
