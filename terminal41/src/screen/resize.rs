@@ -1,0 +1,300 @@
+use std::collections::BTreeMap;
+
+use super::Screen;
+use super::grid;
+use super::grid::Cursor;
+use super::grid::Grid;
+use super::grid::ReflowPosition;
+use super::grid::Viewport;
+use super::insertion_column;
+use super::page_memory::page_memory_active;
+use super::page_memory::resize_page_grid;
+use super::reading_position;
+use super::rendered_scrollback_len;
+use super::resize_status_line;
+use super::row_has_visible_content;
+use crate::image::PlacedImage;
+use crate::image::prune_missing_parents;
+use crate::image::rebase_images_after_front_trim;
+use crate::metadata::TerminalMetadata;
+use crate::metadata::restore_command_meta_positions;
+use crate::metadata::track_command_meta_positions;
+
+/// Resize a single screen to new dimensions.
+///
+/// Reflows scrolling grids on width changes and moves the cursor with the
+/// text. Page-memory rows keep their addressed positions and clip at the new
+/// width. The cursor stays in the viewport and the scroll region is reset.
+pub(crate) fn resize_screen(
+    screen: &mut Screen,
+    old_cols: u32,
+    old_rows: u32,
+    new_cols: u32,
+    new_rows: u32,
+    metadata: Option<&mut TerminalMetadata>,
+) {
+    screen.grapheme_continuation = false;
+    resize_status_line(screen, new_cols);
+    grid::sized::erase_outside_size(&mut screen.grid, usize::MAX, new_rows);
+    screen.archive.erase_unfit_sized_text(new_rows);
+
+    let old_viewport = Viewport {
+        rows: old_rows,
+        cols: old_cols,
+        top: 0,
+    };
+    let top = reading_position(screen, &old_viewport).map(|position| position.top as usize);
+    let completed_rows = screen.archive.rendered_rows();
+    let mut active_top = top.and_then(|row| row.checked_sub(completed_rows));
+    let mut archived_top = top.filter(|&row| row < completed_rows);
+    if new_cols != old_cols {
+        archived_top = screen.archive.reflow(new_cols, archived_top);
+    }
+    if page_memory_active(screen) {
+        resize_page_grid(screen, old_cols, new_cols, new_rows);
+    } else {
+        active_top = resize_scrolling_grid(
+            screen, old_cols, old_rows, new_cols, new_rows, metadata, active_top,
+        );
+    }
+    if top.is_some() {
+        let viewport = Viewport {
+            rows: new_rows,
+            cols: new_cols,
+            top: 0,
+        };
+        let mapped_top =
+            archived_top.unwrap_or(screen.archive.rendered_rows() + active_top.unwrap_or(0));
+        screen.offset =
+            rendered_scrollback_len(screen, &viewport).saturating_sub(mapped_top as u32);
+    }
+
+    screen.scroll_top = 0;
+    screen.scroll_bottom = new_rows.saturating_sub(1);
+    screen.left_margin = 0;
+    screen.right_margin = new_cols.saturating_sub(1);
+    let first_new_col = screen.tab_stops.len();
+    screen.tab_stops.resize(new_cols as usize, false);
+    for (col, stop) in screen.tab_stops.iter_mut().enumerate().skip(first_new_col) {
+        *stop = col.is_multiple_of(8);
+    }
+}
+
+fn resize_scrolling_grid(
+    screen: &mut Screen,
+    old_cols: u32,
+    old_rows: u32,
+    new_cols: u32,
+    new_rows: u32,
+    metadata: Option<&mut TerminalMetadata>,
+    reading_row: Option<usize>,
+) -> Option<usize> {
+    let grid = &mut screen.grid;
+    let images = &mut screen.images;
+    let width_changed = new_cols != old_cols;
+    let max_rows = new_rows as usize + grid.scrollback_limit as usize;
+
+    // Status-line and alternate-screen transitions can shrink the grid
+    // before a later resize observes the new logical height.
+    let effective_old_rows = (old_rows as usize).min(grid.rows.len());
+    let visible_start = grid.rows.len() - effective_old_rows;
+    let mut positions = Vec::new();
+    let mut track_cursor = |cursor: &Cursor| {
+        let row = visible_start + (cursor.row as usize).min(effective_old_rows.saturating_sub(1));
+        track_position(&mut positions, row, cursor.col as usize)
+    };
+    let cursor_index = track_cursor(&screen.cursor);
+    let saved_cursor_index = screen
+        .saved_cursor
+        .as_ref()
+        .map(|saved| track_cursor(&saved.cursor));
+    let reading_index = reading_row.map(|row| track_position(&mut positions, row, 0));
+    let tracked_metadata = if width_changed {
+        metadata
+            .as_deref()
+            .map(|metadata| track_command_meta_positions(metadata, grid, &mut positions))
+    } else {
+        None
+    };
+
+    // Keep the tail through any tracked position or physical image anchor.
+    let last_used_row = positions
+        .iter()
+        .map(|position| position.row)
+        .chain(
+            images
+                .values()
+                .filter(|image| image.relative_to.is_none())
+                .map(|image| image.row),
+        )
+        .max()
+        .unwrap_or(0);
+    trim_unused_tail(grid, last_used_row);
+
+    let popped_before = grid.total_popped;
+    let popped = if width_changed {
+        let popped = reflow_grid_with_images(grid, images, new_cols, max_rows, &mut positions);
+        if let (Some(metadata), Some(tracked)) = (metadata, tracked_metadata) {
+            restore_command_meta_positions(metadata, tracked, &positions, grid, popped_before);
+        }
+        popped
+    } else {
+        trim_to_row_budget(grid, max_rows);
+        let popped = grid.total_popped - popped_before;
+        rebase_images_after_front_trim(images, popped);
+        popped
+    };
+
+    let visible_start = grid.rows.len().saturating_sub(new_rows as usize);
+    let restore_cursor = |cursor: &mut Cursor, index: usize| {
+        let position = positions[index];
+        cursor.row = position
+            .row
+            .saturating_sub(popped + visible_start)
+            .min(new_rows as usize - 1) as u32;
+        if width_changed {
+            let row = grid.rows.get(visible_start + cursor.row as usize);
+            let cols = row.map_or(new_cols, |row| row.line_attr.display_cols(new_cols));
+            cursor.col = insertion_column(position.col as u32, cols, row);
+        }
+    };
+    restore_cursor(&mut screen.cursor, cursor_index);
+    if let (Some(saved), Some(index)) = (&mut screen.saved_cursor, saved_cursor_index) {
+        restore_cursor(&mut saved.cursor, index);
+    }
+    reading_index.map(|index| positions[index].row.saturating_sub(popped))
+}
+
+/// Reflow a completed block without the live grid's padding trim or row budget.
+pub(super) fn reflow_archived_grid(
+    grid: &mut Grid,
+    images: &mut BTreeMap<u64, PlacedImage>,
+    new_cols: u32,
+    reading_row: Option<usize>,
+) -> Option<usize> {
+    let mut positions = Vec::new();
+    let reading_index = reading_row.map(|row| track_position(&mut positions, row, 0));
+    reflow_grid_with_images(grid, images, new_cols, usize::MAX, &mut positions);
+    reading_index.map(|index| positions[index].row)
+}
+
+fn track_position(
+    positions: &mut Vec<ReflowPosition>,
+    row: usize,
+    col: usize,
+) -> usize {
+    let index = positions.len();
+    positions.push(ReflowPosition { row, col });
+    index
+}
+
+fn reflow_grid_with_images(
+    grid: &mut Grid,
+    images: &mut BTreeMap<u64, PlacedImage>,
+    new_cols: u32,
+    max_rows: usize,
+    positions: &mut Vec<ReflowPosition>,
+) -> usize {
+    let image_start = positions.len();
+    let image_ids: Vec<_> = images
+        .values()
+        .filter(|image| image.relative_to.is_none())
+        .map(|image| {
+            track_position(positions, image.row, image.col as usize);
+            image.id
+        })
+        .collect();
+
+    let popped_before = grid.total_popped;
+    grid::reflow_rows(grid, new_cols, positions, max_rows);
+    trim_to_row_budget(grid, max_rows);
+    let popped = grid.total_popped - popped_before;
+
+    let image_positions = &positions[image_start..image_start + image_ids.len()];
+    for (offset, id) in image_ids.into_iter().enumerate() {
+        let position = image_positions[offset];
+        let row = position.row.saturating_sub(popped);
+        let retained = if let Some(line) = grid.rows.get(row) {
+            let image = images.get_mut(&id).expect("tracked image");
+            image.row = position.row;
+            image.col = (position.col as u32).min(line.len().saturating_sub(1));
+            image.rebase_after_front_trim(popped)
+        } else {
+            false
+        };
+        if !retained {
+            images.remove(&id);
+        }
+    }
+    prune_missing_parents(images);
+    popped
+}
+
+fn trim_unused_tail(
+    grid: &mut Grid,
+    last_used_row: usize,
+) {
+    while grid.rows.len() > last_used_row + 1
+        && grid
+            .rows
+            .back()
+            .is_some_and(|row| !row.wrapped && !row_has_visible_content(row))
+    {
+        grid.rows.pop_back();
+    }
+}
+
+fn trim_to_row_budget(
+    grid: &mut Grid,
+    max_rows: usize,
+) {
+    while grid.rows.len() > max_rows {
+        grid.pop_front_row();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reading_position;
+    use super::rendered_scrollback_len;
+    use crate::test_support::TestTerm;
+    use crate::test_support::place_test_image;
+
+    #[test]
+    fn resize_maps_saved_cursor_and_preserves_blank_row_with_image() {
+        let mut term = TestTerm::new(8, 6, 0, 16, 8);
+        term.process(b"abcdefgh\x1b[1;6H\x1b7\x1b[1;3H");
+        let text_image = place_test_image(&mut term, 0, 6, 16);
+        let tail_image = place_test_image(&mut term, 4, 1, 16);
+
+        term.resize(4, 6);
+
+        assert_eq!(term.cursor(), (0, 2));
+        let anchor = |id| {
+            let image = &term.active.images[&id];
+            (image.row, image.col)
+        };
+        assert_eq!(anchor(text_image), (1, 2));
+        assert_eq!(anchor(tail_image), (5, 1));
+        term.process(b"\x1b8");
+        assert_eq!(term.cursor(), (1, 1));
+    }
+
+    #[test]
+    fn resize_keeps_reading_position_on_separator_after_image_reflow() {
+        let mut term = TestTerm::new(10, 3, 100, 16, 8);
+        term.process(b"abcdefghij");
+        let image_id = place_test_image(&mut term, 0, 7, 16);
+        term.process(b"\x1b]133;A\x07start\r\none\r\ntwo\r\nthree");
+        let separator = term.active.archive.rendered_rows() as u32 - 1;
+        let offset = rendered_scrollback_len(&term.active, &term.viewport) - separator;
+        term.set_viewport_offset(offset);
+
+        term.resize(5, 3);
+
+        let reading_top = reading_position(&term.active, &term.viewport).unwrap().top;
+        assert_eq!(reading_top, separator + 1);
+        let image = &term.active.archive.blocks()[0].images[&image_id];
+        assert_eq!((image.row, image.col), (1, 2));
+    }
+}

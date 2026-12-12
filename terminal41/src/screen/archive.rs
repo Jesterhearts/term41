@@ -7,11 +7,10 @@ use parking_lot::Mutex;
 use super::grid;
 use super::grid::Grid;
 use super::palette_sync::PaletteColorRemap;
+use super::resize::reflow_archived_grid;
 use crate::image::PlacedImage;
 use crate::image::VirtualAnchors;
 use crate::image::VirtualParent;
-use crate::image::restore_image_positions;
-use crate::image::track_image_positions;
 use crate::lifecycle_ops::PlaceholderScan;
 
 #[derive(Debug)]
@@ -134,28 +133,14 @@ impl CommandArchive {
         for block in &mut self.blocks {
             let old_rows = command_block_rendered_rows_len(block);
             let row_here = old_top.filter(|&row| row <= old_rows);
-            let mut positions: Vec<_> = row_here
-                .filter(|&row| row < old_rows)
-                .map(|row| grid::ReflowPosition { row, col: 0 })
-                .into_iter()
-                .collect();
-            let image_start = positions.len();
-            let ids = track_image_positions(&block.images, &mut positions);
-            grid::reflow_rows(&mut block.grid, new_cols, &mut positions, usize::MAX);
+            let reading_row = row_here.filter(|&row| row < old_rows);
+            let mapped_row =
+                reflow_archived_grid(&mut block.grid, &mut block.images, new_cols, reading_row);
             block.prompt_markers = command_block_prompt_markers(&block.grid);
-            restore_image_positions(
-                &block.grid,
-                ids,
-                &positions[image_start..],
-                0,
-                &mut block.images,
-            );
             let new_rows = command_block_rendered_rows_len(block);
             if row_here.is_some() {
-                let row = positions[..image_start]
-                    .first()
-                    .map_or(new_rows, |position| position.row);
-                new_top = Some(completed_rows + row);
+                // The separator follows the block's last row at either width.
+                new_top = Some(completed_rows + mapped_row.unwrap_or(new_rows));
             }
             old_top = old_top.and_then(|row| row.checked_sub(old_rows + 1));
             completed_rows += new_rows + 1;

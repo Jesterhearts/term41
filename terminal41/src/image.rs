@@ -537,7 +537,7 @@ pub(super) fn image_screen_column(
 }
 
 impl PlacedImage {
-    fn rebase_after_front_trim(
+    pub(super) fn rebase_after_front_trim(
         &mut self,
         popped: usize,
     ) -> bool {
@@ -1503,48 +1503,6 @@ pub(super) fn shift_anchored_cells_down(
         img.row += count;
         true
     });
-}
-
-/// Register physical roots with the same cell mapping as the cursor.
-pub(super) fn track_image_positions(
-    images: &BTreeMap<u64, PlacedImage>,
-    positions: &mut Vec<crate::screen::grid::ReflowPosition>,
-) -> Vec<u64> {
-    images
-        .values()
-        .filter(|img| img.relative_to.is_none())
-        .map(|img| {
-            positions.push(crate::screen::grid::ReflowPosition {
-                row: img.row,
-                col: img.col as usize,
-            });
-            img.id
-        })
-        .collect()
-}
-
-pub(super) fn restore_image_positions(
-    grid: &crate::screen::grid::Grid,
-    ids: Vec<u64>,
-    positions: &[crate::screen::grid::ReflowPosition],
-    popped: usize,
-    images: &mut BTreeMap<u64, PlacedImage>,
-) {
-    for (id, position) in ids.into_iter().zip(positions) {
-        let row = position.row.saturating_sub(popped);
-        let retained = if let Some(line) = grid.rows.get(row) {
-            let image = images.get_mut(&id).expect("tracked image");
-            image.row = position.row;
-            image.col = (position.col as u32).min(line.len().saturating_sub(1));
-            image.rebase_after_front_trim(popped)
-        } else {
-            false
-        };
-        if !retained {
-            images.remove(&id);
-        }
-    }
-    prune_missing_parents(images);
 }
 
 #[cfg(test)]
