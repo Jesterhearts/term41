@@ -1513,6 +1513,10 @@ pub(super) fn set_private_mode(
                     save_cursor_slot(active);
                 }
                 switch_screen(true, active, stash, viewport, on_alt);
+                active.grid.default_fg = palette.fg;
+                active.grid.default_fg_source = ColorSource::Default;
+                active.grid.default_bg = palette.bg;
+                active.grid.default_bg_source = ColorSource::Default;
                 clear_visible(active, viewport);
                 reset_alt_entry_state(active);
             } else {
@@ -1818,10 +1822,12 @@ fn command_block_prompt_markers(grid: &Grid) -> Vec<(usize, Option<i32>)> {
 mod integration_tests {
     use config41::StatusLineMode;
     use font41::attrs::CellAttrs;
+    use palette::Srgb;
 
     use super::StatusDisplayKind;
     use crate::MouseTracking;
     use crate::Terminal;
+    use crate::color::ColorSource;
     use crate::selection::SelectionMode;
     use crate::selection::extend_selection;
     use crate::selection::start_selection;
@@ -3552,13 +3558,60 @@ mod integration_tests {
 
         assert_eq!(term.active.cursor.row, 0);
         assert_eq!(term.active.cursor.col, 0);
-        assert_eq!(term.active.fg, term.active.grid.default_fg);
-        assert_eq!(term.active.fg_index, term.active.grid.default_fg_source);
-        assert_eq!(term.active.bg, term.active.grid.default_bg);
-        assert_eq!(term.active.bg_index, term.active.grid.default_bg_source);
+        assert_eq!(term.active.fg, term.palette.fg);
+        assert_eq!(term.active.fg_index, ColorSource::Default);
+        assert_eq!(term.active.bg, term.palette.bg);
+        assert_eq!(term.active.bg_index, ColorSource::Default);
         assert_eq!(term.active.attrs, font41::attrs::CellAttrs::default());
         assert_eq!(term.active.underline_color, None);
         assert!(term.active.cursor_visible);
+    }
+
+    #[test]
+    fn alt_screen_1049_reentry_uses_dynamic_defaults_without_touching_primary_rendition() {
+        for background in [b"\x1b[46m".as_slice(), b"\x1b[48;2;1;2;3m"] {
+            let mut term = TestTerm::new(4, 3, 0, 16, 8);
+            term.process(b"\x1b]10;#123456\x07\x1b]11;#234567\x07\x1b]4;196;#345678\x07");
+            term.process(b"\x1b[1;31;48;5;196mP\x1b[?1049h");
+            term.process(background);
+            term.process(b"\x1b[2JOLD\x1b[?1049l\x1b[?1049h");
+
+            for n in 0..3 {
+                let row = term.visible_row(n);
+                assert_eq!(term.row_text(n), "    ");
+                assert_eq!(row.bg, [Srgb::new(0x23, 0x45, 0x67); 4]);
+                assert_eq!(row.bg_index, [ColorSource::Default; 4]);
+            }
+
+            term.process(b"A\x1b]10;#456789\x07\x1b]11;#56789a\x07");
+            let row = term.visible_row(0);
+            assert_eq!(row.fg[0], Srgb::new(0x45, 0x67, 0x89));
+            assert_eq!(row.bg, [Srgb::new(0x56, 0x78, 0x9a); 4]);
+            assert_eq!(row.bg_index, [ColorSource::Default; 4]);
+
+            term.process(b"\x1b[?1049lQ");
+            assert_eq!(term.cursor(), (0, 2));
+            assert_eq!(term.row_text(0), "PQ  ");
+            assert_eq!(term.active.fg_index, ColorSource::Indexed(1));
+            assert_eq!(term.active.bg_index, ColorSource::Indexed(196));
+            assert!(term.active.attrs.contains(CellAttrs::BOLD));
+
+            term.process(b"\x1b[2K");
+            assert_eq!(term.visible_row(0).bg, [Srgb::new(0x34, 0x56, 0x78); 4]);
+        }
+    }
+
+    #[test]
+    fn alt_screen_47_and_1047_keep_their_buffer_switch_semantics() {
+        let mut term = TestTerm::new(4, 3, 0, 16, 8);
+        term.process(b"\x1b[?47h\x1b[46m\x1b[2KA\x1b[?47l\x1b[?47h");
+        let bg = term.palette.indexed_color(6);
+        assert_eq!(term.row_text(0), "A   ");
+        assert_eq!(term.visible_row(0).bg, [bg; 4]);
+
+        term.process(b"\x1b[?1047l\x1b[?47h");
+        assert_eq!(term.row_text(0), "    ");
+        assert_eq!(term.visible_row(0).bg, [bg; 4]);
     }
 
     #[test]
