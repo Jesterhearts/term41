@@ -1,5 +1,6 @@
 use config41::CursorShape;
 use font41::FontSystem;
+use renderer41::frame_state::FrameCursor;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
@@ -39,16 +40,16 @@ pub(super) struct VisibleCursor {
     text: TextCursor,
 }
 
-pub(super) fn visible_cursor(
-    snap: &TermSnapshot,
-    visible: bool,
-    shape: CursorShape,
-) -> Option<VisibleCursor> {
-    let (row, col) = snap.cursor?;
-    visible.then(|| VisibleCursor {
-        shape,
-        text: text_cursor(snap, row, col),
-    })
+impl VisibleCursor {
+    pub(super) fn new(
+        snap: &TermSnapshot,
+        cursor: FrameCursor,
+    ) -> Self {
+        Self {
+            shape: cursor.shape,
+            text: text_cursor(snap, cursor.row, cursor.col),
+        }
+    }
 }
 
 struct DrawableRow<'a> {
@@ -378,6 +379,14 @@ mod tests {
         }
     }
 
+    fn visible_cursor(
+        snap: &TermSnapshot,
+        shape: CursorShape,
+    ) -> VisibleCursor {
+        let (row, col) = snap.cursor.unwrap();
+        VisibleCursor::new(snap, FrameCursor { row, col, shape })
+    }
+
     #[test]
     fn last_column_block_cursor_leaves_the_margins_background_visible() {
         let mut snap = test_snapshot(2, 1, &[0]);
@@ -408,8 +417,8 @@ mod tests {
                 height: 1,
                 has_background_image,
             };
-            let cursor = visible_cursor(&snap, true, CursorShape::Block);
-            paint_backgrounds(&mut buffer, &paint, cursor.as_ref());
+            let cursor = visible_cursor(&snap, CursorShape::Block);
+            paint_backgrounds(&mut buffer, &paint, Some(&cursor));
             assert_eq!(&buffer[4..8], &[0xff0000; 4]);
             assert_eq!(&buffer[8..10], &[right_color; 2]);
         }
@@ -455,8 +464,8 @@ mod tests {
                 height: 16,
                 has_background_image: false,
             };
-            let cursor = visible_cursor(snap, true, shape);
-            paint_cursor_overlay(buffer, &paint, cursor.as_ref());
+            let cursor = visible_cursor(snap, shape);
+            paint_cursor_overlay(buffer, &paint, Some(&cursor));
         };
         paint_bar(&mut buffer, &snap, CursorShape::Beam);
         assert_eq!(&buffer[16..18], &[0x00ff00; 2]);
@@ -486,8 +495,8 @@ mod tests {
         for shape in [CursorShape::Beam, CursorShape::Underline] {
             let off = [0xff0000; 8 * 16];
             let mut on = off;
-            let cursor = visible_cursor(&snap, true, shape);
-            paint_cursor_overlay(&mut on, &paint, cursor.as_ref());
+            let cursor = visible_cursor(&snap, shape);
+            paint_cursor_overlay(&mut on, &paint, Some(&cursor));
             assert_ne!(on, off);
             assert!(on.contains(&0x0000ff));
         }

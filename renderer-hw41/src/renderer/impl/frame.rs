@@ -13,6 +13,7 @@ use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::blink_phase_off;
 use renderer41::frame_state::cursor_blink_phase;
 use renderer41::frame_state::next_text_blink_deadline;
+use renderer41::frame_state::terminal_cursor;
 use renderer41::overlay::ImeAnchor;
 use renderer41::paint::cell_background_spans;
 use renderer41::paint::row_blink_attrs;
@@ -47,7 +48,6 @@ use super::TerminalLayer;
 use super::WindowControls;
 use super::append_cached_row_geometry;
 use super::append_gutter_marker;
-use super::chrome::cursor_state_from_snapshot;
 use super::chrome::render_command_editor;
 use super::chrome::render_gutter_popup;
 use super::chrome::render_overlay;
@@ -284,13 +284,12 @@ pub(super) fn build_render_geometry(
     let elapsed = frame_time.duration_since(renderer.app_started);
     let (cursor_off, cursor_deadline) = cursor_blink_phase(frame_time, elapsed);
     renderer.cursor_blink_deadline = cursor_deadline;
-    let cursor = cursor_state_from_snapshot(snap, chrome.command_editor, cursor_off);
-    let text_cursor = match cursor {
-        CursorRenderState::Visible { row, col, .. } => {
-            Some(renderer41::paint::text_cursor(snap, row, col))
-        }
-        CursorRenderState::Hidden => None,
-    };
+    let cursor = terminal_cursor(snap, chrome.command_editor, cursor_off).map(|cursor| {
+        (
+            cursor.shape,
+            renderer41::paint::text_cursor(snap, cursor.row, cursor.col),
+        )
+    });
     let chrome_layout = FrameLayout {
         cell_w: font_system.cell_width as f32,
         cell_h: font_system.cell_height as f32,
@@ -320,15 +319,15 @@ pub(super) fn build_render_geometry(
             // Padding for sparse snapshots must never share status-row damage.
             continue;
         }
-        let cursor_state = match (cursor, &text_cursor) {
-            (CursorRenderState::Visible { shape, .. }, Some(cursor))
+        let cursor_state = match &cursor {
+            Some((shape, cursor))
                 if cursor.rows.contains(&(row as i32))
-                    && (shape != CursorShape::Underline || row as i32 == cursor.rows.end - 1) =>
+                    && (*shape != CursorShape::Underline || row as i32 == cursor.rows.end - 1) =>
             {
                 CursorRenderState::Visible {
                     row,
                     col: cursor.col,
-                    shape,
+                    shape: *shape,
                 }
             }
             _ => CursorRenderState::Hidden,

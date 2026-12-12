@@ -32,7 +32,6 @@ use raster::fill_rect_rgba;
 use raster::pack_rgb;
 use raster::pixel_span;
 use raster::rect_i32;
-use renderer41::CURSOR_BLINK_HALF_PERIOD;
 use renderer41::GutterPopup;
 use renderer41::GutterPopupLayout;
 use renderer41::Overlays;
@@ -54,12 +53,14 @@ use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TerminalFrameMode;
 use renderer41::frame_state::blink_phase_off;
 use renderer41::frame_state::cursor_blink_phase;
+use renderer41::frame_state::cursor_blink_phase_off;
 use renderer41::frame_state::duration_until_next_phase;
 use renderer41::frame_state::next_text_blink_deadline;
+use renderer41::frame_state::terminal_cursor;
+use renderer41::frame_state::terminal_cursor_blinks;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::IMAGE_Z_BEHIND_BACKGROUND;
 use renderer41::layout::IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT;
-use renderer41::layout::command_cursor_shape;
 use renderer41::layout::image_render_order;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
@@ -130,7 +131,7 @@ struct StartupFrame {
     snap: TermSnapshot,
     visible_images: Vec<VisibleImage>,
     block_y_offset_rows: u32,
-    cursor_visible: bool,
+    cursor_blink_off: bool,
     blink_off: bool,
     rapid_blink_off: bool,
 }
@@ -531,8 +532,8 @@ fn paint_frame(
         tab_sampled_at.duration_since(app_started),
     );
     paint_visible_images(buffer, width, height, under_background, &layout, image_clip);
-    let cursor_shape = command_cursor_shape(frame.snap.cursor_style.shape, chrome.command_editor);
-    let cursor = rows::visible_cursor(snap, frame.cursor_visible, cursor_shape);
+    let cursor = terminal_cursor(snap, chrome.command_editor, frame.cursor_blink_off)
+        .map(|cursor| rows::VisibleCursor::new(snap, cursor));
     let row_paint = RowPaint {
         snap,
         layout: &layout,
@@ -746,28 +747,15 @@ fn build_startup_frame(
 ) -> StartupFrame {
     let blink_off = blink_phase_off(elapsed, TEXT_BLINK_HALF_PERIOD);
     let rapid_blink_off = blink_phase_off(elapsed, RAPID_TEXT_BLINK_HALF_PERIOD);
-    let cursor_visible = cursor_visible_for_frame(&snap, elapsed);
+    let cursor_blink_off = cursor_blink_phase_off(elapsed);
     StartupFrame {
         snap,
         visible_images,
         block_y_offset_rows,
-        cursor_visible,
+        cursor_blink_off,
         blink_off,
         rapid_blink_off,
     }
-}
-
-fn cursor_visible_for_frame(
-    snap: &TermSnapshot,
-    elapsed: Duration,
-) -> bool {
-    if snap.cursor.is_none() {
-        return false;
-    }
-    if !snap.cursor_style.blink {
-        return true;
-    }
-    !blink_phase_off(elapsed, CURSOR_BLINK_HALF_PERIOD)
 }
 
 fn next_startup_redraw_deadline(
@@ -777,7 +765,7 @@ fn next_startup_redraw_deadline(
 ) -> Option<Instant> {
     let elapsed = frame_time.duration_since(started);
     let cursor_deadline =
-        startup_frame_has_cursor_blink(frame).then(|| cursor_blink_phase(frame_time, elapsed).1);
+        terminal_cursor_blinks(&frame.snap).then(|| cursor_blink_phase(frame_time, elapsed).1);
     let text_blink = frame
         .snap
         .rows
@@ -796,10 +784,6 @@ fn next_startup_redraw_deadline(
                 .map(|delay| frame_time + delay),
         )
         .min()
-}
-
-fn startup_frame_has_cursor_blink(frame: &StartupFrame) -> bool {
-    frame.snap.cursor.is_some() && frame.snap.cursor_style.blink
 }
 
 fn paint_gutter_popup(
@@ -1411,7 +1395,7 @@ mod tests {
         snap.cursor = Some((0, 0));
         snap.cursor_style.blink = true;
         let frame = build_startup_frame(snap, Vec::new(), 0, sampled.duration_since(started));
-        assert!(frame.cursor_visible);
+        assert!(terminal_cursor(&frame.snap, None, frame.cursor_blink_off).is_some());
         let deadline = next_startup_redraw_deadline(&frame, started, sampled).unwrap();
         assert_eq!(deadline, started + Duration::from_millis(500));
         assert!(deadline < presented);

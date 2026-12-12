@@ -28,7 +28,6 @@ use renderer41::layout::IMAGE_Z_ABOVE_TEXT;
 use renderer41::layout::IMAGE_Z_BEHIND_BACKGROUND;
 use renderer41::layout::IMAGE_Z_BETWEEN_BACKGROUND_AND_TEXT;
 use renderer41::layout::apply_terminal_layout_offsets;
-use renderer41::layout::command_cursor_shape;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
 use renderer41::paint::build_tab_bar_plan;

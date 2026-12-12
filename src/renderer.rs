@@ -38,6 +38,8 @@ pub(crate) use renderer41::compute_gutter_width;
 use renderer41::frame_state::TerminalFrameMode;
 #[cfg(not(any(feature = "hardware-accelerated", test)))]
 use renderer41::frame_state::apply_sticky_prompt;
+#[cfg(feature = "hardware-accelerated")]
+use renderer41::frame_state::terminal_cursor_blinks;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
@@ -960,7 +962,7 @@ impl RenderHost {
         let tab = self.active_tab()?;
         let output = tab.snapshot_output.lock();
         let snap = output.output_buffer();
-        let cursor_blinks = snap.cursor.is_some() && snap.cursor_style.blink;
+        let cursor_blinks = terminal_cursor_blinks(snap);
         let synchronized = self.terminal_area_suspended || snap.synchronized_update_active;
         drop(output);
         let spark = self.tabs.iter().any(|tab| {

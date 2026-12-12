@@ -1,11 +1,14 @@
 use std::time::Duration;
 use std::time::Instant;
 
+use commands41::CommandLineView;
+use config41::CursorShape;
 use font41::attrs::CellAttrs;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
 use super::TabId;
+use crate::layout::command_cursor_shape;
 
 /// Half-period of the cursor blink. xterm uses 530 ms by default.
 pub const CURSOR_BLINK_HALF_PERIOD: Duration = Duration::from_millis(500);
@@ -13,6 +16,35 @@ pub const TEXT_BLINK_HALF_PERIOD: Duration = Duration::from_millis(500);
 pub const RAPID_TEXT_BLINK_HALF_PERIOD: Duration = Duration::from_millis(250);
 
 pub const BELL_FLASH_DURATION: Duration = Duration::from_millis(150);
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FrameCursor {
+    pub row: u32,
+    pub col: u32,
+    pub shape: CursorShape,
+}
+
+/// Whether to wake for cursor blink, including during the phase that hides it.
+pub fn terminal_cursor_blinks(snap: &TermSnapshot) -> bool {
+    snap.cursor.is_some() && snap.cursor_style.blink
+}
+
+/// Resolve visibility and shape before applying row geometry.
+pub fn terminal_cursor(
+    snap: &TermSnapshot,
+    editor: Option<&CommandLineView>,
+    blink_off: bool,
+) -> Option<FrameCursor> {
+    let (row, col) = snap.cursor?;
+    if blink_off && terminal_cursor_blinks(snap) {
+        return None;
+    }
+    Some(FrameCursor {
+        row,
+        col,
+        shape: command_cursor_shape(snap.cursor_style.shape, editor),
+    })
+}
 
 /// The host has already selected the terminal contents for this frame.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,11 +82,15 @@ pub fn duration_until_next_phase(
     Duration::from_nanos(remaining_nanos as u64)
 }
 
+pub fn cursor_blink_phase_off(elapsed: Duration) -> bool {
+    blink_phase_off(elapsed, CURSOR_BLINK_HALF_PERIOD)
+}
+
 pub fn cursor_blink_phase(
     frame_time: Instant,
     elapsed: Duration,
 ) -> (bool, Instant) {
-    let off = blink_phase_off(elapsed, CURSOR_BLINK_HALF_PERIOD);
+    let off = cursor_blink_phase_off(elapsed);
     let deadline = frame_time + duration_until_next_phase(elapsed, CURSOR_BLINK_HALF_PERIOD);
     (off, deadline)
 }
@@ -153,7 +189,73 @@ pub fn apply_sticky_prompt(
 
 #[cfg(test)]
 mod tests {
+    use commands41::CommandEditorCursorStyle;
+    use terminal41::test_support::TestTerm;
+
     use super::*;
+
+    #[test]
+    fn terminal_cursor_visibility_and_blink_wakes_follow_the_snapshot() {
+        let mut term = TestTerm::new_80x24();
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let mut snap = output.read().as_ref().clone();
+        let visible = Some(FrameCursor {
+            row: 4,
+            col: 2,
+            shape: CursorShape::Underline,
+        });
+
+        snap.cursor_style.shape = CursorShape::Underline;
+        snap.cursor_style.blink = true;
+        snap.cursor = None;
+        assert_eq!(terminal_cursor(&snap, None, false), None);
+        assert!(!terminal_cursor_blinks(&snap));
+
+        snap.cursor = Some((4, 2));
+        assert_eq!(terminal_cursor(&snap, None, false), visible);
+        assert_eq!(terminal_cursor(&snap, None, true), None);
+        assert!(terminal_cursor_blinks(&snap));
+
+        snap.cursor_style.blink = false;
+        assert_eq!(terminal_cursor(&snap, None, true), visible);
+        assert!(!terminal_cursor_blinks(&snap));
+    }
+
+    #[test]
+    fn command_editor_overrides_cursor_shape_but_keeps_the_terminal_blink() {
+        let mut term = TestTerm::new_80x24();
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let mut snap = output.read().as_ref().clone();
+        snap.cursor = Some((4, 2));
+        snap.cursor_style.shape = CursorShape::Underline;
+        snap.cursor_style.blink = true;
+        let mut editor = CommandLineView {
+            text: String::new(),
+            cursor: 0,
+            cursor_style: CommandEditorCursorStyle::Beam,
+            spans: Vec::new(),
+            selection: None,
+            completion: None,
+            candidates: Vec::new(),
+            candidate_index: 0,
+        };
+
+        for (editor_shape, shape) in [
+            (CommandEditorCursorStyle::Beam, CursorShape::Beam),
+            (CommandEditorCursorStyle::Block, CursorShape::Block),
+        ] {
+            editor.cursor_style = editor_shape;
+            assert_eq!(
+                terminal_cursor(&snap, Some(&editor), false),
+                Some(FrameCursor {
+                    row: 4,
+                    col: 2,
+                    shape,
+                })
+            );
+            assert_eq!(terminal_cursor(&snap, Some(&editor), true), None);
+        }
+    }
 
     #[test]
     fn blink_phase_toggles_on_half_period_boundaries() {
