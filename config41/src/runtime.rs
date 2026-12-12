@@ -204,10 +204,8 @@ pub fn init_config(on_change: impl Fn() + Send + 'static) -> Config {
     // Queue events before reading the file so changes during startup are not
     // missed.
     let (sender, events) = watch_event_channel();
-    let mut watcher = config_path.parent().and_then(|dir| {
-        watch_config_dir(dir, move |event| {
-            let _ = sender.send(WatchMessage::Event(event));
-        })
+    let mut watcher = watch_config_dir(&config_path, move |message| {
+        let _ = sender.send(message);
     });
     let mut paths = WatchPaths::default();
     if let Some(watcher) = &mut watcher {
@@ -265,9 +263,10 @@ fn config_path() -> Option<PathBuf> {
 }
 
 fn watch_config_dir(
-    dir: &Path,
-    handler: impl notify::EventHandler,
+    config_path: &Path,
+    mut handler: impl FnMut(WatchMessage) + Send + 'static,
 ) -> Option<RecommendedWatcher> {
+    let dir = config_path.parent()?;
     if let Err(e) = std::fs::create_dir_all(dir) {
         warn!("failed to create config dir {}: {e}", dir.display());
         return None;
@@ -279,7 +278,11 @@ fn watch_config_dir(
         let events = options.event_kinds() | notify::EventKindMask::ACCESS_CLOSE_NOWRITE;
         options.with_event_kinds(events)
     };
-    let mut watcher = match RecommendedWatcher::new(handler, options) {
+    let watched = config_path.to_owned();
+    let mut watcher = match RecommendedWatcher::new(
+        move |event| handler(WatchMessage::event(event, &watched)),
+        options,
+    ) {
         Ok(watcher) => watcher,
         Err(e) => {
             warn!("failed to create config watcher: {e}");
@@ -303,8 +306,24 @@ fn watch_config_dir(
 
 #[derive(Debug)]
 enum WatchMessage {
-    Event(notify::Result<Event>),
+    Event(notify::Result<Event>, Option<ConfigGeneration>),
     Flush(Instant),
+}
+
+impl WatchMessage {
+    fn event(
+        event: notify::Result<Event>,
+        config_path: &Path,
+    ) -> Self {
+        let generation = if cfg!(target_os = "linux")
+            && event.as_ref().is_ok_and(|event| confirmed_save(event.kind))
+        {
+            ConfigGeneration::read(config_path)
+        } else {
+            None
+        };
+        Self::Event(event, generation)
+    }
 }
 
 struct WatchEvents {
@@ -556,9 +575,11 @@ impl PendingCreate {
 }
 
 #[cfg(not(target_os = "linux"))]
+#[derive(Debug)]
 enum ConfigGeneration {}
 
 #[cfg(target_os = "linux")]
+#[derive(Debug)]
 struct ConfigGeneration {
     target: PathBuf,
     device: u64,
@@ -723,6 +744,32 @@ enum PublicationLoad {
     Superseded,
 }
 
+enum PendingConfig {
+    Confirmed(Option<ConfigGeneration>),
+    Reload(ConfigReload),
+}
+
+impl PendingConfig {
+    fn load(
+        self,
+        path: &Path,
+    ) -> Option<(Result<Config, ConfigLoadError>, ConfigReload)> {
+        match self {
+            Self::Confirmed(Some(generation)) => match generation.load(path, false) {
+                #[cfg(target_os = "linux")]
+                PublicationLoad::Ready(text, reload) => Some((
+                    text.and_then(|text| parse_loaded_config(path, &text)),
+                    reload,
+                )),
+                #[cfg(target_os = "linux")]
+                PublicationLoad::Busy(_) | PublicationLoad::Superseded => None,
+            },
+            Self::Confirmed(None) => None,
+            Self::Reload(reload) => Some((load_from(path), reload)),
+        }
+    }
+}
+
 struct PendingConfigCreate {
     access: PendingCreate,
     generation: Option<ConfigGeneration>,
@@ -752,7 +799,7 @@ fn watch_config_events(
         );
     }
     refresh_watches(&mut paths, &mut watcher, config_path, current);
-    let mut pending_config: Option<ConfigReload> = None;
+    let mut pending_config: Option<PendingConfig> = None;
     let mut pending_config_create: Option<PendingConfigCreate> = None;
     let mut publication_retry: Option<Instant> = None;
     let mut pending_rescan = false;
@@ -780,9 +827,9 @@ fn watch_config_events(
         } else {
             due
         };
-        let event = match events.recv(Instant::now(), due, wait_until) {
-            Ok(WatchMessage::Event(Ok(event))) => event,
-            Ok(WatchMessage::Event(Err(e))) => {
+        let (event, event_generation) = match events.recv(Instant::now(), due, wait_until) {
+            Ok(WatchMessage::Event(Ok(event), generation)) => (event, generation),
+            Ok(WatchMessage::Event(Err(e), _)) => {
                 warn!("config watcher error: {e}");
                 continue;
             }
@@ -801,9 +848,10 @@ fn watch_config_events(
                     create.access.ready() && (retry || (flush && !create.applied_tentatively))
                 });
                 let from_rescan = flush && std::mem::take(&mut pending_rescan);
-                let reload = if flush { pending_config.take() } else { None }
-                    .or((create.is_some() || from_rescan).then_some(ConfigReload::Unconfirmed));
-                let replacement = reload.and_then(|reload| {
+                let pending = if flush { pending_config.take() } else { None }
+                    .or((create.is_some() || from_rescan)
+                        .then_some(PendingConfig::Reload(ConfigReload::Unconfirmed)));
+                let replacement = pending.and_then(|pending| {
                     if let Some(create) = create
                         && let Some(generation) = &create.generation
                     {
@@ -833,7 +881,7 @@ fn watch_config_events(
                             }
                         }
                     } else {
-                        Some((load_from(config_path), reload))
+                        pending.load(config_path)
                     }
                 });
                 let (completions_changed, completion_links) = if flush {
@@ -1121,15 +1169,26 @@ fn watch_config_events(
                     .any(|path| is_config_file(path) || is_config_link(path));
                 pending_config_create = Some(PendingConfigCreate {
                     access: PendingCreate::default(),
-                    generation: publication
-                        .then(|| ConfigGeneration::read(config_path))
-                        .flatten(),
+                    generation: if renamed_link {
+                        event_generation
+                    } else if publication {
+                        ConfigGeneration::read(config_path)
+                    } else {
+                        None
+                    },
                     applied_tentatively: false,
                 });
                 deadline = Some(Instant::now() + DEBOUNCE);
             } else if write_complete(event.kind, link) || appeared_in_directory {
                 publication_retry = None;
-                pending_config = Some(save_confidence(event.kind));
+                let reload = save_confidence(event.kind);
+                pending_config = Some(
+                    if cfg!(target_os = "linux") && reload == ConfigReload::Confirmed {
+                        PendingConfig::Confirmed(event_generation)
+                    } else {
+                        PendingConfig::Reload(reload)
+                    },
+                );
                 pending_config_create = None;
                 deadline = Some(Instant::now() + DEBOUNCE);
             } else if let Some(create) = &mut pending_config_create {
@@ -1418,14 +1477,15 @@ mod tests {
         let kind = EventKind::Modify(ModifyKind::Data(DataChange::Any));
         let send = |path: &Path| {
             sender
-                .send(WatchMessage::Event(Ok(
-                    Event::new(kind).add_path(path.to_owned())
-                )))
+                .send(WatchMessage::event(
+                    Ok(Event::new(kind).add_path(path.to_owned())),
+                    &config,
+                ))
                 .unwrap();
         };
         let recv = |events: &mut WatchEvents| events.recv(now, Some(now), Some(now)).unwrap();
         let assert_path = |message, path: &Path| match message {
-            WatchMessage::Event(Ok(event)) => assert_eq!(event.paths, [path]),
+            WatchMessage::Event(Ok(event), _) => assert_eq!(event.paths, [path]),
             other => panic!("expected filesystem event, got {other:?}"),
         };
 
@@ -1754,7 +1814,7 @@ mod tests {
         std::thread::scope(|scope| {
             // Feed the events Linux can deliver when two opens collapse into
             // one. A real writer remains open until the confirmed-save step.
-            let watcher = watch_config_dir(&base, |_| {}).unwrap();
+            let watcher = watch_config_dir(&path, |_| {}).unwrap();
             let (send, events) = watch_event_channel();
             let (changed, changes) = mpsc::channel();
             let watched = &path;
@@ -1771,9 +1831,10 @@ mod tests {
                 );
             });
             let report = |kind| {
-                send.send(WatchMessage::Event(Ok(
-                    Event::new(kind).add_path(path.clone())
-                )))
+                send.send(WatchMessage::event(
+                    Ok(Event::new(kind).add_path(path.clone())),
+                    &path,
+                ))
                 .unwrap()
             };
             let mut draft = std::fs::File::create_new(&path).unwrap();
@@ -1822,6 +1883,112 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn queued_save_does_not_confirm_a_later_in_place_write() {
+        use std::io::Write as _;
+
+        use notify::event::AccessKind;
+        use notify::event::AccessMode;
+        use notify::event::CreateKind;
+        use notify::event::ModifyKind;
+        use notify::event::RenameMode;
+
+        for save in [
+            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+        ] {
+            for writer_open in [false, true] {
+                let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+                let base = std::env::temp_dir().join(format!(
+                    "term41-config-queued-save-{}-{stamp}",
+                    std::process::id()
+                ));
+                let path = base.join("config.toml");
+                let watcher = watch_config_dir(&path, |_| {}).unwrap();
+                std::fs::write(
+                    &path,
+                    "scrollback_lines = 50000\nfont_size = 31\n[command_editor]\nmax_history = \
+                     1000\nmax_persistent_history_per_dir = 2000",
+                )
+                .unwrap();
+                let current = Mutex::new(Some(load_from(&path).unwrap()));
+                std::thread::scope(|scope| {
+                    let (send, events) = watch_event_channel();
+                    let (changed, changes) = mpsc::channel();
+                    let report = |kind, touched: &Path| {
+                        send.send(WatchMessage::event(
+                            Ok(Event::new(kind).add_path(touched.to_owned())),
+                            &path,
+                        ))
+                        .unwrap();
+                    };
+                    let flush = || {
+                        send.send(WatchMessage::Flush(
+                            Instant::now() + Duration::from_secs(30),
+                        ))
+                        .unwrap();
+                        changes.recv_timeout(Duration::from_secs(5)).unwrap();
+                    };
+                    if !writer_open {
+                        report(save, &path);
+                    }
+                    let mut draft = std::fs::File::create(&path).unwrap();
+                    write!(
+                        draft,
+                        "scrollback_lines = 1000\nfont_size = 25\n[command_editor]\nmax_history = \
+                         10\nmax_persistent_history_per_dir = 20"
+                    )
+                    .unwrap();
+                    let draft = if writer_open {
+                        report(save, &path);
+                        Some(draft)
+                    } else {
+                        drop(draft);
+                        None
+                    };
+                    report(EventKind::Create(CreateKind::Folder), &base.join("scripts"));
+                    let watched = &path;
+                    let shared = &current;
+                    scope.spawn(move || {
+                        watch_config_events(
+                            watcher,
+                            events,
+                            watched,
+                            shared,
+                            WatchPaths::default(),
+                            CompletionCatalogs::default(),
+                            || changed.send(()).unwrap(),
+                        );
+                    });
+                    flush();
+                    {
+                        let config = current.lock();
+                        let config = config.as_ref().unwrap();
+                        assert_eq!(config.scrollback_lines, 50_000);
+                        assert_eq!(config.font_size, 31.0);
+                        assert_eq!(config.command_editor.max_history, 1_000);
+                        assert_eq!(config.command_editor.max_persistent_history_per_dir, 2_000);
+                    }
+                    drop(draft);
+                    report(
+                        EventKind::Access(AccessKind::Close(AccessMode::Write)),
+                        &path,
+                    );
+                    flush();
+                    let config = current.lock();
+                    let config = config.as_ref().unwrap();
+                    assert_eq!(config.reload, ConfigReload::Confirmed);
+                    assert_eq!(config.scrollback_lines, 1_000);
+                    assert_eq!(config.font_size, 25.0);
+                    assert_eq!(config.command_editor.max_history, 10);
+                    assert_eq!(config.command_editor.max_persistent_history_per_dir, 20);
+                });
+                std::fs::remove_dir_all(base).unwrap();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn rescan_invalidates_queued_save_confirmation() {
         use std::io::Write;
 
@@ -1839,7 +2006,7 @@ mod tests {
             scrollback_lines: 50_000,
             ..Config::default()
         }));
-        let watcher = watch_config_dir(&base, |_| {}).unwrap();
+        let watcher = watch_config_dir(&path, |_| {}).unwrap();
         std::thread::scope(|scope| {
             let (send, events) = watch_event_channel();
             let (changed, changes) = mpsc::channel();
@@ -1851,12 +2018,13 @@ mod tests {
             // Queue events before starting the consumer. The write that
             // truncated the saved file is among the events lost before rescan.
             std::fs::write(&path, "scrollback_lines = 50000").unwrap();
-            send.send(WatchMessage::Event(Ok(save()))).unwrap();
+            send.send(WatchMessage::event(Ok(save()), &path)).unwrap();
             let mut draft = std::fs::File::create(&path).unwrap();
             writeln!(draft, "scrollback_lines = 1000\nbackground_opacity = 0.7").unwrap();
-            send.send(WatchMessage::Event(Ok(
-                Event::new(EventKind::Other).set_flag(Flag::Rescan)
-            )))
+            send.send(WatchMessage::event(
+                Ok(Event::new(EventKind::Other).set_flag(Flag::Rescan)),
+                &path,
+            ))
             .unwrap();
 
             let watched = &path;
@@ -1881,7 +2049,7 @@ mod tests {
             }
 
             drop(draft);
-            send.send(WatchMessage::Event(Ok(save()))).unwrap();
+            send.send(WatchMessage::event(Ok(save()), &path)).unwrap();
             changes.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 1_000);
         });
@@ -2189,10 +2357,10 @@ mod tests {
             let (sender, events) = watch_event_channel();
             let weak = std::sync::Arc::downgrade(&sender);
             let event_delivery = delivery.clone();
-            let watcher = watch_config_dir(&base, move |event| {
+            let watcher = watch_config_dir(&path, move |message| {
                 let _delivery = event_delivery.lock();
                 if let Some(sender) = weak.upgrade() {
-                    let _ = sender.send(WatchMessage::Event(event));
+                    let _ = sender.send(message);
                 }
             })
             .unwrap();
@@ -2277,9 +2445,9 @@ mod tests {
         std::thread::scope(|scope| {
             let (sender, events) = watch_event_channel();
             let weak = std::sync::Arc::downgrade(&sender);
-            let mut watcher = watch_config_dir(&base, move |event| {
+            let mut watcher = watch_config_dir(&path, move |message| {
                 if let Some(sender) = weak.upgrade() {
-                    let _ = sender.send(WatchMessage::Event(event));
+                    let _ = sender.send(message);
                 }
             })
             .unwrap();
@@ -2342,9 +2510,9 @@ mod tests {
         std::thread::scope(|scope| {
             let (keep_events_open, events) = watch_event_channel();
             let event_sender = std::sync::Arc::downgrade(&keep_events_open);
-            let mut watcher = watch_config_dir(&base, move |event| {
+            let mut watcher = watch_config_dir(&path, move |message| {
                 if let Some(sender) = event_sender.upgrade() {
-                    let _ = sender.send(WatchMessage::Event(event));
+                    let _ = sender.send(message);
                 }
             })
             .unwrap();
@@ -2417,9 +2585,9 @@ mod tests {
             // panics.
             let (sender, events) = watch_event_channel();
             let event_sender = std::sync::Arc::downgrade(&sender);
-            let watcher = watch_config_dir(&dir, move |event| {
+            let watcher = watch_config_dir(&path, move |message| {
                 if let Some(sender) = event_sender.upgrade() {
-                    let _ = sender.send(WatchMessage::Event(event));
+                    let _ = sender.send(message);
                 }
             })
             .expect("watch missing config directory");
@@ -2514,9 +2682,9 @@ mod tests {
         std::thread::scope(|scope| {
             let (sender, events) = watch_event_channel();
             let weak = std::sync::Arc::downgrade(&sender);
-            let mut watcher = watch_config_dir(&base, move |event| {
+            let mut watcher = watch_config_dir(&path, move |message| {
                 if let Some(sender) = weak.upgrade() {
-                    let _ = sender.send(WatchMessage::Event(event));
+                    let _ = sender.send(message);
                 }
             })
             .unwrap();
@@ -2563,9 +2731,9 @@ mod tests {
         std::thread::scope(|scope| {
             let (sender, events) = watch_event_channel();
             let weak = std::sync::Arc::downgrade(&sender);
-            let mut watcher = watch_config_dir(&dir, move |event| {
+            let mut watcher = watch_config_dir(&path, move |message| {
                 if let Some(sender) = weak.upgrade() {
-                    let _ = sender.send(WatchMessage::Event(event));
+                    let _ = sender.send(message);
                 }
             })
             .unwrap();
