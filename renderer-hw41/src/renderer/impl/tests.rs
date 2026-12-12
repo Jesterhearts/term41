@@ -267,6 +267,7 @@ mod geometry_tests {
             exit_status: None,
             block_separator: false,
             sticky_prompt: false,
+            selection_row: None,
         }
     }
 
@@ -302,6 +303,7 @@ mod geometry_tests {
             screen_reverse: false,
             on_alt_screen: false,
             command_editor_hidden: false,
+            mouse_tracking: terminal41::MouseTracking::Off,
             synchronized_update_active: false,
             synchronized_scene: None,
             current_title: None,

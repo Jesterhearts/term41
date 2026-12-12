@@ -786,7 +786,15 @@ fn handle_command_editor_input(
         return Ok(false);
     };
     let control_c = plain_control_character_key(key, modifiers, "c");
-    if control_c && target.terminal.lock().has_selection() {
+    if control_c
+        && (target.terminal.lock().has_selection()
+            || target
+                .route
+                .captured_selection
+                .lock()
+                .as_ref()
+                .is_some_and(|selection| selection.text().is_some()))
+    {
         return Ok(false);
     }
     // Even a key the editor does not recognize could submit to the shell.

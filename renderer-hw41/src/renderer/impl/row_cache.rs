@@ -153,6 +153,7 @@ pub(super) fn blank_cached_row(
         exit_status: None,
         block_separator: false,
         sticky_prompt: false,
+        selection_row: None,
     }
 }
 

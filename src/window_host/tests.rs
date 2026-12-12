@@ -1457,6 +1457,106 @@ fn history_mutation_removes_selected_completions_from_every_tab() {
 
 #[cfg(unix)]
 #[test]
+fn synchronized_mouse_selection_copies_the_displayed_word() {
+    let (mut host, _) = headless_host();
+    let tab = TabId(1);
+    let mut term = TestTerm::new_80x24();
+    term.clipboard = clip41::Clipboard::in_memory();
+    term.process(b"visible text\x1b[?2026h\rprivate text");
+    let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+    let (scene, _) = crate::session::scene_for_synchronized_update(
+        endpoint.snapshot_output.lock().output_buffer(),
+        None,
+    );
+    let scene = scene.unwrap();
+    assert!(
+        !endpoint
+            .terminal
+            .lock()
+            .matches_render_snapshot(&scene.snapshot)
+    );
+    endpoint.route.commit_presentation(scene.clone());
+    host.input.endpoints.insert(tab, endpoint);
+    host.input.active_tab = Some(tab);
+    {
+        let mut layout = host.render.input_state.lock();
+        layout.cell_width = 8;
+        layout.cell_height = 16;
+        layout.gutter_width = 0;
+        layout.tab_count = 1;
+    }
+    host.metrics.window_size = (640, 408);
+    let offset =
+        renderer41::layout::terminal_block_y_offset_rows(&scene.snapshot.rows, &scene.snapshot);
+    host.mouse.pos = (9.0, 25.0 + 16.0 * f64::from(offset));
+
+    for _ in 0..2 {
+        super::mouse::handle_terminal_mouse_input(&mut host, true, MouseButton::Left);
+        assert!(host.mouse.left_drag_active);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    }
+    let endpoint = &host.input.endpoints[&tab];
+    assert_eq!(
+        endpoint
+            .terminal
+            .lock()
+            .clipboard
+            .get(ClipboardKind::Primary)
+            .as_deref(),
+        Some("visible")
+    );
+    let mut painted = (*scene.snapshot).clone();
+    crate::session::captured_selection_for_scene(&endpoint.route, &scene)
+        .unwrap()
+        .apply_highlights(&mut painted);
+    assert_eq!(
+        painted.rows[0]
+            .selected
+            .iter()
+            .filter(|&&selected| selected)
+            .count(),
+        7
+    );
+
+    host.mouse.last_click_time = None;
+    super::mouse::handle_terminal_mouse_input(&mut host, true, MouseButton::Left);
+    host.mouse.pos.0 = 9.0 * 8.0;
+    assert!(extend_selection_to_mouse(&mut host));
+    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    let endpoint = &host.input.endpoints[&tab];
+    assert_eq!(
+        endpoint
+            .terminal
+            .lock()
+            .clipboard
+            .get(ClipboardKind::Primary)
+            .as_deref(),
+        Some("isible te")
+    );
+
+    endpoint
+        .route
+        .commit_presentation(crate::session::PresentedTerminalScene {
+            snapshot: std::sync::Arc::new((*scene.snapshot).clone()),
+            ..scene.clone()
+        });
+    assert!(endpoint.route.captured_selection.lock().is_some());
+
+    let changed = {
+        let (_, snapshot) = terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
+        snapshot.output_buffer().clone()
+    };
+    endpoint
+        .route
+        .commit_presentation(crate::session::PresentedTerminalScene {
+            snapshot: changed,
+            ..scene
+        });
+    assert!(endpoint.route.captured_selection.lock().is_none());
+}
+
+#[cfg(unix)]
+#[test]
 fn selection_copy_waits_for_success_and_keeps_a_new_selection() {
     use std::time::Duration;
 
@@ -1582,6 +1682,7 @@ pub(crate) fn test_pty_with_wakeup(
         launch_umask: None,
         route: Arc::new(crate::session::SessionRoute {
             presented: Default::default(),
+            captured_selection: Default::default(),
             view: crate::session::SessionView {
                 renderer: Default::default(),
                 startup_redraw: None,

@@ -550,6 +550,7 @@ pub fn status_line_label_row(
         exit_status: None,
         block_separator: false,
         sticky_prompt: false,
+        selection_row: None,
         has_link: vec![false; len],
         underline_color: vec![None; len],
         prompt_start: false,
@@ -585,6 +586,7 @@ pub fn local_status_line_row(
         exit_status: None,
         block_separator: false,
         sticky_prompt: false,
+        selection_row: None,
         has_link: vec![false; cols],
         underline_color: vec![None; cols],
         prompt_start: false,
@@ -1374,6 +1376,7 @@ mod tests {
             screen_reverse: false,
             on_alt_screen: false,
             command_editor_hidden: false,
+            mouse_tracking: terminal41::MouseTracking::Off,
             synchronized_update_active: false,
             synchronized_scene: None,
             current_title: None,
@@ -1403,6 +1406,7 @@ mod tests {
             exit_status: None,
             block_separator: false,
             sticky_prompt: false,
+            selection_row: None,
         }
     }
 

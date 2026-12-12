@@ -166,6 +166,7 @@ pub(crate) fn present_startup_frame(
     }
     let image_sampled_at = Instant::now();
     let mut committed_during_sync = false;
+    let mut captured_selection = None;
     let (mut snap, visible_images, blink_sampled_at) = if frozen {
         let (scene, is_new) = crate::session::scene_for_synchronized_update(
             &snapshot,
@@ -173,11 +174,15 @@ pub(crate) fn present_startup_frame(
         );
         committed_during_sync = is_new;
         match scene {
-            Some(scene) => (
-                renderer41::frame_state::suspended_terminal_snapshot(&scene.snapshot, &snapshot),
-                scene.images.to_vec(),
-                scene.blink_sampled_at,
-            ),
+            Some(scene) => {
+                let snap = renderer41::frame_state::suspended_terminal_snapshot(
+                    &scene.snapshot,
+                    &snapshot,
+                );
+                captured_selection =
+                    crate::session::captured_selection_for_scene(&tab.route, &scene);
+                (snap, scene.images.to_vec(), scene.blink_sampled_at)
+            }
             None => (
                 renderer41::frame_state::initial_synchronized_snapshot(&snapshot),
                 Vec::new(),
@@ -243,6 +248,11 @@ pub(crate) fn present_startup_frame(
             images: visible_images.clone().into(),
             blink_sampled_at,
         });
+    if !frozen {
+        captured_selection = committed
+            .as_ref()
+            .and_then(|scene| crate::session::captured_selection_for_scene(&tab.route, scene));
+    }
     let delay = presenter.present(
         window,
         tab_id,
@@ -258,18 +268,19 @@ pub(crate) fn present_startup_frame(
         command_editor.as_ref(),
         &overlays,
         maximized,
+        captured_selection,
     );
     let success = delay.is_ok();
     if success {
+        if let Some(committed) = committed {
+            tab.route.commit_presentation(committed);
+        }
         host.render.input_state.lock().last_presented_tab = Some(tab_id);
         if !host.startup.launch_presented {
             host.startup.launch_presented = true;
             host.render
                 .event_proxy
                 .send_event(super::WindowMessage::LaunchPresented);
-        }
-        if let Some(committed) = committed {
-            *tab.route.presented.lock() = Some(committed);
         }
     }
     host.startup.next_redraw = match delay {

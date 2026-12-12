@@ -144,6 +144,7 @@ pub(crate) struct SessionRoute {
     pub(crate) view: Mutex<SessionView>,
     /// The last complete scene survives surface replacement and tab moves.
     pub(crate) presented: Mutex<Option<PresentedTerminalScene>>,
+    pub(crate) captured_selection: Mutex<Option<Arc<terminal41::selection::CapturedSelection>>>,
     pub(crate) exited: AtomicBool,
     pub(crate) output_drained: AtomicBool,
     pub(crate) output_read_failed: AtomicBool,
@@ -159,6 +160,34 @@ pub(crate) struct PresentedTerminalScene {
     pub(crate) snapshot: Arc<terminal41::TermSnapshot>,
     pub(crate) images: Arc<[terminal41::VisibleImage]>,
     pub(crate) blink_sampled_at: std::time::Instant,
+}
+
+impl SessionRoute {
+    pub(crate) fn commit_presentation(
+        &self,
+        scene: PresentedTerminalScene,
+    ) {
+        let mut presented = self.presented.lock();
+        let mut selection = self.captured_selection.lock();
+        if selection
+            .as_ref()
+            .is_some_and(|selected| !selected.matches_scene(&scene.snapshot))
+        {
+            selection.take();
+        }
+        *presented = Some(scene);
+    }
+}
+
+pub(crate) fn captured_selection_for_scene(
+    route: &SessionRoute,
+    scene: &PresentedTerminalScene,
+) -> Option<Arc<terminal41::selection::CapturedSelection>> {
+    route
+        .captured_selection
+        .lock()
+        .clone()
+        .filter(|selection| selection.matches_scene(&scene.snapshot))
 }
 
 pub(crate) fn scene_for_synchronized_update(
@@ -303,6 +332,7 @@ pub(crate) fn spawn_session(
     let terminal_thread_handle = terminal_thread.thread_handle.clone();
     let route = Arc::new(SessionRoute {
         presented: Mutex::default(),
+        captured_selection: Default::default(),
         view: Mutex::new(SessionView {
             renderer: render_thread_handle,
             startup_redraw: None,

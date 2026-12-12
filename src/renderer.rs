@@ -183,6 +183,8 @@ pub struct RenderHost {
     #[cfg(feature = "hardware-accelerated")]
     terminal_area_suspended: bool,
     #[cfg(feature = "hardware-accelerated")]
+    painted_captured_selection: Option<Arc<terminal41::selection::CapturedSelection>>,
+    #[cfg(feature = "hardware-accelerated")]
     last_visible_images: Vec<VisibleImage>,
 
     /// Last known window size in physical pixels. Updated on Resized events.
@@ -266,6 +268,18 @@ fn start_gpu_preparation<T: Send + 'static>(
             let _ = finished.send(result);
         })?;
     Ok(result)
+}
+
+#[cfg(feature = "hardware-accelerated")]
+fn captured_selection_changed(
+    old: &Option<Arc<terminal41::selection::CapturedSelection>>,
+    new: &Option<Arc<terminal41::selection::CapturedSelection>>,
+) -> bool {
+    match (old, new) {
+        (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+        (None, None) => false,
+        _ => true,
+    }
 }
 
 const TAB_LAUNCH_TIMEOUT: Duration = Duration::from_secs(10);
@@ -398,6 +412,8 @@ impl RenderHost {
             last_rendered_tab_id: None,
             #[cfg(feature = "hardware-accelerated")]
             terminal_area_suspended: false,
+            #[cfg(feature = "hardware-accelerated")]
+            painted_captured_selection: None,
             #[cfg(feature = "hardware-accelerated")]
             last_visible_images: Vec::new(),
             window_size: (0, 0),
@@ -1722,10 +1738,15 @@ impl RenderHost {
         } else {
             None
         };
+        let frozen_selection = frozen_scene
+            .as_ref()
+            .and_then(|scene| session::captured_selection_for_scene(route, scene));
+        let selection_changed =
+            captured_selection_changed(&self.painted_captured_selection, &frozen_selection);
         let suspend_terminal_area = should_suspend_terminal_area(
             active_tab_id,
             self.last_rendered_tab_id,
-            frozen_scene.is_some() && !committed_during_sync,
+            frozen_scene.is_some() && !committed_during_sync && !selection_changed,
             renderer.terminal_layer_needs_repaint(),
         );
         let was_suspended = self.terminal_area_suspended;
@@ -1841,6 +1862,28 @@ impl RenderHost {
         let blink_sampled_at = frozen_scene
             .as_ref()
             .map_or_else(Instant::now, |scene| scene.blink_sampled_at);
+        let committed =
+            (!frozen || committed_during_sync).then(|| crate::session::PresentedTerminalScene {
+                snapshot: match &snap {
+                    std::borrow::Cow::Borrowed(_) => snapshots[active_idx].clone(),
+                    std::borrow::Cow::Owned(value) => Arc::new(value.clone()),
+                },
+                images: self.last_visible_images.clone().into(),
+                blink_sampled_at,
+            });
+        let captured_selection = if frozen {
+            frozen_selection
+        } else {
+            committed
+                .as_ref()
+                .and_then(|scene| session::captured_selection_for_scene(route, scene))
+        };
+        if captured_selection_changed(&self.painted_captured_selection, &captured_selection) {
+            renderer.invalidate_terminal_rows();
+        }
+        if !suspend_terminal_area && let Some(selection) = &captured_selection {
+            selection.apply_highlights(snap.to_mut());
+        }
         let ime_anchor = renderer.render(
             acquired,
             &mut self.font_system,
@@ -1863,23 +1906,16 @@ impl RenderHost {
             blink_sampled_at,
         );
         if !renderer.lost_device_or_surface() {
+            self.painted_captured_selection = captured_selection;
+            if let Some(committed) = committed {
+                route.commit_presentation(committed);
+            }
             self.input_state.lock().last_presented_tab = Some(active_tab_id);
             if !self.launch_presented {
                 tracing::debug!("Presented first GPU frame");
                 self.launch_presented = true;
                 self.proxy.send_event(WindowMessage::LaunchPresented);
             }
-        }
-        if !frozen || committed_during_sync {
-            let snapshot = match snap {
-                std::borrow::Cow::Borrowed(_) => snapshots[active_idx].clone(),
-                std::borrow::Cow::Owned(value) => Arc::new(value),
-            };
-            *route.presented.lock() = Some(crate::session::PresentedTerminalScene {
-                snapshot,
-                images: self.last_visible_images.clone().into(),
-                blink_sampled_at,
-            });
         }
         self.update_ime_cursor_area(ime_anchor);
     }

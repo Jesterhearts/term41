@@ -55,6 +55,7 @@ pub struct RowSnapshot {
     pub block_separator: bool,
     /// Renderer-only prompt row pinned over the viewport top.
     pub sticky_prompt: bool,
+    pub selection_row: Option<crate::selection::CapturedRow>,
 }
 
 impl RowSnapshot {
@@ -108,6 +109,7 @@ pub struct TermSnapshot {
     pub on_alt_screen: bool,
     /// True while the command editor should not render or intercept input.
     pub command_editor_hidden: bool,
+    pub mouse_tracking: crate::MouseTracking,
     pub synchronized_update_active: bool,
     pub synchronized_scene: Option<Arc<SynchronizedScene>>,
     pub current_title: Option<String>,
@@ -419,6 +421,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         screen_reverse: terminal.modes.screen_reverse,
         on_alt_screen: terminal.on_alt_screen,
         command_editor_hidden: command_editor_hidden(terminal),
+        mouse_tracking: terminal.modes.mouse_tracking,
         synchronized_update_active,
         synchronized_scene: terminal.synchronized_scene.clone(),
         current_title: terminal.metadata.current_title.clone(),
@@ -487,8 +490,15 @@ fn snapshot_rendered_row(
         RenderedRow::Blank => {
             blank_terminal_row(row, terminal.viewport.cols, &terminal.palette, generation)
         }
-        RenderedRow::Separator => {
-            separator_terminal_row(row, terminal.viewport.cols, &terminal.palette, generation)
+        RenderedRow::Separator(index) => {
+            let mut row =
+                blank_terminal_row(row, terminal.viewport.cols, &terminal.palette, generation);
+            row.block_separator = true;
+            row.selection_row = Some(crate::selection::CapturedRow::new(
+                &crate::Row::default(),
+                index,
+            ));
+            row
         }
         RenderedRow::Active {
             rendered_row,
@@ -605,6 +615,10 @@ fn snapshot_grid_row(
         exit_status: grid_row.exit_status,
         block_separator: false,
         sticky_prompt: false,
+        selection_row: Some(crate::selection::CapturedRow::new(
+            grid_row,
+            rendered_row.or(active_absolute_row).unwrap(),
+        )),
     };
     normalize_snapshot_row(&mut snapshot, terminal.viewport.cols, &terminal.palette);
     snapshot
@@ -631,7 +645,7 @@ pub fn snapshot_sticky_prompt(
 
 enum RenderedRow<'a> {
     Blank,
-    Separator,
+    Separator(u64),
     History {
         rendered_row: u64,
         grid_row: &'a crate::Row,
@@ -657,7 +671,7 @@ fn rendered_row<'a>(
                 grid_row: &block.grid.rows[local],
             };
         }
-        return RenderedRow::Separator;
+        return RenderedRow::Separator(document_row);
     }
     let local = document_row - active_base;
     let Some(grid_row) = terminal.active.grid.rows.get(local as usize) else {
@@ -740,6 +754,7 @@ fn snapshot_status_line_row(
         exit_status: None,
         block_separator: false,
         sticky_prompt: false,
+        selection_row: None,
     };
     normalize_snapshot_row(&mut snapshot, vp_cols, &terminal.palette);
     Some(snapshot)
@@ -779,17 +794,6 @@ fn blank_terminal_row(
     row.generation = generation;
     row.fg.fill(palette.fg);
     row.bg.fill(palette.bg);
-    row
-}
-
-fn separator_terminal_row(
-    screen_row: u32,
-    cols: u32,
-    palette: &ColorPalette,
-    generation: u64,
-) -> RowSnapshot {
-    let mut row = blank_terminal_row(screen_row, cols, palette, generation);
-    row.block_separator = true;
     row
 }
 
@@ -869,6 +873,7 @@ fn blank_status_line_row(
         exit_status: None,
         block_separator: false,
         sticky_prompt: false,
+        selection_row: None,
         has_link: vec![false; cols],
         underline_color: vec![None; cols],
         prompt_start: false,

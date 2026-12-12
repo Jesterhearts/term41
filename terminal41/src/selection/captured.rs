@@ -1,0 +1,240 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use super::Selection;
+use super::SelectionMode;
+use super::SelectionPoint;
+use super::endpoints::{extend_to_hit, start_at_hit};
+use super::text::append_selected_row;
+use crate::screen::row::CellSpace;
+use crate::{Row, RowSnapshot, TermSnapshot};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapturedRow {
+    row: u64,
+    spaces: Vec<CellSpace>,
+    wrapped: bool,
+    wrap_end: Option<usize>,
+}
+
+impl CapturedRow {
+    pub(crate) fn new(
+        row: &Row,
+        index: u64,
+    ) -> Self {
+        Self {
+            row: index,
+            spaces: row.spaces.clone(),
+            wrapped: row.wrapped,
+            wrap_end: row.wrap_end,
+        }
+    }
+
+    fn text_row(
+        &self,
+        snapshot: &RowSnapshot,
+    ) -> Row {
+        let width = self.spaces.len().min(snapshot.cells.len());
+        Row {
+            cells: snapshot.cells[..width].to_vec(),
+            spaces: self.spaces[..width].to_vec(),
+            line_attr: snapshot.line_attr,
+            sized_text: snapshot.sized_text.clone(),
+            wrapped: self.wrapped,
+            wrap_end: self.wrap_end,
+            ..Row::default()
+        }
+    }
+}
+
+pub struct CapturedSelection {
+    snapshot: Arc<TermSnapshot>,
+    selection: Selection,
+    text: Option<String>,
+}
+
+impl CapturedSelection {
+    pub fn start(
+        snapshot: Arc<TermSnapshot>,
+        row: u32,
+        col: u32,
+        mode: SelectionMode,
+    ) -> Option<Self> {
+        let (point, row) = hit(&snapshot, row, col)?;
+        let selection = start_at_hit((point, &row), mode, true);
+        Self::new(snapshot, selection)
+    }
+
+    pub fn from_live(
+        snapshot: Arc<TermSnapshot>,
+        terminal: &crate::Terminal,
+    ) -> Option<Self> {
+        if snapshot.on_alt_screen != terminal.on_alt_screen()
+            || snapshot.viewport_cols != terminal.viewport().cols
+        {
+            return None;
+        }
+        let selection = terminal.selection()?.clone();
+        if !snapshot.on_alt_screen && !selection.rendered {
+            return None;
+        }
+        if selection.is_empty() {
+            return None;
+        }
+        let selected = Self::new(snapshot, selection)?;
+        let live = super::selection_text(terminal.selection(), terminal.active())?;
+        (selected.text() == Some(live.as_str())).then_some(selected)
+    }
+
+    pub fn extend(
+        &self,
+        row: u32,
+        col: u32,
+        restart: bool,
+    ) -> Option<Self> {
+        let selection = if restart {
+            self.selection.restart_at_ordered_start()
+        } else {
+            self.selection.clone()
+        };
+        let (point, row) = hit(&self.snapshot, row, col)?;
+        let origin = document_row(&self.snapshot, selection.origin.row)?;
+        let selection = extend_to_hit(&selection, &origin, (point, &row));
+        Self::new(self.snapshot.clone(), selection)
+    }
+
+    fn new(
+        snapshot: Arc<TermSnapshot>,
+        selection: Selection,
+    ) -> Option<Self> {
+        let text = if selection.is_empty() {
+            None
+        } else {
+            let rows: BTreeMap<_, _> = snapshot
+                .rows
+                .iter()
+                .filter_map(|row| Some((row.selection_row.as_ref()?.row, row.as_ref())))
+                .collect();
+            let (first, last) = selection.ordered();
+            let mut text = String::new();
+            let mut next = first.row;
+            for (&index, row) in rows.range(first.row..=last.row) {
+                if index != next {
+                    return None;
+                }
+                if row.block_separator {
+                    text.push('\n');
+                } else {
+                    let row = row.selection_row.as_ref()?.text_row(row);
+                    append_selected_row(&mut text, &row, selection.mode, index, first, last);
+                }
+                next += 1;
+            }
+            if next <= last.row {
+                return None;
+            }
+            Some(text)
+        };
+        Some(Self {
+            snapshot,
+            selection,
+            text,
+        })
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+
+    pub fn matches_scene(
+        &self,
+        snapshot: &Arc<TermSnapshot>,
+    ) -> bool {
+        if Arc::ptr_eq(&self.snapshot, snapshot) {
+            return true;
+        }
+        self.snapshot.on_alt_screen == snapshot.on_alt_screen
+            && self.snapshot.viewport_cols == snapshot.viewport_cols
+            && self.snapshot.viewport_rows == snapshot.viewport_rows
+            && self.snapshot.viewport_offset == snapshot.viewport_offset
+            && self.snapshot.search_active == snapshot.search_active
+            && self.snapshot.rows.len() == snapshot.rows.len()
+            && self
+                .snapshot
+                .rows
+                .iter()
+                .zip(&snapshot.rows)
+                .all(|(old, new)| {
+                    old.screen_row == new.screen_row
+                        && old.sticky_prompt == new.sticky_prompt
+                        && old.block_separator == new.block_separator
+                        && old.selection_row == new.selection_row
+                        && old.line_attr == new.line_attr
+                        && old.cells == new.cells
+                        && old.sized_text == new.sized_text
+                })
+    }
+
+    pub fn apply_highlights(
+        &self,
+        snapshot: &mut TermSnapshot,
+    ) {
+        for row in &mut snapshot.rows {
+            let Some(metadata) = row.selection_row.as_ref() else {
+                continue;
+            };
+            let text_row = metadata.text_row(row);
+            let columns_per_cell = u32::from(row.line_attr.text_layout().0.columns_per_cell());
+            let mask: Vec<_> = (0..row.selected.len())
+                .map(|col| {
+                    let (offset, col) = text_row.text_hit(col as u32 * columns_per_cell);
+                    self.text.is_some()
+                        && !row.block_separator
+                        && metadata
+                            .row
+                            .checked_sub(u64::from(offset))
+                            .is_some_and(|row| self.selection.contains(SelectionPoint { row, col }))
+                })
+                .collect();
+            if row.selected != mask {
+                Arc::make_mut(row).selected = mask;
+            }
+        }
+    }
+}
+
+fn document_row(
+    snapshot: &TermSnapshot,
+    index: u64,
+) -> Option<Row> {
+    snapshot.rows.iter().find_map(|row| {
+        let metadata = row.selection_row.as_ref()?;
+        (metadata.row == index).then(|| metadata.text_row(row))
+    })
+}
+
+fn hit(
+    snapshot: &TermSnapshot,
+    screen_row: u32,
+    col: u32,
+) -> Option<(SelectionPoint, Row)> {
+    let source = snapshot
+        .rows
+        .iter()
+        .find(|row| row.screen_row == screen_row)?;
+    let metadata = source
+        .selection_row
+        .as_ref()
+        .filter(|_| !source.block_separator)?;
+    let row = metadata.text_row(source);
+    let (offset, col) = row.text_hit(col);
+    let index = metadata.row.checked_sub(u64::from(offset))?;
+    if offset != 0 {
+        return Some((
+            SelectionPoint { row: index, col },
+            document_row(snapshot, index)?,
+        ));
+    }
+    (col < row.line_attr.display_cols(row.len()))
+        .then_some((SelectionPoint { row: index, col }, row))
+}

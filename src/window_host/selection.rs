@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use clip41::ClipboardKind;
@@ -23,6 +24,20 @@ use crate::SELECTION_AUTOSCROLL_INTERVAL;
 use crate::selection_autoscroll_direction;
 use crate::selection_copy_source;
 
+pub(super) fn captured_or_live_text(
+    target: &super::InputEndpoint,
+    terminal: &terminal41::Terminal,
+) -> Option<String> {
+    if super::mouse::terminal_scene_is_frozen(target, terminal) {
+        let scene = target.route.presented.lock().clone()?;
+        terminal41::selection::CapturedSelection::from_live(scene.snapshot, terminal)?
+            .text()
+            .map(str::to_owned)
+    } else {
+        selection_text(terminal.selection(), terminal.active())
+    }
+}
+
 pub(crate) fn clear_terminal_selection_for_tab(
     host: &mut WindowHost,
     tab_id: TabId,
@@ -31,7 +46,8 @@ pub(crate) fn clear_terminal_selection_for_tab(
         return false;
     };
     let mut terminal = target.terminal.lock();
-    terminal.clear_selection()
+    let captured = target.route.captured_selection.lock().take().is_some();
+    terminal.clear_selection() || captured
 }
 
 pub(crate) fn clear_command_editor_selection_for_tab(
@@ -58,7 +74,10 @@ pub(crate) fn copy_active_selection_to_clipboard(
     editor_open: bool,
 ) -> Option<SelectionCopySource> {
     let target = host.input.endpoints.get_mut(&tab_id)?;
-    let terminal_has_selection = target.terminal.lock().has_selection();
+    let mut terminal = target.terminal.lock();
+    let captured = target.route.captured_selection.lock().clone();
+    let terminal_has_selection =
+        captured.as_ref().is_some_and(|s| s.text().is_some()) || terminal.has_selection();
     let editor_selection = selected_text(&target.command_editor);
     let source = selection_copy_source(
         terminal_has_selection,
@@ -66,19 +85,27 @@ pub(crate) fn copy_active_selection_to_clipboard(
         editor_open,
     )?;
 
-    let mut terminal = target.terminal.lock();
     let payload =
         match source {
-            SelectionCopySource::Terminal => terminal.selection().cloned().and_then(|selection| {
-                let text = selection_text(Some(&selection), terminal.active())?;
-                Some((
-                    CopySelection::Terminal {
-                        selection,
-                        revision: terminal.selection_revision(),
-                    },
-                    text,
-                ))
-            }),
+            SelectionCopySource::Terminal => {
+                if let Some(captured) = captured {
+                    captured
+                        .text()
+                        .map(str::to_owned)
+                        .map(|text| (CopySelection::Captured(captured), text))
+                } else {
+                    terminal.selection().cloned().and_then(|selection| {
+                        let text = captured_or_live_text(target, &terminal)?;
+                        Some((
+                            CopySelection::Terminal {
+                                selection,
+                                revision: terminal.selection_revision(),
+                            },
+                            text,
+                        ))
+                    })
+                }
+            }
             SelectionCopySource::Editor => target
                 .command_editor
                 .selection()
@@ -113,6 +140,7 @@ pub(crate) fn copy_active_selection_to_clipboard(
 }
 
 pub(crate) enum CopySelection {
+    Captured(Arc<terminal41::selection::CapturedSelection>),
     Terminal {
         selection: terminal41::selection::Selection,
         revision: u64,
@@ -149,6 +177,16 @@ pub(crate) fn finish_copy_selection(
         return;
     };
     let cleared = match selection {
+        CopySelection::Captured(copied) => {
+            let mut selected = target.route.captured_selection.lock();
+            let same = selected
+                .as_ref()
+                .is_some_and(|selected| Arc::ptr_eq(selected, &copied));
+            if same {
+                selected.take();
+            }
+            same
+        }
         CopySelection::Terminal {
             selection,
             revision,
@@ -181,12 +219,38 @@ pub(crate) fn finish_copy_selection(
 }
 
 pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
+    if let Some(tab) = host.input.active_tab
+        && let Some(target) = host.input.endpoints.get(&tab)
+    {
+        let presented = target.route.presented.lock();
+        let mut captured = target.route.captured_selection.lock();
+        if let Some(selection) = captured.as_ref() {
+            let Some(scene) = presented
+                .as_ref()
+                .filter(|scene| selection.matches_scene(&scene.snapshot))
+            else {
+                return false;
+            };
+            let Some((col, row)) = super::mouse::captured_selection_cell(host, &scene.snapshot)
+            else {
+                return false;
+            };
+            let Some(extended) = selection.extend(row, col, false) else {
+                return false;
+            };
+            *captured = Some(Arc::new(extended));
+            return true;
+        }
+    }
     let cell = cell_at(host, host.mouse.pos.0, host.mouse.pos.1);
     let Some(target) = active_input_target(&mut host.input) else {
         return false;
     };
     let mut guard = target.terminal.lock();
     let terminal = &mut *guard;
+    if super::mouse::terminal_scene_is_frozen(target, terminal) {
+        return false;
+    }
     let Some(new_sel) = extend_mouse_selection(target, terminal, cell, false) else {
         return false;
     };
@@ -211,6 +275,9 @@ pub(crate) fn current_selection_autoscroll_direction(
     let (_, cell_height, _, _) = layout_snapshot(&host.render);
     let target = active_input_target(&mut host.input)?;
     let terminal = target.terminal.lock();
+    if super::mouse::terminal_scene_is_frozen(target, &terminal) {
+        return None;
+    }
     terminal.selection()?;
     let viewport_rows = terminal.viewport().rows;
     selection_autoscroll_direction(
@@ -253,7 +320,7 @@ pub(crate) fn apply_selection_autoscroll(
     };
     let mut guard = target.terminal.lock();
     let terminal = &mut *guard;
-    if terminal.selection().is_none() {
+    if terminal.selection().is_none() || super::mouse::terminal_scene_is_frozen(target, terminal) {
         return false;
     }
     let scrolled = match direction {

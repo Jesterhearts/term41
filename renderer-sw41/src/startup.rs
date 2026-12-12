@@ -177,6 +177,7 @@ struct TerminalFrameCache {
     rows: Vec<Arc<RowSnapshot>>,
     row_generations: Vec<u64>,
     applied_reset: Option<(TabId, u64)>,
+    captured_selection: Option<Arc<terminal41::selection::CapturedSelection>>,
 }
 
 pub struct StartupPresenter {
@@ -342,7 +343,7 @@ impl StartupPresenter {
         &mut self,
         window: &Arc<Window>,
         tab_id: TabId,
-        snap: TermSnapshot,
+        mut snap: TermSnapshot,
         sticky_prompt_row: Option<RowSnapshot>,
         visible_images: Vec<VisibleImage>,
         sampled_at: Instant,
@@ -354,6 +355,7 @@ impl StartupPresenter {
         command_editor: Option<&commands41::CommandLineView>,
         overlays: &Overlays,
         maximized: bool,
+        captured_selection: Option<Arc<terminal41::selection::CapturedSelection>>,
     ) -> Result<Option<Instant>, softbuffer::SoftBufferError> {
         let size = window.inner_size();
         let width = NonZeroU32::new(size.width).unwrap_or(NonZeroU32::MIN);
@@ -378,6 +380,18 @@ impl StartupPresenter {
         } else {
             0
         };
+        let selection_changed = match (&self.terminal.captured_selection, &captured_selection) {
+            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+            (None, None) => false,
+            _ => true,
+        };
+        if selection_changed {
+            self.terminal.rows.clear();
+            self.terminal.presented = None;
+        }
+        if let Some(selection) = &captured_selection {
+            selection.apply_highlights(&mut snap);
+        }
         let (mut frame, terminal_suspended, prepared) = self.terminal.prepare_frame(
             tab_id,
             snap,
@@ -794,6 +808,7 @@ impl StartupPresenter {
             return Err(err);
         }
         self.terminal.commit_present(terminal_suspended, prepared);
+        self.terminal.captured_selection = captured_selection;
         let consent_geometry = renderer41::card::ConsentGeometry {
             cell: (chrome_layout.cell_w, chrome_layout.cell_h),
             surface: (width as f32, height as f32),
@@ -1030,6 +1045,7 @@ fn blank_startup_row(
         exit_status: None,
         block_separator: false,
         sticky_prompt: false,
+        selection_row: None,
     }
 }
 
@@ -1302,6 +1318,7 @@ fn label_row_from_cells(
         exit_status: None,
         block_separator: false,
         sticky_prompt: false,
+        selection_row: None,
         has_link: vec![false; len],
         underline_color: vec![None; len],
         prompt_start,
@@ -3280,6 +3297,7 @@ mod tests {
             screen_reverse: false,
             on_alt_screen: false,
             command_editor_hidden: false,
+            mouse_tracking: terminal41::MouseTracking::Off,
             synchronized_update_active: false,
             synchronized_scene: None,
             current_title: None,

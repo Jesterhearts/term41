@@ -222,6 +222,7 @@ mod tests {
             terminal_thread,
             route: Arc::new(crate::session::SessionRoute {
                 presented: Mutex::default(),
+                captured_selection: Default::default(),
                 view: Mutex::new(crate::session::SessionView {
                     renderer: Arc::new(OnceLock::new()),
                     startup_redraw: None,

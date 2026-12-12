@@ -4,6 +4,7 @@
 //! document rows also address completed command blocks.
 
 mod active;
+mod captured;
 mod coords;
 mod endpoints;
 mod model;
@@ -17,6 +18,7 @@ pub use active::extend_selection_from_start;
 pub use active::is_absolute_cell_selected;
 pub use active::is_cell_selected;
 pub use active::start_selection;
+pub use captured::{CapturedRow, CapturedSelection};
 pub(crate) use coords::absolute_row_to_local;
 pub use coords::active_screen_row_at_viewport_row;
 pub(crate) use coords::active_viewport;
