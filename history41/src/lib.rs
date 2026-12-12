@@ -531,6 +531,29 @@ fn store_command_once(
     Ok(())
 }
 
+pub fn trim_to_retention(
+    store: &HistoryStore,
+    retention: HistoryRetention,
+) -> Result<usize, HistoryError> {
+    let mut conn = store.writer.lock();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let deleted_from_directories = tx.execute(
+        "\
+        DELETE FROM commands_by_cwd
+        WHERE id IN (
+            SELECT id FROM (
+                SELECT id, ROW_NUMBER() OVER (PARTITION BY cwd_key ORDER BY id DESC) AS rank
+                FROM commands_by_cwd
+            ) WHERE rank > ?1
+        )
+        ",
+        [retention_offset(retention.max_entries_per_cwd.max(1))],
+    )?;
+    let deleted_from_global = trim_global_table(&tx, retention.max_global_entries.max(1))?;
+    tx.commit()?;
+    Ok(deleted_from_directories + deleted_from_global)
+}
+
 pub fn recent_commands(
     store: &HistoryStore,
     query: HistoryQuery,
@@ -1100,8 +1123,8 @@ fn delete_global_command_rows(
 fn trim_global_table(
     tx: &Transaction<'_>,
     limit: usize,
-) -> Result<(), HistoryError> {
-    tx.execute(
+) -> Result<usize, HistoryError> {
+    Ok(tx.execute(
         "\
         DELETE FROM commands_global
         WHERE id IN (
@@ -1112,8 +1135,7 @@ fn trim_global_table(
         )
         ",
         params![retention_offset(limit)],
-    )?;
-    Ok(())
+    )?)
 }
 
 fn retention_offset(limit: usize) -> i64 {
@@ -1586,6 +1608,84 @@ mod tests {
         assert_eq!(commands(cwd_entries), ["a3", "a2"]);
         assert_eq!(commands(global_entries), ["b4", "a3", "a2", "a1"]);
         assert_eq!(commands(local_with_fallback), ["a3", "a2", "b4", "a1"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn retention_trim_applies_to_inactive_directories_and_global_history() {
+        let root = temp_root("retention_trim_inactive_directories");
+        let path = root.join("history.sqlite3");
+        let store = open(&path).unwrap();
+        for (command, cwd, time) in [
+            ("a1", "a", 10),
+            ("b1", "b", 9),
+            ("a2", "a", 8),
+            ("b2", "b", 7),
+            ("a3", "a", 6),
+        ] {
+            store_at(&store, command, root.join(cwd), time);
+        }
+        let retention = HistoryRetention {
+            max_entries_per_cwd: 1,
+            max_global_entries: 3,
+        };
+        assert_eq!(trim_to_retention(&store, retention).unwrap(), 5);
+        assert_eq!(trim_to_retention(&store, retention).unwrap(), 0);
+        drop(store);
+        let store = open(&path).unwrap();
+        for (cwd, expected) in [("a", "a3"), ("b", "b2")] {
+            let entries = recent_commands(
+                &store,
+                HistoryQuery {
+                    cwd: root.join(cwd),
+                    limit: 10,
+                    include_global_fallback: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(commands(entries), [expected]);
+        }
+        let global = recent_commands(&store, HistoryQuery::cwd(root.join("unused"), 10)).unwrap();
+        assert_eq!(commands(global), ["a3", "b2", "a2"]);
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_global_trim_rolls_back_directory_trim() {
+        let root = temp_root("retention_trim_rollback");
+        let store = open(&root.join("history.sqlite3")).unwrap();
+        store_at(&store, "older", root.clone(), 1);
+        store_at(&store, "newer", root.clone(), 2);
+        store
+            .writer
+            .lock()
+            .execute_batch(
+                "CREATE TRIGGER block_trim BEFORE DELETE ON commands_global
+                 BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        assert!(
+            trim_to_retention(
+                &store,
+                HistoryRetention {
+                    max_entries_per_cwd: 1,
+                    max_global_entries: 1,
+                },
+            )
+            .is_err()
+        );
+        let entries = recent_commands(
+            &store,
+            HistoryQuery {
+                cwd: root.clone(),
+                limit: 10,
+                include_global_fallback: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(commands(entries), ["newer", "older"]);
+        drop(store);
         let _ = fs::remove_dir_all(root);
     }
 

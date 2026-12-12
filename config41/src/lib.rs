@@ -31,6 +31,7 @@ pub use compatibility::ShellIntegrationConfig;
 pub use palette::ColorPalette;
 pub use palette::default_bg;
 pub use palette::default_fg;
+pub use runtime::ConfigChange;
 pub use runtime::ConfigReload;
 pub use runtime::config;
 pub use runtime::data_dir_path;

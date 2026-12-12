@@ -88,15 +88,27 @@ pub enum ConfigReload {
     Unconfirmed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConfigChange {
+    pub persistent_history_trim: Option<usize>,
+}
+
+struct InstalledConfig {
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    deferred: Vec<&'static str>,
+    change: ConfigChange,
+}
+
 fn install_config(
     current: &Mutex<Option<Config>>,
     replacement: ParsedConfig,
     reload: ConfigReload,
-) -> Vec<&'static str> {
+) -> InstalledConfig {
     let mut current = current.lock();
     let mut replacement = replacement.resolve(current.as_ref());
     let mut deferred = Vec::new();
-    if let ConfigReload::Unconfirmed = reload
+    let mut change = ConfigChange::default();
+    if reload == ConfigReload::Unconfirmed
         && let Some(previous) = current.as_ref()
     {
         macro_rules! defer {
@@ -118,10 +130,22 @@ fn install_config(
         defer!(!=; font_supersampling);
         defer!(!=; gutter);
         defer!(!=; status_line);
+    } else if let Some(previous) = current.as_ref() {
+        let limit = replacement.command_editor.max_persistent_history_per_dir;
+        if limit < previous.command_editor.max_persistent_history_per_dir {
+            match reload {
+                ConfigReload::Confirmed => change.persistent_history_trim = Some(limit),
+                ConfigReload::Debounced => {
+                    replacement.command_editor.max_persistent_history_per_dir =
+                        previous.command_editor.max_persistent_history_per_dir;
+                }
+                ConfigReload::Unconfirmed => {}
+            }
+        }
     }
     replacement.reload = reload;
     *current = Some(replacement);
-    deferred
+    InstalledConfig { deferred, change }
 }
 
 #[cfg(test)]
@@ -193,7 +217,7 @@ pub fn scripts_dir_path() -> Option<PathBuf> {
 }
 
 /// Load configuration and notify the caller when config or scripts change.
-pub fn init_config(on_change: impl Fn() + Send + 'static) -> Config {
+pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> Config {
     let mut current = CONFIG.lock();
     if let Some(config) = current.as_ref() {
         warn!("Init config called twice");
@@ -254,7 +278,7 @@ pub fn init_config(on_change: impl Fn() + Send + 'static) -> Config {
                 if let Some(config) = CONFIG.lock().as_mut() {
                     config.command_editor = editor;
                 }
-                on_change();
+                on_change(ConfigChange::default());
             });
     }
     config
@@ -384,7 +408,7 @@ fn spawn_config_watcher(
     config_path: PathBuf,
     paths: WatchPaths,
     catalogs: CompletionCatalogs,
-    on_change: impl Fn() + Send + 'static,
+    on_change: impl Fn(ConfigChange) + Send + 'static,
 ) {
     std::thread::Builder::new()
         .name("config-watcher".into())
@@ -841,7 +865,7 @@ fn watch_config_events(
     current: &Mutex<Option<Config>>,
     mut paths: WatchPaths,
     mut catalogs: CompletionCatalogs,
-    on_change: impl Fn(),
+    on_change: impl Fn(ConfigChange),
 ) {
     const DEBOUNCE: Duration = Duration::from_millis(100);
     let scripts_dir = config_path.with_file_name("scripts");
@@ -875,7 +899,7 @@ fn watch_config_events(
             if let Some(config) = current.lock().as_mut() {
                 catalogs.update_editor(&mut config.command_editor);
             }
-            on_change();
+            on_change(ConfigChange::default());
         }
         loads.start_pending(read_catalog);
         let due = deadline.into_iter().chain(publication_retry).min();
@@ -970,13 +994,15 @@ fn watch_config_events(
                 } else {
                     (BTreeSet::new(), BTreeSet::new())
                 };
+                let mut change = ConfigChange::default();
                 let changed = match replacement {
                     Some((Ok(mut replacement), status)) => {
                         catalogs.update_editor(&mut replacement.config.command_editor);
-                        let _deferred = install_config(current, replacement, status.confidence());
+                        let installed = install_config(current, replacement, status.confidence());
+                        change = installed.change;
                         #[cfg(target_os = "linux")]
                         if let Some(warning) =
-                            status.deferred_settings_warning(config_path, &_deferred)
+                            status.deferred_settings_warning(config_path, &installed.deferred)
                         {
                             warn!("{warning}");
                             tracing::warn!(
@@ -1007,7 +1033,7 @@ fn watch_config_events(
                     refresh_watches(&mut paths, &mut watcher, config_path, current);
                 }
                 if scripts_changed || changed {
-                    on_change();
+                    on_change(change);
                 }
                 if flush {
                     deadline = None;
@@ -1543,6 +1569,43 @@ mod tests {
     }
 
     #[test]
+    fn only_a_confirmed_reduction_requests_persistent_history_trim() {
+        let previous_limit = Config::default()
+            .command_editor
+            .max_persistent_history_per_dir;
+        let current = Mutex::new(Some(Config::default()));
+        let reload = |value, confidence| {
+            let text = format!("[command_editor]\nmax_persistent_history_per_dir = {value}");
+            let parsed = parse_loaded_config(Path::new("config.toml"), &text).unwrap();
+            install_config(&current, parsed, confidence)
+                .change
+                .persistent_history_trim
+        };
+        let limit = || {
+            current
+                .lock()
+                .as_ref()
+                .unwrap()
+                .command_editor
+                .max_persistent_history_per_dir
+        };
+
+        for confidence in [ConfigReload::Unconfirmed, ConfigReload::Debounced] {
+            assert_eq!(reload("5", confidence), None);
+            assert_eq!(limit(), previous_limit);
+        }
+        for invalid in ["'5'", "-1", "[5]"] {
+            assert_eq!(reload(invalid, ConfigReload::Confirmed), None);
+            assert_eq!(limit(), previous_limit);
+        }
+        assert_eq!(reload("5", ConfigReload::Confirmed), Some(5));
+        assert_eq!(limit(), 5);
+        assert_eq!(reload("5", ConfigReload::Confirmed), None);
+        assert_eq!(reload("10", ConfigReload::Confirmed), None);
+        assert_eq!(limit(), 10);
+    }
+
+    #[test]
     fn invalid_history_limits_use_defaults_at_startup() {
         let path = Path::new("config.toml");
         let parsed = parse_loaded_config(
@@ -1577,7 +1640,11 @@ mod tests {
         let current = Mutex::new(Some(original.resolve(None)));
         let reload = |contents| {
             let parsed = parse_loaded_config(path, contents).unwrap();
-            assert!(install_config(&current, parsed, ConfigReload::Confirmed).is_empty());
+            assert!(
+                install_config(&current, parsed, ConfigReload::Confirmed)
+                    .deferred
+                    .is_empty()
+            );
             current.lock().as_ref().unwrap().clone()
         };
 
@@ -1640,7 +1707,7 @@ mod tests {
         };
         assert_eq!(status.confidence(), ConfigReload::Unconfirmed);
         let replacement = parse_loaded_config(&path, &text).unwrap();
-        let deferred = install_config(&current, replacement, status.confidence());
+        let deferred = install_config(&current, replacement, status.confidence()).deferred;
         assert_eq!(
             deferred,
             [
@@ -1678,7 +1745,11 @@ mod tests {
         };
         assert_eq!(status.confidence(), ConfigReload::Confirmed);
         let replacement = parse_loaded_config(&path, &text).unwrap();
-        assert!(install_config(&current, replacement, status.confidence()).is_empty());
+        assert!(
+            install_config(&current, replacement, status.confidence())
+                .deferred
+                .is_empty()
+        );
         assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 1000);
         std::fs::remove_dir_all(base).unwrap();
     }
@@ -2045,7 +2116,7 @@ mod tests {
                     shared,
                     WatchPaths::default(),
                     CompletionCatalogs::default(),
-                    || changed.send(()).unwrap(),
+                    |change| changed.send(change).unwrap(),
                 );
             });
             let report = |kind| {
@@ -2060,7 +2131,13 @@ mod tests {
             report(EventKind::Create(CreateKind::File));
             report(EventKind::Access(AccessKind::Open(AccessMode::Any)));
             report(EventKind::Access(AccessKind::Close(AccessMode::Read)));
-            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                changes
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .persistent_history_trim,
+                None,
+            );
             {
                 let config = current.lock();
                 let config = config.as_ref().unwrap();
@@ -2079,7 +2156,13 @@ mod tests {
             .unwrap();
             drop(draft);
             report(EventKind::Access(AccessKind::Close(AccessMode::Write)));
-            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                changes
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .persistent_history_trim,
+                Some(90),
+            );
             {
                 let config = current.lock();
                 let config = config.as_ref().unwrap();
@@ -2093,7 +2176,13 @@ mod tests {
             std::fs::write(&staged, "scrollback_lines = 12000").unwrap();
             std::fs::rename(staged, &path).unwrap();
             report(EventKind::Modify(ModifyKind::Name(RenameMode::To)));
-            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                changes
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .persistent_history_trim,
+                None,
+            );
             assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 12_000);
         });
         std::fs::remove_dir_all(base).unwrap();
@@ -2171,7 +2260,7 @@ mod tests {
                             shared,
                             WatchPaths::default(),
                             CompletionCatalogs::default(),
-                            || changed.send(()).unwrap(),
+                            |_| changed.send(()).unwrap(),
                         );
                     });
                     changes.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2254,7 +2343,7 @@ mod tests {
                     shared,
                     WatchPaths::default(),
                     CompletionCatalogs::default(),
-                    || changed.send(()).unwrap(),
+                    |_| changed.send(()).unwrap(),
                 );
             });
             changes.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2592,7 +2681,7 @@ mod tests {
                     shared_config,
                     WatchPaths::default(),
                     CompletionCatalogs::default(),
-                    || {
+                    |_| {
                         let _ = changed.send(());
                     },
                 );
@@ -2679,7 +2768,7 @@ mod tests {
                     &current,
                     paths,
                     CompletionCatalogs::default(),
-                    move || {
+                    move |_| {
                         let _ = changed.send(());
                     },
                 )
@@ -2750,7 +2839,7 @@ mod tests {
                     &current,
                     paths,
                     CompletionCatalogs::default(),
-                    move || {
+                    move |_| {
                         let _ = changed.send(());
                     },
                 );
@@ -2819,7 +2908,7 @@ mod tests {
                     changed_config,
                     WatchPaths::default(),
                     CompletionCatalogs::default(),
-                    || {
+                    |_| {
                         let _ = changed.send(());
                     },
                 );
@@ -2916,7 +3005,7 @@ mod tests {
                     &current,
                     paths,
                     CompletionCatalogs::default(),
-                    move || {
+                    move |_| {
                         let _ = changed.send(());
                     },
                 )
@@ -3004,7 +3093,7 @@ mod tests {
                     &current,
                     paths,
                     CompletionCatalogs::default(),
-                    move || {
+                    move |_| {
                         let _ = changed.send(());
                     },
                 );

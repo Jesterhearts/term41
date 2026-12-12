@@ -642,9 +642,14 @@ fn persistent_history_entries(
 
 pub(crate) fn enqueue_persistent_command_history(
     host: &mut WindowHost,
-    request: history41::StoreCommandRequest,
+    mut request: history41::StoreCommandRequest,
     key: history41::DirectoryKey,
 ) {
+    request.retention = history_runtime::configured_retention(
+        config41::config()
+            .command_editor
+            .max_persistent_history_per_dir,
+    );
     let proxy = host.render.event_proxy.clone();
     let queued = {
         let mut writer = host.command.history_writer.borrow_mut();
@@ -666,13 +671,8 @@ fn history_writer<'a>(
     writer: &'a mut Option<history_runtime::HistoryWriter>,
     proxy: &WindowProxy,
 ) -> Option<&'a mut history_runtime::HistoryWriter> {
-    if writer.is_none() {
-        let proxy = proxy.clone();
-        *writer = history_runtime::history_db_path().and_then(|path| {
-            history_runtime::spawn_history_writer(path, move || proxy.history_changed())
-        });
-    }
-    writer.as_mut()
+    let proxy = proxy.clone();
+    history_runtime::shared_history_writer(writer, move || proxy.history_changed())
 }
 
 pub(crate) fn open_clear_all_history_confirmation(host: &mut WindowHost) {

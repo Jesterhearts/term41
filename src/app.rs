@@ -36,6 +36,7 @@ use winit::window::Window;
 use winit::window::WindowId;
 
 use crate::command_catalog::CommandCatalog;
+use crate::history_runtime;
 use crate::history_runtime::HistoryWriter;
 use crate::instance::Launch;
 use crate::instance::LaunchId;
@@ -2028,7 +2029,18 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     }
                 }
             }
-            AppEvent::ConfigChanged => {
+            AppEvent::ConfigChanged(change) => {
+                if let Some(limit) = change.persistent_history_trim {
+                    let mut writer = self.history_writer.borrow_mut();
+                    let proxy = self.proxy.clone();
+                    if !history_runtime::shared_history_writer(&mut writer, move || {
+                        proxy.send(AppEvent::HistoryChanged);
+                    })
+                    .is_some_and(|writer| writer.enqueue_retention_trim(limit))
+                    {
+                        warn!("Could not schedule the persistent command history trim");
+                    }
+                }
                 for host in self.windows.values() {
                     host.render.config_reload.store(true, Ordering::Release);
                     unpark_thread_if_started(&host.render.thread_handle);
