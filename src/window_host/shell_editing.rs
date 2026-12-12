@@ -308,6 +308,7 @@ pub(crate) fn sync_shell_input(
         return Ok(false);
     };
     let bracketed_paste = context.bracketed_paste;
+    let bracket_edits = bracketed_paste && target.hooked_shell != Some(hooks41::Shell::Fish);
     let bash_replay = context.can_replay_multiline(target.hooked_shell);
     let app_cursor = terminal41::view::app_cursor_keys(terminal.active());
     drop(terminal);
@@ -324,7 +325,7 @@ pub(crate) fn sync_shell_input(
             *cursor,
             &view.text,
             view.cursor,
-            bracketed_paste,
+            bracket_edits,
             app_cursor,
         )
         .map(|edit| (edit, 0..0))
@@ -343,8 +344,7 @@ pub(crate) fn sync_shell_input(
             }
             let has_bytes = !edit.bytes.is_empty();
             let written = if (replace || matches!(policy, ShellEditPolicy::Paste)) && has_bytes {
-                let bracketed =
-                    bracketed_paste && (!edit.insertion.is_empty() || !suffix.is_empty());
+                let bracketed = bracket_edits && (!edit.insertion.is_empty() || !suffix.is_empty());
                 let spans = [edit.insertion, suffix]
                     .into_iter()
                     .filter(|span| !span.is_empty());
@@ -581,6 +581,79 @@ mod tests {
         suspend_shell_editing_at(&mut endpoint, submitted);
         adopt_shell_input(&mut endpoint);
         assert!(shell_editing_active(&endpoint));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn fish_typing_preserves_quotes_without_bracketed_paste() {
+        use std::time::Duration;
+
+        use super::super::TabId;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+        let prompt = term.shell_prompt_id();
+        let (mut endpoint, _pty, mut reader) = test_pty(
+            TabId(1),
+            term.inner,
+            "stty raw -echo; printf ready; exec cat",
+        );
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        endpoint.hooked_shell = Some(hooks41::Shell::Fish);
+        adopt_shell_input(&mut endpoint);
+        let settings = EditorSettings::default();
+        let command = "echo 'hello'";
+
+        for ch in command.chars() {
+            apply_input(
+                &mut endpoint.command_editor,
+                EditorInput::Insert(ch.to_string()),
+                &settings,
+            );
+            let mut view = endpoint.command_editor.view(&settings);
+            assert_eq!(
+                sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Local),
+                Ok(true)
+            );
+        }
+        for text in ["\tother", "\nother"] {
+            apply_input(
+                &mut endpoint.command_editor,
+                EditorInput::Insert(text.into()),
+                &settings,
+            );
+            let mut view = endpoint.command_editor.view(&settings);
+            assert!(sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Paste).is_err());
+            let restored = endpoint.command_editor.view(&settings);
+            assert_eq!(
+                (restored.text.as_str(), restored.cursor),
+                (command, command.len())
+            );
+        }
+        apply_input(
+            &mut endpoint.command_editor,
+            EditorInput::Insert(" 'world'".into()),
+            &settings,
+        );
+        let mut view = endpoint.command_editor.view(&settings);
+        assert_eq!(
+            sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Paste),
+            Ok(true)
+        );
+        assert!(submit_shell_input(
+            &mut endpoint,
+            prompt,
+            view.text,
+            &config41::CommandEditorConfig::default(),
+        ));
+        assert_eq!(
+            read_pty_until(&mut reader, b"\r", timeout),
+            b"echo 'hello' 'world'\r"
+        );
     }
 
     #[test]
