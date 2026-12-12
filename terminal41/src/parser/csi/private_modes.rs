@@ -2,6 +2,8 @@
 
 use std::time::Instant;
 
+use super::PageMemoryResize;
+use super::resize_host_columns;
 use crate::CursorStyle;
 use crate::DecColorState;
 use crate::MouseEncoding;
@@ -116,24 +118,14 @@ fn apply_deccolm(
         modes.deccolm_saved_cols.take().unwrap_or(old_cols)
     };
     let rows = viewport.rows;
-    let host_rows = rows + screen::status_line_rows(screen);
-    let primary_is_active = !**on_alt_screen;
-    for (screen, primary) in [
-        (&mut **screen, primary_is_active),
-        (&mut **stash, !primary_is_active),
-    ] {
-        let screen_rows = host_rows.saturating_sub(screen::status_line_rows(screen));
-        screen::resize_screen(
-            screen,
-            old_cols,
-            screen_rows,
-            new_cols,
-            screen_rows,
-            primary.then_some(&mut *metadata),
-        );
-    }
-    viewport.cols = new_cols;
-    *pending_resize = Some((new_cols, host_rows));
+    *pending_resize = Some(resize_host_columns(
+        [screen, stash],
+        viewport,
+        !**on_alt_screen,
+        metadata,
+        new_cols,
+        PageMemoryResize::Keep,
+    ));
     if !modes.decncsm {
         screen::clear_visible(screen, viewport);
     }

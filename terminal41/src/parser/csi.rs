@@ -12,6 +12,7 @@ use crate::color::apply_sgr_groups;
 use crate::conformance;
 use crate::cursor::DecCusr;
 use crate::io::keyboard::handle_kitty_keyboard_groups;
+use crate::metadata::TerminalMetadata;
 use crate::mode;
 use crate::parser::BorrowedParams;
 use crate::parser::DsrParameters;
@@ -45,6 +46,40 @@ use private_modes::PrivateModeOperation;
 use private_modes::apply_private_modes;
 use private_modes::query_ansi_mode_by_id;
 use private_modes::query_private_mode_by_id;
+
+enum PageMemoryResize {
+    Fit,
+    Keep,
+}
+
+fn resize_host_columns(
+    [active, stash]: [&mut Screen; 2],
+    viewport: &mut Viewport,
+    primary_is_active: bool,
+    metadata: &mut TerminalMetadata,
+    cols: u32,
+    page_memory: PageMemoryResize,
+) -> (u32, u32) {
+    let old_cols = viewport.cols;
+    let host_rows = viewport.rows + screen::status_line_rows(active);
+    for (screen, primary) in [(active, primary_is_active), (stash, !primary_is_active)] {
+        let rows = host_rows.saturating_sub(screen::status_line_rows(screen));
+        screen::resize_screen(
+            screen,
+            old_cols,
+            rows,
+            cols,
+            rows,
+            primary.then_some(&mut *metadata),
+        );
+        if matches!(page_memory, PageMemoryResize::Fit) && screen::page_memory_active(screen) {
+            let page_rows = screen::page_rows(screen).unwrap_or(rows);
+            screen::resize_page_memory(screen, &Viewport { rows, cols, top: 0 }, page_rows);
+        }
+    }
+    viewport.cols = cols;
+    (cols, host_rows)
+}
 
 fn cursor_report_position(
     screen: &Screen,
@@ -1200,28 +1235,14 @@ pub(crate) fn csi_apply(
             else {
                 return;
             };
-            let old_cols = viewport.cols;
-            let total_rows = viewport.rows + screen::status_line_rows(screen);
-            for (screen, primary) in [
-                (&mut *screen, !*on_alt_screen),
-                (&mut *stash, *on_alt_screen),
-            ] {
-                let rows = total_rows.saturating_sub(screen::status_line_rows(screen));
-                screen::resize_screen(
-                    screen,
-                    old_cols,
-                    rows,
-                    cols,
-                    rows,
-                    primary.then_some(&mut *metadata),
-                );
-                if screen::page_memory_active(screen) {
-                    let page_rows = screen::page_rows(screen).unwrap_or(rows);
-                    screen::resize_page_memory(screen, &Viewport { rows, cols, top: 0 }, page_rows);
-                }
-            }
-            viewport.cols = cols;
-            *pending_resize = Some((cols, viewport.rows + screen::status_line_rows(screen)));
+            *pending_resize = Some(resize_host_columns(
+                [screen, stash],
+                viewport,
+                !*on_alt_screen,
+                metadata,
+                cols,
+                PageMemoryResize::Fit,
+            ));
             screen.right_margin = cols.saturating_sub(1);
             screen.cursor.col = screen.cursor.col.min(cols.saturating_sub(1));
         }

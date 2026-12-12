@@ -5,6 +5,8 @@ use palette::Srgb;
 use super::*;
 use crate::parser::execute;
 use crate::parser::test_support::*;
+use crate::selection::SelectionMode;
+use crate::selection::start_rendered_selection;
 
 #[test]
 fn column_edits_stay_inside_the_active_margins() {
@@ -16,9 +18,50 @@ fn column_edits_stay_inside_the_active_margins() {
         term.process(&[0x1b, b'[', b'\'', edit]);
         assert_eq!(term.row_text(1), "ABCDEFGHIJ");
         term.process(b"\x1b[2;4H");
+        let selection = start_rendered_selection(
+            &term.active,
+            &term.viewport,
+            false,
+            0,
+            1,
+            SelectionMode::Exact,
+        );
+        assert!(selection.is_some());
+        term.set_selection(selection);
         term.process(&[0x1b, b'[', b'\'', edit]);
         assert_eq!(term.row_text(1), expected);
         assert_eq!(term.row_text(0), "0123456789");
+        assert!(term.has_selection());
+    }
+}
+
+#[test]
+fn horizontal_scroll_shifts_and_tracks_only_rows_inside_the_scroll_region() {
+    use crate::test_support::TestTerm;
+    for (scroll, expected) in [
+        (b"\x1b[2 @", ["AGA  ", "LMN  "]),
+        (b"\x1b[2 A", ["  AFA", "  JKL"]),
+    ] {
+        let mut term = TestTerm::new(5, 4, 0, 16, 8);
+        term.process(b"01234\r\nAFAGA\r\nJKLMN\r\n56789\x1b[2;3r");
+        let selection = start_rendered_selection(
+            &term.active,
+            &term.viewport,
+            false,
+            2,
+            1,
+            SelectionMode::Exact,
+        );
+        assert!(selection.is_some());
+        term.set_selection(selection);
+        term.process(scroll);
+        assert_eq!(term.row_text(0), "01234");
+        assert_eq!(term.row_text(1), expected[0]);
+        assert_eq!(term.row_text(2), expected[1]);
+        assert_eq!(term.row_text(3), "56789");
+        // The selected cell still contains "A", but scrolling invalidates its
+        // row.
+        assert!(!term.has_selection());
     }
 }
 

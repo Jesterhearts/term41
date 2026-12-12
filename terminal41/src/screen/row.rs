@@ -1014,16 +1014,11 @@ mod tests {
     #[test]
     fn row_new_filled_with_spaces() {
         let row = Row::new(4, default_fg(), default_bg());
+        assert_eq!(row.len(), 4);
         assert_eq!(row.cells, vec![blank_cell(); 4]);
         assert_eq!(row.fg, vec![default_fg(); 4]);
         assert_eq!(row.bg, vec![default_bg(); 4]);
         assert!(!row.wrapped);
-    }
-
-    #[test]
-    fn row_len() {
-        let row = Row::new(5, default_fg(), default_bg());
-        assert_eq!(row.len(), 5);
     }
 
     #[test]

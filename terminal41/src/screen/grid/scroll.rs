@@ -1,6 +1,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use super::sized;
 use crate::Row;
@@ -281,25 +282,7 @@ pub(crate) fn scroll_left(
     bottom: u32,
     n: u32,
 ) {
-    let cols = viewport.cols as usize;
-    let n = (n as usize).min(cols);
-    if n == 0 {
-        return;
-    }
-    let first_visible = grid.ensure_viewport_rows(viewport);
-    grid.record_scrolled_rows(first_visible + top as usize..first_visible + bottom as usize + 1);
-    for r in top..=bottom {
-        let abs = first_visible + r as usize;
-        super::edit::shift_row_cells(grid, abs, 0..cols, n..cols, 0);
-    }
-    shift_anchored_cells_left(
-        images,
-        first_visible + top as usize,
-        first_visible + bottom as usize + 1,
-        0,
-        cols,
-        n,
-    );
+    scroll_horizontally(grid, viewport, images, top, bottom, n, Direction::Left);
 }
 
 pub(crate) fn scroll_right(
@@ -310,54 +293,52 @@ pub(crate) fn scroll_right(
     bottom: u32,
     n: u32,
 ) {
+    scroll_horizontally(grid, viewport, images, top, bottom, n, Direction::Right);
+}
+
+enum Direction {
+    Left,
+    Right,
+}
+
+fn scroll_horizontally(
+    grid: &mut Grid,
+    viewport: &Viewport,
+    images: &mut BTreeMap<u64, PlacedImage>,
+    top: u32,
+    bottom: u32,
+    n: u32,
+    direction: Direction,
+) {
     let cols = viewport.cols as usize;
-    let n = (n as usize).min(cols);
-    if n == 0 {
+    let count = (n as usize).min(cols);
+    if count == 0 {
         return;
     }
     let first_visible = grid.ensure_viewport_rows(viewport);
-    grid.record_scrolled_rows(first_visible + top as usize..first_visible + bottom as usize + 1);
-    for r in top..=bottom {
-        let abs = first_visible + r as usize;
-        super::edit::shift_row_cells(grid, abs, 0..cols, 0..cols - n, n);
-    }
-    shift_anchored_cells_right(
-        images,
-        first_visible + top as usize,
-        first_visible + bottom as usize + 1,
-        0,
-        cols,
-        n,
-    );
+    let rows = first_visible + top as usize..first_visible + bottom as usize + 1;
+    grid.record_scrolled_rows(rows.clone());
+    shift_cells_horizontally(grid, images, rows, 0..cols, count, direction);
 }
 
 pub(crate) fn insert_cols(
     grid: &mut Grid,
     viewport: &Viewport,
     images: &mut BTreeMap<u64, PlacedImage>,
-    columns: std::ops::Range<u32>,
+    columns: Range<u32>,
     top: u32,
     bottom: u32,
     n: u32,
 ) {
-    let cols = columns.end as usize;
-    let col = columns.start as usize;
-    let n = (n as usize).min(cols.saturating_sub(col));
-    if n == 0 {
-        return;
-    }
-    let first_visible = grid.ensure_viewport_rows(viewport);
-    for r in top..=bottom {
-        let abs = first_visible + r as usize;
-        super::edit::shift_row_cells(grid, abs, col..cols, col..cols - n, col + n);
-    }
-    shift_anchored_cells_right(
+    shift_columns(
+        grid,
+        viewport,
         images,
-        first_visible + top as usize,
-        first_visible + bottom as usize + 1,
-        col,
-        cols,
+        columns,
+        top,
+        bottom,
         n,
+        Direction::Right,
     );
 }
 
@@ -365,28 +346,65 @@ pub(crate) fn delete_cols(
     grid: &mut Grid,
     viewport: &Viewport,
     images: &mut BTreeMap<u64, PlacedImage>,
-    columns: std::ops::Range<u32>,
+    columns: Range<u32>,
     top: u32,
     bottom: u32,
     n: u32,
 ) {
-    let cols = columns.end as usize;
-    let col = columns.start as usize;
-    let n = (n as usize).min(cols.saturating_sub(col));
-    if n == 0 {
+    shift_columns(
+        grid,
+        viewport,
+        images,
+        columns,
+        top,
+        bottom,
+        n,
+        Direction::Left,
+    );
+}
+
+fn shift_columns(
+    grid: &mut Grid,
+    viewport: &Viewport,
+    images: &mut BTreeMap<u64, PlacedImage>,
+    columns: Range<u32>,
+    top: u32,
+    bottom: u32,
+    n: u32,
+    direction: Direction,
+) {
+    let count = n.min(columns.end.saturating_sub(columns.start)) as usize;
+    if count == 0 {
         return;
     }
     let first_visible = grid.ensure_viewport_rows(viewport);
-    for r in top..=bottom {
-        let abs = first_visible + r as usize;
-        super::edit::shift_row_cells(grid, abs, col..cols, col + n..cols, col);
+    let rows = first_visible + top as usize..first_visible + bottom as usize + 1;
+    let cols = columns.start as usize..columns.end as usize;
+    shift_cells_horizontally(grid, images, rows, cols, count, direction);
+}
+
+fn shift_cells_horizontally(
+    grid: &mut Grid,
+    images: &mut BTreeMap<u64, PlacedImage>,
+    rows: Range<usize>,
+    cols: Range<usize>,
+    count: usize,
+    direction: Direction,
+) {
+    let Range { start, end } = cols;
+    let (source, dest) = match direction {
+        Direction::Left => (start + count..end, start),
+        Direction::Right => (start..end - count, start + count),
+    };
+    for row in rows.clone() {
+        super::edit::shift_row_cells(grid, row, cols.clone(), source.clone(), dest);
     }
-    shift_anchored_cells_left(
-        images,
-        first_visible + top as usize,
-        first_visible + bottom as usize + 1,
-        col,
-        cols,
-        n,
-    );
+    match direction {
+        Direction::Left => {
+            shift_anchored_cells_left(images, rows.start, rows.end, start, end, count)
+        }
+        Direction::Right => {
+            shift_anchored_cells_right(images, rows.start, rows.end, start, end, count)
+        }
+    }
 }
