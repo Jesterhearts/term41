@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::C1Mode;
 use crate::conformance;
+use crate::hex;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalFunctionKeyControl {
@@ -356,28 +357,8 @@ fn parse_definition(part: &[u8]) -> Option<(u16, Vec<u8>)> {
         .ok()?
         .parse::<u16>()
         .ok()?;
-    let value = decode_hex(&part[split + 1..])?;
+    let value = hex::decode(&part[split + 1..])?;
     Some((selector, value))
-}
-
-fn decode_hex(hex: &[u8]) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    hex.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|chunk| Some((hex_nibble(chunk[0])? << 4) | hex_nibble(chunk[1])?))
-        .collect()
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn is_definable_key(selector: u16) -> bool {

@@ -15,6 +15,7 @@ use crate::dec::color::report_alternate_text_color;
 use crate::dec::color::report_color_assignment;
 use crate::drcs;
 use crate::drcs::DrcsStore;
+use crate::hex;
 use crate::screen;
 use crate::screen::grid::AttrChangeExtent;
 
@@ -845,7 +846,7 @@ fn parse_xtgettcap_payload(payload: &[u8]) -> Vec<XtGetTCapQuery<'_>> {
 }
 
 fn parse_xtgettcap_query(encoded_name: &[u8]) -> XtGetTCapQuery<'_> {
-    let Some(decoded) = hex_decode(encoded_name) else {
+    let Some(decoded) = hex::decode(encoded_name) else {
         return XtGetTCapQuery::Invalid;
     };
     let Ok(name) = String::from_utf8(decoded) else {
@@ -915,26 +916,6 @@ fn write_xtgettcap_failure(
     conformance::push_dcs_prefix(output, c1_mode);
     output.extend_from_slice(b"0+r");
     conformance::push_st(output, c1_mode);
-}
-
-fn hex_decode(hex: &[u8]) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
-        return None;
-    }
-    hex.as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| Some((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?))
-        .collect()
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

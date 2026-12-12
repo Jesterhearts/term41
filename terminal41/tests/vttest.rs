@@ -446,21 +446,7 @@ fn insert_mode_shifts_text_right() {
 }
 
 // ---------------------------------------------------------------------------
-// 14. DECAWM (Auto-wrap mode)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn decawm_off_prevents_wrap() {
-    let mut t = VtTerm::new(10, 4, 1000, 16, 8);
-    t.process(b"\x1b[?7l"); // disable autowrap
-    t.process(b"\x1b[H");
-    t.process(b"abcdefghijXY"); // more than 10 cols
-    assert_eq!(t.cursor_row(), 0); // no wrap
-    assert_eq!(t.cell_char(0, 9), 'Y'); // last col overwritten
-}
-
-// ---------------------------------------------------------------------------
-// 15. LNM (Newline mode)
+// 14. LNM (Newline mode)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -473,7 +459,7 @@ fn lnm_lf_implies_cr() {
 }
 
 // ---------------------------------------------------------------------------
-// 16. NEL / IND / RI
+// 15. NEL / IND / RI
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -501,7 +487,7 @@ fn ri_moves_up_preserving_column() {
 }
 
 // ---------------------------------------------------------------------------
-// 17. LF, VT and FF
+// 16. LF, VT and FF
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -515,7 +501,7 @@ fn lf_vt_and_ff_move_down_without_changing_column() {
 }
 
 // ---------------------------------------------------------------------------
-// 18. Control characters inside ESC sequences
+// 17. Control characters inside ESC sequences
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -529,7 +515,7 @@ fn bs_inside_csi_executes_and_sequence_completes() {
 }
 
 // ---------------------------------------------------------------------------
-// 19. vttest screen 2 simulation (DECALN + borders)
+// 18. vttest screen 2 simulation (DECALN + borders)
 // ---------------------------------------------------------------------------
 
 #[test]

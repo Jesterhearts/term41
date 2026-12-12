@@ -770,14 +770,10 @@ fn decrqm_irm_reports_insert_mode() {
 #[test]
 fn decawm_off_prevents_wrap() {
     let mut term = setup_term();
-    // Disable auto-wrap.
     term.process(b"\x1b[?7l");
-    // Write more chars than columns - should stay on last column.
-    term.process(b"abcdefghijXX");
+    term.process(b"abcdefghijXY");
     assert_eq!(term.cursor_row(), 0);
-    // Last column should have the last char written.
-    let text = term.row_text(0);
-    assert_eq!(&text[..TEST_COLS as usize], "abcdefghiX");
+    assert_eq!(term.row_text(0), "abcdefghiY");
 }
 
 #[test]

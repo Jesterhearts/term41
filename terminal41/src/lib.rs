@@ -24,6 +24,7 @@ mod dynamic_color;
 mod effects;
 mod feature;
 mod graphics;
+mod hex;
 /// Host-bound reports and event encoders.
 pub mod host;
 mod image;

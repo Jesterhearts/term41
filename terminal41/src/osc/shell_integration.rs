@@ -9,6 +9,7 @@ use super::split_osc;
 use crate::CommandMeta;
 use crate::Row;
 use crate::ShellIntegrationPhase;
+use crate::hex;
 use crate::screen::Screen;
 use crate::screen::grid::Viewport;
 
@@ -570,14 +571,14 @@ fn parse_history_file(value: &[u8]) -> Option<ShellHistoryFile> {
         [kind @ .., b'=', high, low] if matches!(kind, b"bash" | b"bash-lines") => {
             Some(ShellHistoryFile::BashCustom {
                 path: local_file_path(path)?,
-                timestamp_marker: (hex_nibble(*high)? << 4) | hex_nibble(*low)?,
+                timestamp_marker: hex::decode_byte(&[*high, *low])?,
                 history_lines: kind == b"bash-lines",
             })
         }
         [kind @ .., b'=', high, low] if kind == b"bash-unframed" => {
             Some(ShellHistoryFile::BashUnframed {
                 path: local_file_path(path)?,
-                timestamp_marker: (hex_nibble(*high)? << 4) | hex_nibble(*low)?,
+                timestamp_marker: hex::decode_byte(&[*high, *low])?,
             })
         }
         // Older PowerShell hooks report the URI without a format field.
@@ -857,9 +858,8 @@ fn decode_osc_633_command_line(command_line: &[u8]) -> Option<String> {
                 i += 2;
             }
             b'x' | b'X' => {
-                let hi = *command_line.get(i + 2)?;
-                let lo = *command_line.get(i + 3)?;
-                decoded.push((hex_nibble(hi)? << 4) | hex_nibble(lo)?);
+                let digits = command_line[i + 2..].first_chunk()?;
+                decoded.push(hex::decode_byte(digits)?);
                 i += 4;
             }
             _ => return None,
@@ -873,13 +873,4 @@ fn decode_osc_633_command_line(command_line: &[u8]) -> Option<String> {
             .chars()
             .all(|ch| matches!(ch, '\n' | '\t') || super::is_metadata_character(ch)))
     .then_some(text)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }

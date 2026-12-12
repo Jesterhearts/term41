@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+use crate::hex;
+
 pub const MAX_MACRO_ID: u16 = 63;
 
 #[derive(Debug, Default)]
@@ -109,7 +111,7 @@ fn decode_hex_macro(
             let consumed = append_repeat_sequence(&payload[i + 1..], &mut output, limit)?;
             i += consumed + 1;
         } else {
-            let byte = decode_hex_byte(payload.get(i..i + 2)?)?;
+            let byte = hex::decode_byte(payload[i..].first_chunk()?)?;
             if output.len() == limit {
                 return None;
             }
@@ -150,30 +152,17 @@ fn append_repeat_sequence(
     }
     if expanded == 0 {
         for chunk in body.as_chunks::<2>().0 {
-            decode_hex_byte(chunk)?;
+            hex::decode_byte(chunk)?;
         }
         return Some(body_end + 1);
     }
     output.try_reserve(expanded).ok()?;
     let start = output.len();
     for chunk in body.as_chunks::<2>().0 {
-        output.push(decode_hex_byte(chunk)?);
+        output.push(hex::decode_byte(chunk)?);
     }
     for _ in 1..count {
         output.extend_from_within(start..start + length);
     }
     Some(body_end + 1)
-}
-
-fn decode_hex_byte(bytes: &[u8]) -> Option<u8> {
-    Some((hex_nibble(bytes[0])? << 4) | hex_nibble(bytes[1])?)
-}
-
-fn hex_nibble(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
