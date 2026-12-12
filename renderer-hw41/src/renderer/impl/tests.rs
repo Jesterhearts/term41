@@ -68,8 +68,14 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         prepared.adapter.get_info().backend
     );
     let start = Instant::now();
-    let mut renderer = Renderer::from_prepared(prepared, window, 0.5, false, VSync::Off, start)
-        .expect("create Wayland renderer");
+    let size = window.inner_size();
+    let surface = prepared
+        .surface_factory()
+        .create(window)
+        .expect("create Wayland surface");
+    let mut renderer =
+        Renderer::from_prepared(prepared, surface, size, 0.5, false, VSync::Off, start)
+            .expect("create Wayland renderer");
     let cell_w = fonts.cell_width as f32;
     let deep_image = VisibleImage {
         name: None,

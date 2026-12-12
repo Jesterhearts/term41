@@ -1,58 +1,42 @@
 #[cfg(target_os = "macos")]
 fn main() {
-    use std::sync::Arc;
+    use std::fs::File;
+    use std::process::Command;
+    use std::process::Stdio;
+    use std::time::Duration;
     use std::time::Instant;
 
-    use config41::PowerPreference;
-    use config41::VSync;
-    use renderer_hw41::Renderer;
-    use winit::application::ApplicationHandler;
-    use winit::event::WindowEvent;
-    use winit::event_loop::ActiveEventLoop;
-    use winit::event_loop::EventLoop;
-    use winit::window::Window;
-    use winit::window::WindowId;
+    let home = tempfile::tempdir().unwrap();
+    let log_path = home.path().join("startup.log");
+    let log = File::create(&log_path).unwrap();
+    let mut app = Command::new(env!("CARGO_BIN_EXE_term41"))
+        .args(["--", "/usr/bin/true"])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("WAYLAND_SOCKET", "")
+        .env("RUST_LOG", "warn,term41::renderer=debug")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .stdin(Stdio::null())
+        .spawn()
+        .expect("launch term41");
 
-    struct Startup {
-        initialized: bool,
-    }
-
-    impl ApplicationHandler for Startup {
-        fn resumed(
-            &mut self,
-            event_loop: &ActiveEventLoop,
-        ) {
-            let window = Arc::new(
-                event_loop
-                    .create_window(Window::default_attributes())
-                    .unwrap(),
-            );
-            let prepared = Renderer::prepare(
-                event_loop.owned_display_handle(),
-                PowerPreference::Auto,
-                None,
-                1.0,
-            )
-            .expect("prepare the GPU renderer on macOS");
-            let _renderer =
-                Renderer::from_prepared(prepared, window, 1.0, false, VSync::On, Instant::now())
-                    .expect("attach the GPU renderer to the window");
-            self.initialized = true;
-            event_loop.exit();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        let log = std::fs::read(&log_path).unwrap();
+        if String::from_utf8_lossy(&log).contains("Presented first GPU frame") {
+            break;
         }
-
-        fn window_event(
-            &mut self,
-            _: &ActiveEventLoop,
-            _: WindowId,
-            _: WindowEvent,
-        ) {
-        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-
-    let mut startup = Startup { initialized: false };
-    EventLoop::new().unwrap().run_app(&mut startup).unwrap();
-    assert!(startup.initialized);
+    let _ = app.kill();
+    let status = app.wait().unwrap();
+    let log = std::fs::read(&log_path).unwrap();
+    let log = String::from_utf8_lossy(&log);
+    assert!(
+        log.contains("Presented first GPU frame"),
+        "term41 did not present a GPU frame ({status}):\n{log}"
+    );
 }
 
 #[cfg(not(target_os = "macos"))]

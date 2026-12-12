@@ -70,6 +70,11 @@ pub(crate) enum WindowMessage {
     SetTitle(String),
     RequestUserAttention,
     RequestStartupRedraw,
+    #[cfg(all(feature = "hardware-accelerated", target_os = "macos"))]
+    PrepareStartupSurface {
+        factory: renderer_hw41::SurfaceFactory,
+        reply: mpsc::SyncSender<Option<renderer_hw41::PreparedSurface>>,
+    },
     #[cfg(feature = "hardware-accelerated")]
     ReleaseStartupSurface,
     OpenInputTab {

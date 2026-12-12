@@ -261,6 +261,14 @@ impl WindowHost {
                     window.request_redraw();
                 }
             }
+            #[cfg(all(feature = "hardware-accelerated", target_os = "macos"))]
+            WindowMessage::PrepareStartupSurface { factory, reply } => {
+                let surface = self
+                    .window
+                    .as_ref()
+                    .and_then(|window| factory.create(window.clone()));
+                let _ = reply.send(surface);
+            }
             #[cfg(feature = "hardware-accelerated")]
             WindowMessage::ReleaseStartupSurface => {
                 info!(

@@ -387,6 +387,22 @@ impl RenderHost {
                 };
 
                 prepared_renderer.subscribe_device_loss(&self.render_thread_handle);
+                #[cfg(target_os = "macos")]
+                let surface = {
+                    let (reply, result) = mpsc::sync_channel(1);
+                    self.proxy.send_event(WindowMessage::PrepareStartupSurface {
+                        factory: prepared_renderer.surface_factory(),
+                        reply,
+                    });
+                    match result.recv() {
+                        Ok(Some(surface)) => surface,
+                        Ok(None) => {
+                            self.run_software_loop(&startup_release_rx);
+                            return Ok(());
+                        }
+                        Err(_) => return Ok(()),
+                    }
+                };
                 self.proxy.send_event(WindowMessage::ReleaseStartupSurface);
                 let Ok(startup_tabs) = startup_release_rx.recv() else {
                     return Ok(());
@@ -404,9 +420,12 @@ impl RenderHost {
                     );
                 }
                 let renderer = tracing::debug_span!("create_renderer").in_scope(|| {
+                    #[cfg(not(target_os = "macos"))]
+                    let surface = prepared_renderer.surface_factory().create(window.clone())?;
                     Renderer::from_prepared(
                         prepared_renderer,
-                        window.clone(),
+                        surface,
+                        window.inner_size(),
                         self.config.opacity,
                         self.config.gutter,
                         self.config.vsync,
@@ -1621,7 +1640,8 @@ impl RenderHost {
             suspend_terminal_area,
             blink_sampled_at,
         );
-        if !self.launch_presented {
+        if !self.launch_presented && !renderer.lost_device_or_surface() {
+            tracing::debug!("Presented first GPU frame");
             self.launch_presented = true;
             self.proxy.send_event(WindowMessage::LaunchPresented);
         }

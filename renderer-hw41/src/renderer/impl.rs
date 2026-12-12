@@ -246,6 +246,10 @@ pub struct PreparedRenderer {
     image_atlas: ImageAtlas,
 }
 
+pub struct SurfaceFactory(wgpu::Instance);
+
+pub struct PreparedSurface(wgpu::Surface<'static>);
+
 #[derive(Clone)]
 struct SharedGpu {
     instance: wgpu::Instance,
@@ -303,6 +307,25 @@ impl PreparedRenderer {
         host: &Arc<OnceLock<Thread>>,
     ) {
         self.device_lost.subscribe(host);
+    }
+
+    pub fn surface_factory(&self) -> SurfaceFactory {
+        SurfaceFactory(self.instance.clone())
+    }
+}
+
+impl SurfaceFactory {
+    pub fn create(
+        self,
+        window: Arc<Window>,
+    ) -> Option<PreparedSurface> {
+        tracing::debug_span!("create_surface").in_scope(|| {
+            self.0
+                .create_surface(window)
+                .inspect_err(|err| error!("gpu: cannot create a drawing surface: {err}"))
+                .ok()
+                .map(PreparedSurface)
+        })
     }
 }
 
@@ -526,14 +549,14 @@ impl Renderer {
     /// keep blink and animation phases consistent after the handoff.
     pub fn from_prepared(
         prepared: PreparedRenderer,
-        window: Arc<Window>,
+        PreparedSurface(surface): PreparedSurface,
+        size: PhysicalSize<u32>,
         opacity: f32,
         gutter_enabled: bool,
         vsync: VSync,
         app_started: Instant,
     ) -> Option<Self> {
         let PreparedRenderer {
-            instance,
             adapter,
             device,
             device_lost,
@@ -545,18 +568,12 @@ impl Renderer {
             image_atlas,
             bg_image_layout,
             background_load,
+            ..
         } = prepared;
 
-        let size = window.inner_size();
         if device_lost.failed() || !surface_size_supported(&device, size) {
             return None;
         }
-        let surface = tracing::debug_span!("create_surface").in_scope(|| {
-            instance
-                .create_surface(window)
-                .inspect_err(|err| error!("gpu: cannot create a drawing surface: {err}"))
-                .ok()
-        })?;
 
         let surface_caps = surface.get_capabilities(&adapter);
         if surface_caps.formats.is_empty() || surface_caps.alpha_modes.is_empty() {

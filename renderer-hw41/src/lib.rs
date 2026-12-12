@@ -7,7 +7,9 @@ mod renderer;
 
 pub use renderer::AcquiredFrame;
 pub use renderer::PreparedRenderer;
+pub use renderer::PreparedSurface;
 pub use renderer::Renderer;
+pub use renderer::SurfaceFactory;
 pub use renderer::WindowControls;
 
 #[cfg(test)]
