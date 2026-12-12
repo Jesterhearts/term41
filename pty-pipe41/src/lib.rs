@@ -605,11 +605,22 @@ impl WriterQueue {
         &self,
         capacity: usize,
     ) -> usize {
-        capacity.saturating_sub(
-            self.bytes
-                + self.reserved
-                + self.deferred.as_ref().map_or(0, |input| input.bytes.len()),
-        )
+        self.available_without_deferred(capacity)
+            .saturating_sub(self.deferred.as_ref().map_or(0, |input| input.bytes.len()))
+    }
+
+    fn available_without_deferred(
+        &self,
+        capacity: usize,
+    ) -> usize {
+        capacity.saturating_sub(self.bytes + self.reserved)
+    }
+
+    fn has_pending_paste(&self) -> bool {
+        self.active_paste
+            .as_ref()
+            .is_some_and(|paste| !paste.canceled)
+            || self.chunks.iter().any(|chunk| chunk.paste.is_some())
     }
 
     fn finish_chunk(
@@ -1667,12 +1678,7 @@ impl PtyWriter {
     }
 
     pub fn has_pending_paste(&self) -> bool {
-        let queue = self.queue.lock();
-        queue
-            .active_paste
-            .as_ref()
-            .is_some_and(|paste| !paste.canceled)
-            || queue.chunks.iter().any(|chunk| chunk.paste.is_some())
+        self.queue.lock().has_pending_paste()
     }
 
     /// Send the paste followed by held user input, or discard both if
@@ -1708,15 +1714,18 @@ impl PtyWriter {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let required = data.len().saturating_add(release_bytes);
-        if required > INTERRUPT_HEADROOM && required > queue.available(self.capacity) {
+        let fits = if required > INTERRUPT_HEADROOM {
+            required <= queue.available(self.capacity)
+        } else {
+            // Pending pastes fit in the base capacity. An interrupt can
+            // use headroom only by canceling every pending paste.
+            required <= queue.available_without_deferred(self.capacity) || queue.has_pending_paste()
+        };
+        if !fits {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         queue.deferred = None;
         let position = queue.cancel_pastes();
-        let capacity = self.capacity + position.map_or(0, |_| INTERRUPT_HEADROOM);
-        if required > queue.available(capacity) {
-            return Err(io::ErrorKind::WouldBlock.into());
-        }
         if let Some(position) = position {
             queue.bytes += data.len();
             queue.chunks.insert(
@@ -2810,6 +2819,26 @@ mod tests {
             assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
             respond.send(Ok(expected.len())).unwrap();
         }
+    }
+
+    #[test]
+    fn rejected_interrupt_preserves_deferred_input() {
+        let (mut writer, attempted, respond) = stepped_writer(16);
+        let blocked = b"123456789012345";
+        writer.write(blocked).unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), blocked);
+        writer.begin_deferred_write().unwrap();
+        let held = writer.write_tracked(b"q").unwrap();
+
+        let result = writer.write_interrupt(b"\x03", 1);
+        let still_pending = held.pending();
+        writer.finish_deferred_paste(b"", false).unwrap();
+        respond.send(Ok(blocked.len())).unwrap();
+
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        assert!(still_pending);
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"q");
+        respond.send(Ok(1)).unwrap();
     }
 
     #[test]
