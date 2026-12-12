@@ -27,8 +27,14 @@ const DEFAULT_MAX_ENTRIES: usize = 1000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(750);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_HISTORY_BYTES: u64 = 4 * 1024 * 1024;
-static BASH_HISTORY_PREFIXES: Mutex<VecDeque<(PathBuf, HistoryFileStamp, bool)>> =
-    Mutex::new(VecDeque::new());
+static BASH_HISTORY_PREFIXES: Mutex<VecDeque<BashHistoryPrefix>> = Mutex::new(VecDeque::new());
+
+struct BashHistoryPrefix {
+    path: PathBuf,
+    stamp: HistoryFileStamp,
+    marker: u8,
+    has_timestamp: bool,
+}
 
 #[derive(PartialEq, Eq)]
 struct HistoryFileStamp {
@@ -81,6 +87,7 @@ pub struct ShellHistoryOptions {
     pub timeout: Duration,
     pub prefer_atuin: bool,
     pub bash_history_lines: bool,
+    pub bash_timestamp_marker: u8,
 }
 
 impl Default for ShellHistoryOptions {
@@ -90,6 +97,7 @@ impl Default for ShellHistoryOptions {
             timeout: DEFAULT_TIMEOUT,
             prefer_atuin: true,
             bash_history_lines: false,
+            bash_timestamp_marker: b'#',
         }
     }
 }
@@ -288,12 +296,7 @@ pub fn load_reported_shell_history(
         Some((path, ShellHistorySource::Fish)) => {
             load_reported_fish_history(context, path, options)
         }
-        Some((path, source)) => load_history_file(
-            path,
-            source,
-            options.max_entries,
-            options.bash_history_lines,
-        ),
+        Some((path, source)) => load_history_file(path, source, options),
         None => Ok(Vec::new()),
     }
 }
@@ -338,20 +341,14 @@ fn load_file_history(
     let history_file = history_file_path(context, provider)
         .and_then(|path| context.resolve(&path))
         .ok_or(ShellHistoryError::HistoryFileMissing)?;
-    load_history_file(
-        &history_file,
-        provider,
-        options.max_entries,
-        options.bash_history_lines,
-    )
+    load_history_file(&history_file, provider, options)
 }
 
 /// Read an effective history path reported by a running shell.
 fn load_history_file(
     path: &Path,
     provider: ShellHistorySource,
-    limit: usize,
-    bash_history_lines: bool,
+    options: &ShellHistoryOptions,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
     if !matches!(
         provider,
@@ -359,19 +356,13 @@ fn load_history_file(
     ) {
         return Err(ShellHistoryError::UnsupportedShell(None));
     }
-    let raw = read_history_tail(path, provider, bash_history_lines)?;
+    let raw = read_history_tail(path, provider, options)?;
     let commands = match provider {
-        ShellHistorySource::Bash if bash_history_lines => {
-            let mut commands = Vec::new();
-            for line in mark_invalid_history_bytes(&raw)
-                .lines()
-                .filter(|line| !is_bash_timestamp(line))
-            {
-                push_history_command(&mut commands, line);
-            }
-            commands
-        }
-        ShellHistorySource::Bash => parse_bash_history(&mark_invalid_history_bytes(&raw)),
+        ShellHistorySource::Bash => parse_bash_history(
+            &raw,
+            options.bash_timestamp_marker,
+            options.bash_history_lines,
+        ),
         ShellHistorySource::Zsh => {
             parse_zsh_history(&mark_invalid_history_bytes(&decode_zsh_metafied(&raw)))
         }
@@ -380,7 +371,7 @@ fn load_history_file(
         }
         _ => unreachable!("file-backed shell validated above"),
     };
-    Ok(entries(provider, commands, limit))
+    Ok(entries(provider, commands, options.max_entries))
 }
 
 fn history_file_path(
@@ -403,12 +394,12 @@ fn history_file_path(
 fn read_history_tail(
     path: &Path,
     provider: ShellHistorySource,
-    bash_history_lines: bool,
+    options: &ShellHistoryOptions,
 ) -> Result<Vec<u8>, ShellHistoryError> {
     fn read(
         path: &Path,
         provider: ShellHistorySource,
-        bash_history_lines: bool,
+        options: &ShellHistoryOptions,
     ) -> io::Result<Vec<u8>> {
         #[cfg(unix)]
         let mut file = fs::File::from(rustix::fs::open(
@@ -446,23 +437,25 @@ fn read_history_tail(
             // plain entries. Once a timestamp has appeared, lines belong to
             // its record until another timestamp starts the next one.
             if provider == ShellHistorySource::Bash
-                && !bash_history_lines
+                && !options.bash_history_lines
                 && first_complete < bytes.len()
                 && cached_bash_prefix(
                     path,
                     &metadata,
                     &mut file,
                     read_from + first_complete as u64,
+                    options.bash_timestamp_marker,
                 )?
             {
-                first_complete += bash_timestamp_offset(&bytes[first_complete..])
-                    .unwrap_or(bytes.len() - first_complete);
+                first_complete +=
+                    bash_timestamp_offset(&bytes[first_complete..], options.bash_timestamp_marker)
+                        .unwrap_or(bytes.len() - first_complete);
             }
             bytes.drain(..first_complete);
         }
         Ok(bytes)
     }
-    read(path, provider, bash_history_lines).map_err(|error| ShellHistoryError::HistoryFileRead {
+    read(path, provider, options).map_err(|error| ShellHistoryError::HistoryFileRead {
         path: path.to_owned(),
         error,
     })
@@ -473,22 +466,29 @@ fn cached_bash_prefix(
     metadata: &fs::Metadata,
     file: &mut fs::File,
     end: u64,
+    marker: u8,
 ) -> io::Result<bool> {
     let Some(stamp) = HistoryFileStamp::from_metadata(metadata) else {
-        return bash_prefix_has_timestamp(file, end);
+        return bash_prefix_has_timestamp(file, end, marker);
     };
-    if let Some((_, _, has_timestamp)) = BASH_HISTORY_PREFIXES
+    if let Some(cached) = BASH_HISTORY_PREFIXES
         .lock()
         .unwrap()
         .iter()
-        .find(|(seen_path, seen_stamp, _)| seen_path == path && *seen_stamp == stamp)
+        .find(|cached| cached.path == path && cached.stamp == stamp && cached.marker == marker)
     {
-        return Ok(*has_timestamp);
+        return Ok(cached.has_timestamp);
     }
-    let has_timestamp = bash_prefix_has_timestamp(file, end)?;
+    let has_timestamp = bash_prefix_has_timestamp(file, end, marker)?;
     let mut cache = BASH_HISTORY_PREFIXES.lock().unwrap();
-    cache.retain(|(seen_path, _, _)| seen_path != path);
-    cache.push_front((path.to_owned(), stamp, has_timestamp));
+    cache
+        .retain(|cached| cached.path != path || (cached.stamp == stamp && cached.marker != marker));
+    cache.push_front(BashHistoryPrefix {
+        path: path.to_owned(),
+        stamp,
+        marker,
+        has_timestamp,
+    });
     cache.truncate(16);
     Ok(has_timestamp)
 }
@@ -496,12 +496,13 @@ fn cached_bash_prefix(
 fn bash_prefix_has_timestamp(
     file: &mut fs::File,
     end: u64,
+    marker: u8,
 ) -> io::Result<bool> {
     file.rewind()?;
     let mut prefix = BufReader::new(file.take(end));
     let mut first = [0];
     while prefix.read(&mut first)? != 0 {
-        if first[0] == b'#' {
+        if first[0] == marker && marker != b'\n' {
             let mut saw_digit = false;
             while prefix.read(&mut first)? != 0 {
                 if !first[0].is_ascii_digit() {
@@ -541,12 +542,18 @@ fn complete_history_start(
         .map_or(bytes.len(), |newline| newline + 1)
 }
 
-fn bash_timestamp_offset(bytes: &[u8]) -> Option<usize> {
+fn bash_history_line(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\n")
+        .map_or(line, |line| line.strip_suffix(b"\r").unwrap_or(line))
+}
+
+fn bash_timestamp_offset(
+    bytes: &[u8],
+    marker: u8,
+) -> Option<usize> {
     let mut offset = 0;
     for raw_line in bytes.split_inclusive(|&byte| byte == b'\n') {
-        let line = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if std::str::from_utf8(line).is_ok_and(is_bash_timestamp) {
+        if is_bash_timestamp(bash_history_line(raw_line), marker) {
             return Some(offset);
         }
         offset += raw_line.len();
@@ -587,7 +594,7 @@ fn malformed_records_do_not_turn_into_unicode_replacement_characters() {
     let bash = b"#1710000000\nprintf 'first\nfile-\xff'\n#1710000001\nprintf 'file-\xfe'\n#1710000002\nprintf 'file-\xef\xbf\xbd'\n";
     let zsh = b": 1710000000:0;printf 'first\\\nfile-\xff'\n: 1710000001:0;printf 'file-\xfe'\n: 1710000002:0;printf 'file-\xef\xbf\xbd'\n";
     assert_eq!(
-        parse_bash_history(&mark_invalid_history_bytes(bash)),
+        parse_bash_history(bash, b'#', false),
         ["printf 'file-\u{fffd}'"]
     );
     assert_eq!(
@@ -685,7 +692,14 @@ pub fn load_powershell_history_file(
     path: &Path,
     limit: usize,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    load_history_file(path, ShellHistorySource::PowerShell, limit, false)
+    load_history_file(
+        path,
+        ShellHistorySource::PowerShell,
+        &ShellHistoryOptions {
+            max_entries: limit,
+            ..Default::default()
+        },
+    )
 }
 
 fn load_atuin_history(
@@ -737,18 +751,41 @@ fn entries(
     out
 }
 
-fn parse_bash_history(raw: &str) -> Vec<String> {
+fn parse_bash_history(
+    raw: &[u8],
+    marker: u8,
+    history_lines: bool,
+) -> Vec<String> {
     let mut out = Vec::new();
-    let mut entries = raw.lines().peekable();
-    while let Some(line) = entries.next_if(|line| !is_bash_timestamp(line)) {
-        push_history_command(&mut out, line);
-    }
-    while entries.next().is_some() {
-        let mut lines = Vec::new();
-        while let Some(line) = entries.next_if(|line| !is_bash_timestamp(line)) {
-            lines.push(line);
+    let mut lines = raw
+        .split_inclusive(|&byte| byte == b'\n')
+        .map(bash_history_line)
+        .peekable();
+    let mut push = |command: &[u8]| {
+        if let Ok(command) = std::str::from_utf8(command) {
+            push_history_command(&mut out, command);
         }
-        push_history_command(&mut out, &lines.join("\n"));
+    };
+    if history_lines {
+        for line in lines.filter(|line| !is_bash_timestamp(line, marker)) {
+            push(line);
+        }
+        return out;
+    }
+    while let Some(line) = lines.next_if(|line| !is_bash_timestamp(line, marker)) {
+        push(line);
+    }
+    let mut record = Vec::new();
+    while lines.next().is_some() {
+        if let Some(first) = lines.next_if(|line| !is_bash_timestamp(line, marker)) {
+            record.extend_from_slice(first);
+            while let Some(line) = lines.next_if(|line| !is_bash_timestamp(line, marker)) {
+                record.push(b'\n');
+                record.extend_from_slice(line);
+            }
+            push(&record);
+            record.clear();
+        }
     }
     out
 }
@@ -829,10 +866,12 @@ fn parse_null_or_line_separated_history(raw: &[u8]) -> Vec<String> {
         .collect()
 }
 
-fn is_bash_timestamp(line: &str) -> bool {
-    line.strip_prefix('#').is_some_and(|timestamp| {
-        !timestamp.is_empty() && timestamp.chars().all(|ch| ch.is_ascii_digit())
-    })
+fn is_bash_timestamp(
+    line: &[u8],
+    marker: u8,
+) -> bool {
+    line.strip_prefix(&[marker])
+        .is_some_and(|timestamp| !timestamp.is_empty() && timestamp.iter().all(u8::is_ascii_digit))
 }
 
 fn push_history_command(
@@ -1020,11 +1059,18 @@ mod tests {
             std::env::temp_dir().join(format!("term41-bash-format-{}.history", std::process::id()));
         fs::write(&path, "#1710000000\nfirst\nsecond\nthird\n").unwrap();
         let commands = |bash_history_lines| {
-            load_history_file(&path, ShellHistorySource::Bash, 10, bash_history_lines)
-                .unwrap()
-                .into_iter()
-                .map(|entry| entry.command)
-                .collect::<Vec<_>>()
+            load_history_file(
+                &path,
+                ShellHistorySource::Bash,
+                &ShellHistoryOptions {
+                    bash_history_lines,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.command)
+            .collect::<Vec<_>>()
         };
         assert_eq!(commands(true), ["first", "second", "third"]);
         assert_eq!(commands(false), ["first\nsecond\nthird"]);
@@ -1034,7 +1080,7 @@ mod tests {
     #[test]
     fn parses_bash_history_with_optional_timestamps() {
         assert_eq!(
-            parse_bash_history("cargo check\n#1710000000\ncargo test\n"),
+            parse_bash_history(b"cargo check\n#1710000000\ncargo test\n", b'#', false),
             ["cargo check", "cargo test"]
         );
     }
@@ -1043,8 +1089,10 @@ mod tests {
     fn timestamps_delimit_multiline_bash_entries() {
         assert_eq!(
             parse_bash_history(
-                "old\n#1710000000\nfor x in a b; do\n\n  echo \
-                 \"$x\"\ndone\n#1710000001\nnext\n#1710000002\n"
+                b"old\n#1710000000\nfor x in a b; do\n\n  echo \
+                  \"$x\"\ndone\n#1710000001\nnext\n#1710000002\n",
+                b'#',
+                false,
             ),
             ["old", "for x in a b; do\n\n  echo \"$x\"\ndone", "next"]
         );
@@ -1261,7 +1309,7 @@ mod tests {
             raw.push_str(tail);
             fs::write(&path, raw).unwrap();
             assert_eq!(
-                read_history_tail(&path, provider, false).unwrap(),
+                read_history_tail(&path, provider, &ShellHistoryOptions::default()).unwrap(),
                 expected.as_bytes()
             );
         }
@@ -1271,9 +1319,66 @@ mod tests {
         raw.push_str("\nlast line of the same record\n");
         fs::write(&path, raw).unwrap();
         assert!(
-            load_history_file(&path, ShellHistorySource::Bash, 10, false)
-                .unwrap()
-                .is_empty()
+            load_history_file(
+                &path,
+                ShellHistorySource::Bash,
+                &ShellHistoryOptions::default()
+            )
+            .unwrap()
+            .is_empty()
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn custom_bash_timestamp_marker_applies_to_capped_and_uncapped_history() {
+        let path =
+            env::temp_dir().join(format!("term41-bash-custom-marker-{}", std::process::id()));
+        let mut raw = b"\xC31700000000\r\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'x', MAX_HISTORY_BYTES as usize));
+        raw.extend_from_slice(
+            b"\r\nfragment\r\n\xC31700000001\r\nfirst\r\n#1700000002\r\nlast\r\n",
+        );
+        fs::write(&path, raw).unwrap();
+        let commands = |options: &ShellHistoryOptions| {
+            load_reported_shell_history(
+                ShellHistoryContext {
+                    environment: Some(&[]),
+                    cwd: None,
+                },
+                options,
+                Some((&path, ShellHistorySource::Bash)),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.command)
+            .collect::<Vec<_>>()
+        };
+        let default = ShellHistoryOptions::default();
+        let mut custom = ShellHistoryOptions {
+            bash_timestamp_marker: 0xC3,
+            ..default.clone()
+        };
+        for _ in 0..2 {
+            assert_eq!(commands(&default), ["fragment", "first", "last"]);
+            assert_eq!(commands(&custom), ["first\n#1700000002\nlast"]);
+        }
+        custom.bash_history_lines = true;
+        assert_eq!(
+            commands(&custom),
+            ["fragment", "first", "#1700000002", "last"]
+        );
+
+        fs::write(
+            &path,
+            b"plain\r\n;1700000000\r\nfirst\r\n;not a timestamp\r\nlast\r\n",
+        )
+        .unwrap();
+        custom.bash_timestamp_marker = b';';
+        custom.bash_history_lines = false;
+        assert_eq!(
+            commands(&custom),
+            ["plain", "first\n;not a timestamp\nlast"]
         );
         fs::remove_file(path).unwrap();
     }

@@ -17,6 +17,11 @@ use crate::screen::grid::Viewport;
 pub enum ShellHistoryFile {
     Bash(PathBuf),
     BashLines(PathBuf),
+    BashCustom {
+        path: PathBuf,
+        timestamp_marker: u8,
+        history_lines: bool,
+    },
     Zsh(PathBuf),
     Fish(PathBuf),
     Atuin(PathBuf),
@@ -29,6 +34,7 @@ impl ShellHistoryFile {
         match self {
             Self::Bash(path)
             | Self::BashLines(path)
+            | Self::BashCustom { path, .. }
             | Self::Zsh(path)
             | Self::Fish(path)
             | Self::PowerShell(path) => Some(path),
@@ -210,8 +216,41 @@ fn parse_history_file(value: &[u8]) -> Option<ShellHistoryFile> {
         b"zsh" => local_file_path(path).map(ShellHistoryFile::Zsh),
         b"fish" => local_file_path(path).map(ShellHistoryFile::Fish),
         b"atuin" => local_file_path(path).map(ShellHistoryFile::Atuin),
+        [kind @ .., b'=', high, low] if matches!(kind, b"bash" | b"bash-lines") => {
+            Some(ShellHistoryFile::BashCustom {
+                path: local_file_path(path)?,
+                timestamp_marker: (hex_nibble(*high)? << 4) | hex_nibble(*low)?,
+                history_lines: kind == b"bash-lines",
+            })
+        }
         // Older PowerShell hooks report the URI without a format field.
         _ => local_file_path(value).map(ShellHistoryFile::PowerShell),
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn bash_history_reports_require_a_hex_byte_and_a_local_path() {
+    let path = PathBuf::from("/tmp/bash.history");
+    assert_eq!(
+        parse_history_file(b"bash-lines;file://localhost/tmp/bash.history"),
+        Some(ShellHistoryFile::BashLines(path.clone())),
+    );
+    assert_eq!(
+        parse_history_file(b"bash=3b;file://localhost/tmp/bash.history"),
+        Some(ShellHistoryFile::BashCustom {
+            path,
+            timestamp_marker: b';',
+            history_lines: false,
+        }),
+    );
+    for report in [
+        b"bash=3;file://localhost/tmp/bash.history".as_slice(),
+        b"bash=+3;file://localhost/tmp/bash.history",
+        b"bash=3BB;file://localhost/tmp/bash.history",
+        b"bash=3B;file://remote/tmp/bash.history",
+    ] {
+        assert_eq!(parse_history_file(report), None);
     }
 }
 

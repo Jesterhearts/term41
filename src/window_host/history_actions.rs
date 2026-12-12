@@ -246,9 +246,36 @@ fn bash_and_zsh_use_their_reported_history_files_and_formats() {
         ..Default::default()
     };
     host.render.input_state.lock().command_editor_config = config.clone();
+    let mut capped = b";1700000000\n".to_vec();
+    capped.resize(capped.len() + 4 * 1024 * 1024, b'x');
+    capped.extend_from_slice(
+        b"\npartial command\n;1700000001\necho custom\n#1700000002\nlast line\n",
+    );
     for (id, format, contents, expected) in [
-        (TabId(1), "bash", "#1700000000\necho bash\n", "echo bash"),
-        (TabId(2), "zsh", ": 1700000000:0;echo zsh\n", "echo zsh"),
+        (
+            TabId(1),
+            "bash",
+            b"#1700000000\necho bash\n".as_slice(),
+            &["echo bash"][..],
+        ),
+        (
+            TabId(2),
+            "zsh",
+            b": 1700000000:0;echo zsh\n".as_slice(),
+            &["echo zsh"][..],
+        ),
+        (
+            TabId(3),
+            "bash=3B",
+            capped.as_slice(),
+            &["echo custom\n#1700000002\nlast line"][..],
+        ),
+        (
+            TabId(4),
+            "bash-lines=C3",
+            b"\xC31700000000\necho first\n#1700000001\necho second\n".as_slice(),
+            &["echo first", "#1700000001", "echo second"][..],
+        ),
     ] {
         let path = root.path().join(format);
         std::fs::write(&path, contents).unwrap();
@@ -274,8 +301,14 @@ fn bash_and_zsh_use_their_reported_history_files_and_formats() {
         assert!(tab == id);
         host.handle_tab_message(tab, reply);
         let entries = shell_history_entries(&mut host, id, &config);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].command, expected);
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.command.as_str())
+                .collect::<Vec<_>>(),
+            expected,
+            "{format}",
+        );
 
         terminal41::TerminalProcessor::new().process_bytes(
             &mut host.input.endpoints[&id].terminal.lock(),
@@ -410,12 +443,23 @@ fn shell_history_entries(
                     environment: environment.as_deref(),
                     cwd: directory.as_deref(),
                 };
-                let options = shellhist41::ShellHistoryOptions {
-                    bash_history_lines: matches!(reported, Some(ShellHistoryFile::BashLines(_))),
+                let mut options = shellhist41::ShellHistoryOptions {
                     max_entries: limit,
                     prefer_atuin,
                     ..shellhist41::ShellHistoryOptions::default()
                 };
+                match &reported {
+                    Some(ShellHistoryFile::BashLines(_)) => options.bash_history_lines = true,
+                    Some(ShellHistoryFile::BashCustom {
+                        timestamp_marker,
+                        history_lines,
+                        ..
+                    }) => {
+                        options.bash_timestamp_marker = *timestamp_marker;
+                        options.bash_history_lines = *history_lines;
+                    }
+                    _ => {}
+                }
                 let entries = match &reported {
                     Some(ShellHistoryFile::PowerShell(path)) => {
                         shellhist41::load_reported_shell_history(
@@ -424,13 +468,15 @@ fn shell_history_entries(
                             Some((path, ShellHistorySource::PowerShell)),
                         )
                     }
-                    Some(ShellHistoryFile::Bash(path) | ShellHistoryFile::BashLines(path)) => {
-                        shellhist41::load_reported_shell_history(
-                            context,
-                            &options,
-                            Some((path, ShellHistorySource::Bash)),
-                        )
-                    }
+                    Some(
+                        ShellHistoryFile::Bash(path)
+                        | ShellHistoryFile::BashLines(path)
+                        | ShellHistoryFile::BashCustom { path, .. },
+                    ) => shellhist41::load_reported_shell_history(
+                        context,
+                        &options,
+                        Some((path, ShellHistorySource::Bash)),
+                    ),
                     Some(ShellHistoryFile::Zsh(path)) => shellhist41::load_reported_shell_history(
                         context,
                         &options,

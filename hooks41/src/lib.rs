@@ -108,6 +108,12 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     if [[ -z ${HISTTIMEFORMAT+x} ]]; then
       __term41_history_format=bash-lines
     fi
+    local LC_ALL=C
+    local __term41_histchars=${histchars-}
+    local __term41_marker=${__term41_histchars:2:1}
+    if [[ -n $__term41_marker && $__term41_marker != '#' ]]; then
+      printf -v __term41_history_format '%s=%02X' "$__term41_history_format" "'$__term41_marker"
+    fi
     printf '\033]133;H;%s;file://localhost%s\007' "$__term41_history_format" "$(__term41_percent_encode_path "$__term41_history")"
   }
 
@@ -459,10 +465,11 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
     $global:__TERM41_SHELL_INTEGRATION_INSTALLED = $true
     $global:__term41PromptSeen = $false
     $global:__term41CommandRunning = $false
-    $global:__term41LastError = if ($Error.Count -gt 0) { $Error[0] }
+    $global:__term41PreviousNativeExit = $null
+    $global:__term41PreviousError = $null
     $global:__term41OriginalPrompt = (Get-Command prompt -CommandType Function).ScriptBlock
     $global:__term41OriginalPSConsoleHostReadLine = $null
-    $term41ReadLineCommand = Get-Command PSConsoleHostReadLine -CommandType Function -ErrorAction SilentlyContinue
+    $term41ReadLineCommand = Get-Command PSConsoleHostReadLine -CommandType Function -ErrorAction Ignore
     if ($null -ne $term41ReadLineCommand) {
         $global:__term41OriginalPSConsoleHostReadLine = $term41ReadLineCommand.ScriptBlock
     }
@@ -559,6 +566,8 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
 
     function global:__term41EmitCommandStart {
         if (-not $global:__term41CommandRunning) {
+            $global:__term41PreviousNativeExit = $ExecutionContext.SessionState.PSVariable.GetValue('global:LASTEXITCODE')
+            $global:__term41PreviousError = if ($Error.Count -gt 0) { $Error[0] }
             [Console]::Write("$([char]27)]133;C`a")
             $global:__term41CommandRunning = $true
         }
@@ -585,11 +594,12 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
             $term41PromptText = (& $global:__term41OriginalPrompt) -join ""
             $term41Exit = 0
         } else {
-            $term41NativeExit, $term41Errors, $term41PromptText = $ExecutionContext.SessionState.PSVariable.GetValue('LASTEXITCODE'), $Error.GetRange(0, [Math]::Min(1, $Error.Count)), ((& $global:__term41OriginalPrompt) -join "")
+            $term41NativeExit, $term41Errors, $term41PromptText = $ExecutionContext.SessionState.PSVariable.GetValue('global:LASTEXITCODE'), $Error.GetRange(0, [Math]::Min(1, $Error.Count)), ((& $global:__term41OriginalPrompt) -join "")
             $term41Error = if ($term41Errors.Count -gt 0) { $term41Errors[0] }
-            $term41NewError = $null -ne $term41Error -and -not [object]::ReferenceEquals($term41Error, $global:__term41LastError)
+            $term41NewError = $null -ne $term41Error -and -not [object]::ReferenceEquals($term41Error, $global:__term41PreviousError)
             $term41NativeError = $term41NewError -and $term41Error.Exception.GetType().Name -eq 'NativeCommandExitException'
-            $term41Exit = if ($term41NativeExit -is [int] -and $term41NativeExit -ne 0 -and (-not $term41NewError -or $term41NativeError)) {
+            $term41NewNativeExit = -not [object]::ReferenceEquals($term41NativeExit, $global:__term41PreviousNativeExit)
+            $term41Exit = if ($term41NewNativeExit -and $term41NativeExit -is [int] -and $term41NativeExit -ne 0 -and (-not $term41NewError -or $term41NativeError)) {
                 $term41NativeExit
             } else {
                 1
@@ -601,7 +611,6 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
         }
         $global:__term41PromptSeen = $true
         $global:__term41CommandRunning = $false
-        $global:__term41LastError = if ($Error.Count -gt 0) { $Error[0] }
         __term41EmitCwd
         __term41EmitHistoryPath
         [Console]::Write("$([char]27)]133;A`a")
@@ -1764,14 +1773,26 @@ __term41_precmd
             (
                 "bash",
                 BASH_HOOK,
-                "set -o history; unset HISTTIMEFORMAT",
+                "set -o history; unset HISTTIMEFORMAT histchars",
                 "bash-lines",
             ),
             (
                 "bash",
                 BASH_HOOK,
-                "set -o history; HISTTIMEFORMAT='%s '",
+                "set -o history; HISTTIMEFORMAT='%s '; histchars='!^#'",
                 "bash",
+            ),
+            (
+                "bash",
+                BASH_HOOK,
+                "set -o history; HISTTIMEFORMAT='%s '; histchars='!^;'",
+                "bash=3B",
+            ),
+            (
+                "bash",
+                BASH_HOOK,
+                "set -o history; unset HISTTIMEFORMAT; histchars='!^é'",
+                "bash-lines=C3",
             ),
             ("zsh", ZSH_HOOK, "SAVEHIST=10", "zsh"),
         ] {
@@ -1842,11 +1863,26 @@ __term41_precmd
             if ($line -cne 'echo sample') {{ throw 'Hook changed the input line' }}
             [Console]::Write((prompt))
             $line = PSConsoleHostReadLine
+            if (Get-Variable -Name LASTEXITCODE -Scope Global -ErrorAction Ignore) {{ throw 'Hook initialized LASTEXITCODE' }}
             $ErrorActionPreference = 'SilentlyContinue'
-            & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -Command 'exit 23'
+            $PSNativeCommandUseErrorActionPreference = $false
+            $native = (Get-Process -Id $PID).Path
+            & $native -NoProfile -NonInteractive -Command 'exit 23'
+            [Console]::Write((prompt))
+            $line = PSConsoleHostReadLine
+            $errorCount = $Error.Count
+            Get-Item -LiteralPath 'term41-path-that-does-not-exist' -ErrorAction Ignore
+            [Console]::Write((prompt))
+            if ($Error.Count -ne $errorCount -or $LASTEXITCODE -ne 23) {{ throw 'Hook changed the error state' }}
+            $line = PSConsoleHostReadLine
+            & $native -NoProfile -NonInteractive -Command 'exit 23'
             [Console]::Write((prompt))
             $line = PSConsoleHostReadLine
             Get-Item -LiteralPath 'term41-path-that-does-not-exist'
+            [Console]::Write((prompt))
+            $PSNativeCommandUseErrorActionPreference = $PSVersionTable.PSVersion -ge '7.4'
+            $line = PSConsoleHostReadLine
+            & $native -NoProfile -NonInteractive -Command 'exit 23'
             [Console]::Write((prompt))
             "#
         );
@@ -1863,12 +1899,13 @@ __term41_precmd
             .expect("run PowerShell prompt hook test");
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(stdout.contains("success prompt> \x1b]133;B\x07"));
-        assert!(stdout.contains("failure prompt> \x1b]133;B\x07"));
+        assert_eq!(stdout.matches("success prompt> \x1b]133;B\x07").count(), 2);
+        assert_eq!(stdout.matches("failure prompt> \x1b]133;B\x07").count(), 5);
         assert_eq!(
             osc133_markers(&stdout),
             [
-                "A", "B", "C", "D;0", "A", "B", "C", "D;23", "A", "B", "C", "D;1", "A", "B"
+                "A", "B", "C", "D;0", "A", "B", "C", "D;23", "A", "B", "C", "D;1", "A", "B", "C",
+                "D;23", "A", "B", "C", "D;1", "A", "B", "C", "D;23", "A", "B"
             ]
         );
         assert!(stdout.split('\x07').any(|part| {
