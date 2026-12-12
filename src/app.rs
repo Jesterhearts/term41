@@ -1120,6 +1120,15 @@ impl AppHost {
         if let Some(requester) = requester {
             self.reply_to_window_request(requester, reply);
         } else if let LaunchReply::Failed(error) | LaunchReply::PossiblyStarted(error) = reply {
+            #[cfg(windows)]
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "term41: failed to open initial window: {error}"
+                );
+            }
+            #[cfg(not(windows))]
             error!("failed to open initial window: {error}");
             self.exit_status = ExitCode::FAILURE;
         }

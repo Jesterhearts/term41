@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Read;
+use std::io::Seek;
 use std::io::Write;
 use std::process::Command;
 use std::process::Stdio;
@@ -44,6 +45,36 @@ fn cli_reports_help_version_and_errors_with_redirected_streams() {
 }
 
 #[test]
+fn desktop_launch_passes_through_cli_help_version_and_usage_errors() {
+    for arg in ["--help", "--version", "--cmd"] {
+        let cli = Command::new(CLI).arg(arg).output().unwrap();
+        let desktop = Command::new(DESKTOP).arg(arg).output().unwrap();
+        assert_eq!(desktop.status.code(), cli.status.code());
+        assert_eq!(desktop.stdout, cli.stdout);
+        assert_eq!(desktop.stderr, cli.stderr);
+    }
+}
+
+#[test]
+fn desktop_launch_reports_a_missing_sibling_to_redirected_stderr() {
+    let installation = tempfile::tempdir().unwrap();
+    let launcher = installation.path().join("term41-desktop.exe");
+    fs::copy(DESKTOP, &launcher).unwrap();
+    let error_log = tempfile::tempfile().unwrap();
+    let status = Command::new(launcher)
+        .stderr(error_log.try_clone().unwrap())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    let mut error_log = error_log;
+    error_log.rewind().unwrap();
+    let mut error = String::new();
+    error_log.read_to_string(&mut error).unwrap();
+    assert!(error.contains("Could not start term41.exe next to the desktop launcher"));
+    assert!(error.contains("Keep both executables in the same directory"));
+}
+
+#[test]
 fn desktop_launch_preserves_arguments_directory_and_redirected_streams_without_a_console_window() {
     let installation = tempfile::Builder::new()
         .prefix("term41 test ")
@@ -69,6 +100,7 @@ fn desktop_launch_preserves_arguments_directory_and_redirected_streams_without_a
             "",
             "two words",
             "a\"b",
+            "& echo literal | %PATH%",
         ])
         .env(PROBE, "1")
         .current_dir(working_dir)
@@ -98,7 +130,10 @@ fn desktop_probe() {
     }
     assert!(unsafe { GetConsoleWindow() }.is_null());
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    assert_eq!(args[4..], ["", "two words", "a\"b"].map(OsStr::new));
+    assert_eq!(
+        args[4..],
+        ["", "two words", "a\"b", "& echo literal | %PATH%"].map(OsStr::new)
+    );
     assert_eq!(fs::read("launch-marker").unwrap(), b"desktop cwd");
     let mut stdin = Vec::new();
     std::io::stdin().read_to_end(&mut stdin).unwrap();
