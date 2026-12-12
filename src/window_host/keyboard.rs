@@ -176,7 +176,6 @@ fn deliver_press(
             return;
         }
     };
-    super::handoff_shell_input(target, &bytes);
     reset_viewport_and_invalidate(&mut target.terminal.lock());
     let (encoding, release) = match terminal {
         Some(press) => (press.encoding, press.release.zip(reservation)),
@@ -217,19 +216,23 @@ fn write_key_press(
     } else {
         None
     };
-    super::shell_editing::invalidate_shell_submission_for_input(target, bytes);
-    crate::perf_ctrl_c::record_ctrl_c_write(tab_id, ctrl_c_started, || {
-        if interrupt {
-            let result = target.writer.write_interrupt(bytes, release_bytes);
-            if result.is_ok() {
-                super::shell_editing::discard_interrupted_editor_paste(target);
+    let result = super::shell_editing::write_forwarded_shell_input(target, bytes, |writer| {
+        crate::perf_ctrl_c::record_ctrl_c_write(tab_id, ctrl_c_started, || {
+            if interrupt {
+                let release = writer.write_interrupt(bytes, release_bytes)?;
+                Ok((InputDelivery::default(), release))
+            } else {
+                Ok((writer.write_tracked(bytes)?, reservation))
             }
-            discard_unforwarded_input(devices, tab_id);
-            result.map(|release| (InputDelivery::default(), release))
-        } else {
-            Ok((target.writer.write_tracked(bytes)?, reservation))
+        })
+    });
+    if interrupt {
+        if result.is_ok() {
+            super::shell_editing::discard_interrupted_editor_paste(target);
         }
-    })
+        discard_unforwarded_input(devices, tab_id);
+    }
+    result
 }
 
 pub(super) fn discard_unforwarded_input(
@@ -406,16 +409,13 @@ pub(super) fn forward_recorded_repeat(
     let Some(bytes) = bytes else {
         return;
     };
-    super::shell_editing::invalidate_shell_submission_for_input(target, &bytes);
-    let written =
-        target
-            .writer
-            .write_followup(&forwarded.delivery, &bytes, forwarded.release.is_some());
+    let written = super::shell_editing::write_forwarded_shell_input(target, &bytes, |writer| {
+        writer.write_followup(&forwarded.delivery, &bytes, forwarded.release.is_some())
+    });
     if let Err(error) = written {
         show_pty_input_error(host, error);
         return;
     }
-    super::handoff_shell_input(target, &bytes);
     reset_viewport_and_invalidate(&mut target.terminal.lock());
     notify_interaction_changed(
         &host.input,

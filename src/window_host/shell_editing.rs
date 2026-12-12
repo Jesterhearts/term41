@@ -1,7 +1,9 @@
 use commands41::CommandLineView;
 use pty_pipe41::InputDelivery;
+use pty_pipe41::PtyWriter;
 use terminal41::ShellHistoryFile;
 use terminal41::ShellIntegrationPhase;
+use terminal41::Terminal;
 
 use super::InputEndpoint;
 use super::command_editor_input_context;
@@ -105,14 +107,21 @@ pub(super) fn confirm_shell_submission(
 }
 
 pub(super) fn invalidate_shell_submission(target: &mut InputEndpoint) {
-    let Some(submitted) = &target.shell_editing.submission else {
+    let terminal = target.terminal.lock();
+    invalidate_shell_submission_at(&mut target.shell_editing, &terminal);
+}
+
+fn invalidate_shell_submission_at(
+    editing: &mut ShellEditing,
+    terminal: &Terminal,
+) {
+    let Some(submitted) = &editing.submission else {
         return;
     };
-    let terminal = target.terminal.lock();
     if terminal.last_executed_shell_prompt() != Some(submitted.prompt)
         && terminal.fish_prompt_awaiting_history() != Some(submitted.prompt)
     {
-        target.shell_editing.submission = None;
+        editing.submission = None;
     }
 }
 
@@ -263,24 +272,31 @@ fn write_shell_edit(
     }
 }
 
-pub(crate) fn handoff_shell_input(
+pub(super) fn write_forwarded_shell_input<T>(
     target: &mut InputEndpoint,
     bytes: &[u8],
-) {
+    write: impl FnOnce(&mut PtyWriter) -> std::io::Result<T>,
+) -> std::io::Result<T> {
     // Ctrl+L only redraws. Other forwarded bindings may change the shell
     // buffer, which cannot be reconstructed reliably from terminal cells.
-    if !bytes.is_empty() && bytes != b"\x0c" {
-        suspend_shell_editing(target);
+    if bytes.is_empty() || bytes == b"\x0c" {
+        return write(&mut target.writer);
     }
+    write_shell_handoff(target, write)
 }
 
-pub(super) fn invalidate_shell_submission_for_input(
+pub(super) fn write_shell_handoff<T>(
     target: &mut InputEndpoint,
-    bytes: &[u8],
-) {
-    if !bytes.is_empty() && bytes != b"\x0c" {
-        invalidate_shell_submission(target);
-    }
+    write: impl FnOnce(&mut PtyWriter) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    // A continuation can trigger shell confirmation as soon as it is queued.
+    // Hold the terminal lock until the accepted write updates the submission.
+    let terminal = target.terminal.lock();
+    let result = write(&mut target.writer)?;
+    invalidate_shell_submission_at(&mut target.shell_editing, &terminal);
+    target.shell_editing.suspended = true;
+    target.shell_editing.prompt = terminal.shell_prompt_id();
+    Ok(result)
 }
 
 pub(crate) fn sync_shell_input(

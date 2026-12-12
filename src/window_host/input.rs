@@ -423,11 +423,19 @@ pub(crate) fn emit_host_input(
     if matches!(input, HostInput::FocusChanged { .. }) {
         return target.writer.write_reply(&effects.host_bytes).is_ok();
     }
-    if !effects.host_bytes.is_empty() {
-        super::shell_editing::invalidate_shell_submission(target);
-        super::suspend_shell_editing(target);
+    let bytes = effects.host_bytes;
+    if bytes.is_empty() {
+        return true;
     }
-    write_host_bytes(target, effects.host_bytes, reset_viewport)
+    let written = super::shell_editing::write_shell_handoff(target, |writer| writer.write(&bytes));
+    if written.is_err() {
+        return false;
+    }
+    if reset_viewport {
+        reset_viewport_and_invalidate(&mut target.terminal.lock());
+        unpark_thread_if_started(&target.terminal_thread);
+    }
+    true
 }
 
 pub(crate) fn apply_terminal_effects(
@@ -1193,12 +1201,13 @@ pub(crate) fn handle_ime_commit(
     } else {
         text.as_bytes().to_vec()
     };
-    super::shell_editing::invalidate_shell_submission_for_input(target, &bytes);
-    if let Err(error) = target.writer.write(&bytes) {
+    let written = super::shell_editing::write_forwarded_shell_input(target, &bytes, |writer| {
+        writer.write(&bytes)
+    });
+    if let Err(error) = written {
         show_pty_input_error(host, error);
         return;
     }
-    super::handoff_shell_input(target, &bytes);
     reset_viewport_and_invalidate(&mut target.terminal.lock());
     unpark_thread_if_started(&target.terminal_thread);
     notify_interaction_changed(
@@ -1348,19 +1357,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn exhaust_write_capacity(
-        writer: &mut pty_pipe41::PtyWriter
-    ) -> Vec<pty_pipe41::WriteReservation> {
-        (0..usize::BITS)
-            .rev()
-            .filter_map(|bit| writer.reserve_write(1 << bit).ok())
-            .collect()
-    }
-
-    #[cfg(unix)]
     #[test]
     fn rejected_ime_commit_reports_a_full_queue_without_handing_off_shell_input() {
         use super::super::tests::headless_host;
+        use super::super::tests::reserve_remaining_input;
         use super::super::tests::test_pty;
 
         let mut term = TestTerm::new_80x24();
@@ -1370,7 +1370,7 @@ mod tests {
         let (mut endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
         super::super::adopt_shell_input(&mut endpoint);
         assert!(super::super::shell_editing_active(&endpoint));
-        let reservations = exhaust_write_capacity(&mut endpoint.writer);
+        let reservations = reserve_remaining_input(&mut endpoint.writer);
         let (mut host, _) = headless_host();
         host.render.input_state.lock().command_editor_config.enabled = false;
         host.input.endpoints.insert(id, endpoint);
@@ -1385,6 +1385,66 @@ mod tests {
             "Terminal input was dropped: the queue is full"
         );
         drop(reservations);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_ime_commit_preserves_history_until_shell_confirmation() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::ready_echo_pty;
+        use super::super::tests::reserve_remaining_input;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("ime-test"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=ime-test\x07");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let terminal = endpoint.terminal.clone();
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.render.input_state.lock().command_editor_config.enabled = true;
+
+        handle_ime_commit(&mut host, "echo submitted");
+        paste_test_key(
+            &mut host,
+            Key::Named(NamedKey::Enter),
+            KeyCode::Enter,
+            false,
+        );
+        assert_eq!(
+            read_pty_until(&mut reader, b"\r", Duration::from_secs(5)),
+            b"echo submitted\r"
+        );
+        let reservations =
+            reserve_remaining_input(&mut host.input.endpoints.get_mut(&tab).unwrap().writer);
+        handle_ime_commit(&mut host, "\u{754c}");
+        assert_eq!(
+            host.render.input_state.lock().toast.as_ref().unwrap().text,
+            "Terminal input was dropped: the queue is full"
+        );
+        drop(reservations);
+
+        let effects = terminal41::TerminalProcessor::new().process_bytes(
+            &mut terminal.lock(),
+            b"\x1b]133;C;term41=ime-test\x07\x1b]133;D;0\x07\r\n\
+              \x1b]133;A\x07$ \x1b]133;B;term41=ime-test\x07",
+        );
+        apply_terminal_effects(&mut host, tab, effects);
+        paste_test_key(
+            &mut host,
+            Key::Named(NamedKey::ArrowUp),
+            KeyCode::ArrowUp,
+            false,
+        );
+        assert_eq!(
+            host.input.endpoints[&tab]
+                .command_editor
+                .view(&commands41::EditorSettings::default())
+                .text,
+            "echo submitted"
+        );
     }
 
     #[cfg(unix)]
