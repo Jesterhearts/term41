@@ -93,6 +93,13 @@ pub fn image_render_order(
                 .unwrap_or(u32::MAX)
                 .cmp(&right.kitty_image_id.unwrap_or(u32::MAX))
         })
+        .then_with(|| {
+            if left.kitty_image_id.is_none() && right.kitty_image_id.is_none() {
+                left.placement_order.cmp(&right.placement_order)
+            } else {
+                Ordering::Equal
+            }
+        })
         .then_with(|| left_y.total_cmp(&right_y))
         .then_with(|| left_x.total_cmp(&right_x))
         .then_with(|| left.placement_order.cmp(&right.placement_order))
@@ -601,6 +608,73 @@ mod image_tests {
             tab_bar_h: 0.0,
             block_y_offset: 0.0,
         }
+    }
+
+    #[test]
+    fn newer_sixel_draws_over_older_sixel_when_anchored_above_or_left() {
+        let layout = layout(1.0, 1.0);
+        for (cursor, newer_rect) in [
+            (b"\x1b[1;2H", (1.0, 0.0, 3.0, 3.0)),
+            (b"\x1b[2;1H", (0.0, 1.0, 3.0, 3.0)),
+        ] {
+            let mut term = TestTerm::new(10, 8, 0, 1, 1);
+            term.process(b"\x1b[2;2H\x1bP7;1q\"1;1;3;3#1;2;100;0;0FFF\x1b\\");
+            let older = image(&term);
+            term.process(cursor);
+            term.process(b"\x1bP7;1q\"1;1;3;3#2;2;0;100;0??F\x1b\\");
+
+            let mut images: Vec<_> = terminal41::view::visible_image_sources(
+                term.active(),
+                term.viewport(),
+                term.cell_height(),
+                term.cell_width(),
+                term.kitty_images(),
+                term.palette(),
+                Instant::now(),
+            )
+            .collect();
+            assert_eq!(images.len(), 2);
+            images.reverse();
+            images.sort_by(|left, right| image_render_order(left, right, &layout));
+
+            assert_eq!(images[0].id, older.id);
+            assert_eq!(layout.image_rect(&images[0]), (1.0, 1.0, 3.0, 3.0));
+            assert_eq!(layout.image_rect(&images[1]), newer_rect);
+            let pixels = &images[1].image.frames[0].pixels;
+            assert_eq!(pixels[4..8], [0, 0, 0, 0]);
+            assert_eq!(pixels[8..12], [0, 255, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn kitty_order_keeps_layers_image_ids_and_page_position_before_placement_order() {
+        let mut term = TestTerm::new(10, 8, 0, 1, 1);
+        term.process(b"\x1b_Ga=T,i=42,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
+        let original = image(&term);
+        let layout = layout(1.0, 1.0);
+        let mut newer = original.clone();
+        newer.placement_order += 1;
+        newer.screen_row -= 1;
+        assert_eq!(
+            image_render_order(&original, &newer, &layout),
+            Ordering::Greater
+        );
+        newer.screen_row = original.screen_row;
+        newer.screen_col -= 1;
+        assert_eq!(
+            image_render_order(&original, &newer, &layout),
+            Ordering::Greater
+        );
+        newer.kitty_image_id = Some(43);
+        assert_eq!(
+            image_render_order(&original, &newer, &layout),
+            Ordering::Less
+        );
+        newer.z_index = -1;
+        assert_eq!(
+            image_render_order(&original, &newer, &layout),
+            Ordering::Greater
+        );
     }
 
     #[test]

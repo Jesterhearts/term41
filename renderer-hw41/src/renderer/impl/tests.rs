@@ -801,6 +801,9 @@ mod geometry_tests {
             visible_image(4, 0, 0, 0, 5, 0),
         ];
 
+        for image in &mut images {
+            image.kitty_image_id = Some(42);
+        }
         images.sort_by(|left, right| image_render_order(left, right, &layout));
 
         let ids: Vec<u64> = images.iter().map(|image| image.id).collect();
