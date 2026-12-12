@@ -259,7 +259,7 @@ impl DesktopActivation {
 
 struct PendingWindow {
     prepared: Option<PreparedWindow>,
-    spawning: Option<(WindowAddress, Arc<AtomicBool>)>,
+    spawning: Option<SessionSetup>,
     window: Arc<Window>,
     presenter: Option<StartupPresenter>,
     requester: Option<WindowRequester>,
@@ -270,6 +270,33 @@ struct PendingWindow {
     pointer: Option<PhysicalPosition<f64>>,
     deadline: Instant,
     latest: Instant,
+}
+
+struct SessionSetup {
+    address: WindowAddress,
+    canceled: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+impl SessionSetup {
+    fn new(
+        address: WindowAddress,
+        launch: Option<LaunchId>,
+        now: Instant,
+    ) -> Self {
+        Self {
+            address,
+            canceled: Arc::default(),
+            deadline: launch.map_or(now + LOCAL_SESSION_SETUP_TIMEOUT, |id| id.deadline),
+        }
+    }
+
+    fn expired(
+        &self,
+        now: Instant,
+    ) -> bool {
+        now >= self.deadline
+    }
 }
 
 pub(crate) struct SpawnedSession {
@@ -392,7 +419,9 @@ fn prepare_local_window(
 }
 
 const LOCAL_PREPARATION_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCAL_SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LOCAL_PREPARATION_WORKERS: usize = 8;
+const MAX_LOCAL_SESSION_WORKERS: usize = 8;
 const CONFIGURE_SETTLE_TIME: Duration = Duration::from_millis(50);
 
 fn create_pending_window(
@@ -542,7 +571,7 @@ fn pty_launch_error(error: io::Error) -> LaunchReply {
 fn start_session_worker(
     address: WindowAddress,
     canceled: Arc<AtomicBool>,
-    launch: Option<LaunchId>,
+    deadline: Instant,
     events: WindowEventSender,
     workers: &Arc<AtomicUsize>,
     spawn: impl FnOnce() -> Result<Box<SpawnedSession>, LaunchReply> + Send + 'static,
@@ -553,10 +582,7 @@ fn start_session_worker(
         .name("window-session".into())
         .spawn(move || {
             let _lifetime = lifetime;
-            let stopped = || {
-                canceled.load(Ordering::Acquire)
-                    || launch.is_some_and(|id| Instant::now() >= id.deadline)
-            };
+            let stopped = || canceled.load(Ordering::Acquire) || Instant::now() >= deadline;
             if stopped() {
                 return;
             }
@@ -641,7 +667,8 @@ struct AppHost {
     recording_shutdown_deadline: Option<Instant>,
     download_shutdown_deadline: Option<Instant>,
     child_shutdown_deadline: Option<Instant>,
-    session_workers: Arc<AtomicUsize>,
+    local_session_workers: Arc<AtomicUsize>,
+    forwarded_session_workers: Arc<AtomicUsize>,
     initial_launch: Option<Launch>,
     #[cfg(windows)]
     initial_cmd: Option<OsString>,
@@ -735,7 +762,8 @@ impl AppHost {
             recording_shutdown_deadline: None,
             download_shutdown_deadline: None,
             child_shutdown_deadline: None,
-            session_workers: Arc::default(),
+            local_session_workers: Arc::default(),
+            forwarded_session_workers: Arc::default(),
             initial_command_requested: initial_launch
                 .as_ref()
                 .is_some_and(|launch| launch.command.is_some()),
@@ -795,7 +823,7 @@ impl AppHost {
                     pending
                         .spawning
                         .as_ref()
-                        .map(|(_, canceled)| canceled.as_ref()),
+                        .map(|setup| setup.canceled.as_ref()),
                 );
             }
         }
@@ -1093,9 +1121,22 @@ impl AppHost {
             .configuring_windows
             .get_mut(&id)
             .expect("settled window");
+        let launch = pending.requester.as_ref().and_then(WindowRequester::broker);
+        let workers = if launch.is_some() {
+            &self.forwarded_session_workers
+        } else {
+            if self.local_session_workers.load(Ordering::Acquire) >= MAX_LOCAL_SESSION_WORKERS {
+                let pending = self.configuring_windows.remove(&id).unwrap();
+                self.finish_window_launch(
+                    pending.requester.as_ref(),
+                    LaunchReply::Failed("Too many window session setups are still running".into()),
+                );
+                return;
+            }
+            &self.local_session_workers
+        };
         let mut prepared = pending.prepared.take().expect("settled window preparation");
         let grid = settle_window_geometry(pending, &mut prepared);
-        let launch = pending.requester.as_ref().and_then(WindowRequester::broker);
         if let Some(launch) = launch
             && !self.server.as_ref().is_some_and(|server| {
                 server.advance(
@@ -1108,27 +1149,29 @@ impl AppHost {
             self.configuring_windows.remove(&id);
             return;
         }
-        let canceled = Arc::new(AtomicBool::new(false));
-        pending.spawning = Some((address, canceled.clone()));
+        let setup = SessionSetup::new(address, launch, Instant::now());
         let proxy = self.proxy.clone();
         let spawned = start_session_worker(
             address,
-            canceled,
-            launch,
+            setup.canceled.clone(),
+            setup.deadline,
             self.proxy.clone(),
-            &self.session_workers,
+            workers,
             move || {
                 let session =
                     spawn_prepared_session(&mut prepared, grid, proxy).map_err(pty_launch_error)?;
                 Ok(Box::new(SpawnedSession { prepared, session }))
             },
         );
-        if let Err(error) = spawned {
-            let pending = self.configuring_windows.remove(&id).unwrap();
-            self.finish_window_launch(
-                pending.requester.as_ref(),
-                LaunchReply::Failed(error.to_string()),
-            );
+        match spawned {
+            Ok(()) => pending.spawning = Some(setup),
+            Err(error) => {
+                let pending = self.configuring_windows.remove(&id).unwrap();
+                self.finish_window_launch(
+                    pending.requester.as_ref(),
+                    LaunchReply::Failed(error.to_string()),
+                );
+            }
         }
     }
 
@@ -1232,12 +1275,12 @@ impl AppHost {
             false
         });
         self.configuring_windows.retain(|_, pending| {
+            if pending.spawning.is_some() {
+                return true;
+            }
             let Some(id) = expired_launch(pending.requester.as_ref(), now) else {
                 return true;
             };
-            if let Some((_, canceled)) = &pending.spawning {
-                canceled.store(true, Ordering::Release);
-            }
             if let Some(server) = server {
                 server.expire(id, now);
             }
@@ -1253,9 +1296,55 @@ impl AppHost {
         }
     }
 
+    fn expire_window_sessions(
+        &mut self,
+        now: Instant,
+    ) {
+        let expired: Vec<_> = self
+            .configuring_windows
+            .iter()
+            .filter_map(|(&id, pending)| {
+                pending
+                    .spawning
+                    .as_ref()
+                    .filter(|setup| setup.expired(now))
+                    .map(|_| id)
+            })
+            .collect();
+        for id in expired {
+            let pending = self.configuring_windows.remove(&id).unwrap();
+            self.finish_expired_session(
+                pending.spawning.as_ref().unwrap(),
+                pending.requester.as_ref(),
+                now,
+            );
+        }
+    }
+
+    fn finish_expired_session(
+        &mut self,
+        setup: &SessionSetup,
+        requester: Option<&WindowRequester>,
+        now: Instant,
+    ) {
+        setup.canceled.store(true, Ordering::Release);
+        match requester.and_then(WindowRequester::broker) {
+            Some(id) => {
+                if let Some(server) = &self.server {
+                    server.expire(id, now);
+                }
+            }
+            None => self.finish_window_launch(
+                requester,
+                LaunchReply::PossiblyStarted("Timed out during session setup".into()),
+            ),
+        }
+    }
+
     fn next_forwarded_window_deadline(&self) -> Option<Instant> {
         self.configuring_windows
             .values()
+            .filter(|pending| pending.spawning.is_none())
             .map(|pending| pending.requester.as_ref())
             .chain(self.pending_presentations.values().map(Option::as_ref))
             .flatten()
@@ -1584,7 +1673,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                         pending
                             .spawning
                             .as_ref()
-                            .map(|(_, canceled)| canceled.as_ref()),
+                            .map(|setup| setup.canceled.as_ref()),
                     );
                 }
                 _ => {}
@@ -1738,15 +1827,25 @@ impl ApplicationHandler<AppEvent> for AppHost {
             AppEvent::SessionPrepared(address, spawned) => {
                 #[cfg(target_os = "macos")]
                 self.advance_quit();
-                let same_window = self
+                let Some(setup) = self
                     .configuring_windows
                     .get(&address.id)
                     .and_then(|pending| pending.spawning.as_ref())
-                    .is_some_and(|(current, _)| *current == address);
-                if !same_window {
+                    .filter(|setup| setup.address == address)
+                else {
+                    return;
+                };
+                let now = Instant::now();
+                let expired = setup.expired(now);
+                let pending = self.configuring_windows.remove(&address.id).unwrap();
+                if expired {
+                    self.finish_expired_session(
+                        pending.spawning.as_ref().unwrap(),
+                        pending.requester.as_ref(),
+                        now,
+                    );
                     return;
                 }
-                let pending = self.configuring_windows.remove(&address.id).unwrap();
                 let requester = pending.requester.clone();
                 if self.advance_window_launch(
                     requester.as_ref(),
@@ -1879,6 +1978,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
         let now = Instant::now();
         self.expire_forwarded_windows(now);
         self.expire_local_window_preparations(now);
+        self.expire_window_sessions(now);
         let ready: Vec<_> = self
             .configuring_windows
             .iter()
@@ -1924,7 +2024,8 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 &mut self.download_shutdown_deadline,
                 now,
             );
-        let children_pending = self.session_workers.load(Ordering::Acquire) != 0
+        let children_pending = self.local_session_workers.load(Ordering::Acquire) != 0
+            || self.forwarded_session_workers.load(Ordering::Acquire) != 0
             || crate::renderer::tab_launch_cleanup_pending()
             || pty_pipe41::child_cleanup_pending()
             || crate::scripting::script_cleanup_pending();
@@ -1971,12 +2072,12 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     .values()
                     .map(|pending| pending.deadline),
             )
-            .chain(
-                self.configuring_windows
-                    .values()
-                    .filter(|pending| pending.spawning.is_none())
-                    .map(|pending| pending.deadline),
-            )
+            .chain(self.configuring_windows.values().map(|pending| {
+                pending
+                    .spawning
+                    .as_ref()
+                    .map_or(pending.deadline, |setup| setup.deadline)
+            }))
             .min();
         let deadline = deadline
             .into_iter()
@@ -2303,7 +2404,50 @@ mod tests {
     }
 
     #[test]
-    fn a_session_worker_queued_past_the_launch_deadline_never_spawns() {
+    fn session_setup_uses_a_fresh_local_deadline_and_keeps_the_forwarded_deadline() {
+        let started = Instant::now();
+        let prepared = started + LOCAL_PREPARATION_TIMEOUT - Duration::from_millis(1);
+        let address = WindowAddress {
+            id: WindowId::dummy(),
+            generation: 0,
+        };
+        let setup = SessionSetup::new(address, None, prepared);
+        assert!(!setup.expired(started + LOCAL_PREPARATION_TIMEOUT));
+        assert!(setup.expired(prepared + LOCAL_SESSION_SETUP_TIMEOUT));
+
+        let forwarded_deadline = prepared + Duration::from_millis(10);
+        let forwarded = LaunchId::with_deadline(forwarded_deadline);
+        let setup = SessionSetup::new(address, Some(forwarded), prepared);
+        assert!(!setup.expired(prepared));
+        assert!(setup.expired(forwarded_deadline));
+    }
+
+    #[test]
+    fn local_session_timeout_cancels_the_worker_and_reports_the_possible_start() {
+        let (events, replies) = mpsc::channel();
+        let now = Instant::now();
+        let mut app = AppHost::new(WindowEventSender::Headless(events.clone()), None, None, now);
+        let requester = WindowProxy::headless(events);
+        let setup = SessionSetup::new(requester.address, None, now);
+        app.finish_expired_session(
+            &setup,
+            Some(&WindowRequester::Local(requester)),
+            setup.deadline,
+        );
+        assert!(setup.canceled.load(Ordering::Acquire));
+        assert!(matches!(
+            replies.try_recv(),
+            Ok(AppEvent::Window(_, WindowMessage::ShowToast(message)))
+                if message.contains("shell may have started")
+                    && message.contains("Timed out during session setup")
+        ));
+        assert_eq!(app.exit_status, ExitCode::SUCCESS);
+        app.finish_expired_session(&setup, None, setup.deadline);
+        assert_eq!(app.exit_status, ExitCode::FAILURE);
+    }
+
+    #[test]
+    fn a_session_worker_queued_past_the_setup_deadline_never_spawns() {
         let (events, replies) = mpsc::channel();
         let (spawned, entered) = mpsc::channel();
         let address = WindowAddress {
@@ -2313,7 +2457,7 @@ mod tests {
         start_session_worker(
             address,
             Arc::default(),
-            Some(LaunchId::with_deadline(Instant::now())),
+            Instant::now(),
             WindowEventSender::Headless(events),
             &Arc::default(),
             move || {
@@ -2345,7 +2489,7 @@ mod tests {
                 generation: 0,
             },
             canceled.clone(),
-            None,
+            Instant::now() + LOCAL_SESSION_SETUP_TIMEOUT,
             WindowEventSender::Headless(events),
             &Arc::default(),
             move || {
@@ -2392,7 +2536,7 @@ mod tests {
         start_session_worker(
             address,
             Arc::default(),
-            None,
+            Instant::now() + LOCAL_SESSION_SETUP_TIMEOUT,
             WindowEventSender::Headless(events),
             &Arc::default(),
             move || {
