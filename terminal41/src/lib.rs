@@ -594,6 +594,71 @@ mod emoji_compatibility_tests {
     }
 
     #[test]
+    fn flag_graphemes_reserve_two_cells_in_whole_or_split_input() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            for chunk_size in [1, 4, usize::MAX] {
+                let mut term = TestTerm::new_80x24();
+                term.process(mode);
+                for chunk in "🇺🇸\u{0301}🇯🇵🇨X".as_bytes().chunks(chunk_size) {
+                    term.process(chunk);
+                }
+
+                let cells = &term.visible_row(0).cells;
+                assert_eq!(cells[0], "🇺🇸\u{0301}");
+                assert!(cells[1].is_empty());
+                assert_eq!(cells[2], "🇯🇵");
+                assert!(cells[3].is_empty());
+                assert_eq!(cells[4], "🇨");
+                assert_eq!(cells[5], "X");
+                term.process(b"\x1b[6n");
+                assert_eq!(term.take_pending_output(), b"\x1b[1;7R");
+
+                term.process(b"\x1b[2GQ");
+                assert_eq!(term.visible_row(0).cells[0], " ");
+                assert_eq!(term.visible_row(0).cells[1], "Q");
+                assert_eq!(term.visible_row(0).cells[2], "🇯🇵");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_emoji_compatibility_keeps_regional_indicators_separate() {
+        let mut term = TestTerm::new_80x24();
+        term.emoji_compatibility_mode = EmojiCompatibilityMode::On;
+        term.process("🇺🇸X".as_bytes());
+
+        let cells = &term.visible_row(0).cells;
+        assert_eq!(cells[0], "🇺");
+        assert_eq!(cells[1], "🇸");
+        assert_eq!(cells[2], "X");
+        assert_eq!(term.cursor(), (0, 3));
+    }
+
+    #[test]
+    fn flag_grapheme_wraps_as_a_unit_and_defers_wrap_when_it_fits() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            let mut term = TestTerm::new(4, 3, 100, 16, 8);
+            term.process(mode);
+            term.process("abc🇺".as_bytes());
+            assert_eq!(term.cursor(), (0, 4));
+            term.process("🇸".as_bytes());
+            assert_eq!(term.cursor(), (1, 2));
+            assert_eq!(term.row_text(0), "abc ");
+            assert_eq!(term.visible_row(0).wrap_end, Some(3));
+            assert_eq!(term.visible_row(1).cells[0], "🇺🇸");
+            assert!(term.visible_row(1).cells[1].is_empty());
+
+            term.process("🇯🇵".as_bytes());
+            assert_eq!(term.cursor(), (1, 4));
+            assert_eq!(term.visible_row(1).cells[2], "🇯🇵");
+            assert!(term.visible_row(1).cells[3].is_empty());
+            term.process(b"X");
+            assert_eq!(term.cursor(), (2, 1));
+            assert_eq!(term.visible_row(2).cells[0], "X");
+        }
+    }
+
+    #[test]
     fn grapheme_width_growth_wraps_the_complete_cluster() {
         let mut term = TestTerm::new(4, 3, 100, 16, 8);
         term.process(b"\x1b[?2027habc1");

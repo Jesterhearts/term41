@@ -416,7 +416,7 @@ pub(crate) fn put_grapheme_text(
                 target,
                 scalar,
                 insert_mode,
-                widths.as_deref_mut(),
+                GraphemeExtension::Unicode(widths.as_deref_mut()),
             )
         {
             let attrs = target_style(screen, target).unwrap().attrs;
@@ -470,13 +470,18 @@ fn grapheme_width(
     width
 }
 
+enum GraphemeExtension<'a> {
+    Unicode(Option<&'a mut font41::GraphemeWidths>),
+    Flag,
+}
+
 fn extend_grapheme(
     screen: &mut Screen,
     viewport: &Viewport,
     target: WriteTarget,
     scalar: &str,
     insert_mode: bool,
-    widths: Option<&mut font41::GraphemeWidths>,
+    extension: GraphemeExtension<'_>,
 ) -> bool {
     let end = target_cursor_col(screen, target).unwrap() as usize;
     let cols = target_cols(screen, viewport, target).unwrap() as usize;
@@ -496,7 +501,10 @@ fn extend_grapheme(
     if row.sized_text_at(tail).is_some() {
         return false;
     }
-    if col + old_width != end {
+    if col + old_width != end
+        || (matches!(extension, GraphemeExtension::Flag)
+            && !row.cells[col].ends_with(is_regional_indicator))
+    {
         return false;
     }
     if row.cells[col].len().saturating_add(scalar.len()) > MAX_CELL_TEXT_BYTES {
@@ -514,7 +522,12 @@ fn extend_grapheme(
     let mut width = if old_width == 2 {
         old_width
     } else {
-        grapheme_width(&combined, row.attrs[col], widths).max(old_width)
+        match extension {
+            GraphemeExtension::Unicode(widths) => {
+                grapheme_width(&combined, row.attrs[col], widths).max(old_width)
+            }
+            GraphemeExtension::Flag => 2,
+        }
     };
     if width == old_width || (col + width > cols && (!can_wrap || width > cols)) {
         row.invalidate_kitty_placeholders();
@@ -619,6 +632,20 @@ fn put_char_impl(
     }
     if legacy_emoji_compatibility && is_legacy_emoji_zero_width_control(&s) {
         screen.charset.single_shift = None;
+        return;
+    }
+
+    if !legacy_emoji_compatibility
+        && is_single_regional_indicator(&s)
+        && extend_grapheme(
+            screen,
+            viewport,
+            target,
+            &s,
+            insert_mode,
+            GraphemeExtension::Flag,
+        )
+    {
         return;
     }
 
@@ -960,6 +987,11 @@ fn is_grapheme_extension_candidate(ch: char) -> bool {
         || is_emoji_modifier(ch)
         || is_extended_pictographic(ch)
         || is_regional_indicator(ch)
+}
+
+fn is_single_regional_indicator(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(is_regional_indicator) && chars.next().is_none()
 }
 
 #[inline(always)]
