@@ -949,10 +949,16 @@ mod tests {
     #[cfg(unix)]
     use super::super::paste::request_editor_paste;
     use super::super::send;
+    #[cfg(target_os = "linux")]
+    use super::super::test_support::HookedBashPty;
+    #[cfg(target_os = "linux")]
+    use super::super::test_support::hooked_bash_pty;
     #[cfg(unix)]
     use super::super::test_support::paste_test_key;
     #[cfg(unix)]
     use super::super::test_support::press_ctrl_c;
+    #[cfg(target_os = "linux")]
+    use super::super::test_support::quote_shell_path;
     use super::*;
     use crate::renderer::RenderEvent;
 
@@ -1946,70 +1952,28 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn quote_shell_path(path: &std::path::Path) -> String {
-        format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
-    }
-
-    #[cfg(target_os = "linux")]
-    fn hooked_bash_script(
-        root: &std::path::Path,
-        rc_setup: &str,
-    ) -> (hooks41::InstalledHooks, String) {
-        let hooks = hooks41::install_shell_hooks_with_environment(
-            hooks41::ShellDetection::Supported {
-                shell: hooks41::Shell::Bash,
-                path: "bash".into(),
-            },
-            Default::default(),
-        )
-        .unwrap()
-        .unwrap();
-        let hook_path = hooks
-            .command()
-            .env
-            .iter()
-            .find(|(key, _)| key == "__TERM41_BASH_INIT")
-            .unwrap();
-        let hook_path = std::path::Path::new(&hook_path.1).with_file_name("term41.bash");
-        let rc = root.join("interactive bash's rc");
-        std::fs::write(
-            &rc,
-            format!(
-                "unset PROMPT_COMMAND ATUIN_SESSION ATUIN_HISTORY_ID\n{rc_setup}\n. {}\n",
-                quote_shell_path(&hook_path),
-            ),
-        )
-        .unwrap();
-        let script = format!(
-            "export TERM=xterm-256color LC_ALL=C.UTF-8 INPUTRC=/dev/null; unset BASH_ENV ENV \
-             POSIXLY_CORRECT SHELLOPTS BASHOPTS __TERM41_SHELL_INTEGRATION_INSTALLED; exec bash \
-             --noprofile --rcfile {} -i",
-            quote_shell_path(&rc),
-        );
-        (hooks, script)
-    }
-
-    #[cfg(target_os = "linux")]
     #[test]
     fn bash_multiline_history_replay_preserves_position_without_submitting() {
         use super::super::test_support::headless_host;
         use super::super::test_support::read_pty_until;
         use super::super::test_support::reserve_remaining_input;
-        use super::super::test_support::test_pty;
 
         let timeout = Duration::from_secs(5);
         let tab = TabId(1);
         let root = tempfile::tempdir().unwrap();
         let marker = root.path().join("executed");
-        let (hooks, script) = hooked_bash_script(
+        let HookedBashPty {
+            hooks,
+            mut endpoint,
+            pty: _pty,
+            mut reader,
+        } = hooked_bash_pty(
+            tab,
             root.path(),
             "unset HISTFILE\nPS1='test-prompt> '\nbind 'set enable-bracketed-paste on'\nbind -x \
              '\"\\e[99~\": printf \"\\\\nPOINT:%s:LINE:%q:END\\\\n\" \"$READLINE_POINT\" \
              \"$READLINE_LINE\"; READLINE_LINE=; READLINE_POINT=0'",
         );
-        let mut term = TestTerm::new_80x24();
-        term.set_shell_prompt_token(hooks.prompt_token());
-        let (mut endpoint, _pty, mut reader) = test_pty(tab, term.inner, &script);
         let ready = format!(
             "test-prompt> \x1b]133;B;term41={}\x07",
             hooks.prompt_token().unwrap()
@@ -2562,7 +2526,6 @@ mod tests {
 
         fn new() -> Self {
             use super::super::test_support::headless_host;
-            use super::super::test_support::test_pty;
 
             let root = tempfile::tempdir().unwrap();
             let rc_setup = format!(
@@ -2571,14 +2534,16 @@ mod tests {
                 quote_shell_path(root.path()),
                 quote_shell_path(&root.path().join("bash.history")),
             );
-            let (hooks, script) = hooked_bash_script(root.path(), &rc_setup);
+            let HookedBashPty {
+                hooks,
+                endpoint,
+                pty,
+                reader,
+            } = hooked_bash_pty(Self::TAB, root.path(), &rc_setup);
             let primary_prompt = format!(
                 "primary> \x1b]133;B;term41={}\x07",
                 hooks.prompt_token().unwrap()
             );
-            let mut term = TestTerm::new_80x24();
-            term.set_shell_prompt_token(hooks.prompt_token());
-            let (endpoint, pty, reader) = test_pty(Self::TAB, term.inner, &script);
             let (mut host, _) = headless_host();
             *host.command.history_writer.borrow_mut() = Some(
                 crate::history_runtime::spawn_history_writer(

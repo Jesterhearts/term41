@@ -174,6 +174,67 @@ pub(crate) fn test_pty(
     )
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn quote_shell_path(path: &std::path::Path) -> String {
+    format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) struct HookedBashPty {
+    pub(super) endpoint: InputEndpoint,
+    pub(super) reader: PtyReader,
+    pub(super) pty: pty_pipe41::Pty,
+    pub(super) hooks: hooks41::InstalledHooks,
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn hooked_bash_pty(
+    id: TabId,
+    root: &std::path::Path,
+    rc_setup: &str,
+) -> HookedBashPty {
+    let hooks = hooks41::install_shell_hooks_with_environment(
+        hooks41::ShellDetection::Supported {
+            shell: hooks41::Shell::Bash,
+            path: "bash".into(),
+        },
+        Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let hook_path = hooks
+        .command()
+        .env
+        .iter()
+        .find(|(key, _)| key == "__TERM41_BASH_INIT")
+        .unwrap();
+    let hook_path = std::path::Path::new(&hook_path.1).with_file_name("term41.bash");
+    let rc = root.join("interactive bash's rc");
+    std::fs::write(
+        &rc,
+        format!(
+            "unset PROMPT_COMMAND ATUIN_SESSION ATUIN_HISTORY_ID\n{rc_setup}\n. {}\n",
+            quote_shell_path(&hook_path),
+        ),
+    )
+    .unwrap();
+    let script = format!(
+        "export TERM=xterm-256color LC_ALL=C.UTF-8 INPUTRC=/dev/null; unset BASH_ENV ENV \
+         POSIXLY_CORRECT SHELLOPTS BASHOPTS __TERM41_SHELL_INTEGRATION_INSTALLED; exec bash \
+         --noprofile --rcfile {} -i",
+        quote_shell_path(&rc),
+    );
+    let mut term = terminal41::test_support::TestTerm::new_80x24();
+    term.set_shell_prompt_token(hooks.prompt_token());
+    let (endpoint, pty, reader) = test_pty(id, term.inner, &script);
+    HookedBashPty {
+        endpoint,
+        reader,
+        pty,
+        hooks,
+    }
+}
+
 /// Spawn a raw PTY that echoes input and consume its readiness marker.
 #[cfg(unix)]
 #[track_caller]
