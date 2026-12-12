@@ -7,8 +7,11 @@
 //! parser's ground state - is dispatched through [`pulp`] so runtime CPU
 //! detection picks AVX2 / SSE2 / scalar as available.
 
+mod utf8_boundary;
+
 use pulp::Simd;
 use smol_str::SmolStr;
+pub use utf8_boundary::Utf8Boundary;
 
 /// The wire spelling that ended an OSC string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -411,8 +414,7 @@ pub struct Parser {
     // sequence. Keeps control flow in the main iterator loop rather than
     // recursing through `process_byte`.
     pending_byte: Option<u8>,
-    string_utf8_continuations: u8,
-    string_utf8_lead: Option<u8>,
+    string_utf8: Utf8Boundary,
     accept_c1: bool,
 
     // UTF-8 decoder.
@@ -456,8 +458,7 @@ impl Parser {
             intermediate_count: 0,
             pending_execute: None,
             pending_byte: None,
-            string_utf8_continuations: 0,
-            string_utf8_lead: None,
+            string_utf8: Utf8Boundary::default(),
             accept_c1: true,
             utf8_buf: [0; 4],
             utf8_len: 0,
@@ -679,36 +680,7 @@ impl Parser {
     }
 
     fn reset_string_utf8(&mut self) {
-        self.string_utf8_continuations = 0;
-        self.string_utf8_lead = None;
-    }
-
-    fn string_utf8_continuation(
-        &mut self,
-        byte: u8,
-    ) -> bool {
-        if self.text_mode != TextMode::Utf8 {
-            return false;
-        }
-        let valid_next = match self.string_utf8_lead.take() {
-            Some(0xE0) => 0xA0..=0xBF,
-            Some(0xED) => 0x80..=0x9F,
-            Some(0xF0) => 0x90..=0xBF,
-            Some(0xF4) => 0x80..=0x8F,
-            _ => 0x80..=0xBF,
-        };
-        if self.string_utf8_continuations > 0 && valid_next.contains(&byte) {
-            self.string_utf8_continuations -= 1;
-            return true;
-        }
-        self.string_utf8_continuations = match byte {
-            0xC2..=0xDF => 1,
-            0xE0..=0xEF => 2,
-            0xF0..=0xF4 => 3,
-            _ => 0,
-        };
-        self.string_utf8_lead = (self.string_utf8_continuations > 0).then_some(byte);
-        false
+        self.string_utf8 = Utf8Boundary::default();
     }
 
     // -- main dispatch ------------------------------------------------------
@@ -786,7 +758,8 @@ impl Parser {
                 | State::SosPmApcString,
         );
         if in_string_state {
-            let continuation = self.string_utf8_continuation(byte);
+            let continuation =
+                self.text_mode == TextMode::Utf8 && self.string_utf8.continuation(byte);
             if self.accept_c1 && byte == 0x9C && !continuation {
                 let exit = self.exit_action();
                 self.state = State::Ground;
@@ -1863,6 +1836,21 @@ mod tests {
             [Action::OscDispatch(payload, OscTerminator::C1), Action::PrintAscii(b"X")]
                 if payload == b"0;\xe2\x9c\xb3"
         ));
+    }
+
+    #[test]
+    fn eight_bit_text_mode_treats_st_as_a_control_after_a_utf8_lead() {
+        assert_eq!(
+            collect(b"\x1b%@\x1b]0;\xe2\x9cX\x1b%G\x1b]0;\xe2\x9c\xb3\x9cY"),
+            [
+                Owned::Esc(b"%".to_vec(), b'@'),
+                Owned::Osc(b"0;\xe2".to_vec(), OscTerminator::C1),
+                Owned::PrintAscii(b"X".to_vec()),
+                Owned::Esc(b"%".to_vec(), b'G'),
+                Owned::Osc(b"0;\xe2\x9c\xb3".to_vec(), OscTerminator::C1),
+                Owned::PrintAscii(b"Y".to_vec()),
+            ]
+        );
     }
 
     #[test]

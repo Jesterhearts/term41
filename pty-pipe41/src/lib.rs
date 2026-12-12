@@ -1786,8 +1786,11 @@ fn pump_writer(
         drop(queue);
 
         let mut offset = 0;
-        let mut canceled_at = None;
-        let mut paste_index = 0;
+        let mut paste_cursor = chunk.paste.as_ref().map(|paste| PasteWriteCursor {
+            spans: &paste.spans,
+            edit_start: 0,
+            cancel_prefix_end: None,
+        });
         while offset < chunk.bytes.len() {
             if chunk
                 .permitted
@@ -1800,67 +1803,28 @@ fn pump_writer(
             if queue.closed {
                 break 'pump;
             }
-            let canceled = queue
-                .active_paste
-                .as_ref()
-                .is_some_and(|paste| paste.canceled);
-
-            let mut end = chunk.bytes.len();
-            let mut limit = MAX_READ_CHUNK;
-            if let Some(paste) = &chunk.paste {
-                limit = MAX_PASTE_WRITE;
-                while paste
-                    .spans
-                    .get(paste_index)
-                    .is_some_and(|span| offset >= span.range.end)
-                {
-                    paste_index += 1;
-                    canceled_at = None;
+            let range = match &mut paste_cursor {
+                Some(cursor) => {
+                    let canceled = queue
+                        .active_paste
+                        .as_ref()
+                        .is_some_and(|paste| paste.canceled);
+                    let Some(range) = paste_write_range(cursor, &chunk.bytes, offset, canceled)
+                    else {
+                        break;
+                    };
+                    range
                 }
-                let span = paste.spans.get(paste_index);
-                if let Some(span) = span.filter(|span| offset >= span.range.start) {
-                    end = span.range.end;
-                    if canceled {
-                        if offset == span.range.start {
-                            break;
-                        }
-                        let close = end - span.frame_len;
-                        let prefix_end = *canceled_at.get_or_insert_with(|| {
-                            let mut boundary = offset.max(span.range.start + span.frame_len);
-                            while boundary < close && chunk.bytes[boundary] & 0xc0 == 0x80 {
-                                boundary += 1;
-                            }
-                            boundary
-                        });
-                        if offset < prefix_end {
-                            end = prefix_end;
-                        } else if span.frame_len == 0 {
-                            break;
-                        } else {
-                            offset = offset.max(close);
-                        }
-                    }
-                } else {
-                    let start = paste_index
-                        .checked_sub(1)
-                        .map_or(0, |i| paste.spans[i].range.end);
-                    end = span.map_or(end, |span| span.range.start);
-                    if canceled {
-                        end = end.min(paste_edit_key_end(&chunk.bytes[start..offset], offset));
-                        if end == offset {
-                            break;
-                        }
-                    }
-                }
-            }
-            let end = (offset + limit).min(end);
+                None => offset..(offset + MAX_READ_CHUNK).min(chunk.bytes.len()),
+            };
+            offset = range.start;
             let result = if serialize_write {
-                let result = writer.write(&chunk.bytes[offset..end]);
+                let result = writer.write(&chunk.bytes[range]);
                 drop(queue);
                 result
             } else {
                 drop(queue);
-                writer.write(&chunk.bytes[offset..end])
+                writer.write(&chunk.bytes[range])
             };
             match result {
                 Ok(0) => {
@@ -1881,6 +1845,76 @@ fn pump_writer(
         let len = chunk.bytes.len();
         drop(chunk);
         reader.0.lock().finish_chunk(len);
+    }
+}
+
+struct PasteWriteCursor<'a> {
+    spans: &'a [PasteSpan],
+    edit_start: usize,
+    cancel_prefix_end: Option<usize>,
+}
+
+fn paste_write_range(
+    cursor: &mut PasteWriteCursor<'_>,
+    bytes: &[u8],
+    offset: usize,
+    canceled: bool,
+) -> Option<Range<usize>> {
+    while let [span, rest @ ..] = cursor.spans
+        && offset >= span.range.end
+    {
+        cursor.spans = rest;
+        cursor.edit_start = span.range.end;
+        cursor.cancel_prefix_end = None;
+    }
+
+    let span = cursor.spans.first();
+    let range = if let Some(span) = span.filter(|span| offset >= span.range.start) {
+        if canceled {
+            canceled_paste_range(span, bytes, offset, &mut cursor.cancel_prefix_end)?
+        } else {
+            offset..span.range.end
+        }
+    } else {
+        let mut end = span.map_or(bytes.len(), |span| span.range.start);
+        if canceled {
+            end = end.min(paste_edit_key_end(
+                &bytes[cursor.edit_start..offset],
+                offset,
+            ));
+        }
+        offset..end
+    };
+    let end = range.end.min(range.start + MAX_PASTE_WRITE);
+    (range.start < end).then_some(range.start..end)
+}
+
+fn canceled_paste_range(
+    span: &PasteSpan,
+    bytes: &[u8],
+    offset: usize,
+    cancel_prefix_end: &mut Option<usize>,
+) -> Option<Range<usize>> {
+    if offset == span.range.start {
+        return None;
+    }
+
+    let close = span.range.end - span.frame_len;
+    // Finish any partial opening frame or UTF-8 character before skipping to
+    // the closing frame. Keep the same boundary across short or retried writes.
+    let prefix_end = *cancel_prefix_end.get_or_insert_with(|| {
+        let mut boundary = offset.max(span.range.start + span.frame_len);
+        while boundary < close && bytes[boundary] & 0xc0 == 0x80 {
+            boundary += 1;
+        }
+        boundary
+    });
+    if offset < prefix_end {
+        Some(offset..prefix_end)
+    } else if span.frame_len != 0 {
+        Some(offset.max(close)..span.range.end)
+    } else {
+        None
     }
 }
 
