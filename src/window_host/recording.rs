@@ -151,23 +151,39 @@ pub(crate) fn settle_close_recording(
         if recordings.len() == before {
             return;
         }
+        let still_finishing = !recordings.is_empty();
         if !matches!(result.end, RecordingEnd::Complete) {
             *failed = true;
             update_recording_popup_view(
                 host,
                 Some(
-                    RecordingPopupView::new(vec![
-                        "Recording incomplete".into(),
-                        "Enter: close anyway".into(),
-                    ])
-                    .with_detail(recording_result_message(result)),
+                    RecordingPopupView::new(failed_recording_close_lines(still_finishing))
+                        .with_detail(recording_result_message(result)),
                 ),
             );
-        } else if recordings.is_empty() && !*failed {
-            let tabs = tabs.clone();
-            close_after_recordings(host, tabs);
+        } else if !still_finishing {
+            if *failed {
+                let popup = host.render.input_state.lock().recording_popup.clone();
+                if let Some(mut popup) = popup {
+                    popup.lines = failed_recording_close_lines(false);
+                    popup.invalidate_presentation();
+                    update_recording_popup_view(host, Some(popup));
+                }
+            } else {
+                let tabs = tabs.clone();
+                close_after_recordings(host, tabs);
+            }
         }
     }
+}
+
+fn failed_recording_close_lines(still_finishing: bool) -> Vec<String> {
+    let lines = if still_finishing {
+        ["Failed; still saving", "Enter: abort & close"]
+    } else {
+        ["Recording incomplete", "Enter: close anyway"]
+    };
+    lines.map(String::from).into()
 }
 
 pub(crate) fn finalize_recordings_before_close(
@@ -534,6 +550,132 @@ fn escape_preserves_the_same_recording_for_tab_and_window_close() {
         } else {
             assert!(matches!(close, RenderEvent::CloseWindowAfterRecordings(tabs) if tabs == [id]));
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn failed_recording_close_warns_until_the_remaining_flush_finishes() {
+    use std::io;
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use winit::keyboard::Key;
+    use winit::keyboard::NamedKey;
+
+    struct Flush(mpsc::Receiver<io::Result<()>>);
+
+    impl Write for Flush {
+        fn write(
+            &mut self,
+            bytes: &[u8],
+        ) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.recv_timeout(Duration::from_secs(5)).unwrap()
+        }
+    }
+
+    let timeout = Duration::from_secs(5);
+    let enter = Key::Named(NamedKey::Enter);
+    let close_key = |host: &mut WindowHost| {
+        assert!(super::input::handle_recording_popup_key(host, &enter));
+    };
+    let acknowledge = |host: &WindowHost, view: &RecordingPopupView| {
+        let state = host.render.input_state.lock();
+        let geometry = super::interaction::consent_geometry(&state, host.metrics.window_size);
+        view.acknowledge_if_readable(geometry, state.gutter_width as f32, Instant::now());
+        assert!(view.was_presented_at(geometry, state.gutter_width as f32));
+    };
+    let view = |host: &WindowHost| {
+        host.render
+            .input_state
+            .lock()
+            .recording_popup
+            .clone()
+            .unwrap()
+    };
+
+    for abandon in [false, true] {
+        let (mut host, _) = super::tests::headless_host();
+        let (send, actions) = mpsc::channel();
+        host.render.event_tx = send;
+        host.metrics.window_size = (176, 48);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let start_flush = |name| {
+            let (release, wait) = mpsc::channel();
+            let (finish, finished) = mpsc::channel();
+            let recorder = RecorderControl::new();
+            recorder
+                .start(
+                    PreparedRecording::with_test_writer(dir.path().join(name), Flush(wait))
+                        .unwrap(),
+                    move |result| finish.send(result).unwrap(),
+                )
+                .unwrap();
+            let closing = recorder.begin_finish().unwrap();
+            recorder.stop();
+            (closing, release, finished)
+        };
+        let (failed, fail, failure) = start_flush("failed.rec");
+        let (remaining, release, finished) = start_flush("remaining.rec");
+        let tabs = vec![TabId(1), TabId(2)];
+        host.modals.recording_popup = Some(RecordingPopupState::FinishingWindow {
+            tabs: tabs.clone(),
+            recordings: vec![failed, remaining],
+            failed: false,
+        });
+        fail.send(Err(io::Error::other("test flush failure")))
+            .unwrap();
+        let failure = failure.recv_timeout(timeout).unwrap();
+        assert!(matches!(failure.end, RecordingEnd::Io(_)));
+        settle_close_recording(&mut host, &failure);
+        let warning = view(&host);
+        assert_eq!(
+            warning.lines,
+            ["Failed; still saving", "Enter: abort & close"]
+        );
+        close_key(&mut host);
+        assert!(actions.try_recv().is_err());
+        acknowledge(&host, &warning);
+
+        if abandon {
+            close_key(&mut host);
+            release.send(Ok(())).unwrap();
+            assert!(matches!(
+                finished.recv_timeout(timeout).unwrap().end,
+                RecordingEnd::Abandoned
+            ));
+        } else {
+            release.send(Ok(())).unwrap();
+            let result = finished.recv_timeout(timeout).unwrap();
+            assert!(matches!(result.end, RecordingEnd::Complete));
+            settle_close_recording(&mut host, &result);
+            let updated = view(&host);
+            assert_eq!(
+                updated.lines,
+                ["Recording incomplete", "Enter: close anyway"]
+            );
+            acknowledge(&host, &warning);
+            close_key(&mut host);
+            assert!(actions.try_recv().is_err());
+            acknowledge(&host, &updated);
+            close_key(&mut host);
+        }
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(RenderEvent::CloseWindowAfterRecordings(closed)) if closed == tabs
+        ));
+        assert!(host.modals.recording_popup.is_none());
     }
 }
 
