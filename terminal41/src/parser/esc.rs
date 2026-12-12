@@ -18,6 +18,8 @@ use crate::parser::clamp_cursor_to_row_width;
 use crate::parser::row_display_cols;
 use crate::screen;
 use crate::screen::grid;
+use crate::screen::scroll;
+use crate::screen::scroll::ScrollRegion;
 
 fn parse_vt52_esc(byte: u8) -> Option<ParsedEscAction> {
     let action = match byte {
@@ -170,14 +172,11 @@ fn apply_vt52_esc(
         }
         Vt52EscAction::ReverseIndex => {
             if screen.cursor.row == screen.scroll_top {
-                grid::scroll_down_in_region(
-                    &mut screen.grid,
-                    viewport,
-                    &mut screen.images,
-                    screen.scroll_top,
-                    screen.scroll_bottom,
-                    1,
-                );
+                let region = ScrollRegion::Rows {
+                    top: screen.scroll_top,
+                    bottom: screen.scroll_bottom,
+                };
+                scroll::scroll_down(screen, viewport, region, 1);
             } else if screen.cursor.row > 0 {
                 screen.cursor.row -= 1;
                 clamp_cursor_to_row_width(screen, viewport);
@@ -302,27 +301,8 @@ fn apply_esc_reverse_index(
         if !screen::cursor_within_horizontal_margins(screen) {
             return;
         }
-        if screen.left_margin != 0 || screen.right_margin < screen_view.cols - 1 {
-            grid::scroll_down_in_rect(
-                &mut screen.grid,
-                screen_view,
-                &mut screen.images,
-                screen.scroll_top,
-                screen.scroll_bottom,
-                screen.left_margin,
-                screen.right_margin,
-                1,
-            );
-        } else {
-            grid::scroll_down_in_region(
-                &mut screen.grid,
-                screen_view,
-                &mut screen.images,
-                screen.scroll_top,
-                screen.scroll_bottom,
-                1,
-            );
-        }
+        let region = scroll::margin_scroll_region(screen, screen_view);
+        scroll::scroll_down(screen, screen_view, region, 1);
     } else if screen.cursor.row > 0 {
         screen.cursor.row -= 1;
         clamp_cursor_to_row_width(screen, screen_view);
@@ -429,20 +409,12 @@ pub(crate) fn esc_apply(
         ParsedEscAction::Index => {
             clamp_cursor_to_row_width(screen, viewport);
             let screen_view = screen::screen_viewport(screen, viewport);
-            apply_esc_index(
-                screen,
-                &screen_view,
-                !on_alt_screen && !screen::page_memory_active(screen),
-            );
+            apply_esc_index(screen, &screen_view, !on_alt_screen);
         }
         ParsedEscAction::NextLine => {
             clamp_cursor_to_row_width(screen, viewport);
             let screen_view = screen::screen_viewport(screen, viewport);
-            apply_esc_next_line(
-                screen,
-                &screen_view,
-                !on_alt_screen && !screen::page_memory_active(screen),
-            );
+            apply_esc_next_line(screen, &screen_view, !on_alt_screen);
         }
         ParsedEscAction::SetTabStop => {
             clamp_cursor_to_row_width(screen, viewport);

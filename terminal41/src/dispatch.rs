@@ -319,8 +319,7 @@ pub(super) fn apply_osc_action(
         OscAction::TextSizing(data) => {
             let active = &mut terminal.active;
             let view = screen::screen_viewport(active, &terminal.viewport);
-            let preserve_scrollback =
-                !terminal.on_alt_screen && !screen::page_memory_active(active);
+            let preserve_scrollback = !terminal.on_alt_screen;
             crate::parser::write::put_sized_text(
                 active,
                 &view,

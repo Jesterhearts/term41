@@ -174,19 +174,8 @@ impl SizedWriter<'_> {
         let extra = (screen.cursor.row + height).saturating_sub(bottom + 1);
         if extra > 0 {
             if bottom == screen.scroll_bottom {
-                if screen.scroll_top == 0 && bottom == viewport.rows - 1 {
-                    screen::scroll_full_viewport_up(screen, viewport, extra);
-                } else {
-                    grid::scroll_up_in_region_with_scrollback_policy(
-                        &mut screen.grid,
-                        viewport,
-                        &mut screen.images,
-                        screen.scroll_top,
-                        bottom,
-                        extra,
-                        self.preserve_scrollback,
-                    );
-                }
+                let region = scroll::full_width_scroll_region(screen, viewport);
+                scroll::scroll_up(screen, viewport, region, extra, self.preserve_scrollback);
             }
             screen.cursor.row -= extra;
         }

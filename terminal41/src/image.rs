@@ -11,8 +11,9 @@ use image41::kitty::KittyPlacementIndex;
 
 use crate::screen;
 use crate::screen::Screen;
-use crate::screen::grid;
 use crate::screen::grid::Viewport;
+use crate::screen::scroll;
+use crate::screen::scroll::ScrollRegion;
 
 pub const KITTY_UNICODE_PLACEHOLDER: char = '\u{10EEEE}';
 
@@ -1296,38 +1297,17 @@ pub(crate) fn advance_cursor_after_inline_image(
         screen.cursor.row += move_down;
         screen::ensure_cursor_row_exists(screen, viewport);
     }
-    let scroll = rows - move_down;
-    if scroll != 0 && screen.cursor.row == screen.scroll_bottom {
-        let horizontal_margins =
-            screen.left_margin != 0 || screen.right_margin < viewport.cols.saturating_sub(1);
-        if !horizontal_margins && screen.scroll_top == 0 && screen.scroll_bottom == bottom {
-            screen::scroll_full_viewport_up(screen, viewport, scroll);
-        } else if screen::cursor_within_horizontal_margins(screen) {
-            let view = screen::screen_viewport(screen, viewport);
-            if horizontal_margins {
-                grid::scroll_up_in_rect(
-                    &mut screen.grid,
-                    &view,
-                    &mut screen.images,
-                    screen.scroll_top,
-                    screen.scroll_bottom,
-                    screen.left_margin,
-                    screen.right_margin,
-                    scroll,
-                );
+    let count = rows - move_down;
+    if count != 0 && screen.cursor.row == screen.scroll_bottom {
+        let region = scroll::margin_scroll_region(screen, viewport);
+        let full_viewport = matches!(region, ScrollRegion::Viewport);
+        if full_viewport || screen::cursor_within_horizontal_margins(screen) {
+            let view = if full_viewport {
+                *viewport
             } else {
-                let preserve_top_origin_scrollback =
-                    !screen.is_alternate && !screen::page_memory_active(screen);
-                grid::scroll_up_in_region_with_scrollback_policy(
-                    &mut screen.grid,
-                    &view,
-                    &mut screen.images,
-                    screen.scroll_top,
-                    screen.scroll_bottom,
-                    scroll,
-                    preserve_top_origin_scrollback,
-                );
-            }
+                screen::screen_viewport(screen, viewport)
+            };
+            scroll::scroll_up(screen, &view, region, count, !screen.is_alternate);
         }
     }
     screen.cursor.col = 0;

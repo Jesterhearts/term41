@@ -5,8 +5,8 @@ use super::next_tab_stop;
 use crate::charset::GraphicSetSlot;
 use crate::screen;
 use crate::screen::Screen;
-use crate::screen::grid;
 use crate::screen::grid::Viewport;
+use crate::screen::scroll;
 
 #[cfg(test)]
 pub(crate) fn execute(
@@ -93,21 +93,8 @@ pub(super) fn advance_line(
         if !screen::cursor_within_horizontal_margins(screen) {
             return;
         }
-        if screen.left_margin != 0 || screen.right_margin < viewport.cols - 1 {
-            screen::scroll_up_in_margin_rectangle(screen, viewport);
-        } else if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
-            screen::scroll_full_viewport_up(screen, viewport, 1);
-        } else {
-            grid::scroll_up_in_region_with_scrollback_policy(
-                &mut screen.grid,
-                viewport,
-                &mut screen.images,
-                screen.scroll_top,
-                screen.scroll_bottom,
-                1,
-                preserve_top_origin_scrollback,
-            );
-        }
+        let region = scroll::margin_scroll_region(screen, viewport);
+        scroll::scroll_up(screen, viewport, region, 1, preserve_top_origin_scrollback);
     } else if screen.cursor.row < viewport.rows - 1 {
         screen.cursor.row += 1;
         clamp_cursor_to_row_width(screen, viewport);

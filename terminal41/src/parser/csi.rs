@@ -36,6 +36,8 @@ use crate::report::write_visibility_report;
 use crate::screen;
 use crate::screen::ActiveDisplay;
 use crate::screen::grid;
+use crate::screen::scroll;
+use crate::screen::scroll::ScrollRegion;
 
 mod private_modes;
 
@@ -487,7 +489,7 @@ fn apply_main_csi(
     let pending_output = &mut *pending_output;
     let screen = &mut *screen;
     let viewport = screen::screen_viewport(screen, viewport);
-    let preserve_top_origin_scrollback = !*on_alt_screen && !screen::page_memory_active(screen);
+    let preserve_top_origin_scrollback = !*on_alt_screen;
 
     trace!("Applying main CSI action: {action:?}");
 
@@ -636,8 +638,16 @@ fn apply_main_csi(
                 return;
             }
             screen::ensure_cursor_row_exists(screen, &viewport);
-            if mode == 22 && preserve_top_origin_scrollback {
-                screen::scroll_full_viewport_up(screen, &viewport, viewport.rows);
+            if mode == 22
+                && scroll::preserves_top_origin_scrollback(screen, preserve_top_origin_scrollback)
+            {
+                scroll::scroll_up(
+                    screen,
+                    &viewport,
+                    ScrollRegion::Viewport,
+                    viewport.rows,
+                    true,
+                );
             } else {
                 grid::erase_in_display(
                     &mut screen.grid,
@@ -763,59 +773,16 @@ fn apply_main_csi(
         }
         MainCsiAction::ScrollUp { count } => {
             let n = u32::from(count.max(1)).min(screen.scroll_bottom - screen.scroll_top + 1);
-            if screen.left_margin != 0 || screen.right_margin < viewport.cols - 1 {
-                grid::scroll_up_in_rect(
-                    &mut screen.grid,
-                    &viewport,
-                    &mut screen.images,
-                    screen.scroll_top,
-                    screen.scroll_bottom,
-                    screen.left_margin,
-                    screen.right_margin,
-                    n,
-                );
-            } else if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
-                screen::scroll_full_viewport_up(screen, &viewport, n);
-            } else {
-                screen
-                    .grid
-                    .clear_scroll_bottom_wrap(&viewport, screen.scroll_bottom);
-                let preserve_top_origin_scrollback =
-                    preserve_top_origin_scrollback && !screen::page_memory_active(screen);
-                grid::scroll_up_in_region_with_scrollback_policy(
-                    &mut screen.grid,
-                    &viewport,
-                    &mut screen.images,
-                    screen.scroll_top,
-                    screen.scroll_bottom,
-                    n,
-                    preserve_top_origin_scrollback,
-                );
+            let region = scroll::margin_scroll_region(screen, &viewport);
+            if let ScrollRegion::Rows { bottom, .. } = region {
+                screen.grid.clear_scroll_bottom_wrap(&viewport, bottom);
             }
+            scroll::scroll_up(screen, &viewport, region, n, preserve_top_origin_scrollback);
         }
         MainCsiAction::ScrollDown { count } => {
             let n = u32::from(count.max(1));
-            if screen.left_margin != 0 || screen.right_margin < viewport.cols - 1 {
-                grid::scroll_down_in_rect(
-                    &mut screen.grid,
-                    &viewport,
-                    &mut screen.images,
-                    screen.scroll_top,
-                    screen.scroll_bottom,
-                    screen.left_margin,
-                    screen.right_margin,
-                    n,
-                );
-            } else {
-                grid::scroll_down_in_region(
-                    &mut screen.grid,
-                    &viewport,
-                    &mut screen.images,
-                    screen.scroll_top,
-                    screen.scroll_bottom,
-                    n,
-                );
-            }
+            let region = scroll::margin_scroll_region(screen, &viewport);
+            scroll::scroll_down(screen, &viewport, region, n);
         }
         MainCsiAction::SetScrollRegion { top, bottom } => {
             let top = top.max(1) as u32 - 1;
@@ -966,48 +933,39 @@ fn edit_lines(
     screen.last_char = None;
 
     let count = u32::from(count.max(1));
-    if horizontal_margins {
-        let scroll = match edit {
-            LineEdit::Insert => grid::scroll_down_in_rect,
-            LineEdit::Delete => grid::scroll_up_in_rect,
-        };
-        scroll(
-            &mut screen.grid,
-            viewport,
-            &mut screen.images,
-            top,
-            bottom,
-            left,
-            right,
-            count,
-        );
-        return;
-    }
+    let region = if horizontal_margins {
+        ScrollRegion::Rectangle { top, bottom }
+    } else {
+        ScrollRegion::Rows { top, bottom }
+    };
 
     match edit {
-        LineEdit::Insert => grid::scroll_down_in_region(
-            &mut screen.grid,
-            viewport,
-            &mut screen.images,
-            top,
-            bottom,
-            count,
-        ),
+        LineEdit::Insert => scroll::scroll_down(screen, viewport, region, count),
         LineEdit::Delete => {
-            screen.grid.clear_scroll_bottom_wrap(viewport, bottom);
-            if top == 0 && preserve_top_origin_scrollback {
-                let first = screen.grid.ensure_viewport_rows(viewport);
-                let end = first + count.min(bottom + 1) as usize;
-                for row in first..end {
-                    grid::sized::erase_intersecting(&mut screen.grid, row, 0..usize::MAX, false);
+            if !horizontal_margins {
+                screen.grid.clear_scroll_bottom_wrap(viewport, bottom);
+                if top == 0
+                    && scroll::preserves_top_origin_scrollback(
+                        screen,
+                        preserve_top_origin_scrollback,
+                    )
+                {
+                    let first = screen.grid.ensure_viewport_rows(viewport);
+                    let end = first + count.min(bottom + 1) as usize;
+                    for row in first..end {
+                        grid::sized::erase_intersecting(
+                            &mut screen.grid,
+                            row,
+                            0..usize::MAX,
+                            false,
+                        );
+                    }
                 }
             }
-            grid::scroll_up_in_region_with_scrollback_policy(
-                &mut screen.grid,
+            scroll::scroll_up(
+                screen,
                 viewport,
-                &mut screen.images,
-                top,
-                bottom,
+                region,
                 count,
                 preserve_top_origin_scrollback,
             );

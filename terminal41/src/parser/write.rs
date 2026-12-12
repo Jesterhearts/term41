@@ -27,6 +27,8 @@ use crate::screen::StatusLine;
 use crate::screen::grid;
 use crate::screen::row::blank_cell;
 use crate::screen::row::continuation_cell;
+use crate::screen::scroll;
+use crate::screen::scroll::ScrollRegion;
 
 mod sized;
 pub(crate) use sized::put_sized_text;
@@ -1570,9 +1572,10 @@ fn soft_wrap(
     } else {
         0
     };
-    if within_margins && (screen.left_margin != 0 || screen.right_margin < viewport.cols - 1) {
+    let region = scroll::margin_scroll_region(screen, viewport);
+    if within_margins && matches!(region, ScrollRegion::Rectangle { .. }) {
         if screen.cursor.row == screen.scroll_bottom {
-            screen::scroll_up_in_margin_rectangle(screen, viewport);
+            scroll::scroll_up(screen, viewport, region, 1, preserve_top_origin_scrollback);
         } else if screen.cursor.row < viewport.rows - 1 {
             screen.cursor.row += 1;
         }
@@ -1587,21 +1590,8 @@ fn soft_wrap(
             .then(|| row.line_attr.display_cols(viewport.cols) as usize)
     });
     if screen.cursor.row == screen.scroll_bottom {
-        if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
-            screen::scroll_full_viewport_up(screen, viewport, 1);
-        } else {
-            let preserve_top_origin_scrollback =
-                preserve_top_origin_scrollback && !screen::page_memory_active(screen);
-            grid::scroll_up_in_region_with_scrollback_policy(
-                &mut screen.grid,
-                viewport,
-                &mut screen.images,
-                screen.scroll_top,
-                screen.scroll_bottom,
-                1,
-                preserve_top_origin_scrollback,
-            );
-        }
+        let region = scroll::full_width_scroll_region(screen, viewport);
+        scroll::scroll_up(screen, viewport, region, 1, preserve_top_origin_scrollback);
     } else if screen.cursor.row < viewport.rows - 1 {
         screen.cursor.row += 1;
     }

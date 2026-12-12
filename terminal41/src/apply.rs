@@ -228,8 +228,7 @@ pub(crate) fn apply(
     let pending = match action {
         dispatch::TerminalAction::Ignore => dispatch::PendingApplication::None,
         dispatch::TerminalAction::Basic(action) => {
-            let preserve_top_origin_scrollback =
-                !terminal.on_alt_screen && !screen::page_memory_active(&terminal.active);
+            let preserve_top_origin_scrollback = !terminal.on_alt_screen;
             let legacy_emoji_compatibility = legacy_emoji_compatibility_active(terminal);
             dispatch::apply_basic_action(
                 action,
@@ -246,8 +245,7 @@ pub(crate) fn apply(
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Vt52(action) => {
-            let preserve_top_origin_scrollback =
-                !terminal.on_alt_screen && !screen::page_memory_active(&terminal.active);
+            let preserve_top_origin_scrollback = !terminal.on_alt_screen;
             dispatch::apply_vt52_action(
                 action,
                 &mut terminal.active,

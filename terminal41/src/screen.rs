@@ -2,6 +2,7 @@ pub(crate) mod grid;
 pub(crate) mod hyperlink;
 pub(crate) mod palette_sync;
 pub(crate) mod row;
+pub(crate) mod scroll;
 
 use std::collections::BTreeMap;
 use std::collections::VecDeque;
@@ -751,22 +752,6 @@ pub(super) fn cursor_within_horizontal_margins(screen: &Screen) -> bool {
             || (col == screen.right_margin + 1 && screen.last_char.is_some()))
 }
 
-pub(super) fn scroll_up_in_margin_rectangle(
-    screen: &mut Screen,
-    viewport: &Viewport,
-) {
-    grid::scroll_up_in_rect(
-        &mut screen.grid,
-        viewport,
-        &mut screen.images,
-        screen.scroll_top,
-        screen.scroll_bottom,
-        screen.left_margin,
-        screen.right_margin,
-        1,
-    );
-}
-
 fn rendered_active_block_top(screen: &Screen) -> u32 {
     screen
         .scrollback_blocks
@@ -1246,56 +1231,6 @@ pub(super) fn page_viewport(
         cols: viewport.cols,
         top: page_start,
     })
-}
-
-pub(super) fn scroll_page_down(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    lines: u32,
-) {
-    let Some(page) = screen.page_memory.as_mut() else {
-        return;
-    };
-    let max_top = page.lines_per_page.saturating_sub(viewport.rows);
-    page.display_top = (page.display_top + lines).min(max_top);
-}
-
-pub(super) fn scroll_full_viewport_up(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    lines: u32,
-) {
-    if let Some(page) = &screen.page_memory {
-        let remaining = page
-            .lines_per_page
-            .saturating_sub(viewport.rows + page.display_top);
-        let advance = lines.min(remaining);
-        scroll_page_down(screen, viewport, advance);
-        let lines = lines - advance;
-        if lines == 0 {
-            return;
-        }
-        let view = screen_viewport(screen, viewport);
-        // At the end of a page, eject rows within the view without shifting
-        // the backing indices of the other pages.
-        grid::scroll_up_in_region(
-            &mut screen.grid,
-            &view,
-            &mut screen.images,
-            0,
-            view.rows - 1,
-            lines,
-        );
-    } else {
-        let popped_before = screen.grid.total_popped;
-        for _ in 0..lines {
-            screen.grid.push_visible_row(viewport);
-        }
-        crate::image::rebase_images_after_front_trim(
-            &mut screen.images,
-            screen.grid.total_popped - popped_before,
-        );
-    }
 }
 
 /// Create the default tab-stop pattern: a stop every 8 columns
@@ -1965,19 +1900,6 @@ mod integration_tests {
             term.process(b"X");
             assert_eq!(term.row_text(moved_row - 1), "abc ");
             assert_eq!(term.cell_char(moved_row, 0), 'X');
-        }
-    }
-
-    #[test]
-    fn partial_scroll_in_a_tall_page_keeps_header_and_footer_fixed() {
-        for scroll in [b"\x1b[2S".as_slice(), b"\x1b[S\x1b[S".as_slice()] {
-            let mut term = TestTerm::new_80x24();
-            term.allow_host_resize();
-            term.process(b"\x1b[1 P\x1b[25tH\r\nA\r\nB\r\nC\r\nF\x1b[2;4r");
-            term.process(scroll);
-            for (row, expected) in ['H', 'C', ' ', ' ', 'F'].into_iter().enumerate() {
-                assert_eq!(term.cell_char(row as u32, 0), expected);
-            }
         }
     }
 
@@ -3399,23 +3321,6 @@ mod integration_tests {
         assert_eq!(direct_row, 21);
         assert_eq!(requested_row, direct_row);
         assert_eq!(visible_row_text(&requested, requested_row as u32), "image");
-    }
-
-    #[test]
-    fn counted_scroll_consumes_the_remainder_at_a_page_boundary() {
-        let mut counted = TestTerm::new_80x24();
-        let mut repeated = TestTerm::new_80x24();
-        for term in [&mut counted, &mut repeated] {
-            term.allow_host_resize();
-            term.process(b"\x1b[1U\x1b[1V\x1b[25tA\r\nB\r\nC");
-        }
-        counted.process(b"\x1b[2S");
-        repeated.process(b"\x1b[S\x1b[S");
-        assert_eq!(
-            visible_row_text(&counted, 0),
-            visible_row_text(&repeated, 0)
-        );
-        assert_eq!(visible_row_text(&counted, 0).trim_end(), "C");
     }
 
     #[test]
