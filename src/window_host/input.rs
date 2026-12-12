@@ -1857,22 +1857,23 @@ fn handle_key_press(
             terminal.modes.vt52_mode,
         )
     };
-    let kitty_modifiers = kitty_event_modifiers(&key, &host.keyboard);
+    let native_key = native_text.map(|text| Key::Character(text.into()));
+    let mut kitty_input = KittyInput {
+        key: &key,
+        key_without_modifiers: &key_without_modifiers,
+        text: text_with_all_modifiers.as_deref(),
+        location,
+        physical,
+        modifiers: kitty_modifiers,
+        lock_keys: host.keyboard.lock_keys,
+        event_type: KittyKeyEventType::Press,
+    };
+    if let Some(native_key) = &native_key {
+        kitty_input = kitty_input.with_native_option(native_key);
+    }
     if !vt52_mode
-        && let Some((bytes, release_identity)) = kitty_encode_press(
-            KittyInput {
-                key: &key,
-                key_without_modifiers: &key_without_modifiers,
-                text: text_with_all_modifiers.as_deref(),
-                location,
-                physical,
-                modifiers: kitty_modifiers,
-                lock_keys: host.keyboard.lock_keys,
-                event_type: KittyKeyEventType::Press,
-            },
-            kitty_flags,
-            c1_mode,
-        )
+        && let Some((bytes, release_identity)) =
+            kitty_encode_press(kitty_input, kitty_flags, c1_mode)
     {
         // Releases never include associated text: CSI, up to three Unicode
         // key codes, modifiers and the event type fit within this bound.
@@ -1902,6 +1903,7 @@ fn handle_key_press(
                 key: key.clone(),
                 key_without_modifiers: key_without_modifiers.clone(),
                 location,
+                native_option: native_key.is_some(),
             },
             release,
         );
@@ -1928,7 +1930,7 @@ fn handle_key_press(
     .then(Instant::now);
 
     let bytes = legacy_encode_key(
-        &key,
+        native_key.as_ref().unwrap_or(&key),
         text_with_all_modifiers.as_deref(),
         location,
         physical,
@@ -1963,6 +1965,7 @@ fn handle_key_press(
                 key: key.clone(),
                 key_without_modifiers: key_without_modifiers.clone(),
                 location,
+                native_option: native_key.is_some(),
             },
             None,
         );
@@ -1998,7 +2001,10 @@ pub(crate) fn handle_key_release(
     let Some((identity, reservation)) = forwarded.release else {
         return;
     };
-    let ForwardedKeyEncoding::Terminal { key, .. } = forwarded.encoding else {
+    let ForwardedKeyEncoding::Terminal {
+        key, native_option, ..
+    } = forwarded.encoding
+    else {
         return;
     };
     let tab_id = forwarded.tab_id;
@@ -2017,11 +2023,11 @@ pub(crate) fn handle_key_release(
         }
         terminal.modes.c1_mode
     };
-    let bytes = identity.release(
-        kitty_event_modifiers(&key, &host.keyboard),
-        host.keyboard.lock_keys,
-        c1_mode,
-    );
+    let mut modifiers = kitty_event_modifiers(&key, &host.keyboard);
+    if native_option {
+        modifiers.remove(ModifiersState::ALT);
+    }
+    let bytes = identity.release(modifiers, host.keyboard.lock_keys, c1_mode);
     if let Err(error) = target
         .writer
         .write_reserved(reservation, &bytes, !forwarded.deferred)
@@ -2075,7 +2081,7 @@ fn forward_recorded_repeat(
             key: press_key,
             key_without_modifiers,
             location,
-            ..
+            native_option,
         } => {
             let (flags, app_cursor_keys, app_keypad, c1_mode, newline_mode, vt52_mode) = {
                 let terminal = target.terminal.lock();
@@ -2090,31 +2096,54 @@ fn forward_recorded_repeat(
             };
             let key = forwarded_logical_key(press_key, current_key);
             let modifiers = kitty_event_modifiers(key, &host.keyboard);
-            kitty_encode_input(
-                KittyInput {
-                    key,
-                    key_without_modifiers,
-                    text: current_text,
-                    location: *location,
-                    physical,
-                    modifiers,
-                    lock_keys: host.keyboard.lock_keys,
-                    event_type: KittyKeyEventType::Repeat,
-                },
-                if vt52_mode {
-                    terminal41::KittyFlags::empty()
+            let native_text =
+                native_option_text(key, key_without_modifiers, current_text, modifiers);
+            let native_key = native_text.map(|text| Key::Character(text.into()));
+            let mut kitty_input = KittyInput {
+                key,
+                key_without_modifiers,
+                text: current_text,
+                location: *location,
+                physical,
+                modifiers,
+                lock_keys: host.keyboard.lock_keys,
+                event_type: KittyKeyEventType::Repeat,
+            };
+            if let Some(native_key) = &native_key {
+                kitty_input = kitty_input.with_native_option(native_key);
+            }
+            let encoded = if vt52_mode {
+                None
+            } else if (*native_option || native_key.is_some())
+                && flags.contains(terminal41::KittyFlags::REPORT_EVENT_TYPES)
+                && let Some((identity, _)) = &forwarded.release
+            {
+                let modifiers = if *native_option {
+                    modifiers - ModifiersState::ALT
                 } else {
-                    flags
-                },
-                c1_mode,
-            )
-            .or_else(|| {
+                    kitty_input.modifiers
+                };
+                Some(identity.repeat(
+                    modifiers,
+                    kitty_input.lock_keys,
+                    kitty_input.text,
+                    flags,
+                    c1_mode,
+                ))
+            } else {
+                kitty_encode_input(kitty_input, flags, c1_mode)
+            };
+            encoded.or_else(|| {
                 legacy_encode_key(
-                    key,
+                    native_key.as_ref().unwrap_or(key),
                     current_text,
                     *location,
                     physical,
-                    native_text_modifiers(key, key_without_modifiers, modifiers),
+                    if native_key.is_some() {
+                        modifiers - ModifiersState::ALT
+                    } else {
+                        modifiers
+                    },
                     app_cursor_keys,
                     app_keypad,
                     host.keyboard
@@ -2419,22 +2448,25 @@ impl InputSource {
     }
 }
 
-fn native_text_modifiers(
-    key: &Key,
+fn native_option_text<'a>(
+    key: &'a Key,
     key_without_modifiers: &Key,
+    text: Option<&'a str>,
     modifiers: ModifiersState,
-) -> ModifiersState {
-    if cfg!(target_os = "macos")
-        && modifiers.alt_key()
-        && !modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER)
-        && let (Key::Character(text), Key::Character(base)) = (key, key_without_modifiers)
-        && !text.is_empty()
-        && !text.chars().any(char::is_control)
-        && text.to_lowercase() != base.to_lowercase()
+) -> Option<&'a str> {
+    if !cfg!(target_os = "macos")
+        || !modifiers.alt_key()
+        || modifiers.intersects(ModifiersState::CONTROL | ModifiersState::SUPER)
+        || !matches!(key, Key::Character(_) | Key::Named(NamedKey::Space))
     {
-        return modifiers - ModifiersState::ALT;
+        return None;
     }
-    modifiers
+    let base = key_without_modifiers.to_text()?;
+    let text = text.or_else(|| key.to_text())?;
+    (!text.is_empty()
+        && !text.chars().any(char::is_control)
+        && text.to_lowercase() != base.to_lowercase())
+    .then_some(text)
 }
 
 /// Returns the terminal target only when no local owner consumed the input.
@@ -3556,6 +3588,89 @@ mod tests {
             b"\x1b_:0040\x1b\\|"
         );
         assert_eq!(read_pty_until(&mut second_reader, b"|", timeout), b"|");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_option_distinguishes_produced_text_from_shortcuts() {
+        use ModifiersState as M;
+
+        let base = Key::Character("a".into());
+        let space = Key::Named(NamedKey::Space);
+        let key = Key::Character("Å".into());
+        assert_eq!(
+            native_option_text(&key, &base, Some("Å"), M::ALT | M::SHIFT),
+            Some("Å")
+        );
+        assert_eq!(
+            native_option_text(&space, &space, Some("\u{a0}"), M::ALT),
+            Some("\u{a0}")
+        );
+        assert_eq!(native_option_text(&base, &base, Some("a"), M::ALT), None);
+        assert_eq!(
+            native_option_text(&base, &base, Some("\u{1}"), M::ALT),
+            None
+        );
+        for modifier in [M::CONTROL, M::SUPER] {
+            assert_eq!(
+                native_option_text(&key, &base, Some("Å"), M::ALT | modifier),
+                None
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn native_option_text_reaches_the_pty_and_keeps_kitty_key_identity() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        for (query, expected) in [
+            (b"\x1b[>3u".as_slice(), "ååa|".as_bytes()),
+            (
+                b"\x1b[>31u",
+                b"\x1b[229::97;1:1;229u\x1b[229::97;1:2;229u\x1b[229::97;1:2;97u\x1b[229::97;1:3u|",
+            ),
+        ] {
+            let (mut host, _) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new_80x24();
+            term.process(query);
+            let (endpoint, _pty, mut reader) =
+                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            let timeout = Duration::from_secs(5);
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            let physical = PhysicalKey::Code(KeyCode::KeyA);
+            for (modifiers, repeat, text) in [
+                (ModifiersState::ALT, false, "å"),
+                (ModifiersState::ALT, true, "å"),
+                (ModifiersState::empty(), true, "a"),
+            ] {
+                handle_modifiers_changed(&mut host, modifiers);
+                handle_key_press(
+                    &mut host,
+                    Key::Character(text.into()),
+                    KeyLocation::Standard,
+                    physical,
+                    repeat,
+                    Key::Character("a".into()),
+                    Some(text.into()),
+                );
+            }
+            handle_modifiers_changed(&mut host, ModifiersState::ALT);
+            handle_key_release(&mut host, physical);
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .writer
+                .write(b"|")
+                .unwrap();
+            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+        }
     }
 
     #[cfg(unix)]

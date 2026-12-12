@@ -107,6 +107,19 @@ pub(crate) struct KittyInput<'a> {
     pub(crate) event_type: KittyKeyEventType,
 }
 
+impl<'a> KittyInput<'a> {
+    pub(crate) fn with_native_option(
+        mut self,
+        key: &'a Key,
+    ) -> Self {
+        self.modifiers.remove(ModifiersState::ALT);
+        self.key = key;
+        self.key_without_modifiers = key;
+        self.text = key.to_text();
+        self
+    }
+}
+
 pub(crate) fn kitty_encode_input(
     input: KittyInput<'_>,
     flags: KittyFlags,
@@ -170,6 +183,7 @@ fn kitty_encode_event(
                 }
 
                 let primary = key_character(input.key_without_modifiers)
+                    .and_then(|ch| ch.to_lowercase().next())
                     .or_else(|| text.to_lowercase().chars().next())?
                     as u32;
                 let shifted = report_alternates
@@ -260,6 +274,25 @@ impl KittyKeyIdentity {
             }
             KittyKeyForm::Tilde(code) => format_legacy_tilde_key(code, mod_bits, event, c1_mode),
         }
+    }
+
+    pub(crate) fn repeat(
+        self,
+        modifiers: ModifiersState,
+        lock_keys: KittyKeys,
+        text: Option<&str>,
+        flags: KittyFlags,
+        c1_mode: C1Mode,
+    ) -> Vec<u8> {
+        let report_text = flags.contains(
+            KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES | KittyFlags::REPORT_ASSOCIATED_TEXT,
+        );
+        self.encode(
+            kitty_modifier_bits(modifiers, lock_keys),
+            Some(KittyKeyEventType::Repeat),
+            text.filter(|_| report_text),
+            c1_mode,
+        )
     }
 
     pub(crate) fn release(
@@ -787,12 +820,10 @@ pub(crate) fn legacy_encode_named(
         };
     }
 
-    // Match xterm-256color for unmodified F1 through F4. Modified F3
-    // retains its tilde form because CSI R is a cursor-position reply.
     let f1_4_final = match key {
         NamedKey::F1 => Some('P'),
         NamedKey::F2 => Some('Q'),
-        NamedKey::F3 if vt52_mode || mod_param == 0 => Some('R'),
+        NamedKey::F3 => Some('R'),
         NamedKey::F4 => Some('S'),
         _ => None,
     };
@@ -808,7 +839,6 @@ pub(crate) fn legacy_encode_named(
 
     // F5-F20 use tilde-style: CSI code [;mod] ~. DEC skips 22, 27, and 30.
     let fkey_code = match key {
-        NamedKey::F3 => Some(13),
         NamedKey::F5 => Some(15),
         NamedKey::F6 => Some(17),
         NamedKey::F7 => Some(18),
@@ -1021,6 +1051,68 @@ mod kitty_encode_tests {
             flags,
             C1Mode::SevenBit,
         )
+    }
+
+    #[test]
+    fn native_option_text_is_not_a_kitty_alt_shortcut() {
+        let base = char_key("a");
+        let produced = char_key("å");
+        let input = |event_type| KittyInput {
+            key: &produced,
+            key_without_modifiers: &base,
+            text: Some("å"),
+            location: KeyLocation::Standard,
+            physical: PhysicalKey::Code(KeyCode::KeyA),
+            modifiers: ModifiersState::ALT,
+            lock_keys: KittyKeys::empty(),
+            event_type,
+        };
+        let flags = KittyFlags::DISAMBIGUATE_ESCAPE_CODES | KittyFlags::REPORT_EVENT_TYPES;
+        let mode = C1Mode::SevenBit;
+        for event in [KittyKeyEventType::Press, KittyKeyEventType::Repeat] {
+            assert!(
+                kitty_encode_input(input(event).with_native_option(&produced), flags, mode)
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            kitty_encode_input(input(KittyKeyEventType::Press), flags, mode).unwrap(),
+            b"\x1b[97;3:1u"
+        );
+        let all_keys = flags | KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
+        assert_eq!(
+            kitty_encode_input(
+                input(KittyKeyEventType::Press).with_native_option(&produced),
+                all_keys,
+                mode,
+            )
+            .unwrap(),
+            b"\x1b[229;1:1u"
+        );
+        let flags =
+            all_keys | KittyFlags::REPORT_ALTERNATE_KEYS | KittyFlags::REPORT_ASSOCIATED_TEXT;
+        let (press, identity) = kitty_encode_press(
+            input(KittyKeyEventType::Press).with_native_option(&produced),
+            flags,
+            mode,
+        )
+        .unwrap();
+        let identity = identity.unwrap();
+        assert_eq!(press, b"\x1b[229::97;1:1;229u");
+        assert_eq!(
+            identity.repeat(
+                ModifiersState::empty(),
+                KittyKeys::empty(),
+                Some("a"),
+                flags,
+                mode
+            ),
+            b"\x1b[229::97;1:2;97u"
+        );
+        assert_eq!(
+            identity.release(ModifiersState::empty(), KittyKeys::empty(), mode),
+            b"\x1b[229::97;1:3u"
+        );
     }
 
     #[test]
@@ -1500,6 +1592,66 @@ mod kitty_encode_tests {
             assert!(value.eq_ignore_ascii_case(hex(&encode(app_cursor)).as_bytes()));
             assert_eq!(encode(false), normal);
         }
+    }
+
+    #[test]
+    fn legacy_f3_matches_xterm_terminfo_modifier_sequences() {
+        use ModifiersState as M;
+
+        for (modifiers, sequence) in [
+            (M::empty(), b"\x1bOR".as_slice()),
+            (M::SHIFT, b"\x1b[1;2R"),
+            (M::ALT, b"\x1b[1;3R"),
+            (M::SHIFT | M::ALT, b"\x1b[1;4R"),
+            (M::CONTROL, b"\x1b[1;5R"),
+            (M::SHIFT | M::CONTROL, b"\x1b[1;6R"),
+            (M::ALT | M::CONTROL, b"\x1b[1;7R"),
+            (M::SHIFT | M::ALT | M::CONTROL, b"\x1b[1;8R"),
+        ] {
+            for app_cursor in [false, true] {
+                assert_eq!(
+                    legacy_encode_named(
+                        NamedKey::F3,
+                        modifiers,
+                        app_cursor,
+                        C1Mode::SevenBit,
+                        false
+                    )
+                    .unwrap(),
+                    sequence
+                );
+                let mut eight_bit = vec![if modifiers.is_empty() { 0x8f } else { 0x9b }];
+                eight_bit.extend_from_slice(&sequence[2..]);
+                assert_eq!(
+                    legacy_encode_named(
+                        NamedKey::F3,
+                        modifiers,
+                        app_cursor,
+                        C1Mode::EightBit,
+                        false
+                    )
+                    .unwrap(),
+                    eight_bit
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn enhanced_f3_keeps_the_kitty_cursor_report_disambiguation() {
+        let f3 = Key::Named(NamedKey::F3);
+        assert_eq!(
+            encode(
+                &f3,
+                &f3,
+                PhysicalKey::Code(KeyCode::F3),
+                ModifiersState::SHIFT,
+                KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
+                KittyKeyEventType::Press,
+            )
+            .unwrap(),
+            b"\x1b[13;2~"
+        );
     }
 
     #[test]

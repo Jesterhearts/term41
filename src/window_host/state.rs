@@ -664,6 +664,7 @@ pub(crate) enum ForwardedKeyEncoding {
         key: Key,
         key_without_modifiers: Key,
         location: KeyLocation,
+        native_option: bool,
     },
 }
 
