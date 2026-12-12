@@ -2454,26 +2454,41 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn reloaded_completion_sources_invalidate_the_highlighted_candidate() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
+    fn reloaded_completion_sources_invalidate_candidates_on_both_tabs() {
+        use config41::Config;
 
-        let (mut host, _) = headless_host();
-        let tab = TabId(1);
-        let mut term = TestTerm::new_80x24();
-        term.set_shell_prompt_token(Some("keyboard-test"));
-        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-        let timeout = Duration::from_secs(5);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
-        {
-            let mut state = host.render.input_state.lock();
-            state.command_editor_config.enabled = true;
-            state.command_editor_config.completions =
-                vec!["review41-first".into(), "review41-second".into()];
+        use super::super::activate_input_tab;
+        use super::super::test_support::capture_pty_input;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+        use super::super::toggle_command_editor;
+        use crate::renderer::test_support::apply_config;
+        use crate::renderer::test_support::connect_renderer;
+        use crate::renderer::test_support::deliver_window_messages;
+        use crate::renderer::test_support::tab_from_pty;
+
+        let (mut host, messages) = headless_host();
+        let active = TabId(1);
+        let background = TabId(2);
+        let mut renderer = connect_renderer(&mut host, active);
+        let mut tabs = Vec::new();
+        let mut readers = Vec::new();
+        for id in [active, background] {
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("keyboard-test"));
+            term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
+            let (endpoint, pty, reader) = ready_echo_pty(id, term.inner);
+            tabs.push(tab_from_pty(id, &endpoint, pty, Default::default()));
+            host.input.endpoints.insert(id, endpoint);
+            readers.push(reader);
         }
+        renderer.accept_startup_tabs(tabs);
+        let mut config = Config::default();
+        config.command_editor.completions = vec!["review41-first".into(), "review41-second".into()];
+        apply_config(&mut renderer, config.clone());
+        deliver_window_messages(&mut host, &messages);
+        toggle_command_editor(&mut host);
+
         let press = |host: &mut WindowHost, key: NamedKey, code| {
             handle_key_press(
                 host,
@@ -2485,37 +2500,49 @@ mod tests {
                 None,
             );
         };
-        handle_ime_commit(&mut host, "review41-");
-        press(&mut host, NamedKey::ArrowDown, KeyCode::ArrowDown);
-        assert_eq!(
-            host.render.input_state.lock().command_editor_views[&tab]
-                .completion
-                .as_deref(),
-            Some("second"),
-        );
-        host.render
-            .input_state
-            .lock()
-            .command_editor_config
-            .completions
-            .clear();
-        host.handle_message(WindowMessage::CommandEditorConfigChanged)
-            .unwrap();
-        press(&mut host, NamedKey::ArrowRight, KeyCode::ArrowRight);
+        for id in [background, active] {
+            activate_input_tab(&mut host, Some(id));
+            handle_ime_commit(&mut host, "review41-");
+            press(&mut host, NamedKey::ArrowDown, KeyCode::ArrowDown);
+        }
         {
             let state = host.render.input_state.lock();
-            let view = &state.command_editor_views[&tab];
-            assert_eq!(view.text, "review41-");
-            assert!(view.completion.is_none() && view.candidates.is_empty());
+            for id in [active, background] {
+                let view = &state.command_editor_views[&id];
+                assert_eq!(view.completion.as_deref(), Some("second"), "tab {id:?}");
+                assert_eq!(view.candidates.len(), 2, "tab {id:?}");
+                assert_eq!(view.candidate_index, 1, "tab {id:?}");
+            }
         }
-        host.input
-            .endpoints
-            .get_mut(&tab)
-            .unwrap()
-            .writer
-            .write(b"|")
-            .unwrap();
-        assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"review41-|");
+
+        let assert_candidates_cleared = |host: &WindowHost| {
+            let state = host.render.input_state.lock();
+            assert!(state.command_editor_config.enabled);
+            for id in [active, background] {
+                let view = &state.command_editor_views[&id];
+                assert_eq!(view.text, "review41-", "tab {id:?}");
+                assert!(view.completion.is_none(), "tab {id:?}");
+                assert!(view.candidates.is_empty(), "tab {id:?}");
+                assert_eq!(view.candidate_index, 0, "tab {id:?}");
+            }
+        };
+        config.command_editor.completions.clear();
+        apply_config(&mut renderer, config);
+        assert_candidates_cleared(&host);
+        deliver_window_messages(&mut host, &messages);
+        assert_candidates_cleared(&host);
+
+        let timeout = Duration::from_secs(5);
+        for (id, reader) in [active, background].into_iter().zip(&mut readers) {
+            activate_input_tab(&mut host, Some(id));
+            press(&mut host, NamedKey::ArrowRight, KeyCode::ArrowRight);
+            let writer = &mut host.input.endpoints.get_mut(&id).unwrap().writer;
+            assert_eq!(
+                capture_pty_input(writer, reader, timeout),
+                b"review41-|",
+                "tab {id:?}",
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -380,6 +380,18 @@ pub(crate) struct InputState {
 }
 
 impl InputState {
+    pub(crate) fn invalidate_command_editor_completion_views(&mut self) {
+        if !self.command_editor_config.enabled {
+            self.command_editor_views.clear();
+            return;
+        }
+        for view in self.command_editor_views.values_mut() {
+            view.completion = None;
+            view.candidates.clear();
+            view.candidate_index = 0;
+        }
+    }
+
     fn active_modal(&self) -> Option<ModalInput> {
         if self.permission_modal.is_some() {
             Some(ModalInput::Permission)

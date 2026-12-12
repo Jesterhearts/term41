@@ -1401,8 +1401,6 @@ impl RenderHost {
         for tab in &mut self.tabs {
             grid::apply_tab_settings(tab, &cfg);
         }
-        self.config.keybindings = cfg.keybindings;
-        self.sync_input_state();
         self.config.bell = cfg.bell;
         self.config.scrollback_lines = cfg.scrollback_lines;
         self.config.status_line = cfg.status_line;
@@ -1424,14 +1422,15 @@ impl RenderHost {
         self.config.script_permissions = cfg.script_permissions.clone();
         self.config.compatibility = cfg.compatibility;
         self.config.shell_integration = cfg.shell_integration;
+        self.config.keybindings = cfg.keybindings;
         let editor_sync = if self.config.command_editor.enabled != cfg.command_editor.enabled {
             CommandEditorConfigSync::ApplyConfiguredEnabled
         } else {
             CommandEditorConfigSync::PreserveRuntimeEnabled
         };
         let editor_changed = self.config.command_editor != cfg.command_editor;
-        self.config.command_editor = cfg.command_editor.clone();
-        self.sync_input_state_from_config(editor_sync);
+        self.config.command_editor = cfg.command_editor;
+        self.sync_input_state_with_editor_config(editor_sync);
         if editor_changed {
             self.proxy
                 .send_event(WindowMessage::CommandEditorConfigChanged);
@@ -1769,23 +1768,25 @@ impl RenderHost {
     }
 
     fn sync_input_state(&mut self) {
+        self.sync_input_state_with_editor_config(CommandEditorConfigSync::PreserveRuntimeEnabled);
+    }
+
+    fn sync_input_state_with_editor_config(
+        &mut self,
+        editor_sync: CommandEditorConfigSync,
+    ) {
         let mut input_state = self.input_state.lock();
         input_state.keybindings = self.config.keybindings.clone();
         let new_config = synced_command_editor_config(
             &self.config.command_editor,
             &input_state.command_editor_config,
-            CommandEditorConfigSync::PreserveRuntimeEnabled,
+            editor_sync,
         );
-        if !new_config.enabled {
-            input_state.command_editor_views.clear();
-        } else if input_state.command_editor_config != new_config {
-            for view in input_state.command_editor_views.values_mut() {
-                view.completion = None;
-                view.candidates.clear();
-                view.candidate_index = 0;
-            }
-        }
+        let editor_changed = input_state.command_editor_config != new_config;
         input_state.command_editor_config = new_config;
+        if editor_changed || !input_state.command_editor_config.enabled {
+            input_state.invalidate_command_editor_completion_views();
+        }
         if !input_state
             .tab_order
             .iter()
@@ -1818,21 +1819,6 @@ impl RenderHost {
         } else {
             0
         };
-    }
-
-    fn sync_input_state_from_config(
-        &mut self,
-        sync: CommandEditorConfigSync,
-    ) {
-        let mut input_state = self.input_state.lock();
-        input_state.command_editor_config = synced_command_editor_config(
-            &self.config.command_editor,
-            &input_state.command_editor_config,
-            sync,
-        );
-        if !input_state.command_editor_config.enabled {
-            input_state.command_editor_views.clear();
-        }
     }
 
     fn sync_tab_font_dimensions(&mut self) {
@@ -2279,6 +2265,13 @@ pub(crate) mod test_support {
             first_tab,
             None,
         )
+    }
+
+    pub(crate) fn apply_config(
+        renderer: &mut RenderHost,
+        config: Config,
+    ) {
+        renderer.apply_config(config);
     }
 
     /// Deliver queued window messages and consume other app events.

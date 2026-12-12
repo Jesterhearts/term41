@@ -444,6 +444,12 @@ impl WindowHost {
                 for endpoint in self.input.endpoints.values_mut() {
                     endpoint.command_editor.invalidate_completions();
                 }
+                // An input event may have published a view using the old config
+                // after the renderer cleared the candidates.
+                self.render
+                    .input_state
+                    .lock()
+                    .invalidate_command_editor_completion_views();
                 refresh_command_editor_view(self);
             }
             WindowMessage::PathCompletionLoaded {
