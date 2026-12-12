@@ -435,67 +435,34 @@ fn kitty_named_identity(
         return Some((KittyKeyIdentity::csi_u(cp), true));
     }
 
-    let arrow_action = match named {
-        NamedKey::ArrowUp => Some('A'),
-        NamedKey::ArrowDown => Some('B'),
-        NamedKey::ArrowRight => Some('C'),
-        NamedKey::ArrowLeft => Some('D'),
-        NamedKey::Home => Some('H'),
-        NamedKey::End => Some('F'),
+    let legacy_form = match named {
+        NamedKey::ArrowUp => Some(KittyKeyForm::Letter('A')),
+        NamedKey::ArrowDown => Some(KittyKeyForm::Letter('B')),
+        NamedKey::ArrowRight => Some(KittyKeyForm::Letter('C')),
+        NamedKey::ArrowLeft => Some(KittyKeyForm::Letter('D')),
+        NamedKey::Home => Some(KittyKeyForm::Letter('H')),
+        NamedKey::End => Some(KittyKeyForm::Letter('F')),
+        NamedKey::Insert => Some(KittyKeyForm::Tilde(2)),
+        NamedKey::Delete => Some(KittyKeyForm::Tilde(3)),
+        NamedKey::PageUp => Some(KittyKeyForm::Tilde(5)),
+        NamedKey::PageDown => Some(KittyKeyForm::Tilde(6)),
+        NamedKey::F1 => Some(KittyKeyForm::Letter('P')),
+        NamedKey::F2 => Some(KittyKeyForm::Letter('Q')),
+        NamedKey::F3 => Some(KittyKeyForm::Tilde(13)),
+        NamedKey::F4 => Some(KittyKeyForm::Letter('S')),
+        NamedKey::F5 => Some(KittyKeyForm::Tilde(15)),
+        NamedKey::F6 => Some(KittyKeyForm::Tilde(17)),
+        NamedKey::F7 => Some(KittyKeyForm::Tilde(18)),
+        NamedKey::F8 => Some(KittyKeyForm::Tilde(19)),
+        NamedKey::F9 => Some(KittyKeyForm::Tilde(20)),
+        NamedKey::F10 => Some(KittyKeyForm::Tilde(21)),
+        NamedKey::F11 => Some(KittyKeyForm::Tilde(23)),
+        NamedKey::F12 => Some(KittyKeyForm::Tilde(24)),
         _ => None,
     };
-    if let Some(action) = arrow_action {
-        if !all_as_escape && !report_events && (!disambiguate || mod_bits == 0) {
-            return None;
-        }
-        return Some((KittyKeyIdentity(KittyKeyForm::Letter(action)), false));
-    }
-
-    let tilde_code = match named {
-        NamedKey::Insert => Some(2u32),
-        NamedKey::Delete => Some(3),
-        NamedKey::PageUp => Some(5),
-        NamedKey::PageDown => Some(6),
-        _ => None,
-    };
-    if let Some(code) = tilde_code {
-        if !all_as_escape && !report_events && (!disambiguate || mod_bits == 0) {
-            return None;
-        }
-        return Some((KittyKeyIdentity(KittyKeyForm::Tilde(code)), false));
-    }
-
-    let f1_4 = match named {
-        NamedKey::F1 => Some('P'),
-        NamedKey::F2 => Some('Q'),
-        NamedKey::F3 => None,
-        NamedKey::F4 => Some('S'),
-        _ => None,
-    };
-    if let Some(action) = f1_4 {
-        if !all_as_escape && !report_events && (!disambiguate || mod_bits == 0) {
-            return None;
-        }
-        return Some((KittyKeyIdentity(KittyKeyForm::Letter(action)), false));
-    }
-
-    let f_tilde = match named {
-        NamedKey::F3 => Some(13),
-        NamedKey::F5 => Some(15),
-        NamedKey::F6 => Some(17),
-        NamedKey::F7 => Some(18),
-        NamedKey::F8 => Some(19),
-        NamedKey::F9 => Some(20),
-        NamedKey::F10 => Some(21),
-        NamedKey::F11 => Some(23),
-        NamedKey::F12 => Some(24),
-        _ => None,
-    };
-    if let Some(code) = f_tilde {
-        if !all_as_escape && !report_events && (!disambiguate || mod_bits == 0) {
-            return None;
-        }
-        return Some((KittyKeyIdentity(KittyKeyForm::Tilde(code)), false));
+    if let Some(form) = legacy_form {
+        return (all_as_escape || report_events || (disambiguate && mod_bits != 0))
+            .then_some((KittyKeyIdentity(form), false));
     }
 
     if is_modifier_key(named) && !all_as_escape {

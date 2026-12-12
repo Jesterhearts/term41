@@ -48,10 +48,8 @@ use super::clear_terminal_selection_for_tab;
 use super::close_command_palette;
 use super::close_history_deletion;
 use super::command_editor_config;
-use super::command_editor_history_entries;
 use super::command_editor_input;
 use super::command_editor_input_context;
-use super::command_editor_settings;
 use super::command_editor_view;
 use super::command_palette_is_open;
 use super::complete_host_command_palette_selection;
@@ -80,6 +78,7 @@ use super::paste::queue_search_key_during_paste;
 use super::paste::resolve_raw_paste;
 use super::permission_key_decision;
 use super::plain_control_character_key;
+use super::prepare_command_editor_settings;
 use super::refresh_command_editor_view_for_tab;
 use super::request_window_grid_size;
 use super::scroll_host_history_deletion;
@@ -806,7 +805,6 @@ pub(super) fn handle_command_editor_input(
             | EditorInput::Vim(commands41::VimKey::ArrowUp | commands41::VimKey::ArrowDown)
     );
     let multiline_arrow = history_arrow && super::shell_editing::has_multiline_draft(target);
-    let command_words = super::editor_command_words(host, tab_id, &config);
     let (context, prompt) = {
         let terminal = host.input.endpoints[&tab_id].terminal.lock();
         let Some(context) = command_editor_input_context(&terminal) else {
@@ -818,28 +816,17 @@ pub(super) fn handle_command_editor_input(
         };
         (context, terminal.shell_prompt_id())
     };
-    let history_cwd = context.current_dir.clone();
-    let history_entries =
-        command_editor_history_entries(host, tab_id, &config, history_cwd.as_deref());
-    if matches!(key, Key::Named(NamedKey::Tab)) {
-        host.command
-            .path_completions
-            .retry_exhausted_request(tab_id);
-    }
+    let retry_path_completion = matches!(key, Key::Named(NamedKey::Tab));
+    let Some(settings) =
+        prepare_command_editor_settings(host, tab_id, &config, context, retry_path_completion)
+    else {
+        return Ok(false);
+    };
     let mut write_error = None;
     let (handled, view) = {
         let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
             return Ok(false);
         };
-        let settings = command_editor_settings(
-            &config,
-            target.hooked_shell,
-            context,
-            super::session_completion_home(target),
-            command_words,
-            history_entries,
-            host.command.path_completions.source(tab_id),
-        );
         let editor_was_empty = target.command_editor.is_empty();
         let outcome = if matches!(
             input,

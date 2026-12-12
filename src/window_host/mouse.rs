@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use clip41::ClipboardKind;
-use commands41::EditorSettings;
 use commands41::apply_input;
 use config41::keybindings::Action;
 use renderer41::TAB_MENU_ITEMS;
@@ -59,11 +58,9 @@ use super::WindowMetrics;
 use super::active_input_target;
 use super::clear_command_editor_selection_for_tab;
 use super::command_editor_config;
-use super::command_editor_history_entries;
 use super::command_editor_mouse_paste_kind;
-use super::command_editor_settings;
+use super::command_editor_settings_for_view;
 use super::command_editor_view;
-use super::command_editor_view_context;
 use super::command_editor_view_open_for_input_tab;
 use super::copy_active_selection_to_clipboard;
 use super::emit_host_input;
@@ -278,43 +275,6 @@ pub(crate) fn handle_cursor_moved(
     );
 }
 
-pub(crate) fn command_editor_settings_for_mouse(
-    host: &mut WindowHost,
-    tab_id: TabId,
-) -> Option<(EditorSettings, bool)> {
-    let config = command_editor_config(&host.render);
-    if !config.enabled {
-        return None;
-    }
-    let vim_mode = config.vim_mode;
-    let target = host.input.endpoints.get_mut(&tab_id)?;
-    super::adopt_shell_input(target);
-    if !super::shell_editing_active(target) {
-        return None;
-    }
-    let shell = target.hooked_shell;
-    let home = super::session_completion_home(target);
-    let context = {
-        let terminal = target.terminal.lock();
-        command_editor_view_context(&terminal)
-    }?;
-    let command_words = super::editor_command_words(host, tab_id, &config);
-    let history_entries =
-        command_editor_history_entries(host, tab_id, &config, context.current_dir.as_deref());
-    Some((
-        command_editor_settings(
-            &config,
-            shell,
-            context,
-            home,
-            command_words,
-            history_entries,
-            host.command.path_completions.source(tab_id),
-        ),
-        vim_mode,
-    ))
-}
-
 pub(crate) fn right_click_command_editor(host: &mut WindowHost) -> bool {
     let Some(tab_id) = host.input.active_tab else {
         return false;
@@ -347,8 +307,8 @@ pub(crate) fn insert_command_editor_text(
     if super::command_editor_input_context(&target.terminal.lock()).is_none() {
         return Err(unavailable);
     }
-    let (settings, vim_mode) =
-        command_editor_settings_for_mouse(host, tab_id).ok_or(unavailable)?;
+    let config = command_editor_config(&host.render);
+    let settings = command_editor_settings_for_view(host, tab_id, &config).ok_or(unavailable)?;
     let target = host.input.endpoints.get_mut(&tab_id).ok_or(unavailable)?;
     if let Some(actions) = super::pending_editor_actions(target) {
         actions.push(super::DeferredEditorAction::Paste(text));
@@ -360,7 +320,7 @@ pub(crate) fn insert_command_editor_text(
         super::command_editor::editor_paste_input(text),
         &settings,
     );
-    let view = command_editor_view(&mut target.command_editor, &settings, vim_mode);
+    let view = command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
     {
         let mut terminal = target.terminal.lock();
         reset_viewport_and_invalidate(&mut terminal);
@@ -1748,7 +1708,9 @@ pub(crate) fn execute_popup_action(
             else {
                 return;
             };
-            let editor_available = command_editor_settings_for_mouse(host, tab_id).is_some();
+            let config = command_editor_config(&host.render);
+            let editor_available =
+                command_editor_settings_for_view(host, tab_id, &config).is_some();
             if let Some((text, target)) =
                 popup_rerun_paste(cmd, editor_available, bracketed_paste_enabled)
             {
@@ -2381,6 +2343,110 @@ fn tab_menu_item_at(
     let idx = ((fy - py) / state.cell_height as f32) as usize;
     let action = TAB_MENU_ITEMS.get(idx)?.action;
     Some(PopupHit::Tab(action, menu.tab_id, idx))
+}
+
+#[cfg(test)]
+mod tab_drag_tests {
+    use super::*;
+
+    #[test]
+    fn tab_drag_stays_put_until_its_center_crosses_a_tab_boundary() {
+        assert_eq!(tab_drag_target_at_x(1, 50.0, 3, 460.0, 10.0), Some(1));
+        assert_eq!(tab_drag_target_at_x(1, 149.0, 3, 460.0, 10.0), Some(1));
+    }
+
+    #[test]
+    fn tab_drag_moves_to_crossed_and_outer_tabs() {
+        assert_eq!(tab_drag_target_at_x(1, 49.0, 3, 460.0, 10.0), Some(0));
+        assert_eq!(tab_drag_target_at_x(1, 150.0, 3, 460.0, 10.0), Some(2));
+        assert_eq!(tab_drag_target_at_x(2, -80.0, 3, 460.0, 10.0), Some(0));
+        assert_eq!(tab_drag_target_at_x(0, 500.0, 3, 460.0, 10.0), Some(2));
+    }
+
+    #[test]
+    fn tab_drag_ignores_missing_and_zero_width_tab_regions() {
+        assert_eq!(tab_drag_target_at_x(3, 0.0, 3, 460.0, 10.0), None);
+        assert_eq!(tab_drag_target_at_x(0, 0.0, 3, 10.0, 10.0), None);
+    }
+}
+
+#[cfg(test)]
+mod wheel_scroll_tests {
+    use super::*;
+
+    const CELL: (u32, u32) = (10, 20);
+
+    fn scroll_lines(
+        carry: &mut (f64, f64),
+        raw_y: f64,
+        pixels: bool,
+    ) -> i32 {
+        wheel_scroll_lines(carry, (0.0, raw_y), CELL, pixels).1
+    }
+
+    #[test]
+    fn high_resolution_wheel_ticks_accumulate_into_whole_lines() {
+        let mut carry = (0.0, 0.0);
+        // winit divides `value120` ticks by 120, so a hi-res wheel reports a
+        // detent as twelve steps of 1/12 of a line rather than one step of 1.
+        let steps: Vec<i32> = (0..12)
+            .map(|_| scroll_lines(&mut carry, 1.0 / 12.0, false))
+            .collect();
+
+        assert_eq!(steps.iter().sum::<i32>(), -1);
+        assert_eq!(steps.last(), Some(&-1));
+    }
+
+    #[test]
+    fn sub_cell_pixel_deltas_accumulate_into_whole_lines() {
+        let mut carry = (0.0, 0.0);
+        // Each event is 8px against a 20px cell: individually below one line.
+        assert_eq!(scroll_lines(&mut carry, 8.0, true), 0);
+        assert_eq!(scroll_lines(&mut carry, 8.0, true), 0);
+        assert_eq!(scroll_lines(&mut carry, 8.0, true), -1);
+    }
+
+    #[test]
+    fn whole_line_deltas_scroll_immediately() {
+        let mut carry = (0.0, 0.0);
+        assert_eq!(scroll_lines(&mut carry, 1.0, false), -1);
+        assert_eq!(scroll_lines(&mut carry, -3.0, false), 3);
+    }
+
+    #[test]
+    fn direction_reversal_drops_opposite_residue() {
+        let mut carry = (0.0, 0.0);
+        assert_eq!(scroll_lines(&mut carry, 0.5, false), 0);
+        // Without discarding the upward residue this first downward step would
+        // be swallowed paying it off.
+        assert_eq!(scroll_lines(&mut carry, -1.0, false), 1);
+    }
+
+    #[test]
+    fn horizontal_and_vertical_carry_independently() {
+        let mut carry = (0.0, 0.0);
+        assert_eq!(
+            wheel_scroll_lines(&mut carry, (0.5, 0.5), CELL, false),
+            (0, 0)
+        );
+        assert_eq!(
+            wheel_scroll_lines(&mut carry, (0.5, 0.0), CELL, false),
+            (-1, 0)
+        );
+        assert_eq!(
+            wheel_scroll_lines(&mut carry, (0.0, 0.5), CELL, false),
+            (0, -1)
+        );
+    }
+
+    #[test]
+    fn zero_cell_size_does_not_divide_by_zero() {
+        let mut carry = (0.0, 0.0);
+        assert_eq!(
+            wheel_scroll_lines(&mut carry, (0.0, 40.0), (0, 0), true),
+            (0, -40)
+        );
+    }
 }
 
 #[cfg(test)]

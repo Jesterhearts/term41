@@ -7,7 +7,6 @@ use std::time::Instant;
 
 use commands41::CommandLineView;
 use commands41::EditorSettings;
-use commands41::HistoryEntry;
 use commands41::PathCompletionRequest;
 use commands41::PathCompletionResult;
 use commands41::PathCompletionSource;
@@ -239,6 +238,16 @@ pub(crate) fn command_editor_view_for_tab(
     tab_id: TabId,
 ) -> Option<CommandLineView> {
     let config = command_editor_config(&host.render);
+    let settings = command_editor_settings_for_view(host, tab_id, &config)?;
+    let target = host.input.endpoints.get_mut(&tab_id)?;
+    command_editor_view(&mut target.command_editor, &settings, config.vim_mode)
+}
+
+pub(super) fn command_editor_settings_for_view(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    config: &CommandEditorConfig,
+) -> Option<EditorSettings> {
     if !config.enabled {
         return None;
     }
@@ -247,28 +256,11 @@ pub(crate) fn command_editor_view_for_tab(
     if !super::shell_editing_active(target) {
         return None;
     }
-    let command_words = editor_command_words(host, tab_id, &config);
-    let context = {
-        let target = host.input.endpoints.get(&tab_id)?;
-        let terminal = target.terminal.lock();
-        command_editor_view_context(&terminal)
-    }?;
-    let history_entries =
-        command_editor_history_entries(host, tab_id, &config, context.current_dir.as_deref());
-    let target = host.input.endpoints.get_mut(&tab_id)?;
-    let settings = command_editor_settings(
-        &config,
-        target.hooked_shell,
-        context,
-        session_completion_home(target),
-        command_words,
-        history_entries,
-        host.command.path_completions.source(tab_id),
-    );
-    command_editor_view(&mut target.command_editor, &settings, config.vim_mode)
+    let context = command_editor_view_context(&target.terminal.lock())?;
+    prepare_command_editor_settings(host, tab_id, config, context, false)
 }
 
-pub(crate) fn editor_command_words(
+fn editor_command_words(
     host: &mut WindowHost,
     tab_id: TabId,
     config: &CommandEditorConfig,
@@ -307,30 +299,38 @@ pub(crate) fn editor_command_words(
     }
 }
 
-pub(crate) fn command_editor_settings(
+pub(super) fn prepare_command_editor_settings(
+    host: &mut WindowHost,
+    tab_id: TabId,
     config: &CommandEditorConfig,
-    shell: Option<hooks41::Shell>,
     context: super::CommandEditorContext,
-    home_dir: Option<PathBuf>,
-    catalog: crate::command_catalog::CommandCatalog,
-    history_entries: Vec<HistoryEntry>,
-    path_completion: PathCompletionSource,
-) -> EditorSettings {
+    retry_path_completion: bool,
+) -> Option<EditorSettings> {
+    let catalog = editor_command_words(host, tab_id, config);
+    let history_entries =
+        command_editor_history_entries(host, tab_id, config, context.current_dir.as_deref());
+    if retry_path_completion {
+        host.command
+            .path_completions
+            .retry_exhausted_request(tab_id);
+    }
+    let target = host.input.endpoints.get(&tab_id)?;
+    let shell = target.hooked_shell;
     let allow_multiline_history = context.can_replay_multiline(shell);
-    EditorSettings {
+    Some(EditorSettings {
         completion_words: config.completions.clone(),
         command_words: catalog.names(),
         command_paths: catalog.paths(),
         command_completions: command_completion_settings(config),
         history_entries,
         current_dir: context.filesystem_dir,
-        home_dir,
+        home_dir: session_completion_home(target),
         max_history: config.max_history,
         allow_multiline_history,
         escape_character: shell.map_or('\\', hooks41::Shell::escape_character),
         path_completion_syntax: path_completion_syntax(shell),
-        path_completion,
-    }
+        path_completion: host.command.path_completions.source(tab_id),
+    })
 }
 
 pub(crate) fn session_completion_home(target: &super::InputEndpoint) -> Option<PathBuf> {
