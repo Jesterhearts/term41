@@ -42,6 +42,8 @@ use renderer41::frame_state::TerminalFrameMode;
 #[cfg(not(any(feature = "hardware-accelerated", test)))]
 use renderer41::frame_state::apply_sticky_prompt;
 #[cfg(feature = "hardware-accelerated")]
+use renderer41::frame_state::captured_selection_changed;
+#[cfg(feature = "hardware-accelerated")]
 use renderer41::frame_state::terminal_cursor_blinks;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
@@ -282,18 +284,6 @@ fn start_gpu_preparation<T: Send + 'static>(
             let _ = finished.send(result);
         })?;
     Ok(result)
-}
-
-#[cfg(feature = "hardware-accelerated")]
-fn captured_selection_changed(
-    old: &Option<Arc<terminal41::selection::CapturedSelection>>,
-    new: &Option<Arc<terminal41::selection::CapturedSelection>>,
-) -> bool {
-    match (old, new) {
-        (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
-        (None, None) => false,
-        _ => true,
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -620,9 +610,7 @@ impl RenderHost {
 
             self.sync_loaded_font_metrics();
 
-            self.drain_render_events();
-            self.drain_transfers();
-            self.drain_child_exit_notifications();
+            self.drain_session_events();
             self.reload_config_if_requested();
             if self.should_exit {
                 break;
@@ -726,9 +714,7 @@ impl RenderHost {
     }
 
     fn software_tick(&mut self) -> bool {
-        self.drain_render_events();
-        self.drain_transfers();
-        self.drain_child_exit_notifications();
+        self.drain_session_events();
         if self.should_exit {
             return false;
         }
@@ -740,9 +726,7 @@ impl RenderHost {
             .iter()
             .position(|tab| tab.id == self.active_tab_id)
         {
-            let script = self.sync_scripts(active_idx);
-            self.sync_window_title(&script);
-            self.update_script_status(&script);
+            let script = self.sync_active_tab_script(active_idx);
             let display = SoftwareScriptOutput {
                 tab_id: self.active_tab_id,
                 title: script.title,
@@ -759,6 +743,12 @@ impl RenderHost {
             window.request_redraw();
         }
         true
+    }
+
+    fn drain_session_events(&mut self) {
+        self.drain_render_events();
+        self.drain_transfers();
+        self.drain_child_exit_notifications();
     }
 
     pub(crate) fn drain_render_events(&mut self) {
@@ -1540,9 +1530,7 @@ impl RenderHost {
             .expect("active tab must exist");
         let active_tab_id = self.tabs[active_idx].id;
         self.tabs[active_idx].snapshot_output.lock().update();
-        let script_output = self.sync_scripts(active_idx);
-        self.sync_window_title(&script_output);
-        self.update_script_status(&script_output);
+        let script_output = self.sync_active_tab_script(active_idx);
 
         let Some(ref mut renderer) = self.renderer else {
             return;
@@ -1591,8 +1579,10 @@ impl RenderHost {
             return;
         };
         let frozen = frame.mode().is_frozen();
-        let selection_changed =
-            captured_selection_changed(&self.painted_captured_selection, &frame.captured_selection);
+        let selection_changed = captured_selection_changed(
+            self.painted_captured_selection.as_ref(),
+            frame.captured_selection.as_ref(),
+        );
         let suspend_terminal_area = should_suspend_terminal_area(
             active_tab_id,
             self.last_rendered_tab_id,
@@ -1721,15 +1711,18 @@ impl RenderHost {
         self.applied_title = current;
     }
 
-    fn sync_scripts(
+    fn sync_active_tab_script(
         &mut self,
         active_idx: usize,
     ) -> ScriptOutput {
-        if self.scripts.is_empty() {
-            return ScriptOutput::default();
-        }
-
-        self.scripts.update(self.script_input(active_idx))
+        let output = if self.scripts.is_empty() {
+            ScriptOutput::default()
+        } else {
+            self.scripts.update(self.script_input(active_idx))
+        };
+        self.sync_window_title(&output);
+        self.update_script_status(&output);
+        output
     }
 
     fn script_input(
@@ -2191,6 +2184,40 @@ fn reload_preserves_startup_settings_while_gpu_preparation_is_blocked() {
         ),
         (initial.opacity, initial.power_preference, initial.vsync),
     );
+}
+
+#[cfg(all(test, feature = "hardware-accelerated"))]
+#[test]
+fn gpu_startup_shutdown_leaves_a_pending_config_reload_unprocessed() {
+    let (window, _messages) = crate::window_host::headless_host();
+    let (release_tabs, startup_tabs) = mpsc::sync_channel(1);
+    let (events, event_rx) = mpsc::channel();
+    let (_transfers, transfer_rx) = mpsc::channel();
+    let (release_gpu, blocked_gpu) = mpsc::channel();
+    let reload = Arc::new(AtomicBool::new(true));
+    let mut renderer = RenderHost::new(
+        event_rx,
+        transfer_rx,
+        reload.clone(),
+        window.render.event_proxy.clone(),
+        FontSystem::new(None, 16.0, 1),
+        Config::default(),
+        window.render.input_state.clone(),
+        window.render.thread_handle.clone(),
+        TabId(1),
+        None,
+    );
+
+    drop(events);
+    release_tabs.send(Vec::new()).unwrap();
+    let prepared = renderer.prepare_gpu(&startup_tabs, move || {
+        blocked_gpu.recv_timeout(Duration::from_secs(5)).ok()
+    });
+
+    assert_eq!(prepared, None);
+    assert!(renderer.should_exit);
+    assert!(reload.load(Ordering::Acquire));
+    release_gpu.send(()).unwrap();
 }
 
 #[cfg(all(test, feature = "hardware-accelerated"))]

@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -6,6 +7,7 @@ use config41::CursorShape;
 use font41::attrs::CellAttrs;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
+use terminal41::selection::CapturedSelection;
 
 use super::TabId;
 use crate::layout::command_cursor_shape;
@@ -56,6 +58,19 @@ pub enum TerminalFrameMode {
 impl TerminalFrameMode {
     pub fn is_frozen(self) -> bool {
         matches!(self, Self::Frozen { .. })
+    }
+}
+
+/// A capture stays unchanged only while both frames share the same selection,
+/// or while neither frame has one.
+pub fn captured_selection_changed(
+    previous: Option<&Arc<CapturedSelection>>,
+    current: Option<&Arc<CapturedSelection>>,
+) -> bool {
+    match (previous, current) {
+        (Some(previous), Some(current)) => !Arc::ptr_eq(previous, current),
+        (None, None) => false,
+        _ => true,
     }
 }
 
@@ -190,9 +205,29 @@ pub fn apply_sticky_prompt(
 #[cfg(test)]
 mod tests {
     use commands41::CommandEditorCursorStyle;
+    use terminal41::selection::SelectionMode;
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[test]
+    fn captured_selection_changes_follow_allocation_identity() {
+        let mut term = TestTerm::new_80x24();
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snapshot = output.read();
+        let capture = || {
+            Arc::new(CapturedSelection::start(snapshot.clone(), 0, 0, SelectionMode::Char).unwrap())
+        };
+        let initial = capture();
+        let same = initial.clone();
+        let replacement = capture();
+
+        assert!(!captured_selection_changed(None, None));
+        assert!(captured_selection_changed(None, Some(&initial)));
+        assert!(!captured_selection_changed(Some(&initial), Some(&same)));
+        assert!(captured_selection_changed(Some(&same), Some(&replacement)));
+        assert!(captured_selection_changed(Some(&replacement), None));
+    }
 
     #[test]
     fn terminal_cursor_visibility_and_blink_wakes_follow_the_snapshot() {

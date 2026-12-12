@@ -52,6 +52,7 @@ use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TerminalFrameMode;
 use renderer41::frame_state::blink_phase_off;
+use renderer41::frame_state::captured_selection_changed;
 use renderer41::frame_state::cursor_blink_phase;
 use renderer41::frame_state::cursor_blink_phase_off;
 use renderer41::frame_state::duration_until_next_phase;
@@ -341,12 +342,10 @@ impl StartupPresenter {
             }
         };
 
-        let selection_changed = match (&self.terminal.captured_selection, &captured_selection) {
-            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
-            (None, None) => false,
-            _ => true,
-        };
-        if selection_changed {
+        if captured_selection_changed(
+            self.terminal.captured_selection.as_ref(),
+            captured_selection.as_ref(),
+        ) {
             self.terminal.rows.invalidate();
         }
         if let Some(selection) = &captured_selection {
