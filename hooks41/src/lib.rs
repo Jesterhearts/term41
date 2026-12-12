@@ -236,6 +236,8 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   typeset -g __term41_command_running=0
   typeset -g __term41_prompt_serial=0 __term41_prompt_prefix=
   typeset -g __term41_prompt_suffix="%{"$'\e]133;B\a'"%}"
+  typeset -g __term41_rprompt_prefix="%{"$'\e]133;R;start\a'"%}"
+  typeset -g __term41_rprompt_suffix="%{"$'\e]133;R;end\a'"%}"
 
   __term41_percent_encode_path() {
     emulate -L zsh
@@ -299,16 +301,27 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     fi
     __term41_command_running=0
     __term41_prompt_seen=1
-    PROMPT=${PROMPT-%m%# }
-    if [[ -n $__term41_prompt_prefix ]]; then
+    if [[ -n $__term41_prompt_prefix && ${PROMPT:-} == *"$__term41_prompt_prefix"* ]]; then
       PROMPT=${PROMPT//"$__term41_prompt_prefix"/}
     fi
     __term41_prompt_serial=$((__term41_prompt_serial + 1))
     local __term41_start=$'\e]133;A;zsh='"$__term41_prompt_serial"$'\a'
-    __term41_prompt_prefix="%{$__term41_start%}"
-    PROMPT="$__term41_prompt_prefix${PROMPT//"$__term41_prompt_suffix"/}$__term41_prompt_suffix"
-    if [[ -n ${RPROMPT:-} && $RPROMPT != *']133;R;'* ]]; then
-      RPROMPT="%{"$'\e]133;R;start\a'"%}${RPROMPT}%{"$'\e]133;R;end\a'"%}"
+    if [[ -o prompt_percent ]]; then
+      __term41_prompt_prefix="%{$__term41_start%}"
+      local __term41_left=${PROMPT-%m%# }
+      PROMPT="$__term41_prompt_prefix${__term41_left//"$__term41_prompt_suffix"/}$__term41_prompt_suffix"
+      if [[ -n ${RPROMPT:-} && $RPROMPT != *']133;R;'* ]]; then
+        RPROMPT="$__term41_rprompt_prefix$RPROMPT$__term41_rprompt_suffix"
+      fi
+    else
+      __term41_prompt_prefix=
+      if [[ ${PROMPT:-} == *"$__term41_prompt_suffix"* ]]; then
+        PROMPT=${PROMPT//"$__term41_prompt_suffix"/}
+      fi
+      if [[ ${RPROMPT:-} == *"$__term41_rprompt_prefix"* || ${RPROMPT:-} == *"$__term41_rprompt_suffix"* ]]; then
+        RPROMPT=${RPROMPT//"$__term41_rprompt_prefix"/}
+        RPROMPT=${RPROMPT//"$__term41_rprompt_suffix"/}
+      fi
     fi
     __term41_emit_cwd
     printf '%s' "$__term41_start"
@@ -323,7 +336,8 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   __term41_line_init() {
     # ZLE calls this after drawing the prompt. A later precmd hook may
     # have replaced PROMPT since our hook appended the command marker.
-    if [[ ${CONTEXT:-} == start && ${PROMPT:-} != *"$__term41_prompt_suffix" ]]; then
+    if [[ ${CONTEXT:-} == start && ${PROMPT:-} != *"$__term41_prompt_suffix" ]] &&
+       [[ -o prompt_percent || -z $BUFFER ]]; then
       printf '\e]133;B\a' >&2
     fi
   }
@@ -1558,6 +1572,139 @@ exit 0
                 commands
                     .contains("direct-precmd:1\nfirst-precmd:1\nsecond-precmd:1\n\x1b]133;D;1\x07")
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires zsh with zsh/zpty and xterm terminfo"]
+    fn zsh_no_prompt_percent_preserves_native_pty_output() {
+        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
+        let installed = install_shell_hooks_with_environment(
+            ShellDetection::Supported {
+                shell: Shell::Zsh,
+                path: program.clone(),
+            },
+            HookEnvironment::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let home = installed.temp_dir.as_ref().unwrap().join("home");
+        fs::create_dir(&home).unwrap();
+        fs::write(
+            home.join(".zshrc"),
+            r#"bindkey -e
+unsetopt prompt_sp
+setopt prompt_percent prompt_subst
+original_left=$'header\n''left%? $(printf value)> '
+original_right='right%?'
+PROMPT=$original_left
+RPROMPT=$original_right
+verify_originals() {
+    [[ $PROMPT == "$original_left" && $RPROMPT == "$original_right" ]] && print -r -- originals-ok
+}
+reset_test_prompt() { zle reset-prompt; }
+zle -N reset_test_prompt
+bindkey '^Xr' reset_test_prompt
+"#,
+        )
+        .unwrap();
+        let driver = r#"
+            zmodload zsh/zpty || exit 1
+            zmodload zsh/datetime || exit 1
+            zpty -b shell "${(q)1}" -li || exit 1
+            read_until() {
+                local chunk result= deadline=$(( EPOCHREALTIME + 5 ))
+                while [[ $result != *"$1"* ]]; do
+                    if (( EPOCHREALTIME >= deadline )); then
+                        print -ru2 -- "missing ${(V)1}: ${(V)result}"
+                        exit 1
+                    fi
+                    if zpty -r shell chunk; then
+                        result+=$chunk
+                    else
+                        sleep .01
+                    fi
+                done
+                print -rn -- "$result"
+            }
+            ready=$'\e[?2004h'
+            read_until "$ready"
+            zpty -w shell 'unsetopt prompt_percent; false' || exit 1
+            read_until "$ready"
+            zpty -w shell verify_originals || exit 1
+            read_until "$ready"
+            zpty -wn shell $'ab\x01\x18r' || exit 1
+            read_until 'right%?'
+            zpty -w shell $'\x15print -z draft' || exit 1
+            read_until "$ready"
+            zpty -w shell $'\x15setopt prompt_percent' || exit 1
+            read_until "$ready"
+            zpty -w shell 'exit' || exit 1
+            read_until $'\e[?2004l'
+        "#;
+        let run = |hooked| {
+            let mut command = std::process::Command::new(&program);
+            command
+                .args(["-fc", driver, "zsh"])
+                .arg(&program)
+                .env("HOME", &home)
+                .env("TERM", "xterm")
+                .env("COLUMNS", "48")
+                .env("LINES", "24")
+                .env_remove("TERMINFO")
+                .env_remove("TERMINFO_DIRS")
+                .env_remove("ZDOTDIR")
+                .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED");
+            if hooked {
+                command.envs(installed.command().env.iter().cloned());
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let native = run(false);
+        let hooked = run(true);
+        let strip_hook_markers = |stream: &str| {
+            let mut output = String::new();
+            let mut rest = stream;
+            while let Some((text, osc)) = rest.split_once("\x1b]") {
+                output.push_str(text);
+                let (marker, tail) = osc.split_once('\x07').unwrap();
+                assert!(marker.starts_with("7;") || marker.starts_with("133;"));
+                rest = tail;
+            }
+            output.push_str(rest);
+            output
+        };
+        assert_eq!(strip_hook_markers(&hooked), native);
+        assert!(native.contains("\r\noriginals-ok\r\n"), "{native:?}");
+        assert!(hooked.contains("left%? value> "), "{hooked:?}");
+        assert!(hooked.contains("left%? value> ab"), "{hooked:?}");
+        let token = installed.prompt_token().unwrap();
+        let b = format!("\x1b]133;B;term41={token}\x07");
+        let c = format!("\x1b]133;C;term41={token}\x07");
+        assert_eq!(hooked.matches(&c).count(), 4, "{hooked:?}");
+        assert!(
+            hooked.contains(&format!("{c}\x1b]133;D;1\x07")),
+            "{hooked:?}"
+        );
+        let ready = "\x1b[?2004h";
+        let prompts: Vec<_> = hooked.split(ready).collect();
+        assert_eq!(prompts.len(), 6, "{hooked:?}");
+        for (index, prompt) in prompts[..5].iter().enumerate() {
+            let serial = index + 1;
+            let a = format!("\x1b]133;A;term41={token};zsh={serial}\x07");
+            let percent = matches!(serial, 1 | 5);
+            assert_eq!(prompt.matches(&a).count(), if percent { 2 } else { 1 });
+            assert_eq!(prompt.matches(&b).count(), usize::from(serial != 4));
+            assert_eq!(prompt.contains("\x1b]133;R;start;"), percent);
+            if matches!(serial, 2 | 3) {
+                assert!(prompt.ends_with(&b), "{prompt:?}");
+            }
+            if serial == 4 {
+                assert!(prompt.contains("left%? value> draft"), "{prompt:?}");
+            }
         }
     }
 
