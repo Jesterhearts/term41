@@ -138,6 +138,22 @@ impl PathCompletionCycle {
     }
 }
 
+pub(super) fn background_path_completion_pending(
+    editor: &CommandEditor,
+    settings: &EditorSettings,
+) -> bool {
+    let crate::PathCompletionSource::Background(result) = &settings.path_completion else {
+        return false;
+    };
+    editor
+        .path_completion_request(settings)
+        .is_some_and(|request| {
+            result
+                .as_ref()
+                .is_none_or(|result| result.request != request)
+        })
+}
+
 pub(super) fn path_completion_offer(
     editor: &CommandEditor,
     settings: &EditorSettings,

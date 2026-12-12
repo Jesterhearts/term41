@@ -176,6 +176,8 @@ pub enum EditorInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditOutcome {
     Ignored,
+    CompletionPending,
+    NoCompletion,
     Updated,
     /// The shell input buffer as it was submitted.
     Submitted(String),

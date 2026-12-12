@@ -1353,9 +1353,88 @@ fn tab_does_not_accept_an_offer_that_has_not_been_displayed() {
     };
     assert_eq!(
         apply_input(&mut editor, EditorInput::Complete, &updated),
-        EditOutcome::Ignored
+        EditOutcome::NoCompletion
     );
     assert_eq!(editor.view(&updated).text, "cat s");
+}
+
+#[test]
+fn tab_distinguishes_pending_paths_from_completed_scans_without_matches() {
+    let root = unique_test_dir("pending-tab");
+    fs::create_dir_all(&root).unwrap();
+    let mut settings = EditorSettings {
+        path_completion: PathCompletionSource::Background(None),
+        ..path_settings(root.clone())
+    };
+    let mut editor = CommandEditor::new();
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Complete, &settings),
+        EditOutcome::NoCompletion
+    );
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("cat ./old".into()),
+        &settings,
+    );
+    let old_result = editor.path_completion_request(&settings).unwrap().scan();
+    apply_input(&mut editor, EditorInput::Insert("er".into()), &settings);
+    for result in [None, Some(old_result.into())] {
+        settings.path_completion = PathCompletionSource::Background(result);
+        assert!(editor.displayed_view(&settings).completion.is_none());
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::Complete, &settings),
+            EditOutcome::CompletionPending
+        );
+    }
+    let request = editor.path_completion_request(&settings).unwrap();
+    let empty = request.clone().scan();
+    assert!(empty.is_empty());
+    settings.path_completion = PathCompletionSource::Background(Some(empty.into()));
+    assert!(editor.displayed_view(&settings).completion.is_none());
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Complete, &settings),
+        EditOutcome::NoCompletion
+    );
+    assert_eq!(editor.view(&settings).text, "cat ./older");
+
+    fs::write(root.join("older-file"), []).unwrap();
+    settings.path_completion = PathCompletionSource::Background(Some(request.scan().into()));
+    assert_eq!(
+        editor.displayed_view(&settings).completion.as_deref(),
+        Some("-file")
+    );
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Complete, &settings),
+        EditOutcome::Updated
+    );
+    assert_eq!(editor.view(&settings).text, "cat ./older-file");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn vim_tab_ignores_normal_mode_and_completes_only_in_insert_mode() {
+    let settings = settings(&["shellword"]);
+    let mut editor = CommandEditor::new();
+    apply_input(&mut editor, EditorInput::Insert("shellw".into()), &settings);
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Vim(VimKey::Tab), &settings),
+        EditOutcome::Ignored
+    );
+    assert_eq!(editor.view(&settings).text, "shellw");
+    apply_input(
+        &mut editor,
+        EditorInput::Vim(VimKey::Text("a".into())),
+        &settings,
+    );
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Vim(VimKey::Tab), &settings),
+        EditOutcome::Updated
+    );
+    assert_eq!(editor.view(&settings).text, "shellword");
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Vim(VimKey::Tab), &settings),
+        EditOutcome::NoCompletion
+    );
 }
 
 #[test]
@@ -1923,7 +2002,7 @@ fn completion_ignores_cursor_inside_command_word() {
     assert_eq!(editor.view(&settings).completion, None);
     assert_eq!(
         apply_input(&mut editor, EditorInput::Complete, &settings),
-        EditOutcome::Ignored
+        EditOutcome::NoCompletion
     );
     assert_eq!(
         apply_input(&mut editor, EditorInput::MoveRight, &settings),
@@ -2287,7 +2366,7 @@ fn completion_ignores_cursor_before_escaped_whitespace() {
     assert_eq!(editor.view(&settings).completion, None);
     assert_eq!(
         apply_input(&mut editor, EditorInput::Complete, &settings),
-        EditOutcome::Ignored
+        EditOutcome::NoCompletion
     );
     assert_eq!(
         apply_input(&mut editor, EditorInput::MoveRight, &settings),

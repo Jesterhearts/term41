@@ -832,7 +832,8 @@ fn handle_command_editor_input(
                     (true, view, None)
                 }
             }
-            EditOutcome::Updated => {
+            EditOutcome::NoCompletion => (false, None, None),
+            EditOutcome::Updated | EditOutcome::CompletionPending => {
                 let view =
                     command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
                 (true, view, None)
@@ -2954,6 +2955,99 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn tab_hands_the_unchanged_draft_and_cursor_to_the_shell_after_a_path_miss() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+        use crate::app::AppEvent;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let timeout = Duration::from_secs(5);
+        let (mut host, events) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("keyboard-test"));
+        term.process(
+            format!(
+                "\x1b[?2004h\x1b]133;A\x07$ \
+                 \x1b]133;P;term41=keyboard-test;file://{}\x07\
+                 \x1b]133;B;term41=keyboard-test\x07",
+                cwd.path().display()
+            )
+            .as_bytes(),
+        );
+        assert!(term.shell_prompt_directory().is_some());
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.render.input_state.lock().command_editor_config.enabled = true;
+        let press = |host: &mut WindowHost, named, code| {
+            handle_key_press(
+                host,
+                Key::Named(named),
+                KeyLocation::Standard,
+                PhysicalKey::Code(code),
+                false,
+                Key::Named(named),
+                (named == NamedKey::Tab).then(|| "\t".into()),
+            );
+        };
+        let draft = "cat ./no-match later";
+        handle_ime_commit(&mut host, draft);
+        for _ in 0.." later".len() {
+            press(&mut host, NamedKey::ArrowLeft, KeyCode::ArrowLeft);
+        }
+        press(&mut host, NamedKey::Tab, KeyCode::Tab);
+        assert!(super::super::shell_editing_active(
+            &host.input.endpoints[&tab]
+        ));
+        let deadline = Instant::now() + timeout;
+        loop {
+            let event = events
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if let AppEvent::Window(_, message @ WindowMessage::PathCompletionLoaded { .. }) = event
+            {
+                host.handle_message(message).unwrap();
+                if matches!(host.command.path_completions.source(tab), commands41::PathCompletionSource::Background(Some(result)) if result.is_empty())
+                {
+                    break;
+                }
+            }
+        }
+        press(&mut host, NamedKey::Tab, KeyCode::Tab);
+        assert!(!super::super::shell_editing_active(
+            &host.input.endpoints[&tab]
+        ));
+        assert!(
+            !host
+                .render
+                .input_state
+                .lock()
+                .command_editor_views
+                .contains_key(&tab)
+        );
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        let expected = format!(
+            "\x1b[200~{draft}\x1b[201~{}\t|",
+            "\x1b[D".repeat(" later".len())
+        );
+        assert_eq!(
+            read_pty_until(&mut reader, b"|", timeout),
+            expected.as_bytes()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn vim_escape_keeps_normal_mode_when_the_shell_cursor_cannot_move_portably() {
         use commands41::CommandEditorCursorStyle;
 
@@ -2991,6 +3085,7 @@ mod tests {
         press(&mut host, Key::Character("i".into()), KeyCode::KeyI);
         handle_ime_commit(&mut host, "caf\u{e9}");
         press(&mut host, Key::Named(NamedKey::Escape), KeyCode::Escape);
+        press(&mut host, Key::Named(NamedKey::Tab), KeyCode::Tab);
         press(&mut host, Key::Character("x".into()), KeyCode::KeyX);
         {
             let state = host.render.input_state.lock();

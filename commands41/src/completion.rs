@@ -147,7 +147,11 @@ pub(crate) fn complete_current_prefix(
     }
 
     let Some(offer) = take_completion_offer(editor, settings) else {
-        return EditOutcome::Ignored;
+        return if path::background_path_completion_pending(editor, settings) {
+            EditOutcome::CompletionPending
+        } else {
+            EditOutcome::NoCompletion
+        };
     };
     let offer = match offer {
         CompletionOffer::Path(mut cycle) => {
