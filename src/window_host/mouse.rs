@@ -35,6 +35,7 @@ use winit::window::Window;
 
 use super::InputEndpoint;
 use super::InputRuntime;
+use super::InputState;
 use super::KeyboardRuntime;
 use super::LocalPasteDestination;
 use super::ModalInput;
@@ -129,29 +130,25 @@ pub(crate) fn handle_cursor_moved(
         );
     }
 
-    let hovered_menu_item =
-        tab_menu_item_at(&host.render, &host.metrics, x, y).map(|(_, _, idx)| idx);
-    {
+    let menu_hit = {
         let mut state = host.render.input_state.lock();
+        let hit = popup_hit_at(&state, &host.metrics, (x, y));
         if let Some(menu) = state.tab_context_menu.as_mut() {
-            menu.hovered_item = hovered_menu_item;
+            menu.hovered_item = match hit {
+                Some(PopupHit::Tab(_, _, idx)) => Some(idx),
+                _ => None,
+            };
         }
-        let hovered_popup_item = popup_item_at(
-            state.gutter_popup.as_ref(),
-            x,
-            y,
-            state.cell_width,
-            state.cell_height,
-            state.gutter_width,
-            host.metrics.window_size.0,
-            host.metrics.window_size.1,
-        );
         if let Some(popup) = state.gutter_popup.as_mut() {
-            popup.hovered_item = hovered_popup_item;
+            popup.hovered_item = match hit {
+                Some(PopupHit::Gutter(idx)) => Some(idx),
+                _ => None,
+            };
         }
-    }
+        hit
+    };
 
-    if hovered_menu_item.is_some() {
+    if menu_hit.is_some() {
         host.mouse.last_motion_position = None;
         notify_interaction_changed(
             &host.input,
@@ -751,15 +748,15 @@ fn handle_tab_bar_mouse_input(
                 );
                 w.show_window_menu(pos);
             }
-        } else {
+        } else if let Some((_, tab_id, _)) = tab_at_mouse(&host.mouse, &host.render, &host.metrics)
+        {
+            close_gutter_popup(&host.render, &mut host.input);
             update_tab_context_menu(
                 &host.render,
-                tab_at_mouse(&host.mouse, &host.render, &host.metrics).map(|(_, tab_id, _)| {
-                    TabContextMenu {
-                        tab_id,
-                        x: host.mouse.pos.0 as f32,
-                        hovered_item: None,
-                    }
+                Some(TabContextMenu {
+                    tab_id,
+                    x: host.mouse.pos.0 as f32,
+                    hovered_item: None,
                 }),
             );
         }
@@ -779,64 +776,64 @@ fn handle_popup_mouse_input(
     pressed: bool,
     button: MouseButton,
 ) -> MouseHandling {
-    if pressed && host.render.input_state.lock().tab_context_menu.is_some() {
-        let item = tab_menu_item_at(
-            &host.render,
-            &host.metrics,
-            host.mouse.pos.0,
-            host.mouse.pos.1,
-        );
-        if button != MouseButton::Left && item.is_some() {
-            return MouseHandling::Handled;
+    if !pressed {
+        return MouseHandling::Unhandled;
+    }
+    let left_press = button == MouseButton::Left;
+    let hit = popup_hit_at(
+        &host.render.input_state.lock(),
+        &host.metrics,
+        host.mouse.pos,
+    );
+    if let Some(hit) = hit {
+        if left_press {
+            match hit {
+                PopupHit::Tab(action, tab_id, _) => {
+                    update_tab_context_menu(&host.render, None);
+                    execute_tab_menu_action(host, action, tab_id);
+                    notify_interaction_changed(
+                        &host.input,
+                        &mut host.render,
+                        &host.startup,
+                        host.window.as_ref(),
+                    );
+                }
+                PopupHit::Gutter(item) => execute_popup_action(host, item),
+            }
         }
-        if let Some((action, tab_id, _)) = item {
-            execute_tab_menu_action(host, action, tab_id);
-        }
-        update_tab_context_menu(&host.render, None);
+        return MouseHandling::Handled;
+    }
+
+    let (tab_open, gutter_open) = {
+        let mut state = host.render.input_state.lock();
+        (
+            state.tab_context_menu.take().is_some(),
+            state.gutter_popup.is_some(),
+        )
+    };
+    if left_press && gutter_open {
+        close_gutter_popup(&host.render, &mut host.input);
+    }
+    let in_gutter = left_press && is_in_gutter(&host.mouse, &host.render);
+    let opened = if in_gutter {
+        let (_, screen_row) = cell_at(host, host.mouse.pos.0, host.mouse.pos.1);
+        open_gutter_popup(host, screen_row)
+    } else {
+        false
+    };
+    if tab_open || (left_press && gutter_open) || opened {
         notify_interaction_changed(
             &host.input,
             &mut host.render,
             &host.startup,
             host.window.as_ref(),
         );
-        if button == MouseButton::Left {
-            return MouseHandling::Handled;
-        }
     }
-
-    if pressed && host.render.input_state.lock().gutter_popup.is_some() {
-        if let Some(item) = gutter_popup_item_at(
-            &host.render,
-            &host.metrics,
-            host.mouse.pos.0,
-            host.mouse.pos.1,
-        ) {
-            if button == MouseButton::Left {
-                execute_popup_action(host, item);
-            }
-            return MouseHandling::Handled;
-        }
-        if button != MouseButton::Left {
-            return MouseHandling::Unhandled;
-        }
-        close_gutter_popup(&host.render, &mut host.input);
-        if !is_in_gutter(&host.mouse, &host.render) {
-            notify_interaction_changed(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            );
-            return MouseHandling::Handled;
-        }
+    if in_gutter || (left_press && (tab_open || gutter_open)) {
+        MouseHandling::Handled
+    } else {
+        MouseHandling::Unhandled
     }
-
-    if pressed && button == MouseButton::Left && is_in_gutter(&host.mouse, &host.render) {
-        let (_, screen_row) = cell_at(host, host.mouse.pos.0, host.mouse.pos.1);
-        open_gutter_popup(host, screen_row);
-        return MouseHandling::Handled;
-    }
-    MouseHandling::Unhandled
 }
 
 fn handle_search_mouse_input(
@@ -1341,11 +1338,10 @@ pub(crate) fn handle_mouse_wheel(
     if owner.is_some()
         || is_in_tab_bar(&host.mouse, &host.render)
         || search_bar_tab_at_pointer(host).is_some()
-        || tab_menu_item_at(
-            &host.render,
+        || popup_hit_at(
+            &host.render.input_state.lock(),
             &host.metrics,
-            host.mouse.pos.0,
-            host.mouse.pos.1,
+            host.mouse.pos,
         )
         .is_some()
     {
@@ -1502,15 +1498,15 @@ pub(crate) fn close_gutter_popup(
     }
 }
 
-pub(crate) fn open_gutter_popup(
+fn open_gutter_popup(
     host: &mut WindowHost,
     screen_row: u32,
-) {
+) -> bool {
     let Some(tab_id) = host.input.active_tab else {
-        return;
+        return false;
     };
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
-        return;
+        return false;
     };
     let mut guard = target.terminal.lock();
     let terminal = &mut *guard;
@@ -1520,7 +1516,7 @@ pub(crate) fn open_gutter_popup(
         screen_row,
         &terminal.metadata.command_metas,
     ) else {
-        return;
+        return false;
     };
     terminal.select_command_for_prompt(block.prompt);
     let duration_text = block.duration.map(format_duration);
@@ -1537,12 +1533,7 @@ pub(crate) fn open_gutter_popup(
             hovered_item: None,
         }),
     );
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    true
 }
 
 fn popup_rerun_command_for_tab(
@@ -2062,43 +2053,19 @@ fn update_resize_cursor(host: &WindowHost) {
     }
 }
 
-pub(crate) fn tab_menu_item_at(
-    render: &RenderRuntime,
+enum PopupHit {
+    Tab(TabMenuAction, TabId, usize),
+    Gutter(usize),
+}
+
+fn popup_hit_at(
+    state: &InputState,
     metrics: &WindowMetrics,
-    mx: f64,
-    my: f64,
-) -> Option<(TabMenuAction, TabId, usize)> {
-    let state = render.input_state.lock();
-    let menu = state.tab_context_menu.as_ref()?;
-    let pw = state.cell_width as f32 * TAB_MENU_WIDTH_CELLS;
-    let ph = TAB_MENU_ITEMS.len() as f32 * state.cell_height as f32;
-    let px = menu.x.min(metrics.window_size.0 as f32 - pw).max(0.0);
-    let py = renderer41::layout::tab_bar_height(state.cell_height) as f32;
-    let fx = mx as f32;
-    let fy = my as f32;
-    if fx < px || fx >= px + pw || fy < py || fy >= py + ph {
-        return None;
+    (x, y): (f64, f64),
+) -> Option<PopupHit> {
+    if let Some(menu) = &state.tab_context_menu {
+        return tab_menu_item_at(state, metrics, menu, x, y);
     }
-    let idx = ((fy - py) / state.cell_height as f32) as usize;
-    let action = TAB_MENU_ITEMS.get(idx)?.action;
-    Some((action, menu.tab_id, idx))
-}
-
-pub(crate) fn is_in_gutter(
-    mouse: &MouseRuntime,
-    render: &RenderRuntime,
-) -> bool {
-    let (_, _, gutter_w, _) = layout_snapshot(render);
-    gutter_w > 0 && (mouse.pos.0.max(0.0) as u32) < gutter_w
-}
-
-pub(crate) fn gutter_popup_item_at(
-    render: &RenderRuntime,
-    metrics: &WindowMetrics,
-    x: f64,
-    y: f64,
-) -> Option<usize> {
-    let state = render.input_state.lock();
     if state.gutter_width == 0 {
         return None;
     }
@@ -2112,6 +2079,36 @@ pub(crate) fn gutter_popup_item_at(
         metrics.window_size.0,
         metrics.window_size.1,
     )
+    .map(PopupHit::Gutter)
+}
+
+fn tab_menu_item_at(
+    state: &InputState,
+    metrics: &WindowMetrics,
+    menu: &TabContextMenu,
+    mx: f64,
+    my: f64,
+) -> Option<PopupHit> {
+    let pw = state.cell_width as f32 * TAB_MENU_WIDTH_CELLS;
+    let ph = TAB_MENU_ITEMS.len() as f32 * state.cell_height as f32;
+    let px = menu.x.min(metrics.window_size.0 as f32 - pw).max(0.0);
+    let py = renderer41::layout::tab_bar_height(state.cell_height) as f32;
+    let fx = mx as f32;
+    let fy = my as f32;
+    if fx < px || fx >= px + pw || fy < py || fy >= py + ph {
+        return None;
+    }
+    let idx = ((fy - py) / state.cell_height as f32) as usize;
+    let action = TAB_MENU_ITEMS.get(idx)?.action;
+    Some(PopupHit::Tab(action, menu.tab_id, idx))
+}
+
+pub(crate) fn is_in_gutter(
+    mouse: &MouseRuntime,
+    render: &RenderRuntime,
+) -> bool {
+    let (_, _, gutter_w, _) = layout_snapshot(render);
+    gutter_w > 0 && (mouse.pos.0.max(0.0) as u32) < gutter_w
 }
 
 #[cfg(test)]

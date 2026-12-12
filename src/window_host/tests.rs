@@ -1116,6 +1116,81 @@ fn tab_menu_presses_do_not_reach_the_terminal_below_it() {
 
 #[cfg(unix)]
 #[test]
+fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
+    use crate::app::AppEvent;
+
+    let (mut host, actions) = headless_host();
+    let tab = TabId(1);
+    let mut term = TestTerm::new(10, 4, 100, 16, 8);
+    term.clipboard = clip41::Clipboard::in_memory();
+    term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07ab\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+    term.process(b"\x1b]133;A\x07$ next");
+    term.set_viewport_offset(u32::MAX);
+    let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+    host.input.endpoints.insert(tab, endpoint);
+    host.input.active_tab = Some(tab);
+    {
+        let mut state = host.render.input_state.lock();
+        state.tab_order = vec![tab];
+        state.tab_count = 1;
+        state.cell_width = 8;
+        state.cell_height = 16;
+        state.gutter_width = 12;
+    }
+    let click = |host: &mut WindowHost, x, y, button| {
+        handle_cursor_moved(host, x, y, false);
+        handle_mouse_input(host, true, button, false);
+        handle_mouse_input(host, false, button, false);
+    };
+
+    click(&mut host, 16.0, 12.0, MouseButton::Right);
+    assert!(host.render.input_state.lock().tab_context_menu.is_some());
+    click(&mut host, 8.0, 29.0, MouseButton::Left);
+    handle_cursor_moved(&mut host, 32.0, 74.0, false);
+    {
+        let state = host.render.input_state.lock();
+        assert!(state.tab_context_menu.is_none());
+        assert_eq!(state.gutter_popup.as_ref().unwrap().hovered_item, Some(1));
+    }
+    click(&mut host, 32.0, 74.0, MouseButton::Left);
+    let terminal = host.input.endpoints[&tab].terminal.clone();
+    assert_eq!(
+        terminal
+            .lock()
+            .clipboard
+            .get(ClipboardKind::Clipboard)
+            .as_deref(),
+        Some("ab")
+    );
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(AppEvent::Tab(id, TabMessage::SelectionCopied { .. })) if id == tab
+    ));
+
+    click(&mut host, 8.0, 29.0, MouseButton::Left);
+    assert!(host.render.input_state.lock().gutter_popup.is_some());
+    assert!(terminal.lock().selection().is_some());
+    click(&mut host, 16.0, 12.0, MouseButton::Right);
+    assert!(terminal.lock().selection().is_none());
+    handle_cursor_moved(&mut host, 32.0, 74.0, false);
+    {
+        let state = host.render.input_state.lock();
+        assert!(state.gutter_popup.is_none());
+        assert_eq!(
+            state.tab_context_menu.as_ref().unwrap().hovered_item,
+            Some(3)
+        );
+    }
+    click(&mut host, 32.0, 74.0, MouseButton::Left);
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(AppEvent::Window(_, WindowMessage::MoveTab(id, TabDestination::NewWindow(None))))
+            if id == tab
+    ));
+}
+
+#[cfg(unix)]
+#[test]
 fn terminal_mouse_protocol_ignores_chrome_and_unmatched_releases() {
     use std::time::Duration;
 
