@@ -770,7 +770,7 @@ impl StartupPresenter {
                 tab_bar_h,
             );
         }
-        overlays::OverlayPainter {
+        let dialog_anchor = overlays::OverlayPainter {
             font_system: &mut self.font_system,
             glyph_cache: &mut self.glyph_cache,
             buffer: buffer.as_mut(),
@@ -803,8 +803,10 @@ impl StartupPresenter {
             modal.acknowledge_if_readable(consent_geometry, Instant::now());
         }
 
-        if let Some(area) =
+        let ime_anchor = dialog_anchor.unwrap_or_else(|| {
             renderer41::overlay::ime_anchor(&frame.snap, &layout, overlays.preedit.as_ref())
+        });
+        if let Some(area) = ime_anchor
             && self.ime_cursor_area != Some(area)
         {
             let (x, y, cell_w, cell_h) = area;
@@ -2427,7 +2429,7 @@ mod tests {
             &renderer41::PreeditState {
                 text: "abc".into(),
                 cursor: None,
-                in_find: false,
+                field: renderer41::PreeditField::Terminal,
             },
             &layout,
         );
@@ -2990,7 +2992,7 @@ mod tests {
         let preedit = renderer41::PreeditState {
             text: "あ".into(),
             cursor: Some((0, 0)),
-            in_find: true,
+            field: renderer41::PreeditField::Find,
         };
         overlays::OverlayPainter {
             font_system: &mut fonts,
@@ -3147,7 +3149,7 @@ mod tests {
                 &renderer41::PreeditState {
                     text: "abc".into(),
                     cursor: None,
-                    in_find: false,
+                    field: renderer41::PreeditField::Terminal,
                 },
                 &layout,
             );

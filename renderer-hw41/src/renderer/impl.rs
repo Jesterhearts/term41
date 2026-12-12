@@ -1065,7 +1065,7 @@ impl Renderer {
             0..=i32::MAX,
         );
         self.under_text_images_visible = !under_text_image_geometry.batches.is_empty();
-        let geometry = frame::build_render_geometry(
+        let (geometry, ime_anchor) = frame::build_render_geometry(
             self,
             font_system,
             snap,
@@ -1116,7 +1116,7 @@ impl Renderer {
         }
         self.image_atlas.end_frame();
         self.glyph_atlas.end_frame();
-        renderer41::overlay::ime_anchor(snap, &layout, preedit)
+        ime_anchor
     }
 
     /// Clear all cached glyphs so they are re-rasterized at the current

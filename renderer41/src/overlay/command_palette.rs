@@ -1,8 +1,10 @@
-use unicode_segmentation::UnicodeSegmentation;
-
 use super::Label;
 use super::Overlay;
+use super::QueryLine;
+use super::text_columns;
 use crate::CommandPaletteView;
+use crate::PreeditField;
+use crate::PreeditState;
 use crate::card::CardStyle;
 use crate::layout::FrameLayout;
 
@@ -15,12 +17,6 @@ struct PaletteLayout {
     visible_rows: usize,
     header_padding: usize,
     footer_padding: usize,
-}
-
-fn display_width(text: &str) -> usize {
-    text.graphemes(true)
-        .map(crate::text::chrome_grapheme_width)
-        .sum()
 }
 
 pub fn command_palette_row_at(
@@ -62,10 +58,10 @@ fn palette_layout(
     let max_label_cells = palette_view
         .labels
         .iter()
-        .map(|label| display_width(label))
+        .map(|label| text_columns(label))
         .max()
         .unwrap_or(0);
-    let width_cells = (max_label_cells.max(display_width(&palette_view.query)) + 2)
+    let width_cells = (max_label_cells.max(text_columns(&palette_view.query)) + 2)
         .clamp(28, 64)
         .min(surface_cols);
     let width = width_cells as f32 * cell_w;
@@ -107,6 +103,7 @@ pub fn command_palette(
     layout: &FrameLayout,
     style: &CardStyle,
     surface: (f32, f32),
+    preedit: Option<&PreeditState>,
 ) -> Overlay {
     let mut overlay = Overlay::default();
     let Some(PaletteLayout {
@@ -148,30 +145,28 @@ pub fn command_palette(
         style.control,
     );
 
-    let query_text = if palette_view.show_cursor {
-        query_suffix(&palette_view.query, text_cells)
-    } else {
-        &palette_view.query
-    };
-    let query = crate::text::chrome_cells(query_text, text_cells);
-    let query_cells = query.len();
-    overlay.labels.push(Label {
-        cells: query,
-        x: text_x,
-        y: query_y,
-        color: text_fg,
-        round_y_up: false,
-    });
-    if palette_view.show_cursor && text_cells > 0 {
-        overlay.rect(
-            (
-                (text_x + query_cells as f32 * layout.cell_w).min(panel_x + panel_w - 1.0),
-                query_y + 2.0,
-                1.0,
-                (layout.cell_h - 4.0).max(1.0),
-            ),
+    if palette_view.show_cursor {
+        QueryLine {
+            x: text_x,
+            y: query_y,
+            right: panel_x + panel_w,
+            cols: text_cells,
+        }
+        .paint(
+            &mut overlay,
+            &palette_view.query,
+            preedit.filter(|state| state.field == PreeditField::CommandPalette),
+            layout,
             text_fg,
         );
+    } else {
+        overlay.labels.push(Label {
+            cells: crate::text::chrome_cells(&palette_view.query, text_cells),
+            x: text_x,
+            y: query_y,
+            color: text_fg,
+            round_y_up: false,
+        });
     }
 
     for (visible_idx, (item_idx, label)) in palette_view
@@ -202,23 +197,6 @@ pub fn command_palette(
     overlay
 }
 
-fn query_suffix(
-    query: &str,
-    capacity: usize,
-) -> &str {
-    let mut remaining = capacity;
-    let mut start = query.len();
-    for (index, grapheme) in query.grapheme_indices(true).rev() {
-        let width = crate::text::chrome_grapheme_width(grapheme);
-        let Some(rest) = remaining.checked_sub(width) else {
-            break;
-        };
-        remaining = rest;
-        start = index;
-    }
-    &query[start..]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,7 +213,7 @@ mod tests {
                 selected: 0,
                 show_cursor: true,
             };
-            let overlay = command_palette(&view, &layout, &style, (900.0, 320.0));
+            let overlay = command_palette(&view, &layout, &style, (900.0, 320.0), None);
             assert!(overlay.labels[0].cells.concat().ends_with(ending));
         }
     }
@@ -251,7 +229,7 @@ mod tests {
             selected: 0,
             show_cursor: true,
         };
-        let overlay = command_palette(&view, &layout, &style, (7.0 * layout.cell_w, 320.0));
+        let overlay = command_palette(&view, &layout, &style, (7.0 * layout.cell_w, 320.0), None);
         let query = &overlay.labels[0];
         assert_eq!(query.cells.len(), 2);
         let caret_x = query.x + 2.0 * layout.cell_w;

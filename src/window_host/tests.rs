@@ -320,6 +320,99 @@ fn ime_composition_does_not_move_from_a_dismissed_palette_to_the_child() {
 
 #[cfg(unix)]
 #[test]
+fn ime_commits_only_to_the_active_modal_query() {
+    use std::time::Duration;
+
+    use renderer41::PreeditField;
+    use winit::event::Ime;
+    use winit::event::WindowEvent;
+
+    let (mut host, _) = headless_host();
+    let tab = TabId(1);
+    let mut term = TestTerm::new_80x24();
+    term.update_search(view::SearchAction::Open);
+    let (endpoint, _pty, mut reader) =
+        test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+    let timeout = Duration::from_secs(5);
+    assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+    host.input.endpoints.insert(tab, endpoint);
+    host.input.active_tab = Some(tab);
+    host.render.input_state.lock().history_deletion = Some(history_deletion_view(Vec::new()));
+
+    let preedit = || WindowEvent::Ime(Ime::Preedit("界".into(), Some((3, 3))));
+    let commit = || WindowEvent::Ime(Ime::Commit("界".into()));
+    open_command_palette(&mut host);
+    host.handle_window_event(preedit(), false);
+    {
+        let state = host.render.input_state.lock();
+        let overlays = state.overlays();
+        assert_eq!(
+            overlays.preedit.unwrap().field,
+            PreeditField::CommandPalette
+        );
+        assert!(overlays.command_palette.unwrap().query.is_empty());
+        assert!(overlays.history_deletion.is_none());
+    }
+    host.handle_window_event(commit(), false);
+    assert_eq!(
+        host.render
+            .input_state
+            .lock()
+            .command_palette
+            .as_ref()
+            .unwrap()
+            .query,
+        "界"
+    );
+    close_command_palette(&host.input, &mut host.render, &host.startup, None);
+
+    host.handle_window_event(preedit(), false);
+    {
+        let overlays = host.render.input_state.lock().overlays();
+        assert_eq!(overlays.preedit.unwrap().field, PreeditField::HistoryFilter);
+        assert!(overlays.history_deletion.unwrap().query.is_empty());
+    }
+    host.render.input_state.lock().history_confirmation = Some(
+        renderer41::HistoryConfirmationModal::new("Review".into(), "Confirm".into()),
+    );
+    assert!(host.render.input_state.lock().overlays().preedit.is_none());
+    host.handle_window_event(commit(), false);
+    host.render.input_state.lock().history_confirmation = None;
+    assert!(
+        host.render
+            .input_state
+            .lock()
+            .history_deletion
+            .as_ref()
+            .unwrap()
+            .query
+            .is_empty()
+    );
+    host.handle_window_event(preedit(), false);
+    host.handle_window_event(commit(), false);
+    let overlays = host.render.input_state.lock().overlays();
+    assert!(overlays.preedit.is_none());
+    assert_eq!(overlays.history_deletion.unwrap().query, "界");
+    assert!(
+        host.input.endpoints[&tab]
+            .terminal
+            .lock()
+            .search
+            .query
+            .is_empty()
+    );
+    host.input
+        .endpoints
+        .get_mut(&tab)
+        .unwrap()
+        .writer
+        .write(b"|")
+        .unwrap();
+    assert_eq!(read_pty_until(&mut reader, b"|", timeout), b"|");
+}
+
+#[cfg(unix)]
+#[test]
 fn find_ime_preedit_is_not_committed_until_the_ime_sends_a_commit() {
     use std::time::Duration;
 
@@ -342,7 +435,7 @@ fn find_ime_preedit_is_not_committed_until_the_ime_sends_a_commit() {
         false,
     );
     let preedit = host.render.input_state.lock().overlays().preedit.unwrap();
-    assert!(preedit.in_find);
+    assert_eq!(preedit.field, renderer41::PreeditField::Find);
     assert_eq!(preedit.text, "界");
     assert_eq!(preedit.cursor, Some((3, 3)));
     assert!(

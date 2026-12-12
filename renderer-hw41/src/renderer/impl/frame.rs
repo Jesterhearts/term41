@@ -18,6 +18,7 @@ use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::blink_phase_off;
 use renderer41::frame_state::next_text_blink_deadline;
+use renderer41::overlay::ImeAnchor;
 use renderer41::paint::cell_background_spans;
 use renderer41::text::terminal_glyph_y;
 use smol_str::SmolStr;
@@ -342,7 +343,7 @@ pub(super) fn build_render_geometry(
     layout: &FrameLayout,
     suspend_terminal_area: bool,
     blink_sampled_at: Instant,
-) -> RenderGeometry {
+) -> (RenderGeometry, Option<ImeAnchor>) {
     if !suspend_terminal_area {
         renderer.terminal_layer.surface_clear_color = surface_clear_color(snap, renderer.bg_alpha);
     }
@@ -590,43 +591,29 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    if let Some(command_palette) = command_palette
-        && history_confirmation.is_none()
-    {
+    let ime_anchor = if let Some(dialog) = renderer41::overlay::dialog_query_overlay(
+        &chrome_layout,
+        &card_style,
+        surface_size,
+        permission_modal.is_some() || history_confirmation.is_some() || recording_popup.is_some(),
+        command_palette,
+        history_deletion,
+        preedit,
+    ) {
+        let anchor = dialog.ime_anchor;
         render_overlay(
             renderer,
             font_system,
-            renderer41::overlay::command_palette(
-                command_palette,
-                &chrome_layout,
-                &card_style,
-                surface_size,
-            ),
+            dialog,
             &chrome_layout,
             &mut geometry.dialog_bg_vertices,
             &mut geometry.dialog_bg_indices,
             &mut geometry.dialog_fg,
         );
-    }
-
-    if let Some(history_deletion) = history_deletion
-        && history_confirmation.is_none()
-    {
-        render_overlay(
-            renderer,
-            font_system,
-            renderer41::overlay::history_deletion(
-                history_deletion,
-                &chrome_layout,
-                &card_style,
-                surface_size,
-            ),
-            &chrome_layout,
-            &mut geometry.dialog_bg_vertices,
-            &mut geometry.dialog_bg_indices,
-            &mut geometry.dialog_fg,
-        );
-    }
+        anchor
+    } else {
+        renderer41::overlay::ime_anchor(snap, layout, preedit)
+    };
 
     if let Some(command_editor) = command_editor
         && !snap.search_active
@@ -690,7 +677,7 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    geometry
+    (geometry, ime_anchor)
 }
 
 #[allow(clippy::too_many_arguments)]

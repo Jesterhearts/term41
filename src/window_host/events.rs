@@ -9,6 +9,7 @@ use config41::keybindings::Action;
 use font41::FontSystem;
 #[cfg(feature = "hardware-accelerated")]
 use renderer_sw41::StartupPresenter;
+use renderer41::PreeditField;
 use winit::dpi::PhysicalSize;
 use winit::error::OsError;
 use winit::event::ElementState;
@@ -915,17 +916,16 @@ impl WindowHost {
                         self.keyboard.ime_owner = Some(recipient);
                     }
                     self.keyboard.ime_preedit_active = !text.is_empty();
-                    let preedit = (!text.is_empty()
-                        && matches!(recipient, ImeOwner::Tab(..))
-                        && self.keyboard.ime_owner == Some(recipient))
-                    .then_some(PreeditState {
-                        text,
-                        cursor,
-                        in_find: matches!(
-                            recipient,
-                            ImeOwner::Tab(_, super::LocalKeyOwner::Find(_))
-                        ),
-                    });
+                    let preedit = if !text.is_empty() && self.keyboard.ime_owner == Some(recipient)
+                    {
+                        preedit_field(recipient).map(|field| PreeditState {
+                            text,
+                            cursor,
+                            field,
+                        })
+                    } else {
+                        None
+                    };
                     update_preedit(self, preedit);
                     return;
                 }
@@ -946,6 +946,25 @@ impl WindowHost {
             _ => return,
         };
         send(&mut self.render, ev);
+    }
+}
+
+fn preedit_field(owner: ImeOwner) -> Option<PreeditField> {
+    use super::LocalKeyOwner;
+    use super::ModalInput;
+
+    match owner {
+        ImeOwner::Tab(_, LocalKeyOwner::Find(_)) => Some(PreeditField::Find),
+        ImeOwner::Tab(_, LocalKeyOwner::Modal(ModalInput::CommandPalette)) => {
+            Some(PreeditField::CommandPalette)
+        }
+        ImeOwner::Tab(_, LocalKeyOwner::Modal(ModalInput::HistoryDeletion)) => {
+            Some(PreeditField::HistoryFilter)
+        }
+        ImeOwner::Tab(_, LocalKeyOwner::Terminal(_) | LocalKeyOwner::Editor(_)) => {
+            Some(PreeditField::Terminal)
+        }
+        _ => None,
     }
 }
 

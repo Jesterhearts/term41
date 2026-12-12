@@ -26,17 +26,21 @@ use terminal41::TermSnapshot;
 pub use toast::toast;
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::PreeditField;
 use crate::card::CardPaint;
 use crate::card::CardStyle;
 use crate::card::card_item_paint;
 use crate::card::card_paint;
 use crate::layout::FrameLayout;
 
+pub type ImeAnchor = (f32, f32, f32, f32);
+
 #[derive(Default)]
 pub struct Overlay {
     pub rects: Vec<CardPaint>,
     pub labels: Vec<Label>,
     pub text_band: Option<(f32, f32)>,
+    pub ime_anchor: Option<ImeAnchor>,
 }
 
 pub struct Label {
@@ -131,14 +135,13 @@ pub fn search_bar_y(
     top..top + cell_height
 }
 
-struct FindField<'a> {
-    prefix: &'a str,
+struct QueryText<'a> {
     query: &'a str,
-    preedit: &'a str,
-    preedit_offset: usize,
-    preedit_col: usize,
+    query_width: usize,
+    composition: &'a str,
+    composition_width: usize,
+    cursor: Option<(usize, usize)>,
     caret_col: usize,
-    cols: usize,
 }
 
 fn text_columns(text: &str) -> usize {
@@ -164,34 +167,15 @@ fn trailing_columns(
     (&text[start..], width)
 }
 
-impl<'a> FindField<'a> {
+impl<'a> QueryText<'a> {
     fn new(
-        snap: &'a TermSnapshot,
-        preedit: Option<&'a crate::PreeditState>,
-    ) -> Option<Self> {
-        let search = snap.search.as_ref()?;
-        let cols = snap.viewport_cols as usize;
-        let available = cols.checked_sub(1)?;
-        let composition = preedit.map_or("", |state| state.text.as_str());
-        let cursor = preedit
-            .and_then(|state| state.cursor)
-            .map(|(start, _)| start);
-        let trailing_width = if composition.is_empty() {
-            search
-                .query
-                .graphemes(true)
-                .next_back()
-                .map(crate::text::chrome_grapheme_width)
-        } else {
-            Some(text_columns(composition).min(available))
-        };
-        let prefix = match trailing_width {
-            Some(width) if cols <= 6 + width => "",
-            Some(_) => "Find: ",
-            None => &"Find: "[..6.min(available)],
-        };
-        let available = available - prefix.len();
-        let cursor_index = cursor.map_or(composition.len(), |byte| {
+        query: &'a str,
+        state: Option<&'a crate::PreeditState>,
+        available: usize,
+    ) -> Self {
+        let composition = state.map_or("", |state| state.text.as_str());
+        let cursor = state.and_then(|state| state.cursor);
+        let cursor_index = cursor.map_or(composition.len(), |(byte, _)| {
             composition
                 .grapheme_indices(true)
                 .map(|(index, _)| index)
@@ -210,45 +194,146 @@ impl<'a> FindField<'a> {
             }
             composition_width += width;
         }
-        let (query, query_width) = trailing_columns(&search.query, available - composition_width);
-        let preedit_col = prefix.len() + query_width;
-        let caret_col = preedit_col + before_cursor_width.min(composition_width);
-        Some(Self {
-            prefix,
+        let (query, query_width) = trailing_columns(query, available - composition_width);
+        Self {
             query,
-            preedit: composition,
-            preedit_offset,
-            preedit_col,
-            caret_col,
-            cols,
-        })
+            query_width,
+            composition,
+            composition_width,
+            cursor: cursor.map(|(start, end)| {
+                (
+                    start.saturating_sub(preedit_offset),
+                    end.saturating_sub(preedit_offset),
+                )
+            }),
+            caret_col: query_width + before_cursor_width.min(composition_width),
+        }
     }
+}
 
-    fn caret_rect(
+struct QueryLine {
+    x: f32,
+    y: f32,
+    right: f32,
+    cols: usize,
+}
+
+impl QueryLine {
+    fn paint(
         &self,
-        snap: &TermSnapshot,
+        overlay: &mut Overlay,
+        query: &str,
+        state: Option<&crate::PreeditState>,
         layout: &FrameLayout,
-    ) -> (f32, f32, f32, f32) {
-        (
-            self.caret_col as f32 * layout.cell_w,
-            search_bar_y(snap.total_rows, layout.cell_h, layout.tab_bar_h).start,
-            layout.cell_w,
+        color: Srgb<u8>,
+    ) {
+        let field = QueryText::new(query, state, self.cols);
+        let caret_x = (self.x + field.caret_col as f32 * layout.cell_w).min(self.right - 1.0);
+        overlay.ime_anchor = Some((
+            caret_x,
+            self.y,
+            layout.cell_w.min(self.right - caret_x),
             layout.cell_h,
-        )
+        ));
+        overlay.label(field.query, self.x, self.y, color);
+        if state.is_some() {
+            field.paint_preedit(overlay, self.x, self.y, self.right, layout);
+        } else {
+            overlay.rect(
+                (caret_x, self.y + 2.0, 1.0, (layout.cell_h - 4.0).max(1.0)),
+                color,
+            );
+        }
     }
+}
+
+impl QueryText<'_> {
+    fn paint_preedit(
+        &self,
+        overlay: &mut Overlay,
+        x: f32,
+        y: f32,
+        right: f32,
+        layout: &FrameLayout,
+    ) {
+        paint_preedit(
+            overlay,
+            crate::text::chrome_cells(self.composition, self.composition_width),
+            self.composition,
+            self.cursor,
+            x + self.query_width as f32 * layout.cell_w,
+            y,
+            right,
+            layout,
+        );
+    }
+}
+
+fn find_query<'a>(
+    query: &'a str,
+    preedit: Option<&'a crate::PreeditState>,
+    cols: usize,
+) -> Option<(&'static str, QueryText<'a>)> {
+    let available = cols.checked_sub(1)?;
+    let composition = preedit.map_or("", |state| state.text.as_str());
+    let trailing_width = if composition.is_empty() {
+        query
+            .graphemes(true)
+            .next_back()
+            .map(crate::text::chrome_grapheme_width)
+    } else {
+        Some(text_columns(composition).min(available))
+    };
+    let prefix = match trailing_width {
+        Some(width) if cols <= 6 + width => "",
+        Some(_) => "Find: ",
+        None => &"Find: "[..6.min(available)],
+    };
+    Some((
+        prefix,
+        QueryText::new(query, preedit, available - prefix.len()),
+    ))
 }
 
 pub fn ime_anchor(
     snap: &TermSnapshot,
     layout: &FrameLayout,
     preedit: Option<&crate::PreeditState>,
-) -> Option<(f32, f32, f32, f32)> {
+) -> Option<ImeAnchor> {
     if snap.search_active {
-        let field = FindField::new(snap, preedit.filter(|state| state.in_find))?;
-        Some(field.caret_rect(snap, layout))
+        let search = snap.search.as_ref()?;
+        let (prefix, field) = find_query(
+            &search.query,
+            preedit.filter(|state| state.field == PreeditField::Find),
+            snap.viewport_cols as usize,
+        )?;
+        Some((
+            (prefix.len() + field.caret_col) as f32 * layout.cell_w,
+            search_bar_y(snap.total_rows, layout.cell_h, layout.tab_bar_h).start,
+            layout.cell_w,
+            layout.cell_h,
+        ))
     } else {
         snap.cursor
             .map(|cursor| crate::layout::cursor_cell_rect(snap, cursor, layout))
+    }
+}
+
+pub fn dialog_query_overlay(
+    layout: &FrameLayout,
+    style: &CardStyle,
+    size: (f32, f32),
+    blocks_query: bool,
+    palette: Option<&crate::CommandPaletteView>,
+    history: Option<&crate::HistoryDeletionView>,
+    preedit: Option<&crate::PreeditState>,
+) -> Option<Overlay> {
+    if blocks_query {
+        Some(Overlay::default())
+    } else if let Some(view) = palette {
+        Some(command_palette(view, layout, style, size, preedit))
+    } else {
+        history.map(|view| history_deletion(view, layout, style, size, preedit))
     }
 }
 
@@ -263,11 +348,11 @@ pub fn terminal_overlay(
             snap,
             layout,
             width,
-            preedit_state.filter(|state| state.in_find),
+            preedit_state.filter(|state| state.field == PreeditField::Find),
         )
     } else {
         preedit_state
-            .filter(|state| !state.in_find)
+            .filter(|state| state.field == PreeditField::Terminal)
             .map_or_else(Overlay::default, |state| preedit(snap, state, layout))
     }
 }
@@ -279,46 +364,39 @@ pub fn search_bar(
     preedit: Option<&crate::PreeditState>,
 ) -> Overlay {
     let mut overlay = Overlay::default();
-    let Some(field) = FindField::new(snap, preedit) else {
+    let Some(search) = snap.search.as_ref() else {
         return overlay;
     };
-    let search = snap.search.as_ref().unwrap();
+    let Some((prefix, field)) = find_query(&search.query, preedit, snap.viewport_cols as usize)
+    else {
+        return overlay;
+    };
     let counter = match search.match_count {
         _ if search.pending => "  (searching...)".to_owned(),
         0 if search.query.is_empty() => String::new(),
         0 => "  (no match)".to_owned(),
         count => format!("  ({}/{count})", search.active_idx + 1),
     };
-    let (caret_x, y, _, _) = field.caret_rect(snap, layout);
+    let caret_x = (prefix.len() + field.caret_col) as f32 * layout.cell_w;
+    let y = search_bar_y(snap.total_rows, layout.cell_h, layout.tab_bar_h).start;
     overlay.text_band = Some((y, y + layout.cell_h));
     let color = Srgb::new(220, 220, 220);
     overlay.rect((0.0, y, width, layout.cell_h), Srgb::new(24, 24, 32));
-    let composition_cells =
-        crate::text::chrome_cells(field.preedit, field.cols - field.preedit_col - 1);
-    let counter_col = field.preedit_col + composition_cells.len();
-    let show_counter = field.query == search.query && counter_col + counter.len() <= field.cols;
-    let mut text = format!("{}{}", field.prefix, field.query);
-    if show_counter && composition_cells.is_empty() {
+    let counter_col = prefix.len() + field.query_width + field.composition_width;
+    let show_counter =
+        field.query == search.query && counter_col + counter.len() <= snap.viewport_cols as usize;
+    let mut text = format!("{prefix}{}", field.query);
+    if show_counter && field.composition_width == 0 {
         text.push_str(&counter);
     }
     overlay.label(&text, 0.0, y, color);
-    if show_counter && !composition_cells.is_empty() && !counter.is_empty() {
+    if show_counter && field.composition_width != 0 && !counter.is_empty() {
         overlay.label(&counter, counter_col as f32 * layout.cell_w, y, color);
     }
-    if !composition_cells.is_empty() {
-        let x = field.preedit_col as f32 * layout.cell_w;
-        let cursor = preedit.and_then(|state| state.cursor).map(|(start, end)| {
-            (
-                start.saturating_sub(field.preedit_offset),
-                end.saturating_sub(field.preedit_offset),
-            )
-        });
-        paint_preedit(
+    if field.composition_width != 0 {
+        field.paint_preedit(
             &mut overlay,
-            composition_cells,
-            field.preedit,
-            cursor,
-            x,
+            prefix.len() as f32 * layout.cell_w,
             y,
             width,
             layout,
@@ -494,7 +572,7 @@ mod tests {
         let state = crate::PreeditState {
             text: "界e\u{301}".into(),
             cursor: Some(("界".len(), "界".len())),
-            in_find: true,
+            field: PreeditField::Find,
         };
         let overlay = terminal_overlay(snap, &layout, width, Some(&state));
         assert_eq!(overlay.labels[0].cells.concat(), "Find: l");
@@ -504,6 +582,89 @@ mod tests {
         assert_eq!(caret.0, 9.0 * layout.cell_w);
         assert_eq!((anchor.0, anchor.1), (caret.0, overlay.labels[1].y));
         assert_eq!(overlay.labels[1].cells.len(), 3);
+    }
+
+    #[test]
+    fn modal_queries_anchor_to_the_clipped_composition_on_the_painted_row() {
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 12.0,
+            gutter_px: 12.0,
+            tab_bar_h: 24.0,
+            block_y_offset: 0.0,
+        };
+        let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
+        let size = (64.0, 300.0);
+        let query = "long prefix界z";
+        let palette = crate::CommandPaletteView {
+            query: query.into(),
+            labels: vec!["Action".into()],
+            selected: 0,
+            show_cursor: true,
+        };
+        let history = crate::HistoryDeletionView {
+            ready: true,
+            query: query.into(),
+            rows: Default::default(),
+            scroll: 0,
+        };
+        for (kind, palette, history) in [
+            (PreeditField::CommandPalette, Some(&palette), None),
+            (PreeditField::HistoryFilter, None, Some(&history)),
+        ] {
+            let state = crate::PreeditState {
+                text: "界e\u{301}".into(),
+                cursor: Some((3, 3)),
+                field: kind,
+            };
+            let draw = |blocked, state| {
+                dialog_query_overlay(&layout, &style, size, blocked, palette, history, state)
+                    .unwrap()
+            };
+            let painted = draw(false, Some(&state));
+            let composition_index = if palette.is_some() { 1 } else { 2 };
+            let label = &painted.labels[composition_index];
+            let committed = &painted.labels[composition_index - 1];
+            assert_eq!(label.cells.concat(), "界e\u{301}");
+            assert_eq!(label.cells.len(), 3);
+            assert!(query.ends_with(&committed.cells.concat()));
+            assert_eq!(
+                committed.x + committed.cells.len() as f32 * layout.cell_w,
+                label.x
+            );
+            let (x, y, w, _) = painted.ime_anchor.unwrap();
+            assert_eq!((x, y), (label.x + 2.0 * layout.cell_w, label.y));
+            assert!(x + w <= size.0);
+            assert!(
+                painted
+                    .rects
+                    .iter()
+                    .any(|span| span.rect == (x, y + 2.0, 1.0, 12.0))
+            );
+            let long = crate::PreeditState {
+                text: "界".repeat(12),
+                cursor: Some((36, 36)),
+                field: kind,
+            };
+            let clipped = draw(false, Some(&long));
+            let label = &clipped.labels[composition_index];
+            assert!((1..12).contains(&label.cells.concat().chars().count()));
+            let x = clipped.ime_anchor.unwrap().0;
+            assert_eq!(x, label.x + label.cells.len() as f32 * layout.cell_w);
+            let blocked = draw(true, Some(&state));
+            assert!(blocked.ime_anchor.is_none());
+            assert!(blocked.labels.is_empty());
+            let idle = draw(false, None);
+            assert_eq!(idle.ime_anchor.unwrap().1, y);
+            let wrong_field = crate::PreeditState {
+                field: PreeditField::Find,
+                ..state.clone()
+            };
+            let wrong = draw(false, Some(&wrong_field));
+            assert_eq!(wrong.ime_anchor, idle.ime_anchor);
+            assert_eq!(wrong.labels.len(), idle.labels.len());
+        }
     }
 
     #[test]
@@ -526,7 +687,7 @@ mod tests {
                 &crate::PreeditState {
                     text: text.into(),
                     cursor,
-                    in_find: false,
+                    field: PreeditField::Terminal,
                 },
                 &layout,
             )

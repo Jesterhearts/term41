@@ -110,7 +110,16 @@ pub struct Toast {
 pub struct PreeditState {
     pub text: String,
     pub cursor: Option<(usize, usize)>,
-    pub in_find: bool,
+    pub field: PreeditField,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PreeditField {
+    #[default]
+    Terminal,
+    Find,
+    CommandPalette,
+    HistoryFilter,
 }
 
 /// Text and selection for the command palette in display order.

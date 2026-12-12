@@ -444,7 +444,26 @@ impl InputState {
             toast: self.toast.as_ref().map(|toast| renderer41::Toast {
                 text: toast.text.clone(),
             }),
-            preedit: self.preedit.clone(),
+            preedit: self
+                .preedit
+                .as_ref()
+                .filter(|preedit| {
+                    use renderer41::PreeditField;
+
+                    matches!(
+                        (active, preedit.field),
+                        (None, PreeditField::Terminal | PreeditField::Find)
+                            | (
+                                Some(ModalInput::CommandPalette),
+                                PreeditField::CommandPalette
+                            )
+                            | (
+                                Some(ModalInput::HistoryDeletion),
+                                PreeditField::HistoryFilter
+                            )
+                    )
+                })
+                .cloned(),
             image_hover_pointer: self.tooltip_pointer(),
         }
     }
@@ -886,7 +905,7 @@ mod tests {
         state.preedit = Some(PreeditState {
             text: "abc".into(),
             cursor: None,
-            in_find: false,
+            field: renderer41::PreeditField::Terminal,
         });
         assert_eq!(state.overlays().image_hover_pointer, None);
     }

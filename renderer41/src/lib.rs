@@ -46,6 +46,7 @@ pub use ui_state::HistoryConfirmationModal;
 pub use ui_state::HistoryDeletionRow;
 pub use ui_state::HistoryDeletionView;
 pub use ui_state::Overlays;
+pub use ui_state::PreeditField;
 pub use ui_state::PreeditState;
 pub use ui_state::RecordingPopup;
 pub use ui_state::Toast;

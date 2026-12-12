@@ -1,5 +1,8 @@
 use super::Overlay;
+use super::QueryLine;
 use crate::HistoryDeletionView;
+use crate::PreeditField;
+use crate::PreeditState;
 use crate::card::CardStyle;
 use crate::layout::FrameLayout;
 use crate::layout::truncate_command_label;
@@ -39,6 +42,7 @@ pub fn history_deletion(
     layout: &FrameLayout,
     style: &CardStyle,
     (surface_w, surface_h): (f32, f32),
+    preedit: Option<&PreeditState>,
 ) -> Overlay {
     let mut overlay = Overlay::default();
     let surface_cols = (surface_w / layout.cell_w).floor().max(1.0) as usize;
@@ -84,23 +88,21 @@ pub fn history_deletion(
         panel_y,
         hint_fg,
     );
-    let query = truncate_command_label(&history_view.query, text_cells);
-    overlay.label(
-        &query,
-        panel_x + layout.cell_w,
-        panel_y + layout.cell_h,
-        text_fg,
-    );
-    let query_cells = crate::text::chrome_cells(&query, text_cells).len();
-    overlay.rect(
-        (
-            panel_x + layout.cell_w + query_cells as f32 * layout.cell_w,
-            panel_y + layout.cell_h + 2.0,
-            1.0,
-            (layout.cell_h - 4.0).max(1.0),
-        ),
-        text_fg,
-    );
+    if text_cells > 0 {
+        QueryLine {
+            x: panel_x + layout.cell_w,
+            y: panel_y + layout.cell_h,
+            right: panel_x + panel_w,
+            cols: text_cells,
+        }
+        .paint(
+            &mut overlay,
+            &history_view.query,
+            preedit.filter(|state| state.field == PreeditField::HistoryFilter),
+            layout,
+            text_fg,
+        );
+    }
     let instructions = if history_view.ready {
         "Type to filter. Enter reviews deletion. Escape cancels."
     } else {

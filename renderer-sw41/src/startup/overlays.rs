@@ -57,28 +57,28 @@ impl OverlayPainter<'_> {
         overlays: &Overlays,
         layout: &FrameLayout,
         palette: &ColorPalette,
-    ) {
+    ) -> Option<Option<overlay::ImeAnchor>> {
         let style = CardStyle::new(palette, layout.cell_h);
         let size = (self.width as f32, self.height as f32);
         if let Some(toast) = &overlays.toast {
             self.paint(overlay::toast(toast, layout, &style, size), layout);
         }
-        if let Some(palette) = &overlays.command_palette
-            && overlays.history_confirmation.is_none()
-        {
-            self.paint(
-                overlay::command_palette(palette, layout, &style, size),
-                layout,
-            );
-        }
-        if let Some(history) = &overlays.history_deletion
-            && overlays.history_confirmation.is_none()
-        {
-            self.paint(
-                overlay::history_deletion(history, layout, &style, size),
-                layout,
-            );
-        }
+        let anchor = overlay::dialog_query_overlay(
+            layout,
+            &style,
+            size,
+            overlays.permission_modal.is_some()
+                || overlays.history_confirmation.is_some()
+                || overlays.recording_popup.is_some(),
+            overlays.command_palette.as_ref(),
+            overlays.history_deletion.as_ref(),
+            overlays.preedit.as_ref(),
+        )
+        .map(|dialog| {
+            let anchor = dialog.ime_anchor;
+            self.paint(dialog, layout);
+            anchor
+        });
         if let Some(modal) = &overlays.permission_modal {
             self.paint(overlay::permission_modal(modal, layout, size), layout);
         } else if let Some(modal) = &overlays.history_confirmation {
@@ -87,6 +87,7 @@ impl OverlayPainter<'_> {
                 layout,
             );
         }
+        anchor
     }
 
     pub(super) fn paint(
@@ -202,6 +203,59 @@ mod tests {
     use renderer41::permissions::permission_button_layout;
 
     use super::*;
+
+    #[test]
+    fn modal_ime_underline_is_painted_beside_the_candidate_anchor() {
+        use renderer41::PreeditField;
+
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let (width, height) = (320, 240);
+        let layout = FrameLayout::new(&fonts, 0, true, height as u32);
+        let palette = ColorPalette::default();
+        let mut glyph_cache = GlyphCache::new();
+        for field in [PreeditField::CommandPalette, PreeditField::HistoryFilter] {
+            let mut buffer = vec![0; width * height];
+            let overlays = Overlays {
+                command_palette: (field == PreeditField::CommandPalette).then(|| {
+                    renderer41::CommandPaletteView {
+                        query: "query".into(),
+                        labels: vec!["Action".into()],
+                        selected: 0,
+                        show_cursor: true,
+                    }
+                }),
+                history_deletion: (field == PreeditField::HistoryFilter).then(|| {
+                    renderer41::HistoryDeletionView {
+                        ready: true,
+                        query: "query".into(),
+                        rows: Default::default(),
+                        scroll: 0,
+                    }
+                }),
+                preedit: Some(PreeditState {
+                    text: "界".into(),
+                    cursor: Some((3, 3)),
+                    field,
+                }),
+                ..Overlays::default()
+            };
+            let (x, y, _, h) = OverlayPainter {
+                font_system: &mut fonts,
+                glyph_cache: &mut glyph_cache,
+                buffer: &mut buffer,
+                width,
+                height,
+            }
+            .paint_top(&overlays, &layout, &palette)
+            .flatten()
+            .unwrap();
+            let pixel = buffer[((y + h) as usize - 1) * width + x as usize - 1];
+            assert_eq!(
+                pixel,
+                super::super::pack_rgb(palette::Srgb::new(180, 180, 220))
+            );
+        }
+    }
 
     #[test]
     fn close_confirmation_hides_the_history_deletion_list() {
