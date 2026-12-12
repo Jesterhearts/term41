@@ -311,7 +311,7 @@ fn il_inserts_blank_lines() {
 
 #[test]
 fn ich_drops_characters_pushed_past_the_logical_line_width() {
-    for line_size in [b'3', b'4', b'6'] {
+    for line_size in *b"346" {
         let mut t = VtTerm::new(9, 3, 0, 16, 8);
         t.process(&[0x1b, b'#', line_size]);
         t.process(b"ABCD\x1b[2G\x1b[@");
