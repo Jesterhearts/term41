@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use pty_pipe41::EditKeyRun;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -8,11 +9,32 @@ pub(super) enum ShellEditError {
     Invalid(&'static str),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct ShellEdit {
     pub(super) bytes: Vec<u8>,
     pub(super) insertion: Range<usize>,
     pub(super) bracketed_insertion: bool,
+    pub(super) key_runs: Vec<EditKeyRun>,
+}
+
+impl ShellEdit {
+    fn repeat_key(
+        &mut self,
+        key: &[u8],
+        count: usize,
+    ) {
+        if count == 0 {
+            return;
+        }
+        let start = self.bytes.len();
+        for _ in 0..count {
+            self.bytes.extend_from_slice(key);
+        }
+        self.key_runs.push(EditKeyRun {
+            range: start..self.bytes.len(),
+            key_len: key.len(),
+        });
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -55,31 +77,22 @@ pub(super) fn shell_edit_bytes(
             "control characters cannot be inserted into shell input",
         ));
     }
+    let mut edit = ShellEdit::default();
     if before == after {
         if before_cursor != after_cursor && !has_portable_editing_units(before) {
             return Err(ShellEditError::RequiresShell);
         }
-        let mut bytes = Vec::new();
-        move_cursor(&mut bytes, before_cursor, after_cursor, app_cursor);
-        return Ok(ShellEdit {
-            bytes,
-            insertion: 0..0,
-            bracketed_insertion: false,
-        });
+        move_cursor(&mut edit, before_cursor, after_cursor, app_cursor);
+        return Ok(edit);
     }
     if after_cursor >= before_cursor
         && after.get(..before_cursor) == Some(&before[..before_cursor])
         && after[after_cursor..] == before[before_cursor..]
     {
-        let mut bytes = Vec::new();
         let inserted = &after[before_cursor..after_cursor];
-        let bracketed_insertion = insertion_mode.brackets(inserted);
-        let insertion = insert_text(&mut bytes, inserted, bracketed_insertion)?;
-        return Ok(ShellEdit {
-            bytes,
-            insertion,
-            bracketed_insertion,
-        });
+        edit.bracketed_insertion = insertion_mode.brackets(inserted);
+        edit.insertion = insert_text(&mut edit.bytes, inserted, edit.bracketed_insertion)?;
+        return Ok(edit);
     }
     let prefix = before
         .graphemes(true)
@@ -106,19 +119,14 @@ pub(super) fn shell_edit_bytes(
     {
         return Err(ShellEditError::RequiresShell);
     }
-    let mut bytes = Vec::new();
-    move_cursor(&mut bytes, before_cursor, removed_end, app_cursor);
+    move_cursor(&mut edit, before_cursor, removed_end, app_cursor);
     // Backspace is available in standard Emacs keymaps, including Zsh
     // installations that do not bind the terminal's forward Delete key.
-    bytes.resize(bytes.len() + removed.len(), b'\x7f');
-    let bracketed_insertion = insertion_mode.brackets(inserted);
-    let insertion = insert_text(&mut bytes, inserted, bracketed_insertion)?;
-    move_cursor(&mut bytes, inserted_end, after_cursor, app_cursor);
-    Ok(ShellEdit {
-        bytes,
-        insertion,
-        bracketed_insertion,
-    })
+    edit.bytes.resize(edit.bytes.len() + removed.len(), b'\x7f');
+    edit.bracketed_insertion = insertion_mode.brackets(inserted);
+    edit.insertion = insert_text(&mut edit.bytes, inserted, edit.bracketed_insertion)?;
+    move_cursor(&mut edit, inserted_end, after_cursor, app_cursor);
+    Ok(edit)
 }
 
 pub(super) fn bash_replace_buffer(
@@ -136,21 +144,17 @@ pub(super) fn bash_replace_buffer(
             "control characters cannot be inserted into shell input",
         ));
     }
-    let mut bytes = b"\x01\x0b".to_vec();
-    let insertion = insert_text(&mut bytes, &text[..cursor], true)?;
-    let suffix = insert_text(&mut bytes, &text[cursor..], true)?;
-    let bracketed_insertion = !insertion.is_empty();
+    let mut edit = ShellEdit {
+        bytes: b"\x01\x0b".to_vec(),
+        ..ShellEdit::default()
+    };
+    edit.insertion = insert_text(&mut edit.bytes, &text[..cursor], true)?;
+    let suffix = insert_text(&mut edit.bytes, &text[cursor..], true)?;
+    edit.bracketed_insertion = !edit.insertion.is_empty();
     if cursor != text.len() {
-        bytes.extend_from_slice(b"\x18\x18");
+        edit.repeat_key(b"\x18\x18", 1);
     }
-    Ok((
-        ShellEdit {
-            bytes,
-            insertion,
-            bracketed_insertion,
-        },
-        suffix,
-    ))
+    Ok((edit, suffix))
 }
 
 fn insert_text(
@@ -183,7 +187,7 @@ fn has_portable_editing_units(text: &str) -> bool {
 }
 
 fn move_cursor(
-    bytes: &mut Vec<u8>,
+    edit: &mut ShellEdit,
     from: usize,
     to: usize,
     app_cursor: bool,
@@ -194,9 +198,7 @@ fn move_cursor(
         (false, false) => b"\x1b[C",
         (false, true) => b"\x1bOC",
     };
-    for _ in 0..from.abs_diff(to) {
-        bytes.extend_from_slice(key);
-    }
+    edit.repeat_key(key, from.abs_diff(to));
 }
 
 #[cfg(test)]
@@ -240,6 +242,35 @@ mod tests {
         );
         assert_eq!(&edit.bytes[edit.insertion.clone()], b"\x1b[200~XY\x1b[201~");
         assert_eq!(&edit.bytes[edit.insertion.end..], b"\x1bOD");
+        assert_eq!(
+            edit.key_runs,
+            [
+                EditKeyRun {
+                    range: 0..9,
+                    key_len: 3
+                },
+                EditKeyRun {
+                    range: edit.insertion.end..edit.bytes.len(),
+                    key_len: 3
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn bash_replay_marks_cursor_restore_as_one_key() {
+        let (edit, suffix) = bash_replace_buffer("a\nb", 1).unwrap();
+        assert_eq!(&edit.bytes[..edit.insertion.start], b"\x01\x0b");
+        assert_eq!(&edit.bytes[edit.insertion], b"\x1b[200~a\x1b[201~");
+        assert_eq!(&edit.bytes[suffix.clone()], b"\x1b[200~\nb\x1b[201~");
+        assert_eq!(&edit.bytes[suffix.end..], b"\x18\x18");
+        assert_eq!(
+            edit.key_runs,
+            [EditKeyRun {
+                range: suffix.end..edit.bytes.len(),
+                key_len: 2
+            }]
+        );
     }
 
     #[test]

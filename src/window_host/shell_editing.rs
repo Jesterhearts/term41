@@ -360,10 +360,11 @@ pub(crate) fn sync_shell_input(
                     let spans = [edit.insertion, suffix]
                         .into_iter()
                         .filter(|span| !span.is_empty());
-                    match target.writer.write_edit_with_pastes(
+                    match target.writer.write_encoded_edit_with_pastes(
                         edit.bytes,
                         spans,
                         bracketed,
+                        edit.key_runs,
                         target.shell_editing.paste.as_ref(),
                     ) {
                         Ok(delivery) => {
@@ -602,19 +603,14 @@ mod tests {
 
         use super::super::TabId;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         let prompt = term.shell_prompt_id();
-        let (mut endpoint, _pty, mut reader) = test_pty(
-            TabId(1),
-            term.inner,
-            "stty raw -echo; printf ready; exec cat",
-        );
+        let (mut endpoint, _pty, mut reader) = ready_echo_pty(TabId(1), term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         endpoint.hooked_shell = Some(hooks41::Shell::Fish);
         adopt_shell_input(&mut endpoint);
         let settings = EditorSettings::default();
@@ -678,17 +674,15 @@ mod tests {
         use super::super::insert_command_editor_text;
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
         host.render.input_state.lock().command_editor_config.enabled = true;
@@ -736,17 +730,15 @@ mod tests {
         use super::super::input::handle_ime_commit;
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("term41-history.sqlite3");
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         let tab = TabId(1);
-        let (endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         let terminal = endpoint.terminal.clone();
         let (mut host, _) = headless_host();
         *host.command.history_writer.borrow_mut() =
@@ -965,16 +957,14 @@ mod tests {
         use super::super::input::handle_ime_commit;
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
-        use super::super::tests::test_pty;
+        use super::super::tests::ready_echo_pty;
 
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A;term41=test-token;fish=1\x07$ \x1b]133;B;term41=test-token\x07");
         let tab = TabId(1);
-        let (mut endpoint, _pty, mut reader) =
-            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
-        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
         adopt_shell_input(&mut endpoint);
         let terminal = endpoint.terminal.clone();
         let prompt = terminal.lock().shell_prompt_id();
