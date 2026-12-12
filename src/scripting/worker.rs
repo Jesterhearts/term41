@@ -59,6 +59,14 @@ pub(crate) fn supervise(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
     let mut child = ScriptChild {
         child: command.spawn()?,
         #[cfg(windows)]
