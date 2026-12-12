@@ -351,18 +351,26 @@ impl pulp::WithSimd for ScanText<'_> {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+enum HeaderKind {
+    Csi,
+    Dcs,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HeaderPhase {
+    Entry,
+    Param,
+    Intermediate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum State {
     Ground,
     Utf8,
     Escape,
     EscapeIntermediate,
-    CsiEntry,
-    CsiParam,
-    CsiIntermediate,
+    Header(HeaderKind, HeaderPhase),
     CsiIgnore,
-    DcsEntry,
-    DcsParam,
-    DcsIntermediate,
     DcsPassthrough,
     DcsIgnore,
     OscString,
@@ -789,13 +797,13 @@ impl Parser {
                 0x90 => {
                     let exit = self.exit_action();
                     self.clear_params();
-                    self.state = State::DcsEntry;
+                    self.state = State::Header(HeaderKind::Dcs, HeaderPhase::Entry);
                     return exit;
                 }
                 0x9B => {
                     let exit = self.exit_action();
                     self.clear_params();
-                    self.state = State::CsiEntry;
+                    self.state = State::Header(HeaderKind::Csi, HeaderPhase::Entry);
                     return exit;
                 }
                 0x9C => {
@@ -837,15 +845,10 @@ impl Parser {
             State::Utf8 => unreachable!(),
             State::Escape => self.escape(byte),
             State::EscapeIntermediate => self.escape_intermediate(byte),
-            State::CsiEntry => self.csi_entry(byte),
-            State::CsiParam => self.csi_param(byte),
-            State::CsiIntermediate => self.csi_intermediate(byte),
+            State::Header(kind, phase) => self.control_header(kind, phase, byte),
             State::CsiIgnore => self.csi_ignore(byte),
-            State::DcsEntry => self.dcs_entry(byte),
-            State::DcsParam => self.dcs_param(byte),
-            State::DcsIntermediate => self.dcs_intermediate(byte),
             State::DcsPassthrough => self.dcs_passthrough(byte),
-            State::DcsIgnore => self.dcs_ignore(byte),
+            State::DcsIgnore => None,
             State::OscString => self.osc_string(byte),
             State::ApcString => self.apc_string(byte),
             State::SosPmApcString => self.sos_pm_apc(byte),
@@ -968,7 +971,7 @@ impl Parser {
             }
             0x50 => {
                 self.clear_params();
-                self.state = State::DcsEntry;
+                self.state = State::Header(HeaderKind::Dcs, HeaderPhase::Entry);
                 None
             }
             0x58 | 0x5E => {
@@ -981,7 +984,7 @@ impl Parser {
             }
             0x5B => {
                 self.clear_params();
-                self.state = State::CsiEntry;
+                self.state = State::Header(HeaderKind::Csi, HeaderPhase::Entry);
                 None
             }
             0x5D => {
@@ -1012,103 +1015,49 @@ impl Parser {
         }
     }
 
-    fn csi_entry(
+    fn control_header(
         &mut self,
+        kind: HeaderKind,
+        phase: HeaderPhase,
         byte: u8,
     ) -> Option<RawAction> {
         match byte {
-            0x00..=0x17 | 0x19 | 0x1C..=0x1F => Some(RawAction::Execute(byte)),
+            0x00..=0x17 | 0x19 | 0x1C..=0x1F => {
+                (kind == HeaderKind::Csi).then_some(RawAction::Execute(byte))
+            }
             0x20..=0x2F => {
                 self.collect_intermediate(byte);
-                self.state = State::CsiIntermediate;
+                self.state = State::Header(kind, HeaderPhase::Intermediate);
                 None
             }
-            0x30..=0x39 => {
-                self.add_param_digit(byte - b'0');
-                self.state = State::CsiParam;
-                None
-            }
-            0x3A => {
-                self.finish_subparam();
-                self.state = State::CsiParam;
-                None
-            }
-            0x3B => {
-                self.finish_param_group();
-                self.state = State::CsiParam;
-                None
-            }
-            // Private markers (?, >, <, =) are stored as intermediates.
-            0x3C..=0x3F => {
-                self.collect_intermediate(byte);
-                self.state = State::CsiParam;
-                None
-            }
-            0x40..=0x7E => {
-                self.state = State::Ground;
-                Some(self.csi_dispatch(byte as char))
-            }
-            0x7F => None,
-            _ => None,
-        }
-    }
-
-    fn csi_param(
-        &mut self,
-        byte: u8,
-    ) -> Option<RawAction> {
-        match byte {
-            0x00..=0x17 | 0x19 | 0x1C..=0x1F => Some(RawAction::Execute(byte)),
-            0x20..=0x2F => {
-                self.collect_intermediate(byte);
-                self.state = State::CsiIntermediate;
-                None
-            }
-            0x30..=0x39 => {
-                self.add_param_digit(byte - b'0');
-                None
-            }
-            0x3A => {
-                self.finish_subparam();
-                None
-            }
-            0x3B => {
-                self.finish_param_group();
-                None
-            }
-            // Second private marker - sequence is invalid.
-            0x3C..=0x3F => {
-                self.state = State::CsiIgnore;
-                None
-            }
-            0x40..=0x7E => {
-                self.state = State::Ground;
-                Some(self.csi_dispatch(byte as char))
-            }
-            0x7F => None,
-            _ => None,
-        }
-    }
-
-    fn csi_intermediate(
-        &mut self,
-        byte: u8,
-    ) -> Option<RawAction> {
-        match byte {
-            0x00..=0x17 | 0x19 | 0x1C..=0x1F => Some(RawAction::Execute(byte)),
-            0x20..=0x2F => {
-                self.collect_intermediate(byte);
-                None
-            }
+            0x40..=0x7E => Some(match kind {
+                HeaderKind::Csi => {
+                    self.state = State::Ground;
+                    self.csi_dispatch(char::from(byte))
+                }
+                HeaderKind::Dcs => self.dcs_hook(byte),
+            }),
+            // Private markers are valid only at entry and share the
+            // intermediate buffer.
             0x30..=0x3F => {
-                self.state = State::CsiIgnore;
+                if phase == HeaderPhase::Intermediate
+                    || (byte >= b'<' && phase != HeaderPhase::Entry)
+                {
+                    self.state = match kind {
+                        HeaderKind::Csi => State::CsiIgnore,
+                        HeaderKind::Dcs => State::DcsIgnore,
+                    };
+                    return None;
+                }
+                match byte {
+                    b'0'..=b'9' => self.add_param_digit(byte - b'0'),
+                    b':' => self.finish_subparam(),
+                    b';' => self.finish_param_group(),
+                    _ => self.collect_intermediate(byte),
+                }
+                self.state = State::Header(kind, HeaderPhase::Param);
                 None
             }
-            0x40..=0x7E => {
-                self.state = State::Ground;
-                Some(self.csi_dispatch(byte as char))
-            }
-            0x7F => None,
             _ => None,
         }
     }
@@ -1124,97 +1073,6 @@ impl Parser {
                 self.state = State::Ground;
                 None
             }
-            _ => None,
-        }
-    }
-
-    fn dcs_entry(
-        &mut self,
-        byte: u8,
-    ) -> Option<RawAction> {
-        match byte {
-            // C0 controls are ignored in DCS states.
-            0x00..=0x17 | 0x19 | 0x1C..=0x1F => None,
-            0x20..=0x2F => {
-                self.collect_intermediate(byte);
-                self.state = State::DcsIntermediate;
-                None
-            }
-            0x30..=0x39 => {
-                self.add_param_digit(byte - b'0');
-                self.state = State::DcsParam;
-                None
-            }
-            0x3A => {
-                self.finish_subparam();
-                self.state = State::DcsParam;
-                None
-            }
-            0x3B => {
-                self.finish_param_group();
-                self.state = State::DcsParam;
-                None
-            }
-            0x3C..=0x3F => {
-                self.collect_intermediate(byte);
-                self.state = State::DcsParam;
-                None
-            }
-            0x40..=0x7E => Some(self.dcs_hook(byte)),
-            0x7F => None,
-            _ => None,
-        }
-    }
-
-    fn dcs_param(
-        &mut self,
-        byte: u8,
-    ) -> Option<RawAction> {
-        match byte {
-            0x00..=0x17 | 0x19 | 0x1C..=0x1F => None,
-            0x20..=0x2F => {
-                self.collect_intermediate(byte);
-                self.state = State::DcsIntermediate;
-                None
-            }
-            0x30..=0x39 => {
-                self.add_param_digit(byte - b'0');
-                None
-            }
-            0x3A => {
-                self.finish_subparam();
-                None
-            }
-            0x3B => {
-                self.finish_param_group();
-                None
-            }
-            0x3C..=0x3F => {
-                self.state = State::DcsIgnore;
-                None
-            }
-            0x40..=0x7E => Some(self.dcs_hook(byte)),
-            0x7F => None,
-            _ => None,
-        }
-    }
-
-    fn dcs_intermediate(
-        &mut self,
-        byte: u8,
-    ) -> Option<RawAction> {
-        match byte {
-            0x00..=0x17 | 0x19 | 0x1C..=0x1F => None,
-            0x20..=0x2F => {
-                self.collect_intermediate(byte);
-                None
-            }
-            0x30..=0x3F => {
-                self.state = State::DcsIgnore;
-                None
-            }
-            0x40..=0x7E => Some(self.dcs_hook(byte)),
-            0x7F => None,
             _ => None,
         }
     }
@@ -1252,13 +1110,6 @@ impl Parser {
             }
             _ => None,
         }
-    }
-
-    fn dcs_ignore(
-        &mut self,
-        _byte: u8,
-    ) -> Option<RawAction> {
-        None
     }
 
     fn osc_string(
@@ -1532,17 +1383,6 @@ mod tests {
         assert_eq!(params.iter().collect::<Vec<_>>(), [&[1; MAX_PARAMS][..]]);
     }
 
-    fn osc_payloads(input: &[u8]) -> Vec<Vec<u8>> {
-        let mut parser = Parser::new();
-        parser
-            .parse(input)
-            .filter_map(|a| match a {
-                Action::OscDispatch(data, _) => Some(data),
-                _ => None,
-            })
-            .collect()
-    }
-
     /// Owned mirror of [`Action`] so tests can collect into a `Vec` without
     /// the original actions' input-buffer lifetime escaping.
     #[derive(Debug, PartialEq, Eq)]
@@ -1554,7 +1394,7 @@ mod tests {
         Execute(u8),
         Csi(Vec<u8>, char),
         Esc(Vec<u8>, u8),
-        Osc(Vec<u8>),
+        Osc(Vec<u8>, OscTerminator),
         CancelOsc,
         Apc(Vec<u8>),
         CancelApc,
@@ -1583,7 +1423,7 @@ mod tests {
                     intermediates,
                     byte,
                 } => Owned::Esc(intermediates.as_slice().to_vec(), byte),
-                Action::OscDispatch(d, _) => Owned::Osc(d),
+                Action::OscDispatch(data, terminator) => Owned::Osc(data, terminator),
                 Action::CancelOsc => Owned::CancelOsc,
                 Action::ApcDispatch(d) => Owned::Apc(d),
                 Action::CancelApc => Owned::CancelApc,
@@ -1596,18 +1436,15 @@ mod tests {
     }
 
     #[test]
-    fn osc_dispatch_carries_bel_terminated_payload() {
+    fn osc_dispatch_reports_each_wire_terminator() {
         assert_eq!(
-            osc_payloads(b"\x1b]52;c;aGVsbG8=\x07"),
-            vec![b"52;c;aGVsbG8=".to_vec()]
-        );
-    }
-
-    #[test]
-    fn osc_dispatch_carries_st_terminated_payload() {
-        assert_eq!(
-            osc_payloads(b"\x1b]0;title\x1b\\"),
-            vec![b"0;title".to_vec()]
+            collect(b"\x1b]52;c;aGVsbG8=\x07\x1b]0;title\x1b\\\x1b]2;window\x9cX"),
+            [
+                Owned::Osc(b"52;c;aGVsbG8=".to_vec(), OscTerminator::Bell),
+                Owned::Osc(b"0;title".to_vec(), OscTerminator::Esc),
+                Owned::Osc(b"2;window".to_vec(), OscTerminator::C1),
+                Owned::PrintAscii(b"X".to_vec()),
+            ]
         );
     }
 
@@ -1616,21 +1453,94 @@ mod tests {
         let input = b"\x1b]0;ascii\xe2\x9c\xb3more\x1b\\\x1b]0;again\x07";
         for chunk_size in 1..=input.len() {
             let mut parser = Parser::new();
-            let payloads: Vec<_> = input
+            let dispatches: Vec<_> = input
                 .chunks(chunk_size)
                 .flat_map(|chunk| {
                     parser
                         .parse(chunk)
-                        .filter_map(|action| match action {
-                            Action::OscDispatch(payload, _) => Some(payload),
-                            _ => None,
+                        .map(|action| match action {
+                            Action::OscDispatch(payload, terminator) => (payload, terminator),
+                            other => panic!("unexpected OSC action: {other:?}"),
                         })
                         .collect::<Vec<_>>()
                 })
                 .collect();
             assert_eq!(
-                payloads,
-                [b"0;ascii\xe2\x9c\xb3more".to_vec(), b"0;again".to_vec()]
+                dispatches,
+                [
+                    (b"0;ascii\xe2\x9c\xb3more".to_vec(), OscTerminator::Esc),
+                    (b"0;again".to_vec(), OscTerminator::Bell),
+                ],
+                "chunk size {chunk_size}"
+            );
+        }
+    }
+
+    #[test]
+    fn csi_and_dcs_preserve_private_markers_and_subparameter_groups() {
+        for (introducer, is_csi) in [(b"\x1b[".as_slice(), true), (b"\x1bP".as_slice(), false)] {
+            let mut parser = Parser::new();
+            assert!(parser.parse(introducer).next().is_none());
+            assert!(parser.parse(b"?12:").next().is_none());
+            let mut actions = parser.parse(b":34;5$ \x7f\x07qX");
+            if is_csi {
+                assert!(matches!(actions.next(), Some(Action::Execute(0x07))));
+            }
+            let (params, intermediates) = match (is_csi, actions.next()) {
+                (
+                    true,
+                    Some(Action::CsiDispatch {
+                        params,
+                        intermediates,
+                        action: 'q',
+                    }),
+                )
+                | (
+                    false,
+                    Some(Action::Hook {
+                        params,
+                        intermediates,
+                        action: 'q',
+                    }),
+                ) => (params, intermediates),
+                other => panic!("unexpected header action: {other:?}"),
+            };
+            assert_eq!(params.iter().collect::<Vec<_>>(), [&[12, 0, 34][..], &[5]]);
+            assert_eq!(intermediates.as_slice(), b"?$ ");
+            if is_csi {
+                assert!(matches!(actions.next(), Some(Action::PrintAscii(b"X"))));
+            } else {
+                assert!(matches!(actions.next(), Some(Action::Put(b"X"))));
+            }
+            assert!(actions.next().is_none());
+            if !is_csi {
+                let actions: Vec<_> = parser.parse(b"\x1b\\Y").collect();
+                assert!(matches!(
+                    actions.as_slice(),
+                    [Action::Unhook, Action::PrintAscii(b"Y")]
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_csi_ends_at_final_but_malformed_dcs_waits_for_st() {
+        for header in [b"?>".as_slice(), b"1?", b"?1$2", b"$:"] {
+            let csi = [b"\x1b[".as_slice(), header, b"\x07qX\x1b[H"].concat();
+            assert_eq!(
+                collect(&csi),
+                [
+                    Owned::Execute(0x07),
+                    Owned::PrintAscii(b"X".to_vec()),
+                    Owned::Csi(vec![], 'H')
+                ],
+                "header {header:?}"
+            );
+            let dcs = [b"\x1bP".as_slice(), header, b"\x07qX\x1b\\Y"].concat();
+            assert_eq!(
+                collect(&dcs),
+                [Owned::PrintAscii(b"Y".to_vec())],
+                "header {header:?}"
             );
         }
     }
@@ -1640,12 +1550,6 @@ mod tests {
         assert_eq!(collect(b"\x1b[2 P"), vec![Owned::Csi(vec![b' '], 'P')]);
         assert_eq!(collect(b"\x1b[3 Q"), vec![Owned::Csi(vec![b' '], 'Q')]);
         assert_eq!(collect(b"\x1b[1 R"), vec![Owned::Csi(vec![b' '], 'R')]);
-    }
-
-    #[test]
-    fn osc_payload_reused_across_sequences() {
-        let out = osc_payloads(b"\x1b]1;one\x07\x1b]2;two\x07");
-        assert_eq!(out, vec![b"1;one".to_vec(), b"2;two".to_vec()]);
     }
 
     #[test]
@@ -1660,34 +1564,32 @@ mod tests {
 
     #[test]
     fn osc_preserves_utf8_with_c1_continuation_bytes() {
-        // U+2733 ✳ encodes to \xe2\x9c\xb3. The \x9c byte is also the 8-bit
+        // U+2733 encodes to \xe2\x9c\xb3. The \x9c byte is also the 8-bit
         // encoding of ST (String Terminator). A VT500-accurate parser with
         // anywhere-transitions on 0x9C would truncate the payload at the
         // \x9c and dispatch a half-codepoint - which is exactly what Claude
         // Code, tmux status lines, and any shell with emoji in PS1 hit.
         // The payload must survive intact.
-        let out = osc_payloads(b"\x1b]0;\xe2\x9c\xb3 Claude Code\x07");
-        assert_eq!(out, vec![b"0;\xe2\x9c\xb3 Claude Code".to_vec()]);
+        assert_eq!(
+            collect(b"\x1b]0;\xe2\x9c\xb3 Claude Code\x07"),
+            [Owned::Osc(
+                b"0;\xe2\x9c\xb3 Claude Code".to_vec(),
+                OscTerminator::Bell
+            )]
+        );
     }
 
     #[test]
     fn osc_preserves_cyrillic_payload() {
-        // U+0410 А encodes to \xd0\x90. \x90 is 8-bit DCS. A legacy anywhere
+        // U+0410 encodes to \xd0\x90. \x90 is 8-bit DCS. A legacy anywhere
         // transition would switch to DcsEntry mid-OSC and lose the rest of
         // the title to a phantom DCS.
-        let out = osc_payloads(b"\x1b]2;\xd0\x90\xd0\xbb\xd0\xb0\x07");
-        assert_eq!(out, vec![b"2;\xd0\x90\xd0\xbb\xd0\xb0".to_vec()]);
-    }
-
-    #[test]
-    fn osc_still_terminates_on_bel_and_st_after_fix() {
-        // Regression guard: the UTF-8 fix must not break legitimate
-        // terminators. BEL (0x07) and 7-bit ESC \ (0x1B 0x5C) still end
-        // the payload and dispatch it.
-        assert_eq!(osc_payloads(b"\x1b]0;ascii\x07"), vec![b"0;ascii".to_vec()]);
         assert_eq!(
-            osc_payloads(b"\x1b]0;ascii\x1b\\"),
-            vec![b"0;ascii".to_vec()]
+            collect(b"\x1b]2;\xd0\x90\xd0\xbb\xd0\xb0\x07"),
+            [Owned::Osc(
+                b"2;\xd0\x90\xd0\xbb\xd0\xb0".to_vec(),
+                OscTerminator::Bell
+            )]
         );
     }
 
@@ -1906,7 +1808,10 @@ mod tests {
     #[test]
     fn standalone_8bit_st_ends_strings_but_utf8_continuations_do_not() {
         for (introducer, dispatch) in [
-            (b"\x1b]".as_slice(), Owned::Osc as fn(Vec<u8>) -> Owned),
+            (
+                b"\x1b]".as_slice(),
+                (|data| Owned::Osc(data, OscTerminator::C1)) as fn(Vec<u8>) -> Owned,
+            ),
             (b"\x1b_".as_slice(), Owned::Apc as fn(Vec<u8>) -> Owned),
         ] {
             let data = [introducer, b"\xe2\x9c\xb3title\x9cX"].concat();

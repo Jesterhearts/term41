@@ -8,15 +8,152 @@ use crate::DecColorState;
 use crate::MouseEncoding;
 use crate::MouseTracking;
 use crate::Screen;
+use crate::TerminalEffects;
 use crate::TerminalModes;
 use crate::Viewport;
 use crate::charset;
+use crate::control::ControlState;
+use crate::control::ScreenBuffers;
 use crate::io::mouse::apply_mouse_mode;
+use crate::metadata::TerminalMetadata;
 use crate::mode;
+use crate::mode::PrivateMode;
+use crate::parser::BorrowedParams;
 use crate::parser::sync_screen_erase_defaults;
 use crate::report::TextAreaSize;
 use crate::report::write_visibility_report;
 use crate::screen;
+
+pub(super) enum PrivateModeOperation {
+    Set(bool),
+    Save,
+    Restore,
+}
+
+pub(super) fn apply_private_modes(
+    mut state: ControlState<'_>,
+    params: BorrowedParams<'_>,
+    operation: PrivateModeOperation,
+    effects: &mut TerminalEffects,
+) {
+    let modes = params
+        .iter()
+        .filter_map(|group| group.first())
+        .filter_map(|&value| PrivateMode::try_from(value).ok());
+    for mode in modes {
+        let enable = match operation {
+            PrivateModeOperation::Set(enable) => enable,
+            PrivateModeOperation::Save => {
+                let enabled = private_mode_enabled(&state, mode);
+                state.saved_modes.insert(mode, enabled);
+                continue;
+            }
+            PrivateModeOperation::Restore => {
+                let Some(enable) = private_mode_to_restore(&state, mode) else {
+                    continue;
+                };
+                enable
+            }
+        };
+        if mode == PrivateMode::Deccolm {
+            if state.protocol.feature_permissions.host_resize {
+                apply_deccolm(
+                    &mut state.screens,
+                    state.modes,
+                    state.metadata,
+                    enable,
+                    &mut effects.resize_request,
+                );
+            }
+        } else {
+            apply_private_mode(&mut state, mode, enable, &mut effects.host_bytes);
+        }
+    }
+}
+
+fn private_mode_enabled(
+    state: &ControlState<'_>,
+    mode: PrivateMode,
+) -> bool {
+    is_private_mode_enabled(
+        state.modes,
+        state.screens.active,
+        *state.screens.on_alt_screen,
+        state.colors.dec,
+        state.cursor.current,
+        mode,
+    )
+}
+
+fn private_mode_to_restore(
+    state: &ControlState<'_>,
+    mode: PrivateMode,
+) -> Option<bool> {
+    let saved = *state.saved_modes.get(&mode)?;
+    let needs_restore = match mode {
+        // Reapplying these modes can switch buffers, clear text, or emit a
+        // report.
+        PrivateMode::AltScreen
+        | PrivateMode::AltScreenClear
+        | PrivateMode::AltScreenSave
+        | PrivateMode::VisibilityReporting => saved != private_mode_enabled(state, mode),
+        _ => true,
+    };
+    needs_restore.then_some(saved)
+}
+
+fn apply_deccolm(
+    screens: &mut ScreenBuffers<'_>,
+    modes: &mut TerminalModes,
+    metadata: &mut TerminalMetadata,
+    enable: bool,
+    pending_resize: &mut Option<(u32, u32)>,
+) {
+    if !modes.allow_deccolm || enable == modes.deccolm_saved_cols.is_some() {
+        return;
+    }
+    let ScreenBuffers {
+        active: screen,
+        stash,
+        viewport,
+        on_alt_screen,
+        ..
+    } = screens;
+    let old_cols = viewport.cols;
+    let new_cols = if enable {
+        modes.deccolm_saved_cols = Some(old_cols);
+        132
+    } else {
+        modes.deccolm_saved_cols.take().unwrap_or(old_cols)
+    };
+    let rows = viewport.rows;
+    let host_rows = rows + screen::status_line_rows(screen);
+    let primary_is_active = !**on_alt_screen;
+    for (screen, primary) in [
+        (&mut **screen, primary_is_active),
+        (&mut **stash, !primary_is_active),
+    ] {
+        let screen_rows = host_rows.saturating_sub(screen::status_line_rows(screen));
+        screen::resize_screen(
+            screen,
+            old_cols,
+            screen_rows,
+            new_cols,
+            screen_rows,
+            primary.then_some(&mut *metadata),
+        );
+    }
+    viewport.cols = new_cols;
+    *pending_resize = Some((new_cols, host_rows));
+    if !modes.decncsm {
+        screen::clear_visible(screen, viewport);
+    }
+    screen.scroll_top = 0;
+    screen.scroll_bottom = rows.saturating_sub(1);
+    screen.left_margin = 0;
+    screen.right_margin = new_cols.saturating_sub(1);
+    screen.cursor = screen::grid::Cursor::default();
+}
 
 pub(super) fn set_left_right_margin_mode(
     modes: &mut TerminalModes,
@@ -45,22 +182,25 @@ pub(super) fn set_national_replacement_mode(
     }
 }
 
-pub(super) fn apply_private_mode(
-    modes: &mut TerminalModes,
-    screen: &mut Screen,
-    stash: &mut Screen,
-    viewport: &mut Viewport,
-    on_alt_screen: &mut bool,
-    saved_alt_cursor_style: &mut Option<CursorStyle>,
-    cursor_style: &mut CursorStyle,
-    dec_color: &mut DecColorState,
-    palette: &ColorPalette,
-    mode: mode::PrivateMode,
+fn apply_private_mode(
+    state: &mut ControlState<'_>,
+    mode: PrivateMode,
     enable: bool,
-    view_hidden: bool,
-    cell_dimensions: (u32, u32),
     output: &mut Vec<u8>,
 ) {
+    let modes = &mut *state.modes;
+    let ScreenBuffers {
+        active: screen,
+        stash,
+        viewport,
+        on_alt_screen,
+        cell_width,
+        cell_height,
+        ..
+    } = &mut state.screens;
+    let cursor_style = &mut *state.cursor.current;
+    let saved_alt_cursor_style = &mut *state.cursor.saved_alt;
+    let dec_color = &mut *state.colors.dec;
     if mode == mode::PrivateMode::Decanm {
         modes.vt52_mode = !enable;
     } else if mode == mode::PrivateMode::Decscnm {
@@ -96,10 +236,11 @@ pub(super) fn apply_private_mode(
     } else if mode == mode::PrivateMode::VisibilityReporting {
         modes.visibility_reporting = enable;
         if enable {
-            write_visibility_report(output, modes.c1_mode, view_hidden);
+            write_visibility_report(output, modes.c1_mode, state.view_hidden);
         }
     } else if mode == mode::PrivateMode::InBandResize {
-        modes.in_band_resize = enable.then(|| TextAreaSize::new(viewport, cell_dimensions));
+        modes.in_band_resize =
+            enable.then(|| TextAreaSize::new(viewport, (*cell_width, *cell_height)));
         if let Some(size) = modes.in_band_resize {
             size.write_resize_report(modes.c1_mode, output);
         }
@@ -113,10 +254,9 @@ pub(super) fn apply_private_mode(
         dec_color.bold_blink_affects_background = enable;
     } else if mode == mode::PrivateMode::Dececm {
         dec_color.erase_to_screen = enable;
-        for screen in [&mut *screen, &mut *stash] {
+        for screen in [&mut **screen, &mut **stash] {
             sync_screen_erase_defaults(screen, dec_color);
         }
-    } else if mode == mode::PrivateMode::Deccolm {
     } else if !apply_mouse_mode(
         mode,
         enable,
@@ -132,9 +272,9 @@ pub(super) fn apply_private_mode(
             on_alt_screen,
             saved_alt_cursor_style,
             cursor_style,
-            palette,
+            state.colors.palette,
         );
-        for screen in [&mut *screen, &mut *stash] {
+        for screen in [&mut **screen, &mut **stash] {
             sync_screen_erase_defaults(screen, dec_color);
         }
     }
@@ -184,15 +324,15 @@ fn apply_screen_private_mode(
     }
 }
 
-pub(super) fn query_private_mode(
+fn is_private_mode_enabled(
     modes: &TerminalModes,
     screen: &Screen,
     on_alt_screen: bool,
     dec_color: &DecColorState,
     cursor_style: &CursorStyle,
     mode: mode::PrivateMode,
-) -> u8 {
-    let enabled = match mode {
+) -> bool {
+    match mode {
         mode::PrivateMode::Decanm => !modes.vt52_mode,
         mode::PrivateMode::Decscnm => modes.screen_reverse,
         mode::PrivateMode::Decarm => modes.decarm,
@@ -233,8 +373,7 @@ pub(super) fn query_private_mode(
         mode::PrivateMode::ColorSchemeReporting => modes.color_scheme_reporting,
         mode::PrivateMode::VisibilityReporting => modes.visibility_reporting,
         mode::PrivateMode::InBandResize => modes.in_band_resize.is_some(),
-    };
-    if enabled { 1 } else { 2 }
+    }
 }
 
 pub(super) fn query_private_mode_by_id(
@@ -251,7 +390,11 @@ pub(super) fn query_private_mode_by_id(
     let Ok(mode) = mode::PrivateMode::try_from(ps) else {
         return 0;
     };
-    query_private_mode(modes, screen, on_alt_screen, dec_color, cursor_style, mode)
+    if is_private_mode_enabled(modes, screen, on_alt_screen, dec_color, cursor_style, mode) {
+        1
+    } else {
+        2
+    }
 }
 
 fn query_ansi_mode(

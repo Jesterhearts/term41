@@ -723,6 +723,38 @@ fn saved_private_modes_restore_both_set_and_reset_states() {
 }
 
 #[test]
+fn private_mode_dispatch_uses_only_the_first_value_in_each_group() {
+    let mut t = crate::test_support::TestTerm::new_80x24();
+    t.process(b"\x1b[?2004:1004;9999:1004h\x1b[??1004h");
+    t.process(b"\x1b[?2004$p\x1b[?1004$p");
+    assert_eq!(t.take_pending_output(), b"\x1b[?2004;1$y\x1b[?1004;2$y");
+
+    t.process(b"\x1b[?2004:1004s\x1b[?2004l\x1b[?1004h");
+    t.process(b"\x1b[?9999:2004r\x1b[?2004$p");
+    t.process(b"\x1b[?2004:1004r\x1b[?2004$p\x1b[?1004$p");
+    assert_eq!(
+        t.effects.host_bytes,
+        b"\x1b[?2004;2$y\x1b[?2004;1$y\x1b[?1004;1$y"
+    );
+}
+
+#[test]
+fn restoring_deccolm_applies_mode_changes_in_parameter_order() {
+    let mut t = crate::test_support::TestTerm::new_80x24();
+    t.allow_host_resize();
+    t.process(b"\x1b[?40;3h\x1b[?40;3s\x1b[?3;40l");
+    assert_eq!(t.effects.resize_request.take(), Some((80, 24)));
+
+    t.process(b"\x1b[?3;40r");
+    assert_eq!(t.viewport.cols, 80);
+    assert_eq!(t.effects.resize_request, None);
+
+    t.process(b"\x1b[?3r");
+    assert_eq!(t.viewport.cols, 132);
+    assert_eq!(t.effects.resize_request, Some((132, 24)));
+}
+
+#[test]
 fn decrqm_reports_bracketed_paste() {
     let (mut screen, mut viewport) = setup();
     // Enable bracketed paste first, then query.

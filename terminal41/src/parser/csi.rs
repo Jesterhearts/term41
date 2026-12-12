@@ -39,9 +39,9 @@ use crate::screen::grid;
 
 mod private_modes;
 
-use private_modes::apply_private_mode;
+use private_modes::PrivateModeOperation;
+use private_modes::apply_private_modes;
 use private_modes::query_ansi_mode_by_id;
-use private_modes::query_private_mode;
 use private_modes::query_private_mode_by_id;
 
 fn cursor_report_position(
@@ -1046,10 +1046,19 @@ pub(crate) fn csi_apply(
         screen.cursor.col = col;
         screen.last_char = None;
     }
-    if let ParsedCsiAction::Main(action) = action {
-        apply_main_csi(state, action, effects);
-        return;
-    }
+    let action = match action {
+        ParsedCsiAction::Main(action) => return apply_main_csi(state, action, effects),
+        ParsedCsiAction::SetPrivateModes { enable, modes } => {
+            return apply_private_modes(state, modes, PrivateModeOperation::Set(enable), effects);
+        }
+        ParsedCsiAction::SavePrivateModes { modes } => {
+            return apply_private_modes(state, modes, PrivateModeOperation::Save, effects);
+        }
+        ParsedCsiAction::RestorePrivateModes { modes } => {
+            return apply_private_modes(state, modes, PrivateModeOperation::Restore, effects);
+        }
+        action => action,
+    };
     let crate::control::ControlState {
         screens,
         cursor,
@@ -1057,7 +1066,6 @@ pub(crate) fn csi_apply(
         modes,
         keyboard: kitty_keyboard,
         protocol,
-        saved_modes,
         view_hidden,
         metadata,
         ..
@@ -1067,14 +1075,12 @@ pub(crate) fn csi_apply(
         stash,
         viewport,
         on_alt_screen,
-        default_status_display: _,
-        cell_width,
-        cell_height,
+        ..
     } = screens;
     let crate::control::CursorStyles {
         default: default_cursor_style,
         current: cursor_style,
-        saved_alt: saved_alt_cursor_style,
+        ..
     } = cursor;
     let crate::control::TerminalColors {
         palette,
@@ -1106,137 +1112,11 @@ pub(crate) fn csi_apply(
                 action,
             );
         }
-        ParsedCsiAction::Main(_) => {
-            unreachable!("main CSI actions are applied before state is split")
-        }
-        ParsedCsiAction::SetPrivateModes { modes: params, .. }
-        | ParsedCsiAction::RestorePrivateModes { modes: params } => {
-            for p in params.iter() {
-                let Some(mode) = p
-                    .first()
-                    .and_then(|&value| mode::PrivateMode::try_from(value).ok())
-                else {
-                    continue;
-                };
-                let enable = match action {
-                    ParsedCsiAction::SetPrivateModes { enable, .. } => enable,
-                    _ => {
-                        let Some(&saved) = saved_modes.get(&mode) else {
-                            continue;
-                        };
-                        if (matches!(
-                            mode,
-                            mode::PrivateMode::AltScreen
-                                | mode::PrivateMode::AltScreenClear
-                                | mode::PrivateMode::AltScreenSave
-                        ) && saved == *on_alt_screen)
-                            || (mode == mode::PrivateMode::VisibilityReporting
-                                && saved == modes.visibility_reporting)
-                            || (!saved
-                                && matches!(
-                                    mode,
-                                    mode::PrivateMode::X10Mouse
-                                        | mode::PrivateMode::NormalMouse
-                                        | mode::PrivateMode::ButtonEventMouse
-                                        | mode::PrivateMode::AnyEventMouse
-                                        | mode::PrivateMode::Utf8Mouse
-                                        | mode::PrivateMode::SgrMouse
-                                        | mode::PrivateMode::UrxvtMouse
-                                        | mode::PrivateMode::SgrPixelsMouse
-                                )
-                                && query_private_mode(
-                                    modes,
-                                    screen,
-                                    *on_alt_screen,
-                                    dec_color,
-                                    cursor_style,
-                                    mode,
-                                ) == 2)
-                        {
-                            continue;
-                        }
-                        saved
-                    }
-                };
-                match mode {
-                    mode::PrivateMode::Deccolm => {
-                        if !modes.allow_deccolm || !feature_permissions.host_resize {
-                            continue;
-                        }
-                        if enable == modes.deccolm_saved_cols.is_some() {
-                            continue;
-                        }
-                        let new_cols = if enable {
-                            modes.deccolm_saved_cols = Some(viewport.cols);
-                            132
-                        } else {
-                            modes.deccolm_saved_cols.take().unwrap_or(viewport.cols)
-                        };
-                        let old_cols = viewport.cols;
-                        let rows = viewport.rows;
-                        let host_rows = rows + screen::status_line_rows(screen);
-                        for (s, primary) in [
-                            (&mut *screen, !*on_alt_screen),
-                            (&mut *stash, *on_alt_screen),
-                        ] {
-                            let screen_rows = host_rows.saturating_sub(screen::status_line_rows(s));
-                            screen::resize_screen(
-                                s,
-                                old_cols,
-                                screen_rows,
-                                new_cols,
-                                screen_rows,
-                                primary.then_some(&mut *metadata),
-                            );
-                        }
-                        viewport.cols = new_cols;
-                        *pending_resize = Some((new_cols, host_rows));
-                        if !modes.decncsm {
-                            screen::clear_visible(screen, viewport);
-                        }
-                        screen.scroll_top = 0;
-                        screen.scroll_bottom = rows.saturating_sub(1);
-                        screen.left_margin = 0;
-                        screen.right_margin = viewport.cols.saturating_sub(1);
-                        screen.cursor = grid::Cursor::default();
-                    }
-                    mode => apply_private_mode(
-                        modes,
-                        screen,
-                        stash,
-                        viewport,
-                        on_alt_screen,
-                        saved_alt_cursor_style,
-                        cursor_style,
-                        dec_color,
-                        palette,
-                        mode,
-                        enable,
-                        view_hidden,
-                        (cell_width, cell_height),
-                        pending_output,
-                    ),
-                }
-            }
-        }
-        ParsedCsiAction::SavePrivateModes { modes: params } => {
-            for p in params.iter() {
-                let Some(mode) = p
-                    .first()
-                    .and_then(|&value| mode::PrivateMode::try_from(value).ok())
-                else {
-                    continue;
-                };
-                let state = query_private_mode(
-                    modes,
-                    screen,
-                    *on_alt_screen,
-                    dec_color,
-                    cursor_style,
-                    mode,
-                );
-                saved_modes.insert(mode, state == 1);
-            }
+        ParsedCsiAction::Main(_)
+        | ParsedCsiAction::SetPrivateModes { .. }
+        | ParsedCsiAction::SavePrivateModes { .. }
+        | ParsedCsiAction::RestorePrivateModes { .. } => {
+            unreachable!("these CSI actions are applied before state is split")
         }
         ParsedCsiAction::SelectiveEraseDisplay { mode } => {
             screen::ensure_cursor_row_exists(screen, viewport);
