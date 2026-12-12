@@ -291,6 +291,7 @@ impl Screen {
                 rows: grid_rows,
                 scrollback_limit,
                 total_popped: 0,
+                last_popped_wrapped: false,
                 sized_text_changed: false,
                 combined_predecessor_row: None,
                 scrolled_rows: Vec::new(),
@@ -503,6 +504,7 @@ pub(super) fn start_command_block(
         )]),
         scrollback_limit: screen.grid.scrollback_limit,
         total_popped: 0,
+        last_popped_wrapped: false,
         sized_text_changed: false,
         combined_predecessor_row: None,
         scrolled_rows: Vec::new(),
@@ -657,6 +659,7 @@ fn reset_active_command_block(
         screen.grid.default_bg_source,
     ));
     screen.grid.total_popped = 0;
+    screen.grid.last_popped_wrapped = false;
     screen.images.clear();
     screen.active_command_block_started = true;
     screen.cursor.row = 0;

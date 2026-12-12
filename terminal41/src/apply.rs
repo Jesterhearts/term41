@@ -17,6 +17,7 @@ use crate::screen;
 use crate::screen::palette_sync::apply_screen_palette;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
 use crate::snapshot_dirty;
+use crate::snapshot_dirty::SearchDirtyScope;
 use crate::snapshot_dirty::SnapshotDirtyScope;
 use crate::snapshot_dirty::action_clears_history_blocks;
 
@@ -178,6 +179,7 @@ pub(crate) fn apply(
     }
     let mut dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
     let dirty_scope = snapshot_dirty::snapshot_dirty_scope(terminal, &action, dirty_before);
+    let search_scope = snapshot_dirty::search_dirty_scope(&action, dirty_before);
     if dirty_scope == SnapshotDirtyScope::CursorRows {
         snapshot_dirty::capture_cursor_row(terminal, &mut dirty_before);
     }
@@ -302,7 +304,7 @@ pub(crate) fn apply(
     {
         effects.input_context_changed = true;
     }
-    snapshot_dirty::mark_snapshot_dirty_after(terminal, dirty_before, dirty_scope);
+    snapshot_dirty::mark_snapshot_dirty_after(terminal, dirty_before, dirty_scope, search_scope);
     pending
 }
 
@@ -322,11 +324,9 @@ pub(crate) fn apply_repeat_slice(
     } else {
         ParsedCsiAction::Main(MainCsiAction::RepeatLastChar { count })
     };
-    let scope = snapshot_dirty::snapshot_dirty_scope(
-        terminal,
-        &dispatch::TerminalAction::Csi(dispatch::CsiAction::Parsed(action.clone())),
-        before,
-    );
+    let classified = dispatch::TerminalAction::Csi(dispatch::CsiAction::Parsed(action.clone()));
+    let scope = snapshot_dirty::snapshot_dirty_scope(terminal, &classified, before);
+    let search_scope = snapshot_dirty::search_dirty_scope(&classified, before);
     let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
     crate::parser::csi_apply(crate::control::ControlState::new(terminal), action, effects);
     terminal.invalidate_scrolled_selection();
@@ -334,7 +334,7 @@ pub(crate) fn apply_repeat_slice(
     {
         terminal.snapshot.mark_all();
     }
-    snapshot_dirty::mark_snapshot_dirty_after(terminal, before, scope);
+    snapshot_dirty::mark_snapshot_dirty_after(terminal, before, scope, search_scope);
 }
 
 fn rebase_selection_before_clearing_blocks(terminal: &mut Terminal) {
@@ -438,6 +438,7 @@ pub fn place_sixel_image(
         terminal,
         dirty_before,
         SnapshotDirtyScope::CursorRows,
+        SearchDirtyScope::Snapshot,
     );
 }
 
@@ -459,7 +460,12 @@ pub fn apply_prepared_kitty_file(
         &mut effects.host_bytes,
     );
     terminal.settle_scrollback();
-    snapshot_dirty::mark_snapshot_dirty_after(terminal, dirty_before, SnapshotDirtyScope::All);
+    snapshot_dirty::mark_snapshot_dirty_after(
+        terminal,
+        dirty_before,
+        SnapshotDirtyScope::All,
+        SearchDirtyScope::Snapshot,
+    );
     effects
 }
 

@@ -17,6 +17,13 @@ pub(crate) enum SnapshotDirtyScope {
     All,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SearchDirtyScope {
+    None,
+    CursorRows,
+    Snapshot,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SnapshotDirtyBaseline {
     active_display: screen::ActiveDisplay,
@@ -24,6 +31,8 @@ pub(crate) struct SnapshotDirtyBaseline {
     cursor_col: u32,
     cursor_snapshot_row: Option<u32>,
     scroll_bottom: u32,
+    full_scroll_region: bool,
+    screen_epoch: u64,
     grid_rows_len: usize,
     total_popped: usize,
     document_origin: u64,
@@ -87,6 +96,11 @@ pub(crate) fn snapshot_dirty_baseline(terminal: &Terminal) -> SnapshotDirtyBasel
         cursor_col: terminal.active.cursor.col,
         cursor_snapshot_row: None,
         scroll_bottom: terminal.active.scroll_bottom,
+        full_scroll_region: terminal.active.scroll_top == 0
+            && terminal.active.scroll_bottom == terminal.viewport.rows - 1
+            && terminal.active.left_margin == 0
+            && terminal.active.right_margin == terminal.viewport.cols - 1,
+        screen_epoch: terminal.images.screen_epoch,
         grid_rows_len: terminal.active.grid.rows.len(),
         total_popped: terminal.active.grid.total_popped,
         document_origin: if terminal.on_alt_screen {
@@ -192,10 +206,40 @@ fn basic_action_dirty_scope(
     }
 }
 
+pub(crate) fn search_dirty_scope(
+    action: &dispatch::TerminalAction<'_>,
+    before: SnapshotDirtyBaseline,
+) -> SearchDirtyScope {
+    use dispatch::BasicAction;
+    use dispatch::TerminalAction;
+
+    use crate::parser::ParsedEscAction;
+
+    match action {
+        TerminalAction::Basic(BasicAction::Execute(byte))
+            if !matches!(byte, b'\n' | b'\x0b' | b'\x0c') =>
+        {
+            SearchDirtyScope::None
+        }
+        TerminalAction::Csi(CsiAction::Parsed(ParsedCsiAction::Main(
+            MainCsiAction::SetGraphicsRendition { .. },
+        ))) => SearchDirtyScope::None,
+        TerminalAction::Basic(_)
+        | TerminalAction::Esc(dispatch::EscAction::Parsed(
+            ParsedEscAction::Index | ParsedEscAction::NextLine,
+        ))
+        | TerminalAction::Csi(CsiAction::Parsed(ParsedCsiAction::Main(
+            MainCsiAction::RepeatLastChar { .. },
+        ))) if before.full_scroll_region && !before.page_memory => SearchDirtyScope::CursorRows,
+        _ => SearchDirtyScope::Snapshot,
+    }
+}
+
 pub(crate) fn mark_snapshot_dirty_after(
     terminal: &mut Terminal,
     before: SnapshotDirtyBaseline,
     scope: SnapshotDirtyScope,
+    search_scope: SearchDirtyScope,
 ) {
     let sized_text_changed = std::mem::take(&mut terminal.active.grid.sized_text_changed);
     let predecessor = terminal.active.grid.combined_predecessor_row.take();
@@ -203,8 +247,16 @@ pub(crate) fn mark_snapshot_dirty_after(
         return;
     }
     let mut after = snapshot_dirty_baseline(terminal);
+    let predecessor = predecessor.and_then(|row| row.checked_sub(after.total_popped));
     if terminal.search.active && !terminal.search.query.is_empty() {
-        mark_search_dirty(terminal, before, after, scope, sized_text_changed);
+        mark_search_dirty(
+            terminal,
+            before,
+            after,
+            scope,
+            search_scope,
+            sized_text_changed,
+        );
         if let Some(row) = predecessor {
             let row = after.document_origin + (after.total_popped + row) as u64;
             terminal.search.invalidate_rows(row..row + 1);
@@ -265,9 +317,14 @@ fn mark_search_dirty(
     before: SnapshotDirtyBaseline,
     after: SnapshotDirtyBaseline,
     scope: SnapshotDirtyScope,
+    search_scope: SearchDirtyScope,
     sized_text_changed: bool,
 ) {
     if sized_text_changed
+        || before.screen_epoch != after.screen_epoch
+        || before.page_memory != after.page_memory
+        || (after.page_memory && before.viewport_top != after.viewport_top)
+        || before.viewport_rows != after.viewport_rows
         || before.document_origin != after.document_origin
         || before.total_popped > after.total_popped
         || before.viewport_cols != after.viewport_cols
@@ -277,7 +334,10 @@ fn mark_search_dirty(
     }
     let before_top = before.document_origin + (before.total_popped + before.viewport_top) as u64;
     let after_top = after.document_origin + (after.total_popped + after.viewport_top) as u64;
-    if scope == SnapshotDirtyScope::All {
+    if matches!(search_scope, SearchDirtyScope::None) {
+        return;
+    }
+    if matches!(search_scope, SearchDirtyScope::Snapshot) && scope == SnapshotDirtyScope::All {
         terminal.search.invalidate_rows(
             before_top.min(after_top)
                 ..(before_top + u64::from(before.viewport_rows))

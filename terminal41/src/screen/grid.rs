@@ -90,6 +90,7 @@ pub struct Grid {
     /// Running count of rows popped from the front (for image position
     /// tracking).
     pub total_popped: usize,
+    pub(crate) last_popped_wrapped: bool,
     /// A write can touch sized text outside the cursor row.
     pub(crate) sized_text_changed: bool,
     pub(crate) combined_predecessor_row: Option<usize>,
@@ -196,6 +197,7 @@ impl Grid {
         sized::erase_split_at(self, 1);
         let row = self.rows.pop_front()?;
         self.total_popped += 1;
+        self.last_popped_wrapped = row.wrapped;
         Some(row)
     }
 
@@ -294,6 +296,7 @@ mod tests {
             rows: grid_rows,
             scrollback_limit: 1000,
             total_popped: 0,
+            last_popped_wrapped: false,
             sized_text_changed: false,
             combined_predecessor_row: None,
             scrolled_rows: Vec::new(),
@@ -695,6 +698,7 @@ mod tests {
             rows,
             scrollback_limit: 1000,
             total_popped: 0,
+            last_popped_wrapped: false,
             sized_text_changed: false,
             combined_predecessor_row: None,
             scrolled_rows: Vec::new(),
@@ -1041,6 +1045,7 @@ mod tests {
             rows: VecDeque::new(),
             scrollback_limit: 1000,
             total_popped: 0,
+            last_popped_wrapped: false,
             sized_text_changed: false,
             combined_predecessor_row: None,
             scrolled_rows: Vec::new(),
@@ -1112,6 +1117,7 @@ mod tests {
             rows: VecDeque::new(),
             scrollback_limit: 2,
             total_popped: 0,
+            last_popped_wrapped: false,
             sized_text_changed: false,
             combined_predecessor_row: None,
             scrolled_rows: Vec::new(),
@@ -1141,6 +1147,7 @@ mod tests {
             rows: VecDeque::new(),
             scrollback_limit: 0,
             total_popped: 0,
+            last_popped_wrapped: false,
             sized_text_changed: false,
             combined_predecessor_row: None,
             scrolled_rows: Vec::new(),

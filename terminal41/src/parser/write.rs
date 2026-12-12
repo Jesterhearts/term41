@@ -1356,7 +1356,7 @@ fn try_extend_prev_main_cell(
     );
     let result = try_extend_row_cell(row, prev_col, s, legacy_emoji_compatibility)?;
     if prev_row != active_row {
-        screen.grid.combined_predecessor_row = Some(prev_row);
+        screen.grid.combined_predecessor_row = Some(screen.grid.total_popped + prev_row);
     }
     Some(result)
 }

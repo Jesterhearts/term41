@@ -73,6 +73,7 @@ pub struct SearchState {
     // later snapshots rather than holding the terminal lock for a full scan.
     scan: Option<SearchScan>,
     scan_focus: Option<MatchSpan>,
+    active_base: u64,
     results_pending: bool,
     pending_steps: isize,
     scroll_after_edit: bool,
@@ -92,7 +93,7 @@ impl SearchState {
         &mut self,
         rows: Range<u64>,
     ) {
-        if self.active && !self.query.is_empty() && !self.restart {
+        if !rows.is_empty() && self.active && !self.query.is_empty() && !self.restart {
             self.dirty_rows = Some(self.dirty_rows.take().map_or_else(
                 || rows.clone(),
                 |dirty| dirty.start.min(rows.start)..dirty.end.max(rows.end),
@@ -131,6 +132,12 @@ impl SearchState {
             self.matches.get(old_idx).copied()
         };
         let mut changed = screen_changed;
+        let cut_wrapped_line = !screen_changed
+            && !self.restart
+            && layout.active_base > self.active_base
+            && screen.grid.last_popped_wrapped
+            && !screen::page_memory_active(screen);
+        self.active_base = layout.active_base;
         if screen_changed || self.restart {
             self.restart = false;
             changed |= !self.matches.is_empty();
@@ -148,6 +155,28 @@ impl SearchState {
             layout.active_start..layout.active_base,
             Vec::new(),
         );
+        if cut_wrapped_line && layout.active_base < layout.end {
+            let first = self
+                .matches
+                .partition_point(|span| span.end_row < layout.active_base);
+            let crossing = self
+                .matches
+                .get(first)
+                .is_some_and(|span| span.row < layout.active_base);
+            if crossing {
+                self.matches.remove(first);
+                changed = true;
+            }
+            let partial = self.scan.as_ref().is_some_and(|scan| {
+                scan.matcher
+                    .matched
+                    .front()
+                    .is_some_and(|point| point.row < layout.active_base)
+            });
+            if crossing || partial {
+                self.invalidate_rows(layout.active_base..layout.active_base + 1);
+            }
+        }
         changed |= replace_matches(&mut self.matches, layout.end..u64::MAX, Vec::new());
         if let Some(rows) = self.dirty_rows.take() {
             let start = rows.start.max(layout.first);
@@ -543,6 +572,7 @@ fn recompute_matches(
         return;
     }
     let layout = SearchLayout::new(screen, viewport, search.on_alt_screen);
+    search.active_base = layout.active_base;
     let mut scan = SearchScan::new(&search.query, layout.first..layout.end, false);
     if let Some((_, matches)) = scan.advance(&search.query, screen, viewport, &layout, None) {
         search.matches = matches;
@@ -554,6 +584,7 @@ fn reset_scan(search: &mut SearchState) {
     search.dirty_rows = None;
     search.scan = None;
     search.scan_focus = None;
+    search.active_base = 0;
     search.results_pending = false;
     search.pending_steps = 0;
     search.scroll_after_edit = false;
@@ -661,7 +692,16 @@ impl SearchScan {
         deadline: Option<Instant>,
     ) -> Option<(Range<u64>, Vec<MatchSpan>)> {
         let expired = || deadline.is_some_and(|time| Instant::now() >= time);
-        self.next = self.next.clamp(layout.first, layout.end);
+        let next = self.next.clamp(layout.first, layout.end);
+        if next != self.next
+            || self.matcher.matched.front().is_some_and(|point| {
+                point.row < layout.first
+                    || (layout.active_start..layout.active_base).contains(&point.row)
+            })
+        {
+            self.matcher.clear();
+        }
+        self.next = next;
         self.end = self.end.min(layout.end);
         if self.rewind {
             if let Some((base, rows, local)) = layout.blocks(screen, self.next).next()
@@ -905,6 +945,32 @@ mod tests {
     }
 
     #[test]
+    fn recycling_discards_a_partial_wrapped_match_at_the_scan_cursor() {
+        let mut term = TestTerm::new(2, 3, 0, 16, 8);
+        term.process(b"aaaaaa");
+        term.inner.update_search(SearchAction::Open);
+        edit_query(&mut term.inner.search, |query| query.push_str("aaa"));
+        term.inner.refresh_search_matches(Some(Instant::now()));
+        let scan = term.search.scan.as_ref().unwrap();
+        assert_eq!(scan.next, 1);
+        assert_eq!(scan.matcher.matched.len(), 2);
+
+        term.process(b"\r\n");
+        term.inner.refresh_search_matches(Some(Instant::now()));
+        assert!(term.search.matches.is_empty());
+        term.inner.refresh_search_matches(None);
+        assert_eq!(
+            term.search.matches,
+            [MatchSpan {
+                row: 1,
+                start_col: 0,
+                end_row: 2,
+                end_col: 0,
+            }]
+        );
+    }
+
+    #[test]
     fn find_does_not_join_hard_lines_or_command_blocks() {
         let mut term = TestTerm::new(4, 8, 100, 16, 8);
         term.process(b"abcd\r\nefgh\x1b]133;A\x07ijkl");
@@ -969,6 +1035,48 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2, 3]
         );
+    }
+
+    #[test]
+    fn budgeted_find_keeps_progress_while_full_scrollback_recycles() {
+        let mut term = TestTerm::new(16, 4, 24, 16, 8);
+        term.process("hit old\r\n".repeat(32).as_bytes());
+        term.inner.update_search(SearchAction::Open);
+        edit_query(&mut term.inner.search, |query| query.push_str("hit"));
+        term.inner.refresh_search_matches(Some(Instant::now()));
+        let mut previous_next = term.search.scan.as_ref().unwrap().next;
+        let mut completed_while_recycling = false;
+        for batch in 0..40 {
+            let line = format!("\x1b[32mhit {batch}\x1b[0m\r\n");
+            let previous_popped = term.active.grid.total_popped;
+            term.process(line.as_bytes());
+            assert_eq!(term.active.grid.total_popped, previous_popped + 1);
+            for _ in 0..2 {
+                term.inner.refresh_search_matches(Some(Instant::now()));
+                if let Some(scan) = &term.search.scan {
+                    if !completed_while_recycling {
+                        assert!(scan.next > previous_next);
+                    }
+                    previous_next = scan.next;
+                } else {
+                    completed_while_recycling = true;
+                    let mut reference = SearchState {
+                        query: "hit".into(),
+                        ..SearchState::default()
+                    };
+                    recompute_matches(&mut reference, term.active(), term.viewport());
+                    assert_eq!(term.search.matches, reference.matches);
+                }
+                assert!(term.search.matches.len() < term.active.grid.rows.len());
+                assert!(
+                    term.search
+                        .matches
+                        .iter()
+                        .all(|span| { span.row >= term.active.grid.total_popped as u64 })
+                );
+            }
+        }
+        assert!(completed_while_recycling);
     }
 
     #[test]
