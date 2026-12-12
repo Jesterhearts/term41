@@ -14,6 +14,7 @@ oxideav-core      = { version = "0.1.43", optional = true }
 oxideav-image     = { version = "0.0.7", optional = true }
 oxideav-meta      = { version = "0.0.4", default-features = false, features = ["av1", "avi", "ffv1", "gif", "h264", "h265", "mjpeg", "mkv", "mov", "mp4", "mpeg4video", "prores", "vp8", "vp9"], optional = true }
 palette.workspace = true
+parking_lot.workspace = true
 png.workspace     = true
 vtepp.workspace   = true
 zune-jpeg         = "0.5.15"

@@ -14,6 +14,9 @@ use std::io::Seek;
 use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use parking_lot::RwLock;
 
 use crate::DecodedImage;
 
@@ -624,19 +627,98 @@ pub struct KittyImageStore {
     /// Identity of each image transmission. Frame mutations preserve identity;
     /// replacing the root invalidates placements bound to its previous
     /// identity.
-    image_generations: HashMap<u32, u64>,
+    placements: KittyPlacementLookup,
     next_generation: u64,
-    /// Virtual placements used by Unicode placeholders, keyed by
-    /// `(image_id, placement_id)`.
-    virtual_placements: BTreeMap<(u32, u32), KittyVirtualPlacement>,
     next_virtual_generation: u64,
-    virtual_placement_revision: u64,
     /// Maps client-assigned image numbers to terminal-assigned image ids.
     numbered_images: HashMap<u32, Vec<u32>>,
     /// Next auto-assigned image id (when client sends `I=` without `i=`).
     next_id: u32,
     /// Decoded image bytes currently retained in `images`.
     used_bytes: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct KittyPlacementIndex {
+    image_generations: HashMap<u32, u64>,
+    virtual_placements: BTreeMap<(u32, u32), KittyVirtualPlacement>,
+    virtual_revision: u64,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct KittyPlacementLookup(Arc<RwLock<KittyPlacementIndex>>);
+
+impl KittyPlacementLookup {
+    pub fn read(&self) -> parking_lot::RwLockReadGuard<'_, KittyPlacementIndex> {
+        self.0.read()
+    }
+}
+
+impl KittyPlacementIndex {
+    pub fn image_generation(
+        &self,
+        id: u32,
+    ) -> u64 {
+        self.image_generations.get(&id).copied().unwrap_or(0)
+    }
+
+    pub fn virtual_revision(&self) -> u64 {
+        self.virtual_revision
+    }
+
+    pub fn has_virtual_placements(&self) -> bool {
+        !self.virtual_placements.is_empty()
+    }
+
+    pub fn virtual_placement(
+        &self,
+        image_id: u32,
+        placement_id: u32,
+    ) -> Option<&KittyVirtualPlacement> {
+        if placement_id != 0 {
+            return self.virtual_placements.get(&(image_id, placement_id));
+        }
+        self.virtual_placements
+            .range((image_id, 0)..=(image_id, u32::MAX))
+            .next()
+            .map(|(_, placement)| placement)
+    }
+
+    fn remove_virtual_placements(
+        &mut self,
+        image_id: u32,
+        placement_id: Option<u32>,
+    ) {
+        let before = self.virtual_placements.len();
+        if let Some(placement_id) = placement_id {
+            self.virtual_placements.remove(&(image_id, placement_id));
+        } else {
+            self.virtual_placements.retain(|&(id, _), _| id != image_id);
+        }
+        if self.virtual_placements.len() != before {
+            self.mark_virtual_placements_changed();
+        }
+    }
+
+    fn remove_virtual_placements_range(
+        &mut self,
+        lo: u32,
+        hi: u32,
+    ) {
+        let before = self.virtual_placements.len();
+        self.virtual_placements
+            .retain(|&(id, _), _| id < lo || id > hi);
+        if self.virtual_placements.len() != before {
+            self.mark_virtual_placements_changed();
+        }
+    }
+
+    fn mark_virtual_placements_changed(&mut self) {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        self.virtual_revision = NEXT.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 const MAX_STORED_IMAGES: usize = 8192;
@@ -679,11 +761,9 @@ impl KittyImageStore {
     pub fn new() -> Self {
         Self {
             images: HashMap::new(),
-            image_generations: HashMap::new(),
+            placements: Default::default(),
             next_generation: 1,
-            virtual_placements: BTreeMap::new(),
             next_virtual_generation: 1,
-            virtual_placement_revision: 0,
             numbered_images: HashMap::new(),
             next_id: 1,
             used_bytes: 0,
@@ -755,8 +835,9 @@ impl KittyImageStore {
         self.used_bytes = self.projected_storage_bytes(id, &image);
         self.images
             .insert(id, StoredImage::new(image, self.next_generation));
-        self.remove_virtual_placements(id, None);
-        self.image_generations.insert(id, self.next_generation);
+        let mut index = self.placements.0.write();
+        index.remove_virtual_placements(id, None);
+        index.image_generations.insert(id, self.next_generation);
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         Ok(())
     }
@@ -786,6 +867,8 @@ impl KittyImageStore {
         }
         if !self.can_store(id, &image, max_storage_bytes) {
             let mut candidates: Vec<_> = self
+                .placements
+                .read()
                 .image_generations
                 .iter()
                 .filter(|&(&candidate, _)| candidate != id && !protected.contains(&candidate))
@@ -839,7 +922,15 @@ impl KittyImageStore {
         &self,
         id: u32,
     ) -> u64 {
-        self.image_generations.get(&id).copied().unwrap_or(0)
+        self.placements.read().image_generation(id)
+    }
+
+    pub fn placement_lookup(&self) -> KittyPlacementLookup {
+        self.placements.clone()
+    }
+
+    pub fn placement_index(&self) -> parking_lot::RwLockReadGuard<'_, KittyPlacementIndex> {
+        self.placements.read()
     }
 
     /// Revision of an image and its explicit updates, independent of placement
@@ -868,9 +959,10 @@ impl KittyImageStore {
         image_id: u32,
         cmd: &KittyCommand,
     ) -> Result<(), KittyStoreError> {
+        let mut index = self.placements.0.write();
         let key = (image_id, cmd.placement_id);
-        if self.virtual_placements.len() >= MAX_VIRTUAL_PLACEMENTS
-            && !self.virtual_placements.contains_key(&key)
+        if index.virtual_placements.len() >= MAX_VIRTUAL_PLACEMENTS
+            && !index.virtual_placements.contains_key(&key)
         {
             return Err(KittyStoreError::StorageLimitExceeded);
         }
@@ -886,15 +978,16 @@ impl KittyImageStore {
             cell_x_offset: cmd.cell_x_offset,
             cell_y_offset: cmd.cell_y_offset,
             z_index: cmd.z_index,
-            identity: self
+            identity: index
                 .virtual_placements
                 .get(&key)
                 .map_or(self.next_virtual_generation, |placement| placement.identity),
             generation: self.next_virtual_generation,
         };
         self.next_virtual_generation = self.next_virtual_generation.wrapping_add(1).max(1);
-        self.virtual_placements.insert(key, placement);
-        self.mark_virtual_placements_changed();
+        index.virtual_placements.insert(key, placement);
+        index.mark_virtual_placements_changed();
+        drop(index);
         self.mark_image_updated(image_id);
         Ok(())
     }
@@ -904,41 +997,31 @@ impl KittyImageStore {
         &self,
         image_id: u32,
     ) -> bool {
-        self.virtual_placements.len() < MAX_VIRTUAL_PLACEMENTS
-            || self
+        let index = self.placements.read();
+        index.virtual_placements.len() < MAX_VIRTUAL_PLACEMENTS
+            || index
                 .virtual_placements
                 .keys()
                 .any(|(id, _)| *id == image_id)
     }
 
-    /// Invalidates lookups that map placeholder text to virtual placements.
-    pub fn virtual_placement_revision(&self) -> u64 {
-        self.virtual_placement_revision
-    }
-
     pub fn has_virtual_placements(&self) -> bool {
-        !self.virtual_placements.is_empty()
+        self.placements.read().has_virtual_placements()
     }
 
-    fn mark_virtual_placements_changed(&mut self) {
-        use std::sync::atomic::AtomicU64;
-        use std::sync::atomic::Ordering;
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        self.virtual_placement_revision = NEXT.fetch_add(1, Ordering::Relaxed);
+    pub fn virtual_placement_revision(&self) -> u64 {
+        self.placements.read().virtual_revision()
     }
 
     pub fn virtual_placement(
         &self,
         image_id: u32,
         placement_id: u32,
-    ) -> Option<&KittyVirtualPlacement> {
-        if placement_id != 0 {
-            return self.virtual_placements.get(&(image_id, placement_id));
-        }
-        self.virtual_placements
-            .range((image_id, 0)..=(image_id, u32::MAX))
-            .next()
-            .map(|(_, placement)| placement)
+    ) -> Option<KittyVirtualPlacement> {
+        self.placements
+            .read()
+            .virtual_placement(image_id, placement_id)
+            .cloned()
     }
 
     pub fn remove_virtual_placements(
@@ -946,15 +1029,10 @@ impl KittyImageStore {
         image_id: u32,
         placement_id: Option<u32>,
     ) {
-        let before = self.virtual_placements.len();
-        if let Some(placement_id) = placement_id {
-            self.virtual_placements.remove(&(image_id, placement_id));
-        } else {
-            self.virtual_placements.retain(|&(id, _), _| id != image_id);
-        }
-        if self.virtual_placements.len() != before {
-            self.mark_virtual_placements_changed();
-        }
+        self.placements
+            .0
+            .write()
+            .remove_virtual_placements(image_id, placement_id);
     }
 
     pub fn remove_virtual_placements_range(
@@ -962,12 +1040,10 @@ impl KittyImageStore {
         lo: u32,
         hi: u32,
     ) {
-        let before = self.virtual_placements.len();
-        self.virtual_placements
-            .retain(|&(id, _), _| id < lo || id > hi);
-        if self.virtual_placements.len() != before {
-            self.mark_virtual_placements_changed();
-        }
+        self.placements
+            .0
+            .write()
+            .remove_virtual_placements_range(lo, hi);
     }
 
     /// Remove one image id and any image-number aliases that resolve to it.
@@ -978,8 +1054,11 @@ impl KittyImageStore {
         if let Some(image) = self.images.remove(&id) {
             self.used_bytes = self.used_bytes.saturating_sub(image.storage_bytes());
         }
-        self.image_generations.remove(&id);
-        self.remove_virtual_placements(id, None);
+        {
+            let mut index = self.placements.0.write();
+            index.image_generations.remove(&id);
+            index.remove_virtual_placements(id, None);
+        }
         self.remove_numbered_ids(|candidate| candidate == id);
     }
 
@@ -996,9 +1075,7 @@ impl KittyImageStore {
     /// Drop all stored images and aliases.
     pub fn clear(&mut self) {
         self.images.clear();
-        self.image_generations.clear();
-        self.virtual_placements.clear();
-        self.virtual_placement_revision = 0;
+        *self.placements.0.write() = KittyPlacementIndex::default();
         self.numbered_images.clear();
         self.used_bytes = 0;
     }
@@ -1009,15 +1086,17 @@ impl KittyImageStore {
         lo: u32,
         hi: u32,
     ) {
+        let mut index = self.placements.0.write();
         self.images.retain(|&id, image| {
             let keep = id < lo || id > hi;
             if !keep {
                 self.used_bytes = self.used_bytes.saturating_sub(image.storage_bytes());
-                self.image_generations.remove(&id);
+                index.image_generations.remove(&id);
             }
             keep
         });
-        self.remove_virtual_placements_range(lo, hi);
+        index.remove_virtual_placements_range(lo, hi);
+        drop(index);
         self.remove_numbered_ids(|id| (lo..=hi).contains(&id));
     }
 
@@ -1045,13 +1124,15 @@ impl KittyImageStore {
         &mut self,
         retained: &HashSet<u32>,
     ) -> bool {
-        let Some(id) = self
+        let id = self
+            .placements
+            .read()
             .image_generations
             .iter()
             .filter(|(id, _)| !retained.contains(id))
             .min_by_key(|(_, generation)| *generation)
-            .map(|(id, _)| *id)
-        else {
+            .map(|(id, _)| *id);
+        let Some(id) = id else {
             return false;
         };
         self.remove(id);

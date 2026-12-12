@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -6,6 +7,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use image41::DecodedImage;
+use image41::kitty::KittyPlacementIndex;
 
 use crate::screen;
 use crate::screen::Screen;
@@ -334,15 +336,15 @@ pub(crate) enum PlacementAnchor {
 
 pub(crate) fn resolve_placement_anchor(
     images: &BTreeMap<u64, PlacedImage>,
-    store: &image41::kitty::KittyImageStore,
+    index: &KittyPlacementIndex,
     relative: RelativePlacement,
     replacing: Option<u64>,
 ) -> Result<PlacementAnchor, &'static str> {
     let anchor = walk_parent_anchors(images, relative, replacing, |parent| {
-        kitty_placement_is_current(parent, store)
+        kitty_placement_is_current(parent, index)
     })?;
     if let PlacementAnchor::Virtual(parent, ..) = anchor
-        && store
+        && index
             .virtual_placement(parent.image_id, parent.placement_id)
             .is_none_or(|placement| VirtualParent::from(placement) != parent)
     {
@@ -353,12 +355,12 @@ pub(crate) fn resolve_placement_anchor(
 
 pub(crate) fn kitty_placement_is_current(
     image: &PlacedImage,
-    store: &image41::kitty::KittyImageStore,
+    index: &KittyPlacementIndex,
 ) -> bool {
     match image.image {
         PlacedImageData::Kitty { generation, .. } => image
             .kitty_image_id
-            .is_some_and(|id| store.image_generation(id) == generation),
+            .is_some_and(|id| index.image_generation(id) == generation),
         PlacedImageData::Inline(_) | PlacedImageData::Iterm { .. } => true,
     }
 }
@@ -491,36 +493,38 @@ pub(super) fn retain_image_roots(
     }
 }
 
-pub(super) fn physical_anchor(
+pub(crate) fn positioned_anchor<'a>(
     image: &PlacedImage,
     images: &BTreeMap<u64, PlacedImage>,
-) -> Option<(i64, i64)> {
-    let Some(relative) = image.relative_to else {
-        return Some((image.row as i64, i64::from(image.col)));
-    };
-    match walk_parent_anchors(images, relative, None, |_| true).ok()? {
-        PlacementAnchor::Grid(row, col) => Some((row, col)),
-        PlacementAnchor::Virtual(..) => None,
-    }
-}
-
-pub(crate) fn positioned_anchor(
-    image: &PlacedImage,
-    images: &BTreeMap<u64, PlacedImage>,
-    store: &image41::kitty::KittyImageStore,
-    virtual_anchors: &VirtualAnchors,
+    index: &KittyPlacementIndex,
+    virtual_anchors: impl FnOnce() -> Option<&'a VirtualAnchors>,
     rendered_base: usize,
 ) -> Option<(i64, i64)> {
+    if !kitty_placement_is_current(image, index) {
+        return None;
+    }
     match image.relative_to {
-        Some(relative) => match resolve_placement_anchor(images, store, relative, None).ok()? {
+        Some(relative) => match resolve_placement_anchor(images, index, relative, None).ok()? {
             PlacementAnchor::Grid(row, col) => Some((row, col)),
             PlacementAnchor::Virtual(parent, row_offset, col_offset) => {
-                let &(row, col) = virtual_anchors.get(&parent)?;
+                let &(row, col) = virtual_anchors()?.get(&parent)?;
                 Some((row - rendered_base as i64 + row_offset, col + col_offset))
             }
         },
         None => Some((image.row as i64, i64::from(image.col))),
     }
+}
+
+pub(super) fn image_screen_column(
+    rows: &VecDeque<crate::Row>,
+    row: i64,
+    col: i64,
+) -> i64 {
+    let scale = usize::try_from(row)
+        .ok()
+        .and_then(|row| rows.get(row))
+        .map_or(1, |row| row.line_attr.text_layout().0.columns_per_cell());
+    col.saturating_mul(i64::from(scale))
 }
 
 impl PlacedImage {
@@ -670,6 +674,46 @@ impl PlacedImage {
                 .kitty_geometry
                 .map_or(0, |geometry| geometry.clipped_pixels),
         }
+    }
+
+    pub(crate) fn kitty_rect(
+        &self,
+        cell_width: u32,
+        row_pitch: f32,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let geometry = self.kitty_geometry?;
+        geometry
+            .render_fit()?
+            .kitty_rect(geometry.source_size, (cell_width as f32, row_pitch))
+    }
+
+    pub(super) fn layout_extent(
+        &self,
+        col: i64,
+        cols: u32,
+        cell_size: (u32, u32),
+    ) -> Option<i64> {
+        let (cell_width, cell_height) = cell_size;
+        let left = i128::from(col) * i128::from(cell_width);
+        let right = i128::from(cols) * i128::from(cell_width);
+        if let Some((x, y, width, height)) = self.kitty_rect(cell_width, cell_height as f32) {
+            let left = left as f64 + f64::from(x);
+            let bottom = f64::from(y + height);
+            if width > 0.0
+                && height > 0.0
+                && bottom > 0.0
+                && left < right as f64
+                && left + f64::from(width) > 0.0
+            {
+                return Some((bottom / f64::from(cell_height)).ceil() as i64);
+            }
+        } else {
+            let left = left + i128::from(self.cell_x_offset);
+            if left < right && left + i128::from(self.display_width) > 0 {
+                return Some(self.rows_from_anchor(cell_height) as i64);
+            }
+        }
+        None
     }
 
     pub(crate) fn rows_from_anchor(

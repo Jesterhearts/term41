@@ -306,9 +306,13 @@ impl Terminal {
             viewport,
             palette,
             default_status_display: current_default_status_display,
+            images,
             ..
         } = &mut terminal;
         stash.inline_image_budget = active.inline_image_budget.clone();
+        active.kitty_placements = images.kitty_images.placement_lookup();
+        stash.kitty_placements = active.kitty_placements.clone();
+        stash.is_alternate = true;
         active.image_cell_size = (cell_width.max(1), cell_height.max(1));
         stash.image_cell_size = active.image_cell_size;
         settings::set_default_status_display(

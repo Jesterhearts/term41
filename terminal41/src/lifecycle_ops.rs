@@ -4,8 +4,11 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+#[cfg(test)]
 use std::sync::Arc;
 use std::time::Instant;
+
+use image41::kitty::KittyPlacementIndex;
 
 use crate::ColorPalette;
 use crate::PlacedImage;
@@ -19,6 +22,7 @@ use crate::image::KITTY_UNICODE_PLACEHOLDER;
 use crate::image::PlacementParent;
 use crate::image::VirtualAnchors;
 use crate::image::VirtualParent;
+use crate::image::image_screen_column;
 use crate::metadata::TerminalMetadata;
 use crate::prompt;
 use crate::resize_screen;
@@ -298,12 +302,14 @@ pub(crate) fn visible_images(
     cell_size: (u32, u32),
     row_pitch: f32,
     kitty_images: &image41::kitty::KittyImageStore,
-    palette: &ColorPalette,
     now: Instant,
 ) -> impl Iterator<Item = VisibleImage> {
     let view = selection::active_viewport(screen, viewport);
-    let (viewport_top, viewport_bottom) = image_viewport_bounds(screen, view);
-    let virtual_anchors = virtual_placement_anchors(screen, view.cols, kitty_images, palette);
+    let index = kitty_images.placement_index();
+    let virtual_anchors =
+        std::cell::LazyCell::new(|| virtual_placement_anchors(screen, view.cols, &index));
+    let bounds = image_viewport_bounds(screen, view, &index, || Some(&virtual_anchors));
+    let (viewport_top, viewport_bottom) = bounds;
 
     let mut visible = visible_physical_images(
         screen,
@@ -312,16 +318,19 @@ pub(crate) fn visible_images(
         viewport_top,
         viewport_bottom,
         kitty_images,
-        &virtual_anchors,
+        &index,
+        || Some(&virtual_anchors),
         now,
     );
     append_unicode_placeholder_images(
         &mut visible,
         screen,
-        view,
+        view.cols,
+        bounds,
         cell_size.1,
         cell_size.0,
         kitty_images,
+        &index,
         now,
     );
     visible.sort_by_key(visible_image_draw_order);
@@ -331,7 +340,6 @@ pub(crate) fn visible_images(
 pub(crate) fn referenced_kitty_image_ids(
     screen: &Screen,
     kitty_images: &image41::kitty::KittyImageStore,
-    palette: &ColorPalette,
 ) -> HashSet<u32> {
     let mut referenced = HashSet::new();
     for block in &screen.scrollback_blocks {
@@ -351,7 +359,7 @@ pub(crate) fn referenced_kitty_image_ids(
             referenced.insert(parent.image_id);
         }
     }
-    append_placeholder_references(&mut referenced, screen, kitty_images, palette);
+    append_placeholder_references(&mut referenced, screen, &kitty_images.placement_index());
     referenced
 }
 
@@ -367,14 +375,15 @@ fn visible_image_draw_order(img: &VisibleImage) -> (i32, i32, i32, u32, u64) {
     )
 }
 
-fn visible_physical_images(
+fn visible_physical_images<'a>(
     screen: &Screen,
     cell_size: (u32, u32),
     row_pitch: f32,
     viewport_top: usize,
     viewport_bottom: usize,
     kitty_images: &image41::kitty::KittyImageStore,
-    virtual_anchors: &VirtualAnchors,
+    index: &KittyPlacementIndex,
+    virtual_anchors: impl Fn() -> Option<&'a VirtualAnchors>,
     now: Instant,
 ) -> Vec<VisibleImage> {
     let mut visible = Vec::new();
@@ -390,7 +399,8 @@ fn visible_physical_images(
             viewport_top,
             viewport_bottom,
             kitty_images,
-            virtual_anchors,
+            index,
+            &virtual_anchors,
             now,
         );
         return visible;
@@ -410,7 +420,8 @@ fn visible_physical_images(
             viewport_top,
             viewport_bottom,
             kitty_images,
-            virtual_anchors,
+            index,
+            &virtual_anchors,
             now,
         );
         rendered_base = block_bottom + 1;
@@ -426,6 +437,7 @@ fn visible_physical_images(
         viewport_top,
         viewport_bottom,
         kitty_images,
+        index,
         virtual_anchors,
         now,
     );
@@ -433,7 +445,7 @@ fn visible_physical_images(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn append_visible_physical_images(
+fn append_visible_physical_images<'a>(
     visible: &mut Vec<VisibleImage>,
     images: &BTreeMap<u64, PlacedImage>,
     rows: &std::collections::VecDeque<crate::Row>,
@@ -444,20 +456,17 @@ fn append_visible_physical_images(
     viewport_top: usize,
     viewport_bottom: usize,
     kitty_images: &image41::kitty::KittyImageStore,
-    virtual_anchors: &VirtualAnchors,
+    index: &KittyPlacementIndex,
+    virtual_anchors: impl Fn() -> Option<&'a VirtualAnchors>,
     now: Instant,
 ) {
     for img in images.values() {
         if img.display_width == 0 || img.display_height == 0 {
             continue;
         }
-        let Some((row, col)) = crate::image::positioned_anchor(
-            img,
-            images,
-            kitty_images,
-            virtual_anchors,
-            rendered_base,
-        ) else {
+        let Some((row, col)) =
+            crate::image::positioned_anchor(img, images, index, &virtual_anchors, rendered_base)
+        else {
             continue;
         };
         let rendered_row = rendered_base as i64 + row;
@@ -474,19 +483,8 @@ fn append_visible_physical_images(
             .and_then(|geometry| geometry.render_fit(cell_size))
             .map(crate::ImageCellFit::Iterm)
             .or_else(|| img.kitty_geometry?.render_fit());
-        let reaches_viewport = if let Some(
-            fit @ crate::ImageCellFit::Kitty {
-                trimmed_rows: 1.., ..
-            },
-        ) = cell_fit
-        {
-            kitty_image_reaches_viewport(
-                fit,
-                img.kitty_geometry.unwrap().source_size,
-                screen_row,
-                cell_size.0,
-                row_pitch,
-            )
+        let reaches_viewport = if matches!(cell_fit, Some(crate::ImageCellFit::Kitty { .. })) {
+            kitty_image_reaches_viewport(img, screen_row, cell_size.0, row_pitch)
         } else {
             screen_row + img.rows_from_anchor(cell_size.1) as i64 > 0
                 || image_reaches_viewport_at_reduced_pitch(img, screen_row, cell_size, row_pitch)
@@ -494,11 +492,7 @@ fn append_visible_physical_images(
         if !reaches_viewport {
             continue;
         }
-        let scale = usize::try_from(row)
-            .ok()
-            .and_then(|row| rows.get(row))
-            .map_or(1, |row| row.line_attr.text_layout().0.columns_per_cell());
-        let col = col.saturating_mul(i64::from(scale));
+        let col = image_screen_column(rows, row, col);
         let (image, source_rect, id, kitty_pixel_revision, frame_index, next_frame_in) =
             match &img.image {
                 crate::PlacedImageData::Inline(image)
@@ -523,16 +517,10 @@ fn append_visible_physical_images(
                         next_frame_in,
                     )
                 }
-                crate::PlacedImageData::Kitty {
-                    generation,
-                    source_rect,
-                } => {
+                crate::PlacedImageData::Kitty { source_rect, .. } => {
                     let Some(image_id) = img.kitty_image_id else {
                         continue;
                     };
-                    if kitty_images.image_generation(image_id) != *generation {
-                        continue;
-                    }
                     let Some(presentation) = kitty_images.presentation(image_id, now) else {
                         continue;
                     };
@@ -585,54 +573,41 @@ fn image_reaches_viewport_at_reduced_pitch(
     {
         return false;
     }
-    if let Some(geometry) = img.kitty_geometry
-        && let Some(fit) = geometry.render_fit()
-    {
-        return kitty_image_reaches_viewport(
-            fit,
-            geometry.source_size,
-            screen_row,
-            cell_width,
-            row_pitch,
-        );
-    }
     let bottom = img.cell_y_offset as f32 + img.display_height as f32;
     screen_row as f32 * row_pitch + bottom > 0.0
 }
 
 fn kitty_image_reaches_viewport(
-    fit: crate::ImageCellFit,
-    source_size: (u32, u32),
+    image: &PlacedImage,
     screen_row: i64,
     cell_width: u32,
     row_pitch: f32,
 ) -> bool {
-    if let crate::ImageCellFit::Kitty {
-        rows,
-        trimmed_rows: trimmed_rows @ 1..,
-        ..
-    } = fit
+    let geometry = image.kitty_geometry.unwrap();
+    let rows = geometry.cell_span.1;
+    if geometry.clipped_rows != 0
         && rows != 0
-        && screen_row + i64::from(rows.saturating_sub(trimmed_rows)) <= 0
+        && screen_row + i64::from(rows.saturating_sub(geometry.clipped_rows)) <= 0
     {
         return false;
     }
-    let (_, y, w, h) = fit
-        .kitty_rect(source_size, (cell_width as f32, row_pitch))
-        .unwrap();
+    let (_, y, w, h) = image.kitty_rect(cell_width, row_pitch).unwrap();
     w > 0.0 && h > 0.0 && screen_row as f32 * row_pitch + (y + h) > 0.0
 }
 
-fn image_viewport_bounds(
+fn image_viewport_bounds<'a>(
     screen: &Screen,
     viewport: Viewport,
+    index: &KittyPlacementIndex,
+    virtual_anchors: impl Fn() -> Option<&'a VirtualAnchors>,
 ) -> (usize, usize) {
-    if !command_blocks_rendered_for_images(screen) {
+    if screen::page_memory_active(screen) || screen.is_alternate {
         let top = viewport.top_index(screen.grid.rows.len());
         return (top, top + viewport.rows as usize);
     }
 
-    let rendered_len = screen::rendered_rows_len_for_viewport(screen, &viewport);
+    let rendered_len = screen.completed_block_rows
+        + screen::active_block_rows_with_image_anchors(screen, &viewport, index, virtual_anchors);
     let visible_rows = rendered_len.min(viewport.rows as usize).max(1);
     let max_top = rendered_len.saturating_sub(visible_rows);
     let top = max_top.saturating_sub(screen.offset as usize);
@@ -642,13 +617,12 @@ fn image_viewport_bounds(
 fn append_placeholder_references(
     referenced: &mut HashSet<u32>,
     screen: &Screen,
-    kitty_images: &image41::kitty::KittyImageStore,
-    palette: &ColorPalette,
+    index: &KittyPlacementIndex,
 ) {
-    if !kitty_images.has_virtual_placements() {
+    if !index.has_virtual_placements() {
         return;
     }
-    let mut scan = PlaceholderScan::new(screen, kitty_images, palette);
+    let mut scan = PlaceholderScan::new(index);
     let rows = screen
         .scrollback_blocks
         .iter()
@@ -667,13 +641,17 @@ fn append_placeholder_references(
 fn append_unicode_placeholder_images(
     visible: &mut Vec<VisibleImage>,
     screen: &Screen,
-    viewport: Viewport,
+    cols: u32,
+    (viewport_top, viewport_bottom): (usize, usize),
     cell_height: u32,
     cell_width: u32,
     kitty_images: &image41::kitty::KittyImageStore,
+    index: &KittyPlacementIndex,
     now: Instant,
 ) {
-    let (viewport_top, viewport_bottom) = image_viewport_bounds(screen, viewport);
+    if !index.has_virtual_placements() {
+        return;
+    }
     let mut placements = HashMap::new();
     let mut append_rows = |base: usize, rows: &VecDeque<Row>| {
         let start = viewport_top.saturating_sub(base);
@@ -690,10 +668,11 @@ fn append_unicode_placeholder_images(
                 .take(end - start)
                 .map(|(row, row_cells)| (base + row, row_cells)),
             viewport_top,
-            viewport.cols,
+            cols,
             cell_height,
             cell_width,
             kitty_images,
+            index,
             now,
         );
     };
@@ -716,20 +695,15 @@ pub(super) fn image_active_rendered_base(screen: &Screen) -> usize {
     if !command_blocks_rendered_for_images(screen) {
         return 0;
     }
-    screen
-        .scrollback_blocks
-        .iter()
-        .map(|block| screen::command_block_rendered_rows_len(block) + 1)
-        .sum()
+    screen.completed_block_rows
 }
 
 pub(super) fn virtual_placement_anchors(
     screen: &Screen,
     cols: u32,
-    store: &image41::kitty::KittyImageStore,
-    palette: &ColorPalette,
+    index: &KittyPlacementIndex,
 ) -> VirtualAnchors {
-    if !store.has_virtual_placements() {
+    if !index.has_virtual_placements() {
         return VirtualAnchors::new();
     }
     let wanted: HashSet<_> = screen
@@ -745,11 +719,12 @@ pub(super) fn virtual_placement_anchors(
     }
 
     // A placeholder outside the viewport can still anchor a visible child.
-    let mut scan = PlaceholderScan::new(screen, store, palette);
-    let (base, mut anchors) = if command_blocks_rendered_for_images(screen) {
+    let mut scan = PlaceholderScan::new(index);
+    let base = image_active_rendered_base(screen);
+    let mut anchors = if base != 0 {
         completed_block_anchors(screen, cols, &mut scan, &wanted)
     } else {
-        (0, VirtualAnchors::new())
+        VirtualAnchors::new()
     };
     scan.collect_anchors(&mut anchors, cols, base, &screen.grid.rows, Some(&wanted));
     anchors
@@ -759,8 +734,6 @@ pub(super) fn virtual_placement_anchors(
 pub(crate) struct ArchivedKittyAnchors {
     revision: u64,
     cols: u32,
-    palette: Arc<ColorPalette>,
-    rendered_rows: usize,
     anchors: VirtualAnchors,
 }
 
@@ -769,14 +742,13 @@ fn completed_block_anchors(
     cols: u32,
     scan: &mut PlaceholderScan<'_>,
     wanted: &HashSet<VirtualParent>,
-) -> (usize, VirtualAnchors) {
-    let revision = scan.store.virtual_placement_revision();
+) -> VirtualAnchors {
+    let revision = scan.index.virtual_revision();
     let mut cached = screen.archived_kitty_anchors.lock();
-    if cached.as_ref().is_none_or(|cached| {
-        cached.revision != revision
-            || cached.cols != cols
-            || !Arc::ptr_eq(&cached.palette, &scan.palette)
-    }) {
+    if cached
+        .as_ref()
+        .is_none_or(|cached| cached.revision != revision || cached.cols != cols)
+    {
         // Completed grids change only on archival, eviction, resize or palette
         // remapping. Cache one origin per virtual placement, not per cell.
         let mut anchors = VirtualAnchors::new();
@@ -788,17 +760,14 @@ fn completed_block_anchors(
         *cached = Some(ArchivedKittyAnchors {
             revision,
             cols,
-            palette: scan.palette.clone(),
-            rendered_rows,
             anchors,
         });
     }
     let cached = cached.as_ref().unwrap();
-    let anchors = wanted
+    wanted
         .iter()
         .filter_map(|parent| cached.anchors.get(parent).map(|&anchor| (*parent, anchor)))
-        .collect();
-    (cached.rendered_rows, anchors)
+        .collect()
 }
 
 /// One entry per resolved placement or referenced image in a row. Origins
@@ -807,30 +776,19 @@ fn completed_block_anchors(
 pub(crate) struct KittyPlaceholderSummary {
     revision: u64,
     cols: u32,
-    palette: Arc<ColorPalette>,
     anchors: VirtualAnchors,
     references: HashSet<u32>,
 }
 
 struct PlaceholderScan<'a> {
-    palette: Arc<ColorPalette>,
-    store: &'a image41::kitty::KittyImageStore,
+    index: &'a KittyPlacementIndex,
     resolved: PlaceholderLookup<'a>,
 }
 
 impl<'a> PlaceholderScan<'a> {
-    fn new(
-        screen: &Screen,
-        store: &'a image41::kitty::KittyImageStore,
-        palette: &'a ColorPalette,
-    ) -> Self {
-        let mut cached = screen.kitty_placeholder_palette.lock();
-        if cached.as_deref() != Some(palette) {
-            *cached = Some(Arc::new(palette.clone()));
-        }
+    fn new(index: &'a KittyPlacementIndex) -> Self {
         Self {
-            palette: cached.as_ref().unwrap().clone(),
-            store,
+            index,
             resolved: PlaceholderLookup::default(),
         }
     }
@@ -841,11 +799,9 @@ impl<'a> PlaceholderScan<'a> {
         cached: &'cache mut Option<Box<KittyPlaceholderSummary>>,
         cols: Option<u32>,
     ) -> &'cache KittyPlaceholderSummary {
-        let revision = self.store.virtual_placement_revision();
+        let revision = self.index.virtual_revision();
         if cached.as_ref().is_none_or(|summary| {
-            summary.revision != revision
-                || !Arc::ptr_eq(&summary.palette, &self.palette)
-                || cols.is_some_and(|cols| cols != summary.cols)
+            summary.revision != revision || cols.is_some_and(|cols| cols != summary.cols)
         }) {
             let cols = cols
                 .or(cached.as_ref().map(|summary| summary.cols))
@@ -861,7 +817,7 @@ impl<'a> PlaceholderScan<'a> {
                     continue;
                 };
                 previous = Some(cell);
-                let Some(placement) = self.resolved.get(self.store, &cell) else {
+                let Some(placement) = self.resolved.get(self.index, &cell) else {
                     continue;
                 };
                 // Retained cells can protect image data even when they are
@@ -883,7 +839,6 @@ impl<'a> PlaceholderScan<'a> {
             *cached = Some(Box::new(KittyPlaceholderSummary {
                 revision,
                 cols,
-                palette: self.palette.clone(),
                 anchors,
                 references,
             }));
@@ -939,6 +894,7 @@ fn append_unicode_placeholder_images_from_rows<'a>(
     cell_height: u32,
     cell_width: u32,
     kitty_images: &image41::kitty::KittyImageStore,
+    index: &KittyPlacementIndex,
     now: Instant,
 ) {
     let mut resolved = PlaceholderLookup::default();
@@ -949,7 +905,7 @@ fn append_unicode_placeholder_images_from_rows<'a>(
         visit_resolved_placeholders(
             row,
             viewport_cols,
-            kitty_images,
+            index,
             &mut resolved,
             |col, cell, placement| {
                 let image_id = placement.image_id;
@@ -1005,7 +961,7 @@ fn append_unicode_placeholder_images_from_rows<'a>(
 fn visit_resolved_placeholders<'a>(
     row: &Row,
     cols: u32,
-    store: &'a image41::kitty::KittyImageStore,
+    index: &'a KittyPlacementIndex,
     resolved: &mut PlaceholderLookup<'a>,
     mut visit: impl FnMut(usize, &PlaceholderCell, &image41::kitty::KittyVirtualPlacement),
 ) {
@@ -1015,7 +971,7 @@ fn visit_resolved_placeholders<'a>(
             previous = None;
             continue;
         };
-        if let Some(placement) = resolved.get(store, &cell)
+        if let Some(placement) = resolved.get(index, &cell)
             && placeholder_in_placement(&cell, placement)
         {
             visit(col, &cell, placement);
@@ -1045,7 +1001,7 @@ struct PlaceholderLookup<'a> {
 impl<'a> PlaceholderLookup<'a> {
     fn get(
         &mut self,
-        store: &'a image41::kitty::KittyImageStore,
+        index: &'a KittyPlacementIndex,
         cell: &PlaceholderCell,
     ) -> ResolvedPlaceholder<'a> {
         let identity = (cell.image_id_low, cell.placement_id, cell.image_id_msb);
@@ -1056,9 +1012,9 @@ impl<'a> PlaceholderLookup<'a> {
         }
         let placement = self.by_identity.get(&identity).copied().unwrap_or_else(|| {
             let image_id = cell.image_id_low | (cell.image_id_msb << 24);
-            let placement = store
+            let placement = index
                 .virtual_placement(image_id, cell.placement_id.unwrap_or(0))
-                .filter(|_| store.get(image_id).is_some());
+                .filter(|_| index.image_generation(image_id) != 0);
             if self.by_identity.len() < 4096 {
                 self.by_identity.insert(identity, placement);
             }

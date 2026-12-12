@@ -162,8 +162,8 @@ pub struct Screen {
     pub(crate) completed_block_rows: usize,
     pub(crate) archived_kitty_anchors:
         parking_lot::Mutex<Option<crate::lifecycle_ops::ArchivedKittyAnchors>>,
-    pub(crate) kitty_placeholder_palette:
-        parking_lot::Mutex<Option<std::sync::Arc<crate::ColorPalette>>>,
+    pub(crate) kitty_placements: image41::kitty::KittyPlacementLookup,
+    pub(crate) is_alternate: bool,
     /// Rendered-document row number of the first row of the first retained
     /// command block.
     ///
@@ -305,7 +305,8 @@ impl Screen {
             scrollback_blocks: Vec::new(),
             completed_block_rows: 0,
             archived_kitty_anchors: parking_lot::Mutex::new(None),
-            kitty_placeholder_palette: parking_lot::Mutex::new(None),
+            kitty_placements: Default::default(),
+            is_alternate: false,
             rendered_row_base: 0,
             active_command_block_started: false,
             cursor: Cursor::default(),
@@ -516,7 +517,12 @@ pub(super) fn start_command_block(
         default_bg: screen.grid.default_bg,
         default_bg_source: screen.grid.default_bg_source,
     };
-    let completed_rows = active_block_rendered_rows_len_for_viewport(screen, viewport);
+    let completed_rows = active_block_rows_with_image_anchors(
+        screen,
+        viewport,
+        &screen.kitty_placements.read(),
+        || None,
+    );
     screen.grid.ensure_row_count(completed_rows, viewport.cols);
     grid::sized::erase_split_at(&mut screen.grid, completed_rows);
     if screen.grid.selection_text_changed()
@@ -828,7 +834,14 @@ fn active_block_has_pty_backed_content(
     screen: &Screen,
     viewport: &Viewport,
 ) -> bool {
-    grid_has_pty_backed_content(&screen.grid) || active_image_rows_len(screen, viewport) > 0
+    grid_has_pty_backed_content(&screen.grid)
+        || extend_rows_for_images(
+            screen,
+            viewport,
+            &screen.kitty_placements.read(),
+            || None,
+            0,
+        ) > 0
 }
 
 /// Rendered-document row number of the first row of the active block.
@@ -938,51 +951,65 @@ pub(crate) fn active_block_rendered_rows_len_for_viewport(
     screen: &Screen,
     viewport: &Viewport,
 ) -> usize {
+    let index = screen.kitty_placements.read();
+    let anchors = std::cell::LazyCell::new(|| {
+        crate::lifecycle_ops::virtual_placement_anchors(screen, viewport.cols, &index)
+    });
+    active_block_rows_with_image_anchors(screen, viewport, &index, || Some(&anchors))
+}
+
+pub(super) fn active_block_rows_with_image_anchors<'a>(
+    screen: &Screen,
+    viewport: &Viewport,
+    index: &image41::kitty::KittyPlacementIndex,
+    virtual_anchors: impl Fn() -> Option<&'a crate::image::VirtualAnchors>,
+) -> usize {
     let cursor_row = active_row_index(screen, viewport).saturating_add(1);
     let rows = grid_content_rows_len(&screen.grid)
         .max(cursor_row)
         .max(1)
         .min(screen.grid.rows.len());
-    if rows >= screen.grid.rows.len().max(viewport.rows as usize) {
-        return rows;
-    }
-    rows.max(active_image_rows_len(screen, viewport))
+    extend_rows_for_images(screen, viewport, index, virtual_anchors, rows)
 }
 
-fn active_image_rows_len(
+fn extend_rows_for_images<'a>(
     screen: &Screen,
     viewport: &Viewport,
+    index: &image41::kitty::KittyPlacementIndex,
+    virtual_anchors: impl Fn() -> Option<&'a crate::image::VirtualAnchors>,
+    mut extent: usize,
 ) -> usize {
-    if page_memory_active(screen) {
-        return 0;
+    if screen.images.is_empty() || page_memory_active(screen) {
+        return extent;
     }
     let bottom = screen.grid.rows.len().max(viewport.rows as usize);
-    let (cell_width, cell_height) = screen.image_cell_size;
-    screen
-        .images
-        .values()
-        .filter_map(|image| {
-            if image.display_width == 0 || image.display_height == 0 {
-                return None;
-            }
-            let (row, col) = crate::image::physical_anchor(image, &screen.images)?;
-            let scale = usize::try_from(row)
-                .ok()
-                .and_then(|row| screen.grid.rows.get(row))
-                .map_or(1, |row| row.line_attr.text_layout().0.columns_per_cell());
-            let image_left = i128::from(col) * i128::from(scale) * i128::from(cell_width)
-                + i128::from(image.cell_x_offset);
-            if row >= bottom as i64
-                || image_left >= i128::from(viewport.cols) * i128::from(cell_width)
-                || image_left + i128::from(image.display_width) <= 0
-            {
-                return None;
-            }
-            let image_bottom = row + image.rows_from_anchor(cell_height) as i64;
-            Some(image_bottom.clamp(0, bottom as i64) as usize)
-        })
-        .max()
-        .unwrap_or(0)
+    for image in screen.images.values() {
+        if extent >= bottom {
+            break;
+        }
+        if image.display_width == 0 || image.display_height == 0 {
+            continue;
+        }
+        let Some((row, col)) = crate::image::positioned_anchor(
+            image,
+            &screen.images,
+            index,
+            &virtual_anchors,
+            screen.completed_block_rows,
+        ) else {
+            continue;
+        };
+        if row >= bottom as i64 {
+            continue;
+        }
+        let col = crate::image::image_screen_column(&screen.grid.rows, row, col);
+        let Some(rows) = image.layout_extent(col, viewport.cols, screen.image_cell_size) else {
+            continue;
+        };
+        let image_bottom = row.saturating_add(rows);
+        extent = extent.max(image_bottom.clamp(0, bottom as i64) as usize);
+    }
+    extent
 }
 
 fn grid_has_pty_backed_content(grid: &Grid) -> bool {
@@ -2700,6 +2727,90 @@ mod integration_tests {
             assert_eq!(block.images.len(), 1);
             assert_eq!(term.cursor(), (0, 4));
         }
+    }
+
+    #[test]
+    fn virtual_kitty_descendants_extend_a_compact_block_without_allocating_grid_rows() {
+        let mut term = TestTerm::new(10, 8, 100, 16, 8);
+        term.process(b"old\x1b]133;A\x07>");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,p=11,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,p=12,P=42,Q=11,V=1,q=2;AP8A/w==\x1b\\");
+        term.process(
+            b"\x1b_Ga=T,f=32,s=2,v=1,i=9,P=8,Q=12,H=2,V=1,r=3,x=1,w=1,q=2;AP8A/wAA//8=\x1b\\",
+        );
+        assert_eq!(crate::snapshot::snapshot_terminal(&mut term).rows.len(), 3);
+        assert!(compact_block_images(&term).is_empty());
+
+        term.process("\x1b[38;5;42;58;5;11m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
+        let snap = crate::snapshot::snapshot_terminal(&mut term);
+        assert_eq!(term.active.grid.rows.len(), 1);
+        assert_eq!(term.cursor(), (0, 2));
+        assert_eq!(snap.cursor, Some((2, 2)));
+        assert_eq!(snap.rows.len(), 7);
+        assert_eq!(term.host_mouse_row_at_viewport_row(1), None);
+        assert_eq!(term.host_mouse_row_at_viewport_row(3), Some(0));
+        let grandchild = compact_block_images(&term)
+            .into_iter()
+            .find(|image| image.kitty_image_id == Some(9))
+            .unwrap();
+        assert_eq!((grandchild.screen_row, grandchild.screen_col), (4, 3));
+        assert_eq!((grandchild.image.width, grandchild.display_height), (1, 48));
+
+        term.process(b"\x1b[1;2H\x1b[X");
+        assert_eq!(crate::snapshot::snapshot_terminal(&mut term).rows.len(), 3);
+        assert!(compact_block_images(&term).is_empty());
+        assert_eq!(term.active.grid.rows.len(), 1);
+    }
+
+    #[test]
+    fn virtual_kitty_child_layout_uses_fitted_pixels_and_clips_negative_anchors() {
+        let mut term = TestTerm::new(10, 8, 100, 16, 8);
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,p=11,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        term.process("\x1b[38;5;42;58;5;11m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
+        term.process(
+            b"\x1b_Ga=T,f=32,s=2,v=1,i=8,p=12,P=42,Q=11,V=1,c=1,r=6,x=1,w=1,q=2;AP8A/wAA//8=\x1b\\",
+        );
+        assert_eq!(crate::snapshot::snapshot_terminal(&mut term).rows.len(), 5);
+        assert!(compact_block_images(&term).iter().any(|image| {
+            image.kitty_image_id == Some(8) && image.screen_row == 1 && image.display_height == 8
+        }));
+
+        term.process(b"\x1b_Ga=p,i=8,p=12,P=42,Q=11,V=-5,c=1,r=6,x=1,w=1,q=2\x1b\\");
+        assert_eq!(crate::snapshot::snapshot_terminal(&mut term).rows.len(), 1);
+        assert!(
+            compact_block_images(&term)
+                .iter()
+                .all(|image| image.kitty_image_id != Some(8))
+        );
+    }
+
+    #[test]
+    fn archived_kitty_placeholders_extend_the_live_layout_without_padding_history() {
+        let mut term = TestTerm::new(10, 5, 100, 16, 8);
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,p=11,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        term.process("\x1b[38;5;42;58;5;11m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
+        term.process(b"\x1b]133;A\x07next");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=42,Q=11,V=3,H=15,r=20,q=2;AP8A/w==\x1b\\");
+        assert_eq!(crate::snapshot::snapshot_terminal(&mut term).rows.len(), 3);
+
+        term.process(b"\x1b_Ga=p,i=8,p=2,P=42,Q=11,V=3,H=1,r=20,q=2\x1b\\");
+        let snap = crate::snapshot::snapshot_terminal(&mut term);
+        assert_eq!(snap.rows.len(), 5);
+        assert_eq!(snap.cursor, Some((0, 4)));
+        assert_eq!(term.active.completed_block_rows, 2);
+        assert_eq!(term.active.grid.rows.len(), 1);
+        assert_eq!(view::rendered_rows_len(&term.active, &term.viewport), 7);
+        assert!(compact_block_images(&term).iter().any(|image| {
+            image.kitty_image_id == Some(8) && image.screen_row == 1 && image.screen_col == 1
+        }));
+
+        term.process(b"\x1b]133;A\x07new");
+        assert_eq!(term.active.scrollback_blocks[0].grid.rows.len(), 1);
+        assert_eq!(term.active.scrollback_blocks[1].grid.rows.len(), 1);
+        assert_eq!(term.active.grid.rows.len(), 1);
+        term.process(b"\x1b_Ga=d,d=i,i=42,p=11,q=2\x1b\\");
+        assert_eq!(view::rendered_rows_len(&term.active, &term.viewport), 5);
+        assert!(compact_block_images(&term).is_empty());
     }
 
     #[test]
