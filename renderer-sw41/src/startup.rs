@@ -435,23 +435,29 @@ impl StartupPresenter {
             buffer.as_mut(),
             pack_rgb(renderer41::paint::terminal_base_background(&frame.snap)),
         );
-        let background_deadline = self.background.as_mut().and_then(|background| {
-            if let Some(frame) = background.playback.advance() {
-                background.frame = Some(frame);
-            }
-            if let Some(frame) = &background.frame {
-                paint_cached_background(buffer.as_mut(), width, height, frame, background.dim);
-            }
-            let sampled_at = Instant::now();
-            background
-                .playback
-                .next_frame_in()
-                .map(|delay| sampled_at + delay)
-        });
-        let has_wallpaper = self
-            .background
-            .as_ref()
-            .is_some_and(|bg| bg.frame.is_some());
+        let (has_wallpaper, background_deadline) =
+            self.background
+                .as_mut()
+                .map_or((false, None), |background| {
+                    if let Some(frame) = background.playback.advance() {
+                        background.frame = Some(frame);
+                    }
+                    let has_wallpaper = background.frame.as_ref().is_some_and(|frame| {
+                        paint_cached_background(
+                            buffer.as_mut(),
+                            width,
+                            height,
+                            frame,
+                            background.dim,
+                        )
+                    });
+                    let sampled_at = Instant::now();
+                    let deadline = background
+                        .playback
+                        .next_frame_in()
+                        .map(|delay| sampled_at + delay);
+                    (has_wallpaper, deadline)
+                });
         let has_background = has_wallpaper || !under_background.is_empty();
         let tab_sampled_at = Instant::now();
         let tab_tooltip = paint_tab_bar(
@@ -1568,7 +1574,10 @@ fn paint_cached_background(
     height: usize,
     frame: &BackgroundFrame,
     dim: f32,
-) {
+) -> bool {
+    if dim == 0.0 {
+        return false;
+    }
     let window = [width as f32, height as f32];
     let [dst_x, dst_y, dst_w, dst_h] =
         renderer41::layout::wallpaper_cover_rect(window, [frame.width as f32, frame.height as f32]);
@@ -1587,6 +1596,7 @@ fn paint_cached_background(
         &frame.pixels,
         dim,
     );
+    true
 }
 
 fn paint_visible_images(
@@ -2097,6 +2107,28 @@ mod tests {
             let mut buffer = [0; 6];
             paint_cached_background(&mut buffer, window_w, window_h, &frame, 1.0);
             assert_eq!(buffer, [0xa00000; 6]);
+        }
+    }
+
+    #[test]
+    fn zero_opacity_hides_wallpaper_without_changing_nonzero_dimming() {
+        let frame = BackgroundFrame {
+            width: 3,
+            height: 1,
+            pixels: vec![255, 0, 0, 255, 255, 0, 0, 128, 255, 0, 0, 0],
+            delay: None,
+        };
+        for (dim, expected) in [
+            (0.0, [0x0000ff; 3]),
+            (0.5, [0x800000, 0x40007f, 0x0000ff]),
+            (1.0, [0xff0000, 0x80007f, 0x0000ff]),
+        ] {
+            let mut buffer = [0x0000ff; 3];
+            assert_eq!(
+                paint_cached_background(&mut buffer, 3, 1, &frame, dim),
+                dim != 0.0
+            );
+            assert_eq!(buffer, expected, "dim {dim}");
         }
     }
 

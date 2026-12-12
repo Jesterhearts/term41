@@ -529,11 +529,13 @@ mod tests {
                 0.5,
                 [[64, 0, 0, 128], [32, 0, 64, 128], [0, 0, 128, 128]],
             ),
+            (128, 0.0, [[0, 0, 128, 128]; 3]),
             (
-                128,
-                0.0,
-                [[0, 0, 0, 128], [0, 0, 64, 128], [0, 0, 128, 128]],
+                255,
+                f32::EPSILON / 2.0,
+                [[0, 0, 0, 255], [0, 0, 127, 255], [0, 0, 255, 255]],
             ),
+            (255, 0.0, [[0, 0, 255, 255]; 3]),
             (0, 1.0, [[0; 4]; 3]),
             (
                 255,
@@ -565,6 +567,7 @@ mod tests {
                 });
                 draw_wallpaper(&mut pass, &pipeline, &screen, &wallpaper, opacity);
                 pass.set_pipeline(&bg.replace);
+                pass.set_bind_group(0, &screen, &[]);
                 pass.set_vertex_buffer(0, chrome.slice(..));
                 pass.set_index_buffer(indices.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..6, 0, 0..1);

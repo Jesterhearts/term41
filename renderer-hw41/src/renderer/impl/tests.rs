@@ -116,9 +116,9 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         .as_bytes(),
     );
     terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
-    let mut check_frame = |snap: &TermSnapshot, elapsed_ms, col: Option<u32>, repaint| {
-        let frame = renderer.acquire_frame().expect("acquire Wayland frame");
-        renderer.render(
+    let mut check_frame = |r: &mut Renderer, snap: &TermSnapshot, ms, col: Option<u32>, repaint| {
+        let frame = r.acquire_frame().expect("acquire Wayland frame");
+        r.render(
             frame,
             &mut fonts,
             TabId(1),
@@ -137,49 +137,64 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
             None,
             None,
             false,
-            start + Duration::from_millis(elapsed_ms),
+            start + Duration::from_millis(ms),
         );
         let expected = col.map(|col| (col as f32 * cell_w, cell_w));
-        let masks = &renderer.terminal_layer.cell_background_rects[0];
-        assert_eq!(
-            masks.len(),
-            usize::from(expected.is_some()),
-            "at {elapsed_ms} ms"
-        );
+        let masks = &r.terminal_layer.cell_background_rects[0];
+        assert_eq!(masks.len(), usize::from(expected.is_some()), "at {ms} ms");
         if let Some((left, width)) = expected {
             assert!((masks[0].x - left).abs() < 1e-5);
             assert!((masks[0].w - width).abs() < 1e-5);
         }
-        assert!(renderer.uploads.under_image.is_drawable());
-        assert_eq!(renderer.uploads.surface_clear.has_indices, col.is_some());
-        assert_eq!(renderer.uploads.terminal_clear.has_indices, repaint);
+        assert!(r.uploads.under_image.is_drawable());
+        assert_eq!(r.uploads.surface_clear.has_indices, col.is_some());
+        assert_eq!(r.uploads.terminal_clear.has_indices, repaint);
     };
 
     let snap = output.read();
     assert_eq!(snap.rows[0].bg[0], default_bg);
     assert_eq!(snap.rows[0].bg_source[0], ColorSource::Direct);
-    check_frame(snap, 0, Some(0), true);
-    check_frame(snap, 1, Some(0), false);
+    check_frame(&mut renderer, snap, 0, Some(0), true);
+    check_frame(&mut renderer, snap, 1, Some(0), false);
 
     term.process(b"\x1b[1;1H\x1b[49m ");
     terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
     let snap = output.read();
     assert_eq!(snap.rows[0].bg[0], default_bg);
     assert_eq!(snap.rows[0].bg_source[0], ColorSource::Default);
-    check_frame(snap, 2, None, true);
-    check_frame(snap, 3, None, false);
+    check_frame(&mut renderer, snap, 2, None, true);
+    check_frame(&mut renderer, snap, 3, None, false);
 
     term.process(b"\x1b[?25h");
     terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
-    check_frame(output.read(), 4, Some(1), true);
+    check_frame(&mut renderer, output.read(), 4, Some(1), true);
     term.process(b"\x1b[1;3H");
     terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
     let snap = output.read();
-    check_frame(snap, 5, Some(2), true);
-    check_frame(snap, 6, Some(2), false);
-    check_frame(snap, 500, None, true);
-    check_frame(snap, 501, None, false);
-    check_frame(snap, 1000, Some(2), true);
+    check_frame(&mut renderer, snap, 5, Some(2), true);
+    check_frame(&mut renderer, snap, 6, Some(2), false);
+    check_frame(&mut renderer, snap, 500, None, true);
+    check_frame(&mut renderer, snap, 501, None, false);
+    check_frame(&mut renderer, snap, 1000, Some(2), true);
+
+    let wallpaper_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../resources/icon.png");
+    let playback = image41::background::BackgroundPlayback::open(&wallpaper_path).unwrap();
+    let first = image41::background::BackgroundFrame {
+        width: 1,
+        height: 1,
+        pixels: vec![0, 0, 255, 255],
+        delay: None,
+    };
+    renderer
+        .commit_background(wallpaper_path.clone(), 0.0, playback, &first, || Ok(true))
+        .unwrap();
+    check_frame(&mut renderer, snap, 1001, Some(2), false);
+    for (elapsed_ms, dim, repaint) in [(1002, 0.5, true), (1003, 1.0, false), (1004, 0.0, true)] {
+        renderer.set_background(Some(&wallpaper_path), dim);
+        assert!(renderer.background_load.is_none());
+        check_frame(&mut renderer, snap, elapsed_ms, Some(2), repaint);
+    }
 }
 
 mod geometry_tests {

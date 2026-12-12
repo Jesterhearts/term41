@@ -708,7 +708,7 @@ pub(super) fn row_render_key(
             exit_status: snap_row.exit_status,
             block_separator: snap_row.block_separator,
         },
-        background_present: renderer.background.is_some() || renderer.under_text_images_visible,
+        background_present: renderer.has_wallpaper() || renderer.under_text_images_visible,
         screen_reverse: snap.screen_reverse,
         bg_alpha: renderer.bg_alpha,
         viewport_cols: snap.viewport_cols,
@@ -732,12 +732,12 @@ pub(super) fn append_row_geometry(
 ) -> Vec<LayerRect> {
     let y = snapshot_row_y(row, snap, layout);
     if snap_row.block_separator {
-        append_block_separator_row(snap, y, layout, renderer.background.is_some(), geometry);
+        append_block_separator_row(snap, y, layout, renderer.has_wallpaper(), geometry);
         return Vec::new();
     }
     let effective_cell_w =
         layout.cell_w * f32::from(snap_row.line_attr.text_layout().0.columns_per_cell());
-    let show_behind_cells = renderer.background.is_some() || renderer.under_text_images_visible;
+    let show_behind_cells = renderer.has_wallpaper() || renderer.under_text_images_visible;
     let visible_cols = visible_row_cols(snap, snap_row);
     let mut cutouts: Vec<LayerRect> = Vec::new();
 
@@ -1364,6 +1364,9 @@ pub(super) fn draw_wallpaper(
     background: &Background,
     bg_alpha: u8,
 ) {
+    if !background.is_visible() {
+        return;
+    }
     let opacity = f64::from(bg_alpha) / 255.0;
     pass.set_pipeline(pipeline);
     pass.set_blend_constant(wgpu::Color {

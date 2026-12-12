@@ -799,11 +799,13 @@ impl Renderer {
             pending.dim = opacity;
             return;
         }
+        let had_wallpaper = self.has_wallpaper();
         if let (Some(path), Some(bg)) = (path, self.background.as_mut())
             && bg.path() == path
         {
             self.background_load = None;
             bg.set_dim(&self.queue, opacity);
+            self.invalidate_on_wallpaper_visibility_change(had_wallpaper);
             return;
         }
         self.load_background(path, opacity, false);
@@ -863,9 +865,20 @@ impl Renderer {
         &mut self,
         background: Option<Background>,
     ) {
-        let had_background = self.background.is_some();
+        let had_wallpaper = self.has_wallpaper();
         self.background = background;
-        if had_background != self.background.is_some() {
+        self.invalidate_on_wallpaper_visibility_change(had_wallpaper);
+    }
+
+    fn has_wallpaper(&self) -> bool {
+        self.background.as_ref().is_some_and(Background::is_visible)
+    }
+
+    fn invalidate_on_wallpaper_visibility_change(
+        &mut self,
+        had_wallpaper: bool,
+    ) {
+        if had_wallpaper != self.has_wallpaper() {
             self.terminal_layer.needs_full_repaint = true;
             self.row_geometry_cache.clear();
         }

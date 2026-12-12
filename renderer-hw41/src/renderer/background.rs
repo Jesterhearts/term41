@@ -217,6 +217,10 @@ impl Background {
         &self.path
     }
 
+    pub(crate) fn is_visible(&self) -> bool {
+        self.dim != 0.0
+    }
+
     /// Update the dim multiplier. Cheap - just rewrites the vertex buffer
     /// (4 vertices x one float each); no GPU resource needs reallocating.
     pub(crate) fn set_dim(
@@ -224,7 +228,7 @@ impl Background {
         queue: &wgpu::Queue,
         dim: f32,
     ) {
-        if (self.dim - dim).abs() < f32::EPSILON {
+        if (self.dim - dim).abs() < f32::EPSILON && self.is_visible() == (dim != 0.0) {
             return;
         }
         self.dim = dim;
