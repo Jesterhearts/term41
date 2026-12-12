@@ -683,8 +683,10 @@ Notes:
   Duplicate commands appear once, and either source can fill slots the other leaves unused.
   Shell history discovery supports Bash, Zsh, Fish, PowerShell/PowerShell Core, and active Atuin
   sessions. Bash, Zsh, and PowerShell hooks report their current history file and whether native
-  history is disabled. Discovered commands are offered only where a shell command can start, so they
-  do not pollute normal argument completion. For history completions, Tab accepts the next
+  history is disabled. When Bash's `HISTTIMEFORMAT` is unset, history without timestamp boundaries
+  is skipped because a line can be part of a multiline command. Set `HISTTIMEFORMAT` in Bash to
+  write timestamped entries. Discovered commands are offered only where a shell command can start,
+  so they do not pollute normal argument completion. For history completions, Tab accepts the next
   whitespace-delimited token or path element, while Right accepts the full visible history item.
   When a filesystem path has multiple matches, Tab cycles the ghost candidate and Right accepts the
   active one; ambiguous completions show up to five ranked matches near the shell cursor, and

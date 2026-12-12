@@ -106,11 +106,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     fi
     local __term41_history_format=bash
     if [[ -z ${HISTTIMEFORMAT+x} ]]; then
-      if shopt -q lithist || ! shopt -q cmdhist; then
-        __term41_history_format=bash-unframed
-      else
-        __term41_history_format=bash-lines
-      fi
+      __term41_history_format=bash-unframed
     fi
     local LC_ALL=C
     local __term41_histchars=${histchars-}
@@ -134,7 +130,6 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     __term41_prompt_seen=1
     __term41_last_histcmd=$__term41_histcmd
     __term41_emit_cwd
-    return "$__term41_status"
   }
 
   __term41_wrap_prompt() {
@@ -152,7 +147,6 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   }
 
   __term41_prompt_command_end() {
-    local __term41_status=$?
     if [ -n "${__term41_original_status+x}" ]; then
       __term41_prompt_command "$__term41_original_status" || :
       unset __term41_original_status
@@ -161,7 +155,6 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     __term41_wrap_prompt
     __term41_update_ps0
     __term41_in_prompt=0
-    return "$__term41_status"
   }
 
   __term41_preexec() {
@@ -219,25 +212,18 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   }
 
   __term41_prompt_decl="$(declare -p PROMPT_COMMAND 2>/dev/null)" || __term41_prompt_decl=
-  case "$__term41_prompt_decl" in
-    declare\ -a*|declare\ -ax*)
-      __term41_user_prompts=("${PROMPT_COMMAND[@]}")
-      __term41_first_prompt="${__term41_user_prompts[0]-}"
-      PROMPT_COMMAND=('eval "${__term41_empty:0:$((__term41_original_status=$?,__term41_in_prompt=1,0))}$__term41_first_prompt"' "${__term41_user_prompts[@]:1}" __term41_prompt_command_end)
-      unset __term41_user_prompts
-      ;;
-    *)
-      if [ -n "${PROMPT_COMMAND:-}" ]; then
-        __term41_first_prompt=$PROMPT_COMMAND
-        # Expansion captures the exit status without running an extra command.
-        # eval hands the existing prompt both that status and PIPESTATUS.
-        PROMPT_COMMAND='eval "${__term41_empty:0:$((__term41_original_status=$?,__term41_in_prompt=1,0))}$__term41_first_prompt"
+  if [[ $__term41_prompt_decl == 'declare -a'* ]] &&
+     (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+    PROMPT_COMMAND=('__term41_original_status=$? __term41_in_prompt=1' "${PROMPT_COMMAND[@]}" __term41_prompt_command_end)
+  elif [ -n "${PROMPT_COMMAND:-}" ]; then
+    # Expansion captures the exit status without running an extra command.
+    PROMPT_COMMAND='case "${__term41_empty:0:$((__term41_original_status=$?,__term41_in_prompt=1,0))}" in *)
+'"$PROMPT_COMMAND"'
+;; esac
 __term41_prompt_command_end'
-      else
-        PROMPT_COMMAND="__term41_prompt_command; __term41_prompt_command_end"
-      fi
-      ;;
-  esac
+  else
+    PROMPT_COMMAND='__term41_prompt_command || :; __term41_prompt_command_end'
+  fi
   unset __term41_prompt_decl
 
   __term41_update_ps0
@@ -1629,6 +1615,95 @@ exit 0
     }
 
     #[cfg(unix)]
+    fn run_interactive_bash(
+        startup: &str,
+        input: &str,
+    ) -> std::process::Output {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let mut bash = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-i"])
+            .env_remove("BASH_ENV")
+            .env_remove("ENV")
+            .env_remove("POSIXLY_CORRECT")
+            .env_remove("SHELLOPTS")
+            .env_remove("BASHOPTS")
+            .env_remove("PROMPT_COMMAND")
+            .env_remove("ATUIN_SESSION")
+            .env_remove("ATUIN_HISTORY_ID")
+            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+            .env("HISTFILE", "")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(
+            bash.stdin.take().unwrap(),
+            "{{\n{startup}\n{BASH_HOOK}\n}}\n{input}"
+        )
+        .unwrap();
+        bash.wait_with_output().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
+    fn bash_prompt_keeps_errexit_and_the_previous_command_status() {
+        for (label, startup) in [
+            ("unset", "unset PROMPT_COMMAND"),
+            ("empty", "PROMPT_COMMAND="),
+            (
+                "scalar",
+                r#"PROMPT_COMMAND='printf "first:%s:%s\n" "$?" "${PIPESTATUS[*]}"; false && true'"#,
+            ),
+            (
+                "array",
+                r#"if (( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < 1) )); then
+                    exit 77
+                fi
+                PROMPT_COMMAND=([2]='printf "first:%s:%s\n" "$?" "${PIPESTATUS[*]}"; false && true'
+                                [5]='printf "second:%s:%s\n" "$?" "${PIPESTATUS[*]}"; false && true')"#,
+            ),
+        ] {
+            let output = run_interactive_bash(
+                &format!("set -e\n{startup}"),
+                concat!(
+                    "false | true\nfalse && true\n(exit 34) && true\n",
+                    "printf 'alive:%s\\n' \"$?\"\nexit 0\n",
+                ),
+            );
+            if label == "array" && output.status.code() == Some(77) {
+                continue;
+            }
+            assert!(output.status.success(), "{label}: {output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(stdout.contains("alive:34\n"), "{label}: {stdout:?}");
+            if matches!(label, "scalar" | "array") {
+                assert!(stdout.contains("first:0:1 0\n"), "{stdout:?}");
+                assert!(stdout.contains("first:34:34\n"), "{stdout:?}");
+            }
+            if label == "array" {
+                assert!(stdout.contains("first:0:1 0\nsecond:0:1 0\n"), "{stdout:?}");
+                assert!(stdout.contains("first:34:34\nsecond:34:34\n"), "{stdout:?}");
+            }
+            let completed: Vec<_> = osc133_markers(&stdout)
+                .into_iter()
+                .filter(|marker| marker.starts_with("D;"))
+                .collect();
+            assert_eq!(
+                completed,
+                ["D;0", "D;1", "D;34", "D;0"],
+                "{label}: {stdout:?}"
+            );
+        }
+
+        let output = run_interactive_bash("set -e\nPROMPT_COMMAND='false'", "exit 0\n");
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+    }
+
+    #[cfg(unix)]
     #[test]
     #[ignore = "requires Bash 4.4 or newer; run the shell integration tests explicitly"]
     fn bash_prompt_redraw_does_not_finish_a_command() {
@@ -1854,7 +1929,7 @@ exit 0
     #[cfg(unix)]
     #[test]
     #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
-    fn bash_hook_distinguishes_unframed_history_from_timestamped_and_line_history() {
+    fn bash_hook_distinguishes_unframed_history_from_timestamped_history() {
         let script = format!(
             "{BASH_HOOK}\n{}",
             r#"
@@ -1888,13 +1963,44 @@ exit 0
         let expected: String = [
             "bash-unframed=3B",
             "bash=3B",
-            "bash-lines=3B",
+            "bash-unframed=3B",
             "bash-unframed=3B",
         ]
         .into_iter()
         .map(|format| format!("\x1b]133;H;{format};file://localhost/work/sample\x07"))
         .collect();
         assert_eq!(output.stdout, expected.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
+    fn bash_reports_quoted_multiline_history_as_unframed_with_lithist_off() {
+        let root = create_temp_dir().unwrap();
+        let history = root.join("history");
+        let output = run_interactive_bash(
+            &format!(
+                "unset HISTTIMEFORMAT HISTCONTROL \
+                 HISTIGNORE\nHISTFILE={}\nHISTSIZE=100\nHISTFILESIZE=100\nset -o history\nshopt \
+                 -s cmdhist\nshopt -u lithist",
+                shell_quote(&history),
+            ),
+            "printf '%s\\n' 'first\necho quoted fragment\nlast'\nexit 0\n",
+        );
+        let raw = fs::read_to_string(history);
+        fs::remove_dir_all(root).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let raw = raw.unwrap();
+        assert!(
+            raw.contains("printf '%s\\n' 'first\necho quoted fragment\nlast'\n"),
+            "{raw:?}"
+        );
+        assert!(
+            stdout.contains("\x1b]133;H;bash-unframed;file://localhost"),
+            "{stdout:?}"
+        );
+        assert!(!stdout.contains("\x1b]133;H;bash-lines"), "{stdout:?}");
     }
 
     #[cfg(unix)]
@@ -1907,7 +2013,7 @@ exit 0
                 BASH_HOOK,
                 "set -o history; shopt -s cmdhist; shopt -u lithist; unset HISTTIMEFORMAT \
                  histchars",
-                "bash-lines",
+                "bash-unframed",
             ),
             (
                 "bash",
@@ -1926,7 +2032,7 @@ exit 0
                 BASH_HOOK,
                 "set -o history; shopt -s cmdhist; shopt -u lithist; unset HISTTIMEFORMAT; \
                  histchars='!^é'",
-                "bash-lines=C3",
+                "bash-unframed=C3",
             ),
             ("zsh", ZSH_HOOK, "SAVEHIST=10", "zsh"),
         ] {
