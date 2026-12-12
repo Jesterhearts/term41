@@ -700,3 +700,606 @@ fn paragraph_starts(text: &str) -> Vec<usize> {
     starts.dedup();
     starts
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::CommandEditor;
+    use crate::CommandEditorCursorStyle;
+    use crate::EditOutcome;
+    use crate::EditorInput;
+    use crate::EditorSettings;
+    use crate::VimKey;
+    use crate::apply_input;
+    use crate::set_cursor;
+    use crate::test_support::completion_settings;
+
+    fn vim_text(
+        editor: &mut CommandEditor,
+        text: &str,
+    ) -> EditOutcome {
+        apply_input(
+            editor,
+            EditorInput::Vim(VimKey::Text(text.to_owned())),
+            &EditorSettings::default(),
+        )
+    }
+
+    fn vim_escape(editor: &mut CommandEditor) -> EditOutcome {
+        apply_input(
+            editor,
+            EditorInput::Vim(VimKey::Escape),
+            &EditorSettings::default(),
+        )
+    }
+
+    #[test]
+    fn vim_i_a_and_escape_switch_between_normal_and_insert() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+
+        assert_eq!(
+            editor.view(&settings).cursor_style,
+            CommandEditorCursorStyle::Block
+        );
+        assert_eq!(vim_text(&mut editor, "i"), EditOutcome::Updated);
+        assert_eq!(
+            editor.view(&settings).cursor_style,
+            CommandEditorCursorStyle::Beam
+        );
+        assert_eq!(vim_text(&mut editor, "abc"), EditOutcome::Updated);
+        assert_eq!(vim_escape(&mut editor), EditOutcome::Updated);
+        assert_eq!(
+            editor.view(&settings).cursor_style,
+            CommandEditorCursorStyle::Block
+        );
+        assert_eq!(editor.view(&settings).cursor, "ab".len());
+
+        assert_eq!(vim_text(&mut editor, "a"), EditOutcome::Updated);
+        assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "abcd");
+    }
+
+    #[test]
+    fn vim_insert_escape_steps_left_within_the_current_line() {
+        let settings = EditorSettings::default();
+        for (before_cursor, enter_insert, inserted, expected_before_cursor) in [
+            ("one\n", "i", "", "one\n"),
+            ("one\nt", "i", "", "one\n"),
+            ("one\nt", "i", "e\u{301}", "one\nt"),
+            ("one\nt", "a", "", "one\nt"),
+            ("one\nt", "A", "", "one\ntw"),
+            ("one\ntwo\n", "i", "", "one\ntwo\n"),
+        ] {
+            let mut editor = CommandEditor::new();
+            let text = "one\ntwo\n\nthree";
+            apply_input(&mut editor, EditorInput::Insert(text.to_owned()), &settings);
+            set_cursor(&mut editor, before_cursor.len());
+
+            assert_eq!(vim_text(&mut editor, enter_insert), EditOutcome::Updated);
+            assert!(editor.is_vim_insert_mode());
+            if !inserted.is_empty() {
+                assert_eq!(vim_text(&mut editor, inserted), EditOutcome::Updated);
+            }
+            let text_before_escape = editor.view(&settings).text;
+
+            assert_eq!(vim_escape(&mut editor), EditOutcome::Updated);
+            assert!(!editor.is_vim_insert_mode());
+            let view = editor.view(&settings);
+            assert_eq!(view.text, text_before_escape);
+            assert_eq!(
+                view.cursor,
+                expected_before_cursor.len(),
+                "{before_cursor:?} {enter_insert} {inserted:?}"
+            );
+            assert_eq!(vim_escape(&mut editor), EditOutcome::Updated);
+            assert_eq!(editor.view(&settings).cursor, expected_before_cursor.len());
+        }
+    }
+
+    #[test]
+    fn vim_a_appends_at_line_end_and_enters_insert() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("one\ntwo".to_owned()),
+            &settings,
+        );
+        set_cursor(&mut editor, 1);
+
+        assert_eq!(vim_text(&mut editor, "A"), EditOutcome::Updated);
+        let view = editor.view(&settings);
+        assert_eq!(view.cursor, "one".len());
+        assert_eq!(view.cursor_style, CommandEditorCursorStyle::Beam);
+        assert_eq!(vim_text(&mut editor, "!"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "one!\ntwo");
+    }
+
+    #[test]
+    fn vim_o_and_o_open_lines_and_enter_insert() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("one\ntwo".to_owned()),
+            &settings,
+        );
+        set_cursor(&mut editor, 1);
+
+        assert_eq!(vim_text(&mut editor, "o"), EditOutcome::Updated);
+        let view = editor.view(&settings);
+        assert_eq!(view.text, "one\n\ntwo");
+        assert_eq!(view.cursor, "one\n".len());
+        assert_eq!(view.cursor_style, CommandEditorCursorStyle::Beam);
+        assert_eq!(vim_text(&mut editor, "middle"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "one\nmiddle\ntwo");
+
+        assert_eq!(vim_escape(&mut editor), EditOutcome::Updated);
+        set_cursor(&mut editor, "one\nmiddle".len());
+        assert_eq!(vim_text(&mut editor, "O"), EditOutcome::Updated);
+        let view = editor.view(&settings);
+        assert_eq!(view.text, "one\n\nmiddle\ntwo");
+        assert_eq!(view.cursor, "one\n".len());
+        assert_eq!(view.cursor_style, CommandEditorCursorStyle::Beam);
+        assert_eq!(vim_text(&mut editor, "above"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "one\nabove\nmiddle\ntwo");
+    }
+
+    #[test]
+    fn vim_hjkl_move_around_multiline_text() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("one\ntwo\nthree".to_owned()),
+            &settings,
+        );
+        set_cursor(&mut editor, "one\ntwo".len());
+
+        assert_eq!(vim_text(&mut editor, "h"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "one\ntw".len());
+        assert_eq!(vim_text(&mut editor, "j"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "one\ntwo\nth".len());
+        assert_eq!(vim_text(&mut editor, "k"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "one\ntw".len());
+        assert_eq!(vim_text(&mut editor, "l"), EditOutcome::Ignored);
+        assert_eq!(editor.view(&settings).cursor, "one\ntw".len());
+    }
+
+    #[test]
+    fn vim_word_motions_distinguish_punctuation_and_whitespace_words() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("foo.bar baz".to_owned()),
+            &settings,
+        );
+        set_cursor(&mut editor, 0);
+
+        assert_eq!(vim_text(&mut editor, "w"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "foo".len());
+        assert_eq!(vim_text(&mut editor, "e"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "foo.ba".len());
+        assert_eq!(vim_text(&mut editor, "W"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "foo.bar ".len());
+        set_cursor(&mut editor, 0);
+        assert_eq!(vim_text(&mut editor, "E"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "foo.ba".len());
+
+        set_cursor(&mut editor, "foo.bar baz".len());
+        assert_eq!(vim_text(&mut editor, "b"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "foo.bar ".len());
+        assert_eq!(vim_text(&mut editor, "b"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "foo.".len());
+        assert_eq!(vim_text(&mut editor, "b"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "foo".len());
+
+        set_cursor(&mut editor, "foo.bar baz".len());
+        assert_eq!(vim_text(&mut editor, "B"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "foo.bar ".len());
+        assert_eq!(vim_text(&mut editor, "B"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, 0);
+    }
+
+    #[test]
+    fn vim_word_ends_land_on_and_operate_through_the_final_grapheme() {
+        let settings = EditorSettings::default();
+        let word = "ae\u{301}";
+        let text = format!("{word} ok");
+        for motion in ["e", "E"] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert(text.clone()), &settings);
+            set_cursor(&mut editor, 0);
+
+            assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+            assert_eq!(editor.view(&settings).cursor, 1);
+            assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+            assert_eq!(editor.view(&settings).cursor, text.len() - 1);
+
+            set_cursor(&mut editor, 0);
+            assert_eq!(vim_text(&mut editor, "y"), EditOutcome::Updated);
+            assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+            assert_eq!(editor.kill_buffer, word);
+            assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
+            assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+            assert_eq!(editor.view(&settings).text, " ok");
+        }
+    }
+
+    #[test]
+    fn vim_word_end_operators_advance_when_already_at_the_end() {
+        let settings = EditorSettings::default();
+        let suffix = "e\u{301} ne\u{301}";
+        let text = format!("a{suffix}");
+        for (motion, start, selected) in [
+            ("e", 1, suffix),
+            ("E", 1, suffix),
+            ("e", text.len() - "e\u{301}".len(), "e\u{301}"),
+            ("E", text.len() - "e\u{301}".len(), "e\u{301}"),
+        ] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert(text.clone()), &settings);
+            set_cursor(&mut editor, start);
+
+            vim_text(&mut editor, "y");
+            assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+            assert_eq!(editor.kill_buffer, selected);
+            vim_text(&mut editor, "d");
+            assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+            assert_eq!(editor.view(&settings).text, text[..start]);
+        }
+    }
+
+    #[test]
+    fn vim_word_ends_reach_trailing_blanks_after_the_last_word() {
+        let settings = EditorSettings::default();
+        for (text, last) in [("one   ", 5), ("one\n  ", 5), ("one   \n", 7)] {
+            for motion in ["e", "E"] {
+                let mut editor = CommandEditor::new();
+                apply_input(&mut editor, EditorInput::Insert(text.to_owned()), &settings);
+                set_cursor(&mut editor, 2);
+
+                assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+                assert_eq!(editor.view(&settings).cursor, last);
+                set_cursor(&mut editor, 2);
+                vim_text(&mut editor, "y");
+                assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+                assert_eq!(editor.kill_buffer, text[2..]);
+                vim_text(&mut editor, "d");
+                assert_eq!(vim_text(&mut editor, motion), EditOutcome::Updated);
+                assert_eq!(editor.view(&settings).text, "on");
+            }
+        }
+    }
+
+    #[test]
+    fn vim_line_start_and_end_motions_target_current_line_edges() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("one\n  two three".to_owned()),
+            &settings,
+        );
+        set_cursor(&mut editor, "one\n  two ".len());
+
+        assert_eq!(vim_text(&mut editor, "0"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "one\n".len());
+        assert_eq!(vim_text(&mut editor, "^"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "one\n  ".len());
+        assert_eq!(vim_text(&mut editor, "$"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "one\n  two thre".len());
+        assert_eq!(vim_text(&mut editor, "x"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "one\n  two thre");
+    }
+
+    #[test]
+    fn vim_paragraph_and_document_motions_move_by_blank_lines_and_edges() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("one\n\nthree\nfour".to_owned()),
+            &settings,
+        );
+        set_cursor(&mut editor, 0);
+
+        assert_eq!(vim_text(&mut editor, "}"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "one\n\n".len());
+        assert_eq!(vim_text(&mut editor, "G"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "one\n\nthree\nfou".len());
+        assert_eq!(vim_text(&mut editor, "{"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, "one\n\n".len());
+        assert_eq!(vim_text(&mut editor, "g"), EditOutcome::Updated);
+        assert_eq!(vim_text(&mut editor, "g"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).cursor, 0);
+    }
+
+    #[test]
+    fn vim_delete_yank_and_paste_use_editor_clipboard() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("foo bar".to_owned()),
+            &settings,
+        );
+        set_cursor(&mut editor, 0);
+
+        assert_eq!(vim_text(&mut editor, "y"), EditOutcome::Updated);
+        assert_eq!(vim_text(&mut editor, "w"), EditOutcome::Updated);
+        set_cursor(&mut editor, "foo ".len());
+        assert_eq!(vim_text(&mut editor, "P"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "foo foo bar");
+
+        set_cursor(&mut editor, 0);
+        assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
+        assert_eq!(vim_text(&mut editor, "w"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "foo bar");
+        assert_eq!(vim_text(&mut editor, "p"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "ffoo oo bar");
+    }
+
+    #[test]
+    fn vim_word_operators_reach_the_end_of_the_last_word() {
+        let settings = EditorSettings::default();
+        for prefix in ["", "alpha "] {
+            let mut editor = CommandEditor::new();
+            apply_input(
+                &mut editor,
+                EditorInput::Insert(format!("{prefix}beta")),
+                &settings,
+            );
+            set_cursor(&mut editor, prefix.len());
+            vim_text(&mut editor, "y");
+            assert_eq!(vim_text(&mut editor, "w"), EditOutcome::Updated);
+            assert_eq!(vim_text(&mut editor, "P"), EditOutcome::Updated);
+            assert_eq!(editor.view(&settings).text, format!("{prefix}betabeta"));
+
+            let mut editor = CommandEditor::new();
+            apply_input(
+                &mut editor,
+                EditorInput::Insert(format!("{prefix}beta")),
+                &settings,
+            );
+            set_cursor(&mut editor, prefix.len());
+            vim_text(&mut editor, "d");
+            assert_eq!(vim_text(&mut editor, "w"), EditOutcome::Updated);
+            assert_eq!(editor.view(&settings).text, prefix);
+        }
+    }
+
+    #[test]
+    fn vim_yy_yanks_current_line() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("one\ntwo\nthree".to_owned()),
+            &settings,
+        );
+        set_cursor(&mut editor, "one\nt".len());
+
+        assert_eq!(vim_text(&mut editor, "y"), EditOutcome::Updated);
+        assert_eq!(vim_text(&mut editor, "y"), EditOutcome::Updated);
+        set_cursor(&mut editor, 0);
+        assert_eq!(vim_text(&mut editor, "P"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "twoone\ntwo\nthree");
+    }
+
+    #[test]
+    fn vim_u_undoes_and_redo_restores_normal_mode_edits() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("one two".to_owned()),
+            &settings,
+        );
+        set_cursor(&mut editor, "one ".len());
+
+        assert_eq!(vim_text(&mut editor, "D"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "one ");
+        assert_eq!(vim_text(&mut editor, "u"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "one two");
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::Redo, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "one ");
+    }
+
+    #[test]
+    fn vim_undo_puts_cursor_on_the_last_grapheme_before_delete() {
+        let settings = EditorSettings::default();
+        for (text, remainder, move_to_first_line) in
+            [("abc", "ab", false), ("abe\u{301}\nnext", "ab\nnext", true)]
+        {
+            let mut editor = CommandEditor::new();
+            vim_text(&mut editor, "i");
+            vim_text(&mut editor, text);
+            vim_escape(&mut editor);
+            if move_to_first_line {
+                vim_text(&mut editor, "k");
+            }
+            vim_text(&mut editor, "A");
+            vim_text(&mut editor, "d");
+            vim_escape(&mut editor);
+
+            assert_eq!(vim_text(&mut editor, "u"), EditOutcome::Updated);
+            let view = editor.view(&settings);
+            assert_eq!(view.text, text);
+            assert_eq!(view.cursor, "ab".len());
+            assert_eq!(vim_text(&mut editor, "x"), EditOutcome::Updated);
+            assert_eq!(editor.view(&settings).text, remainder);
+        }
+    }
+
+    #[test]
+    fn vim_redo_restores_a_normal_cursor_after_undo() {
+        let settings = EditorSettings::default();
+        let mut editor = CommandEditor::new();
+        vim_text(&mut editor, "i");
+        vim_text(&mut editor, "ab");
+        vim_escape(&mut editor);
+        vim_text(&mut editor, "A");
+        vim_text(&mut editor, "c");
+        vim_escape(&mut editor);
+        set_cursor(&mut editor, "abc".len());
+
+        assert_eq!(vim_text(&mut editor, "u"), EditOutcome::Updated);
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::Redo, &settings),
+            EditOutcome::Updated
+        );
+        let view = editor.view(&settings);
+        assert_eq!(view.text, "abc");
+        assert_eq!(view.cursor, "ab".len());
+    }
+
+    #[test]
+    fn vim_insert_undo_and_redo_preserve_the_insertion_point() {
+        let settings = EditorSettings::default();
+        let mut editor = CommandEditor::new();
+        vim_text(&mut editor, "i");
+        vim_text(&mut editor, "abc");
+        vim_escape(&mut editor);
+        vim_text(&mut editor, "A");
+        vim_text(&mut editor, "d");
+
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::Undo, &settings),
+            EditOutcome::Updated
+        );
+        let view = editor.view(&settings);
+        assert_eq!(view.text, "abc");
+        assert_eq!(view.cursor, "abc".len());
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::Redo, &settings),
+            EditOutcome::Updated
+        );
+        let view = editor.view(&settings);
+        assert_eq!(view.text, "abcd");
+        assert_eq!(view.cursor, "abcd".len());
+        assert!(editor.is_vim_insert_mode());
+    }
+
+    #[test]
+    fn vim_backward_motions_work_with_delete_and_yank() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("foo.bar baz".to_owned()),
+            &settings,
+        );
+        set_cursor(&mut editor, "foo.bar baz".len());
+
+        assert_eq!(vim_text(&mut editor, "y"), EditOutcome::Updated);
+        assert_eq!(vim_text(&mut editor, "b"), EditOutcome::Updated);
+        set_cursor(&mut editor, 0);
+        assert_eq!(vim_text(&mut editor, "P"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "bazfoo.bar baz");
+
+        set_cursor(&mut editor, "bazfoo.bar".len());
+        assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
+        assert_eq!(vim_text(&mut editor, "B"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, " baz");
+    }
+
+    #[test]
+    fn vim_arrow_motion_cancels_a_pending_delete() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("one two".into()),
+            &settings,
+        );
+        set_cursor(&mut editor, 0);
+        assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::Vim(VimKey::ArrowRight), &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.cursor, 1);
+        assert_eq!(vim_text(&mut editor, "w"), EditOutcome::Updated);
+        assert_eq!(editor.cursor, 4);
+        assert_eq!(editor.view(&settings).text, "one two");
+    }
+
+    #[test]
+    fn vim_d_d_and_capital_d_use_different_ranges() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("one two\nthree".to_owned()),
+            &settings,
+        );
+        set_cursor(&mut editor, "one ".len());
+
+        assert_eq!(vim_text(&mut editor, "D"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "one \nthree");
+        assert_eq!(vim_text(&mut editor, "u"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "one two\nthree");
+        assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
+        assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "three");
+        assert_eq!(vim_text(&mut editor, "u"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "one two\nthree");
+    }
+
+    #[test]
+    fn vim_x_deletes_grapheme_under_cursor() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("ab👍cd".to_owned()),
+            &settings,
+        );
+        set_cursor(&mut editor, "ab".len());
+
+        assert_eq!(vim_text(&mut editor, "x"), EditOutcome::Updated);
+        let view = editor.view(&settings);
+        assert_eq!(view.text, "abcd");
+        assert_eq!(view.cursor, "ab".len());
+        assert_eq!(vim_text(&mut editor, "P"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "ab👍cd");
+    }
+
+    #[test]
+    fn vim_x_ignores_empty_buffer() {
+        let mut editor = CommandEditor::new();
+
+        assert_eq!(vim_text(&mut editor, "x"), EditOutcome::Ignored);
+    }
+
+    #[test]
+    fn vim_tab_ignores_normal_mode_and_completes_only_in_insert_mode() {
+        let settings = completion_settings(&["shellword"]);
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert("shellw".into()), &settings);
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::Vim(VimKey::Tab), &settings),
+            EditOutcome::Ignored
+        );
+        assert_eq!(editor.view(&settings).text, "shellw");
+        apply_input(
+            &mut editor,
+            EditorInput::Vim(VimKey::Text("a".into())),
+            &settings,
+        );
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::Vim(VimKey::Tab), &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "shellword");
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::Vim(VimKey::Tab), &settings),
+            EditOutcome::NoCompletion
+        );
+    }
+}

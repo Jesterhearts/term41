@@ -1,8 +1,32 @@
+use crate::PathCompletionSyntax;
 use crate::syntax::is_command_separator_char;
 use crate::syntax::is_operator_char;
 
 pub(crate) fn powershell_single_quote(ch: char) -> bool {
     matches!(ch, '\'' | '\u{2018}'..='\u{201b}')
+}
+
+pub(crate) fn double_quoted_char_needs_escape(
+    ch: char,
+    escape_character: char,
+) -> bool {
+    ch == '"'
+        || ch == '$'
+        || ch == escape_character
+        || (escape_character == '`' && matches!(ch, '\u{201c}'..='\u{201f}'))
+        || (escape_character == '\\' && ch == '`')
+}
+
+pub(crate) fn double_quoted_escape_consumes(
+    next: char,
+    escape_character: char,
+    syntax: PathCompletionSyntax,
+) -> bool {
+    match (syntax, escape_character) {
+        (PathCompletionSyntax::Nushell, _) => matches!(next, '\\' | '"'),
+        (_, '\\') => next == '\n' || double_quoted_char_needs_escape(next, escape_character),
+        _ => true,
+    }
 }
 
 pub(crate) fn current_completion_word(
@@ -102,7 +126,7 @@ pub(crate) fn shell_segment_words_before(
     buffer: &str,
     word_start: usize,
     escape_character: char,
-    syntax: crate::PathCompletionSyntax,
+    syntax: PathCompletionSyntax,
 ) -> Vec<String> {
     let Some(prefix) = buffer.get(..word_start) else {
         return Vec::new();
@@ -112,8 +136,7 @@ pub(crate) fn shell_segment_words_before(
     let mut quote = None;
     let mut escaped = false;
 
-    let skip_assignments =
-        escape_character == '\\' && syntax == crate::PathCompletionSyntax::ShellEscapes;
+    let skip_assignments = escape_character == '\\' && syntax == PathCompletionSyntax::ShellEscapes;
     let mut raw_start = 0;
     let mut chars = prefix.char_indices().peekable();
     while let Some((offset, ch)) = chars.next() {
@@ -142,7 +165,11 @@ pub(crate) fn shell_segment_words_before(
                 }
             }
             Some('"') => {
-                if ch == escape_character {
+                if ch == escape_character
+                    && chars.peek().is_some_and(|&(_, next)| {
+                        double_quoted_escape_consumes(next, escape_character, syntax)
+                    })
+                {
                     escaped = true;
                 } else if ch == '"' {
                     quote = None;
@@ -231,19 +258,10 @@ pub(crate) fn is_path_separator(ch: char) -> bool {
     ch == '/' || cfg!(windows) && ch == '\\'
 }
 
-pub(crate) fn is_command_completion_word(
-    buffer: &str,
-    word_start: usize,
-    escape_character: char,
-    syntax: crate::PathCompletionSyntax,
-) -> bool {
-    buffer.is_char_boundary(word_start)
-        && shell_segment_words_before(buffer, word_start, escape_character, syntax).is_empty()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::is_command_completion_word;
+    use super::PathCompletionSyntax;
+    use super::shell_segment_words_before;
 
     #[test]
     fn only_a_bare_newline_starts_another_command() {
@@ -253,12 +271,13 @@ mod tests {
             ("echo first \\\n", false),
         ] {
             assert_eq!(
-                is_command_completion_word(
+                shell_segment_words_before(
                     prefix,
                     prefix.len(),
                     '\\',
-                    crate::PathCompletionSyntax::ShellEscapes
-                ),
+                    PathCompletionSyntax::ShellEscapes,
+                )
+                .is_empty(),
                 expected
             );
         }

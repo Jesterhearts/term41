@@ -7,8 +7,6 @@
 //! [`CommandEditor`], and render the returned [`CommandLineView`] however their
 //! UI needs.
 
-#[cfg(test)]
-use std::fs;
 use std::path::PathBuf;
 
 mod completion;
@@ -332,5 +330,7 @@ impl CommandEditor {
     }
 }
 
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;

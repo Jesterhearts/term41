@@ -15,7 +15,6 @@ use crate::editing::begin_text_edit;
 use crate::history;
 use crate::shell_words::current_completion_word;
 use crate::shell_words::first_shell_word;
-use crate::shell_words::is_command_completion_word;
 use crate::shell_words::is_path_separator;
 use crate::shell_words::shell_segment_words_before;
 
@@ -292,12 +291,13 @@ fn word_matches(
         return (None, false);
     }
     let mut structured = false;
-    let candidates = if is_command_completion_word(
+    let words = shell_segment_words_before(
         buffer,
         word_start,
         settings.escape_character,
         settings.path_completion_syntax,
-    ) {
+    );
+    let candidates = if words.is_empty() {
         let explicit_call = settings.escape_character == '`'
             && buffer[..word_start]
                 .trim_end_matches([' ', '\t'])
@@ -306,8 +306,7 @@ fn word_matches(
                 .trim_end_matches([' ', '\t'])
                 .ends_with("&&");
         command_word_completion_matches(editor, settings, prefix, explicit_call)
-    } else if let Some(candidates) = structured_completion_candidates(settings, buffer, word_start)
-    {
+    } else if let Some(candidates) = structured_completion_candidates(settings, &words) {
         structured = true;
         prefix_completion_candidates(prefix, &candidates)
     } else {
@@ -602,15 +601,8 @@ pub(crate) fn sync_completion_sources(
 
 fn structured_completion_candidates(
     settings: &EditorSettings,
-    buffer: &str,
-    word_start: usize,
+    words: &[String],
 ) -> Option<Vec<String>> {
-    let words = shell_segment_words_before(
-        buffer,
-        word_start,
-        settings.escape_character,
-        settings.path_completion_syntax,
-    );
     let command = words.first()?.as_str();
     let command = if settings.path_completion_syntax == crate::PathCompletionSyntax::Nushell {
         command.strip_prefix('^').unwrap_or(command)
@@ -891,11 +883,15 @@ fn insert_completion_suffix(
 
 #[cfg(test)]
 mod tests {
+    use crate::CommandCompletion;
     use crate::CommandEditor;
     use crate::EditorInput;
     use crate::EditorSettings;
     use crate::HistoryEntry;
+    use crate::PathCompletionSyntax;
+    use crate::SubcommandCompletion;
     use crate::apply_input;
+    use crate::test_support::command_settings;
 
     #[test]
     fn history_completion_respects_recall_limit_and_prefix_priority() {
@@ -927,5 +923,57 @@ mod tests {
         settings.max_history = 2;
         let view = editor.displayed_view(&settings);
         assert_eq!(view.candidates, ["ca recent", "ca old"]);
+    }
+
+    #[test]
+    fn quoted_executable_path_preserves_backslashes_for_structured_completion() {
+        let mut settings = command_settings(&["cargo"]);
+        settings.command_completions = vec![CommandCompletion {
+            command: "cargo".into(),
+            subcommands: vec![SubcommandCompletion {
+                name: "build".into(),
+                arguments: vec!["--release".into()],
+            }],
+        }];
+        for (syntax, escape_character, executable, path) in [
+            (
+                PathCompletionSyntax::ShellEscapes,
+                '\\',
+                r#""/tools\local/cargo""#,
+                r"/tools\local/cargo",
+            ),
+            (
+                PathCompletionSyntax::ShellEscapes,
+                '\\',
+                "\"/tools\\\\local\\$\\`\\\"\\\n/cargo\"",
+                "/tools\\local$`\"/cargo",
+            ),
+            (
+                PathCompletionSyntax::ShellEscapes,
+                '`',
+                r#"& "C:\tools`$local\cargo""#,
+                r"C:\tools$local\cargo",
+            ),
+            (
+                PathCompletionSyntax::Nushell,
+                '\\',
+                r#"^"/tools\\local/cargo""#,
+                r"/tools\local/cargo",
+            ),
+        ] {
+            settings.path_completion_syntax = syntax;
+            settings.escape_character = escape_character;
+            settings.command_paths = std::sync::Arc::new([("cargo".into(), path.into())].into());
+            for (prefix, suffix) in [(" bu", "ild"), (" build --r", "elease")] {
+                let input = format!("{executable}{prefix}");
+                let mut editor = CommandEditor::new();
+                apply_input(&mut editor, EditorInput::Insert(input.clone()), &settings);
+                assert_eq!(
+                    editor.view(&settings).completion.as_deref(),
+                    Some(suffix),
+                    "{input:?}"
+                );
+            }
+        }
     }
 }
