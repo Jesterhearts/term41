@@ -520,6 +520,8 @@ fn snapshot_grid_row(
         let (offset, col) = grid_row.text_hit(c * columns_per_cell);
         (u64::from(offset), col)
     };
+    let matched_cols =
+        crate::selection::search::searchable_cells(grid_row, terminal.viewport.cols).len() as u32;
     let mut snapshot = RowSnapshot {
         screen_row: row,
         generation,
@@ -536,6 +538,9 @@ fn snapshot_grid_row(
         selected: (0..cols)
             .map(|c| {
                 let (offset, c) = text_hit(c);
+                if terminal.search_selection_cells.is_some() && offset == 0 && c >= matched_cols {
+                    return false;
+                }
                 rendered_row.is_some_and(|rendered_row| {
                     is_rendered_cell_selected(
                         terminal.selection.as_ref(),
@@ -554,6 +559,9 @@ fn snapshot_grid_row(
         matched: (0..cols)
             .map(|c| {
                 let (offset, c) = text_hit(c);
+                if offset == 0 && c >= matched_cols {
+                    return false;
+                }
                 rendered_row
                     .or(active_absolute_row)
                     .is_some_and(|absolute_row| {
@@ -568,6 +576,9 @@ fn snapshot_grid_row(
         active_match: (0..cols)
             .map(|c| {
                 let (offset, c) = text_hit(c);
+                if offset == 0 && c >= matched_cols {
+                    return false;
+                }
                 rendered_row
                     .or(active_absolute_row)
                     .is_some_and(|absolute_row| {

@@ -2,8 +2,8 @@
 //!
 //! Primary-screen matches use rendered document rows, including completed
 //! command blocks. Alternate-screen matches use absolute grid rows.
-//! Matching is exact, case-sensitive, and confined to a single row.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Duration;
 use std::time::Instant;
@@ -14,7 +14,7 @@ use super::coords::absolute_row_to_local;
 use super::model::Selection;
 use super::model::SelectionMode;
 use super::model::SelectionPoint;
-use super::rendered::rendered_row_ref;
+use super::text::wrapped_text_end;
 use crate::Row;
 use crate::Screen;
 use crate::Viewport;
@@ -28,12 +28,13 @@ pub(crate) fn scan_deadline() -> Instant {
 /// A single match span, inclusive on both ends, in terminal columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchSpan {
-    /// Absolute row containing the match.
+    /// Absolute row where the match starts.
     pub row: u64,
     /// Inclusive start column.
     pub start_col: u32,
     /// Inclusive end column.
     pub end_col: u32,
+    pub end_row: u64,
 }
 
 impl MatchSpan {
@@ -43,7 +44,11 @@ impl MatchSpan {
         row: u64,
         col: u32,
     ) -> bool {
-        self.row == row && col >= self.start_col && col <= self.end_col
+        (self.row, self.start_col) <= (row, col) && (row, col) <= (self.end_row, self.end_col)
+    }
+
+    fn sort_key(&self) -> (u64, u32, u64, u32) {
+        (self.end_row, self.end_col, self.row, self.start_col)
     }
 }
 
@@ -66,7 +71,7 @@ pub struct SearchState {
     restart: bool,
     // A reflow can invalidate the entire index. Continue rebuilding it in
     // later snapshots rather than holding the terminal lock for a full scan.
-    scan_next: Option<u64>,
+    scan: Option<SearchScan>,
     scan_focus: Option<MatchSpan>,
     results_pending: bool,
     pending_steps: isize,
@@ -96,7 +101,7 @@ impl SearchState {
     }
 
     pub(crate) fn scan_pending(&self) -> bool {
-        self.scan_next.is_some() || self.dirty_rows.is_some()
+        self.scan.is_some() || self.dirty_rows.is_some()
     }
 
     pub(crate) fn results_pending(&self) -> bool {
@@ -131,7 +136,11 @@ impl SearchState {
             changed |= !self.matches.is_empty();
             self.matches.clear();
             self.dirty_rows = None;
-            self.scan_next = Some(layout.first);
+            self.scan = Some(SearchScan::new(
+                &self.query,
+                layout.first..layout.end,
+                false,
+            ));
         }
         changed |= replace_matches(&mut self.matches, 0..layout.first, Vec::new());
         changed |= replace_matches(
@@ -141,33 +150,27 @@ impl SearchState {
         );
         changed |= replace_matches(&mut self.matches, layout.end..u64::MAX, Vec::new());
         if let Some(rows) = self.dirty_rows.take() {
-            let end = rows
-                .end
-                .min(self.scan_next.unwrap_or(layout.end))
-                .min(layout.end);
             let start = rows.start.max(layout.first);
+            let end = rows.end.saturating_add(1).min(layout.end);
             if start < end {
-                let (matches, next) =
-                    scan_rows(&self.query, screen, viewport, &layout, start..end, deadline);
-                changed |= replace_matches(&mut self.matches, start..next, matches);
-                self.dirty_rows = (next < end).then_some(next..end);
+                match self.scan.as_mut() {
+                    Some(scan) if start >= scan.next => scan.end = scan.end.max(end),
+                    scan => {
+                        let end = scan.map_or(end, |scan| scan.end.max(scan.next).max(end));
+                        self.scan = Some(SearchScan::new(&self.query, start..end, true));
+                    }
+                }
             }
         }
-        if self.dirty_rows.is_none()
-            && let Some(start) = self.scan_next
-        {
-            let start = start.max(layout.first).min(layout.end);
-            let (matches, next) = scan_rows(
-                &self.query,
-                screen,
-                viewport,
-                &layout,
-                start..layout.end,
-                deadline,
-            );
-            changed |= !matches.is_empty();
-            self.matches.extend(matches);
-            self.scan_next = (next < layout.end).then_some(next);
+        if let Some(scan) = &mut self.scan {
+            if let Some((rows, matches)) =
+                scan.advance(&self.query, screen, viewport, &layout, deadline)
+            {
+                changed |= replace_matches(&mut self.matches, rows, matches);
+            }
+            if scan.done {
+                self.scan = None;
+            }
         }
         let pending = self.scan_pending();
         let focused = focused.filter(|_| !screen_changed);
@@ -177,10 +180,7 @@ impl SearchState {
             focused
                 .and_then(|focused| {
                     self.matches
-                        .binary_search_by_key(
-                            &(focused.row, focused.start_col, focused.end_col),
-                            |span| (span.row, span.start_col, span.end_col),
-                        )
+                        .binary_search_by_key(&focused.sort_key(), MatchSpan::sort_key)
                         .ok()
                 })
                 .unwrap_or_else(|| first_match_at_viewport(self, screen, viewport))
@@ -196,8 +196,8 @@ fn replace_matches(
     rows: Range<u64>,
     replacement: Vec<MatchSpan>,
 ) -> bool {
-    let start = matches.partition_point(|span| span.row < rows.start);
-    let end = matches.partition_point(|span| span.row < rows.end);
+    let start = matches.partition_point(|span| span.end_row < rows.start);
+    let end = matches.partition_point(|span| span.end_row < rows.end);
     if matches[start..end] == replacement {
         return false;
     }
@@ -218,7 +218,7 @@ pub fn close_search(
             col: active.start_col,
         };
         let head = SelectionPoint {
-            row: active.row,
+            row: active.end_row,
             col: active.end_col,
         };
         *selection = Some(Selection {
@@ -240,17 +240,52 @@ pub(crate) fn search_selection_cells<'a>(
     selection: &Selection,
     screen: &'a Screen,
     cols: u32,
-) -> Option<&'a [SmolStr]> {
+) -> Option<impl Iterator<Item = &'a SmolStr> + use<'a>> {
     let (start, end) = selection.ordered();
-    if start.row != end.row {
+    let (rows, local) = if selection.rendered {
+        for (base, block) in screen::completed_document_blocks(screen) {
+            if let Some(local) = start.row.checked_sub(base)
+                && local < block.grid.rows.len() as u64
+            {
+                return selection_cells(&block.grid.rows, local as usize, start, end, cols);
+            }
+        }
+        let local = start
+            .row
+            .checked_sub(screen::active_block_document_base(screen))?;
+        (&screen.grid.rows, local as usize)
+    } else {
+        (&screen.grid.rows, absolute_row_to_local(screen, start.row)?)
+    };
+    selection_cells(rows, local, start, end, cols)
+}
+
+fn selection_cells(
+    rows: &VecDeque<Row>,
+    local: usize,
+    start: SelectionPoint,
+    end: SelectionPoint,
+    cols: u32,
+) -> Option<impl Iterator<Item = &SmolStr>> {
+    let last = local.checked_add(usize::try_from(end.row - start.row).ok()?)?;
+    let row_cells = move |i| {
+        let row: &Row = rows.get(i)?;
+        if i != last && !row.wrapped {
+            return None;
+        }
+        let cells = searchable_cells(row, cols);
+        let from = if i == local { start.col as usize } else { 0 };
+        let to = if i == last {
+            end.col as usize + 1
+        } else {
+            cells.len()
+        };
+        cells.get(from..to)
+    };
+    if last >= rows.len() || !(local..=last).all(|i| row_cells(i).is_some()) {
         return None;
     }
-    let row = if selection.rendered {
-        rendered_row_ref(screen, start.row)?
-    } else {
-        &screen.grid.rows[absolute_row_to_local(screen, start.row)?]
-    };
-    searchable_cells(row, cols).get(start.col as usize..=end.col as usize)
+    Some((local..=last).flat_map(move |i| row_cells(i).unwrap()))
 }
 
 /// Open search and reset any prior query/matches.
@@ -376,7 +411,7 @@ pub fn is_cell_match(
     screen_row: u32,
     screen_col: u32,
 ) -> bool {
-    search_row(search, screen, viewport, screen_row)
+    searchable_position(search, screen, viewport, screen_row, screen_col)
         .is_some_and(|row| is_absolute_cell_match(search, row, screen_col))
 }
 
@@ -390,11 +425,13 @@ pub(crate) fn is_absolute_cell_match(
     if !search.active || search.results_pending || search.matches.is_empty() {
         return false;
     }
-    let first = search.matches.partition_point(|m| m.row < absolute_row);
-    search.matches[first..]
-        .iter()
-        .take_while(|m| m.row == absolute_row)
-        .any(|m| m.contains(absolute_row, col))
+    let first = search
+        .matches
+        .partition_point(|m| (m.end_row, m.end_col) < (absolute_row, col));
+    search
+        .matches
+        .get(first)
+        .is_some_and(|m| m.contains(absolute_row, col))
 }
 
 /// Whether a viewport cell belongs to the active search match.
@@ -405,8 +442,25 @@ pub fn is_cell_active_match(
     screen_row: u32,
     screen_col: u32,
 ) -> bool {
-    search_row(search, screen, viewport, screen_row)
+    searchable_position(search, screen, viewport, screen_row, screen_col)
         .is_some_and(|row| is_absolute_cell_active_match(search, row, screen_col))
+}
+
+fn searchable_position(
+    search: &SearchState,
+    screen: &Screen,
+    viewport: &Viewport,
+    screen_row: u32,
+    col: u32,
+) -> Option<u64> {
+    let id = search_row(search, screen, viewport, screen_row)?;
+    let row = if search.on_alt_screen {
+        &screen.grid.rows[absolute_row_to_local(screen, id)?]
+    } else {
+        super::rendered::rendered_row_ref(screen, id)?
+    };
+    searchable_cells(row, viewport.cols).get(col as usize)?;
+    Some(id)
 }
 
 fn search_row(
@@ -462,7 +516,7 @@ fn first_match_at_viewport(
     let Some(viewport_top) = search_row(search, screen, viewport, 0) else {
         return 0;
     };
-    let first = search.matches.partition_point(|m| m.row < viewport_top);
+    let first = search.matches.partition_point(|m| m.end_row < viewport_top);
     if first == search.matches.len() {
         0
     } else {
@@ -470,12 +524,12 @@ fn first_match_at_viewport(
     }
 }
 
-fn searchable_cells(
+pub(crate) fn searchable_cells(
     row: &Row,
     cols: u32,
 ) -> &[SmolStr] {
-    let cols = row.line_attr.display_cols(cols);
-    &row.cells[..row.cells.len().min(cols as usize)]
+    let cols = row.line_attr.display_cols(cols) as usize;
+    &row.cells[..wrapped_text_end(row).min(cols)]
 }
 
 fn recompute_matches(
@@ -489,20 +543,16 @@ fn recompute_matches(
         return;
     }
     let layout = SearchLayout::new(screen, viewport, search.on_alt_screen);
-    (search.matches, _) = scan_rows(
-        &search.query,
-        screen,
-        viewport,
-        &layout,
-        layout.first..layout.end,
-        None,
-    );
+    let mut scan = SearchScan::new(&search.query, layout.first..layout.end, false);
+    if let Some((_, matches)) = scan.advance(&search.query, screen, viewport, &layout, None) {
+        search.matches = matches;
+    }
 }
 
 fn reset_scan(search: &mut SearchState) {
     search.restart = false;
     search.dirty_rows = None;
-    search.scan_next = None;
+    search.scan = None;
     search.scan_focus = None;
     search.results_pending = false;
     search.pending_steps = 0;
@@ -553,79 +603,189 @@ impl SearchLayout {
             active_base,
             active_local_start: 0,
             end: active_base
-                + screen::active_block_rendered_rows_len_for_viewport(screen, viewport) as u64,
+                + screen::active_block_rendered_rows_len_for_viewport(screen, viewport)
+                    .min(screen.grid.rows.len()) as u64,
         }
+    }
+
+    fn blocks<'a>(
+        &self,
+        screen: &'a Screen,
+        start: u64,
+    ) -> impl Iterator<Item = (u64, &'a VecDeque<Row>, Range<usize>)> {
+        let completed = (start < self.active_start)
+            .then(|| screen::completed_document_blocks(screen))
+            .into_iter()
+            .flatten()
+            .filter(move |(base, block)| *base + block.grid.rows.len() as u64 > start)
+            .map(|(base, block)| (base, &block.grid.rows, 0..block.grid.rows.len()));
+        completed.chain(std::iter::once((
+            self.active_base,
+            &screen.grid.rows,
+            self.active_local_start
+                ..self.active_local_start + (self.end - self.active_base) as usize,
+        )))
     }
 }
 
-fn scan_rows(
-    q: &str,
-    screen: &Screen,
-    viewport: &Viewport,
-    layout: &SearchLayout,
-    rows: Range<u64>,
-    deadline: Option<Instant>,
-) -> (Vec<MatchSpan>, u64) {
-    let mut matches = Vec::new();
-    let mut text = String::new();
-    let mut cell_byte_starts: Vec<usize> = Vec::new();
-    let mut next = rows.start;
-    let mut scan = |id: u64, row: &Row| {
-        if next > rows.start && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return false;
+#[derive(Debug)]
+struct SearchScan {
+    next: u64,
+    end: u64,
+    rewind: bool,
+    done: bool,
+    matcher: QueryMatcher,
+}
+
+impl SearchScan {
+    fn new(
+        query: &str,
+        rows: Range<u64>,
+        rewind: bool,
+    ) -> Self {
+        Self {
+            next: rows.start,
+            end: rows.end,
+            rewind,
+            done: false,
+            matcher: QueryMatcher::new(query.as_bytes()),
         }
-        next = id + 1;
-        let cells = searchable_cells(row, viewport.cols);
-        text.clear();
-        cell_byte_starts.clear();
-        cell_byte_starts.reserve(cells.len());
-        for cell in cells {
-            cell_byte_starts.push(text.len());
-            text.push_str(cell);
-        }
-        if text.len() < q.len() {
-            return true;
-        }
-        for (byte, _) in text.match_indices(q) {
-            let start_col = cell_byte_starts
-                .partition_point(|&s| s <= byte)
-                .saturating_sub(1) as u32;
-            let end_byte = byte + q.len();
-            let mut end_col = cell_byte_starts
-                .partition_point(|&s| s < end_byte)
-                .saturating_sub(1);
-            while cells.get(end_col + 1).is_some_and(SmolStr::is_empty) {
-                end_col += 1;
+    }
+
+    fn advance(
+        &mut self,
+        query: &str,
+        screen: &Screen,
+        viewport: &Viewport,
+        layout: &SearchLayout,
+        deadline: Option<Instant>,
+    ) -> Option<(Range<u64>, Vec<MatchSpan>)> {
+        let expired = || deadline.is_some_and(|time| Instant::now() >= time);
+        self.next = self.next.clamp(layout.first, layout.end);
+        self.end = self.end.min(layout.end);
+        if self.rewind {
+            if let Some((base, rows, local)) = layout.blocks(screen, self.next).next()
+                && self.next < base + local.len() as u64
+                && self.next >= base
+            {
+                while self.next > base
+                    && rows[local.start + (self.next - base - 1) as usize].wrapped
+                {
+                    self.next -= 1;
+                    if expired() {
+                        return None;
+                    }
+                }
             }
-            matches.push(MatchSpan {
-                row: id,
-                start_col,
-                end_col: end_col as u32,
-            });
+            self.rewind = false;
         }
-        true
-    };
-    if rows.start < layout.active_start {
-        for (base, block) in screen::completed_document_blocks(screen) {
-            if base >= rows.end {
-                break;
+        let start = self.next;
+        let mut matches = Vec::new();
+        for (base, rows, local) in layout.blocks(screen, start) {
+            let first = self.next.max(base);
+            let last = base + local.len() as u64;
+            if first >= last {
+                continue;
             }
-            let start = rows.start.saturating_sub(base);
-            let end = (rows.end - base).min(block.grid.rows.len() as u64);
-            for local in start..end {
-                if !scan(base + local, &block.grid.rows[local as usize]) {
-                    return (matches, next);
+            if first > self.next {
+                self.matcher.clear();
+                if first >= self.end {
+                    self.done = true;
+                    return Some((start..start.max(self.end), matches));
+                }
+            }
+            for id in first..last {
+                if self.next > start && expired() {
+                    return Some((start..self.next, matches));
+                }
+                let row = &rows[local.start + (id - base) as usize];
+                self.matcher.scan_row(
+                    query.as_bytes(),
+                    id,
+                    searchable_cells(row, viewport.cols),
+                    &mut matches,
+                );
+                self.next = id + 1;
+                if !row.wrapped || self.next == last {
+                    self.matcher.clear();
+                    if self.next >= self.end {
+                        self.done = true;
+                        return Some((start..self.next, matches));
+                    }
+                }
+            }
+        }
+        self.done = true;
+        Some((start..layout.end, matches))
+    }
+}
+
+#[derive(Debug)]
+struct QueryMatcher {
+    prefixes: Vec<usize>,
+    matched: VecDeque<SelectionPoint>,
+}
+
+impl QueryMatcher {
+    fn new(query: &[u8]) -> Self {
+        let mut prefixes = vec![0; query.len()];
+        let mut prefix = 0;
+        for i in 1..query.len() {
+            while prefix > 0 && query[i] != query[prefix] {
+                prefix = prefixes[prefix - 1];
+            }
+            if query[i] == query[prefix] {
+                prefix += 1;
+            }
+            prefixes[i] = prefix;
+        }
+        Self {
+            prefixes,
+            matched: VecDeque::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.matched.clear();
+    }
+
+    fn scan_row(
+        &mut self,
+        query: &[u8],
+        row: u64,
+        cells: &[SmolStr],
+        matches: &mut Vec<MatchSpan>,
+    ) {
+        for (col, cell) in cells.iter().enumerate() {
+            for &byte in cell.as_bytes() {
+                while !self.matched.is_empty() && byte != query[self.matched.len()] {
+                    let remaining = self.prefixes[self.matched.len() - 1];
+                    self.matched.drain(..self.matched.len() - remaining);
+                }
+                if byte != query[self.matched.len()] {
+                    continue;
+                }
+                self.matched.push_back(SelectionPoint {
+                    row,
+                    col: col as u32,
+                });
+                if self.matched.len() == query.len() {
+                    let start = self.matched[0];
+                    let mut end_col = col;
+                    while cells.get(end_col + 1).is_some_and(SmolStr::is_empty) {
+                        end_col += 1;
+                    }
+                    matches.push(MatchSpan {
+                        row: start.row,
+                        start_col: start.col,
+                        end_col: end_col as u32,
+                        end_row: row,
+                    });
+                    self.clear();
                 }
             }
         }
     }
-    for id in rows.start.max(layout.active_base)..rows.end {
-        let local = layout.active_local_start + (id - layout.active_base) as usize;
-        if !scan(id, &screen.grid.rows[local]) {
-            return (matches, next);
-        }
-    }
-    (matches, rows.end)
 }
 
 #[must_use]
@@ -653,6 +813,110 @@ mod tests {
     use super::*;
     use crate::test_support::TestTerm;
     use crate::view::SearchAction;
+
+    #[test]
+    fn find_skips_virtual_image_rows_in_a_compact_block() {
+        let mut term = TestTerm::new(10, 8, 100, 16, 8);
+        term.process(b"old\x1b]133;A\x07hit\x1b_Ga=T,f=32,s=1,v=1,r=3,C=1,q=2;/wAA/w==\x1b\\");
+        assert_eq!(term.active.grid.rows.len(), 1);
+        assert_eq!(
+            screen::active_block_rendered_rows_len_for_viewport(term.active(), term.viewport()),
+            3
+        );
+        term.inner.update_search(SearchAction::Open);
+        term.inner.update_search(SearchAction::Append("hit"));
+        term.inner.refresh_search_matches(None);
+        assert_eq!(term.search.matches.len(), 1);
+        term.inner.update_search(SearchAction::Close);
+        assert_eq!(
+            crate::selection::selection_text(term.selection(), term.active()).as_deref(),
+            Some("hit")
+        );
+        assert_eq!(term.active.grid.rows.len(), 1);
+    }
+
+    #[test]
+    fn budgeted_scan_crosses_multiple_wraps_without_overlapping_matches() {
+        let mut term = TestTerm::new(2, 8, 100, 16, 8);
+        term.process(b"aaaaaaaaaa");
+        term.inner.update_search(SearchAction::Open);
+        edit_query(&mut term.inner.search, |query| query.push_str("aaaaa"));
+        for _ in 0..4 {
+            term.inner.refresh_search_matches(Some(Instant::now()));
+            assert!(term.search.results_pending());
+        }
+        term.inner.refresh_search_matches(Some(Instant::now()));
+        assert!(!term.search.results_pending());
+        assert_eq!(
+            term.search.matches,
+            [
+                MatchSpan {
+                    row: 0,
+                    start_col: 0,
+                    end_row: 2,
+                    end_col: 0
+                },
+                MatchSpan {
+                    row: 2,
+                    start_col: 1,
+                    end_row: 4,
+                    end_col: 1
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn updating_a_continuation_refreshes_a_match_starting_above_it() {
+        let mut term = TestTerm::new(4, 4, 100, 16, 8);
+        term.process(b"abcdef");
+        term.inner.update_search(SearchAction::Open);
+        term.inner.update_search(SearchAction::Append("cde"));
+        term.inner.refresh_search_matches(None);
+        assert_eq!(term.search.matches.len(), 1);
+        term.process(b"\x1b[2;1HZ");
+        term.inner.refresh_search_matches(None);
+        assert!(term.search.matches.is_empty());
+        term.process(b"\x1b[2;1He");
+        term.inner.refresh_search_matches(None);
+        assert_eq!(term.search.matches.len(), 1);
+    }
+
+    #[test]
+    fn evicting_the_start_of_a_match_restarts_matching_on_the_retained_line() {
+        let mut term = TestTerm::new(2, 3, 0, 16, 8);
+        term.process(b"aaaaaa");
+        term.inner.update_search(SearchAction::Open);
+        term.inner.update_search(SearchAction::Append("aaa"));
+        term.inner.refresh_search_matches(None);
+        assert_eq!(term.search.matches.len(), 2);
+        term.process(b"\r\n");
+        term.inner.refresh_search_matches(None);
+        assert_eq!(term.active.grid.total_popped, 1);
+        assert_eq!(
+            term.search.matches,
+            [MatchSpan {
+                row: 1,
+                start_col: 0,
+                end_row: 2,
+                end_col: 0
+            }]
+        );
+    }
+
+    #[test]
+    fn find_does_not_join_hard_lines_or_command_blocks() {
+        let mut term = TestTerm::new(4, 8, 100, 16, 8);
+        term.process(b"abcd\r\nefgh\x1b]133;A\x07ijkl");
+        assert_eq!(term.active.scrollback_blocks.len(), 1);
+        term.inner.active.scrollback_blocks[0].grid.rows[1].wrapped = true;
+        for query in ["de", "hi"] {
+            term.inner.update_search(SearchAction::Open);
+            term.inner.update_search(SearchAction::Append(query));
+            term.inner.refresh_search_matches(None);
+            assert!(term.search.matches.is_empty(), "{query}");
+        }
+    }
 
     #[test]
     fn minimum_width_accepts_text_and_searches_double_width_rows() {
@@ -789,7 +1053,8 @@ mod tests {
             [MatchSpan {
                 row: 0,
                 start_col: 0,
-                end_col: 2
+                end_col: 2,
+                end_row: 0,
             }]
         );
         assert_eq!(term.search.active_idx, 0);
@@ -860,6 +1125,7 @@ mod tests {
             row: 3,
             start_col: 4,
             end_col: 6,
+            end_row: 3,
         };
         assert!(!m.contains(3, 3));
         assert!(m.contains(3, 4));

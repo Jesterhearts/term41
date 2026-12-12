@@ -88,9 +88,14 @@ fn append_selected_row(
                 (first, last, newline)
             }
         };
-        let last = last.min(copy_end(row, continues));
-        if first <= last {
-            row.append_text(out, first as usize..last as usize + 1, trim);
+        let width = if continues {
+            wrapped_text_end(row)
+        } else {
+            row.cells.len()
+        };
+        let end = (last as usize + 1).min(width);
+        if (first as usize) < end {
+            row.append_text(out, first as usize..end, trim);
         }
     }
     if newline {
@@ -98,16 +103,12 @@ fn append_selected_row(
     }
 }
 
-fn copy_end(
-    row: &Row,
-    continues: bool,
-) -> u32 {
-    let width = if continues && row.wrapped {
-        row.wrap_end.map_or(row.len(), |end| end as u32)
+pub(super) fn wrapped_text_end(row: &Row) -> usize {
+    if row.wrapped {
+        row.wrap_end.unwrap_or(row.cells.len()).min(row.cells.len())
     } else {
-        row.len()
-    };
-    width.saturating_sub(1)
+        row.cells.len()
+    }
 }
 
 /// Copy selected text into the requested clipboard selection.

@@ -120,16 +120,17 @@ impl crate::Terminal {
             SearchAction::Close => {
                 let mut selection = None;
                 selection::close_search(&mut self.search, &mut selection);
-                if let Some(selection) = selection
-                    && let Some(cells) = selection::search::search_selection_cells(
+                if let Some(selection) = selection {
+                    let cells = selection::search::search_selection_cells(
                         &selection,
                         &self.active,
                         self.viewport.cols,
                     )
-                {
-                    let cells = cells.to_vec();
-                    self.set_selection(Some(selection));
-                    self.search_selection_cells = Some(cells);
+                    .map(|cells| cells.cloned().collect());
+                    if let Some(cells) = cells {
+                        self.set_selection(Some(selection));
+                        self.search_selection_cells = Some(cells);
+                    }
                 }
                 self.active.offset
             }
@@ -227,7 +228,7 @@ impl crate::Terminal {
         let current_cells = self.selection.as_ref().and_then(|selection| {
             selection::search::search_selection_cells(selection, &self.active, self.viewport.cols)
         });
-        if current_cells != Some(original_cells) {
+        if current_cells.is_none_or(|cells| !cells.eq(original_cells)) {
             self.clear_selection();
         }
     }

@@ -583,6 +583,44 @@ fn opening_another_search_clears_only_the_previous_search_selection() {
 }
 
 #[test]
+fn wrapped_find_highlights_both_rows_and_copies_without_wrap_padding() {
+    use terminal41::selection::selection_text;
+
+    let mut term = TestTerm::new(4, 5, 100, 16, 8);
+    term.process("abc界d\r\nabc界d".as_bytes());
+    let (mut publisher, mut output) = terminal_snapshot_buffer(&mut term);
+    term.update_search(SearchAction::Open);
+    term.update_search(SearchAction::Append("c界"));
+    publish_terminal_snapshot(&mut term, &mut publisher);
+    output.update();
+    let snap = output.read();
+    assert_eq!(snap.search.as_ref().unwrap().match_count, 2);
+    assert_eq!(snap.rows[0].active_match[..4], [false, false, true, false]);
+    assert_eq!(snap.rows[1].active_match[..4], [true, true, false, false]);
+    assert_eq!(snap.rows[2].matched[..4], [false, false, true, false]);
+    assert_eq!(snap.rows[3].matched[..4], [true, true, false, false]);
+    term.update_search(SearchAction::Next);
+    publish_terminal_snapshot(&mut term, &mut publisher);
+    output.update();
+    let snap = output.read();
+    assert!(!snap.rows[0].active_match[2]);
+    assert!(snap.rows[2].active_match[2]);
+    assert!(snap.rows[3].active_match[0]);
+    term.update_search(SearchAction::Close);
+    publish_terminal_snapshot(&mut term, &mut publisher);
+    output.update();
+    let snap = output.read();
+    assert_eq!(snap.rows[2].selected[..4], [false, false, true, false]);
+    assert_eq!(snap.rows[3].selected[..4], [true, true, false, false]);
+    assert_eq!(
+        selection_text(term.selection(), term.active()).as_deref(),
+        Some("c界")
+    );
+    term.process(b"\x1b[4;1HZ");
+    assert!(term.selection().is_none());
+}
+
+#[test]
 fn search_rebuilds_matches_when_reflow_changes_row_boundaries() {
     let mut term = TestTerm::new(8, 3, 100, 16, 8);
     term.process(b"abcxyz");
@@ -590,14 +628,11 @@ fn search_rebuilds_matches_when_reflow_changes_row_boundaries() {
     term.update_search(SearchAction::Append("xyz"));
     let (mut publisher, mut output) = terminal_snapshot_buffer(&mut term);
 
-    for (cols, expected_matches) in [(4, 0), (8, 1)] {
+    for cols in [4, 8] {
         term.resize(cols, 3);
         publish_terminal_snapshot(&mut term, &mut publisher);
         output.update();
-        assert_eq!(
-            output.read().search.as_ref().unwrap().match_count,
-            expected_matches
-        );
+        assert_eq!(output.read().search.as_ref().unwrap().match_count, 1);
     }
 }
 
