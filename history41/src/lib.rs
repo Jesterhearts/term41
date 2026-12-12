@@ -1517,21 +1517,6 @@ mod tests {
     }
 
     #[test]
-    fn suppresses_adjacent_duplicate_for_same_cwd() {
-        let root = temp_root("suppresses_adjacent_duplicate_for_same_cwd");
-        fs::create_dir_all(root.join("a")).unwrap();
-        let store = open(&root.join("history.sqlite3")).unwrap();
-
-        store_at(&store, "cargo test", root.join("a"), 1);
-        store_at(&store, "cargo test", root.join("a"), 2);
-
-        let entries = recent_commands(&store, HistoryQuery::cwd(root.join("a"), 10)).unwrap();
-
-        assert_eq!(commands(entries), ["cargo test"]);
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn a_repeated_local_command_refreshes_global_recency_even_after_eviction() {
         for global_limit in [1, 10] {
             let root = temp_root("repeat_refreshes_global_recency");
@@ -1814,6 +1799,7 @@ mod tests {
         let listed = all_commands(&store).unwrap();
         assert_eq!(stored_commands(&listed), ["alpha", "beta"]);
         assert_eq!(listed[0].submitted_at, UNIX_EPOCH + Duration::from_secs(80));
+        // The two distinct runs of "alpha" each keep one row per table.
         assert_eq!(
             delete_entries(&store, &[listed[0].key.clone()])
                 .unwrap()

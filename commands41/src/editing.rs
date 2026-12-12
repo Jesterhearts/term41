@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use unicode_segmentation::GraphemeCursor;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -45,12 +47,7 @@ pub fn select_range(
 }
 
 pub fn selected_text(editor: &CommandEditor) -> Option<String> {
-    let selection = editor.selection?;
-    if selection.is_empty() {
-        return None;
-    }
-    let (start, end) = selection.ordered();
-    Some(editor.buffer[start..end].to_owned())
+    Some(editor.buffer[selection_range(editor)?].to_owned())
 }
 
 pub fn clear_selection(editor: &mut CommandEditor) -> EditOutcome {
@@ -108,36 +105,25 @@ fn apply_editor_input(
         EditorInput::Vim(key) => crate::vim::apply_vim_key(editor, key, settings),
         EditorInput::Enter => submit(editor, settings),
         EditorInput::Backspace => {
-            if editor
-                .selection
-                .is_some_and(|selection| !selection.is_empty())
-            {
-                begin_text_edit(editor);
-                delete_selection_without_undo(editor);
+            if delete_selection(editor) {
                 return EditOutcome::Updated;
             }
             let Some(prev) = previous_grapheme_boundary(&editor.buffer, editor.cursor) else {
                 return EditOutcome::Ignored;
             };
             begin_text_edit(editor);
-            editor.buffer.drain(prev..editor.cursor);
-            editor.cursor = prev;
+            replace_text(editor, prev..editor.cursor, "");
             EditOutcome::Updated
         }
         EditorInput::Delete => {
-            if editor
-                .selection
-                .is_some_and(|selection| !selection.is_empty())
-            {
-                begin_text_edit(editor);
-                delete_selection_without_undo(editor);
+            if delete_selection(editor) {
                 return EditOutcome::Updated;
             }
             let Some(next) = next_grapheme_boundary(&editor.buffer, editor.cursor) else {
                 return EditOutcome::Ignored;
             };
             begin_text_edit(editor);
-            editor.buffer.drain(editor.cursor..next);
+            replace_text(editor, editor.cursor..next, "");
             EditOutcome::Updated
         }
         EditorInput::MoveLeft => {
@@ -213,12 +199,7 @@ fn apply_editor_input(
             }
         }
         EditorInput::DeleteWordLeft => {
-            if editor
-                .selection
-                .is_some_and(|selection| !selection.is_empty())
-            {
-                begin_text_edit(editor);
-                delete_selection_without_undo(editor);
+            if delete_selection(editor) {
                 return EditOutcome::Updated;
             }
             let Some(prev) = previous_word_start(&editor.buffer, editor.cursor) else {
@@ -226,17 +207,11 @@ fn apply_editor_input(
             };
             begin_text_edit(editor);
             editor.kill_buffer = editor.buffer[prev..editor.cursor].to_owned();
-            editor.buffer.drain(prev..editor.cursor);
-            editor.cursor = prev;
+            replace_text(editor, prev..editor.cursor, "");
             EditOutcome::Updated
         }
         EditorInput::DeleteWordRight => {
-            if editor
-                .selection
-                .is_some_and(|selection| !selection.is_empty())
-            {
-                begin_text_edit(editor);
-                delete_selection_without_undo(editor);
+            if delete_selection(editor) {
                 return EditOutcome::Updated;
             }
             let Some(next) = next_word_end(&editor.buffer, editor.cursor) else {
@@ -244,7 +219,7 @@ fn apply_editor_input(
             };
             begin_text_edit(editor);
             editor.kill_buffer = editor.buffer[editor.cursor..next].to_owned();
-            editor.buffer.drain(editor.cursor..next);
+            replace_text(editor, editor.cursor..next, "");
             EditOutcome::Updated
         }
         EditorInput::KillToStart => {
@@ -423,24 +398,37 @@ pub(crate) fn replace_selection_or_insert(
     editor: &mut CommandEditor,
     text: &str,
 ) {
-    if let Some((start, _)) = delete_selection_without_undo(editor) {
-        editor.buffer.insert_str(start, text);
-        editor.cursor = start + text.len();
-    } else {
-        editor.buffer.insert_str(editor.cursor, text);
-        editor.cursor += text.len();
-    }
+    let range = selection_range(editor).unwrap_or(editor.cursor..editor.cursor);
+    replace_text(editor, range, text);
 }
 
-fn delete_selection_without_undo(editor: &mut CommandEditor) -> Option<(usize, usize)> {
-    let selection = editor.selection.take()?;
+fn selection_range(editor: &CommandEditor) -> Option<Range<usize>> {
+    let selection = editor.selection?;
     if selection.is_empty() {
         return None;
     }
     let (start, end) = selection.ordered();
-    editor.buffer.drain(start..end);
-    editor.cursor = start;
-    Some((start, end))
+    Some(start..end)
+}
+
+fn delete_selection(editor: &mut CommandEditor) -> bool {
+    let Some(range) = selection_range(editor) else {
+        return false;
+    };
+    begin_text_edit(editor);
+    replace_text(editor, range, "");
+    true
+}
+
+fn replace_text(
+    editor: &mut CommandEditor,
+    range: Range<usize>,
+    text: &str,
+) {
+    let cursor = range.start + text.len();
+    editor.buffer.replace_range(range, text);
+    editor.cursor = cursor;
+    editor.selection = None;
 }
 
 fn history_previous(
@@ -587,4 +575,51 @@ fn submit(
     let command = editor.take_submission();
     editor.record_submission(&command, settings.max_history);
     EditOutcome::Submitted(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backspace_deletes_before_empty_selection() {
+        assert_deletes_before_empty_selection(EditorInput::Backspace, "a", 1);
+    }
+
+    #[test]
+    fn delete_word_left_deletes_before_empty_selection() {
+        assert_deletes_before_empty_selection(EditorInput::DeleteWordLeft, "", 0);
+    }
+
+    fn assert_deletes_before_empty_selection(
+        input: EditorInput,
+        text: &str,
+        cursor: usize,
+    ) {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(&mut editor, EditorInput::Insert("ab".to_owned()), &settings);
+        assert_eq!(select_range(&mut editor, 2, 2), EditOutcome::Updated);
+        let selection = editor.selection();
+        let revision = editor.selection_revision();
+
+        assert_eq!(
+            apply_input(&mut editor, input, &settings),
+            EditOutcome::Updated
+        );
+        let view = editor.view(&settings);
+        assert_eq!(view.text, text);
+        assert_eq!(view.cursor, cursor);
+        assert_eq!(editor.selection(), None);
+        assert_eq!(editor.selection_revision(), revision.wrapping_add(1));
+
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::Undo, &settings),
+            EditOutcome::Updated
+        );
+        let view = editor.view(&settings);
+        assert_eq!(view.text, "ab");
+        assert_eq!(view.cursor, 2);
+        assert_eq!(editor.selection(), selection);
+    }
 }
