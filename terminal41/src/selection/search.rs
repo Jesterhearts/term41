@@ -14,7 +14,6 @@ use super::coords::absolute_row_to_local;
 use super::model::Selection;
 use super::model::SelectionMode;
 use super::model::SelectionPoint;
-use super::text::wrapped_text_end;
 use crate::Row;
 use crate::Screen;
 use crate::Viewport;
@@ -558,7 +557,7 @@ pub(crate) fn searchable_cells(
     cols: u32,
 ) -> &[SmolStr] {
     let cols = row.line_attr.display_cols(cols) as usize;
-    &row.cells[..wrapped_text_end(row).min(cols)]
+    &row.cells[..row.printed_len().min(cols).min(row.cells.len())]
 }
 
 fn recompute_matches(
@@ -853,6 +852,104 @@ mod tests {
     use super::*;
     use crate::test_support::TestTerm;
     use crate::view::SearchAction;
+
+    #[test]
+    fn find_matches_printed_spaces_but_not_trailing_padding() {
+        let mut term = TestTerm::new(8, 4, 100, 16, 8);
+        term.process(b"word\r\nword \r\n\x1b[44mword\x1b[K\x1b[0m");
+        term.inner.update_search(SearchAction::Open);
+        term.inner.update_search(SearchAction::Append("word "));
+        term.inner.refresh_search_matches(None);
+        assert_eq!(
+            term.search.matches,
+            [MatchSpan {
+                row: 1,
+                start_col: 0,
+                end_row: 1,
+                end_col: 4,
+            }]
+        );
+        term.inner.update_search(SearchAction::Append(" "));
+        term.inner.refresh_search_matches(None);
+        assert!(term.search.matches.is_empty());
+    }
+
+    #[test]
+    fn find_keeps_space_only_rows_searchable_after_resize_and_archiving() {
+        let mut term = TestTerm::new(6, 4, 100, 16, 8);
+        term.process(b"\x1b[3;1H  \x1b[H");
+        term.inner.update_search(SearchAction::Open);
+        term.inner.update_search(SearchAction::Append("  "));
+        let expected = [MatchSpan {
+            row: 2,
+            start_col: 0,
+            end_row: 2,
+            end_col: 1,
+        }];
+        term.inner.refresh_search_matches(None);
+        assert_eq!(term.search.matches, expected);
+        term.resize(8, 4);
+        term.inner.refresh_search_matches(None);
+        assert_eq!(term.search.matches, expected);
+        term.inner.update_search(SearchAction::Close);
+        assert_eq!(
+            crate::selection::selection_text(term.selection(), term.active()).as_deref(),
+            Some("  ")
+        );
+
+        term.process(b"\x1b]133;A\x07prompt");
+        assert_eq!(term.active.scrollback_blocks.len(), 1);
+        term.inner.update_search(SearchAction::Open);
+        term.inner.update_search(SearchAction::Append("  "));
+        term.inner.refresh_search_matches(None);
+        assert_eq!(term.search.matches, expected);
+    }
+
+    #[test]
+    fn find_joins_soft_wraps_with_printed_spaces_but_skips_wide_wrap_padding() {
+        let mut term = TestTerm::new(4, 4, 100, 16, 8);
+        term.process("abc x\r\nabc界".as_bytes());
+        for (query, row, end_col) in [("c x", 0, 0), ("c界", 2, 1)] {
+            term.inner.update_search(SearchAction::Open);
+            term.inner.update_search(SearchAction::Append(query));
+            term.inner.refresh_search_matches(None);
+            assert_eq!(
+                term.search.matches,
+                [MatchSpan {
+                    row,
+                    start_col: 2,
+                    end_row: row + 1,
+                    end_col,
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn find_skips_padding_added_to_a_wrapped_page_row() {
+        let mut term = TestTerm::new(4, 4, 100, 16, 8);
+        term.process(b"\x1b[Vabc x");
+        assert!(screen::page_memory_active(term.active()));
+        term.resize(8, 4);
+
+        term.inner.update_search(SearchAction::Open);
+        term.inner.update_search(SearchAction::Append("c  "));
+        term.inner.refresh_search_matches(None);
+        assert!(term.search.matches.is_empty());
+
+        term.inner.update_search(SearchAction::Open);
+        term.inner.update_search(SearchAction::Append("c x"));
+        term.inner.refresh_search_matches(None);
+        assert_eq!(
+            term.search.matches,
+            [MatchSpan {
+                row: 0,
+                start_col: 2,
+                end_row: 1,
+                end_col: 0,
+            }]
+        );
+    }
 
     #[test]
     fn find_skips_virtual_image_rows_in_a_compact_block() {

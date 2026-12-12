@@ -27,6 +27,7 @@ use crate::screen::grid::Cursor;
 use crate::screen::grid::Grid;
 use crate::screen::grid::Viewport;
 use crate::screen::hyperlink::HyperlinkId;
+use crate::screen::row::CellSpace;
 use crate::screen::row::LineAttr;
 use crate::screen::row::Row;
 
@@ -1008,17 +1009,15 @@ fn grid_content_rows_len(grid: &Grid) -> usize {
 fn row_has_pty_backed_content(row: &Row) -> bool {
     !row.sized_text.is_empty()
         || row.cells.iter().any(|cell| cell != " ")
+        || row.spaces.contains(&CellSpace::Printed)
         || row.exit_status.is_some()
         || row.links.iter().any(Option::is_some)
 }
 
 fn row_has_visible_content(row: &Row) -> bool {
-    !row.sized_text.is_empty()
-        || row.cells.iter().any(|cell| cell != " ")
+    row_has_pty_backed_content(row)
         || row.prompt_start
         || row.output_start
-        || row.exit_status.is_some()
-        || row.links.iter().any(Option::is_some)
         || row.has_visible_paint()
 }
 
@@ -1591,6 +1590,15 @@ fn resize_page_grid(
         let grid = &mut screen.grid;
         grid::sized::erase_outside_size(grid, new_cols as usize, u32::MAX);
         for row in &mut grid.rows {
+            if row.wrapped {
+                let cols = row.line_attr.display_cols(row.len());
+                let new_display_cols = row.line_attr.display_cols(new_cols);
+                row.wrap_end = Some(
+                    row.wrap_end
+                        .unwrap_or(cols as usize)
+                        .min(cols.min(new_display_cols) as usize),
+                );
+            }
             row.resize_styled(
                 new_cols,
                 grid.default_fg,
