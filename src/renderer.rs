@@ -54,6 +54,7 @@ pub(crate) use crate::renderer::input_encoding::KittyInput;
 pub(crate) use crate::renderer::input_encoding::KittyKeyEventType;
 pub(crate) use crate::renderer::input_encoding::KittyKeyIdentity;
 pub(crate) use crate::renderer::input_encoding::ctrl_byte;
+pub(crate) use crate::renderer::input_encoding::function_key_tilde_code;
 pub(crate) use crate::renderer::input_encoding::kitty_encode_ime_commit;
 pub(crate) use crate::renderer::input_encoding::kitty_encode_input;
 pub(crate) use crate::renderer::input_encoding::kitty_encode_press;
