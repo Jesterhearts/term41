@@ -1,8 +1,10 @@
+use commands41::CommandLineView;
 use palette::Srgb;
 use terminal41::TermSnapshot;
 use unicode_width::UnicodeWidthStr;
 
 use super::Label;
+use crate::RecordingPopup;
 use crate::card::CardPaint;
 use crate::card::CardStyle;
 use crate::card::card_item_paint;
@@ -21,11 +23,18 @@ pub enum CompletionPaint {
     },
 }
 
+pub fn command_editor_for_completion<'a>(
+    editor: Option<&'a CommandLineView>,
+    recording_popup: Option<&RecordingPopup>,
+) -> Option<&'a CommandLineView> {
+    editor.filter(|_| recording_popup.is_none())
+}
+
 /// Paint operations in order: ghost text, popup card, then each candidate.
 /// The order preserves how the software painter composites overlapping layers.
 pub fn command_completion(
     snap: &TermSnapshot,
-    editor: &commands41::CommandLineView,
+    editor: &CommandLineView,
     layout: &FrameLayout,
     style: &CardStyle,
 ) -> Vec<CompletionPaint> {
@@ -119,7 +128,6 @@ pub fn command_completion(
 #[cfg(test)]
 mod tests {
     use commands41::CommandEditorCursorStyle;
-    use commands41::CommandLineView;
     use terminal41::terminal_snapshot_buffer;
     use terminal41::test_support::TestTerm;
 
@@ -148,6 +156,50 @@ mod tests {
             candidate_index: 1,
         };
         (snap, layout, editor)
+    }
+
+    #[test]
+    fn recording_confirmation_hides_ghost_text_and_candidates_until_dismissed() {
+        let (mut snap, layout, editor) = completion_fixture();
+        snap.viewport_cols = 40;
+        snap.cursor = Some((2, 14));
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
+        let confirmation = RecordingPopup::new(vec![
+            "Start recording this session?".into(),
+            "Enter: start recording".into(),
+        ]);
+        let prompt = crate::overlay::recording_popup(&confirmation, &layout, &style, (332.0, 88.0));
+        let overlaps_prompt = |label: &Label| {
+            prompt.rects.iter().any(|span| {
+                let (x, y, w, h) = span.rect;
+                span.alpha == 255
+                    && x <= label.x
+                    && label.x < x + w
+                    && y <= label.y
+                    && label.y < y + h
+            })
+        };
+        for active in [None, Some(&confirmation), None] {
+            let paint = command_editor_for_completion(Some(&editor), active)
+                .map(|editor| command_completion(&snap, editor, &layout, &style))
+                .unwrap_or_default();
+            if active.is_some() {
+                assert!(paint.is_empty());
+            } else {
+                for ghost in [true, false] {
+                    assert!(paint.iter().any(|op| matches!(op, CompletionPaint::Label {
+                        label,
+                        ghost: label_is_ghost,
+                        ..
+                    } if *label_is_ghost == ghost && overlaps_prompt(label))));
+                }
+                assert!(
+                    paint
+                        .iter()
+                        .any(|op| matches!(op, CompletionPaint::Rects(rects) if !rects.is_empty()))
+                );
+            }
+        }
     }
 
     #[test]

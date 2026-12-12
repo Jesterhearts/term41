@@ -29,27 +29,11 @@ impl OverlayPainter<'_> {
         snap: &TermSnapshot,
         layout: &FrameLayout,
         preedit: Option<&PreeditState>,
-    ) {
-        self.paint(
-            overlay::terminal_overlay(snap, layout, self.width as f32, preedit),
-            layout,
-        );
-    }
-
-    pub(super) fn paint_popups(
-        &mut self,
-        overlays: &Overlays,
-        layout: &FrameLayout,
-        palette: &ColorPalette,
-    ) {
-        let style = CardStyle::new(palette, layout.cell_h);
-        let size = (self.width as f32, self.height as f32);
-        if let Some(popup) = &overlays.recording_popup {
-            self.paint(
-                overlay::recording_popup(popup, layout, &style, size),
-                layout,
-            );
-        }
+    ) -> Option<overlay::ImeAnchor> {
+        let overlay = overlay::terminal_overlay(snap, layout, self.width as f32, preedit);
+        let anchor = overlay.ime_anchor;
+        self.paint(overlay, layout);
+        anchor
     }
 
     pub(super) fn paint_top(
@@ -81,6 +65,11 @@ impl OverlayPainter<'_> {
         });
         if let Some(modal) = &overlays.permission_modal {
             self.paint(overlay::permission_modal(modal, layout, size), layout);
+        } else if let Some(modal) = &overlays.recording_popup {
+            self.paint(
+                overlay::recording_popup(modal, layout, &style, size),
+                layout,
+            );
         } else if let Some(modal) = &overlays.history_confirmation {
             self.paint(
                 overlay::history_confirmation_modal(modal, layout, size),

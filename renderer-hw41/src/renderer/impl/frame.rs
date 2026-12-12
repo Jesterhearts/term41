@@ -509,15 +509,17 @@ pub(super) fn build_render_geometry(
         &mut geometry.overlay_bg_indices,
         &mut geometry.overlay_fg,
     );
+    let terminal_overlay = renderer41::overlay::terminal_overlay(
+        snap,
+        layout,
+        renderer.surface_config.width as f32,
+        preedit,
+    );
+    let terminal_anchor = terminal_overlay.ime_anchor;
     render_overlay(
         renderer,
         font_system,
-        renderer41::overlay::terminal_overlay(
-            snap,
-            layout,
-            renderer.surface_config.width as f32,
-            preedit,
-        ),
+        terminal_overlay,
         layout,
         &mut geometry.terminal_overlay_bg_vertices,
         &mut geometry.terminal_overlay_bg_indices,
@@ -529,18 +531,6 @@ pub(super) fn build_render_geometry(
         renderer.surface_config.height as f32,
     );
     let card_style = CardStyle::new(&snap.palette, chrome_layout.cell_h);
-    if let Some(popup) = recording_popup {
-        render_overlay(
-            renderer,
-            font_system,
-            renderer41::overlay::recording_popup(popup, &chrome_layout, &card_style, surface_size),
-            &chrome_layout,
-            &mut geometry.overlay_bg_vertices,
-            &mut geometry.overlay_bg_indices,
-            &mut geometry.overlay_fg,
-        );
-    }
-
     if let Some(tooltip) = &tab_tooltip {
         render_tab_tooltip(
             renderer,
@@ -612,10 +602,11 @@ pub(super) fn build_render_geometry(
         );
         anchor
     } else {
-        renderer41::overlay::ime_anchor(snap, layout, preedit)
+        terminal_anchor
     };
 
-    if let Some(command_editor) = command_editor
+    if let Some(command_editor) =
+        renderer41::overlay::command_editor_for_completion(command_editor, recording_popup)
         && !snap.search_active
     {
         render_command_editor(
@@ -651,6 +642,16 @@ pub(super) fn build_render_geometry(
 
     let modal = permission_modal
         .map(|modal| renderer41::overlay::permission_modal(modal, &chrome_layout, surface_size))
+        .or_else(|| {
+            recording_popup.map(|modal| {
+                renderer41::overlay::recording_popup(
+                    modal,
+                    &chrome_layout,
+                    &card_style,
+                    surface_size,
+                )
+            })
+        })
         .or_else(|| {
             history_confirmation.map(|modal| {
                 renderer41::overlay::history_confirmation_modal(modal, &chrome_layout, surface_size)

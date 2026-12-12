@@ -10,6 +10,7 @@ use terminal41::TextSize;
 use unicode_segmentation::UnicodeSegmentation;
 use utils41::lerp_u8;
 
+use crate::PreeditState;
 use crate::paint::blink_animation_enabled;
 use crate::paint::bold_glyph_enabled;
 use crate::paint::resolve_painted_cell;
@@ -451,6 +452,58 @@ pub fn drcs_geometry_class(snap: &TermSnapshot) -> Option<font41::DrcsGeometryCl
         (81.., 37..) => Some(font41::DrcsGeometryClass::Col132Line48),
     }
 }
+pub(crate) fn preedit_window(
+    state: &PreeditState,
+    cols: usize,
+) -> (usize, Vec<SmolStr>) {
+    let text = state.text.as_str();
+    let prefix = chrome_cells(text, cols);
+    let prefix_end: usize = prefix.iter().map(|cell| cell.len()).sum();
+    if prefix_end == text.len() || cols == 0 {
+        return (0, prefix);
+    }
+
+    let boundary = state.cursor.map_or(0, |(start, _)| {
+        text.grapheme_indices(true)
+            .find(|(byte, _)| *byte >= start)
+            .map_or(text.len(), |(byte, _)| byte)
+    });
+    if !prefix.is_empty() && boundary <= prefix_end {
+        return (0, prefix);
+    }
+
+    let mut remaining = cols;
+    let mut offset = boundary;
+    for (byte, grapheme) in text[..boundary].grapheme_indices(true).rev() {
+        let width = chrome_grapheme_width(grapheme);
+        if width > remaining {
+            break;
+        }
+        offset = byte;
+        remaining -= width;
+    }
+    let cells = chrome_cells(&text[offset..], cols);
+    if !cells.is_empty() {
+        return (offset, cells);
+    }
+
+    let fits = |(_, grapheme): &(usize, &str)| chrome_grapheme_width(grapheme) <= cols;
+    let nearby = text[boundary..]
+        .grapheme_indices(true)
+        .find(fits)
+        .map(|(byte, _)| boundary + byte)
+        .or_else(|| {
+            text[..boundary]
+                .grapheme_indices(true)
+                .rev()
+                .find(fits)
+                .map(|(byte, _)| byte)
+        });
+    nearby.map_or((0, prefix), |byte| {
+        (byte, chrome_cells(&text[byte..], cols))
+    })
+}
+
 pub fn chrome_cells(
     text: &str,
     limit: usize,

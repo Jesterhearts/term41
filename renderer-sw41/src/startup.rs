@@ -691,9 +691,12 @@ impl StartupPresenter {
             width,
             height,
         };
-        overlay_painter.paint_terminal(&frame.snap, &layout, overlays.preedit.as_ref());
-        overlay_painter.paint_popups(overlays, &chrome_layout, &frame.snap.palette);
-        if let Some(command_editor) = command_editor {
+        let terminal_anchor =
+            overlay_painter.paint_terminal(&frame.snap, &layout, overlays.preedit.as_ref());
+        if let Some(command_editor) = renderer41::overlay::command_editor_for_completion(
+            command_editor,
+            overlays.recording_popup.as_ref(),
+        ) {
             paint_command_editor(
                 overlay_painter.font_system,
                 overlay_painter.glyph_cache,
@@ -803,9 +806,7 @@ impl StartupPresenter {
             modal.acknowledge_if_readable(consent_geometry, Instant::now());
         }
 
-        let ime_anchor = dialog_anchor.unwrap_or_else(|| {
-            renderer41::overlay::ime_anchor(&frame.snap, &layout, overlays.preedit.as_ref())
-        });
+        let ime_anchor = dialog_anchor.unwrap_or(terminal_anchor);
         if let Some(area) = ime_anchor
             && self.ime_cursor_area != Some(area)
         {
@@ -2438,6 +2439,35 @@ mod tests {
             (preedit.labels[0].x, preedit.labels[0].y),
             (anchor.0, anchor.1)
         );
+    }
+
+    #[test]
+    fn last_column_wide_preedit_is_painted_beside_the_candidate_anchor() {
+        let mut snap = test_snapshot(4, 1, &[0]);
+        snap.cursor = Some((0, 3));
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        fonts.cell_width = 8;
+        fonts.cell_height = 16;
+        let layout = FrameLayout::new(&fonts, 0, false, 16);
+        let state = renderer41::PreeditState {
+            text: "界".into(),
+            cursor: Some((3, 3)),
+            field: renderer41::PreeditField::Terminal,
+        };
+        let mut cache = GlyphCache::new();
+        let mut pixels = [0; 32 * 16];
+        let anchor = overlays::OverlayPainter {
+            font_system: &mut fonts,
+            glyph_cache: &mut cache,
+            buffer: &mut pixels,
+            width: 32,
+            height: 16,
+        }
+        .paint_terminal(&snap, &layout, Some(&state));
+        assert_eq!(anchor, Some((31.0, 0.0, 1.0, 16.0)));
+        assert_eq!(pixels[15 * 32 + 15], 0);
+        assert_eq!(pixels[15 * 32 + 16], pack_rgb(Srgb::new(180, 180, 220)));
+        assert_eq!(pixels[2 * 32 + 31], pack_rgb(Srgb::new(180, 180, 220)));
     }
 
     #[test]

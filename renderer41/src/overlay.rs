@@ -9,6 +9,7 @@ mod toast;
 
 pub use command_completion::CompletionPaint;
 pub use command_completion::command_completion;
+pub use command_completion::command_editor_for_completion;
 pub use command_palette::command_palette;
 pub use command_palette::command_palette_can_accept;
 pub use command_palette::command_palette_row_at;
@@ -256,11 +257,13 @@ impl QueryText<'_> {
         right: f32,
         layout: &FrameLayout,
     ) {
+        if self.composition_width == 0 {
+            return;
+        }
         paint_preedit(
             overlay,
             crate::text::chrome_cells(self.composition, self.composition_width),
-            self.composition,
-            self.cursor,
+            preedit_mark(self.composition, self.cursor, 0, self.composition_width),
             x + self.query_width as f32 * layout.cell_w,
             y,
             right,
@@ -300,23 +303,7 @@ pub fn ime_anchor(
     layout: &FrameLayout,
     preedit: Option<&crate::PreeditState>,
 ) -> Option<ImeAnchor> {
-    if snap.search_active {
-        let search = snap.search.as_ref()?;
-        let (prefix, field) = find_query(
-            &search.query,
-            preedit.filter(|state| state.field == PreeditField::Find),
-            snap.viewport_cols as usize,
-        )?;
-        Some((
-            (prefix.len() + field.caret_col) as f32 * layout.cell_w,
-            search_bar_y(snap.total_rows, layout.cell_h, layout.tab_bar_h).start,
-            layout.cell_w,
-            layout.cell_h,
-        ))
-    } else {
-        snap.cursor
-            .map(|cursor| crate::layout::cursor_cell_rect(snap, cursor, layout))
-    }
+    terminal_overlay(snap, layout, terminal_right(snap, layout), preedit).ime_anchor
 }
 
 pub fn dialog_query_overlay(
@@ -350,10 +337,16 @@ pub fn terminal_overlay(
             width,
             preedit_state.filter(|state| state.field == PreeditField::Find),
         )
+    } else if let Some(state) = preedit_state.filter(|state| state.field == PreeditField::Terminal)
+    {
+        terminal_preedit(snap, state, layout, width)
     } else {
-        preedit_state
-            .filter(|state| state.field == PreeditField::Terminal)
-            .map_or_else(Overlay::default, |state| preedit(snap, state, layout))
+        Overlay {
+            ime_anchor: snap
+                .cursor
+                .map(|cursor| crate::layout::cursor_cell_rect(snap, cursor, layout)),
+            ..Overlay::default()
+        }
     }
 }
 
@@ -379,6 +372,7 @@ pub fn search_bar(
     };
     let caret_x = (prefix.len() + field.caret_col) as f32 * layout.cell_w;
     let y = search_bar_y(snap.total_rows, layout.cell_h, layout.tab_bar_h).start;
+    overlay.ime_anchor = Some((caret_x, y, layout.cell_w, layout.cell_h));
     overlay.text_band = Some((y, y + layout.cell_h));
     let color = Srgb::new(220, 220, 220);
     overlay.rect((0.0, y, width, layout.cell_h), Srgb::new(24, 24, 32));
@@ -420,55 +414,105 @@ pub fn preedit(
     preedit: &crate::PreeditState,
     layout: &FrameLayout,
 ) -> Overlay {
+    terminal_preedit(snap, preedit, layout, terminal_right(snap, layout))
+}
+
+fn terminal_right(
+    snap: &TermSnapshot,
+    layout: &FrameLayout,
+) -> f32 {
+    layout.gutter_px + snap.viewport_cols as f32 * layout.cell_w
+}
+
+fn terminal_preedit(
+    snap: &TermSnapshot,
+    preedit: &crate::PreeditState,
+    layout: &FrameLayout,
+    width: f32,
+) -> Overlay {
     let mut overlay = Overlay::default();
-    let Some((row, col)) = snap.cursor else {
+    let Some(cursor) = snap.cursor else {
         return overlay;
     };
-    let (x, y, cell_width, _) = crate::layout::cursor_cell_rect(snap, (row, col), layout);
-    let physical_col = col.saturating_mul((cell_width / layout.cell_w) as u32);
-    let cells = crate::text::chrome_cells(
-        &preedit.text,
-        snap.viewport_cols.saturating_sub(physical_col) as usize,
-    );
-    let right = layout.gutter_px + snap.viewport_cols as f32 * layout.cell_w;
-    paint_preedit(
-        &mut overlay,
-        cells,
-        &preedit.text,
-        preedit.cursor,
-        x,
-        y,
-        right,
-        layout,
-    );
+    let (cursor_x, y, cursor_width, h) = crate::layout::cursor_cell_rect(snap, cursor, layout);
+    let right = width.min(terminal_right(snap, layout));
+    if right <= layout.gutter_px || layout.cell_w <= 0.0 {
+        return overlay;
+    }
+    let cols = ((right - layout.gutter_px) / layout.cell_w).floor() as usize;
+    let (offset, cells) = crate::text::preedit_window(preedit, cols);
+    let full_cell_right = layout.gutter_px + cols as f32 * layout.cell_w;
+    let last_start = if cells.is_empty() {
+        (right - 1.0).max(layout.gutter_px)
+    } else {
+        full_cell_right - cells.len() as f32 * layout.cell_w
+    };
+    let x = cursor_x.min(last_start);
+    let mark = preedit_mark(&preedit.text[offset..], preedit.cursor, offset, cells.len());
+    let caret_x = paint_preedit(&mut overlay, cells, mark, x, y, right, layout);
+    overlay.ime_anchor = Some((caret_x, y, cursor_width.min(right - caret_x), h));
     overlay
 }
 
-#[allow(clippy::too_many_arguments)]
+struct PreeditMark {
+    start: usize,
+    end: usize,
+    collapsed: bool,
+}
+
+fn preedit_mark(
+    text: &str,
+    cursor: Option<(usize, usize)>,
+    offset: usize,
+    visible: usize,
+) -> Option<PreeditMark> {
+    let (start, end) = cursor?;
+    let collapsed = start == end;
+    let (start, end) = preedit_grapheme_range(
+        text,
+        start.saturating_sub(offset),
+        end.saturating_sub(offset),
+        visible,
+    );
+    Some(PreeditMark {
+        start,
+        end,
+        collapsed,
+    })
+}
+
 fn paint_preedit(
     overlay: &mut Overlay,
     cells: Vec<SmolStr>,
-    text: &str,
-    cursor: Option<(usize, usize)>,
+    mark: Option<PreeditMark>,
     x: f32,
     y: f32,
     right: f32,
     layout: &FrameLayout,
-) {
+) -> f32 {
+    let caret_w = (right - x).clamp(0.0, 1.0);
+    let start = mark.as_ref().map_or(0, |mark| mark.start);
+    let caret_x = (x + start as f32 * layout.cell_w).min(right - caret_w);
+    let bottom = y + layout.cell_h;
+    let underline = Srgb::new(180, 180, 220);
     if cells.is_empty() {
-        return;
+        if mark.is_some_and(|mark| mark.collapsed) && caret_w > 0.0 {
+            paint_preedit_caret(overlay, caret_x, y, caret_w, layout.cell_h, underline);
+        }
+        return caret_x;
     }
 
     let width = cells.len() as f32 * layout.cell_w;
-    let bottom = y + layout.cell_h;
-    let underline = Srgb::new(180, 180, 220);
     let underline_h = (layout.cell_h * 0.08).max(1.5).min(layout.cell_h);
     overlay.rect((x, y, width, layout.cell_h), Srgb::new(40, 40, 55));
     overlay.rect((x, bottom - underline_h, width, underline_h), underline);
 
-    if let Some((start, end)) = cursor {
-        let collapsed = start == end;
-        let (start, end) = preedit_grapheme_range(text, start, end, cells.len());
+    if let Some(PreeditMark {
+        start,
+        end,
+        collapsed,
+    }) = mark
+    {
         if end > start {
             let segment_h = (layout.cell_h * 0.14).max(2.5).min(layout.cell_h);
             overlay.rect(
@@ -481,12 +525,7 @@ fn paint_preedit(
                 underline,
             );
         } else if collapsed {
-            let caret_x = (x + start as f32 * layout.cell_w).min(right - 1.0);
-            let inset = (layout.cell_h * 0.25).min(2.0);
-            overlay.rect(
-                (caret_x, y + inset, 1.0, layout.cell_h - 2.0 * inset),
-                underline,
-            );
+            paint_preedit_caret(overlay, caret_x, y, caret_w, layout.cell_h, underline);
         }
     }
     overlay.labels.push(Label {
@@ -496,6 +535,19 @@ fn paint_preedit(
         color: Srgb::new(235, 235, 245),
         round_y_up: true,
     });
+    caret_x
+}
+
+fn paint_preedit_caret(
+    overlay: &mut Overlay,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    color: Srgb<u8>,
+) {
+    let inset = (height * 0.25).min(2.0);
+    overlay.rect((x, y + inset, width, height - 2.0 * inset), color);
 }
 
 fn preedit_grapheme_range(
@@ -551,7 +603,13 @@ mod tests {
                 layout.terminal_image_clip(snap, 160.0, 91.0).bottom,
                 band.start
             );
-            assert_eq!(ime_anchor(snap, &layout, None).unwrap().1, band.start);
+            assert_eq!(
+                terminal_overlay(snap, &layout, 160.0, None)
+                    .ime_anchor
+                    .unwrap()
+                    .1,
+                band.start
+            );
         }
     }
 
@@ -578,7 +636,7 @@ mod tests {
         assert_eq!(overlay.labels[0].cells.concat(), "Find: l");
         assert_eq!(overlay.labels[1].cells.concat(), "界e\u{301}");
         let caret = overlay.rects.last().unwrap().rect;
-        let anchor = ime_anchor(snap, &layout, Some(&state)).unwrap();
+        let anchor = overlay.ime_anchor.unwrap();
         assert_eq!(caret.0, 9.0 * layout.cell_w);
         assert_eq!((anchor.0, anchor.1), (caret.0, overlay.labels[1].y));
         assert_eq!(overlay.labels[1].cells.len(), 3);
@@ -701,6 +759,94 @@ mod tests {
         assert_eq!(after.rects[2].rect.0, 28.0);
         assert_eq!(after.rects[2].rect.2, 1.0);
         assert_eq!(selected.rects[2].rect.2, 16.0);
+    }
+
+    #[test]
+    fn terminal_preedit_shifts_a_wide_grapheme_left_at_the_last_column() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b[1;80H");
+        let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        assert_eq!(snap.cursor, Some((0, 79)));
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 12.0,
+            gutter_px: 12.0,
+            tab_bar_h: 24.0,
+            block_y_offset: 0.0,
+        };
+        let right = terminal_right(snap, &layout);
+        let text = "界\u{301}";
+        let mut state = crate::PreeditState {
+            text: text.into(),
+            cursor: Some((text.len(), text.len())),
+            field: PreeditField::Terminal,
+        };
+        let overlay = terminal_overlay(snap, &layout, right, Some(&state));
+        let label = &overlay.labels[0];
+        assert_eq!(label.x, right - 16.0);
+        assert_eq!(label.cells, [text, ""]);
+        assert_eq!(overlay.rects[0].rect, (label.x, label.y, 16.0, 16.0));
+        assert_eq!(overlay.ime_anchor, Some((right - 1.0, label.y, 1.0, 16.0)));
+        assert_eq!(
+            overlay.rects[2].rect,
+            (right - 1.0, label.y + 2.0, 1.0, 12.0)
+        );
+
+        state.cursor = Some((0, text.len()));
+        let overlay = terminal_overlay(snap, &layout, right, Some(&state));
+        assert_eq!(overlay.ime_anchor.unwrap().0, label.x);
+        assert_eq!(overlay.rects[2].rect.0, label.x);
+        assert_eq!(overlay.rects[2].rect.2, 16.0);
+    }
+
+    #[test]
+    fn terminal_preedit_clips_to_the_surface_and_keeps_the_caret_in_view() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b[1;80H");
+        let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 12.0,
+            gutter_px: 12.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+        };
+        let text = "界界e\u{301}";
+        let mut state = crate::PreeditState {
+            text: text.into(),
+            cursor: Some((text.len(), text.len())),
+            field: PreeditField::Terminal,
+        };
+        let narrow = terminal_overlay(snap, &layout, 36.0, Some(&state));
+        assert_eq!(narrow.labels[0].cells, ["界", "", "e\u{301}"]);
+        assert_eq!(narrow.labels[0].x, 12.0);
+        assert_eq!(narrow.ime_anchor, Some((35.0, 0.0, 1.0, 16.0)));
+        assert!(
+            narrow
+                .rects
+                .iter()
+                .all(|paint| paint.rect.0 + paint.rect.2 <= 36.0)
+        );
+
+        let single = terminal_overlay(snap, &layout, 20.0, Some(&state));
+        assert_eq!(single.labels[0].cells, ["e\u{301}"]);
+        assert_eq!(single.ime_anchor, Some((19.0, 0.0, 1.0, 16.0)));
+
+        state.text = "界".into();
+        state.cursor = Some((0, 0));
+        let too_narrow = terminal_overlay(snap, &layout, 20.0, Some(&state));
+        assert!(too_narrow.labels.is_empty());
+        assert_eq!(too_narrow.rects[0].rect, (19.0, 2.0, 1.0, 12.0));
+        assert_eq!(too_narrow.ime_anchor, Some((19.0, 0.0, 1.0, 16.0)));
+        assert!(
+            terminal_overlay(snap, &layout, 12.0, Some(&state))
+                .ime_anchor
+                .is_none()
+        );
     }
 
     #[test]
