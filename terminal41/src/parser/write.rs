@@ -473,6 +473,7 @@ fn grapheme_width(
 enum GraphemeExtension<'a> {
     Unicode(Option<&'a mut font41::GraphemeWidths>),
     Flag,
+    VariationSelector16,
 }
 
 fn extend_grapheme(
@@ -518,8 +519,9 @@ fn extend_grapheme(
         return false;
     }
 
+    let is_vs16 = matches!(extension, GraphemeExtension::VariationSelector16);
     // Keep the occupied width if a selector or combining mark would narrow it.
-    let mut width = if old_width == 2 {
+    let mut width = if old_width >= 2 {
         old_width
     } else {
         match extension {
@@ -527,12 +529,23 @@ fn extend_grapheme(
                 grapheme_width(&combined, row.attrs[col], widths).max(old_width)
             }
             GraphemeExtension::Flag => 2,
+            GraphemeExtension::VariationSelector16 => {
+                let width = combined.width().min(2);
+                if width <= old_width || width <= row.cells[col].width() {
+                    return false;
+                }
+                width
+            }
         }
     };
     if width == old_width || (col + width > cols && (!can_wrap || width > cols)) {
         row.invalidate_kitty_placeholders();
         row.cells[col] = combined.clone();
-        width = old_width;
+        if is_vs16 && row.len() == 1 {
+            row.clipped_wide = true;
+        } else {
+            width = old_width;
+        }
     } else {
         let style = CellStyle {
             fg: row.fg[col],
@@ -635,18 +648,19 @@ fn put_char_impl(
         return;
     }
 
-    if !legacy_emoji_compatibility
-        && is_single_regional_indicator(&s)
-        && extend_grapheme(
-            screen,
-            viewport,
-            target,
-            &s,
-            insert_mode,
-            GraphemeExtension::Flag,
-        )
-    {
-        return;
+    if !legacy_emoji_compatibility {
+        let extension = if s == "\u{FE0F}" {
+            Some(GraphemeExtension::VariationSelector16)
+        } else if is_single_regional_indicator(&s) {
+            Some(GraphemeExtension::Flag)
+        } else {
+            None
+        };
+        if let Some(extension) = extension
+            && extend_grapheme(screen, viewport, target, &s, insert_mode, extension)
+        {
+            return;
+        }
     }
 
     if should_try_extend_prev_cell(&s)
@@ -1450,12 +1464,11 @@ fn try_extend_prev_status_cell(
     legacy_emoji_compatibility: bool,
 ) -> Option<(SmolStr, usize)> {
     let status = status_line_mut(screen)?;
-    let prev_col = status.cursor.col as usize;
-    if prev_col == 0 {
-        return None;
-    }
-
-    try_extend_row_cell(&mut status.row, prev_col - 1, s, legacy_emoji_compatibility)
+    let tail = (status.cursor.col as usize)
+        .checked_sub(1)
+        .filter(|&tail| tail < status.row.cells.len())?;
+    let col = cell_anchor(&status.row.cells, tail);
+    try_extend_row_cell(&mut status.row, col, s, legacy_emoji_compatibility)
 }
 
 fn try_extend_row_cell(
@@ -1496,9 +1509,6 @@ fn try_extend_row_cell(
 
     row.invalidate_kitty_placeholders();
     row.cells[col] = combined.clone();
-    if combined.width() > 1 {
-        row.has_wide_cells = true;
-    }
     Some((combined, cell_width_at(&row.cells, col)))
 }
 

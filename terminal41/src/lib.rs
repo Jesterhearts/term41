@@ -694,6 +694,150 @@ mod emoji_compatibility_tests {
     }
 
     #[test]
+    fn default_emoji_presentation_reserves_a_continuation_across_chunks() {
+        use unicode_width::UnicodeWidthStr;
+
+        for (base, suffix, width) in [
+            ("❤", "\u{FE0F}", 2),
+            ("1", "\u{FE0F}", 2),
+            ("1", "\u{FE0F}\u{20E3}", 2),
+            ("1", "\u{20E3}", 1),
+            ("A", "\u{FE0F}", 1),
+            ("❤", "\u{FE0E}", 1),
+        ] {
+            let cluster = format!("{base}{suffix}");
+            assert_eq!(base.width(), 1);
+            assert_eq!(cluster.width(), width);
+            let text = format!("{cluster}X");
+            for split in 0..=text.len() {
+                let mut term = TestTerm::new_80x24();
+                term.process(&text.as_bytes()[..split]);
+                term.process(&text.as_bytes()[split..]);
+
+                let cells = &term.visible_row(0).cells;
+                assert_eq!(cells[0], cluster);
+                if width == 2 {
+                    assert!(cells[1].is_empty());
+                }
+                assert_eq!(cells[width], "X");
+                term.process(b"\x1b[6n");
+                assert_eq!(
+                    term.take_pending_output(),
+                    format!("\x1b[1;{}R", width + 2).as_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_emoji_presentation_keeps_a_narrow_base_narrow() {
+        for (mode, prefix) in [
+            (EmojiCompatibilityMode::On, b"".as_slice()),
+            (
+                EmojiCompatibilityMode::Auto,
+                b"\x1b]133;A\x07\x1b]133;B\x07",
+            ),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.emoji_compatibility_mode = mode;
+            term.process(prefix);
+            term.process("❤\u{FE0F}1\u{FE0F}\u{20E3}X".as_bytes());
+
+            let cells = &term.visible_row(0).cells;
+            assert_eq!(cells[0], "❤");
+            assert_eq!(cells[1], "1\u{20E3}");
+            assert_eq!(cells[2], "X");
+            assert_eq!(term.cursor_col(), 3);
+        }
+    }
+
+    #[test]
+    fn default_emoji_presentation_wraps_as_a_unit_and_defers_wrap_when_it_fits() {
+        let text = "abc❤\u{FE0F}1\u{FE0F}\u{20E3}";
+        for chunk_size in [1, "abc❤".len(), usize::MAX] {
+            let mut term = TestTerm::new(4, 3, 100, 16, 8);
+            for chunk in text.as_bytes().chunks(chunk_size) {
+                term.process(chunk);
+            }
+            assert_eq!(term.row_text(0), "abc ");
+            assert_eq!(term.visible_row(0).wrap_end, Some(3));
+            assert_eq!(term.cursor(), (1, 4));
+            let cells = &term.visible_row(1).cells;
+            assert_eq!(cells[0], "❤\u{FE0F}");
+            assert!(cells[1].is_empty());
+            assert_eq!(cells[2], "1\u{FE0F}\u{20E3}");
+            assert!(cells[3].is_empty());
+
+            term.process(b"X");
+            assert_eq!(term.cursor(), (2, 1));
+            assert_eq!(term.visible_row(2).cells[0], "X");
+        }
+    }
+
+    #[test]
+    fn default_emoji_presentation_at_a_nonwrapping_edge_keeps_its_cell() {
+        let mut term = TestTerm::new(4, 3, 100, 16, 8);
+        term.process("\x1b[?7labc❤\u{FE0F}".as_bytes());
+        assert_eq!(term.cursor(), (0, 4));
+        assert_eq!(term.visible_row(0).cells[3], "❤\u{FE0F}");
+        assert!(!term.visible_row(0).wrapped);
+        term.process(b"X");
+        assert_eq!(term.row_text(0), "abcX");
+    }
+
+    #[test]
+    fn default_emoji_presentation_expands_after_a_one_column_resize() {
+        let mut term = TestTerm::new(1, 3, 100, 16, 8);
+        term.process("❤\u{FE0F}".as_bytes());
+        assert_eq!(term.cursor(), (0, 1));
+        assert_eq!(term.visible_row(0).cells[0], "❤\u{FE0F}");
+        term.resize(4, 3);
+        assert_eq!(term.cursor(), (0, 2));
+        assert_eq!(term.visible_row(0).cells[0], "❤\u{FE0F}");
+        assert!(term.visible_row(0).cells[1].is_empty());
+    }
+
+    #[test]
+    fn default_emoji_presentation_uses_wide_overwrite_boundaries() {
+        let mut term = TestTerm::new_80x24();
+        term.process("A好B\r\x1b[31m❤\x1b[32m\u{FE0F}".as_bytes());
+        let row = term.visible_row(0);
+        assert_eq!(row.cells[0], "❤\u{FE0F}");
+        assert!(row.cells[1].is_empty());
+        assert_eq!(row.cells[2], " ");
+        assert_eq!(row.cells[3], "B");
+        assert_eq!(row.fg[0], row.fg[1]);
+        assert_ne!(row.fg[0], term.active.fg);
+        assert_eq!(term.cursor_col(), 2);
+
+        term.process(b"\x1b[2GQ");
+        assert_eq!(term.row_text(0).trim_end(), " Q B");
+    }
+
+    #[test]
+    fn default_emoji_presentation_inserts_only_the_extra_column() {
+        let mut term = TestTerm::new_80x24();
+        term.process("ABC\r\x1b[4h❤\u{FE0F}X".as_bytes());
+        let cells = &term.visible_row(0).cells;
+        assert_eq!(cells[0], "❤\u{FE0F}");
+        assert!(cells[1].is_empty());
+        assert_eq!(cells[2], "X");
+        assert_eq!(term.row_text(0).trim_end(), "❤\u{FE0F}XABC");
+        assert_eq!(term.cursor_col(), 3);
+    }
+
+    #[test]
+    fn default_emoji_presentation_keeps_the_status_line_continuation() {
+        let mut term = TestTerm::new_80x24();
+        term.process("\x1b[2$~\x1b[1$}1\u{FE0F}\u{20E3}X".as_bytes());
+        let status = term.active.status_line.as_ref().unwrap();
+        assert_eq!(status.row.cells[0], "1\u{FE0F}\u{20E3}");
+        assert!(status.row.cells[1].is_empty());
+        assert_eq!(status.row.cells[2], "X");
+        assert_eq!(status.cursor.col, 3);
+    }
+
+    #[test]
     fn legacy_emoji_compatibility_keeps_regional_indicators_separate() {
         let mut term = TestTerm::new_80x24();
         term.emoji_compatibility_mode = EmojiCompatibilityMode::On;
