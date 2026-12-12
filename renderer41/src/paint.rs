@@ -546,70 +546,24 @@ fn grayscale(color: Srgb<u8>) -> Srgb<u8> {
 
 #[cfg(test)]
 mod tests {
-    use config41::CursorStyle;
+    use terminal41::test_support::empty_snapshot;
 
     use super::*;
+    use crate::row_cache::blank_row;
 
     fn test_snapshot(dec_color: terminal41::DecColorState) -> TermSnapshot {
-        let base = ColorPalette::default();
-        let palette = ColorPalette {
-            fg: terminal41::dec_table_color(&dec_color, dec_color.text.fg),
-            bg: terminal41::dec_table_color(&dec_color, dec_color.text.bg),
-            ..base
-        };
-        TermSnapshot {
-            generation: 0,
-            rows: Vec::new(),
-            total_rows: 1,
-            viewport_rows: 1,
-            viewport_cols: 1,
-            viewport_offset: 0,
-            status_line_row: None,
-            status_display: terminal41::StatusDisplayKind::None,
-            drcs_glyphs: Default::default(),
-            drcs_generation: 0,
-            dec_color,
-            palette,
-            search_active: false,
-            search: None,
-            cursor: None,
-            input_caret: None,
-            cursor_style: CursorStyle::default(),
-            screen_reverse: false,
-            on_alt_screen: false,
-            command_editor_hidden: false,
-            mouse_tracking: terminal41::MouseTracking::Off,
-            synchronized_update_active: false,
-            synchronized_scene: None,
-            current_title: None,
-            activity: None,
-            reset_cached_rows: true,
-        }
+        let mut snap = empty_snapshot(1, 1);
+        snap.palette.fg = terminal41::dec_table_color(&dec_color, dec_color.text.fg);
+        snap.palette.bg = terminal41::dec_table_color(&dec_color, dec_color.text.bg);
+        snap.dec_color = dec_color;
+        snap
     }
 
     fn test_row(palette: &ColorPalette) -> RowSnapshot {
-        RowSnapshot {
-            screen_row: 0,
-            generation: 0,
-            cells: vec![smol_str::SmolStr::new_inline("x")],
-            attrs: vec![CellAttrs::BOLD],
-            fg: vec![palette.fg],
-            bg: vec![palette.bg],
-            fg_source: vec![ColorSource::Default],
-            bg_source: vec![ColorSource::Default],
-            underline_color: vec![None],
-            has_link: vec![false],
-            line_attr: LineAttr::Normal,
-            sized_text: Vec::new(),
-            selected: vec![false],
-            matched: vec![false],
-            active_match: vec![false],
-            prompt_start: false,
-            exit_status: None,
-            block_separator: false,
-            sticky_prompt: false,
-            selection_row: None,
-        }
+        let mut row = blank_row(0, 1, palette);
+        row.cells[0] = SmolStr::new_inline("x");
+        row.attrs[0] = CellAttrs::BOLD;
+        row
     }
 
     #[test]

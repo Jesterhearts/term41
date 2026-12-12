@@ -2514,39 +2514,13 @@ mod tests {
         rows: u32,
         row_indices: &[u32],
     ) -> TermSnapshot {
-        let palette = ColorPalette::default();
-        TermSnapshot {
-            generation: 0,
-            rows: row_indices
-                .iter()
-                .copied()
-                .map(|row| test_row(row, cols, &palette).into())
-                .collect(),
-            total_rows: rows,
-            viewport_rows: rows,
-            viewport_cols: cols,
-            viewport_offset: 0,
-            status_line_row: None,
-            status_display: terminal41::StatusDisplayKind::None,
-            drcs_glyphs: std::sync::Arc::new(std::collections::HashMap::new()),
-            drcs_generation: 0,
-            dec_color: terminal41::dec_color_state_from_palette(&palette),
-            palette,
-            search_active: false,
-            search: None,
-            cursor: None,
-            input_caret: None,
-            cursor_style: config41::CursorStyle::default(),
-            screen_reverse: false,
-            on_alt_screen: false,
-            command_editor_hidden: false,
-            mouse_tracking: terminal41::MouseTracking::Off,
-            synchronized_update_active: false,
-            synchronized_scene: None,
-            current_title: None,
-            activity: None,
-            reset_cached_rows: true,
-        }
+        let mut snap = terminal41::test_support::empty_snapshot(cols, rows);
+        snap.rows = row_indices
+            .iter()
+            .copied()
+            .map(|row| test_row(row, cols, &snap.palette).into())
+            .collect();
+        snap
     }
 
     fn test_row(

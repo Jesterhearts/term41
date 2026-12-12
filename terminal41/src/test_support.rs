@@ -11,17 +11,57 @@ use crate::HostMouse;
 use crate::MouseButton;
 use crate::MouseEventKind;
 use crate::MouseModifiers;
+use crate::MouseTracking;
 use crate::PasteMode;
 use crate::Row;
 use crate::StatusDisplayKind;
+use crate::TermSnapshot;
 use crate::Terminal;
 use crate::TerminalEffects;
 use crate::TerminalLimits;
 use crate::TerminalProcessor;
 use crate::apply_host_input;
+use crate::dec_color_state_from_palette;
 use crate::selection;
 use crate::settings;
 use crate::view;
+
+/// A synthetic snapshot with the given viewport size. Tests supply their own
+/// rows.
+pub fn empty_snapshot(
+    cols: u32,
+    rows: u32,
+) -> TermSnapshot {
+    let palette = ColorPalette::default();
+    TermSnapshot {
+        generation: 0,
+        rows: Vec::new(),
+        total_rows: rows,
+        viewport_rows: rows,
+        viewport_cols: cols,
+        viewport_offset: 0,
+        status_line_row: None,
+        status_display: StatusDisplayKind::None,
+        drcs_glyphs: Default::default(),
+        drcs_generation: 0,
+        dec_color: dec_color_state_from_palette(&palette),
+        palette,
+        search_active: false,
+        search: None,
+        cursor: None,
+        input_caret: None,
+        cursor_style: CursorStyle::default(),
+        screen_reverse: false,
+        on_alt_screen: false,
+        command_editor_hidden: false,
+        mouse_tracking: MouseTracking::Off,
+        synchronized_update_active: false,
+        synchronized_scene: None,
+        current_title: None,
+        activity: None,
+        reset_cached_rows: true,
+    }
+}
 
 /// Shared test harness that drives the production byte-processing pipeline.
 /// Exposed so integration tests can stop carrying their own terminal wrappers.

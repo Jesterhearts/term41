@@ -198,26 +198,23 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires a Wayland compositor and graphics adapter"]
-fn open_menus_emit_no_completion_foreground_or_background_geometry() {
-    use commands41::CommandEditorCursorStyle;
-    use commands41::CommandLineView;
-    use renderer41::GUTTER_MENU_ITEMS;
-    use renderer41::POPUP_WIDTH_CELLS;
-    use renderer41::TabInfo;
-    use terminal41::prompt::PromptRef;
-    use terminal41::test_support::TestTerm;
+fn wayland_event_loop() -> winit::event_loop::EventLoop<()> {
     use winit::event_loop::EventLoop;
     use winit::platform::wayland::EventLoopBuilderExtWayland;
 
-    let event_loop = EventLoop::builder()
+    EventLoop::builder()
         .with_any_thread(true)
         .with_wayland()
         .build()
-        .unwrap();
-    let mut fonts = FontSystem::new(None, 16.0, 1);
-    let size = PhysicalSize::new(48 * fonts.cell_width, 14 * fonts.cell_height);
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn wayland_renderer(
+    event_loop: &winit::event_loop::EventLoop<()>,
+    size: PhysicalSize<u32>,
+    started: Instant,
+) -> Renderer {
     #[allow(deprecated)]
     let window = event_loop
         .create_window(Window::default_attributes().with_inner_size(size))
@@ -231,9 +228,26 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry() {
     .unwrap();
     let size = window.inner_size();
     let surface = prepared.surface_factory().create(Arc::new(window)).unwrap();
+    Renderer::from_prepared(prepared, surface, size, 1.0, true, VSync::Off, started).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a Wayland compositor and graphics adapter"]
+fn open_menus_emit_no_completion_foreground_or_background_geometry() {
+    use commands41::CommandEditorCursorStyle;
+    use commands41::CommandLineView;
+    use renderer41::GUTTER_MENU_ITEMS;
+    use renderer41::POPUP_WIDTH_CELLS;
+    use renderer41::TabInfo;
+    use terminal41::prompt::PromptRef;
+    use terminal41::test_support::TestTerm;
+
+    let event_loop = wayland_event_loop();
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    let size = PhysicalSize::new(48 * fonts.cell_width, 14 * fonts.cell_height);
     let started = Instant::now();
-    let mut renderer =
-        Renderer::from_prepared(prepared, surface, size, 1.0, true, VSync::Off, started).unwrap();
+    let mut renderer = wayland_renderer(&event_loop, size, started);
     let mut term = TestTerm::new(40, 12, 0, fonts.cell_height, fonts.cell_width);
     term.process(b"\x1b[2;3H");
     let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
@@ -346,13 +360,13 @@ mod geometry_tests {
     use std::sync::Arc;
 
     use config41::ColorPalette;
-    use config41::CursorStyle;
     use font41::attrs::CellAttrs;
     use palette::Srgb;
     use renderer41::row_cache::blank_row;
     use renderer41::text::GlyphLayout;
     use renderer41::text::glyph_y;
     use terminal41::LineAttr;
+    use terminal41::test_support::empty_snapshot;
 
     use super::ClipRect;
     use super::FgGeometry;
@@ -384,37 +398,11 @@ mod geometry_tests {
         cols: u32,
         rows: u32,
     ) -> TermSnapshot {
-        let palette = ColorPalette::default();
-        TermSnapshot {
-            generation: 0,
-            rows: (0..rows)
-                .map(|row| Arc::new(blank_row(row, cols, &palette)))
-                .collect(),
-            total_rows: rows,
-            viewport_rows: rows,
-            viewport_cols: cols,
-            viewport_offset: 0,
-            status_line_row: None,
-            status_display: terminal41::StatusDisplayKind::None,
-            drcs_glyphs: Arc::new(std::collections::HashMap::new()),
-            drcs_generation: 0,
-            dec_color: terminal41::dec_color_state_from_palette(&palette),
-            palette,
-            search_active: false,
-            search: None,
-            cursor: None,
-            input_caret: None,
-            cursor_style: CursorStyle::default(),
-            screen_reverse: false,
-            on_alt_screen: false,
-            command_editor_hidden: false,
-            mouse_tracking: terminal41::MouseTracking::Off,
-            synchronized_update_active: false,
-            synchronized_scene: None,
-            current_title: None,
-            activity: None,
-            reset_cached_rows: true,
-        }
+        let mut snap = empty_snapshot(cols, rows);
+        snap.rows = (0..rows)
+            .map(|row| blank_row(row, cols, &snap.palette).into())
+            .collect();
+        snap
     }
 
     #[test]
@@ -497,39 +485,76 @@ mod geometry_tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires a Wayland compositor and graphics adapter"]
     fn visible_blinking_text_schedules_its_next_phase() {
         use std::time::Duration;
         use std::time::Instant;
 
-        use renderer41::frame_state::next_text_blink_deadline;
-        use renderer41::paint::row_blink_attrs;
+        use super::FontSystem;
+        use super::Overlays;
+        use super::PhysicalSize;
+        use super::WindowControls;
+        use super::frame;
+        use super::wayland_event_loop;
+        use super::wayland_renderer;
 
+        let event_loop = wayland_event_loop();
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let size = PhysicalSize::new(4 * fonts.cell_width, fonts.cell_height);
+        let started = Instant::now();
+        let mut renderer = wayland_renderer(&event_loop, size, started);
         let mut snap = snapshot(4, 1);
         Arc::make_mut(&mut snap.rows[0]).line_attr = LineAttr::DoubleWidth;
-        Arc::make_mut(&mut snap.rows[0]).attrs[0] = CellAttrs::BLINK;
-        Arc::make_mut(&mut snap.rows[0]).attrs[2] = CellAttrs::RAPID_BLINK;
-
-        let frame_time = Instant::now();
-        let elapsed = Duration::from_millis(240);
-        let deadline = |snap: &TermSnapshot| {
-            next_text_blink_deadline(frame_time, elapsed, row_blink_attrs(snap, &snap.rows[0]))
+        let layout = frame::frame_layout(&renderer, &fonts, &[], &snap);
+        let controls = WindowControls {
+            hovered: None,
+            maximized: false,
+            tab_menu: None,
         };
+        let sampled_at = started + Duration::from_millis(240);
 
         // Only the first two cells fit on a double-width row.
-        assert_eq!(
-            deadline(&snap),
-            Some(frame_time + Duration::from_millis(260))
-        );
-        Arc::make_mut(&mut snap.rows[0]).attrs[1] = CellAttrs::RAPID_BLINK;
-        assert_eq!(
-            deadline(&snap),
-            Some(frame_time + Duration::from_millis(10))
-        );
+        let slow = CellAttrs::BLINK;
+        let rapid = CellAttrs::RAPID_BLINK;
+        let empty = CellAttrs::empty();
+        for (visible_attrs, next_phase_ms) in [
+            ([slow, empty], Some(500)),
+            ([slow, rapid], Some(250)),
+            ([empty, empty], None),
+        ] {
+            let row = Arc::make_mut(&mut snap.rows[0]);
+            row.attrs[..2].copy_from_slice(&visible_attrs);
+            row.attrs[2] = rapid;
+            row.generation += 1;
 
-        Arc::make_mut(&mut snap.rows[0]).attrs[0] = CellAttrs::empty();
-        Arc::make_mut(&mut snap.rows[0]).attrs[1] = CellAttrs::empty();
-        assert_eq!(deadline(&snap), None);
+            renderer
+                .glyph_atlas
+                .begin_frame(fonts.font_generation(), &snap.drcs_glyphs);
+            frame::build_render_geometry(
+                &mut renderer,
+                &mut fonts,
+                &snap,
+                &snap.rows,
+                &[],
+                Default::default(),
+                &controls,
+                &[],
+                None,
+                &Overlays::default().resolve(),
+                None,
+                &layout,
+                false,
+                sampled_at,
+            );
+            renderer.glyph_atlas.end_frame();
+
+            assert_eq!(
+                renderer.text_blink_deadline,
+                next_phase_ms.map(|ms| started + Duration::from_millis(ms))
+            );
+        }
     }
 
     #[test]

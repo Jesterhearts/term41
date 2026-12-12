@@ -95,42 +95,21 @@ fn script_status_row_generation(
 
 #[cfg(test)]
 mod tests {
-    use config41::ColorPalette;
-    use config41::CursorStyle;
-    use terminal41::TermSnapshot;
+    use terminal41::StatusDisplayKind;
+    use terminal41::test_support::empty_snapshot;
 
     use super::*;
 
     fn snapshot_with_status_row(generation: u64) -> TermSnapshot {
-        let palette = ColorPalette::default();
-        TermSnapshot {
-            generation,
-            rows: vec![local_status_line_row("/dir", 8, 2, generation, &palette).into()],
-            total_rows: 3,
-            viewport_rows: 2,
-            viewport_cols: 8,
-            viewport_offset: 0,
-            status_line_row: Some(2),
-            status_display: terminal41::StatusDisplayKind::Indicator,
-            drcs_glyphs: Default::default(),
-            drcs_generation: 0,
-            dec_color: terminal41::dec_color_state_from_palette(&palette),
-            palette,
-            search_active: false,
-            search: None,
-            cursor: None,
-            input_caret: None,
-            cursor_style: CursorStyle::default(),
-            screen_reverse: false,
-            on_alt_screen: false,
-            command_editor_hidden: false,
-            mouse_tracking: terminal41::MouseTracking::Off,
-            synchronized_update_active: false,
-            synchronized_scene: None,
-            current_title: None,
-            activity: None,
-            reset_cached_rows: false,
-        }
+        let mut snap = empty_snapshot(8, 2);
+        snap.generation = generation;
+        snap.total_rows = 3;
+        snap.status_line_row = Some(2);
+        snap.status_display = StatusDisplayKind::Indicator;
+        snap.reset_cached_rows = false;
+        snap.rows
+            .push(local_status_line_row("/dir", 8, 2, generation, &snap.palette).into());
+        snap
     }
 
     #[test]
@@ -140,10 +119,10 @@ mod tests {
         apply_script_status_line(&mut snap, Some(&status), 1);
         assert_eq!(snap.rows[0].cells.concat(), "script  ");
         let mut snap = snapshot_with_status_row(2);
-        snap.status_display = terminal41::StatusDisplayKind::HostWritable;
+        snap.status_display = StatusDisplayKind::HostWritable;
         apply_script_status_line(&mut snap, Some(&status), 1);
         assert_eq!(snap.rows[0].cells.concat(), "/dir    ");
-        snap.status_display = terminal41::StatusDisplayKind::Indicator;
+        snap.status_display = StatusDisplayKind::Indicator;
         apply_script_status_line(&mut snap, Some(&status), 1);
         assert_eq!(snap.rows[0].cells.concat(), "script  ");
     }
