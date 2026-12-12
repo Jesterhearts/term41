@@ -89,6 +89,7 @@ pub(crate) use crate::feature::apply_status_display_mode;
 pub use crate::graphics::KittyFileRequest;
 pub use crate::graphics::PreparedKittyFile;
 pub use crate::image::ImageCellFit;
+pub use crate::image::ItermCellFit;
 pub use crate::image::PlacedImage;
 pub use crate::image::PlacedImageData;
 pub use crate::image::VisibleImage;

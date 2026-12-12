@@ -208,17 +208,8 @@ impl ItermPlacementGeometry {
         source_size: (u32, u32),
         (cell_width, cell_height): (u32, u32),
     ) -> Option<ImageLayout> {
-        use image41::iterm::Dimension;
-
-        let bound = |dimension: Dimension, cell: u32, cells: u32| match dimension {
-            Dimension::Auto => Some(None),
-            Dimension::Percent(_) => {
-                Some(Some(dimension.to_pixels(cell, cells.checked_mul(cell)?)?))
-            }
-            _ => Some(Some(dimension.to_pixels(cell, 0)?)),
-        };
-        let width = bound(self.width, cell_width, self.viewport_size.0)?;
-        let height = bound(self.height, cell_height, self.viewport_size.1)?;
+        let width = Self::bound(self.width, cell_width, self.viewport_size.0)?;
+        let height = Self::bound(self.height, cell_height, self.viewport_size.1)?;
         let available = self.available_width.to_pixels(cell_width, 0)?;
         let fit = |width| {
             image_layout(
@@ -235,6 +226,46 @@ impl ItermPlacementGeometry {
         } else {
             fit(Some(available))
         }
+    }
+
+    fn bound(
+        dimension: image41::iterm::Dimension,
+        cell: u32,
+        cells: u32,
+    ) -> Option<Option<u32>> {
+        use image41::iterm::Dimension;
+
+        Some(match dimension {
+            Dimension::Auto => None,
+            Dimension::Percent(_) => Some(dimension.to_pixels(cell, cells.checked_mul(cell)?)?),
+            _ => Some(dimension.to_pixels(cell, 0)?),
+        })
+    }
+
+    pub(crate) fn render_fit(
+        self,
+        (cell_width, cell_height): (u32, u32),
+    ) -> Option<ItermCellFit> {
+        use image41::iterm::Dimension;
+
+        let rows = match self.height {
+            Dimension::Cells(rows) => Some(rows),
+            Dimension::Auto
+                if self.preserve_aspect && matches!(self.width, Dimension::Cells(_)) =>
+            {
+                None
+            }
+            _ => return None,
+        };
+        Some(ItermCellFit {
+            width: Self::bound(self.width, cell_width, self.viewport_size.0)?,
+            available_width: self.available_width.to_pixels(cell_width, 0)?,
+            rows,
+            nominal_cell_height: cell_height,
+            preserve_aspect: self.preserve_aspect,
+            trimmed_rows: self.trimmed_rows,
+            crop: self.crop,
+        })
     }
 }
 
@@ -767,11 +798,25 @@ pub struct VisibleImage {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct ImageCellFit {
-    pub columns: u32,
-    pub rows: u32,
-    pub x_offset: u32,
-    pub y_offset: u32,
+pub enum ImageCellFit {
+    Kitty {
+        columns: u32,
+        rows: u32,
+        x_offset: u32,
+        y_offset: u32,
+    },
+    Iterm(ItermCellFit),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ItermCellFit {
+    pub width: Option<u32>,
+    pub available_width: u32,
+    pub rows: Option<u32>,
+    pub nominal_cell_height: u32,
+    pub preserve_aspect: bool,
+    pub trimmed_rows: u32,
+    pub crop: Option<(u32, u32)>,
 }
 
 impl VisibleImage {

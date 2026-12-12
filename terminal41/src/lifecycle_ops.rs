@@ -306,7 +306,7 @@ pub(crate) fn visible_images(
 
     let mut visible = visible_physical_images(
         screen,
-        cell_height,
+        (cell_width, cell_height),
         viewport_top,
         viewport_bottom,
         kitty_images,
@@ -367,7 +367,7 @@ fn visible_image_draw_order(img: &VisibleImage) -> (i32, i32, i32, u32, u64) {
 
 fn visible_physical_images(
     screen: &Screen,
-    cell_height: u32,
+    cell_size: (u32, u32),
     viewport_top: usize,
     viewport_bottom: usize,
     kitty_images: &image41::kitty::KittyImageStore,
@@ -382,7 +382,7 @@ fn visible_physical_images(
             &screen.grid.rows,
             0,
             None,
-            cell_height,
+            cell_size,
             viewport_top,
             viewport_bottom,
             kitty_images,
@@ -401,7 +401,7 @@ fn visible_physical_images(
             &block.grid.rows,
             rendered_base,
             Some(block_bottom),
-            cell_height,
+            cell_size,
             viewport_top,
             viewport_bottom,
             kitty_images,
@@ -416,7 +416,7 @@ fn visible_physical_images(
         &screen.grid.rows,
         rendered_base,
         None,
-        cell_height,
+        cell_size,
         viewport_top,
         viewport_bottom,
         kitty_images,
@@ -433,7 +433,7 @@ fn append_visible_physical_images(
     rows: &std::collections::VecDeque<crate::Row>,
     rendered_base: usize,
     block_bottom: Option<usize>,
-    cell_height: u32,
+    cell_size: (u32, u32),
     viewport_top: usize,
     viewport_bottom: usize,
     kitty_images: &image41::kitty::KittyImageStore,
@@ -454,7 +454,7 @@ fn append_visible_physical_images(
             continue;
         };
         let rendered_row = rendered_base as i64 + row;
-        let img_bottom = rendered_row + img.rows_from_anchor(cell_height) as i64;
+        let img_bottom = rendered_row + img.rows_from_anchor(cell_size.1) as i64;
         let clip_bottom = block_bottom.filter(|_| img.relative_to.is_none());
         let bottom = clip_bottom.map_or(img_bottom, |bottom| img_bottom.min(bottom as i64));
         if rendered_row >= viewport_bottom as i64
@@ -528,18 +528,23 @@ fn append_visible_physical_images(
             screen_col: col.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
             clip_cell: None,
             clip_bottom_row: clip_bottom.map(|row| (row - viewport_top) as u32),
-            cell_fit: img.kitty_geometry.and_then(|geometry| {
-                let (columns, rows) = geometry.cell_span;
-                let (x_offset, y_offset) = geometry.offsets;
-                (geometry.clipped_rows == 0 && (columns != 0 || rows != 0)).then_some(
-                    crate::image::ImageCellFit {
-                        columns,
-                        rows,
-                        x_offset,
-                        y_offset,
-                    },
-                )
-            }),
+            cell_fit: img
+                .iterm_geometry
+                .and_then(|geometry| geometry.render_fit(cell_size))
+                .map(crate::ImageCellFit::Iterm)
+                .or_else(|| {
+                    let geometry = img.kitty_geometry?;
+                    let (columns, rows) = geometry.cell_span;
+                    let (x_offset, y_offset) = geometry.offsets;
+                    (geometry.clipped_rows == 0 && (columns != 0 || rows != 0)).then_some(
+                        crate::ImageCellFit::Kitty {
+                            columns,
+                            rows,
+                            x_offset,
+                            y_offset,
+                        },
+                    )
+                }),
             cell_x_offset: img.cell_x_offset,
             cell_y_offset: img.cell_y_offset,
             clipped_top_px: img.clipped_top_px(),
@@ -909,7 +914,7 @@ fn append_unicode_placeholder_images_from_rows<'a>(
                     screen_col: col as i32 - cell.col as i32,
                     clip_cell: Some((screen_row as u32, col as u32)),
                     clip_bottom_row: None,
-                    cell_fit: Some(crate::image::ImageCellFit {
+                    cell_fit: Some(crate::ImageCellFit::Kitty {
                         columns: placement.columns,
                         rows: placement.rows,
                         x_offset: placement.cell_x_offset,

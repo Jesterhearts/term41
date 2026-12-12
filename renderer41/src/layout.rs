@@ -1,5 +1,7 @@
 use std::cmp::Ordering;
 
+use terminal41::ImageCellFit;
+use terminal41::ItermCellFit;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
@@ -103,9 +105,14 @@ impl ClipRect {
         image: &terminal41::VisibleImage,
         layout: &FrameLayout,
     ) -> Self {
-        if image.clipped_top_px != 0 {
-            let (_, y, _, _) = layout.image_rect(image);
-            self.top = self.top.max(y + image.clipped_top_px as f32);
+        if image.clipped_top_px != 0
+            || matches!(
+                image.cell_fit,
+                Some(ImageCellFit::Iterm(ItermCellFit { crop: Some(_), .. }))
+            )
+        {
+            let rect = layout.image_geometry(image);
+            self.top = self.top.max(rect.y + rect.crop);
         }
         if let Some(row) = image.clip_bottom_row {
             self.bottom = self.bottom.min(terminal_row_y(row, layout));
@@ -124,6 +131,14 @@ impl ClipRect {
             bottom: self.bottom.min(bottom),
         }
     }
+}
+
+struct ImageGeometry {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    crop: f32,
 }
 
 impl FrameLayout {
@@ -151,22 +166,31 @@ impl FrameLayout {
         &self,
         image: &VisibleImage,
     ) -> (f32, f32, f32, f32) {
-        let (x_offset, y_offset, width, height) = image.cell_fit.map_or_else(
-            || {
-                (
-                    image.cell_x_offset as f32,
-                    image.cell_y_offset as f32,
-                    image.display_width as f32,
-                    image.display_height as f32,
-                )
-            },
-            |fit| {
+        let rect = self.image_geometry(image);
+        (rect.x, rect.y, rect.width, rect.height)
+    }
+
+    fn image_geometry(
+        &self,
+        image: &VisibleImage,
+    ) -> ImageGeometry {
+        let crop = image.clipped_top_px as f32;
+        let (x, y, width, height, crop) = match image.cell_fit {
+            Some(ImageCellFit::Iterm(fit)) if self.cell_h < fit.nominal_cell_height as f32 => {
+                self.fit_iterm_image(image, fit)
+            }
+            Some(ImageCellFit::Kitty {
+                columns,
+                rows,
+                x_offset,
+                y_offset,
+            }) => {
                 let [_, _, source_w, source_h] = image.source_bounds();
                 let (source_w, source_h) = (source_w.max(1) as f32, source_h.max(1) as f32);
-                let box_w = (fit.columns != 0)
-                    .then_some((fit.columns as f32 * self.cell_w - fit.x_offset as f32).max(0.0));
-                let box_h = (fit.rows != 0)
-                    .then_some((fit.rows as f32 * self.cell_h - fit.y_offset as f32).max(0.0));
+                let box_w = (columns != 0)
+                    .then_some((columns as f32 * self.cell_w - x_offset as f32).max(0.0));
+                let box_h =
+                    (rows != 0).then_some((rows as f32 * self.cell_h - y_offset as f32).max(0.0));
                 let scale = match (box_w, box_h) {
                     (Some(w), Some(h)) => (w / source_w).min(h / source_h),
                     (Some(w), None) => w / source_w,
@@ -175,20 +199,77 @@ impl FrameLayout {
                 };
                 let (w, h) = (source_w * scale, source_h * scale);
                 (
-                    fit.x_offset as f32 + (box_w.unwrap_or(w) - w) * 0.5,
-                    fit.y_offset as f32 + (box_h.unwrap_or(h) - h) * 0.5,
+                    x_offset as f32 + (box_w.unwrap_or(w) - w) * 0.5,
+                    y_offset as f32 + (box_h.unwrap_or(h) - h) * 0.5,
                     w,
-                    h,
+                    h + crop,
+                    crop,
                 )
-            },
-        );
-        (
-            image.screen_col as f32 * self.cell_w + self.gutter_px + x_offset,
-            image.screen_row as f32 * self.cell_h + self.tab_bar_h + self.block_y_offset + y_offset
-                - image.clipped_top_px as f32,
+            }
+            _ => (
+                image.cell_x_offset as f32,
+                image.cell_y_offset as f32,
+                image.display_width as f32,
+                image.display_height as f32 + crop,
+                crop,
+            ),
+        };
+        ImageGeometry {
+            x: image.screen_col as f32 * self.cell_w + self.gutter_px + x,
+            y: image.screen_row as f32 * self.cell_h + self.tab_bar_h + self.block_y_offset + y
+                - crop,
             width,
-            height + image.clipped_top_px as f32,
-        )
+            height,
+            crop,
+        }
+    }
+
+    fn fit_iterm_image(
+        &self,
+        image: &VisibleImage,
+        fit: ItermCellFit,
+    ) -> (f32, f32, f32, f32, f32) {
+        let box_h = fit.rows.map(|rows| rows as f32 * self.cell_h);
+        let [_, _, source_w, source_h] = image.source_bounds();
+        let source_w = source_w.max(1) as f32;
+        let aspect = source_w / source_h.max(1) as f32;
+        let natural_w = box_h
+            .filter(|_| fit.preserve_aspect)
+            .map_or(source_w, |h| h * aspect);
+        let box_w = fit
+            .width
+            .map_or(natural_w, |width| width as f32)
+            .min(fit.available_width as f32);
+        let crop_fraction = fit
+            .crop
+            .map_or(0.0, |(clipped, full)| clipped as f32 / full as f32);
+        let occupied_rows = (u64::from(image.cell_y_offset) + u64::from(image.display_height))
+            .div_ceil(u64::from(fit.nominal_cell_height));
+        let retained_h = occupied_rows as f32 * self.cell_h;
+        let height_limit = box_h
+            .unwrap_or(f32::INFINITY)
+            .min(retained_h / (1.0 - crop_fraction));
+        let (width, height) = if fit.preserve_aspect {
+            (
+                box_w.min(height_limit * aspect),
+                height_limit.min(box_w / aspect),
+            )
+        } else {
+            (box_w, height_limit)
+        };
+        let x = if fit.width.is_some() {
+            (box_w - width) * 0.5
+        } else {
+            0.0
+        };
+        let crop = height * crop_fraction;
+        let y = if fit.crop.is_some() {
+            0.0
+        } else {
+            ((box_h.unwrap_or(height) - height) * 0.5 - fit.trimmed_rows as f32 * self.cell_h)
+                .clamp(0.0, (retained_h - height).max(0.0))
+        };
+        (x, y, width, height, crop)
     }
 
     pub fn for_snapshot(
@@ -460,4 +541,136 @@ pub fn command_cursor_shape(
         commands41::CommandEditorCursorStyle::Block => config41::CursorShape::Block,
         commands41::CommandEditorCursorStyle::Beam => config41::CursorShape::Beam,
     })
+}
+
+#[cfg(test)]
+mod image_tests {
+    use std::time::Instant;
+
+    use terminal41::test_support::TestTerm;
+
+    use super::*;
+
+    const PNG: &str = concat!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+        "iZk9HQAAAABJRU5ErkJggg==",
+    );
+
+    fn place(
+        term: &mut TestTerm,
+        dimensions: &str,
+    ) {
+        term.process(
+            format!("\x1b]1337;File=inline=1;doNotMoveCursor=1;{dimensions}:{PNG}\x07").as_bytes(),
+        );
+    }
+
+    fn image(term: &TestTerm) -> VisibleImage {
+        terminal41::view::visible_image_sources(
+            term.active(),
+            term.viewport(),
+            term.cell_height(),
+            term.cell_width(),
+            term.kitty_images(),
+            term.palette(),
+            Instant::now(),
+        )
+        .next()
+        .unwrap()
+    }
+
+    fn layout(
+        cell_w: f32,
+        cell_h: f32,
+    ) -> FrameLayout {
+        FrameLayout {
+            cell_w,
+            cell_h,
+            baseline: 0.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+        }
+    }
+
+    #[test]
+    fn find_pitch_refits_cell_heights_without_scaling_pixel_bounds() {
+        let pitch = terminal_cell_pitch(64, 16, 4, true);
+        let cases = [
+            (
+                "width=6;height=4;preserveAspectRatio=0",
+                (0.0, 0.0, 48.0, 4.0 * pitch),
+            ),
+            (
+                "width=60px;height=4;preserveAspectRatio=0",
+                (0.0, 0.0, 60.0, 4.0 * pitch),
+            ),
+            (
+                "width=6;height=47px;preserveAspectRatio=0",
+                (0.0, 0.0, 48.0, 47.0),
+            ),
+            (
+                "width=60px;height=47px;preserveAspectRatio=0",
+                (0.0, 0.0, 60.0, 47.0),
+            ),
+            (
+                "width=40px;height=4",
+                (0.0, (4.0 * pitch - 40.0) / 2.0, 40.0, 40.0),
+            ),
+            (
+                "width=60px;height=4",
+                ((60.0 - 4.0 * pitch) / 2.0, 0.0, 4.0 * pitch, 4.0 * pitch),
+            ),
+            (
+                "width=6;height=auto",
+                ((48.0 - 3.0 * pitch) / 2.0, 0.0, 3.0 * pitch, 3.0 * pitch),
+            ),
+            ("width=auto;height=4", (0.0, 0.0, 4.0 * pitch, 4.0 * pitch)),
+            (
+                "width=75%;height=4;preserveAspectRatio=0",
+                (0.0, 0.0, 60.0, 4.0 * pitch),
+            ),
+        ];
+        for (dimensions, rect) in cases {
+            let mut term = TestTerm::new(10, 4, 0, 16, 8);
+            place(&mut term, dimensions);
+            assert_eq!(
+                layout(8.0, pitch).image_rect(&image(&term)),
+                rect,
+                "{dimensions}"
+            );
+        }
+    }
+
+    #[test]
+    fn compressed_and_zoomed_iterm_image_keep_the_same_top_source_crop() {
+        let mut term = TestTerm::new(10, 4, 0, 16, 8);
+        place(&mut term, "width=40px;height=3");
+        term.process(b"\x1b[4;1H\n");
+        let trimmed = image(&term);
+        let clip = ClipRect {
+            left: 0.0,
+            top: -16.0,
+            right: 80.0,
+            bottom: 64.0,
+        };
+        let compressed = layout(8.0, 10.0);
+        let (x, y, w, h) = compressed.image_rect(&trimmed);
+        assert!((x - (40.0 - w) * 0.5).abs() < 0.001);
+        assert_eq!(w, h);
+        assert!((-y / h - 0.3).abs() < 0.001);
+        assert!((y + h - 20.0).abs() < 0.001);
+        assert_eq!(clip.for_image(&trimmed, &compressed).top, 0.0);
+        assert_eq!(
+            layout(8.0, 16.0).image_rect(&trimmed),
+            (0.0, -12.0, 40.0, 40.0)
+        );
+        term.set_cell_dimensions(12, 10);
+        let zoomed = image(&term);
+        assert_eq!(zoomed.id, trimmed.id);
+        assert_eq!(
+            layout(12.0, 10.0).image_rect(&zoomed),
+            (5.0, -9.0, 30.0, 30.0)
+        );
+    }
 }
