@@ -320,6 +320,7 @@ impl Terminal {
         token: Option<&str>,
     ) {
         self.shell_prompt_trust.token = token.map(str::to_owned);
+        self.shell_prompt_trust.executed_prompt = None;
         self.shell_prompt_trust.reset_prompt();
     }
 
@@ -338,6 +339,14 @@ impl Terminal {
     pub fn shell_prompt_id(&self) -> Option<u64> {
         self.trusted_shell_prompt()
             .then_some(self.shell_prompt_trust.prompt_id)
+    }
+
+    pub fn last_executed_shell_prompt(&self) -> Option<u64> {
+        self.shell_prompt_trust.executed_prompt
+    }
+
+    pub fn shell_prompt_awaiting_execution(&self) -> Option<u64> {
+        self.shell_prompt_trust.execution_prompt
     }
 
     /// The local file URI reported at an authenticated shell prompt.

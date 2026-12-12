@@ -582,10 +582,7 @@ fn submit(
     editor: &mut CommandEditor,
     settings: &EditorSettings,
 ) -> EditOutcome {
-    let command = std::mem::take(&mut editor.buffer);
-    if !command.starts_with(char::is_whitespace) {
-        history::push(&mut editor.history, &command, settings.max_history);
-    }
-    editor.clear();
+    let command = editor.take_submission();
+    editor.record_submission(&command, settings.max_history);
     EditOutcome::Submitted(command)
 }

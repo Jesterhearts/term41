@@ -12,6 +12,87 @@ pub(crate) struct ShellEditing {
     prompt: Option<u64>,
     sent: Option<(String, usize)>,
     confirmed: Option<commands41::CommandEditor>,
+    submission: Option<PendingSubmission>,
+}
+
+struct PendingSubmission {
+    prompt: u64,
+    command: String,
+    max_history: usize,
+    persistent: Option<(history41::StoreCommandRequest, history41::DirectoryKey)>,
+}
+
+pub(super) fn submit_shell_input(
+    target: &mut InputEndpoint,
+    prompt: Option<u64>,
+    command: String,
+    config: &config41::CommandEditorConfig,
+) -> bool {
+    let mut terminal = target.terminal.lock();
+    let Some(prompt) = prompt.filter(|prompt| {
+        Some(*prompt) == target.shell_editing.prompt && Some(*prompt) == terminal.shell_prompt_id()
+    }) else {
+        return false;
+    };
+    if target.writer.write(b"\r").is_err() {
+        return false;
+    }
+    target.shell_editing.submission = if !command.starts_with(char::is_whitespace)
+        && !command.is_empty()
+    {
+        let persistent = terminal
+            .shell_prompt_directory()
+            .map(|(logical, physical)| {
+                let request =
+                    crate::history_runtime::store_request(command.clone(), logical.into(), config);
+                (
+                    request,
+                    history41::DirectoryKey::from_physical_path(physical),
+                )
+            });
+        Some(PendingSubmission {
+            prompt,
+            command,
+            max_history: config.max_history,
+            persistent,
+        })
+    } else {
+        None
+    };
+    crate::reset_viewport_and_invalidate(&mut terminal);
+    drop(terminal);
+    crate::unpark_thread_if_started(&target.terminal_thread);
+    suspend_shell_editing_at(target, Some(prompt));
+    true
+}
+
+pub(super) fn confirm_shell_submission(
+    target: &mut InputEndpoint
+) -> Option<(history41::StoreCommandRequest, history41::DirectoryKey)> {
+    let submitted = target.shell_editing.submission.as_ref()?;
+    let terminal = target.terminal.lock();
+    if terminal.last_executed_shell_prompt() == Some(submitted.prompt) {
+        let submitted = target.shell_editing.submission.take().unwrap();
+        target
+            .command_editor
+            .record_submission(&submitted.command, submitted.max_history);
+        if let Some(editor) = &mut target.shell_editing.confirmed {
+            editor.record_submission(&submitted.command, submitted.max_history);
+        }
+        return submitted.persistent;
+    }
+    if terminal.shell_prompt_awaiting_execution() != Some(submitted.prompt) {
+        target.shell_editing.submission = None;
+    }
+    None
+}
+
+pub(super) fn invalidate_shell_submission(target: &mut InputEndpoint) {
+    if let Some(submitted) = &target.shell_editing.submission
+        && target.terminal.lock().last_executed_shell_prompt() != Some(submitted.prompt)
+    {
+        target.shell_editing.submission = None;
+    }
 }
 
 pub(crate) enum ShellEditPolicy {
@@ -120,6 +201,15 @@ pub(crate) fn handoff_shell_input(
     // buffer, which cannot be reconstructed reliably from terminal cells.
     if !bytes.is_empty() && bytes != b"\x0c" {
         suspend_shell_editing(target);
+    }
+}
+
+pub(super) fn invalidate_shell_submission_for_input(
+    target: &mut InputEndpoint,
+    bytes: &[u8],
+) {
+    if !bytes.is_empty() && bytes != b"\x0c" {
+        invalidate_shell_submission(target);
     }
 }
 

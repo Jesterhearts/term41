@@ -1925,8 +1925,10 @@ fn session_stops_posting_startup_redraws_at_gpu_handoff() {
         3
     );
 
-    host.handle_message(WindowMessage::ReleaseStartupSurface)
+    let (reply, released) = std::sync::mpsc::sync_channel(1);
+    host.handle_message(WindowMessage::ReleaseStartupSurface { reply })
         .unwrap();
+    assert_eq!(released.try_recv(), Ok(()));
     for _ in 0..3 {
         notify_snapshot_ready(&route.view.lock());
     }

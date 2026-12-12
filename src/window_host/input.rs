@@ -455,6 +455,7 @@ pub(crate) fn emit_host_input(
         return target.writer.write_reply(&effects.host_bytes).is_ok();
     }
     if !effects.host_bytes.is_empty() {
+        super::shell_editing::invalidate_shell_submission(target);
         super::suspend_shell_editing(target);
     }
     write_host_bytes(target, effects.host_bytes, reset_viewport)
@@ -483,6 +484,9 @@ pub(crate) fn apply_terminal_effects(
     let _ = target.writer.write_reply(&host_bytes);
     for reply in clipboard_replies {
         let _ = reply.enqueue(&mut target.writer);
+    }
+    if let Some((request, key)) = super::shell_editing::confirm_shell_submission(target) {
+        enqueue_persistent_command_history(host, request, key);
     }
     if let Some((cols, rows)) = resize_request
         && host.input.active_tab == Some(tab_id)
@@ -753,6 +757,14 @@ fn handle_command_editor_input(
     produced_text: Option<&smol_str::SmolStr>,
     can_forward_key: bool,
 ) -> Result<bool, &'static str> {
+    if let Some((request, key)) = host
+        .input
+        .endpoints
+        .get_mut(&tab_id)
+        .and_then(super::shell_editing::confirm_shell_submission)
+    {
+        enqueue_persistent_command_history(host, request, key);
+    }
     let config = command_editor_config(&host.render);
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return Ok(false);
@@ -788,20 +800,12 @@ fn handle_command_editor_input(
         return Ok(false);
     }
     let command_words = super::editor_command_words(host, tab_id, &config);
-    let (context, history_directory, prompt) = {
+    let (context, prompt) = {
         let terminal = host.input.endpoints[&tab_id].terminal.lock();
         let Some(context) = command_editor_input_context(&terminal) else {
             return Ok(false);
         };
-        let directory = terminal
-            .shell_prompt_directory()
-            .map(|(logical, physical)| {
-                (
-                    logical.to_owned(),
-                    history41::DirectoryKey::from_physical_path(physical),
-                )
-            });
-        (context, directory, terminal.shell_prompt_id())
+        (context, terminal.shell_prompt_id())
     };
     let history_cwd = context.current_dir.clone();
     let history_entries =
@@ -812,7 +816,7 @@ fn handle_command_editor_input(
             .retry_exhausted_request(tab_id);
     }
     let mut write_error = None;
-    let (handled, view, submitted_command) = {
+    let (handled, view) = {
         let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
             return Ok(false);
         };
@@ -826,31 +830,38 @@ fn handle_command_editor_input(
             host.command.path_completions.source(tab_id),
         );
         let editor_was_empty = target.command_editor.is_empty();
-        let outcome = apply_input(&mut target.command_editor, input.clone(), &settings);
+        let outcome = if matches!(
+            input,
+            EditorInput::Enter | EditorInput::Vim(commands41::VimKey::Enter)
+        ) {
+            EditOutcome::Submitted(target.command_editor.take_submission())
+        } else {
+            apply_input(&mut target.command_editor, input.clone(), &settings)
+        };
         match outcome {
             EditOutcome::Submitted(command) => {
-                if write_host_bytes(target, vec![b'\r'], true) {
-                    super::shell_editing::suspend_shell_editing_at(target, prompt);
-                    (true, None, Some(command))
+                if super::shell_editing::submit_shell_input(target, prompt, command, &config) {
+                    (true, None)
                 } else {
                     write_error = Some("Could not submit: terminal input is full or closed");
                     super::restore_shell_editor(target);
                     let view =
                         command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
-                    (true, view, None)
+                    (true, view)
                 }
             }
-            EditOutcome::NoCompletion => (false, None, None),
+            EditOutcome::NoCompletion => (false, None),
             EditOutcome::Updated | EditOutcome::CompletionPending => {
                 let view =
                     command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
-                (true, view, None)
+                (true, view)
             }
             EditOutcome::Canceled => {
                 if control_c {
+                    super::shell_editing::invalidate_shell_submission(target);
                     if write_host_bytes(target, vec![3], true) {
                         super::shell_editing::suspend_shell_editing_at(target, prompt);
-                        (true, None, None)
+                        (true, None)
                     } else {
                         write_error = Some("Could not cancel: terminal input is full or closed");
                         super::restore_shell_editor(target);
@@ -859,12 +870,12 @@ fn handle_command_editor_input(
                             &settings,
                             config.vim_mode,
                         );
-                        (true, view, None)
+                        (true, view)
                     }
                 } else {
                     let view =
                         command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
-                    (true, view, None)
+                    (true, view)
                 }
             }
             EditOutcome::Ignored => {
@@ -880,19 +891,16 @@ fn handle_command_editor_input(
                     modifiers,
                     editor_was_empty,
                 ) {
-                    (false, None, None)
+                    (false, None)
                 } else {
                     let view =
                         command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
-                    (true, view, None)
+                    (true, view)
                 }
             }
         }
     };
     if handled {
-        if let (Some(command), Some((cwd, key))) = (submitted_command, history_directory) {
-            enqueue_persistent_command_history(host, command, cwd, key, &config);
-        }
         reset_tab_viewport_and_invalidate(&host.input.endpoints, tab_id);
         clear_terminal_selection_for_tab(host, tab_id);
         let allow_handoff = can_forward_key && shell_handoff_key(key, modifiers);
@@ -1331,6 +1339,7 @@ fn finish_terminal_paste(
     if bytes.is_empty() {
         return Err("Clipboard paste contained no usable text");
     }
+    super::shell_editing::invalidate_shell_submission(endpoint);
     endpoint
         .writer
         .finish_deferred_write(&bytes)
@@ -1921,6 +1930,7 @@ fn handle_key_press(
     if let Some(selector) = dec_udk_selector(&key, host.keyboard.modifiers) {
         let bytes = { target.terminal.lock().user_defined_key(selector) };
         if let Some(bytes) = bytes {
+            super::shell_editing::invalidate_shell_submission_for_input(target, &bytes);
             if let Err(error) = target.writer.write(&bytes) {
                 show_pty_input_error(host, error);
                 return;
@@ -2004,6 +2014,7 @@ fn handle_key_press(
         } else {
             None
         };
+        super::shell_editing::invalidate_shell_submission_for_input(target, &bytes);
         if let Err(error) = target.writer.write(&bytes) {
             show_pty_input_error(host, error);
             return;
@@ -2062,6 +2073,7 @@ fn handle_key_press(
     );
 
     if let Some(bytes) = bytes {
+        super::shell_editing::invalidate_shell_submission_for_input(target, &bytes);
         if let Err(error) =
             crate::perf_ctrl_c::record_ctrl_c_write(active_tab_id, ctrl_c_started, || {
                 target.writer.write(&bytes)
@@ -2275,6 +2287,7 @@ fn forward_recorded_repeat(
     let Some(bytes) = bytes else {
         return;
     };
+    super::shell_editing::invalidate_shell_submission_for_input(target, &bytes);
     let written = if !forwarded.deferred && forwarded.release.is_some() {
         // Repeats of a press already sent to the terminal must use the same
         // queue as its release, including if the pending paste is canceled.
@@ -2765,6 +2778,7 @@ pub(crate) fn handle_ime_commit(
     } else {
         text.as_bytes().to_vec()
     };
+    super::shell_editing::invalidate_shell_submission_for_input(target, &bytes);
     if let Err(error) = target.writer.write(&bytes) {
         show_pty_input_error(host, error);
         return;
@@ -3447,6 +3461,161 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn bash_continuations_do_not_enter_editor_history() {
+        use super::super::tests::headless_host;
+        use super::super::tests::test_pty;
+
+        let root = tempfile::tempdir().unwrap();
+        let history_path = root.path().join("history.sqlite3");
+        let hooks = hooks41::install_shell_hooks_with_environment(
+            hooks41::ShellDetection::Supported {
+                shell: hooks41::Shell::Bash,
+                path: "bash".into(),
+            },
+            Default::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let bootstrap = hooks
+            .command()
+            .env
+            .iter()
+            .find(|(key, _)| key == "__TERM41_BASH_INIT")
+            .unwrap();
+        let hook_path = std::path::Path::new(&bootstrap.1).with_file_name("term41.bash");
+        let quote =
+            |path: &std::path::Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"));
+        let rc_path = root.path().join("bashrc");
+        std::fs::write(
+            &rc_path,
+            format!(
+                "cd {}\nunset PROMPT_COMMAND __TERM41_SHELL_INTEGRATION_INSTALLED\n\
+             PS0= PS1='primary> ' PS2='secondary> '\nset +o history\n. {}\n",
+                quote(root.path()),
+                quote(&hook_path)
+            ),
+        )
+        .unwrap();
+        let script = format!(
+            "export TERM=xterm-256color INPUTRC=/dev/null; unset BASH_ENV ENV POSIXLY_CORRECT SHELLOPTS BASHOPTS; exec bash --noprofile --rcfile {} -i",
+            quote(&rc_path)
+        );
+        let id = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(hooks.prompt_token());
+        let (endpoint, _pty, mut reader) = test_pty(id, term.inner, &script);
+        let terminal = endpoint.terminal.clone();
+        let (mut host, _) = headless_host();
+        *host.command.history_writer.borrow_mut() = Some(
+            crate::history_runtime::spawn_history_writer(history_path.clone(), || {}).unwrap(),
+        );
+        {
+            let mut state = host.render.input_state.lock();
+            state.command_editor_config.enabled = true;
+            state.command_editor_config.deep_history_integration = false;
+        }
+        host.input.endpoints.insert(id, endpoint);
+        host.input.active_tab = Some(id);
+        let mut processor = terminal41::TerminalProcessor::new();
+        let mut pump = |host: &mut WindowHost, expected: &[u8]| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut output = Vec::new();
+            let mut bytes = [0; 512];
+            loop {
+                reader.clear_pending();
+                let len = reader.read(&mut bytes);
+                if len != 0 {
+                    let effects = processor.process_bytes(&mut terminal.lock(), &bytes[..len]);
+                    apply_terminal_effects(host, id, effects);
+                    output.extend_from_slice(&bytes[..len]);
+                }
+                if output
+                    .windows(expected.len())
+                    .any(|window| window == expected)
+                {
+                    return;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero() && !reader.output_ended(),
+                    "waiting for {expected:?}: {output:?}"
+                );
+                if len == 0 {
+                    std::thread::park_timeout(remaining);
+                }
+            }
+        };
+        let press = |host: &mut WindowHost, key: Key, code| {
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                PhysicalKey::Code(code),
+                false,
+                key,
+                None,
+            );
+        };
+        let enter =
+            |host: &mut WindowHost| press(host, Key::Named(NamedKey::Enter), KeyCode::Enter);
+        let ready = format!(
+            "primary> \x1b]133;B;term41={}\x07",
+            hooks.prompt_token().unwrap()
+        );
+        pump(&mut host, ready.as_bytes());
+        for (prefix, continuation) in [("echo '", Some("finished'")), ("echo value |", None)] {
+            handle_ime_commit(&mut host, prefix);
+            enter(&mut host);
+            pump(&mut host, b"secondary> ");
+            assert!(!super::super::shell_editing_active(
+                &host.input.endpoints[&id]
+            ));
+            if let Some(continuation) = continuation {
+                handle_ime_commit(&mut host, continuation);
+                enter(&mut host);
+            } else {
+                host.keyboard.modifiers = ModifiersState::CONTROL;
+                press(&mut host, Key::Character("c".into()), KeyCode::KeyC);
+                host.keyboard.modifiers = ModifiersState::empty();
+            }
+            pump(&mut host, ready.as_bytes());
+            press(&mut host, Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp);
+            assert!(host.input.endpoints[&id].command_editor.is_empty());
+        }
+        handle_ime_commit(&mut host, " echo private");
+        enter(&mut host);
+        pump(&mut host, ready.as_bytes());
+        press(&mut host, Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp);
+        assert!(host.input.endpoints[&id].command_editor.is_empty());
+
+        std::fs::create_dir(root.path().join("changed")).unwrap();
+        let accepted = "cd changed";
+        handle_ime_commit(&mut host, accepted);
+        enter(&mut host);
+        pump(&mut host, ready.as_bytes());
+        press(&mut host, Key::Named(NamedKey::ArrowUp), KeyCode::ArrowUp);
+        assert_eq!(
+            host.input.endpoints[&id]
+                .command_editor
+                .view(&commands41::EditorSettings::default())
+                .text,
+            accepted
+        );
+        drop(host);
+        let store = history41::open(&history_path).unwrap();
+        let entries = history41::all_commands(&store).unwrap();
+        assert_eq!(entries.first().unwrap().cwd, root.path());
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.command.as_str())
+                .collect::<Vec<_>>(),
+            [accepted]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     #[ignore = "requires interactive Zsh with a UTF-8 locale"]
     fn shell_arguments_match_editor_history_or_follow_native_editing() {
         use super::super::tests::headless_host;
@@ -3553,6 +3722,13 @@ mod tests {
             );
             press(&mut host, Key::Named(NamedKey::Enter), KeyCode::Enter, None);
             assert_eq!(read_argument(&mut reader), expected, "input: {sample:?}");
+            if !handoff {
+                let effects = terminal41::TerminalProcessor::new().process_bytes(
+                    &mut host.input.endpoints[&id].terminal.lock(),
+                    b"\x1b]133;C;term41=keyboard-test\x07",
+                );
+                apply_terminal_effects(&mut host, id, effects);
+            }
             host.input.endpoints.remove(&id);
         }
         drop(host); // The writer drains queued history before the store is read.

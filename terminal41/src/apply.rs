@@ -113,6 +113,7 @@ pub(crate) fn apply(
     }
     let trusted_prompt_before = terminal.trusted_shell_prompt();
     if let Action::OscDispatch(bytes, _) = &action {
+        let executed_prompt_before = terminal.last_executed_shell_prompt();
         if let Some(marker) = bytes.strip_prefix(b"133;R;") {
             if trusted_prompt_before {
                 let before = terminal.shell_prompt_trust.right_prompt.clone();
@@ -125,7 +126,7 @@ pub(crate) fn apply(
             }
             return dispatch::PendingApplication::None;
         }
-        terminal.shell_prompt_trust.observe(
+        if !terminal.shell_prompt_trust.observe(
             bytes,
             terminal.metadata.shell_integration_phase,
             terminal.on_alt_screen,
@@ -134,10 +135,16 @@ pub(crate) fn apply(
                 .current_directory
                 .as_deref()
                 .filter(|_| terminal.metadata.current_directory_is_local_uri),
-        );
+        ) {
+            return dispatch::PendingApplication::None;
+        }
+        effects.input_context_changed |=
+            terminal.last_executed_shell_prompt() != executed_prompt_before;
     }
     let private_prompt_marker = matches!(&action, Action::OscDispatch(bytes, _)
-            if bytes.starts_with(b"133;B;term41=")
+            if bytes.starts_with(b"133;A;term41=")
+                || bytes.starts_with(b"133;B;term41=")
+                || bytes.starts_with(b"133;C;term41=")
                 || bytes.starts_with(b"133;P;term41=")
                 || bytes.starts_with(b"133;H;term41="));
     let action = dispatch::classify_action(

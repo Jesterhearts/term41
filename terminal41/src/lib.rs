@@ -203,6 +203,78 @@ mod terminal_effects_tests {
     }
 
     #[test]
+    fn existing_prompt_markers_coexist_with_authenticated_hooks() {
+        for start in [
+            b"\x1b]133;A;term41=local;bash=1\x07".as_slice(),
+            b"\x1b]133;A;term41=local;zsh=1\x07",
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("local"));
+            term.process(b"prior output\r\n\x1b]133;H;term41=local;disabled\x07");
+            term.process(start);
+            term.process(start);
+            term.process(b"header\r\n\x1b]133;A\x07p> \x1b]133;B;aid=example\x1b\\");
+            assert_eq!(
+                term.metadata.shell_integration_phase,
+                ShellIntegrationPhase::Prompt
+            );
+            assert!(!term.trusted_shell_prompt());
+            assert_eq!(term.active.scrollback_blocks.len(), 1);
+            assert!(
+                term.active.grid.rows[0]
+                    .cells
+                    .concat()
+                    .starts_with("header")
+            );
+
+            term.process(b"\x1b]133;B;term41=local\x07");
+            assert!(term.trusted_shell_prompt());
+            assert!(crate::view::shell_prompt_is_empty(&term));
+            assert_eq!(
+                term.shell_prompt_history_file(),
+                Some(&crate::ShellHistoryFile::Disabled)
+            );
+            assert_eq!(term.active.grid.rows[1].command_start_col, Some(3));
+
+            term.process(b"\x1b]133;C\x07\x1b]133;D;7\x07");
+            assert!(!term.trusted_shell_prompt());
+            assert_eq!(term.active.grid.rows[0].exit_status, Some(7));
+        }
+    }
+
+    #[test]
+    fn standard_prompt_markers_without_a_matching_token_stay_untrusted() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("local"));
+        term.process(b"\x1b]133;A;term41=wrong;zsh=1\x07p> \x1b]133;B\x07");
+        assert_eq!(
+            term.metadata.shell_integration_phase,
+            ShellIntegrationPhase::Command
+        );
+        assert_eq!(term.active.grid.rows[0].command_start_col, Some(3));
+        assert!(!term.trusted_shell_prompt());
+        assert!(!term.has_seen_authenticated_shell_prompt());
+    }
+
+    #[test]
+    fn redrawing_existing_markers_keeps_the_authenticated_prompt_id() {
+        for shell in ["bash", "zsh"] {
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("local"));
+            let prompt = format!(
+                "\x1b]133;A;term41=local;{shell}=1\x07\x1b]133;A\x07p> \
+                 \x1b]133;B\x07\x1b]133;B;term41=local\x07"
+            );
+            term.process(prompt.as_bytes());
+            let id = term.shell_prompt_id().unwrap();
+            term.process(b"\r\x1b[2K");
+            term.process(prompt.as_bytes());
+            assert_eq!(term.shell_prompt_id(), Some(id));
+            assert!(crate::view::shell_prompt_is_empty(&term));
+        }
+    }
+
+    #[test]
     fn replacing_a_right_prompt_notifies_input_when_its_range_disappears() {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("local"));

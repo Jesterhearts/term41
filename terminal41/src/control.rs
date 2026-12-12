@@ -203,7 +203,7 @@ pub(crate) fn apply_esc(
     effects: &mut TerminalEffects,
 ) -> crate::dispatch::PendingApplication {
     if matches!(action, crate::parser::ParsedEscAction::HardReset) {
-        terminal.shell_prompt_trust.authenticated = false;
+        terminal.shell_prompt_trust.reset_prompt();
         ControlState::new(terminal).hard_reset();
         return crate::dispatch::PendingApplication::ResetTextEncoding;
     }

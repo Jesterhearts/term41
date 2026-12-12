@@ -134,16 +134,13 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
 
   __term41_wrap_prompt() {
     local __term41_old_prefix=${__term41_ps1_prefix-}
+    local __term41_suffix='\[\033]133;B\007\]'
+    if [[ -n $__term41_old_prefix ]]; then
+      PS1=${PS1//"$__term41_old_prefix"/}
+    fi
     __term41_prompt_serial=$(( ${__term41_prompt_serial:-0} + 1 ))
     __term41_ps1_prefix='\[\033]133;A;bash='"$__term41_prompt_serial"'\007\]'
-    if [[ -n $__term41_old_prefix && $PS1 == "$__term41_old_prefix"* ]]; then
-      PS1="$__term41_ps1_prefix${PS1#"$__term41_old_prefix"}"
-      return
-    fi
-    case "$PS1" in
-      *"]133;B"*) ;;
-      *) PS1="$__term41_ps1_prefix${PS1}"'\[\033]133;B\007\]' ;;
-    esac
+    PS1="$__term41_ps1_prefix${PS1//"$__term41_suffix"/}$__term41_suffix"
   }
 
   __term41_prompt_command_end() {
@@ -172,7 +169,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       return
     fi
     __term41_command_running=1
-    __term41_emit_osc133 C
+    __term41_emit_osc133 'C;term41='
   }
 
   __term41_after_user_debug() {
@@ -201,10 +198,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     PS0=${PS0#"$__term41_ps0_prefix"}
     __term41_ps0_prefix=
     if __term41_bash_supports_ps0 && shopt -q promptvars; then
-      case "$PS0" in
-        *"]133;C"*) ;;
-        *) __term41_ps0_prefix='\033]133;C\007' ;;
-      esac
+      __term41_ps0_prefix='\033]133;C;term41=\007'
       # shellcheck disable=SC2016
       __term41_ps0_prefix='${__term41_command_running:0:$((__term41_command_running=1,0))}'"$__term41_ps0_prefix"
       PS0="$__term41_ps0_prefix$PS0"
@@ -240,6 +234,8 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   typeset -g __TERM41_SHELL_INTEGRATION_INSTALLED=1
   typeset -g __term41_prompt_seen=0
   typeset -g __term41_command_running=0
+  typeset -g __term41_prompt_serial=0 __term41_prompt_prefix=
+  typeset -g __term41_prompt_suffix="%{"$'\e]133;B\a'"%}"
 
   __term41_percent_encode_path() {
     emulate -L zsh
@@ -303,26 +299,31 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     fi
     __term41_command_running=0
     __term41_prompt_seen=1
-    if [[ ${PROMPT:-} != *']133;B'* ]]; then
-      PROMPT="${PROMPT-%m%# }%{"$'\e]133;B\a'"%}"
+    PROMPT=${PROMPT-%m%# }
+    if [[ -n $__term41_prompt_prefix ]]; then
+      PROMPT=${PROMPT//"$__term41_prompt_prefix"/}
     fi
+    __term41_prompt_serial=$((__term41_prompt_serial + 1))
+    local __term41_start=$'\e]133;A;zsh='"$__term41_prompt_serial"$'\a'
+    __term41_prompt_prefix="%{$__term41_start%}"
+    PROMPT="$__term41_prompt_prefix${PROMPT//"$__term41_prompt_suffix"/}$__term41_prompt_suffix"
     if [[ -n ${RPROMPT:-} && $RPROMPT != *']133;R;'* ]]; then
       RPROMPT="%{"$'\e]133;R;start\a'"%}${RPROMPT}%{"$'\e]133;R;end\a'"%}"
     fi
     __term41_emit_cwd
-    printf '\e]133;A\a'
+    printf '%s' "$__term41_start"
     return "$__term41_status"
   }
 
   __term41_preexec() {
-    printf '\e]133;C\a'
+    printf '\e]133;C;term41=\a'
     __term41_command_running=1
   }
 
   __term41_line_init() {
     # ZLE calls this after drawing the prompt. A later precmd hook may
     # have replaced PROMPT since our hook appended the command marker.
-    if [[ ${CONTEXT:-} == start && ${PROMPT:-} != *']133;B'* ]]; then
+    if [[ ${CONTEXT:-} == start && ${PROMPT:-} != *"$__term41_prompt_suffix" ]]; then
       printf '\e]133;B\a' >&2
     fi
   }
@@ -437,7 +438,7 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
     end
 
     function __term41_preexec --on-event fish_preexec
-        printf '\e]133;C\a'
+        printf '\e]133;C;term41=\a'
         set -g __term41_command_running 1
     end
 
@@ -574,7 +575,7 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
         if (-not $global:__term41CommandRunning) {
             $global:__term41PreviousNativeExit = $ExecutionContext.SessionState.PSVariable.GetValue('global:LASTEXITCODE')
             $global:__term41PreviousError = if ($Error.Count -gt 0) { $Error[0] }
-            [Console]::Write("$([char]27)]133;C`a")
+            [Console]::Write("$([char]27)]133;C;term41=`a")
             $global:__term41CommandRunning = $true
         }
     }
@@ -1199,7 +1200,9 @@ fn write_hook(
         .replace("133;P;", &format!("133;P;term41={prompt_token};"))
         .replace("133;H;", &format!("133;H;term41={prompt_token};"))
         .replace("133;A;bash=", &format!("133;A;term41={prompt_token};bash="))
-        .replace("133;B", &format!("133;B;term41={prompt_token}"));
+        .replace("133;A;zsh=", &format!("133;A;term41={prompt_token};zsh="))
+        .replace("133;B", &format!("133;B;term41={prompt_token}"))
+        .replace("C;term41=", &format!("C;term41={prompt_token}"));
     fs::write(&path, contents)?;
     Ok(path)
 }
@@ -1460,7 +1463,8 @@ precmd() { print -r -- "direct-precmd:$?"; }
 first_prompt_hook() { print -r -- "first-precmd:$?"; }
 second_prompt_hook() {
   print -r -- "second-precmd:$?"
-  PROMPT='custom prompt> '
+  setopt prompt_subst
+  PROMPT='%{'$'\e]133;A\a''%}$(echo render >> "$ZDOTDIR/renders"; printf custom) prompt> %{'$'\e]133;B;aid=example\e\\''%}'
 }
 user_preexec() { print -r -- user-preexec; }
 return 42
@@ -1479,6 +1483,8 @@ exit 0
         .unwrap();
 
         for zdotdir in [None, Some(original.as_os_str())] {
+            let renders = config.join("renders");
+            fs::write(&renders, "").unwrap();
             let installed = install_shell_hooks_with_environment(
                 ShellDetection::Supported {
                     shell: Shell::Zsh,
@@ -1519,19 +1525,26 @@ exit 0
                 "precmd: first_prompt_hook second_prompt_hook __term41_precmd preexec: \
                  user_preexec __term41_preexec"
             ));
-            assert_eq!(stdout.matches("\x1b]133;A\x07").count(), 4, "{stdout:?}");
-            assert_eq!(
-                stderr
-                    .matches(&format!("custom prompt> \x1b]133;B;term41={token}\x07"))
-                    .count(),
-                4,
-                "{stderr:?}"
-            );
-            let (first_prompt, commands) = stdout.split_once("\x1b]133;C\x07").unwrap();
+            let start = |serial| format!("\x1b]133;A;term41={token};zsh={serial}\x07");
+            for serial in 1..=4 {
+                let start = start(serial);
+                assert_eq!(stdout.matches(&start).count(), 1, "{stdout:?}");
+                assert_eq!(
+                    stderr.matches(&format!(
+                        "{start}\x1b]133;A\x07custom prompt> \x1b]133;B;aid=example\x1b\\\x1b]133;B;term41={token}\x07"
+                    )).count(),
+                    1,
+                    "{stderr:?}"
+                );
+            }
+            assert_eq!(fs::read_to_string(renders).unwrap(), "render\n".repeat(4));
+            let (first_prompt, commands) = stdout
+                .split_once(&format!("\x1b]133;C;term41={token}\x07"))
+                .unwrap();
             assert!(
                 first_prompt.starts_with("direct-precmd:42\nfirst-precmd:42\nsecond-precmd:42\n")
             );
-            assert!(first_prompt.ends_with("\x1b]133;A\x07user-preexec\n"));
+            assert!(first_prompt.ends_with(&format!("{}user-preexec\n", start(1))));
             assert!(first_prompt.split('\x07').any(|part| {
                 part.contains("\x1b]7;file://localhost") && part.ends_with("/config%20directory")
             }));
@@ -1713,6 +1726,45 @@ exit 0
     #[cfg(unix)]
     #[test]
     #[ignore = "requires Bash 4.4 or newer; run the shell integration tests explicitly"]
+    fn bash_prompt_with_existing_markers_keeps_rendering_and_authenticates_each_draw() {
+        let root = create_temp_dir().unwrap();
+        let hook = write_hook(&root, "term41.bash", BASH_HOOK, "local").unwrap();
+        let script = r#"
+            PS1='\[\033]133;A\007\]$(echo render >> "$2"; printf left) \[\033]133;B\033\\\]'
+            . "$1"
+            __term41_wrap_prompt
+            printf '%s\n' "${PS1@P}" "${PS1@P}"
+            __term41_wrap_prompt
+            printf '%s\n' "${PS1@P}"
+        "#;
+        let renders = root.join("renders");
+        let output = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", script, "bash"])
+            .arg(hook)
+            .arg(&renders)
+            .env_remove("BASH_ENV")
+            .env_remove("POSIXLY_CORRECT")
+            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+            .output()
+            .expect("run bash prompt hook test");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let expected = [1, 1, 2].map(|serial| {
+            format!(
+                "\x1b]133;A;term41=local;bash={serial}\x07\x1b]133;A\x07left \
+                 \x1b]133;B\x1b\\\x1b]133;B;term41=local\x07"
+            )
+        });
+        assert_eq!(stdout.lines().collect::<Vec<_>>(), expected);
+        assert_eq!(
+            fs::read_to_string(renders).unwrap(),
+            "render\nrender\nrender\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires Bash 4.4 or newer; run the shell integration tests explicitly"]
     fn bash_prompt_redraw_does_not_finish_a_command() {
         let script = format!(
             r#"
@@ -1754,7 +1806,10 @@ exit 0
             String::from_utf8_lossy(&output.stderr)
         );
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(osc133_markers(&stdout), ["A;bash=1", "B", "C", "D;0"]);
+        assert_eq!(
+            osc133_markers(&stdout),
+            ["A;bash=1", "B", "C;term41=", "D;0"]
+        );
         assert!(stdout.contains("\x1b]7;file://localhost/term41%20test\x07"));
     }
 
@@ -1851,7 +1906,7 @@ exit 0
         assert!(stdout.contains("test prompt (status 1)> \x1b]133;B;term41=test-token\x07"));
         assert_eq!(
             osc133_markers(&stdout),
-            ["A", b, b, "A", b, "C", "D;1", "A", b]
+            ["A", b, b, "A", b, "C;term41=test-token", "D;1", "A", b]
         );
         assert_eq!(
             stdout
@@ -2199,8 +2254,32 @@ exit 0
         assert_eq!(
             osc133_markers(&stdout),
             [
-                "A", "B", "C", "D;0", "A", "B", "C", "D;23", "A", "B", "C", "D;1", "A", "B", "C",
-                "D;23", "A", "B", "C", "D;1", "A", "B", "C", "D;23", "A", "B"
+                "A",
+                "B",
+                "C;term41=",
+                "D;0",
+                "A",
+                "B",
+                "C;term41=",
+                "D;23",
+                "A",
+                "B",
+                "C;term41=",
+                "D;1",
+                "A",
+                "B",
+                "C;term41=",
+                "D;23",
+                "A",
+                "B",
+                "C;term41=",
+                "D;1",
+                "A",
+                "B",
+                "C;term41=",
+                "D;23",
+                "A",
+                "B"
             ]
         );
         assert!(stdout.split('\x07').any(|part| {
@@ -2262,7 +2341,7 @@ exit 0
         assert!(!POWERSHELL_HOOK.contains("-AddToHistoryHandler"));
         assert!(POWERSHELL_HOOK.contains("__term41EmitCommandStart"));
         assert!(!POWERSHELL_HOOK.contains(
-            r#"[Console]::Write("$([char]27)]133;C`a")
+            r#"[Console]::Write("$([char]27)]133;C;term41=`a")
                 $global:__term41CommandRunning = $true"#
         ));
     }

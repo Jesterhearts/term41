@@ -642,25 +642,19 @@ fn persistent_history_entries(
 
 pub(crate) fn enqueue_persistent_command_history(
     host: &mut WindowHost,
-    command: String,
-    cwd: PathBuf,
+    request: history41::StoreCommandRequest,
     key: history41::DirectoryKey,
-    config: &CommandEditorConfig,
 ) {
     let proxy = host.render.event_proxy.clone();
     let queued = {
         let mut writer = host.command.history_writer.borrow_mut();
         history_writer(&mut writer, &proxy).is_some_and(|writer| {
             let proxy = proxy.clone();
-            writer.enqueue_for_directory(
-                history_runtime::store_request(command, cwd, config),
-                Some(key),
-                move |error| {
-                    proxy.send_event(WindowMessage::ShowToast(format!(
-                        "Could not save command history: {error}"
-                    )));
-                },
-            )
+            writer.enqueue_for_directory(request, Some(key), move |error| {
+                proxy.send_event(WindowMessage::ShowToast(format!(
+                    "Could not save command history: {error}"
+                )));
+            })
         })
     };
     if !queued {

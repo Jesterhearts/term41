@@ -301,6 +301,22 @@ impl CommandEditor {
         }
     }
 
+    pub fn take_submission(&mut self) -> String {
+        let command = std::mem::take(&mut self.buffer);
+        self.clear();
+        command
+    }
+
+    pub fn record_submission(
+        &mut self,
+        command: &str,
+        max_history: usize,
+    ) {
+        if !command.starts_with(char::is_whitespace) {
+            history::push(&mut self.history, command, max_history);
+        }
+    }
+
     pub fn invalidate_completions(&mut self) {
         completion::clear_completion_state(self);
     }

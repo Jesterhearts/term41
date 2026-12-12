@@ -48,13 +48,22 @@ impl ShellHistoryFile {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptShell {
+    Bash,
+    Zsh,
+}
+
 #[derive(Default)]
 pub(crate) struct ShellPromptTrust {
     pub(crate) token: Option<String>,
     pub(crate) authenticated: bool,
     pub(crate) prompt_id: u64,
-    bash_prompt_serial: Option<u64>,
-    redrawing_bash_prompt: bool,
+    pub(crate) executed_prompt: Option<u64>,
+    pub(crate) execution_prompt: Option<u64>,
+    drawing_hooked_prompt: bool,
+    prompt_serial: Option<(PromptShell, u64)>,
+    redrawing_prompt: bool,
     pending_directory: Option<(PathBuf, PathBuf)>,
     pub(crate) directory: Option<(PathBuf, PathBuf)>,
     pending_history: Option<ShellHistoryFile>,
@@ -79,6 +88,7 @@ impl ShellPromptTrust {
         *self = Self {
             token: self.token.take(),
             prompt_id: self.prompt_id,
+            executed_prompt: self.executed_prompt,
             ..Self::default()
         };
     }
@@ -95,12 +105,20 @@ impl ShellPromptTrust {
         phase: ShellIntegrationPhase,
         on_alt_screen: bool,
         logical: Option<&std::path::Path>,
-    ) {
+    ) -> bool {
         let (protocol, rest) = split_osc(bytes);
         if !matches!(protocol, b"133" | b"633") || on_alt_screen {
-            return;
+            return true;
         }
         let (kind, args) = split_osc(rest);
+        if self.drawing_hooked_prompt
+            && phase == ShellIntegrationPhase::Prompt
+            && protocol == b"133"
+            && matches!(kind, b"A" | b"B")
+            && !args.starts_with(b"term41=")
+        {
+            return false;
+        }
         if protocol == b"133" && matches!(kind, b"P" | b"H") {
             let (token, value) = split_osc(args);
             if self.matches_token(token) {
@@ -110,7 +128,7 @@ impl ShellPromptTrust {
                     self.pending_directory = Some((logical.unwrap_or(&path).to_owned(), path));
                 }
             }
-            return;
+            return true;
         }
         let action = parse_lifecycle(kind, args);
         if action.is_some() {
@@ -118,15 +136,17 @@ impl ShellPromptTrust {
         }
         match action {
             Some(ShellIntegrationAction::CommandStart) => {
+                self.drawing_hooked_prompt = false;
                 self.authenticated = protocol == b"133"
                     && (phase == ShellIntegrationPhase::Prompt
                         || phase == ShellIntegrationPhase::Command && self.authenticated)
                     && self.matches_token(args);
                 if self.authenticated {
-                    if phase == ShellIntegrationPhase::Prompt && !self.redrawing_bash_prompt {
+                    if phase == ShellIntegrationPhase::Prompt && !self.redrawing_prompt {
                         self.prompt_id = self.prompt_id.wrapping_add(1);
                     }
-                    self.redrawing_bash_prompt = false;
+                    self.redrawing_prompt = false;
+                    self.execution_prompt = Some(self.prompt_id);
                     if let Some(directory) = self.pending_directory.take() {
                         self.directory = Some(directory);
                     }
@@ -138,25 +158,44 @@ impl ShellPromptTrust {
                 }
             }
             Some(ShellIntegrationAction::PromptStart) => {
-                let (token, serial) = split_osc(args);
+                let (token, shell_serial) = split_osc(args);
                 let serial = (protocol == b"133" && self.matches_token(token))
-                    .then(|| serial.strip_prefix(b"bash="))
-                    .flatten()
-                    .and_then(|value| std::str::from_utf8(value).ok()?.parse::<u64>().ok());
-                self.redrawing_bash_prompt = self.authenticated
+                    .then(|| parse_prompt_serial(shell_serial))
+                    .flatten();
+                if phase == ShellIntegrationPhase::Prompt
+                    && serial.is_some()
+                    && serial == self.prompt_serial
+                {
+                    return false;
+                }
+                self.drawing_hooked_prompt = serial.is_some();
+                self.redrawing_prompt = self.authenticated
                     && phase == ShellIntegrationPhase::Command
                     && serial.is_some()
-                    && serial == self.bash_prompt_serial;
-                self.bash_prompt_serial = serial;
+                    && serial == self.prompt_serial;
+                self.prompt_serial = serial;
                 self.authenticated = false;
-                if !self.redrawing_bash_prompt {
+                if !self.redrawing_prompt {
+                    self.execution_prompt = None;
                     self.directory = None;
                     self.history = None;
+                }
+            }
+            Some(ShellIntegrationAction::OutputStart) => {
+                let execution_prompt = self.execution_prompt;
+                self.reset_prompt();
+                if protocol == b"133" && self.matches_token(args) {
+                    if let Some(prompt) = execution_prompt {
+                        self.executed_prompt = Some(prompt);
+                    }
+                } else {
+                    self.execution_prompt = execution_prompt;
                 }
             }
             Some(_) => self.reset_prompt(),
             None => {}
         }
+        true
     }
 
     fn matches_token(
@@ -200,6 +239,39 @@ impl ShellPromptTrust {
             _ => {}
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn execution_requires_an_authenticated_marker_for_the_submitted_prompt() {
+    let mut term = crate::test_support::TestTerm::new_80x24();
+    term.set_shell_prompt_token(Some("local"));
+    let prompt = b"\x1b]133;A\x07$ \x1b]133;B;term41=local\x07";
+    term.process(prompt);
+    let first = term.shell_prompt_id().unwrap();
+    term.process(b"\x1b]133;C\x07\x1b]133;C;term41=wrong\x07\x1b]633;C;term41=local\x07");
+    assert_eq!(term.last_executed_shell_prompt(), None);
+    term.effects.input_context_changed = false;
+    term.process(b"\x1b]133;C;term41=local\x07\x1b]133;D;0\x07");
+    assert!(term.effects.input_context_changed);
+    assert_eq!(term.last_executed_shell_prompt(), Some(first));
+
+    term.process(prompt);
+    let next = term.shell_prompt_id().unwrap();
+    assert_ne!(next, first);
+    term.process(b"\x1b]133;D;130\x07\x1b]133;C;term41=local\x07");
+    assert_eq!(term.last_executed_shell_prompt(), Some(first));
+    assert_eq!(term.shell_prompt_awaiting_execution(), None);
+}
+
+fn parse_prompt_serial(args: &[u8]) -> Option<(PromptShell, u64)> {
+    let (shell, serial) = split_key_value(args)?;
+    let shell = match shell {
+        b"bash" => PromptShell::Bash,
+        b"zsh" => PromptShell::Zsh,
+        _ => return None,
+    };
+    Some((shell, std::str::from_utf8(serial).ok()?.parse().ok()?))
 }
 
 fn local_file_path(uri: &[u8]) -> Option<PathBuf> {
