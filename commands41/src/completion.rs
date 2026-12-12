@@ -14,6 +14,7 @@ use crate::EditorSettings;
 use crate::editing::begin_text_edit;
 use crate::history;
 use crate::shell_words::current_completion_word;
+use crate::shell_words::first_shell_word;
 use crate::shell_words::is_command_completion_word;
 use crate::shell_words::is_path_separator;
 use crate::shell_words::shell_segment_words_before;
@@ -326,17 +327,18 @@ fn command_history_completion_candidates(
     settings: &EditorSettings,
     query: &str,
 ) -> Vec<CompletionCandidate> {
-    let mut candidates = prefix_then_fuzzy_completion_candidates(
+    let entries = history::commands(&editor.history, &settings.history_entries);
+    let candidates = entries
+        .iter()
+        .map(|entry| entry.command.as_str())
+        .filter(|command| settings.allow_multiline_history || !command.contains(['\n', '\t']))
+        .map(CommandWord::authored);
+    prefix_then_fuzzy_completion_candidates(
         query,
-        history::command_candidates(&editor.history, &settings.history_entries)
-            .into_iter()
-            .filter(|command| settings.allow_multiline_history || !command.contains(['\n', '\t']))
-            .map(CommandWord::authored)
-            .collect(),
+        candidates,
+        settings.max_history.min(MAX_COMPLETION_CANDIDATES),
         |_| false,
-    );
-    candidates.truncate(settings.max_history);
-    candidates
+    )
 }
 
 fn command_word_completion_matches(
@@ -345,15 +347,26 @@ fn command_word_completion_matches(
     query: &str,
     explicit_call: bool,
 ) -> Vec<CompletionCandidate> {
+    let entries = history::commands(&editor.history, &settings.history_entries);
+    let mut catalog = editor.completion_catalog.borrow_mut();
+    if !std::sync::Arc::ptr_eq(&catalog.source, &settings.command_words) {
+        catalog.source = settings.command_words.clone();
+        catalog.sorted = settings.command_words.to_vec();
+        catalog
+            .sorted
+            .sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    }
+    let words = command_words(&entries, settings, &catalog.sorted);
     let mut candidates = prefix_then_fuzzy_completion_candidates(
         query,
-        command_completion_candidates(editor, settings),
+        words.iter().copied(),
+        MAX_COMPLETION_CANDIDATES,
         |candidate| {
-            if let Some(path) = settings.command_paths.get(&candidate.text) {
+            if let Some(path) = settings.command_paths.get(candidate.text) {
                 encode_executable_path(path, settings, explicit_call) != query
             } else {
                 candidate.literal_executable
-                    && encode_executable_name(&candidate.text, settings) != query
+                    && encode_executable_name(candidate.text, settings) != query
             }
         },
     );
@@ -366,6 +379,36 @@ fn command_word_completion_matches(
         }
     }
     candidates
+}
+
+fn command_words<'a>(
+    entries: &'a [history::Candidate],
+    settings: &'a EditorSettings,
+    executables: &'a [String],
+) -> Vec<CommandWord<'a>> {
+    let mut seen = std::collections::HashSet::new();
+    entries
+        .iter()
+        .filter_map(|entry| first_shell_word(&entry.command, settings.escape_character))
+        .chain(settings.completion_words.iter().map(String::as_str))
+        .chain(
+            settings
+                .command_completions
+                .iter()
+                .map(|entry| entry.command.as_str()),
+        )
+        .map(CommandWord::authored)
+        .chain(
+            executables
+                .iter()
+                .filter(|name| !name.chars().any(char::is_control))
+                .map(|text| CommandWord {
+                    text,
+                    literal_executable: true,
+                }),
+        )
+        .filter(|word| !word.text.is_empty() && seen.insert(word.text))
+        .collect()
 }
 
 fn encode_executable_path(
@@ -425,33 +468,30 @@ fn prefix_completion_candidates(
         .collect()
 }
 
-fn prefix_then_fuzzy_completion_candidates(
+fn prefix_then_fuzzy_completion_candidates<'a>(
     query: &str,
-    candidates: Vec<CommandWord>,
-    keep_exact: impl Fn(&CommandWord) -> bool,
+    candidates: impl Iterator<Item = CommandWord<'a>> + Clone,
+    limit: usize,
+    keep_exact: impl Fn(CommandWord<'a>) -> bool,
 ) -> Vec<CompletionCandidate> {
     let mut out = candidates
-        .iter()
+        .clone()
         .filter(|candidate| {
-            candidate.text.starts_with(query) && (candidate.text != query || keep_exact(candidate))
+            candidate.text.starts_with(query) && (candidate.text != query || keep_exact(*candidate))
         })
-        .take(MAX_COMPLETION_CANDIDATES)
-        .map(|candidate| {
-            candidate
-                .clone()
-                .into_candidate(CompletionCandidateKind::Prefix)
-        })
+        .take(limit)
+        .map(|candidate| candidate.into_candidate(CompletionCandidateKind::Prefix))
         .collect::<Vec<_>>();
-    let missing = MAX_COMPLETION_CANDIDATES - out.len();
+    let missing = limit - out.len();
     if missing != 0 {
         out.extend(fuzzy_completion_candidates(query, candidates, missing));
     }
     out
 }
 
-fn fuzzy_completion_candidates(
+fn fuzzy_completion_candidates<'a>(
     query: &str,
-    candidates: Vec<CommandWord>,
+    candidates: impl Iterator<Item = CommandWord<'a>>,
     limit: usize,
 ) -> Vec<CompletionCandidate> {
     if query.is_empty() {
@@ -467,14 +507,10 @@ fn fuzzy_completion_candidates(
     let mut matcher = fuzzy_completion_matcher();
     let mut utf32_buf = Vec::new();
     let mut matches = candidates
-        .into_iter()
         .filter(|candidate| candidate.text != query && !candidate.text.starts_with(query))
         .filter_map(|candidate| {
             pattern
-                .score(
-                    Utf32Str::new(candidate.text.as_str(), &mut utf32_buf),
-                    &mut matcher,
-                )
+                .score(Utf32Str::new(candidate.text, &mut utf32_buf), &mut matcher)
                 .map(|score| ScoredCompletionCandidate { candidate, score })
         })
         .collect::<Vec<_>>();
@@ -500,13 +536,13 @@ fn fuzzy_completion_matcher() -> Matcher {
 }
 
 fn fuzzy_completion_match_order(
-    left: &ScoredCompletionCandidate,
-    right: &ScoredCompletionCandidate,
+    left: &ScoredCompletionCandidate<'_>,
+    right: &ScoredCompletionCandidate<'_>,
 ) -> std::cmp::Ordering {
     right
         .score
         .cmp(&left.score)
-        .then_with(|| left.candidate.text.cmp(&right.candidate.text))
+        .then_with(|| left.candidate.text.cmp(right.candidate.text))
 }
 
 fn visible_completion_candidates(matches: CompletionMatches) -> Vec<CompletionCandidate> {
@@ -562,48 +598,6 @@ pub(crate) fn sync_completion_sources(
         };
     }
     discard_paths_for_other_request(editor, settings);
-}
-
-fn command_completion_candidates(
-    editor: &CommandEditor,
-    settings: &EditorSettings,
-) -> Vec<CommandWord> {
-    let mut out = history::command_word_candidates(
-        &editor.history,
-        &settings.history_entries,
-        settings.escape_character,
-    );
-    out.extend(settings.completion_words.iter().cloned());
-    out.extend(
-        settings
-            .command_completions
-            .iter()
-            .map(|entry| entry.command.clone()),
-    );
-    let mut catalog = editor.completion_catalog.borrow_mut();
-    if !std::sync::Arc::ptr_eq(&catalog.source, &settings.command_words) {
-        catalog.source = settings.command_words.clone();
-        catalog.sorted = settings.command_words.to_vec();
-        catalog
-            .sorted
-            .sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-    }
-    let mut seen = std::collections::HashSet::new();
-    out.into_iter()
-        .map(CommandWord::authored)
-        .chain(
-            catalog
-                .sorted
-                .iter()
-                .filter(|name| !name.chars().any(char::is_control))
-                .cloned()
-                .map(|text| CommandWord {
-                    text,
-                    literal_executable: true,
-                }),
-        )
-        .filter(|word| !word.text.is_empty() && seen.insert(word.text.clone()))
-        .collect()
 }
 
 fn structured_completion_candidates(
@@ -678,14 +672,14 @@ impl CompletionCandidate {
     }
 }
 
-#[derive(Debug, Clone)]
-struct CommandWord {
-    text: String,
+#[derive(Debug, Clone, Copy)]
+struct CommandWord<'a> {
+    text: &'a str,
     literal_executable: bool,
 }
 
-impl CommandWord {
-    fn authored(text: String) -> Self {
+impl<'a> CommandWord<'a> {
+    fn authored(text: &'a str) -> Self {
         Self {
             text,
             literal_executable: false,
@@ -697,7 +691,7 @@ impl CommandWord {
         kind: CompletionCandidateKind,
     ) -> CompletionCandidate {
         CompletionCandidate {
-            text: self.text,
+            text: self.text.to_owned(),
             kind,
             literal_executable: self.literal_executable,
         }
@@ -711,8 +705,8 @@ enum CompletionCandidateKind {
 }
 
 #[derive(Debug)]
-struct ScoredCompletionCandidate {
-    candidate: CommandWord,
+struct ScoredCompletionCandidate<'a> {
+    candidate: CommandWord<'a>,
     score: u32,
 }
 
@@ -893,4 +887,45 @@ fn insert_completion_suffix(
     editor.selection = None;
     editor.buffer.insert_str(editor.cursor, suffix);
     editor.cursor += suffix.len();
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::CommandEditor;
+    use crate::EditorInput;
+    use crate::EditorSettings;
+    use crate::HistoryEntry;
+    use crate::apply_input;
+
+    #[test]
+    fn history_completion_respects_recall_limit_and_prefix_priority() {
+        let mut settings = EditorSettings {
+            history_entries: [
+                "xxca a",
+                "ca old",
+                "xxca c",
+                "xxca b",
+                "ca recent",
+                "ca\tblocked",
+                "ca\nblocked",
+                "ca",
+            ]
+            .into_iter()
+            .map(HistoryEntry::external)
+            .collect(),
+            max_history: 3,
+            allow_multiline_history: false,
+            ..Default::default()
+        };
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert("ca".into()), &settings);
+
+        let view = editor.displayed_view(&settings);
+        assert_eq!(view.completion.as_deref(), Some(" recent"));
+        assert_eq!(view.candidates, ["ca recent", "ca old", "xxca a"]);
+
+        settings.max_history = 2;
+        let view = editor.displayed_view(&settings);
+        assert_eq!(view.candidates, ["ca recent", "ca old"]);
+    }
 }

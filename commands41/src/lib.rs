@@ -292,7 +292,7 @@ impl CommandEditor {
                 VimMode::Normal => CommandEditorCursorStyle::Block,
                 VimMode::Insert => CommandEditorCursorStyle::Beam,
             },
-            spans: highlight_shell(&self.buffer),
+            spans: syntax::highlight_shell_with_escape(&self.buffer, settings.escape_character),
             selection: self.selection.filter(|selection| !selection.is_empty()),
             completion,
             candidates,

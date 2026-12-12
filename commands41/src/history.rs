@@ -56,8 +56,8 @@ struct CachedHistory {
 }
 
 #[derive(Debug)]
-struct Candidate {
-    command: String,
+pub(super) struct Candidate {
+    pub(super) command: String,
     shell_only: bool,
 }
 
@@ -149,32 +149,7 @@ pub(super) fn push(
     }
 }
 
-pub(super) fn command_candidates(
-    history: &EditorHistory,
-    external: &[HistoryEntry],
-) -> Vec<String> {
-    commands(history, external)
-        .iter()
-        .map(|entry| entry.command.clone())
-        .collect()
-}
-
-pub(super) fn command_word_candidates(
-    history: &EditorHistory,
-    external: &[HistoryEntry],
-    escape_character: char,
-) -> Vec<String> {
-    let entries = commands(history, external);
-    let mut seen = std::collections::HashSet::new();
-    entries
-        .iter()
-        .filter_map(|entry| crate::shell_words::first_shell_word(&entry.command, escape_character))
-        .filter(|word| seen.insert(*word))
-        .map(str::to_owned)
-        .collect()
-}
-
-fn commands(
+pub(super) fn commands(
     history: &EditorHistory,
     external: &[HistoryEntry],
 ) -> std::sync::Arc<[Candidate]> {
@@ -345,7 +320,10 @@ mod tests {
         push(&mut history, "cargo check", 20);
 
         assert_eq!(
-            command_candidates(&history, &external),
+            commands(&history, &external)
+                .iter()
+                .map(|entry| entry.command.as_str())
+                .collect::<Vec<_>>(),
             ["cargo check", "cargo test"]
         );
     }

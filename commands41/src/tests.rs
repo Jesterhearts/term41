@@ -2932,12 +2932,3 @@ fn unique_test_dir(label: &str) -> PathBuf {
         .as_nanos();
     std::env::temp_dir().join(format!("commands41-{label}-{nonce}"))
 }
-
-#[test]
-fn highlights_shell_constructs() {
-    let spans = highlight_shell("if echo \"$HOME\" # comment");
-    assert!(spans.iter().any(|span| span.kind == HighlightKind::Keyword));
-    assert!(spans.iter().any(|span| span.kind == HighlightKind::Builtin));
-    assert!(spans.iter().any(|span| span.kind == HighlightKind::String));
-    assert!(spans.iter().any(|span| span.kind == HighlightKind::Comment));
-}

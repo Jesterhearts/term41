@@ -18,28 +18,44 @@ pub struct HighlightSpan {
 }
 
 pub fn highlight_shell(text: &str) -> Vec<HighlightSpan> {
+    highlight_shell_with_escape(text, '\\')
+}
+
+pub(crate) fn highlight_shell_with_escape(
+    text: &str,
+    escape_character: char,
+) -> Vec<HighlightSpan> {
     let mut spans = Vec::new();
     let mut command_position = true;
+    let mut word_boundary = true;
     let mut i = 0;
     while i < text.len() {
         let ch = text[i..].chars().next().expect("valid char boundary");
         if ch.is_whitespace() {
-            let start = i;
-            i += ch.len_utf8();
-            while i < text.len() {
-                let next = text[i..].chars().next().expect("valid char boundary");
-                if !next.is_whitespace() {
-                    break;
-                }
-                i += next.len_utf8();
+            let end = text.len() - text[i..].trim_start_matches(char::is_whitespace).len();
+            if text[i..end].contains('\n') {
+                command_position = true;
             }
-            spans.push(span(start, i, HighlightKind::Plain));
+            word_boundary = true;
+            spans.push(span(i, end, HighlightKind::Plain));
+            i = end;
             continue;
         }
 
-        if ch == '#' && starts_shell_comment(text, i) {
-            spans.push(span(i, text.len(), HighlightKind::Comment));
-            break;
+        if ch == '#' && word_boundary {
+            let end = text[i..].find('\n').map_or(text.len(), |offset| i + offset);
+            spans.push(span(i, end, HighlightKind::Comment));
+            i = end;
+            continue;
+        }
+
+        if ch == escape_character && word_boundary && text[i + ch.len_utf8()..].starts_with('\n') {
+            // A line continuation between words neither starts a word nor ends
+            // the command.
+            let end = i + ch.len_utf8() + 1;
+            spans.push(span(i, end, HighlightKind::Plain));
+            i = end;
+            continue;
         }
 
         if is_operator_char(ch) {
@@ -54,12 +70,14 @@ pub fn highlight_shell(text: &str) -> Vec<HighlightSpan> {
             }
             spans.push(span(start, i, HighlightKind::Operator));
             command_position = true;
+            word_boundary = true;
             continue;
         }
 
+        word_boundary = false;
         if ch == '\'' || ch == '"' {
-            let (end, kind) = quoted_span_end(text, i, ch);
-            spans.push(span(i, end, kind));
+            let end = quoted_span_end(text, i, ch, escape_character);
+            spans.push(span(i, end, HighlightKind::String));
             i = end;
             command_position = false;
             continue;
@@ -73,22 +91,8 @@ pub fn highlight_shell(text: &str) -> Vec<HighlightSpan> {
             continue;
         }
 
-        let start = i;
-        i += ch.len_utf8();
-        while i < text.len() {
-            let next = text[i..].chars().next().expect("valid char boundary");
-            if next.is_whitespace()
-                || is_operator_char(next)
-                || next == '\''
-                || next == '"'
-                || next == '$'
-                || (next == '#' && command_position)
-            {
-                break;
-            }
-            i += next.len_utf8();
-        }
-        let word = &text[start..i];
+        let end = unquoted_word_end(text, i, escape_character);
+        let word = &text[i..end];
         let kind = if is_shell_keyword(word) {
             HighlightKind::Keyword
         } else if is_shell_builtin(word) {
@@ -98,7 +102,8 @@ pub fn highlight_shell(text: &str) -> Vec<HighlightSpan> {
         } else {
             HighlightKind::Plain
         };
-        spans.push(span(start, i, kind));
+        spans.push(span(i, end, kind));
+        i = end;
         command_position = false;
     }
     spans
@@ -120,17 +125,34 @@ fn span(
     HighlightSpan { start, end, kind }
 }
 
+fn unquoted_word_end(
+    text: &str,
+    start: usize,
+    escape_character: char,
+) -> usize {
+    let mut chars = text[start..].char_indices();
+    while let Some((offset, ch)) = chars.next() {
+        if ch == escape_character {
+            chars.next();
+        } else if ch.is_whitespace() || is_operator_char(ch) || matches!(ch, '\'' | '"' | '$') {
+            return start + offset;
+        }
+    }
+    text.len()
+}
+
 fn quoted_span_end(
     text: &str,
     start: usize,
     quote: char,
-) -> (usize, HighlightKind) {
+    escape_character: char,
+) -> usize {
     let mut escaped = false;
     let mut i = start + quote.len_utf8();
     while i < text.len() {
         let ch = text[i..].chars().next().expect("valid char boundary");
         i += ch.len_utf8();
-        if quote == '"' && ch == '\\' && !escaped {
+        if quote == '"' && ch == escape_character && !escaped {
             escaped = true;
             continue;
         }
@@ -139,7 +161,7 @@ fn quoted_span_end(
         }
         escaped = false;
     }
-    (i, HighlightKind::String)
+    i
 }
 
 fn variable_span_end(
@@ -166,19 +188,6 @@ fn variable_span_end(
         i += ch.len_utf8();
     }
     i.max(start + 1)
-}
-
-fn starts_shell_comment(
-    text: &str,
-    idx: usize,
-) -> bool {
-    if idx == 0 {
-        return true;
-    }
-    text[..idx]
-        .chars()
-        .next_back()
-        .is_some_and(|ch| ch.is_whitespace() || is_operator_char(ch))
 }
 
 fn is_shell_keyword(word: &str) -> bool {
@@ -231,4 +240,96 @@ fn is_shell_builtin(word: &str) -> bool {
             | "unalias"
             | "unset"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HighlightKind::*;
+    use super::highlight_shell;
+    use super::highlight_shell_with_escape;
+    use super::span;
+
+    #[test]
+    fn highlights_shell_constructs() {
+        assert_eq!(
+            highlight_shell("if echo \"$HOME\" # comment"),
+            [
+                span(0, 2, Keyword),
+                span(2, 3, Plain),
+                span(3, 7, Builtin),
+                span(7, 8, Plain),
+                span(8, 15, String),
+                span(15, 16, Plain),
+                span(16, 25, Comment),
+            ]
+        );
+    }
+
+    #[test]
+    fn bare_newline_starts_a_command_after_indentation() {
+        assert_eq!(
+            highlight_shell("printf x\n\tcargo y"),
+            [
+                span(0, 6, Command),
+                span(6, 7, Plain),
+                span(7, 8, Plain),
+                span(8, 10, Plain),
+                span(10, 15, Command),
+                span(15, 16, Plain),
+                span(16, 17, Plain),
+            ]
+        );
+    }
+
+    #[test]
+    fn quoted_newlines_stay_in_string_spans() {
+        assert_eq!(
+            highlight_shell("printf 'a\n#b' \"c\\\nd\" cargo"),
+            [
+                span(0, 6, Command),
+                span(6, 7, Plain),
+                span(7, 13, String),
+                span(13, 14, Plain),
+                span(14, 20, String),
+                span(20, 21, Plain),
+                span(21, 26, Plain),
+            ]
+        );
+    }
+
+    #[test]
+    fn escaped_newlines_preserve_command_and_word_boundaries() {
+        let expected = [
+            span(0, 6, Command),
+            span(6, 7, Plain),
+            span(7, 9, Plain),
+            span(9, 10, Plain),
+            span(10, 15, Plain),
+            span(15, 16, Plain),
+            span(16, 22, Plain),
+            span(22, 23, Plain),
+            span(23, 27, Command),
+        ];
+        assert_eq!(highlight_shell("printf \\\n cargo a\\\n#é\nnext"), expected);
+        assert_eq!(
+            highlight_shell_with_escape("printf `\n cargo a`\n#é\nnext", '`'),
+            expected
+        );
+    }
+
+    #[test]
+    fn comments_start_at_word_boundaries_and_end_before_newline() {
+        assert_eq!(
+            highlight_shell("git#tag # a\\\n\tcargo # end"),
+            [
+                span(0, 7, Command),
+                span(7, 8, Plain),
+                span(8, 12, Comment),
+                span(12, 14, Plain),
+                span(14, 19, Command),
+                span(19, 20, Plain),
+                span(20, 25, Comment),
+            ]
+        );
+    }
 }
