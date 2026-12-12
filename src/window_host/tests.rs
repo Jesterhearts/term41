@@ -225,10 +225,11 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
     .unwrap();
     let entries = history41::all_commands(&store).unwrap();
     assert_eq!(entries.len(), 1);
+    let view = history_deletion_view(entries);
     let stale = host.modals.invalidate_history_lookup();
     host.modals.history_deletion_opening = true;
     open_command_palette(&mut host);
-    host.handle_message(WindowMessage::AllHistoryLoaded(stale, Ok(entries.clone())))
+    host.handle_message(WindowMessage::AllHistoryLoaded(stale, Ok(view.clone())))
         .unwrap();
     {
         let state = host.render.input_state.lock();
@@ -240,7 +241,7 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
     close_command_palette(&host.input, &mut host.render, &host.startup, None);
     let current = host.modals.invalidate_history_lookup();
     host.modals.history_deletion_opening = true;
-    host.handle_message(WindowMessage::AllHistoryLoaded(current, Ok(entries)))
+    host.handle_message(WindowMessage::AllHistoryLoaded(current, Ok(view)))
         .unwrap();
     assert!(
         host.render

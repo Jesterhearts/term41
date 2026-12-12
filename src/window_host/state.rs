@@ -96,7 +96,7 @@ pub(crate) enum WindowMessage {
         limit: usize,
         entries: Option<Vec<HistoryEntry>>,
     },
-    AllHistoryLoaded(u64, Result<Vec<history41::StoredHistoryEntry>, String>),
+    AllHistoryLoaded(u64, Result<super::HistoryDeletionView, String>),
     HistoryMutationFinished(Result<String, String>),
     CommandCatalogLoaded(CommandCatalog),
     CommandEditorConfigChanged,
