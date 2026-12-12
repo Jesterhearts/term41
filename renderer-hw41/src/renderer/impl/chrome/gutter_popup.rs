@@ -35,46 +35,21 @@ pub(in crate::renderer::r#impl) fn render_gutter_popup(
     push_card(layout.bounds(), style, bg_vertices, bg_indices);
 
     let text_x = layout.text_x();
-    let max_chars = layout.max_label_chars();
-
-    // Duration header.
-    if let Some(ref dur) = popup.duration_text {
-        let label: String = dur.chars().take(max_chars).collect();
-        let dim_fg = pack_color(&style.muted, 255);
-        super::shape_popup_line(
-            renderer,
-            font_system,
-            &label,
-            text_x,
-            layout.bounds().1,
-            baseline,
-            cell_w,
-            cell_h,
-            dim_fg,
-            fg,
-        );
-    }
-
-    // Menu items.
-    let normal_fg = pack_color(&style.text, 255);
-
-    for (i, (item, bounds)) in layout.item_rows().enumerate() {
-        // Hover highlight.
-        if popup.hovered_item == Some(i) {
-            push_card_item(bounds, style, style.highlight, bg_vertices, bg_indices);
+    for row in layout.paint_rows(style) {
+        if row.highlighted {
+            push_card_item(row.bounds, style, style.highlight, bg_vertices, bg_indices);
         }
 
-        let label: String = item.label.chars().take(max_chars).collect();
         super::shape_popup_line(
             renderer,
             font_system,
-            &label,
+            row.label,
             text_x,
-            bounds.1,
+            row.bounds.1,
             baseline,
             cell_w,
             cell_h,
-            normal_fg,
+            pack_color(&row.text_color, 255),
             fg,
         );
     }

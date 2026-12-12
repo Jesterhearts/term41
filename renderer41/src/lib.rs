@@ -23,6 +23,7 @@ pub use gutter_popup::GutterMenuAction;
 pub use gutter_popup::GutterMenuItem;
 pub use gutter_popup::GutterPopup;
 pub use gutter_popup::GutterPopupLayout;
+pub use gutter_popup::GutterPopupPaintRow;
 pub use gutter_popup::POPUP_WIDTH_CELLS;
 pub use layout::compute_gutter_width;
 pub use layout::fitted_cell_pitch;

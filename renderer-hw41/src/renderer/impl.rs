@@ -78,9 +78,6 @@ use geometry::RenderGeometry;
 use geometry::RowGeometry;
 use geometry::dirty_rect_clear_geometry;
 use geometry::push_fg_quad;
-use gutter::append_gutter_marker;
-#[cfg(test)]
-use gutter::gutter_marker_color;
 use images::ImageGeometry;
 use images::ImageQuad;
 use images::clip_image_quad;

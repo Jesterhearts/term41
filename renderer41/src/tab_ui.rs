@@ -56,10 +56,7 @@ const TAB_MENU_MARGIN_CELLS: f32 = 0.5;
 impl TabMenuItem {
     pub fn display_label(&self) -> &'static str {
         let max_chars = (TAB_MENU_WIDTH_CELLS - 2.0 * TAB_MENU_MARGIN_CELLS) as usize;
-        match self.label.char_indices().nth(max_chars) {
-            Some((end, _)) => &self.label[..end],
-            None => self.label,
-        }
+        crate::text::char_prefix(self.label, max_chars)
     }
 }
 

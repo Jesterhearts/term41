@@ -16,6 +16,16 @@ use crate::paint::bold_glyph_enabled;
 use crate::paint::resolve_painted_cell;
 use crate::paint::row_paintable_cols;
 
+pub(crate) fn char_prefix(
+    text: &str,
+    max_chars: usize,
+) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => &text[..end],
+        None => text,
+    }
+}
+
 /// `t = 0` returns `a`, `t = 1` returns `b`. Kept byte-space on purpose -
 /// the renderer already treats the existing cell fg/bg as sRGB8 throughout,
 /// so a gamma-correct blend would be inconsistent with the rest of the

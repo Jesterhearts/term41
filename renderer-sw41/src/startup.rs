@@ -811,35 +811,17 @@ fn paint_gutter_popup(
     paint_card_spans(buffer, width, height, card_paint(layout.bounds(), &style));
 
     let text_x = layout.text_x();
-    let max_chars = layout.max_label_chars();
-    if let Some(duration) = popup.duration_text.as_ref() {
-        let label: String = duration.chars().take(max_chars).collect();
-        let row = label_row(&label, style.muted, style.surface);
-        paint_shaped_label(
-            font_system,
-            glyph_cache,
-            snap,
-            buffer,
-            width,
-            height,
-            &row,
-            text_x,
-            layout.bounds().1,
-        );
-    }
-
-    for (idx, (item, bounds)) in layout.item_rows().enumerate() {
-        if popup.hovered_item == Some(idx) {
+    for row in layout.paint_rows(&style) {
+        if row.highlighted {
             paint_card_spans(
                 buffer,
                 width,
                 height,
-                card_item_paint(bounds, &style, style.highlight),
+                card_item_paint(row.bounds, &style, style.highlight),
             );
         }
 
-        let label: String = item.label.chars().take(max_chars).collect();
-        let row = label_row(&label, style.text, style.surface);
+        let label = label_row(row.label, row.text_color, style.surface);
         paint_shaped_label(
             font_system,
             glyph_cache,
@@ -847,9 +829,9 @@ fn paint_gutter_popup(
             buffer,
             width,
             height,
-            &row,
+            &label,
             text_x,
-            bounds.1,
+            row.bounds.1,
         );
     }
 }

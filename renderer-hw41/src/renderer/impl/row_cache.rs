@@ -25,11 +25,11 @@ use super::FrameLayout;
 use super::RenderGeometry;
 use super::Renderer;
 use super::RowGeometry;
-use super::append_gutter_marker;
 use super::collect_row_glyphs;
 use super::drcs_geometry_class;
 use super::geometry::LayerRect;
 use super::geometry::append_cached_row_geometry;
+use super::gutter::append_gutter_marker;
 use super::gutter_fill_bg_for_col0;
 use super::pack_color;
 use super::push_fg_quad;
@@ -212,7 +212,7 @@ pub(super) fn render_terminal_rows(
         next_text_blink_deadline(frame_time, elapsed, visible_blink_attrs);
 }
 
-pub(super) fn push_terminal_dirty_rect(
+fn push_terminal_dirty_rect(
     geometry: &mut RenderGeometry,
     snap: &TermSnapshot,
     row: u32,
@@ -353,7 +353,7 @@ fn row_cursor_key(
     }
 }
 
-pub(super) fn row_suspended_by_terminal_area(
+fn row_suspended_by_terminal_area(
     snap_row: &RowSnapshot,
     snap: &TermSnapshot,
     suspend_terminal_area: bool,
@@ -494,7 +494,7 @@ fn append_row_geometry(
     cutouts
 }
 
-pub(super) fn append_block_separator_row(
+fn append_block_separator_row(
     snap: &TermSnapshot,
     y: f32,
     layout: &FrameLayout,
@@ -531,7 +531,7 @@ pub(super) fn cell_background_cutout(
     })
 }
 
-pub(super) fn append_bar_cursor(
+fn append_bar_cursor(
     snap: &TermSnapshot,
     row: &RowSnapshot,
     cursor: CursorRenderState,
@@ -663,5 +663,184 @@ fn append_row_glyphs(
             fg_color,
             slot.is_color,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use palette::Srgb;
+    use renderer41::row_cache::blank_row;
+    use renderer41::text::GlyphLayout;
+    use renderer41::text::glyph_y;
+    use terminal41::LineAttr;
+
+    use super::super::tests::snapshot;
+    use super::*;
+
+    #[test]
+    fn block_separator_leaves_the_surface_base_visible() {
+        let mut snap = snapshot(4, 1);
+        snap.palette.bg = Srgb::new(32, 64, 96);
+        snap.palette.fg = Srgb::new(255, 255, 255);
+        let layout = FrameLayout {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            baseline: 15.0,
+            gutter_px: 10.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
+        };
+
+        for (reverse, has_image, expected) in [
+            (false, false, [255, 255, 255, 72]),
+            (true, false, [32, 64, 96, 72]),
+            (true, true, [255, 255, 255, 72]),
+        ] {
+            snap.screen_reverse = reverse;
+            let mut geometry = RowGeometry::default();
+            append_block_separator_row(&snap, 0.0, &layout, has_image, &mut geometry);
+            assert!(geometry.bg.vertices.is_empty());
+            assert_eq!(geometry.decorations.vertices.len(), 4);
+            assert!(
+                geometry
+                    .decorations
+                    .vertices
+                    .iter()
+                    .all(|vertex| vertex.color.to_be_bytes() == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn block_cursor_at_col0_does_not_fill_gutter_with_cursor_color() {
+        let mut snap = snapshot(4, 5);
+        snap.palette.cursor = Some(Srgb::new(255, 0, 0));
+        Arc::make_mut(&mut snap.rows[0]).bg[0] = Srgb::new(0, 32, 64);
+
+        let fill = gutter_fill_bg_for_col0(&snap, &snap.rows[0], 0, Some((0, 0)), false);
+
+        assert_eq!(fill, Some(Srgb::new(0, 32, 64)));
+    }
+
+    #[test]
+    fn block_cursor_at_col0_leaves_default_background_image_gutter_unfilled() {
+        let snap = snapshot(4, 5);
+
+        let fill = gutter_fill_bg_for_col0(&snap, &snap.rows[0], 0, Some((0, 0)), true);
+
+        assert_eq!(fill, None);
+    }
+
+    #[test]
+    fn reverse_video_cursor_bars_emit_contrasting_geometry_only_when_visible() {
+        let mut snap = snapshot(1, 1);
+        snap.palette.cursor = None;
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        row.attrs[0] = CellAttrs::REVERSE;
+        row.fg[0] = Srgb::new(255, 0, 0);
+        row.bg[0] = Srgb::new(0, 0, 255);
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 0.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
+        };
+        let mut geometry = RowGeometry::default().cursor;
+        let row = &snap.rows[0];
+        append_bar_cursor(
+            &snap,
+            row,
+            CursorRenderState::Hidden,
+            &layout,
+            &mut geometry,
+        );
+        assert!(geometry.vertices.is_empty());
+        for shape in [CursorShape::Beam, CursorShape::Underline] {
+            append_bar_cursor(
+                &snap,
+                row,
+                CursorRenderState::Visible {
+                    row: 0,
+                    col: 0,
+                    shape,
+                },
+                &layout,
+                &mut geometry,
+            );
+        }
+        assert_eq!(geometry.vertices.len(), 8);
+        assert!(
+            geometry
+                .vertices
+                .iter()
+                .all(|vertex| vertex.color == pack_color(&row.bg[0], 255))
+        );
+    }
+
+    #[test]
+    fn status_dirty_rect_uses_status_row_position() {
+        let mut snap = snapshot(80, 24);
+        snap.status_line_row = Some(24);
+        let layout = FrameLayout {
+            cell_w: 10.0,
+            cell_h: 20.0,
+            baseline: 14.0,
+            gutter_px: 0.0,
+            tab_bar_h: 20.0,
+            block_y_offset: 80.0,
+            sticky_prompt_at_top: false,
+        };
+        let mut geometry = RenderGeometry::default();
+
+        push_terminal_dirty_rect(&mut geometry, &snap, 24, &layout, 800, 1000);
+
+        assert_eq!(geometry.terminal_dirty_rects.len(), 1);
+        assert_eq!(geometry.terminal_dirty_rects[0].y, 500.0);
+        assert_eq!(geometry.terminal_dirty_rects[0].h, 20.0);
+    }
+
+    #[test]
+    fn overhanging_glyph_stays_inside_the_row_clear_rect() {
+        let snap = snapshot(80, 24);
+        let layout = FrameLayout {
+            cell_w: 10.0,
+            cell_h: 20.25,
+            baseline: 14.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
+        };
+        let mut geometry = RenderGeometry::default();
+        let row_top = snapshot_row_y(1, &snap, &layout);
+        push_terminal_dirty_rect(&mut geometry, &snap, 1, &layout, 800, 1000);
+        let clear = &geometry.terminal_dirty_rects[0];
+
+        let (draw_y, atlas_y) = glyph_y(
+            row_top,
+            layout.cell_h,
+            GlyphLayout::line(LineAttr::Normal),
+            -3.0,
+            64.0..90.0,
+        )
+        .expect("visible glyph");
+
+        assert_eq!(draw_y, clear.y..clear.y + clear.h);
+        assert_eq!(atlas_y, 67.25..87.5);
+    }
+
+    #[test]
+    fn suspended_terminal_area_keeps_status_row_paintable() {
+        let mut snap = snapshot(80, 24);
+        snap.status_line_row = Some(24);
+        let status_row = blank_row(24, 80, &snap.palette);
+
+        assert!(row_suspended_by_terminal_area(&snap.rows[0], &snap, true));
+        assert!(!row_suspended_by_terminal_area(&status_row, &snap, true));
+        assert!(!row_suspended_by_terminal_area(&snap.rows[0], &snap, false));
     }
 }

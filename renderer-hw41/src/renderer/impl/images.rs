@@ -71,3 +71,86 @@ pub(super) fn image_vertex_z(
 ) -> f32 {
     (draw_index + 1) as f32 / (draw_count + 1).max(2) as f32
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_quad_clip_trims_position_and_uvs_to_terminal_content() {
+        let vertices = clip_image_quad(
+            ImageQuad {
+                left: 10.0,
+                top: -20.0,
+                right: 110.0,
+                bottom: 80.0,
+                u0: 0.0,
+                v0: 0.0,
+                u1: 1.0,
+                v1: 1.0,
+                z: 0.25,
+            },
+            ClipRect {
+                left: 20.0,
+                top: 10.0,
+                right: 90.0,
+                bottom: 70.0,
+            },
+        )
+        .expect("quad overlaps clip rect");
+
+        assert_eq!(vertices[0].pos, [20.0, 10.0]);
+        assert_eq!(vertices[1].pos, [90.0, 10.0]);
+        assert_eq!(vertices[2].pos, [20.0, 70.0]);
+        assert_eq!(vertices[3].pos, [90.0, 70.0]);
+        assert_close(vertices[0].uv, [0.1, 0.3]);
+        assert_close(vertices[3].uv, [0.8, 0.9]);
+        assert_eq!(vertices[0].z, 0.25);
+        assert_eq!(vertices[3].z, 0.25);
+    }
+
+    #[test]
+    fn image_quad_clip_drops_chrome_only_quad() {
+        let vertices = clip_image_quad(
+            ImageQuad {
+                left: 10.0,
+                top: 0.0,
+                right: 110.0,
+                bottom: 9.0,
+                u0: 0.0,
+                v0: 0.0,
+                u1: 1.0,
+                v1: 1.0,
+                z: 0.0,
+            },
+            ClipRect {
+                left: 0.0,
+                top: 10.0,
+                right: 120.0,
+                bottom: 100.0,
+            },
+        );
+
+        assert!(vertices.is_none());
+    }
+
+    #[test]
+    fn image_vertex_z_is_ordered_and_inside_depth_range() {
+        let first = image_vertex_z(0, 3);
+        let second = image_vertex_z(1, 3);
+        let third = image_vertex_z(2, 3);
+
+        assert!(first > 0.0);
+        assert!(first < second);
+        assert!(second < third);
+        assert!(third < 1.0);
+    }
+
+    fn assert_close(
+        actual: [f32; 2],
+        expected: [f32; 2],
+    ) {
+        assert!((actual[0] - expected[0]).abs() < f32::EPSILON * 8.0);
+        assert!((actual[1] - expected[1]).abs() < f32::EPSILON * 8.0);
+    }
+}

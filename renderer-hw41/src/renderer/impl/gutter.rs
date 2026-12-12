@@ -51,7 +51,36 @@ pub(super) fn append_gutter_marker(
     );
 }
 
-pub(super) fn gutter_marker_color(exit_status: Option<i32>) -> u32 {
+fn gutter_marker_color(exit_status: Option<i32>) -> u32 {
     let rgb = gutter_marker_rgb(exit_status);
     u32::from_be_bytes([rgb[0], rgb[1], rgb[2], 255])
+}
+
+#[cfg(test)]
+mod tests {
+    use config41::ColorPalette;
+    use renderer41::row_cache::blank_row;
+
+    use super::*;
+
+    #[test]
+    fn gutter_marker_geometry_is_row_local() {
+        let mut row = blank_row(0, 4, &ColorPalette::default());
+        let mut geometry = RowGeometry::default();
+        append_gutter_marker(&row, 12.0, 20.0, 5.0, &mut geometry);
+        assert!(geometry.bg.indices.is_empty());
+
+        row.screen_row = 2;
+        row.prompt_start = true;
+        row.exit_status = Some(0);
+        append_gutter_marker(&row, 12.0, 20.0, 5.0, &mut geometry);
+
+        assert_eq!(geometry.bg.vertices.len(), 4);
+        assert_eq!(geometry.bg.indices.len(), 6);
+        assert!((geometry.bg.vertices[0].pos[0] - 2.4).abs() < 0.0001);
+        assert!((geometry.bg.vertices[0].pos[1] - 6.0).abs() < 0.0001);
+        assert!((geometry.bg.vertices[3].pos[0] - 9.6).abs() < 0.0001);
+        assert!((geometry.bg.vertices[3].pos[1] - 24.0).abs() < 0.0001);
+        assert_eq!(geometry.bg.vertices[0].color, gutter_marker_color(Some(0)));
+    }
 }
