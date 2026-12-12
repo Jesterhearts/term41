@@ -661,6 +661,8 @@ struct AppHost {
     windows: HashMap<WindowId, WindowHost>,
     running_renderers: HashSet<WindowAddress>,
     pending_moves: HashMap<TabId, PendingMove>,
+    #[cfg(target_os = "linux")]
+    move_focus_checks: HashMap<WindowAddress, (WindowAddress, Instant)>,
     drag_preview_fonts: Option<FontSystem>,
     desktop_tab_drag: Option<tab_preview::DesktopTabDrag>,
     drop_slot_window: Option<WindowAddress>,
@@ -757,6 +759,8 @@ impl AppHost {
             windows: HashMap::new(),
             running_renderers: HashSet::new(),
             pending_moves: HashMap::new(),
+            #[cfg(target_os = "linux")]
+            move_focus_checks: HashMap::new(),
             drag_preview_fonts: None,
             desktop_tab_drag: None,
             drop_slot_window: None,
@@ -2182,7 +2186,11 @@ impl ApplicationHandler<AppEvent> for AppHost {
             event_loop.exit();
             return;
         }
+        #[cfg(target_os = "linux")]
+        let focus_deadline = self.check_move_focus(Instant::now());
         let deadline = self.windows.values_mut().filter_map(WindowHost::tick).min();
+        #[cfg(target_os = "linux")]
+        let deadline = deadline.into_iter().chain(focus_deadline).min();
         let deadline = deadline
             .into_iter()
             .chain(self.show_pending_toast())

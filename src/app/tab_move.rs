@@ -356,27 +356,11 @@ impl AppHost {
         let host = self.windows.get_mut(&target.id).unwrap();
         host.finish_attached_tab(id, activated_at);
         unpark_thread_if_started(&host.render.thread_handle);
-        #[cfg(target_os = "linux")]
-        let mut needs_focus = false;
         if source != target
             && let Some(window) = &host.window
         {
             window.request_redraw();
             window.focus_window();
-            #[cfg(target_os = "linux")]
-            {
-                use winit::raw_window_handle::HasWindowHandle;
-                use winit::raw_window_handle::RawWindowHandle;
-                needs_focus = !window.has_focus()
-                    && window
-                        .window_handle()
-                        .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)));
-                if needs_focus {
-                    let _ = host.handle_message(WindowMessage::ShowToast(
-                        "Tab moved here. Focus this window to type in it.".into(),
-                    ));
-                }
-            }
         }
         if source != target && !host.startup.launch_presented {
             pending.waiting_for_presentation = true;
@@ -384,17 +368,78 @@ impl AppHost {
         } else {
             drop(pending);
             unpark_thread_if_started(&host.render.thread_handle);
-            self.send_transfer(source, TabTransfer::FinishDetach);
+            self.complete_tab_move(source, target);
         }
+    }
+
+    fn complete_tab_move(
+        &mut self,
+        source: WindowAddress,
+        target: WindowAddress,
+    ) {
+        #[cfg(not(target_os = "linux"))]
+        let _ = target;
+        self.send_transfer(source, TabTransfer::FinishDetach);
         #[cfg(target_os = "linux")]
-        if needs_focus
-            && let Some(source_host) = self.windows.get_mut(&source.id)
-            && source_host.render.event_proxy.address == source
-        {
-            let _ = source_host.handle_message(WindowMessage::ShowToast(
-                "Tab moved. Focus the destination window to type in it.".into(),
-            ));
+        if source != target {
+            use winit::raw_window_handle::HasWindowHandle;
+            use winit::raw_window_handle::RawWindowHandle;
+
+            if let Some(host) = self.live_window(target)
+                && let Some(window) = &host.window
+                && !host.input.window_focused
+                && !window.has_focus()
+                && window
+                    .window_handle()
+                    .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
+            {
+                self.move_focus_checks.insert(
+                    target,
+                    (
+                        source,
+                        Instant::now() + std::time::Duration::from_millis(200),
+                    ),
+                );
+            }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn check_move_focus(
+        &mut self,
+        now: Instant,
+    ) -> Option<Instant> {
+        let windows = &mut self.windows;
+        self.move_focus_checks
+            .retain(|&target, &mut (source, deadline)| {
+                let Some(host) = windows.get_mut(&target.id) else {
+                    return false;
+                };
+                if host.render.event_proxy.address != target
+                    || host.input.window_focused
+                    || host
+                        .window
+                        .as_ref()
+                        .is_some_and(|window| window.has_focus())
+                {
+                    return false;
+                }
+                if now < deadline {
+                    return true;
+                }
+                let _ = host.handle_message(WindowMessage::ShowToast(
+                    "Tab moved here. Focus this window to type in it.".into(),
+                ));
+                if let Some(source_host) = windows.get_mut(&source.id)
+                    && source_host.render.event_proxy.address == source
+                {
+                    let _ = source_host.handle_message(WindowMessage::ShowToast(
+                        "Tab moved. Focus the destination window to type in it.".into(),
+                    ));
+                }
+                false
+            });
+        self.move_focus_checks.values().map(|entry| entry.1).min()
     }
 
     pub(super) fn finish_presented_moves(
@@ -413,7 +458,7 @@ impl AppHost {
             let pending = self.pending_moves.remove(&id).unwrap();
             let source = pending.source;
             drop(pending);
-            self.send_transfer(source, TabTransfer::FinishDetach);
+            self.complete_tab_move(source, target);
         }
         if let Some(host) = self.live_window(target) {
             unpark_thread_if_started(&host.render.thread_handle);
@@ -500,6 +545,41 @@ mod tests {
                 _ => None,
             })
             .expect("attached tab acknowledgment")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn move_focus_toasts_only_appear_if_the_destination_stays_unfocused() {
+        for focused in [true, false] {
+            let (sender, _) = mpsc::channel();
+            let now = Instant::now();
+            let mut app = AppHost::new(WindowEventSender::Headless(sender), None, None, now);
+            let (source, _) = headless_host();
+            let (mut target, _) = headless_host();
+            let source_address = source.render.event_proxy.address;
+            target.render.event_proxy.address.id = WindowId::from(42);
+            let target_address = target.render.event_proxy.address;
+            app.windows.insert(source_address.id, source);
+            app.windows.insert(target_address.id, target);
+            let deadline = now + Duration::from_millis(200);
+            app.move_focus_checks
+                .insert(target_address, (source_address, deadline));
+            assert_eq!(app.check_move_focus(now), Some(deadline));
+            assert!(
+                app.windows
+                    .values()
+                    .all(|host| host.modals.toast_deadline.is_none())
+            );
+            app.windows
+                .get_mut(&target_address.id)
+                .unwrap()
+                .input
+                .window_focused = focused;
+            assert_eq!(app.check_move_focus(deadline), None);
+            for host in app.windows.values() {
+                assert_eq!(host.modals.toast_deadline.is_some(), !focused);
+            }
+        }
     }
 
     #[test]
