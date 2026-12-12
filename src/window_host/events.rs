@@ -18,9 +18,7 @@ use winit::event::MouseScrollDelta;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::Key;
-use winit::keyboard::ModifiersState;
 use winit::keyboard::PhysicalKey;
-use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 #[cfg(target_os = "linux")]
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::Window;
@@ -926,22 +924,7 @@ impl WindowHost {
                     super::finish_tab_drag(self);
                     return;
                 }
-                let key_without_modifiers = event.key_without_modifiers();
-                let modified_text = event.text_with_all_modifiers();
-                let text = if self.keyboard.modifiers.intersects(
-                    ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER,
-                ) {
-                    modified_text
-                } else {
-                    event.text.as_deref().or(modified_text)
-                }
-                .map(smol_str::SmolStr::new);
-                match &event.logical_key {
-                    Key::Character(_) | Key::Named(_) | Key::Unidentified(_) => {
-                        handle_key_event(self, event, key_without_modifiers, text)
-                    }
-                    _ => return,
-                }
+                handle_key_event(self, event);
                 return;
             }
 

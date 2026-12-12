@@ -1841,16 +1841,15 @@ pub(crate) fn handle_key_event(
     event: KeyEvent,
 ) {
     let key_without_modifiers = event.key_without_modifiers();
-    let modified_text = event.text_with_all_modifiers().map(smol_str::SmolStr::new);
     handle_platform_key_press(
         host,
-        event.logical_key,
+        event.logical_key.clone(),
         event.location,
         event.physical_key,
         event.repeat,
         key_without_modifiers,
-        event.text,
-        modified_text,
+        event.text.as_deref(),
+        event.text_with_all_modifiers(),
     );
 }
 
@@ -1861,10 +1860,13 @@ fn handle_platform_key_press(
     physical: PhysicalKey,
     repeat: bool,
     key_without_modifiers: Key,
-    text: Option<smol_str::SmolStr>,
-    modified_text: Option<smol_str::SmolStr>,
+    text: Option<&str>,
+    modified_text: Option<&str>,
 ) {
-    if !matches!(key, Key::Character(_) | Key::Named(_) | Key::Unidentified(_)) {
+    if !matches!(
+        key,
+        Key::Character(_) | Key::Named(_) | Key::Unidentified(_)
+    ) {
         return;
     }
     if cfg!(target_os = "linux")
@@ -1882,8 +1884,17 @@ fn handle_platform_key_press(
         modified_text
     } else {
         text.or(modified_text)
-    };
-    handle_key_press(host, key, location, physical, repeat, key_without_modifiers, text);
+    }
+    .map(smol_str::SmolStr::new);
+    handle_key_press(
+        host,
+        key,
+        location,
+        physical,
+        repeat,
+        key_without_modifiers,
+        text,
+    );
 }
 
 fn lookup_binding(
@@ -4855,6 +4866,107 @@ mod tests {
         assert_eq!(encode(Some("´"), M::ALT), b"\x1b ");
         assert_eq!(encode(Some("\0"), M::CONTROL), b"\0");
         assert_eq!(encode(Some("´"), M::CONTROL | M::ALT), b"\x1b\0");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn intermediate_compose_space_is_not_forwarded_as_a_key_or_text() {
+        use ModifiersState as M;
+
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        for (mode, expected) in [
+            (b"".as_slice(), "\u{a0}  \0\x1b |".as_bytes()),
+            (b"\x1b[>1u", "\u{a0}  \x1b[32;5u\x1b[32;3u|".as_bytes()),
+            (
+                b"\x1b[>31u",
+                b"\x1b[32;1:1;160u\x1b[32;1:3u\x1b[32;1:1;32u\x1b[32;1:3u\x1b[32;2:1;32u\x1b[32;2:3u\x1b[32;5:1u\x1b[32;5:3u\x1b[32;3:1;32u\x1b[32;3:3u|",
+            ),
+        ] {
+            let (mut host, _) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new_80x24();
+            term.process(mode);
+            let (endpoint, _pty, mut reader) =
+                test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+            let timeout = Duration::from_secs(5);
+            assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            let key = Key::Named(NamedKey::Space);
+            let physical = PhysicalKey::Code(KeyCode::Space);
+            let press = |host: &mut WindowHost, repeat, text: Option<&str>, modified: Option<&str>| {
+                handle_platform_key_press(
+                    host,
+                    key.clone(),
+                    KeyLocation::Standard,
+                    physical,
+                    repeat,
+                    key.clone(),
+                    text,
+                    modified,
+                );
+            };
+            press(&mut host, false, None, None);
+            press(&mut host, true, Some(" "), Some(" "));
+            handle_key_release(&mut host, physical);
+            for (modifiers, text, modified) in [
+                (M::empty(), "\u{a0}", "\u{a0}"),
+                (M::empty(), " ", " "),
+                (M::SHIFT, " ", " "),
+                (M::CONTROL, " ", "\0"),
+                (M::ALT, " ", " "),
+            ] {
+                handle_modifiers_changed(&mut host, modifiers);
+                press(&mut host, false, Some(text), Some(modified));
+                handle_key_release(&mut host, physical);
+            }
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .writer
+                .write(b"|")
+                .unwrap();
+            assert_eq!(read_pty_until(&mut reader, b"|", timeout), expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn intermediate_compose_space_does_not_enter_local_text_fields() {
+        use super::super::tests::headless_host;
+
+        let (mut host, _) = headless_host();
+        host.input.active_tab = Some(TabId(1));
+        host.render.input_state.lock().command_palette = Some(super::super::command_palette_view());
+        let key = Key::Named(NamedKey::Space);
+        let physical = PhysicalKey::Code(KeyCode::Space);
+        for text in [None, Some("\u{a0}")] {
+            handle_platform_key_press(
+                &mut host,
+                key.clone(),
+                KeyLocation::Standard,
+                physical,
+                false,
+                key.clone(),
+                text,
+                text,
+            );
+            handle_key_release(&mut host, physical);
+            assert_eq!(
+                host.render
+                    .input_state
+                    .lock()
+                    .command_palette
+                    .as_ref()
+                    .unwrap()
+                    .query,
+                text.unwrap_or("")
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]
