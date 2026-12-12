@@ -531,7 +531,8 @@ pub(super) fn build_render_geometry(
         renderer.surface_config.height as f32,
     );
     let card_style = CardStyle::new(&snap.palette, chrome_layout.cell_h);
-    if let Some(tooltip) = &tab_tooltip {
+    let menu_open = controls.tab_menu.is_some() || gutter_popup.is_some();
+    if !menu_open && let Some(tooltip) = &tab_tooltip {
         render_tab_tooltip(
             renderer,
             font_system,
@@ -544,20 +545,20 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    if !suspend_terminal_area
-        && !snap.search_active
-        && command_editor
-            .is_none_or(|editor| editor.completion.is_none() && editor.candidates.is_empty())
-        && let Some(pointer) = controls.image_hover_pointer
-        && let Some(tooltip) = renderer41::overlay::image_tooltip(
-            visible_images,
-            pointer,
-            layout,
-            &card_style,
-            surface_size,
-            layout.terminal_image_clip(snap, surface_size.0, surface_size.1),
-        )
-    {
+    if let Some(pointer) = renderer41::overlay::image_tooltip_pointer(
+        controls.image_hover_pointer,
+        menu_open,
+        suspend_terminal_area,
+        snap.search_active,
+        command_editor,
+    ) && let Some(tooltip) = renderer41::overlay::image_tooltip(
+        visible_images,
+        pointer,
+        layout,
+        &card_style,
+        surface_size,
+        layout.terminal_image_clip(snap, surface_size.0, surface_size.1),
+    ) {
         render_overlay(
             renderer,
             font_system,

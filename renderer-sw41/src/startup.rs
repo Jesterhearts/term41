@@ -715,10 +715,8 @@ impl StartupPresenter {
                 height,
             );
         }
-        if tab_context_menu.is_none()
-            && gutter_popup.is_none()
-            && let Some(tooltip) = tab_tooltip.as_ref()
-        {
+        let menu_open = tab_context_menu.is_some() || gutter_popup.is_some();
+        if !menu_open && let Some(tooltip) = tab_tooltip.as_ref() {
             paint_tab_tooltip(
                 overlay_painter.font_system,
                 overlay_painter.glyph_cache,
@@ -730,20 +728,20 @@ impl StartupPresenter {
                 tab_bar_h,
             );
         }
-        if !terminal_suspended
-            && !frame.snap.search_active
-            && command_editor
-                .is_none_or(|editor| editor.completion.is_none() && editor.candidates.is_empty())
-            && let Some(pointer) = overlays.image_hover_pointer
-            && let Some(tooltip) = renderer41::overlay::image_tooltip(
-                &frame.visible_images,
-                pointer,
-                &layout,
-                &renderer41::card::CardStyle::new(&frame.snap.palette, layout.cell_h),
-                (width as f32, height as f32),
-                image_clip,
-            )
-        {
+        if let Some(pointer) = renderer41::overlay::image_tooltip_pointer(
+            overlays.image_hover_pointer,
+            menu_open,
+            terminal_suspended,
+            frame.snap.search_active,
+            command_editor,
+        ) && let Some(tooltip) = renderer41::overlay::image_tooltip(
+            &frame.visible_images,
+            pointer,
+            &layout,
+            &renderer41::card::CardStyle::new(&frame.snap.palette, layout.cell_h),
+            (width as f32, height as f32),
+            image_clip,
+        ) {
             overlay_painter.paint(tooltip, &layout);
         }
         if gutter_w > 0

@@ -10,6 +10,22 @@ use crate::layout::image_render_order;
 use crate::text::chrome_cells;
 use crate::text::chrome_grapheme_width;
 
+pub fn image_tooltip_pointer(
+    pointer: Option<(f32, f32)>,
+    menu_open: bool,
+    terminal_suspended: bool,
+    search_active: bool,
+    command_editor: Option<&commands41::CommandLineView>,
+) -> Option<(f32, f32)> {
+    pointer.filter(|_| {
+        !menu_open
+            && !terminal_suspended
+            && !search_active
+            && command_editor
+                .is_none_or(|editor| editor.completion.is_none() && editor.candidates.is_empty())
+    })
+}
+
 pub fn image_tooltip(
     images: &[VisibleImage],
     pointer: (f32, f32),
@@ -69,4 +85,49 @@ pub fn image_tooltip(
         round_y_up: false,
     });
     Some(overlay)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interactive_overlays_suppress_the_image_tooltip() {
+        let pointer = Some((32.0, 74.0));
+        let mut editor = commands41::CommandLineView {
+            text: String::new(),
+            cursor: 0,
+            cursor_style: commands41::CommandEditorCursorStyle::Beam,
+            spans: Vec::new(),
+            selection: None,
+            completion: None,
+            candidates: Vec::new(),
+            candidate_index: 0,
+        };
+        assert_eq!(
+            image_tooltip_pointer(pointer, false, false, false, None),
+            pointer
+        );
+        assert_eq!(
+            image_tooltip_pointer(pointer, true, false, false, None),
+            None
+        );
+        assert_eq!(
+            image_tooltip_pointer(pointer, false, true, false, None),
+            None
+        );
+        assert_eq!(
+            image_tooltip_pointer(pointer, false, false, true, None),
+            None
+        );
+        let for_editor = |editor: &commands41::CommandLineView| {
+            image_tooltip_pointer(pointer, false, false, false, Some(editor))
+        };
+        assert_eq!(for_editor(&editor), pointer);
+        editor.completion = Some("preview".into());
+        assert_eq!(for_editor(&editor), None);
+        editor.completion = None;
+        editor.candidates.push("candidate".into());
+        assert_eq!(for_editor(&editor), None);
+    }
 }

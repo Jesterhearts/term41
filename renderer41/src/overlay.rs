@@ -18,6 +18,7 @@ pub use history_confirmation::history_confirmation_modal;
 pub use history_deletion::history_deletion;
 pub use history_deletion::history_deletion_visible_rows;
 pub use image_tooltip::image_tooltip;
+pub use image_tooltip::image_tooltip_pointer;
 use palette::Srgb;
 pub use permission_modal::permission_modal;
 pub use recording_popup::recording_popup;

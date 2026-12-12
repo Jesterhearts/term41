@@ -174,7 +174,7 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         }
     }
 
-    plan.tooltip.filter(|_| controls.tab_menu.is_none())
+    plan.tooltip
 }
 
 pub(in crate::renderer::r#impl) fn render_tab_tooltip(
