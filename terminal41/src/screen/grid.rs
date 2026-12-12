@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -5,6 +6,8 @@ use palette::Srgb;
 
 use crate::color::ColorSource;
 use crate::screen::row::Row;
+use crate::selection::Selection;
+use crate::selection::append_selected_row;
 
 mod edit;
 mod rect;
@@ -95,6 +98,7 @@ pub struct Grid {
     pub(crate) sized_text_changed: bool,
     pub(crate) combined_predecessor_row: Option<usize>,
     pub(crate) scrolled_rows: Vec<Range<usize>>,
+    pub(crate) selection_edit: Option<SelectionEdit>,
     /// Default foreground color for new / cleared cells (from palette).
     pub default_fg: Srgb<u8>,
     pub(crate) default_fg_source: ColorSource,
@@ -103,8 +107,73 @@ pub struct Grid {
     pub(crate) default_bg_source: ColorSource,
 }
 
+#[derive(Debug)]
+pub(crate) struct SelectionEdit {
+    selection: Selection,
+    document_origin: u64,
+    before: BTreeMap<usize, String>,
+}
+
 impl Grid {
-    fn record_scrolled_rows(
+    pub(crate) fn watch_selection(
+        &mut self,
+        selection: Option<Selection>,
+        document_origin: u64,
+    ) {
+        self.selection_edit =
+            selection
+                .filter(|selection| !selection.is_empty())
+                .map(|selection| SelectionEdit {
+                    selection,
+                    document_origin,
+                    before: BTreeMap::new(),
+                });
+    }
+
+    pub(crate) fn track_selection_row(
+        &mut self,
+        local: usize,
+    ) {
+        let Some(edit) = &mut self.selection_edit else {
+            return;
+        };
+        let absolute = self.total_popped + local;
+        let document = edit.document_origin + absolute as u64;
+        let (start, end) = edit.selection.ordered();
+        if (start.row..=end.row).contains(&document)
+            && let Some(row) = self.rows.get(local)
+        {
+            edit.before.entry(absolute).or_insert_with(|| {
+                let mut text = String::new();
+                append_selected_row(&mut text, row, edit.selection.mode, document, start, end);
+                text
+            });
+        }
+    }
+
+    pub(crate) fn selection_text_changed(&mut self) -> bool {
+        let Some(edit) = &mut self.selection_edit else {
+            return false;
+        };
+        let (start, end) = edit.selection.ordered();
+        let mut current = String::new();
+        std::mem::take(&mut edit.before)
+            .into_iter()
+            .any(|(absolute, before)| {
+                let Some(row) = absolute
+                    .checked_sub(self.total_popped)
+                    .and_then(|local| self.rows.get(local))
+                else {
+                    return true;
+                };
+                current.clear();
+                let document = edit.document_origin + absolute as u64;
+                append_selected_row(&mut current, row, edit.selection.mode, document, start, end);
+                current != before
+            })
+    }
+
+    pub(crate) fn record_scrolled_rows(
         &mut self,
         rows: Range<usize>,
     ) {
@@ -300,6 +369,7 @@ mod tests {
             sized_text_changed: false,
             combined_predecessor_row: None,
             scrolled_rows: Vec::new(),
+            selection_edit: None,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -702,6 +772,7 @@ mod tests {
             sized_text_changed: false,
             combined_predecessor_row: None,
             scrolled_rows: Vec::new(),
+            selection_edit: None,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1049,6 +1120,7 @@ mod tests {
             sized_text_changed: false,
             combined_predecessor_row: None,
             scrolled_rows: Vec::new(),
+            selection_edit: None,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1121,6 +1193,7 @@ mod tests {
             sized_text_changed: false,
             combined_predecessor_row: None,
             scrolled_rows: Vec::new(),
+            selection_edit: None,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),
@@ -1151,6 +1224,7 @@ mod tests {
             sized_text_changed: false,
             combined_predecessor_row: None,
             scrolled_rows: Vec::new(),
+            selection_edit: None,
             default_fg: default_fg(),
             default_fg_source: ColorSource::Default,
             default_bg: default_bg(),

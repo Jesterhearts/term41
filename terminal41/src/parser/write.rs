@@ -1319,6 +1319,7 @@ fn target_row_mut<'a>(
         WriteTarget::Main { .. } => {
             screen::ensure_cursor_row_exists(screen, viewport);
             let row = screen::active_row_index(screen, viewport);
+            screen.grid.track_selection_row(row);
             Some(&mut screen.grid.rows[row])
         }
         WriteTarget::Status => status_line_mut(screen).map(|status| &mut status.row),
@@ -1378,6 +1379,7 @@ fn try_extend_prev_main_cell(
         prev_col -= 1;
     }
 
+    screen.grid.track_selection_row(prev_row);
     let row = &mut screen.grid.rows[prev_row];
     if row.sized_text_at(prev_col).is_some() {
         return None;
@@ -1567,6 +1569,7 @@ fn soft_wrap(
         return;
     }
     let r = screen::active_row_index(screen, viewport);
+    screen.grid.track_selection_row(r);
     let row = &mut screen.grid.rows[r];
     row.wrapped = true;
     row.wrap_end = wrap_end.or_else(|| {

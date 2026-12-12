@@ -225,7 +225,9 @@ fn apply_screen_alignment_test(
     let bg = palette.bg;
     grid::sized::erase_split_at(&mut screen.grid, first_visible);
     grid::sized::erase_split_at(&mut screen.grid, end);
-    for row in screen.grid.rows.range_mut(first_visible..end) {
+    for local in first_visible..end {
+        screen.grid.track_selection_row(local);
+        let row = &mut screen.grid.rows[local];
         row.clear(fg, bg);
         row.wrapped = false;
         row.wrap_end = None;
@@ -255,6 +257,7 @@ fn apply_esc_line_attr(
     if line_attr != LineAttr::Normal && abs_row < screen.grid.rows.len() {
         grid::sized::erase_intersecting(&mut screen.grid, abs_row, 0..usize::MAX, false);
     }
+    screen.grid.track_selection_row(abs_row);
     if let Some(row) = screen.grid.rows.get_mut(abs_row) {
         if row.line_attr == LineAttr::Normal && line_attr != LineAttr::Normal {
             let end = line_attr.display_cols(viewport.cols) as usize;

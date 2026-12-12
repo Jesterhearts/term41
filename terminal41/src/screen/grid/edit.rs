@@ -22,6 +22,7 @@ fn clear_row(
     row: usize,
 ) {
     sized::erase_intersecting(grid, row, 0..usize::MAX, false);
+    grid.track_selection_row(row);
     grid.rows[row].clear_styled(
         grid.default_fg,
         grid.default_fg_source,
@@ -36,6 +37,7 @@ fn clear_row_range(
     range: std::ops::Range<usize>,
 ) {
     sized::erase_intersecting(grid, row, range.clone(), false);
+    grid.track_selection_row(row);
     grid.rows[row].clear_range_styled(
         range,
         grid.default_fg,
@@ -50,6 +52,7 @@ fn clear_row_selective(
     row: usize,
 ) {
     sized::erase_intersecting(grid, row, 0..usize::MAX, true);
+    grid.track_selection_row(row);
     grid.rows[row].clear_selective_styled(
         grid.default_fg,
         grid.default_fg_source,
@@ -64,6 +67,7 @@ fn clear_row_range_selective(
     range: std::ops::Range<usize>,
 ) {
     sized::erase_intersecting(grid, row, range.clone(), true);
+    grid.track_selection_row(row);
     grid.rows[row].clear_range_selective_styled(
         range,
         grid.default_fg,
@@ -295,6 +299,7 @@ pub(super) fn shift_row_cells(
     source: std::ops::Range<usize>,
     dest: usize,
 ) {
+    grid.track_selection_row(row);
     sized::prepare_column_shift(grid, row, affected.clone(), source.clone(), dest);
     grid.rows[row].shift_cells(
         affected,

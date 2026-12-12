@@ -29,7 +29,9 @@ fn erase_block(
     let top = row.saturating_sub(usize::from(row_offset));
     let end =
         (row + usize::from(slice.size.rows().saturating_sub(row_offset))).min(grid.rows.len());
-    for row in grid.rows.range_mut(top..end) {
+    for local in top..end {
+        grid.track_selection_row(local);
+        let row = &mut grid.rows[local];
         let Some(index) = row.sized_text.iter().position(|slice| slice.col == col) else {
             continue;
         };
@@ -127,6 +129,7 @@ pub(crate) fn extend_text(
         return Some((slice.text.clone(), width));
     }
     let text = SmolStr::from(format!("{}{suffix}", slice.text));
+    grid.track_selection_row(top);
     grid.rows[top].invalidate_kitty_placeholders();
     grid.rows[top].cells[col] = text.clone();
     for row in grid.rows.range_mut(top..top + height) {

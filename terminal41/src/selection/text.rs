@@ -68,7 +68,7 @@ fn rendered_selection_text(
     Some(out)
 }
 
-fn append_selected_row(
+pub(crate) fn append_selected_row(
     out: &mut String,
     row: &Row,
     mode: SelectionMode,

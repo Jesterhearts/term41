@@ -193,13 +193,18 @@ pub(crate) fn apply(
     let input_context_before = snapshot_dirty::input_context_state(terminal);
     let directory_before = matches!(&action, dispatch::TerminalAction::Osc(_))
         .then(|| terminal.metadata.current_directory.clone());
-    if !terminal.on_alt_screen && action_clears_history_blocks(&action) {
+    if !terminal.on_alt_screen
+        && !screen::page_memory_active(&terminal.active)
+        && action_clears_history_blocks(&action)
+    {
         rebase_selection_before_clearing_blocks(terminal);
         screen::clear_command_history_blocks(&mut terminal.active, &terminal.viewport);
+        terminal.watch_selected_text();
         terminal.snapshot.mark_all();
     }
     let was_on_alt_screen = terminal.on_alt_screen;
     let old_cols = terminal.viewport.cols;
+    let had_selection_before_archive = may_archive && terminal.selection.is_some();
     // Image decoding can release the terminal lock. Preserve the reading
     // position when advancing the cursor after the image is placed instead.
     let reading_position = (!may_resize
@@ -301,7 +306,15 @@ pub(crate) fn apply(
         terminal.clear_selection();
         terminal.shell_prompt_trust.reset_prompt();
     }
+    if had_selection_before_archive {
+        if terminal.selection.is_none() {
+            terminal.selection_removed();
+        } else {
+            terminal.watch_selected_text();
+        }
+    }
     terminal.invalidate_scrolled_selection();
+    terminal.invalidate_edited_selection();
     terminal
         .kitty_keyboard
         .set_alternate_screen(terminal.on_alt_screen);
@@ -337,6 +350,7 @@ pub(crate) fn apply_repeat_slice(
     let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
     crate::parser::csi_apply(crate::control::ControlState::new(terminal), action, effects);
     terminal.invalidate_scrolled_selection();
+    terminal.invalidate_edited_selection();
     if screen::restore_reading_position(&mut terminal.active, &terminal.viewport, reading_position)
     {
         terminal.snapshot.mark_all();
@@ -354,7 +368,7 @@ fn rebase_selection_before_clearing_blocks(terminal: &mut Terminal) {
     let first_visible =
         screen::screen_viewport(&terminal.active, &terminal.viewport).top_index(grid_len) as u64;
     if selection.ordered().0.row.min(selection.origin.row) < first_active_row + first_visible {
-        terminal.selection = None;
+        terminal.clear_selection();
         return;
     }
     for point in [
@@ -441,6 +455,8 @@ pub fn place_sixel_image(
         image_rows,
     );
 
+    terminal.invalidate_scrolled_selection();
+    terminal.invalidate_edited_selection();
     snapshot_dirty::mark_snapshot_dirty_after(
         terminal,
         dirty_before,

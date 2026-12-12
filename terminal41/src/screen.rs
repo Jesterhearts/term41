@@ -296,6 +296,7 @@ impl Screen {
                 sized_text_changed: false,
                 combined_predecessor_row: None,
                 scrolled_rows: Vec::new(),
+                selection_edit: None,
                 default_fg: fg,
                 default_fg_source: ColorSource::Default,
                 default_bg: bg,
@@ -480,8 +481,8 @@ pub(super) fn start_command_block(
         // already on screen. A prompt marker must not erase those cells.
         if !cursor_is_on_prompt_row(screen, viewport) {
             if selection.as_ref().is_some_and(|selection| {
-                selection.rendered
-                    && selection.ordered().1.row >= active_block_document_base(screen)
+                !selection.rendered
+                    || selection.ordered().1.row >= active_block_document_base(screen)
             }) {
                 *selection = None;
             }
@@ -509,18 +510,28 @@ pub(super) fn start_command_block(
         sized_text_changed: false,
         combined_predecessor_row: None,
         scrolled_rows: Vec::new(),
+        selection_edit: None,
         default_fg: screen.grid.default_fg,
         default_fg_source: screen.grid.default_fg_source,
         default_bg: screen.grid.default_bg,
         default_bg_source: screen.grid.default_bg_source,
     };
     let completed_rows = active_block_rendered_rows_len_for_viewport(screen, viewport);
+    screen.grid.ensure_row_count(completed_rows, viewport.cols);
+    grid::sized::erase_split_at(&mut screen.grid, completed_rows);
+    if screen.grid.selection_text_changed()
+        || selection.as_ref().is_some_and(|selection| {
+            let end = selection.ordered().1.row.max(selection.origin.row);
+            !selection.rendered || end >= active_block_document_base(screen) + completed_rows as u64
+        })
+    {
+        *selection = None;
+    }
     if let Some(selection) = selection.as_mut().filter(|s| s.rendered) {
         rebase_archived_selection(screen, selection);
     }
+    screen.grid.selection_edit = None;
     let mut completed = std::mem::replace(&mut screen.grid, replacement);
-    completed.ensure_row_count(completed_rows, viewport.cols);
-    grid::sized::erase_split_at(&mut completed, completed_rows);
     completed.rows.truncate(completed_rows);
     let images = completed_block_images(&mut screen.images, completed_rows);
     let prompt_markers = command_block_prompt_markers(&completed);
@@ -1093,6 +1104,9 @@ pub(super) fn deactivate_page_memory(
     if screen.grid.rows.len() > keep {
         clear_in_range(&mut screen.images, keep, screen.grid.rows.len());
         grid::sized::erase_split_at(&mut screen.grid, keep);
+        screen
+            .grid
+            .record_scrolled_rows(keep..screen.grid.rows.len());
         screen.grid.rows.truncate(keep);
     }
     while screen.grid.rows.len() < viewport.rows as usize {
@@ -1137,6 +1151,8 @@ pub(super) fn resize_page_memory(
         }
 
         let grid = &mut screen.grid;
+        let first_moved_row = page0_start + retained_rows;
+        grid.record_scrolled_rows(first_moved_row..grid.rows.len());
         let mut old_rows = grid.rows.split_off(page0_start);
         for index in 0..page_count {
             if index < retained_pages {
@@ -1356,7 +1372,9 @@ pub(super) fn clear_visible(
     let bg_source = screen.grid.default_bg_source;
     grid::sized::erase_split_at(&mut screen.grid, first_visible);
     grid::sized::erase_split_at(&mut screen.grid, end);
-    for row in screen.grid.rows.range_mut(first_visible..end) {
+    for local in first_visible..end {
+        screen.grid.track_selection_row(local);
+        let row = &mut screen.grid.rows[local];
         row.clear_styled(fg, fg_source, bg, bg_source);
         row.wrapped = false;
         row.line_attr = LineAttr::Normal;

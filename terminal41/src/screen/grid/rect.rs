@@ -40,6 +40,7 @@ pub(crate) fn fill_rect(
     for r in top..=bottom {
         let abs = first_visible + r as usize;
         sized::erase_intersecting(grid, abs, left..right_excl, false);
+        grid.track_selection_row(abs);
         erase_wide_at_rect_edges(grid, abs, left, right_excl);
         let row = &mut grid.rows[abs];
         row.extend_wrap_end(right_excl);
@@ -82,6 +83,7 @@ pub(crate) fn erase_rect(
     for r in top..=bottom {
         let abs = first_visible + r as usize;
         sized::erase_intersecting(grid, abs, left..right_excl, false);
+        grid.track_selection_row(abs);
         grid.rows[abs].clear_range_styled(
             left..right_excl,
             grid.default_fg,
@@ -114,6 +116,7 @@ pub(crate) fn erase_rect_selective(
     for r in top..=bottom {
         let abs = first_visible + r as usize;
         sized::erase_intersecting(grid, abs, left..right_excl, true);
+        grid.track_selection_row(abs);
         grid.rows[abs].clear_range_selective_styled(
             left..right_excl,
             grid.default_fg,
@@ -221,6 +224,7 @@ pub(crate) fn copy_rect(
             continue;
         }
         sized::erase_intersecting(grid, abs, dst_left..dst_left + count, false);
+        grid.track_selection_row(abs);
         erase_wide_at_rect_edges(grid, abs, dst_left, dst_left + count);
         grid.rows[abs].paste_range(snap, dst_left, count);
         grid.rows[abs].extend_wrap_end(dst_left + count);

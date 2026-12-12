@@ -185,8 +185,8 @@ pub(crate) fn scroll_up_in_rect(
     if n == 0 {
         return;
     }
-    grid.record_scrolled_rows(abs_top..end);
     for row in abs_top..end {
+        grid.track_selection_row(row);
         sized::erase_intersecting(grid, row, l..r, false);
         super::rect::erase_wide_at_rect_edges(grid, row, l, r);
     }
@@ -224,8 +224,8 @@ pub(crate) fn scroll_down_in_rect(
     if n == 0 {
         return;
     }
-    grid.record_scrolled_rows(abs_top..abs_bottom + 1);
     for row in abs_top..=abs_bottom {
+        grid.track_selection_row(row);
         sized::erase_intersecting(grid, row, l..r, false);
         super::rect::erase_wide_at_rect_edges(grid, row, l, r);
     }
@@ -315,7 +315,6 @@ pub(crate) fn insert_cols(
         return;
     }
     let first_visible = grid.ensure_viewport_rows(viewport);
-    grid.record_scrolled_rows(first_visible + top as usize..first_visible + bottom as usize + 1);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
         super::edit::shift_row_cells(grid, abs, col..cols, col..cols - n, col + n);
@@ -346,7 +345,6 @@ pub(crate) fn delete_cols(
         return;
     }
     let first_visible = grid.ensure_viewport_rows(viewport);
-    grid.record_scrolled_rows(first_visible + top as usize..first_visible + bottom as usize + 1);
     for r in top..=bottom {
         let abs = first_visible + r as usize;
         super::edit::shift_row_cells(grid, abs, col..cols, col + n..cols, col);

@@ -43,11 +43,9 @@ pub(crate) fn status_line_row(screen: &Screen) -> Option<&Row> {
     screen.status_line.as_ref().map(|status| &status.row)
 }
 
-pub(crate) fn status_line_cursor_col(screen: &Screen) -> Option<u32> {
-    (screen.active_display == screen::ActiveDisplay::Status
-        && screen.cursor_visible
-        && screen::status_line_visible(screen))
-    .then_some(screen.status_line.as_ref()?.cursor.col)
+pub(crate) fn status_line_input_caret_col(screen: &Screen) -> Option<u32> {
+    (screen.active_display == screen::ActiveDisplay::Status && screen::status_line_visible(screen))
+        .then_some(screen.status_line.as_ref()?.cursor.col)
 }
 
 pub(crate) fn set_default_status_display(

@@ -189,20 +189,29 @@ impl Terminal {
         selection: Option<Selection>,
     ) {
         self.selection = selection;
-        self.selection_revision = self.selection_revision.wrapping_add(1);
         self.search_selection_cells = None;
-        self.snapshot.mark_all();
+        self.selection_changed();
     }
 
     /// Clear a selection and return whether any selection state was present.
     pub fn clear_selection(&mut self) -> bool {
-        self.search_selection_cells = None;
-        if self.selection.take().is_none() {
-            return false;
+        let cleared = self.selection.take().is_some();
+        if cleared {
+            self.selection_removed();
         }
+        cleared
+    }
+
+    pub(crate) fn selection_removed(&mut self) {
+        self.search_selection_cells = None;
+        self.stash.grid.selection_edit = None;
+        self.selection_changed();
+    }
+
+    fn selection_changed(&mut self) {
         self.selection_revision = self.selection_revision.wrapping_add(1);
+        self.watch_selected_text();
         self.snapshot.mark_all();
-        true
     }
 
     /// Create a terminal with primary and alternate screen buffers.

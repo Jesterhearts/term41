@@ -43,6 +43,7 @@ pub use search::search_backspace;
 pub use search::search_state;
 pub use search::search_step_next;
 pub use search::search_step_prev;
+pub(crate) use text::append_selected_row;
 pub use text::copy_selection;
 pub use text::selection_text;
 pub use word::expand_to_line;

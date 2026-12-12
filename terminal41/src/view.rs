@@ -179,6 +179,27 @@ impl crate::Terminal {
         }
     }
 
+    pub(crate) fn watch_selected_text(&mut self) {
+        let origin = if self
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.rendered)
+        {
+            screen::active_block_document_base(&self.active) - self.active.grid.total_popped as u64
+        } else {
+            0
+        };
+        self.active
+            .grid
+            .watch_selection(self.selection.clone(), origin);
+    }
+
+    pub(crate) fn invalidate_edited_selection(&mut self) {
+        if self.active.grid.selection_text_changed() {
+            self.clear_selection();
+        }
+    }
+
     pub(crate) fn invalidate_scrolled_selection(&mut self) {
         let rows = &self.active.grid.scrolled_rows;
         if rows.is_empty() {
@@ -207,6 +228,7 @@ impl crate::Terminal {
 
     pub(crate) fn validate_retained_selection(&mut self) {
         self.invalidate_scrolled_selection();
+        self.invalidate_edited_selection();
         if self.selection.as_ref().is_some_and(|selection| {
             [selection.anchor, selection.head, selection.origin]
                 .iter()
@@ -215,8 +237,7 @@ impl crate::Terminal {
                         screen::local_row_for_document_row(&self.active, &self.viewport, point.row)
                             .is_none()
                     } else {
-                        self.on_alt_screen
-                            && selection::absolute_row_to_local(&self.active, point.row).is_none()
+                        selection::absolute_row_to_local(&self.active, point.row).is_none()
                     }
                 })
         }) {
@@ -307,7 +328,7 @@ pub fn indicator_status_text(
 /// Return the visible status-line cursor column when the status line owns the
 /// active cursor; otherwise `None`.
 pub fn status_line_cursor_col(screen: &Screen) -> Option<u32> {
-    lifecycle_ops::status_line_cursor_col(screen)
+    lifecycle_ops::status_line_input_caret_col(screen).filter(|_| screen.cursor_visible)
 }
 
 /// Return the cursor row as a physical viewport row (`0` = top).

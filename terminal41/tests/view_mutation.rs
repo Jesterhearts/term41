@@ -193,6 +193,158 @@ fn in_place_scrolling_clears_mouse_selection_and_published_highlights() {
 }
 
 #[test]
+fn redrawing_selected_text_clears_highlights_without_changing_the_clipboard() {
+    use clip41::Clipboard;
+    use clip41::ClipboardKind;
+
+    for (setup, redraw) in [
+        (b"".as_slice(), b"\x1b[2;4HX".as_slice()),
+        (b"", b"\x1b[2;4H\x1b[K"),
+        (b"", b"\x1b[2;4H\x1b[X"),
+        (b"", b"\x1b[2;2H\x1b[P"),
+        (b"", b"\x1b[2;2H\x1b[@"),
+        (b"", b"\x1b[88;2;4;2;4$x"),
+        (b"", b"\x1b[1;1;1;1;1;2;4;1$v"),
+        (b"\x1b[2;3HX", b"\x1b[b"),
+        (b"", b"\x1b[2;4H\x1b]66;w=1;X\x07"),
+    ] {
+        for alternate in [false, true] {
+            let mut term = TestTerm::new(16, 4, 100, 16, 8);
+            term.clipboard = Clipboard::in_memory();
+            if alternate {
+                term.process(b"\x1b[?1049h");
+            }
+            term.process(b"header\r\n.. apple tail\r\nberry\r\nfooter");
+            term.process(setup);
+            select_word_at(&mut term, 1, 5);
+            let original = selection_text(term.selection(), term.active()).unwrap();
+            term.copy_selection(ClipboardKind::Clipboard);
+            let revision = term.selection_revision();
+            let (mut publisher, mut output) = terminal_snapshot_buffer(&mut term);
+            output.update();
+            assert!(output.read().rows[1].selected[5]);
+
+            term.process(redraw);
+            assert!(
+                term.selection().is_none(),
+                "{redraw:?}, alternate={alternate}"
+            );
+            assert_eq!(term.selection_revision(), revision + 1);
+            term.copy_selection(ClipboardKind::Clipboard);
+            assert_eq!(term.clipboard.get(ClipboardKind::Clipboard), Some(original));
+            publish_terminal_snapshot(&mut term, &mut publisher);
+            output.update();
+            assert!(
+                output
+                    .read()
+                    .rows
+                    .iter()
+                    .all(|row| !row.selected.contains(&true))
+            );
+        }
+    }
+}
+
+#[test]
+fn same_line_edits_outside_the_selection_keep_it() {
+    for alternate in [false, true] {
+        let mut term = TestTerm::new(18, 4, 100, 16, 8);
+        if alternate {
+            term.process(b"\x1b[?1049h");
+        }
+        term.process(b"header\r\n.. apple tail\r\nberry\r\nfooter");
+        select_word_at(&mut term, 1, 5);
+        let revision = term.selection_revision();
+        for sequence in [
+            b"\x1b[2;1H++".as_slice(),
+            b"\x1b[2;4H\x1b[31mapple\x1b[m",
+            b"\x1b[2;10H\x1b[K",
+            b"\x1b[88;2;12;2;14$x",
+            b"\x1b[2;11H\x1b[1'~",
+            b"\x1b[2;3r\x1b[?69h\x1b[10;16s\x1b[S",
+        ] {
+            term.process(sequence);
+            assert_eq!(term.selection_revision(), revision, "{sequence:?}");
+            assert_eq!(
+                selection_text(term.selection(), term.active()).as_deref(),
+                Some("apple")
+            );
+        }
+    }
+}
+
+#[test]
+fn redrawing_a_wrapped_predecessor_clears_its_selection() {
+    let mut term = TestTerm::new(5, 3, 100, 16, 8);
+    term.process(b"\x1b[?1049habcdeX\x1b[2;1H");
+    select_word_at(&mut term, 0, 4);
+    assert_eq!(
+        selection_text(term.selection(), term.active()).as_deref(),
+        Some("abcde")
+    );
+    term.process("\u{301}".as_bytes());
+    assert_eq!(term.visible_row(0).cells()[4], "e\u{301}");
+    assert!(term.selection().is_none());
+}
+
+#[test]
+fn redrawing_a_wide_continuation_clears_the_selected_anchor() {
+    let mut term = TestTerm::new(8, 3, 100, 16, 8);
+    term.process("\x1b[?1049h界".as_bytes());
+    select_word_at(&mut term, 0, 1);
+    assert_eq!(
+        selection_text(term.selection(), term.active()).as_deref(),
+        Some("界")
+    );
+    term.process(b"\x1b[1;2HX");
+    assert!(term.selection().is_none());
+}
+
+#[test]
+fn editing_the_selected_page_from_another_page_clears_its_selection() {
+    let mut term = TestTerm::new(10, 4, 100, 16, 8);
+    term.process(b"header\x1b[1Uapple");
+    select_word_at(&mut term, 0, 2);
+    let revision = term.selection_revision();
+    term.process(b"\x1b[1V");
+    assert_eq!(term.selection_revision(), revision);
+    term.process(b"\x1b[1;1;1;1;1;1;1;2$v");
+    assert!(term.selection().is_none());
+}
+
+#[test]
+fn ordinary_selection_survives_archiving_and_unrelated_prompt_redraw() {
+    let mut term = TestTerm::new(10, 3, 2, 16, 8);
+    term.process(b"\x1b]133;A\x07$ run\x1b]133;B\x07\r\n\x1b]133;C\x07");
+    term.process(b"out0\r\nout1\r\nout2\r\nout3\r\nout4\r\napple\r\nout6");
+    select_word_at(&mut term, 1, 2);
+    let revision = term.selection_revision();
+    term.process(b"\x1b]133;D;0\x07\x1b]133;A\x07$ \r> ");
+    assert_eq!(term.selection_revision(), revision);
+    assert_eq!(
+        selection_text(term.selection(), term.active()).as_deref(),
+        Some("apple")
+    );
+}
+
+#[test]
+fn selection_in_history_survives_live_redraw_and_viewport_scrolling() {
+    let mut term = TestTerm::new(15, 3, 100, 16, 8);
+    term.process(b"old\r\napple\r\nberry\r\ncherry\r\ndates");
+    assert_eq!(term.scroll_viewport_up(1), 1);
+    select_word_at(&mut term, 0, 2);
+    let revision = term.selection_revision();
+    term.process(b"\rXXXXX\x1b[K\r\nfigs\r\ngrapes");
+    term.scroll_viewport_down(1);
+    term.scroll_viewport_up(1);
+    assert_eq!(term.selection_revision(), revision);
+    assert_eq!(
+        selection_text(term.selection(), term.active()).as_deref(),
+        Some("apple")
+    );
+}
+
+#[test]
 fn a_mouse_selection_spanning_the_scroll_region_is_cleared() {
     let mut term = TestTerm::new(10, 4, 100, 16, 8);
     term.process(b"header\r\napple\r\nberry\r\nfooter\x1b[2;3r");

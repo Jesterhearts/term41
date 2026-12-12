@@ -239,6 +239,7 @@ impl SizedWriter<'_> {
                 columns.start,
                 columns.end,
             );
+            screen.grid.track_selection_row(row_index);
             let row = &mut screen.grid.rows[row_index];
             let row_offset = (row_index - top) as u8;
             if row_offset == 0 {
