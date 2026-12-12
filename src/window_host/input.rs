@@ -97,13 +97,16 @@ use super::update_history_deletion_query;
 use crate::output_recording::next_recording_path;
 use crate::renderer::KittyInput;
 use crate::renderer::KittyKeyEventType;
+use crate::renderer::KittyKeyIdentity;
 use crate::renderer::RenderEvent;
 use crate::renderer::ctrl_byte;
 use crate::renderer::kitty_encode_ime_commit;
 use crate::renderer::kitty_encode_input;
+use crate::renderer::kitty_encode_press;
 use crate::renderer::latin_shortcut_letter;
 use crate::renderer::legacy_encode_named;
 use crate::renderer::legacy_encode_numpad_character;
+use crate::renderer::vt52_encode_keypad;
 use crate::reset_tab_viewport_and_invalidate;
 use crate::reset_viewport_and_invalidate;
 use crate::unpark_thread_if_started;
@@ -1824,30 +1827,39 @@ fn handle_key_press(
         }
     }
 
-    let (kitty_flags, c1_mode) = {
+    let (kitty_flags, app_cursor_keys, app_keypad, c1_mode, newline_mode, vt52_mode) = {
         let terminal = target.terminal.lock();
-        (terminal.kitty_keyboard.current(), terminal.modes.c1_mode)
+        (
+            terminal.kitty_keyboard.current(),
+            view::app_cursor_keys(terminal.active()),
+            view::app_keypad(terminal.active()),
+            terminal.modes.c1_mode,
+            terminal.modes.newline_mode,
+            terminal.modes.vt52_mode,
+        )
     };
     let kitty_modifiers = kitty_event_modifiers(&key, &host.keyboard);
-    if let Some(bytes) = kitty_encode_input(
-        KittyInput {
-            key: &key,
-            key_without_modifiers: &key_without_modifiers,
-            text: text_with_all_modifiers.as_deref(),
-            location,
-            physical,
-            modifiers: kitty_modifiers,
-            lock_keys: host.keyboard.lock_keys,
-            event_type: KittyKeyEventType::Press,
-        },
-        kitty_flags,
-        c1_mode,
-    ) {
+    if !vt52_mode
+        && let Some((bytes, release_identity)) = kitty_encode_press(
+            KittyInput {
+                key: &key,
+                key_without_modifiers: &key_without_modifiers,
+                text: text_with_all_modifiers.as_deref(),
+                location,
+                physical,
+                modifiers: kitty_modifiers,
+                lock_keys: host.keyboard.lock_keys,
+                event_type: KittyKeyEventType::Press,
+            },
+            kitty_flags,
+            c1_mode,
+        )
+    {
         // Releases never include associated text: CSI, up to three Unicode
         // key codes, modifiers and the event type fit within this bound.
-        let release = if kitty_flags.contains(terminal41::KittyFlags::REPORT_EVENT_TYPES) {
+        let release = if let Some(identity) = release_identity {
             match target.writer.reserve_write(64) {
-                Ok(reservation) => Some(reservation),
+                Ok(reservation) => Some((identity, reservation)),
                 Err(error) => {
                     show_pty_input_error(host, error);
                     return;
@@ -1896,16 +1908,6 @@ fn handle_key_press(
         } == Some(0x03))
     .then(Instant::now);
 
-    let (app_cursor_keys, app_keypad, c1_mode, newline_mode) = {
-        let terminal = target.terminal.lock();
-        (
-            view::app_cursor_keys(terminal.active()),
-            view::app_keypad(terminal.active()),
-            terminal.modes.c1_mode,
-            terminal.modes.newline_mode,
-        )
-    };
-
     let bytes = legacy_encode_key(
         &key,
         text_with_all_modifiers.as_deref(),
@@ -1919,6 +1921,7 @@ fn handle_key_press(
             .contains(terminal41::KittyKeys::NUM_LOCK),
         c1_mode,
         newline_mode,
+        vt52_mode,
     );
 
     if let Some(bytes) = bytes {
@@ -1968,52 +1971,38 @@ fn show_pty_input_error(
 pub(crate) fn handle_key_release(
     host: &mut WindowHost,
     physical: PhysicalKey,
-    logical: &Key,
 ) {
     host.keyboard.local_keys.remove(&physical);
     let Some(forwarded) = host.keyboard.forwarded_keys.remove(&physical) else {
         return;
     };
-    let ForwardedKeyEncoding::Terminal {
-        key: press_key,
-        key_without_modifiers,
-        location,
-    } = forwarded.encoding
-    else {
+    let Some((identity, reservation)) = forwarded.release else {
         return;
     };
-    let Some(reservation) = forwarded.release else {
+    let ForwardedKeyEncoding::Terminal { key, .. } = forwarded.encoding else {
         return;
     };
     let tab_id = forwarded.tab_id;
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
-    let (flags, c1_mode) = {
+    let c1_mode = {
         let terminal = target.terminal.lock();
-        (terminal.kitty_keyboard.current(), terminal.modes.c1_mode)
+        if terminal.modes.vt52_mode
+            || !terminal
+                .kitty_keyboard
+                .current()
+                .contains(terminal41::KittyFlags::REPORT_EVENT_TYPES)
+        {
+            return;
+        }
+        terminal.modes.c1_mode
     };
-    if !flags.contains(terminal41::KittyFlags::REPORT_EVENT_TYPES) {
-        return;
-    }
-    let key = forwarded_logical_key(&press_key, logical);
-    let modifiers = kitty_event_modifiers(key, &host.keyboard);
-    let Some(bytes) = kitty_encode_input(
-        KittyInput {
-            key,
-            key_without_modifiers: &key_without_modifiers,
-            text: None,
-            location,
-            physical,
-            modifiers,
-            lock_keys: host.keyboard.lock_keys,
-            event_type: KittyKeyEventType::Release,
-        },
-        flags,
+    let bytes = identity.release(
+        kitty_event_modifiers(&key, &host.keyboard),
+        host.keyboard.lock_keys,
         c1_mode,
-    ) else {
-        return;
-    };
+    );
     reset_viewport_and_invalidate(&mut target.terminal.lock());
     if let Err(error) = target
         .writer
@@ -2036,7 +2025,7 @@ fn record_forwarded_key(
     tab_id: TabId,
     deferred: bool,
     encoding: ForwardedKeyEncoding,
-    release: Option<pty_pipe41::WriteReservation>,
+    release: Option<(KittyKeyIdentity, pty_pipe41::WriteReservation)>,
 ) {
     keyboard.forwarded_keys.insert(
         physical,
@@ -2070,7 +2059,7 @@ fn forward_recorded_repeat(
             location,
             ..
         } => {
-            let (flags, app_cursor_keys, app_keypad, c1_mode, newline_mode) = {
+            let (flags, app_cursor_keys, app_keypad, c1_mode, newline_mode, vt52_mode) = {
                 let terminal = target.terminal.lock();
                 (
                     terminal.kitty_keyboard.current(),
@@ -2078,6 +2067,7 @@ fn forward_recorded_repeat(
                     view::app_keypad(terminal.active()),
                     terminal.modes.c1_mode,
                     terminal.modes.newline_mode,
+                    terminal.modes.vt52_mode,
                 )
             };
             let key = forwarded_logical_key(press_key, current_key);
@@ -2093,7 +2083,11 @@ fn forward_recorded_repeat(
                     lock_keys: host.keyboard.lock_keys,
                     event_type: KittyKeyEventType::Repeat,
                 },
-                flags,
+                if vt52_mode {
+                    terminal41::KittyFlags::empty()
+                } else {
+                    flags
+                },
                 c1_mode,
             )
             .or_else(|| {
@@ -2110,6 +2104,7 @@ fn forward_recorded_repeat(
                         .contains(terminal41::KittyKeys::NUM_LOCK),
                     c1_mode,
                     newline_mode,
+                    vt52_mode,
                 )
             })
         }
@@ -2160,7 +2155,15 @@ fn legacy_encode_key(
     num_lock: bool,
     c1_mode: terminal41::C1Mode,
     newline_mode: bool,
+    vt52_mode: bool,
 ) -> Option<Vec<u8>> {
+    if vt52_mode
+        && location == KeyLocation::Numpad
+        && let Some(bytes) = vt52_encode_keypad(key, physical, app_keypad, num_lock)
+    {
+        return Some(bytes);
+    }
+
     if modifiers.control_key() {
         let byte = match key {
             Key::Character(c) => ctrl_byte(c).or_else(|| {
@@ -2181,7 +2184,13 @@ fn legacy_encode_key(
 
     match key {
         Key::Character(c) => legacy_encode_numpad_character(
-            c, location, physical, modifiers, app_keypad, num_lock, c1_mode,
+            c,
+            location,
+            physical,
+            modifiers,
+            app_keypad && !vt52_mode,
+            num_lock,
+            c1_mode,
         )
         .or_else(|| {
             if modifiers.alt_key() {
@@ -2207,6 +2216,7 @@ fn legacy_encode_key(
                 app_cursor_keys,
                 app_keypad,
                 c1_mode,
+                vt52_mode,
             )?;
             if newline_mode && *named == NamedKey::Enter && location != KeyLocation::Numpad {
                 bytes.push(b'\n');
@@ -2335,17 +2345,13 @@ pub(crate) fn release_tab_keys(
         .forwarded_keys
         .iter()
         .filter_map(|(&physical, forwarded)| {
-            if forwarded.tab_id == tab
-                && let ForwardedKeyEncoding::Terminal { key, .. } = &forwarded.encoding
-            {
-                Some((physical, key.clone()))
-            } else {
-                None
-            }
+            (forwarded.tab_id == tab
+                && matches!(forwarded.encoding, ForwardedKeyEncoding::Terminal { .. }))
+            .then_some(physical)
         })
         .collect();
-    for (physical, logical) in keys {
-        handle_key_release(host, physical, &logical);
+    for physical in keys {
+        handle_key_release(host, physical);
     }
     host.keyboard
         .forwarded_keys
@@ -2807,7 +2813,7 @@ mod tests {
                 key.clone(),
                 None,
             );
-            handle_key_release(host, physical, &key);
+            handle_key_release(host, physical);
         };
         press(&mut host, NamedKey::Enter, KeyCode::Enter);
         assert!(host.modals.confirmation.is_none());
@@ -3207,6 +3213,7 @@ mod tests {
                 false,
                 terminal41::C1Mode::SevenBit,
                 false,
+                false,
             )
             .unwrap()
         };
@@ -3451,6 +3458,131 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn kitty_releases_a_modified_reset_key_with_current_modifiers() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[>3u");
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let key = Key::Named(NamedKey::Backspace);
+        let physical = PhysicalKey::Code(KeyCode::Backspace);
+        for mods in [ModifiersState::CONTROL, ModifiersState::empty()] {
+            handle_modifiers_changed(&mut host, mods);
+            handle_key_press(
+                &mut host,
+                key.clone(),
+                KeyLocation::Standard,
+                physical,
+                false,
+                key.clone(),
+                None,
+            );
+            handle_modifiers_changed(&mut host, ModifiersState::empty());
+            handle_key_release(&mut host, physical);
+        }
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(
+            read_pty_until(&mut reader, b"|", timeout),
+            b"\x1b[127;5:1u\x1b[127;1:3u\x7f|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vt52_key_presses_and_repeats_use_legacy_sequences() {
+        use super::super::tests::headless_host;
+        use super::super::tests::read_pty_until;
+        use super::super::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1h\x1b[>11u\x1b[?2l\x1b=");
+        let (endpoint, _pty, mut reader) =
+            test_pty(tab, term.inner, "stty raw -echo; printf ready; exec cat");
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ready", timeout), b"ready");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let press = |host: &mut WindowHost, key, code, location| {
+            let key = Key::Named(key);
+            let physical = PhysicalKey::Code(code);
+            for repeat in [false, true] {
+                handle_key_press(
+                    host,
+                    key.clone(),
+                    location,
+                    physical,
+                    repeat,
+                    key.clone(),
+                    None,
+                );
+            }
+            handle_key_release(host, physical);
+        };
+        press(
+            &mut host,
+            NamedKey::ArrowUp,
+            KeyCode::ArrowUp,
+            KeyLocation::Standard,
+        );
+        press(
+            &mut host,
+            NamedKey::ArrowUp,
+            KeyCode::Numpad8,
+            KeyLocation::Numpad,
+        );
+        press(
+            &mut host,
+            NamedKey::Enter,
+            KeyCode::NumpadEnter,
+            KeyLocation::Numpad,
+        );
+        let mut processor = terminal41::TerminalProcessor::new();
+        processor.process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b>");
+        press(
+            &mut host,
+            NamedKey::Home,
+            KeyCode::Numpad7,
+            KeyLocation::Numpad,
+        );
+        processor.process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b<");
+        press(
+            &mut host,
+            NamedKey::ArrowUp,
+            KeyCode::ArrowUp,
+            KeyLocation::Standard,
+        );
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(
+            read_pty_until(&mut reader, b"|", timeout),
+            b"\x1bA\x1bA\x1b?x\x1b?x\x1b?M\x1b?M77\x1b[1;1:1A\x1b[1;1:2A\x1b[1;1:3A|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn detaching_a_tab_releases_its_held_kitty_key() {
         use super::super::tests::headless_host;
         use super::super::tests::read_pty_until;
@@ -3478,7 +3610,7 @@ mod tests {
             None,
         );
         let mut detached = host.take_input_endpoint(tab).unwrap();
-        handle_key_release(&mut host, physical, &key);
+        handle_key_release(&mut host, physical);
         detached.writer.write(b"|").unwrap();
         assert_eq!(
             read_pty_until(&mut reader, b"|", timeout),
@@ -3541,8 +3673,8 @@ mod tests {
             }
             let enter = Key::Named(NamedKey::Enter);
             press(&mut host, enter.clone(), KeyCode::Enter);
-            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter), &enter);
-            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA), &held);
+            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
+            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA));
             press(&mut host, Key::Named(NamedKey::Escape), KeyCode::Escape);
             let state = host.render.input_state.lock();
             assert!(state.tab_context_menu.is_none() && state.gutter_popup.is_none());
@@ -3633,8 +3765,8 @@ mod tests {
                 host.render.input_state.lock().toast.as_ref().unwrap().text,
                 "Terminal input was dropped: the queue is full"
             );
-            handle_key_release(&mut host, rejected_physical, &rejected_key);
-            handle_key_release(&mut host, physical, &key);
+            handle_key_release(&mut host, rejected_physical);
+            handle_key_release(&mut host, physical);
             assert_eq!(
                 read_pty_until(&mut reader, b"\x1b[97;1:3u", timeout),
                 b"\x1b[97;1:3u",
@@ -3810,7 +3942,7 @@ mod tests {
                     None,
                 );
             }
-            handle_key_release(&mut host, physical, &enter);
+            handle_key_release(&mut host, physical);
             host.input
                 .endpoints
                 .get_mut(&tab)
@@ -4027,11 +4159,7 @@ mod tests {
         for _ in 0..3 {
             press(&mut host, true);
         }
-        handle_key_release(
-            &mut host,
-            PhysicalKey::Code(KeyCode::KeyW),
-            &Key::Character("W".into()),
-        );
+        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyW));
         assert!(actions.try_recv().is_err());
         assert!(host.keyboard.forwarded_keys.is_empty());
         host.keyboard.modifiers = ModifiersState::empty();
@@ -4173,11 +4301,7 @@ mod tests {
                 key,
                 Some("\r".into()),
             );
-            handle_key_release(
-                host,
-                PhysicalKey::Code(KeyCode::KeyM),
-                &Key::Character("m".into()),
-            );
+            handle_key_release(host, PhysicalKey::Code(KeyCode::KeyM));
             host.keyboard.modifiers = ModifiersState::empty();
         };
         let deliver_clipboard_reply = |host: &mut WindowHost| loop {
@@ -4723,7 +4847,7 @@ mod tests {
                 key.clone(),
                 None,
             );
-            handle_key_release(host, physical, &key);
+            handle_key_release(host, physical);
         };
         let acknowledge = |host: &WindowHost| {
             let state = host.render.input_state.lock();
@@ -4824,7 +4948,7 @@ mod tests {
         press(&mut host, false);
         assert!(host.modals.recording_popup.is_none());
         assert!(host.render.input_state.lock().command_palette.is_some());
-        handle_key_release(&mut host, physical, &key);
+        handle_key_release(&mut host, physical);
         host.metrics.window_size = size;
         press(&mut host, false);
         assert!(host.modals.recording_popup.is_some());
@@ -4838,10 +4962,10 @@ mod tests {
         assert!(
             host.input.endpoints[&tab].recording_start == super::super::state::RecordingStart::Idle
         );
-        handle_key_release(&mut host, physical, &key);
+        handle_key_release(&mut host, physical);
         press(&mut host, false);
         assert!(host.modals.recording_popup.is_some());
-        handle_key_release(&mut host, physical, &key);
+        handle_key_release(&mut host, physical);
         for height in [40, size.1] {
             host.metrics.window_size.1 = height;
             {
@@ -4857,7 +4981,7 @@ mod tests {
             press(&mut host, false);
             if height == 40 {
                 assert!(host.modals.recording_popup.is_some());
-                handle_key_release(&mut host, physical, &key);
+                handle_key_release(&mut host, physical);
             }
         }
         assert!(host.modals.recording_popup.is_none());

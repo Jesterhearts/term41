@@ -112,6 +112,28 @@ pub(crate) fn kitty_encode_input(
     flags: KittyFlags,
     c1_mode: C1Mode,
 ) -> Option<Vec<u8>> {
+    kitty_encode_event(input, flags, c1_mode).map(|(bytes, _)| bytes)
+}
+
+pub(crate) fn kitty_encode_press(
+    input: KittyInput<'_>,
+    flags: KittyFlags,
+    c1_mode: C1Mode,
+) -> Option<(Vec<u8>, Option<KittyKeyIdentity>)> {
+    let (bytes, identity) = kitty_encode_event(input, flags, c1_mode)?;
+    Some((
+        bytes,
+        flags
+            .contains(KittyFlags::REPORT_EVENT_TYPES)
+            .then_some(identity),
+    ))
+}
+
+fn kitty_encode_event(
+    input: KittyInput<'_>,
+    flags: KittyFlags,
+    c1_mode: C1Mode,
+) -> Option<(Vec<u8>, KittyKeyIdentity)> {
     if flags.is_empty()
         || (input.event_type == KittyKeyEventType::Release
             && !flags.contains(KittyFlags::REPORT_EVENT_TYPES))
@@ -131,64 +153,123 @@ pub(crate) fn kitty_encode_input(
         .text
         .is_some_and(|text| text.chars().any(is_associated_text_codepoint));
 
-    match input.key {
+    let (identity, accepts_text) = match input.key {
         Key::Character(text) => {
             if input.location == KeyLocation::Numpad
                 && (all_as_escape || disambiguate && !produces_text)
                 && let Some(code) = kitty_numpad_code(input.key, input.physical)
             {
-                return Some(format_csi_u(
-                    KittyKeyCodes::new(code),
-                    mod_bits,
-                    report_events.then_some(input.event_type),
-                    report_text.then_some(input.text).flatten(),
-                    c1_mode,
-                ));
-            }
+                (KittyKeyIdentity::csi_u(code), true)
+            } else {
+                let has_non_shift_modifier =
+                    mod_bits & !(KittyKeys::SHIFT.bits() | LOCK_MODIFIERS) != 0;
+                if !(all_as_escape
+                    || disambiguate && has_non_shift_modifier
+                    || report_events && !produces_text)
+                {
+                    return None;
+                }
 
-            let has_non_shift_modifier =
-                mod_bits & !(KittyKeys::SHIFT.bits() | LOCK_MODIFIERS) != 0;
-            if !(all_as_escape
-                || disambiguate && has_non_shift_modifier
-                || report_events && !produces_text)
-            {
-                return None;
+                let primary = key_character(input.key_without_modifiers)
+                    .or_else(|| text.to_lowercase().chars().next())?
+                    as u32;
+                let shifted = report_alternates
+                    .then(|| {
+                        shifted_key_code(input.key_without_modifiers, input.key, input.modifiers)
+                    })
+                    .flatten()
+                    .filter(|code| *code != primary);
+                let base = report_alternates
+                    .then(|| kitty_base_layout_code(input.physical))
+                    .flatten()
+                    .filter(|code| *code != primary);
+                (
+                    KittyKeyIdentity(KittyKeyForm::CsiU(KittyKeyCodes {
+                        primary,
+                        shifted,
+                        base,
+                    })),
+                    true,
+                )
             }
-
-            let primary = key_character(input.key_without_modifiers)
-                .or_else(|| text.to_lowercase().chars().next())? as u32;
-            let shifted = report_alternates
-                .then(|| shifted_key_code(input.key_without_modifiers, input.key, input.modifiers))
-                .flatten()
-                .filter(|code| *code != primary);
-            let base = report_alternates
-                .then(|| kitty_base_layout_code(input.physical))
-                .flatten()
-                .filter(|code| *code != primary);
-            Some(format_csi_u(
-                KittyKeyCodes {
-                    primary,
-                    shifted,
-                    base,
-                },
-                mod_bits,
-                report_events.then_some(input.event_type),
-                report_text.then_some(input.text).flatten(),
-                c1_mode,
-            ))
         }
-        Key::Named(named) => kitty_encode_named(
+        Key::Named(named) => kitty_named_identity(
             *named,
             input.location,
             input.physical,
-            input.text,
             produces_text,
             mod_bits,
             flags,
-            input.event_type,
+        )?,
+        _ => return None,
+    };
+    let text = if report_text && accepts_text {
+        input.text
+    } else {
+        None
+    };
+    Some((
+        identity.encode(
+            mod_bits,
+            report_events.then_some(input.event_type),
+            text,
             c1_mode,
         ),
-        _ => None,
+        identity,
+    ))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct KittyKeyIdentity(KittyKeyForm);
+
+#[derive(Clone, Copy)]
+enum KittyKeyForm {
+    CsiU(KittyKeyCodes),
+    Letter(char),
+    Tilde(u32),
+}
+
+impl KittyKeyIdentity {
+    fn csi_u(code: u32) -> Self {
+        Self(KittyKeyForm::CsiU(KittyKeyCodes::new(code)))
+    }
+
+    fn encode(
+        self,
+        mod_bits: u8,
+        event: Option<KittyKeyEventType>,
+        text: Option<&str>,
+        c1_mode: C1Mode,
+    ) -> Vec<u8> {
+        match self.0 {
+            KittyKeyForm::CsiU(mut codes) => {
+                if mod_bits & KittyKeys::SHIFT.bits() == 0 {
+                    codes.shifted = None;
+                }
+                format_csi_u(codes, mod_bits, event, text, c1_mode)
+            }
+            KittyKeyForm::Letter(action) if mod_bits == 0 && event.is_none() => {
+                encode_csi_bytes(format_args!("{action}"), c1_mode)
+            }
+            KittyKeyForm::Letter(action) => {
+                format_legacy_function_key(1, mod_bits, event, action, c1_mode)
+            }
+            KittyKeyForm::Tilde(code) => format_legacy_tilde_key(code, mod_bits, event, c1_mode),
+        }
+    }
+
+    pub(crate) fn release(
+        self,
+        modifiers: ModifiersState,
+        lock_keys: KittyKeys,
+        c1_mode: C1Mode,
+    ) -> Vec<u8> {
+        self.encode(
+            kitty_modifier_bits(modifiers, lock_keys),
+            Some(KittyKeyEventType::Release),
+            None,
+            c1_mode,
+        )
     }
 }
 
@@ -274,35 +355,23 @@ pub(crate) fn kitty_encode_ime_commit(
     format_csi_u(KittyKeyCodes::new(0), 0, None, Some(text), c1_mode)
 }
 
-fn kitty_encode_named(
+fn kitty_named_identity(
     named: NamedKey,
     location: KeyLocation,
     physical: PhysicalKey,
-    text: Option<&str>,
     produces_text: bool,
     mod_bits: u8,
     flags: KittyFlags,
-    event_type: KittyKeyEventType,
-    c1_mode: C1Mode,
-) -> Option<Vec<u8>> {
+) -> Option<(KittyKeyIdentity, bool)> {
     let all_as_escape = flags.contains(KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES);
     let disambiguate = all_as_escape || flags.contains(KittyFlags::DISAMBIGUATE_ESCAPE_CODES);
     let report_events = flags.contains(KittyFlags::REPORT_EVENT_TYPES);
-    let report_text = all_as_escape
-        && flags.contains(KittyFlags::REPORT_ASSOCIATED_TEXT)
-        && event_type != KittyKeyEventType::Release;
 
     if location == KeyLocation::Numpad
         && disambiguate
         && let Some(code) = kitty_numpad_code(&Key::Named(named), physical)
     {
-        return Some(format_csi_u(
-            KittyKeyCodes::new(code),
-            mod_bits,
-            report_events.then_some(event_type),
-            None,
-            c1_mode,
-        ));
+        return Some((KittyKeyIdentity::csi_u(code), false));
     }
 
     let direct_code = match named {
@@ -328,13 +397,7 @@ fn kitty_encode_named(
         if !encode {
             return None;
         }
-        return Some(format_csi_u(
-            KittyKeyCodes::new(cp),
-            mod_bits,
-            report_events.then_some(event_type),
-            report_text.then_some(text).flatten(),
-            c1_mode,
-        ));
+        return Some((KittyKeyIdentity::csi_u(cp), true));
     }
 
     let arrow_action = match named {
@@ -350,16 +413,7 @@ fn kitty_encode_named(
         if !all_as_escape && !report_events && (!disambiguate || mod_bits == 0) {
             return None;
         }
-        if mod_bits == 0 && !report_events {
-            return Some(encode_csi_bytes(format_args!("{action}"), c1_mode));
-        }
-        return Some(format_legacy_function_key(
-            1,
-            mod_bits,
-            report_events.then_some(event_type),
-            action,
-            c1_mode,
-        ));
+        return Some((KittyKeyIdentity(KittyKeyForm::Letter(action)), false));
     }
 
     let tilde_code = match named {
@@ -373,12 +427,7 @@ fn kitty_encode_named(
         if !all_as_escape && !report_events && (!disambiguate || mod_bits == 0) {
             return None;
         }
-        return Some(format_legacy_tilde_key(
-            code,
-            mod_bits,
-            report_events.then_some(event_type),
-            c1_mode,
-        ));
+        return Some((KittyKeyIdentity(KittyKeyForm::Tilde(code)), false));
     }
 
     let f1_4 = match named {
@@ -392,16 +441,7 @@ fn kitty_encode_named(
         if !all_as_escape && !report_events && (!disambiguate || mod_bits == 0) {
             return None;
         }
-        if mod_bits == 0 && !report_events {
-            return Some(encode_csi_bytes(format_args!("{action}"), c1_mode));
-        }
-        return Some(format_legacy_function_key(
-            1,
-            mod_bits,
-            report_events.then_some(event_type),
-            action,
-            c1_mode,
-        ));
+        return Some((KittyKeyIdentity(KittyKeyForm::Letter(action)), false));
     }
 
     let f_tilde = match named {
@@ -420,27 +460,15 @@ fn kitty_encode_named(
         if !all_as_escape && !report_events && (!disambiguate || mod_bits == 0) {
             return None;
         }
-        return Some(format_legacy_tilde_key(
-            code,
-            mod_bits,
-            report_events.then_some(event_type),
-            c1_mode,
-        ));
+        return Some((KittyKeyIdentity(KittyKeyForm::Tilde(code)), false));
     }
 
     if is_modifier_key(named) && !all_as_escape {
         return None;
     }
     let code = kitty_named_code(named, location, physical)?;
-    (all_as_escape || report_events || disambiguate).then(|| {
-        format_csi_u(
-            KittyKeyCodes::new(code),
-            mod_bits,
-            report_events.then_some(event_type),
-            None,
-            c1_mode,
-        )
-    })
+    (all_as_escape || report_events || disambiguate)
+        .then_some((KittyKeyIdentity::csi_u(code), false))
 }
 
 fn is_modifier_key(named: NamedKey) -> bool {
@@ -701,10 +729,12 @@ pub(crate) fn legacy_encode_named(
     app_cursor_keys: bool,
     app_keypad: bool,
     c1_mode: C1Mode,
+    vt52_mode: bool,
 ) -> Option<Vec<u8>> {
     let mod_param = legacy_modifier_param(mods);
 
-    if mod_param == 0
+    if !vt52_mode
+        && mod_param == 0
         && app_keypad
         && location == KeyLocation::Numpad
         && let Some(ch) = application_keypad_final(key)
@@ -732,7 +762,9 @@ pub(crate) fn legacy_encode_named(
         _ => None,
     };
     if let Some(ch) = arrow_final {
-        return if mod_param > 0 {
+        return if vt52_mode {
+            Some(vec![0x1b, ch as u8])
+        } else if mod_param > 0 {
             Some(encode_csi_bytes(format_args!("1;{mod_param}{ch}"), c1_mode))
         } else if app_cursor_keys {
             Some(encode_ss3_bytes(ch, c1_mode))
@@ -766,12 +798,14 @@ pub(crate) fn legacy_encode_named(
     let f1_4_final = match key {
         NamedKey::F1 => Some('P'),
         NamedKey::F2 => Some('Q'),
-        NamedKey::F3 if mod_param == 0 => Some('R'),
+        NamedKey::F3 if vt52_mode || mod_param == 0 => Some('R'),
         NamedKey::F4 => Some('S'),
         _ => None,
     };
     if let Some(ch) = f1_4_final {
-        return if mod_param > 0 {
+        return if vt52_mode {
+            Some(vec![0x1b, ch as u8])
+        } else if mod_param > 0 {
             Some(encode_csi_bytes(format_args!("1;{mod_param}{ch}"), c1_mode))
         } else {
             Some(encode_ss3_bytes(ch, c1_mode))
@@ -848,6 +882,54 @@ fn application_keypad_final(key: NamedKey) -> Option<char> {
     }
 }
 
+fn application_keypad_character_final(code: KeyCode) -> Option<char> {
+    Some(match code {
+        KeyCode::Numpad0 => 'p',
+        KeyCode::Numpad1 => 'q',
+        KeyCode::Numpad2 => 'r',
+        KeyCode::Numpad3 => 's',
+        KeyCode::Numpad4 => 't',
+        KeyCode::Numpad5 => 'u',
+        KeyCode::Numpad6 => 'v',
+        KeyCode::Numpad7 => 'w',
+        KeyCode::Numpad8 => 'x',
+        KeyCode::Numpad9 => 'y',
+        KeyCode::NumpadDecimal => 'n',
+        KeyCode::NumpadComma => 'l',
+        KeyCode::NumpadDivide => 'o',
+        KeyCode::NumpadMultiply => 'j',
+        KeyCode::NumpadSubtract => 'm',
+        KeyCode::NumpadAdd => 'k',
+        _ => return None,
+    })
+}
+
+pub(crate) fn vt52_encode_keypad(
+    key: &Key,
+    physical: PhysicalKey,
+    app_keypad: bool,
+    num_lock: bool,
+) -> Option<Vec<u8>> {
+    let code = match physical {
+        PhysicalKey::Code(code) => code,
+        _ if *key == Key::Named(NamedKey::Enter) => KeyCode::NumpadEnter,
+        _ => return None,
+    };
+    let final_byte = match code {
+        KeyCode::NumpadEnter => 'M',
+        KeyCode::NumpadEqual => 'X',
+        _ => application_keypad_character_final(code)?,
+    };
+    if app_keypad && (!num_lock || !matches!(key, Key::Character(_))) {
+        return Some(vec![0x1b, b'?', final_byte as u8]);
+    }
+    let text = match key {
+        Key::Character(text) => text.as_str(),
+        _ => "",
+    };
+    Some(numeric_keypad_bytes(code, text))
+}
+
 pub(crate) fn legacy_encode_numpad_character(
     text: &str,
     location: KeyLocation,
@@ -867,53 +949,43 @@ pub(crate) fn legacy_encode_numpad_character(
     };
 
     if app_keypad && !num_lock {
-        let ch = match code {
-            KeyCode::Numpad0 => 'p',
-            KeyCode::Numpad1 => 'q',
-            KeyCode::Numpad2 => 'r',
-            KeyCode::Numpad3 => 's',
-            KeyCode::Numpad4 => 't',
-            KeyCode::Numpad5 => 'u',
-            KeyCode::Numpad6 => 'v',
-            KeyCode::Numpad7 => 'w',
-            KeyCode::Numpad8 => 'x',
-            KeyCode::Numpad9 => 'y',
-            KeyCode::NumpadDecimal => 'n',
-            KeyCode::NumpadComma => 'l',
-            KeyCode::NumpadDivide => 'o',
-            KeyCode::NumpadMultiply => 'j',
-            KeyCode::NumpadSubtract => 'm',
-            KeyCode::NumpadAdd => 'k',
-            _ => return None,
-        };
+        let ch = application_keypad_character_final(code)?;
         Some(encode_ss3_bytes(ch, c1_mode))
     } else {
-        let bytes = match code {
-            KeyCode::Numpad0 => b"0".to_vec(),
-            KeyCode::Numpad1 => b"1".to_vec(),
-            KeyCode::Numpad2 => b"2".to_vec(),
-            KeyCode::Numpad3 => b"3".to_vec(),
-            KeyCode::Numpad4 => b"4".to_vec(),
-            KeyCode::Numpad5 => b"5".to_vec(),
-            KeyCode::Numpad6 => b"6".to_vec(),
-            KeyCode::Numpad7 => b"7".to_vec(),
-            KeyCode::Numpad8 => b"8".to_vec(),
-            KeyCode::Numpad9 => b"9".to_vec(),
-            KeyCode::NumpadDecimal | KeyCode::NumpadComma
-                if text.chars().count() == 1
-                    && !text.chars().any(|ch| ch.is_control() || ch.is_whitespace()) =>
-            {
-                text.as_bytes().to_vec()
-            }
-            KeyCode::NumpadDecimal => b".".to_vec(),
-            KeyCode::NumpadComma => b",".to_vec(),
-            KeyCode::NumpadDivide => b"/".to_vec(),
-            KeyCode::NumpadMultiply => b"*".to_vec(),
-            KeyCode::NumpadSubtract => b"-".to_vec(),
-            KeyCode::NumpadAdd => b"+".to_vec(),
-            _ => text.as_bytes().to_vec(),
-        };
-        Some(bytes)
+        Some(numeric_keypad_bytes(code, text))
+    }
+}
+
+fn numeric_keypad_bytes(
+    code: KeyCode,
+    text: &str,
+) -> Vec<u8> {
+    match code {
+        KeyCode::Numpad0 => b"0".to_vec(),
+        KeyCode::Numpad1 => b"1".to_vec(),
+        KeyCode::Numpad2 => b"2".to_vec(),
+        KeyCode::Numpad3 => b"3".to_vec(),
+        KeyCode::Numpad4 => b"4".to_vec(),
+        KeyCode::Numpad5 => b"5".to_vec(),
+        KeyCode::Numpad6 => b"6".to_vec(),
+        KeyCode::Numpad7 => b"7".to_vec(),
+        KeyCode::Numpad8 => b"8".to_vec(),
+        KeyCode::Numpad9 => b"9".to_vec(),
+        KeyCode::NumpadDecimal | KeyCode::NumpadComma
+            if text.chars().count() == 1
+                && !text.chars().any(|ch| ch.is_control() || ch.is_whitespace()) =>
+        {
+            text.as_bytes().to_vec()
+        }
+        KeyCode::NumpadDecimal => b".".to_vec(),
+        KeyCode::NumpadComma => b",".to_vec(),
+        KeyCode::NumpadDivide => b"/".to_vec(),
+        KeyCode::NumpadMultiply => b"*".to_vec(),
+        KeyCode::NumpadSubtract => b"-".to_vec(),
+        KeyCode::NumpadAdd => b"+".to_vec(),
+        KeyCode::NumpadEnter => b"\r".to_vec(),
+        KeyCode::NumpadEqual => b"=".to_vec(),
+        _ => text.as_bytes().to_vec(),
     }
 }
 
@@ -1353,6 +1425,65 @@ mod kitty_encode_tests {
     }
 
     #[test]
+    fn kitty_release_preserves_primary_and_base_codes_but_omits_unheld_shift() {
+        let key = char_key("?");
+        let unmodified = char_key("ß");
+        let flags = KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+            | KittyFlags::REPORT_EVENT_TYPES
+            | KittyFlags::REPORT_ALTERNATE_KEYS
+            | KittyFlags::REPORT_ASSOCIATED_TEXT;
+        let (press, release) = kitty_encode_press(
+            KittyInput {
+                key: &key,
+                key_without_modifiers: &unmodified,
+                text: Some("?"),
+                location: KeyLocation::Standard,
+                physical: PhysicalKey::Code(KeyCode::Minus),
+                modifiers: ModifiersState::SHIFT,
+                lock_keys: KittyKeys::empty(),
+                event_type: KittyKeyEventType::Press,
+            },
+            flags,
+            C1Mode::SevenBit,
+        )
+        .unwrap();
+        assert_eq!(press, b"\x1b[223:63:45;2:1;63u");
+        assert_eq!(
+            release.unwrap().release(
+                ModifiersState::empty(),
+                KittyKeys::CAPS_LOCK,
+                C1Mode::SevenBit
+            ),
+            b"\x1b[223::45;65:3u"
+        );
+    }
+
+    #[test]
+    fn vt52_arrows_and_pf_keys_ignore_ansi_modifier_and_c1_modes() {
+        for (key, expected) in [
+            (NamedKey::ArrowUp, b"\x1bA"),
+            (NamedKey::ArrowDown, b"\x1bB"),
+            (NamedKey::ArrowRight, b"\x1bC"),
+            (NamedKey::ArrowLeft, b"\x1bD"),
+            (NamedKey::F1, b"\x1bP"),
+            (NamedKey::F2, b"\x1bQ"),
+            (NamedKey::F3, b"\x1bR"),
+            (NamedKey::F4, b"\x1bS"),
+        ] {
+            let bytes = legacy_encode_named(
+                key,
+                KeyLocation::Standard,
+                ModifiersState::SHIFT,
+                true,
+                true,
+                C1Mode::EightBit,
+                true,
+            );
+            assert_eq!(bytes.as_deref(), Some(expected.as_slice()));
+        }
+    }
+
+    #[test]
     fn legacy_app_cursor_keys_use_8bit_ss3_when_requested() {
         let bytes = legacy_encode_named(
             NamedKey::ArrowUp,
@@ -1361,6 +1492,7 @@ mod kitty_encode_tests {
             true,
             false,
             C1Mode::EightBit,
+            false,
         )
         .expect("encoded");
         assert_eq!(bytes, b"\x8fA");
@@ -1403,6 +1535,7 @@ mod kitty_encode_tests {
                     app_cursor,
                     app_keypad,
                     C1Mode::SevenBit,
+                    false,
                 )
                 .unwrap()
             };
@@ -1421,6 +1554,7 @@ mod kitty_encode_tests {
                 false,
                 false,
                 C1Mode::SevenBit,
+                false,
             ),
             Some(b"\x1b\r".to_vec())
         );
@@ -1432,6 +1566,7 @@ mod kitty_encode_tests {
                 false,
                 false,
                 C1Mode::SevenBit,
+                false,
             ),
             Some(b"\x08".to_vec())
         );
@@ -1443,6 +1578,7 @@ mod kitty_encode_tests {
                 false,
                 false,
                 C1Mode::SevenBit,
+                false,
             ),
             Some(b"\x1b\x1b[Z".to_vec())
         );
@@ -1507,6 +1643,7 @@ mod kitty_encode_tests {
             false,
             true,
             C1Mode::SevenBit,
+            false,
         )
         .expect("encoded");
         assert_eq!(bytes, b"\x1bOM");

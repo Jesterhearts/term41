@@ -42,6 +42,7 @@ use crate::command_catalog::CommandCatalog;
 use crate::history_runtime::HistoryWriter;
 use crate::output_recording::RecorderControl;
 use crate::renderer;
+use crate::renderer::KittyKeyIdentity;
 use crate::renderer::PermissionModal;
 use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
@@ -626,7 +627,7 @@ pub(crate) struct ForwardedKey {
     pub(crate) tab_id: TabId,
     pub(crate) deferred: bool,
     pub(crate) encoding: ForwardedKeyEncoding,
-    pub(crate) release: Option<pty_pipe41::WriteReservation>,
+    pub(crate) release: Option<(KittyKeyIdentity, pty_pipe41::WriteReservation)>,
 }
 
 #[derive(Clone)]
