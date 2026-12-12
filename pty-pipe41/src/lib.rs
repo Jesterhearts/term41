@@ -83,6 +83,8 @@ pub const MAX_BUFFER: usize = MAX_READ_CHUNK * 2; // 128 KB
 // Allocate this space only when there is input to queue.
 const MAX_QUEUED_INPUT: usize = 128 * 1024 * 1024;
 const IO_RETRY_INTERVAL: Duration = Duration::from_millis(20);
+const MAX_PASTE_WRITE: usize = 4096;
+const INTERRUPT_HEADROOM: usize = 128;
 
 pub enum LaunchCommand {
     Argv(Vec<OsString>),
@@ -441,7 +443,9 @@ pub struct WriteReservation {
 
 impl Drop for WriteReservation {
     fn drop(&mut self) {
-        self.queue.lock().reserved -= self.bytes;
+        if self.bytes != 0 {
+            self.queue.lock().reserved -= self.bytes;
+        }
     }
 }
 
@@ -451,6 +455,7 @@ struct WriterQueue {
     bytes: usize,
     reserved: usize,
     deferred: Option<Vec<u8>>,
+    active_paste: Option<bool>,
     closed: bool,
     failure: Option<String>,
     on_failure: Option<Box<dyn FnOnce(String) + Send>>,
@@ -462,6 +467,15 @@ impl WriterQueue {
         self.chunks.clear();
         self.bytes = 0;
         self.deferred = None;
+        self.active_paste = None;
+    }
+
+    fn available(
+        &self,
+        capacity: usize,
+    ) -> usize {
+        capacity
+            .saturating_sub(self.bytes + self.reserved + self.deferred.as_ref().map_or(0, Vec::len))
     }
 
     fn finish_chunk(
@@ -469,8 +483,30 @@ impl WriterQueue {
         len: usize,
     ) {
         if !self.closed {
+            self.active_paste = None;
             self.bytes -= len;
         }
+    }
+
+    fn cancel_pastes(&mut self) -> Option<usize> {
+        let mut first = if self.active_paste == Some(false) {
+            self.active_paste = Some(true);
+            Some(0)
+        } else {
+            None
+        };
+        let mut index = 0;
+        self.chunks.retain(|chunk| {
+            if chunk.paste.is_some() {
+                self.bytes -= chunk.bytes.len();
+                first.get_or_insert(index);
+                false
+            } else {
+                index += 1;
+                true
+            }
+        });
+        first
     }
 
     fn push(
@@ -485,6 +521,7 @@ impl WriterQueue {
         if let Some(last) = self.chunks.back_mut()
             && permitted.is_none()
             && last.permitted.is_none()
+            && last.paste.is_none()
             && last.bytes.len() + bytes.len() <= MAX_READ_CHUNK
         {
             last.bytes.extend_from_slice(bytes);
@@ -492,15 +529,44 @@ impl WriterQueue {
             self.chunks.push_back(WriterChunk {
                 bytes: bytes.to_vec(),
                 permitted,
+                paste: None,
             });
         }
     }
 }
 
-#[derive(Default)]
 struct WriterChunk {
     bytes: Vec<u8>,
     permitted: Option<Box<dyn Fn() -> bool + Send>>,
+    paste: Option<WriterPaste>,
+}
+
+struct WriterPaste {
+    frame_len: usize,
+}
+
+impl WriterPaste {
+    fn new(
+        data: &[u8],
+        bracketed: bool,
+    ) -> io::Result<Self> {
+        let frame_len = if !bracketed {
+            0
+        } else if data
+            .strip_prefix(b"\x1b[200~")
+            .is_some_and(|body| body.ends_with(b"\x1b[201~"))
+        {
+            6
+        } else if data
+            .strip_prefix(b"\x9b200~")
+            .is_some_and(|body| body.ends_with(b"\x9b201~"))
+        {
+            5
+        } else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        Ok(Self { frame_len })
+    }
 }
 
 impl Pty {
@@ -1251,8 +1317,7 @@ impl PtyWriter {
         if queue.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let held = queue.deferred.as_ref().map_or(0, Vec::len);
-        if bytes > self.capacity - queue.bytes - queue.reserved - held {
+        if bytes > queue.available(self.capacity) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         queue.reserved += bytes;
@@ -1271,10 +1336,21 @@ impl PtyWriter {
         if !Arc::ptr_eq(&self.queue, &reservation.queue) || data.len() > reservation.bytes {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        // This writer is the only producer. The pump can only free capacity
-        // between releasing the reservation and enqueuing the message.
-        drop(reservation);
-        self.enqueue(data, reply, None)
+        let mut queue = self.queue.lock();
+        if queue.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        queue.reserved -= reservation.bytes;
+        let mut reservation = reservation;
+        reservation.bytes = 0;
+        if !reply && let Some(deferred) = &mut queue.deferred {
+            deferred.extend_from_slice(data);
+        } else {
+            queue.push(data, None);
+        }
+        drop(queue);
+        self.pump.unpark();
+        Ok(())
     }
 
     /// Queue a terminal-generated reply without waiting for a pending paste.
@@ -1314,8 +1390,7 @@ impl PtyWriter {
             debug!("Discarding PTY input: writer is closed");
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let held = queue.deferred.as_ref().map_or(0, Vec::len);
-        if data.len() > self.capacity - queue.bytes - queue.reserved - held {
+        if data.len() > queue.available(self.capacity) {
             debug!(
                 "Discarding {} bytes of PTY input: queue is full",
                 data.len()
@@ -1343,30 +1418,76 @@ impl PtyWriter {
 
     /// Send the paste followed by held user input, or discard both if
     /// the transaction no longer fits.
-    pub fn finish_deferred_write(
+    pub fn finish_deferred_paste(
         &mut self,
         data: &[u8],
+        bracketed: bool,
     ) -> io::Result<()> {
         let mut queue = self.queue.lock();
         if queue.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
         let deferred = queue.deferred.take().unwrap_or_default();
-        // Replies also account for the bytes reserved by deferred writes.
-        if data.len() > self.capacity - queue.bytes - queue.reserved - deferred.len() {
+        let paste = WriterPaste::new(data, bracketed)?;
+        if data.len() + deferred.len() > queue.available(self.capacity) {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        queue.push(data, None);
+        if !data.is_empty() {
+            queue.bytes += data.len();
+            queue.chunks.push_back(WriterChunk {
+                bytes: data.to_vec(),
+                permitted: None,
+                paste: Some(paste),
+            });
+        }
         if !deferred.is_empty() {
             queue.bytes += deferred.len();
             queue.chunks.push_back(WriterChunk {
                 bytes: deferred,
                 permitted: None,
+                paste: None,
             });
         }
         drop(queue);
         self.pump.unpark();
         Ok(())
+    }
+
+    pub fn write_interrupt(
+        &mut self,
+        data: &[u8],
+        release_bytes: usize,
+    ) -> io::Result<Option<WriteReservation>> {
+        let mut queue = self.queue.lock();
+        if queue.closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        queue.deferred = None;
+        let position = queue.cancel_pastes();
+        let capacity = self.capacity + position.map_or(0, |_| INTERRUPT_HEADROOM);
+        if data.len().saturating_add(release_bytes) > queue.available(capacity) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        if let Some(position) = position {
+            queue.bytes += data.len();
+            queue.chunks.insert(
+                position,
+                WriterChunk {
+                    bytes: data.to_vec(),
+                    permitted: None,
+                    paste: None,
+                },
+            );
+        } else {
+            queue.push(data, None);
+        }
+        queue.reserved += release_bytes;
+        drop(queue);
+        self.pump.unpark();
+        Ok((release_bytes != 0).then(|| WriteReservation {
+            queue: self.queue.clone(),
+            bytes: release_bytes,
+        }))
     }
 }
 
@@ -1388,61 +1509,81 @@ fn pump_writer(
     mut writer: impl Write,
     reader: WriterQueueReader,
 ) {
-    let mut chunk = WriterChunk::default();
-    let mut offset = 0;
-    loop {
-        if offset == chunk.bytes.len() {
-            let mut queue = reader.0.lock();
-            if queue.closed {
-                break;
-            }
-            let next = queue.chunks.pop_front();
-            drop(queue);
-            let Some(next) = next else {
-                thread::park();
-                continue;
-            };
-            chunk = next;
-            offset = 0;
-        }
-        if chunk
-            .permitted
-            .as_ref()
-            .is_some_and(|permitted| !permitted())
-        {
-            reader.0.lock().finish_chunk(chunk.bytes.len());
-            chunk = WriterChunk::default();
-            offset = 0;
-            continue;
-        }
-        if reader.0.lock().closed {
+    'pump: loop {
+        let mut queue = reader.0.lock();
+        if queue.closed {
             break;
         }
-        let end = (offset + MAX_READ_CHUNK).min(chunk.bytes.len());
-        match writer.write(&chunk.bytes[offset..end]) {
-            Ok(0) => {
-                fail_writer(&reader, io::ErrorKind::WriteZero.into());
+        let Some(chunk) = queue.chunks.pop_front() else {
+            drop(queue);
+            thread::park();
+            continue;
+        };
+        queue.active_paste = chunk.paste.as_ref().map(|_| false);
+        drop(queue);
+
+        let mut offset = 0;
+        let mut canceled_at = None;
+        while offset < chunk.bytes.len() {
+            if chunk
+                .permitted
+                .as_ref()
+                .is_some_and(|permitted| !permitted())
+            {
                 break;
             }
-            Ok(written) => {
-                offset += written;
-                // A partially written chunk still owns its entire allocation.
-                if offset == chunk.bytes.len() {
-                    let length = chunk.bytes.len();
-                    chunk = WriterChunk::default();
-                    offset = 0;
-                    reader.0.lock().finish_chunk(length);
+            let queue = reader.0.lock();
+            if queue.closed {
+                break 'pump;
+            }
+            let canceled = queue.active_paste == Some(true);
+            drop(queue);
+
+            let mut end = chunk.bytes.len();
+            let mut limit = MAX_READ_CHUNK;
+            if let Some(paste) = &chunk.paste {
+                limit = MAX_PASTE_WRITE;
+                if canceled {
+                    if offset == 0 || paste.frame_len == 0 {
+                        break;
+                    }
+                    let close = end - paste.frame_len;
+                    if offset < close {
+                        let prefix_end = *canceled_at.get_or_insert_with(|| {
+                            let mut boundary = offset.max(paste.frame_len);
+                            while boundary < close && chunk.bytes[boundary] & 0xc0 == 0x80 {
+                                boundary += 1;
+                            }
+                            boundary
+                        });
+                        if offset < prefix_end {
+                            end = prefix_end;
+                        } else {
+                            offset = close;
+                        }
+                    }
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::park_timeout(IO_RETRY_INTERVAL);
-            }
-            Err(error) => {
-                fail_writer(&reader, error);
-                break;
+            let end = (offset + limit).min(end);
+            match writer.write(&chunk.bytes[offset..end]) {
+                Ok(0) => {
+                    fail_writer(&reader, io::ErrorKind::WriteZero.into());
+                    break 'pump;
+                }
+                Ok(written) => offset += written,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::park_timeout(IO_RETRY_INTERVAL);
+                }
+                Err(error) => {
+                    fail_writer(&reader, error);
+                    break 'pump;
+                }
             }
         }
+        let len = chunk.bytes.len();
+        drop(chunk);
+        reader.0.lock().finish_chunk(len);
     }
 }
 
@@ -1975,7 +2116,7 @@ mod tests {
         for expected in b"abcreply" {
             assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), *expected);
         }
-        writer.finish_deferred_write(b"paste").unwrap();
+        writer.finish_deferred_paste(b"paste", false).unwrap();
         writer.write(b"ghi").unwrap();
         for expected in b"pastedefghi" {
             assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), *expected);
@@ -2034,7 +2175,7 @@ mod tests {
         writer.write(b"\r").unwrap();
         assert_eq!(
             writer
-                .finish_deferred_write(&too_large_with_held_input)
+                .finish_deferred_paste(&too_large_with_held_input, false)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::WouldBlock
@@ -2058,7 +2199,7 @@ mod tests {
         writer.begin_deferred_write().unwrap();
         writer.write(b"next").unwrap();
         writer.write_reply(&reply).unwrap();
-        writer.finish_deferred_write(&paste).unwrap();
+        writer.finish_deferred_paste(&paste, false).unwrap();
 
         let mut bytes = Vec::new();
         while bytes.len() < reply.len() + paste.len() + 4 {
@@ -2069,6 +2210,150 @@ mod tests {
         assert_eq!(actual_reply, reply);
         assert_eq!(actual_paste, paste);
         assert_eq!(next, b"next");
+    }
+
+    struct SteppedWriter {
+        attempted: mpsc::Sender<Vec<u8>>,
+        result: mpsc::Receiver<io::Result<usize>>,
+    }
+
+    impl Write for SteppedWriter {
+        fn write(
+            &mut self,
+            data: &[u8],
+        ) -> io::Result<usize> {
+            self.attempted.send(data.to_vec()).unwrap();
+            self.result.recv_timeout(TEST_TIMEOUT).unwrap()
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn stepped_writer(
+        capacity: usize
+    ) -> (
+        PtyWriter,
+        mpsc::Receiver<Vec<u8>>,
+        mpsc::Sender<io::Result<usize>>,
+    ) {
+        let (attempted, attempts) = mpsc::channel();
+        let (respond, result) = mpsc::channel();
+        let writer =
+            PtyWriter::spawn_with_capacity(SteppedWriter { attempted, result }, capacity).unwrap();
+        (writer, attempts, respond)
+    }
+
+    #[test]
+    fn interrupt_replaces_queued_paste_without_reordering_other_input() {
+        let (mut writer, attempted, respond) = stepped_writer(8192);
+        writer.write(b"before").unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"before");
+        writer.write_reply(b"reply").unwrap();
+        writer.begin_deferred_write().unwrap();
+        writer.write(b"held").unwrap();
+        writer
+            .finish_deferred_paste(b"\x1b[200~paste\x1b[201~", true)
+            .unwrap();
+        writer.write(b"after").unwrap();
+        writer.write_interrupt(b"\x03", 0).unwrap();
+        assert_eq!(writer.queue.lock().bytes, b"beforereply\x03heldafter".len());
+        respond.send(Ok(6)).unwrap();
+        for expected in [b"reply".as_slice(), b"\x03", b"heldafter"] {
+            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
+            respond.send(Ok(expected.len())).unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupt_skips_a_backpressured_raw_paste_and_preserves_release_reservation() {
+        let paste = vec![b'p'; MAX_PASTE_WRITE * 2];
+        let (mut writer, attempted, respond) = stepped_writer(paste.len());
+        writer.finish_deferred_paste(&paste, false).unwrap();
+        assert_eq!(
+            attempted.recv_timeout(TEST_TIMEOUT).unwrap(),
+            paste[..MAX_PASTE_WRITE]
+        );
+        respond.send(Ok(7)).unwrap();
+        assert_eq!(
+            attempted.recv_timeout(TEST_TIMEOUT).unwrap(),
+            paste[..MAX_PASTE_WRITE]
+        );
+        let press = b"\x1b[99;5:1u";
+        let release = b"\x1b[99;5:3u";
+        let reservation = writer.write_interrupt(press, 64).unwrap().unwrap();
+        writer.write_reserved(reservation, release, true).unwrap();
+        assert_eq!(writer.queue.lock().reserved, 0);
+        respond.send(Err(io::ErrorKind::WouldBlock.into())).unwrap();
+        let expected = [press.as_slice(), release].concat();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
+        respond.send(Ok(expected.len())).unwrap();
+    }
+
+    #[test]
+    fn canceled_bracketed_paste_finishes_partial_framing_before_interrupt() {
+        for (open, close) in [
+            (b"\x1b[200~".as_slice(), b"\x1b[201~".as_slice()),
+            (b"\x9b200~", b"\x9b201~"),
+        ] {
+            let body = "é".repeat(MAX_PASTE_WRITE);
+            let paste = [open, body.as_bytes(), close].concat();
+            for offset in [0, 1, open.len() + 1, MAX_PASTE_WRITE] {
+                let (mut writer, attempted, respond) = stepped_writer(paste.len());
+                writer.finish_deferred_paste(&paste, true).unwrap();
+                assert_eq!(
+                    attempted.recv_timeout(TEST_TIMEOUT).unwrap(),
+                    paste[..MAX_PASTE_WRITE]
+                );
+                writer.write_interrupt(b"\x03", 0).unwrap();
+                if offset == 0 {
+                    respond.send(Err(io::ErrorKind::WouldBlock.into())).unwrap();
+                } else {
+                    respond.send(Ok(offset)).unwrap();
+                    let mut boundary = offset.max(open.len());
+                    if (boundary - open.len()) % 2 != 0 {
+                        boundary += 1;
+                    }
+                    if boundary != offset {
+                        assert_eq!(
+                            attempted.recv_timeout(TEST_TIMEOUT).unwrap(),
+                            paste[offset..boundary]
+                        );
+                        respond.send(Ok(boundary - offset)).unwrap();
+                    }
+                    assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), close);
+                    respond.send(Ok(1)).unwrap();
+                    assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), close[1..]);
+                    respond.send(Ok(close.len() - 1)).unwrap();
+                }
+                assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"\x03");
+                respond.send(Ok(1)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_discards_a_canceled_paste_and_its_interrupt() {
+        let (mut writer, attempted, respond) = stepped_writer(8192);
+        writer
+            .finish_deferred_paste(b"\x1b[200~paste\x1b[201~", true)
+            .unwrap();
+        assert_eq!(
+            attempted.recv_timeout(TEST_TIMEOUT).unwrap(),
+            b"\x1b[200~paste\x1b[201~"
+        );
+        writer.write_interrupt(b"\x03", 0).unwrap();
+        writer.input_shutdown()();
+        assert_eq!(
+            writer.write_interrupt(b"\x03", 0).err().unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        respond.send(Ok(1)).unwrap();
+        assert_eq!(
+            attempted.recv_timeout(TEST_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 
     struct SendBytes(mpsc::Sender<Vec<u8>>);

@@ -196,6 +196,8 @@ pub(crate) struct PendingLocalPaste {
     pub(crate) requested_at: Instant,
     pub(crate) destination: LocalPasteDestination,
     pub(crate) skip_submit_guard: bool,
+    pub(crate) awaiting_consent: bool,
+    pub(crate) foreground: Option<u32>,
     pub(crate) editor_actions: Vec<DeferredEditorAction>,
     pub(crate) search_keys: Vec<(Key, ModifiersState)>,
 }
@@ -327,8 +329,16 @@ pub(crate) enum PermissionRequest {
     Clipboard(ClipboardRequest, Option<u32>),
     KittyFile(Box<KittyFileRequest>),
     ItermDownload(terminal41::ItermDownload),
-    SaveDownloadCopy { path: PathBuf, bytes: Vec<u8> },
+    SaveDownloadCopy {
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
     OpenLink(String),
+    RawPaste {
+        requested_at: Instant,
+        target: LocalPasteTarget,
+        text: String,
+    },
 }
 
 impl PermissionRequest {

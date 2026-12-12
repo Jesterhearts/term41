@@ -597,6 +597,7 @@ impl WindowHost {
     ) -> Option<super::InputEndpoint> {
         super::input::release_tab_keys(self, tab_id);
         super::mouse::release_tab_mouse_buttons(self, tab_id);
+        super::input::cancel_raw_paste_on_detach(self, tab_id);
         let mut endpoint = self.input.endpoints.remove(&tab_id);
         self.input.closing_tabs.remove(&tab_id);
         if self.input.window_focused

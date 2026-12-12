@@ -196,6 +196,19 @@ fn show_permission_modal(
             let escaped: String = url.chars().flat_map(char::escape_debug).collect();
             format!("Open link in browser\n{escaped}")
         }
+        PermissionRequest::RawPaste { text, .. } => {
+            let mut escaped = String::new();
+            for ch in text.chars() {
+                escaped.extend(ch.escape_debug());
+                if ch == '\n' {
+                    escaped.push('\n');
+                }
+            }
+            format!(
+                "Paste with line breaks without bracketed paste? This may submit commands \
+                 immediately.\nClipboard text (escaped):\n{escaped}"
+            )
+        }
     };
     let position = host
         .render
@@ -253,6 +266,24 @@ pub(crate) fn show_next_permission(host: &mut WindowHost) {
         if let Some((tab_id, next)) = queue.pop_front() {
             show_permission_modal(host, tab_id, next);
         }
+    }
+}
+
+pub(super) fn discard_stale_raw_paste_permissions(host: &mut WindowHost) {
+    let is_stale = |(tab_id, request): &(TabId, PermissionRequest)| {
+        let PermissionRequest::RawPaste { requested_at, .. } = request else {
+            return false;
+        };
+        !super::input::raw_paste_pending(&host.input, *tab_id, *requested_at)
+    };
+    host.modals
+        .queued_permission_requests
+        .retain(|entry| !is_stale(entry));
+    if host.modals.permission_modal.as_ref().is_some_and(|modal| {
+        matches!(&modal.request, PermissionRequest::RawPaste { requested_at, .. }
+            if !super::input::raw_paste_pending(&host.input, modal.tab_id, *requested_at))
+    }) {
+        settle_permission_modal(host, PermissionDecision::Deny);
     }
 }
 
