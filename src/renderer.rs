@@ -122,7 +122,11 @@ pub(crate) enum RenderEvent {
         keep: TabId,
         closing: Vec<TabId>,
     },
+    #[cfg(any(target_os = "macos", test))]
+    QuitWindow,
     CloseWindowConfirmed(Vec<TabId>),
+    #[cfg(any(target_os = "macos", test))]
+    CloseWindowConfirmationCanceled,
     CloseWindowAfterRecordings(Vec<TabId>),
     CloseTabAfterRecordings(TabId),
     CloseOtherTabsAfterRecordings {
@@ -202,6 +206,8 @@ pub struct RenderHost {
 
     should_exit: bool,
     waiting_for_recordings: bool,
+    #[cfg(any(target_os = "macos", test))]
+    quit_window: bool,
     #[cfg(feature = "hardware-accelerated")]
     launch_presented: bool,
 }
@@ -295,6 +301,8 @@ impl RenderHost {
             input_state,
             should_exit: false,
             waiting_for_recordings: false,
+            #[cfg(any(target_os = "macos", test))]
+            quit_window: false,
             #[cfg(feature = "hardware-accelerated")]
             launch_presented: false,
         }
@@ -832,8 +840,17 @@ impl RenderHost {
             RenderEvent::CloseOtherTabsAfterRecordings { keep, closing } => {
                 self.waiting_for_recordings = false;
                 self.close_selected_tabs(*keep, closing);
+                #[cfg(any(target_os = "macos", test))]
+                self.continue_quit_window();
+            }
+            #[cfg(any(target_os = "macos", test))]
+            RenderEvent::QuitWindow => {
+                self.quit_window = true;
+                self.continue_quit_window();
             }
             RenderEvent::CloseWindowConfirmed(tabs) => self.request_close_window(Some(tabs)),
+            #[cfg(any(target_os = "macos", test))]
+            RenderEvent::CloseWindowConfirmationCanceled => self.cancel_quit_window(),
             RenderEvent::CloseWindowAfterRecordings(tabs) => {
                 self.waiting_for_recordings = false;
                 let has_later_tabs = self.tabs.iter().any(|tab| !tabs.contains(&tab.id));
@@ -845,6 +862,8 @@ impl RenderHost {
                 }
                 if has_later_tabs {
                     self.sync_after_tabs_removed(0);
+                    #[cfg(any(target_os = "macos", test))]
+                    self.continue_quit_window();
                 } else {
                     self.should_exit = true;
                 }
@@ -854,8 +873,12 @@ impl RenderHost {
                 if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *id) {
                     self.close_tab(idx);
                 }
+                #[cfg(any(target_os = "macos", test))]
+                self.continue_quit_window();
             }
             RenderEvent::CancelWindowClose => {
+                #[cfg(any(target_os = "macos", test))]
+                self.cancel_quit_window();
                 self.waiting_for_recordings = false;
                 self.sync_active_input_tab();
             }
@@ -1921,6 +1944,20 @@ impl RenderHost {
             .send_event(WindowMessage::FinalizeTabRecordings(close));
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    fn continue_quit_window(&mut self) {
+        if self.quit_window && !self.should_exit {
+            self.request_close_window(None);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn cancel_quit_window(&mut self) {
+        if std::mem::take(&mut self.quit_window) {
+            self.proxy.send_event(WindowMessage::WindowCloseCanceled);
+        }
+    }
+
     fn request_close_window(
         &mut self,
         confirmed: Option<&[TabId]>,
@@ -2530,11 +2567,25 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
         endpoints.push(endpoint);
     }
 
-    renderer.request_close_window(None);
-    let message = messages.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(
-        matches!(message, AppEvent::Window(_, WindowMessage::ShowCloseWindowConfirmation(tabs)) if tabs == ids)
-    );
+    for requested in [
+        RenderEvent::Action(Action::CloseWindow),
+        RenderEvent::QuitWindow,
+    ] {
+        renderer.handle_render_event(&requested);
+        let message = messages.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(message, AppEvent::Window(_, WindowMessage::ShowCloseWindowConfirmation(tabs)) if tabs == ids)
+        );
+        renderer.handle_render_event(&RenderEvent::CloseWindowConfirmationCanceled);
+        if matches!(requested, RenderEvent::QuitWindow) {
+            assert!(matches!(
+                messages.try_recv(),
+                Ok(AppEvent::Window(_, WindowMessage::WindowCloseCanceled))
+            ));
+        }
+        assert!(messages.try_recv().is_err());
+        assert!(!renderer.should_exit);
+    }
     drop(endpoints);
 }
 
@@ -2597,17 +2648,32 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
 #[cfg(all(test, unix))]
 #[test]
 fn last_tab_close_waits_for_a_recording_past_the_app_shutdown_deadline() {
-    check_last_tab_recording_close(false);
+    check_last_tab_recording_close(RecordingCloseTrigger::Tab);
 }
 
 #[cfg(all(test, unix))]
 #[test]
 fn last_child_exit_waits_for_a_recording_past_the_app_shutdown_deadline() {
-    check_last_tab_recording_close(true);
+    check_last_tab_recording_close(RecordingCloseTrigger::ChildExit);
 }
 
 #[cfg(all(test, unix))]
-fn check_last_tab_recording_close(child_exited: bool) {
+#[test]
+fn quit_can_be_canceled_and_waits_for_recording_finalization_when_confirmed() {
+    check_last_tab_recording_close(RecordingCloseTrigger::Quit);
+}
+
+#[cfg(all(test, unix))]
+#[derive(Clone, Copy)]
+enum RecordingCloseTrigger {
+    Tab,
+    ChildExit,
+    Quit,
+}
+
+#[cfg(all(test, unix))]
+fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
+    let child_exited = matches!(trigger, RecordingCloseTrigger::ChildExit);
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
@@ -2749,11 +2815,13 @@ fn check_last_tab_recording_close(child_exited: bool) {
     }
     window.input.endpoints.insert(id, endpoint);
     window.input.active_tab = Some(id);
-    if child_exited {
-        renderer.drain_child_exit_notifications();
-    } else {
-        crate::window_host::input::run_local_action(&mut window, Action::CloseActiveTab, id);
-        renderer.drain_render_events();
+    match trigger {
+        RecordingCloseTrigger::ChildExit => renderer.drain_child_exit_notifications(),
+        RecordingCloseTrigger::Tab => {
+            crate::window_host::input::run_local_action(&mut window, Action::CloseActiveTab, id);
+            renderer.drain_render_events();
+        }
+        RecordingCloseTrigger::Quit => renderer.handle_render_event(&RenderEvent::QuitWindow),
     }
     for message in messages.try_iter() {
         if let AppEvent::Window(_, message) = message {
@@ -2761,6 +2829,25 @@ fn check_last_tab_recording_close(child_exited: bool) {
         }
     }
     assert!(window.modals.recording_popup.is_some());
+    if matches!(trigger, RecordingCloseTrigger::Quit) {
+        assert!(crate::window_host::input::handle_recording_popup_key(
+            &mut window,
+            &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape),
+        ));
+        renderer.drain_render_events();
+        assert!(messages.try_iter().any(|event| matches!(
+            event,
+            AppEvent::Window(_, WindowMessage::WindowCloseCanceled)
+        )));
+        assert!(!renderer.should_exit);
+        assert!(window.input.endpoints[&id].recorder.is_capturing());
+        renderer.handle_render_event(&RenderEvent::QuitWindow);
+        for event in messages.try_iter() {
+            if let AppEvent::Window(_, message) = event {
+                window.handle_message(message).unwrap();
+            }
+        }
+    }
     if !child_exited {
         crate::window_host::confirm_recording_close(&mut window);
     }

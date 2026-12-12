@@ -120,6 +120,13 @@ pub(super) fn consent_geometry(
 }
 
 pub(crate) fn cancel_confirmation(host: &mut WindowHost) {
+    #[cfg(any(target_os = "macos", test))]
+    if matches!(host.modals.confirmation, Some(Confirmation::CloseWindow(_))) {
+        send(
+            &mut host.render,
+            RenderEvent::CloseWindowConfirmationCanceled,
+        );
+    }
     if matches!(
         host.modals.confirmation,
         Some(Confirmation::History(

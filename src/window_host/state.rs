@@ -128,6 +128,8 @@ pub(crate) enum WindowMessage {
         gutter: bool,
     },
     ShowCloseWindowConfirmation(Vec<TabId>),
+    #[cfg(any(target_os = "macos", test))]
+    WindowCloseCanceled,
     FinalizeRecordingsBeforeClose {
         tabs: Vec<TabId>,
     },

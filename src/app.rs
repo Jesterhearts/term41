@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+#[cfg(any(target_os = "linux", windows, test))]
 use std::ffi::OsString;
 use std::io;
 use std::panic::AssertUnwindSafe;
@@ -66,6 +67,8 @@ use crate::window_host::WindowMetrics;
 use crate::window_host::create_window;
 
 mod lock_keys;
+#[cfg(target_os = "macos")]
+mod macos_quit;
 mod tab_drop;
 mod tab_move;
 mod tab_preview;
@@ -73,6 +76,8 @@ mod tab_preview;
 mod wayland_tab_drag;
 
 pub(crate) enum AppEvent {
+    #[cfg(target_os = "macos")]
+    QuitRequested,
     Launch(LaunchId, Launch),
     LaunchPrepared(
         WindowRequester,
@@ -603,6 +608,10 @@ struct AppHost {
     wayland_lock_keys: Option<lock_keys::WaylandLockKeys>,
     next_window_generation: u64,
     last_focused: Option<WindowId>,
+    #[cfg(target_os = "macos")]
+    quit_target: Option<objc2::rc::Retained<macos_quit::QuitTarget>>,
+    #[cfg(any(target_os = "macos", test))]
+    quit: Option<Quit>,
     recording_warnings: VecDeque<String>,
     recording_shutdown_deadline: Option<Instant>,
     download_shutdown_deadline: Option<Instant>,
@@ -682,6 +691,10 @@ impl AppHost {
             wayland_lock_keys: None,
             next_window_generation: 0,
             last_focused: None,
+            #[cfg(target_os = "macos")]
+            quit_target: None,
+            #[cfg(any(target_os = "macos", test))]
+            quit: None,
             recording_warnings: VecDeque::new(),
             recording_shutdown_deadline: None,
             download_shutdown_deadline: None,
@@ -696,6 +709,62 @@ impl AppHost {
             start_time,
             history_writer: Rc::new(RefCell::new(None)),
             exit_status: ExitCode::SUCCESS,
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn request_quit(&mut self) {
+        self.quit.get_or_insert(Quit::Requested);
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn advance_quit(&mut self) {
+        match self.quit {
+            None | Some(Quit::Finishing) => return,
+            Some(Quit::Closing(address))
+                if self
+                    .windows
+                    .get(&address.id)
+                    .is_some_and(|host| host.render.event_proxy.address == address) =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        if let Some(host) = self.windows.values_mut().max_by_key(|host| {
+            let address = host.render.event_proxy.address;
+            (Some(address.id) == self.last_focused, address.generation)
+        }) {
+            self.quit = Some(Quit::Closing(host.render.event_proxy.address));
+            if let Some(window) = &host.window {
+                if window.is_minimized() == Some(true) {
+                    window.set_minimized(false);
+                }
+                window.focus_window();
+            }
+            crate::window_host::send(&mut host.render, RenderEvent::QuitWindow);
+        } else {
+            self.quit = Some(Quit::Finishing);
+            let pending = std::mem::take(&mut self.configuring_windows);
+            for pending in pending.into_values() {
+                self.cancel_window_launch(
+                    pending.requester.as_ref(),
+                    pending
+                        .spawning
+                        .as_ref()
+                        .map(|(_, canceled)| canceled.as_ref()),
+                );
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    fn cancel_quit(
+        &mut self,
+        address: WindowAddress,
+    ) {
+        if self.quit == Some(Quit::Closing(address)) {
+            self.quit = None;
         }
     }
 
@@ -1293,6 +1362,14 @@ fn show_pending_toast<'a>(
     host.modals.toast_deadline
 }
 
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Quit {
+    Requested,
+    Closing(WindowAddress),
+    Finishing,
+}
+
 impl ApplicationHandler<AppEvent> for AppHost {
     fn resumed(
         &mut self,
@@ -1302,6 +1379,13 @@ impl ApplicationHandler<AppEvent> for AppHost {
         if self.initial_launch.is_some() {
             self.wayland_tab_drag = wayland_tab_drag::WaylandTabDrag::new(event_loop);
             self.wayland_lock_keys = lock_keys::WaylandLockKeys::new(event_loop);
+        }
+        #[cfg(target_os = "macos")]
+        if self.quit_target.is_none() {
+            self.quit_target = macos_quit::QuitTarget::install(self.proxy.clone());
+            if self.quit_target.is_none() {
+                warn!("Could not connect the macOS Quit menu item to terminal shutdown");
+            }
         }
         if let Some(launch) = self.initial_launch.take() {
             #[cfg(any(windows, target_os = "linux"))]
@@ -1444,7 +1528,14 @@ impl ApplicationHandler<AppEvent> for AppHost {
         event: AppEvent,
     ) {
         match event {
+            #[cfg(target_os = "macos")]
+            AppEvent::QuitRequested => self.request_quit(),
             AppEvent::Launch(id, launch) => {
+                #[cfg(target_os = "macos")]
+                if self.quit == Some(Quit::Finishing) {
+                    self.reply_to_window_request(&WindowRequester::Broker(id), LaunchReply::Retry);
+                    return;
+                }
                 let requester = WindowRequester::Broker(id);
                 if self.advance_window_launch(
                     Some(&requester),
@@ -1461,6 +1552,11 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     self.preparing_launches.remove(&id);
                 } else {
                     self.pending_local_windows -= 1;
+                }
+                #[cfg(target_os = "macos")]
+                if self.quit == Some(Quit::Finishing) {
+                    self.reply_to_window_request(&requester, LaunchReply::Retry);
+                    return;
                 }
                 if self.advance_window_launch(
                     Some(&requester),
@@ -1503,6 +1599,10 @@ impl ApplicationHandler<AppEvent> for AppHost {
                         Err(reply) => self.finish_window_launch(requester.as_ref(), reply),
                     }
                 }
+            }
+            #[cfg(any(target_os = "macos", test))]
+            AppEvent::Window(address, WindowMessage::WindowCloseCanceled) => {
+                self.cancel_quit(address);
             }
             AppEvent::Window(address, WindowMessage::RenderStopped(result)) => {
                 self.renderer_stopped(address, result);
@@ -1608,6 +1708,8 @@ impl ApplicationHandler<AppEvent> for AppHost {
         if let Some(keyboard) = &mut self.wayland_lock_keys {
             keyboard.dispatch();
         }
+        #[cfg(target_os = "macos")]
+        self.advance_quit();
         let now = Instant::now();
         self.expire_forwarded_windows(now);
         let ready: Vec<_> = self
@@ -1722,6 +1824,70 @@ impl ApplicationHandler<AppEvent> for AppHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quit_closes_one_window_at_a_time_and_stops_on_cancellation() {
+        let (send, _) = mpsc::channel();
+        let mut app = AppHost::new(
+            WindowEventSender::Headless(send),
+            None,
+            None,
+            Instant::now(),
+        );
+        let (first, first_events) = add_quit_test_window(&mut app, 1);
+        let (second, second_events) = add_quit_test_window(&mut app, 2);
+        app.last_focused = Some(first.id);
+
+        app.request_quit();
+        app.advance_quit();
+        assert!(matches!(
+            first_events.try_recv(),
+            Ok(RenderEvent::QuitWindow)
+        ));
+        app.request_quit();
+        app.cancel_quit(second);
+        app.advance_quit();
+        assert!(first_events.try_recv().is_err());
+        assert!(second_events.try_recv().is_err());
+
+        app.cancel_quit(first);
+        app.advance_quit();
+        assert_eq!(app.windows.len(), 2);
+        assert!(first_events.try_recv().is_err());
+        assert!(second_events.try_recv().is_err());
+
+        app.request_quit();
+        app.advance_quit();
+        assert!(matches!(
+            first_events.try_recv(),
+            Ok(RenderEvent::QuitWindow)
+        ));
+        app.close_window(first.id, Ok(()));
+        app.advance_quit();
+        assert!(matches!(
+            second_events.try_recv(),
+            Ok(RenderEvent::QuitWindow)
+        ));
+        app.close_window(second.id, Ok(()));
+        app.advance_quit();
+        assert!(matches!(app.quit, Some(Quit::Finishing)));
+    }
+
+    fn add_quit_test_window(
+        app: &mut AppHost,
+        generation: u64,
+    ) -> (WindowAddress, mpsc::Receiver<RenderEvent>) {
+        let (mut host, _) = crate::window_host::headless_host();
+        let (send, receive) = mpsc::channel();
+        let address = WindowAddress {
+            id: generation.into(),
+            generation,
+        };
+        host.render.event_proxy.address = address;
+        host.render.event_tx = send;
+        app.windows.insert(address.id, host);
+        (address, receive)
+    }
 
     #[test]
     fn a_launch_waits_for_a_first_frame_and_consumes_presentation_once() {
