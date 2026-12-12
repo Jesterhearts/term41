@@ -63,3 +63,55 @@ pub fn expand_to_line(row: &Row) -> (u32, u32) {
         (0, row.cells.len() as u32 - 1)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ColorPalette;
+    use crate::test_support::TestTerm;
+
+    fn row_from(text: &str) -> Row {
+        let pal = ColorPalette::default();
+        let mut r = Row::new(text.chars().count() as u32, pal.fg, pal.bg);
+        let mut buf = [0u8; 4];
+        for (i, c) in text.chars().enumerate() {
+            r.cells[i] = smol_str::SmolStr::new_inline(c.encode_utf8(&mut buf));
+        }
+        r
+    }
+
+    #[test]
+    fn expand_to_word_picks_word_around_col() {
+        let row = row_from("hello world foo");
+        // click on `l` in hello
+        assert_eq!(expand_to_word(&row, 3), (0, 4));
+        // click on space - the whitespace run is the segment
+        assert_eq!(expand_to_word(&row, 5), (5, 5));
+        // click on `r` in world
+        assert_eq!(expand_to_word(&row, 8), (6, 10));
+    }
+
+    #[test]
+    fn expand_to_word_handles_punctuation_as_own_segment() {
+        let row = row_from("foo=bar");
+        assert_eq!(expand_to_word(&row, 0), (0, 2)); // foo
+        assert_eq!(expand_to_word(&row, 3), (3, 3)); // =
+        assert_eq!(expand_to_word(&row, 4), (4, 6)); // bar
+    }
+
+    #[test]
+    fn both_halves_of_a_wide_character_select_the_same_word() {
+        let mut term = TestTerm::new_80x24();
+        term.process("\u{754c}=next".as_bytes());
+        let row = term.visible_row(0);
+        assert_eq!(expand_to_word(row, 0), (0, 1));
+        assert_eq!(expand_to_word(row, 1), (0, 1));
+        assert_eq!(expand_to_word(row, 2), (2, 2));
+    }
+
+    #[test]
+    fn expand_to_line_covers_full_row() {
+        let row = row_from("hello");
+        assert_eq!(expand_to_line(&row), (0, 4));
+    }
+}

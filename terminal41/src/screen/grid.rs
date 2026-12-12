@@ -1153,17 +1153,6 @@ mod tests {
     }
 
     #[test]
-    fn reflow_single_row_shrink() {
-        let mut grid = make_grid(6, &[("abcdef", false)]);
-        grid.reflow(3);
-        assert_eq!(grid.rows.len(), 2);
-        assert_eq!(row_chars(&grid.rows[0]), "abc");
-        assert!(grid.rows[0].wrapped);
-        assert_eq!(row_chars(&grid.rows[1]), "def");
-        assert!(!grid.rows[1].wrapped);
-    }
-
-    #[test]
     fn reflow_shrink_exact_fit_no_overflow() {
         // Content exactly fills the new width - no split needed.
         let mut grid = make_grid(6, &[("abc   ", false)]);

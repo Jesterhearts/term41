@@ -469,7 +469,7 @@ pub fn scroll_to_prev_command(
     viewport: &Viewport,
     document: &prompt::CommandBlockDocument,
 ) {
-    lifecycle_ops::scroll_to_prev_command(screen, viewport, document)
+    scroll_to_prev_prompt(screen, viewport, document)
 }
 
 /// Move the viewport to the previous successful command above the current

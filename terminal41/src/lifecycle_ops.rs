@@ -100,14 +100,6 @@ pub(crate) fn scroll_to_prev_failed_command(
     });
 }
 
-pub(crate) fn scroll_to_prev_command(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    document: &prompt::CommandBlockDocument,
-) {
-    scroll_to_prev_prompt_matching(screen, viewport, document, |_| true);
-}
-
 pub(crate) fn scroll_to_prev_successful_command(
     screen: &mut Screen,
     viewport: &Viewport,
@@ -1944,36 +1936,22 @@ mod tests {
     }
 
     #[test]
-    fn scroll_to_prev_command_matches_previous_prompt_navigation() {
-        let mut command_term = TestTerm::new(10, 4, 200, 16, 8);
-        emit_prompt(&mut command_term, "$ one", 3, 0);
-        emit_prompt(&mut command_term, "$ two", 3, 4);
-        emit_prompt(&mut command_term, "$ three", 3, 0);
-        let mut prompt_term = TestTerm::new(10, 4, 200, 16, 8);
-        emit_prompt(&mut prompt_term, "$ one", 3, 0);
-        emit_prompt(&mut prompt_term, "$ two", 3, 4);
-        emit_prompt(&mut prompt_term, "$ three", 3, 0);
+    fn scroll_to_prev_command_stops_at_the_previous_prompt() {
+        let mut term = TestTerm::new(10, 4, 200, 16, 8);
+        emit_prompt(&mut term, "$ one", 3, 0);
+        emit_prompt(&mut term, "$ two", 3, 4);
+        emit_prompt(&mut term, "$ three", 3, 0);
+        let document =
+            prompt::command_block_document(&term.inner.active, &term.metadata.command_metas);
 
-        let command_document = prompt::command_block_document(
-            &command_term.inner.active,
-            &command_term.metadata.command_metas,
-        );
-        let prompt_document = prompt::command_block_document(
-            &prompt_term.inner.active,
-            &prompt_term.metadata.command_metas,
-        );
-
-        scroll_to_prev_command(
-            &mut command_term.inner.active,
-            &command_term.inner.viewport,
-            &command_document,
-        );
-        scroll_to_prev_prompt(
-            &mut prompt_term.inner.active,
-            &prompt_term.inner.viewport,
-            &prompt_document,
-        );
-
-        assert_eq!(command_term.active.offset, prompt_term.active.offset);
+        let previous_prompts = [document.blocks[2].prompt, document.blocks[1].prompt];
+        for previous_prompt in previous_prompts {
+            crate::view::scroll_to_prev_command(
+                &mut term.inner.active,
+                &term.inner.viewport,
+                &document,
+            );
+            assert_top_is(&term, previous_prompt.rendered_row);
+        }
     }
 }
