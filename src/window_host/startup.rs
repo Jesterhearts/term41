@@ -375,14 +375,10 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     })
     .unwrap();
     assert_eq!(displayed_tab(&host), Some(recording));
-    assert!(
-        host.render
-            .input_state
-            .lock()
-            .overlays()
-            .recording_popup
-            .is_some()
-    );
+    assert!(matches!(
+        host.render.input_state.lock().overlays().dialog,
+        Some(renderer41::Dialog::Recording(_))
+    ));
     assert!(super::input::handle_recording_popup_key(
         &mut host,
         &Key::Named(NamedKey::Enter),

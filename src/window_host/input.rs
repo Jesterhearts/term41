@@ -1348,12 +1348,12 @@ mod tests {
             release(host);
         };
         let snapshot = |host: &WindowHost| {
-            host.render
-                .input_state
-                .lock()
-                .overlays()
-                .history_deletion
-                .unwrap()
+            let Some(renderer41::Dialog::HistoryDeletion(view)) =
+                host.render.input_state.lock().overlays().dialog
+            else {
+                panic!("expected the history deletion dialog");
+            };
+            view
         };
         let geometry = |host: &WindowHost| {
             super::super::consent_geometry(
@@ -1554,7 +1554,10 @@ mod tests {
         let (reviewed, geometry) = {
             let state = host.render.input_state.lock();
             let geometry = super::super::consent_geometry(&state, host.metrics.window_size);
-            (state.overlays().history_deletion.unwrap(), geometry)
+            let Some(renderer41::Dialog::HistoryDeletion(view)) = state.overlays().dialog else {
+                panic!("expected the history deletion dialog");
+            };
+            (view, geometry)
         };
         reviewed.acknowledge_if_reviewable(geometry, Instant::now());
         press(&mut host, NamedKey::Enter, KeyCode::Enter);

@@ -1172,6 +1172,7 @@ mod ime_tests {
 
     #[test]
     fn ime_commits_only_to_the_active_modal_query() {
+        use renderer41::Dialog;
         use renderer41::PreeditField;
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -1194,8 +1195,11 @@ mod ime_tests {
                 overlays.preedit.unwrap().field,
                 PreeditField::CommandPalette
             );
-            assert!(overlays.command_palette.unwrap().query.is_empty());
-            assert!(overlays.history_deletion.is_none());
+            assert!(matches!(
+                overlays.dialog,
+                Some(Dialog::Palette(view)) if view.query.is_empty()
+            ));
+            assert!(state.history_deletion.is_some());
         }
         host.handle_window_event(commit(), false);
         assert_eq!(
@@ -1214,7 +1218,10 @@ mod ime_tests {
         {
             let overlays = host.render.input_state.lock().overlays();
             assert_eq!(overlays.preedit.unwrap().field, PreeditField::HistoryFilter);
-            assert!(overlays.history_deletion.unwrap().query.is_empty());
+            assert!(matches!(
+                overlays.dialog,
+                Some(Dialog::HistoryDeletion(view)) if view.query.is_empty()
+            ));
         }
         host.render.input_state.lock().history_confirmation = Some(
             renderer41::HistoryConfirmationModal::new("Review".into(), "Confirm".into()),
@@ -1236,7 +1243,10 @@ mod ime_tests {
         host.handle_window_event(commit(), false);
         let overlays = host.render.input_state.lock().overlays();
         assert!(overlays.preedit.is_none());
-        assert_eq!(overlays.history_deletion.unwrap().query, "界");
+        assert!(matches!(
+            overlays.dialog,
+            Some(Dialog::HistoryDeletion(view)) if view.query == "界"
+        ));
         assert!(
             host.input.endpoints[&tab]
                 .terminal

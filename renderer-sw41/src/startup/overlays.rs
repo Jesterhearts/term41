@@ -161,6 +161,7 @@ fn software_toast_paints_the_truncated_wide_path() {
 
 #[cfg(test)]
 mod tests {
+    use renderer41::Dialog;
     use renderer41::PermissionChoice;
     use renderer41::PermissionModal;
     use renderer41::card::ConsentGeometry;
@@ -178,18 +179,21 @@ mod tests {
         let mut glyph_cache = GlyphCache::new();
         for field in [PreeditField::CommandPalette, PreeditField::HistoryFilter] {
             let mut buffer = vec![0; width * height];
+            let dialog = if field == PreeditField::CommandPalette {
+                Dialog::Palette(renderer41::CommandPaletteView {
+                    query: "query".into(),
+                    labels: vec!["Action".into()],
+                    selected: 0,
+                    show_cursor: true,
+                })
+            } else {
+                Dialog::HistoryDeletion(renderer41::HistoryDeletionView::new(
+                    "query".into(),
+                    Default::default(),
+                ))
+            };
             let overlays = Overlays {
-                command_palette: (field == PreeditField::CommandPalette).then(|| {
-                    renderer41::CommandPaletteView {
-                        query: "query".into(),
-                        labels: vec!["Action".into()],
-                        selected: 0,
-                        show_cursor: true,
-                    }
-                }),
-                history_deletion: (field == PreeditField::HistoryFilter).then(|| {
-                    renderer41::HistoryDeletionView::new("query".into(), Default::default())
-                }),
+                dialog: Some(dialog),
                 preedit: Some(PreeditState {
                     text: "界".into(),
                     cursor: Some((3, 3)),
@@ -215,15 +219,17 @@ mod tests {
     }
 
     #[test]
-    fn close_confirmation_hides_the_history_deletion_list() {
+    fn close_confirmation_hides_the_toast() {
         let mut fonts = FontSystem::new(None, 18.0, 4);
         let (width, height) = (800, 600);
         let layout = FrameLayout::new(&fonts, 0, true, height as u32);
         let palette = ColorPalette::default();
         let mut overlays = Overlays {
-            history_confirmation: Some(renderer41::HistoryConfirmationModal::new(
-                "Close 2 terminal sessions?".into(),
-                "Enter closes this window and its sessions. Escape cancels.".into(),
+            dialog: Some(Dialog::Confirmation(
+                renderer41::HistoryConfirmationModal::new(
+                    "Close 2 terminal sessions?".into(),
+                    "Enter closes this window and its sessions. Escape cancels.".into(),
+                ),
             )),
             ..Overlays::default()
         };
@@ -241,10 +247,6 @@ mod tests {
         };
         let confirmation = paint(&overlays);
         assert!(confirmation.iter().any(|&pixel| pixel != 0));
-        overlays.history_deletion = Some(renderer41::HistoryDeletionView::new(
-            String::new(),
-            [renderer41::HistoryDeletionRow::new("echo a command", "/tmp").into()].into(),
-        ));
         overlays.toast = Some(renderer41::Toast {
             text: "Hidden toast".into(),
         });
@@ -271,7 +273,7 @@ mod tests {
         let mut paint = |modal: &PermissionModal| {
             let mut buffer = vec![0; width * height];
             let overlays = Overlays {
-                permission_modal: Some(modal.clone()),
+                dialog: Some(Dialog::Permission(modal.clone())),
                 ..Overlays::default()
             };
             OverlayPainter {
@@ -346,7 +348,7 @@ mod tests {
                 .rect
         };
         let overlays = Overlays {
-            permission_modal: Some(modal),
+            dialog: Some(Dialog::Permission(modal)),
             ..Overlays::default()
         };
         OverlayPainter {

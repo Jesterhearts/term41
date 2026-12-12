@@ -218,27 +218,23 @@ impl HistoryDeletionView {
 
 #[derive(Default)]
 pub struct Overlays {
-    pub recording_popup: Option<RecordingPopup>,
-    pub permission_modal: Option<crate::PermissionModal>,
-    pub command_palette: Option<CommandPaletteView>,
-    pub history_confirmation: Option<HistoryConfirmationModal>,
-    pub history_deletion: Option<HistoryDeletionView>,
+    /// The dialog selected by the caller for this frame.
+    pub dialog: Option<Dialog>,
     pub toast: Option<Toast>,
     pub preedit: Option<PreeditState>,
     pub image_hover_pointer: Option<(f32, f32)>,
 }
 
-#[derive(Clone, Copy)]
-enum Dialog<'a> {
-    Permission(&'a crate::PermissionModal),
-    Recording(&'a RecordingPopup),
-    Confirmation(&'a HistoryConfirmationModal),
-    Palette(&'a CommandPaletteView),
-    History(&'a HistoryDeletionView),
+pub enum Dialog {
+    Permission(crate::PermissionModal),
+    Recording(RecordingPopup),
+    Confirmation(HistoryConfirmationModal),
+    Palette(CommandPaletteView),
+    HistoryDeletion(HistoryDeletionView),
 }
 
 pub struct ResolvedOverlays<'a> {
-    dialog: Option<Dialog<'a>>,
+    dialog: Option<&'a Dialog>,
     preedit: Option<&'a PreeditState>,
     pub toast: Option<&'a Toast>,
     image_hover_pointer: Option<(f32, f32)>,
@@ -255,16 +251,8 @@ pub struct ResolvedChrome<'a, TabMenu> {
 
 impl Overlays {
     pub fn resolve(&self) -> ResolvedOverlays<'_> {
-        let dialog = self
-            .permission_modal
-            .as_ref()
-            .map(Dialog::Permission)
-            .or_else(|| self.recording_popup.as_ref().map(Dialog::Recording))
-            .or_else(|| self.history_confirmation.as_ref().map(Dialog::Confirmation))
-            .or_else(|| self.command_palette.as_ref().map(Dialog::Palette))
-            .or_else(|| self.history_deletion.as_ref().map(Dialog::History));
         let mut resolved = ResolvedOverlays {
-            dialog,
+            dialog: self.dialog.as_ref(),
             preedit: self.preedit.as_ref(),
             toast: self.toast.as_ref(),
             image_hover_pointer: self.image_hover_pointer,
@@ -337,7 +325,7 @@ impl ResolvedOverlays<'_> {
             Dialog::Palette(palette) => {
                 overlay::command_palette(palette, layout, style, size, self.preedit)
             }
-            Dialog::History(history) => {
+            Dialog::HistoryDeletion(history) => {
                 overlay::history_deletion(history, layout, style, size, self.preedit)
             }
         })
@@ -369,7 +357,7 @@ impl ResolvedOverlays<'_> {
             Some(Dialog::Permission(modal)) => modal.acknowledge_if_readable(geometry, now),
             Some(Dialog::Recording(modal)) => modal.acknowledge_if_readable(geometry, gutter, now),
             Some(Dialog::Confirmation(modal)) => modal.acknowledge_if_readable(geometry, now),
-            Some(Dialog::History(view)) => view.acknowledge_if_reviewable(geometry, now),
+            Some(Dialog::HistoryDeletion(view)) => view.acknowledge_if_reviewable(geometry, now),
             Some(Dialog::Palette(_)) | None => {}
         }
     }
@@ -394,8 +382,9 @@ mod tests {
         let pointer = Some((32.0, 74.0));
         let mut overlays = Overlays {
             image_hover_pointer: pointer,
-            history_deletion: Some(HistoryDeletionView::new("find".into(), [].into())),
-            recording_popup: Some(RecordingPopup::new(vec!["Save recording?".into()])),
+            dialog: Some(Dialog::Recording(RecordingPopup::new(vec![
+                "Save recording?".into(),
+            ]))),
             ..Overlays::default()
         };
         let gutter = GutterPopup {
@@ -429,7 +418,10 @@ mod tests {
         assert!(chrome.image_tooltip_pointer.is_none());
         assert!(!chrome.show_tab_tooltip);
 
-        overlays.recording_popup = None;
+        overlays.dialog = Some(Dialog::HistoryDeletion(HistoryDeletionView::new(
+            "find".into(),
+            [].into(),
+        )));
         for (tab_menu, gutter_popup) in [(Some(1), None), (None, Some(&gutter))] {
             let chrome = overlays.resolve().resolve_chrome(
                 snap,
@@ -508,14 +500,10 @@ mod tests {
     }
 
     #[test]
-    fn failed_presentation_does_not_acknowledge_the_winning_modal() {
+    fn failed_presentation_does_not_acknowledge_the_active_dialog() {
+        let permission = crate::PermissionModal::new("Access clipboard?".into());
         let mut overlays = Overlays {
-            permission_modal: Some(crate::PermissionModal::new("Access clipboard?".into())),
-            recording_popup: Some(RecordingPopup::new(vec!["Save recording?".into()])),
-            history_confirmation: Some(HistoryConfirmationModal::new(
-                "Close?".into(),
-                "Close the session".into(),
-            )),
+            dialog: Some(Dialog::Permission(permission.clone())),
             toast: Some(Toast {
                 text: "Toast".into(),
             }),
@@ -524,7 +512,6 @@ mod tests {
                 text: "composition".into(),
                 ..PreeditState::default()
             }),
-            ..Overlays::default()
         };
         let geometry = crate::card::ConsentGeometry {
             cell: (8.0, 16.0),
@@ -538,80 +525,33 @@ mod tests {
         assert!(resolved.terminal_preedit().is_none());
         assert_eq!(resolved.ime_anchor(None, Some((0.0, 0.0, 8.0, 16.0))), None);
         resolved.acknowledge_presentation(false, geometry, 0.0, now);
-        assert!(
-            !overlays
-                .permission_modal
-                .as_ref()
-                .unwrap()
-                .approval_ready(geometry, later)
-        );
+        assert!(!permission.approval_ready(geometry, later));
         resolved.acknowledge_presentation(true, geometry, 0.0, now);
-        assert!(
-            overlays
-                .permission_modal
-                .as_ref()
-                .unwrap()
-                .approval_ready(geometry, later)
-        );
-        assert!(
-            !overlays
-                .recording_popup
-                .as_ref()
-                .unwrap()
-                .was_presented_at(geometry, 0.0)
-        );
-        assert!(
-            !overlays
-                .history_confirmation
-                .as_ref()
-                .unwrap()
-                .was_presented_at(geometry)
-        );
+        assert!(permission.approval_ready(geometry, later));
 
-        overlays.permission_modal = None;
-        overlays
-            .resolve()
-            .acknowledge_presentation(true, geometry, 0.0, now);
-        assert!(
-            overlays
-                .recording_popup
-                .as_ref()
-                .unwrap()
-                .was_presented_at(geometry, 0.0)
-        );
-        assert!(
-            !overlays
-                .history_confirmation
-                .as_ref()
-                .unwrap()
-                .was_presented_at(geometry)
-        );
+        let recording = RecordingPopup::new(vec!["Save recording?".into()]);
+        overlays.dialog = Some(Dialog::Recording(recording.clone()));
+        let resolved = overlays.resolve();
+        resolved.acknowledge_presentation(false, geometry, 0.0, now);
+        assert!(!recording.was_presented_at(geometry, 0.0));
+        resolved.acknowledge_presentation(true, geometry, 0.0, now);
+        assert!(recording.was_presented_at(geometry, 0.0));
     }
 
     #[test]
-    fn palette_takes_the_ime_anchor_while_history_review_waits() {
-        let mut overlays = Overlays {
-            command_palette: Some(CommandPaletteView {
+    fn palette_uses_its_own_ime_anchor_and_keeps_the_toast() {
+        let overlays = Overlays {
+            dialog: Some(Dialog::Palette(CommandPaletteView {
                 query: "Find".into(),
                 labels: Vec::new(),
                 selected: 0,
                 show_cursor: true,
-            }),
-            history_deletion: Some(HistoryDeletionView::new(
-                "find".into(),
-                [HistoryDeletionRow::new("find .", "/tmp").into()].into(),
-            )),
+            })),
             toast: Some(Toast {
                 text: "Toast".into(),
             }),
             ..Overlays::default()
         };
-        let geometry = crate::card::ConsentGeometry {
-            cell: (8.0, 16.0),
-            surface: (800.0, 600.0),
-            tab_bar_h: 16.0,
-        };
-        let now = Instant::now();
         let resolved = overlays.resolve();
         assert!(resolved.toast.is_some());
         let palette_anchor = Some((30.0, 20.0, 8.0, 16.0));
@@ -620,25 +560,36 @@ mod tests {
             resolved.ime_anchor(palette_anchor, terminal_anchor),
             palette_anchor
         );
-        resolved.acknowledge_presentation(true, geometry, 0.0, now);
-        assert!(
-            !overlays
-                .history_deletion
-                .as_ref()
-                .unwrap()
-                .was_presented_at(geometry)
-        );
+    }
 
-        overlays.command_palette = None;
+    #[test]
+    fn only_reviewable_history_is_acknowledged() {
+        let history = HistoryDeletionView::new(
+            "find".into(),
+            [HistoryDeletionRow::new("find .", "/tmp").into()].into(),
+        );
+        let mut overlays = Overlays {
+            dialog: Some(Dialog::HistoryDeletion(HistoryDeletionView {
+                ready: false,
+                ..history.clone()
+            })),
+            ..Overlays::default()
+        };
+        let geometry = crate::card::ConsentGeometry {
+            cell: (8.0, 16.0),
+            surface: (800.0, 600.0),
+            tab_bar_h: 16.0,
+        };
+        let now = Instant::now();
         overlays
             .resolve()
             .acknowledge_presentation(true, geometry, 0.0, now);
-        assert!(
-            overlays
-                .history_deletion
-                .as_ref()
-                .unwrap()
-                .was_presented_at(geometry)
-        );
+        assert!(!history.was_presented_at(geometry));
+
+        overlays.dialog = Some(Dialog::HistoryDeletion(history.clone()));
+        overlays
+            .resolve()
+            .acknowledge_presentation(true, geometry, 0.0, now);
+        assert!(history.was_presented_at(geometry));
     }
 }

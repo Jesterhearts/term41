@@ -245,7 +245,7 @@ mod tests {
         };
         for active in [false, true, false] {
             let overlays = Overlays {
-                recording_popup: active.then(|| confirmation.clone()),
+                dialog: active.then(|| crate::Dialog::Recording(confirmation.clone())),
                 ..Overlays::default()
             };
             let paint = overlays

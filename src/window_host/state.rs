@@ -411,35 +411,31 @@ impl InputState {
     }
 
     pub(crate) fn overlays(&self) -> renderer41::Overlays {
+        use renderer41::Dialog;
+
         let active = self.active_modal();
-        renderer41::Overlays {
-            recording_popup: self
-                .recording_popup
-                .as_ref()
-                .filter(|_| active == Some(ModalInput::Recording))
-                .cloned(),
-            permission_modal: self.permission_modal.clone(),
-            command_palette: self
+        let dialog = match active {
+            Some(ModalInput::Permission) => self.permission_modal.clone().map(Dialog::Permission),
+            Some(ModalInput::Confirmation) => {
+                self.history_confirmation.clone().map(Dialog::Confirmation)
+            }
+            Some(ModalInput::WindowPicker) => self
                 .window_picker
                 .as_ref()
-                .filter(|_| active == Some(ModalInput::WindowPicker))
-                .map(|view| view.render_view())
-                .or_else(|| {
-                    self.command_palette
-                        .as_ref()
-                        .filter(|_| active == Some(ModalInput::CommandPalette))
-                        .map(|view| view.render_view())
-                }),
-            history_confirmation: self
-                .history_confirmation
+                .map(|view| Dialog::Palette(view.render_view())),
+            Some(ModalInput::CommandPalette) => self
+                .command_palette
                 .as_ref()
-                .filter(|_| active == Some(ModalInput::Confirmation))
-                .cloned(),
-            history_deletion: self
+                .map(|view| Dialog::Palette(view.render_view())),
+            Some(ModalInput::HistoryDeletion) => self
                 .history_deletion
                 .as_ref()
-                .filter(|_| active == Some(ModalInput::HistoryDeletion))
-                .map(|view| view.render_view()),
+                .map(|view| Dialog::HistoryDeletion(view.render_view())),
+            Some(ModalInput::Recording) => self.recording_popup.clone().map(Dialog::Recording),
+            None => None,
+        };
+        renderer41::Overlays {
+            dialog,
             toast: self.toast.as_ref().map(|toast| renderer41::Toast {
                 text: toast.text.clone(),
             }),
@@ -488,12 +484,7 @@ impl InputState {
     fn popups_cover_terminal(&self) -> bool {
         self.tab_context_menu.is_some()
             || self.gutter_popup.is_some()
-            || self.recording_popup.is_some()
-            || self.permission_modal.is_some()
-            || self.command_palette.is_some()
-            || self.window_picker.is_some()
-            || self.history_confirmation.is_some()
-            || self.history_deletion.is_some()
+            || self.active_modal().is_some()
     }
 }
 
@@ -965,6 +956,83 @@ impl PhysicalModifierState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_dialogs_take_focus_and_render_in_priority_order() {
+        use renderer41::Dialog;
+
+        let (mut host, _) = super::super::headless_host();
+        super::super::window_picker::open_window_picker(&mut host, TabId(1), Vec::new());
+        let input_state = &host.render.input_state;
+        let recording = RecordingPopupView::new(vec!["Save recording?".into()]);
+        let confirmation = HistoryConfirmationView::new(
+            "Close 2 terminal sessions?".into(),
+            "Enter closes this window and its sessions. Escape cancels.".into(),
+        );
+        {
+            let mut state = input_state.lock();
+            state.permission_modal = Some(PermissionModal::new("Access clipboard?".into()));
+            state.history_confirmation = Some(confirmation.clone());
+            state.command_palette = Some(super::super::command_palette::command_palette_view());
+            state.history_deletion = Some(super::super::history_deletion_view(Vec::new()));
+            state.recording_popup = Some(recording.clone());
+        }
+        let geometry = renderer41::card::ConsentGeometry {
+            cell: (8.0, 16.0),
+            surface: (800.0, 600.0),
+            tab_bar_h: 16.0,
+        };
+        let now = Instant::now();
+        let overlays = || input_state.lock().overlays();
+
+        assert_eq!(modal_input_owner(&host), Some(ModalInput::Permission));
+        let permission = overlays();
+        assert!(matches!(permission.dialog, Some(Dialog::Permission(_))));
+        permission
+            .resolve()
+            .acknowledge_presentation(true, geometry, 0.0, now);
+        assert!(!confirmation.was_presented_at(geometry));
+        assert!(!recording.was_presented_at(geometry, 0.0));
+        input_state.lock().permission_modal = None;
+
+        assert_eq!(modal_input_owner(&host), Some(ModalInput::Confirmation));
+        let close = overlays();
+        assert!(matches!(close.dialog, Some(Dialog::Confirmation(_))));
+        close
+            .resolve()
+            .acknowledge_presentation(true, geometry, 0.0, now);
+        assert!(confirmation.was_presented_at(geometry));
+        assert!(!recording.was_presented_at(geometry, 0.0));
+        input_state.lock().history_confirmation = None;
+
+        assert_eq!(modal_input_owner(&host), Some(ModalInput::WindowPicker));
+        assert!(matches!(
+            overlays().dialog,
+            Some(Dialog::Palette(view)) if !view.show_cursor
+        ));
+        input_state.lock().window_picker = None;
+
+        assert_eq!(modal_input_owner(&host), Some(ModalInput::CommandPalette));
+        assert!(matches!(
+            overlays().dialog,
+            Some(Dialog::Palette(view)) if view.show_cursor
+        ));
+        input_state.lock().command_palette = None;
+
+        assert_eq!(modal_input_owner(&host), Some(ModalInput::HistoryDeletion));
+        assert!(matches!(
+            overlays().dialog,
+            Some(Dialog::HistoryDeletion(_))
+        ));
+        input_state.lock().history_deletion = None;
+
+        assert_eq!(modal_input_owner(&host), Some(ModalInput::Recording));
+        assert!(matches!(overlays().dialog, Some(Dialog::Recording(_))));
+        input_state.lock().recording_popup = None;
+
+        assert_eq!(modal_input_owner(&host), None);
+        assert!(overlays().dialog.is_none());
+    }
 
     #[test]
     fn modal_suppresses_tooltips_but_not_window_button_hover() {

@@ -117,7 +117,10 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
         .unwrap();
     {
         let state = host.render.input_state.lock();
-        assert!(state.overlays().command_palette.is_some());
+        assert!(matches!(
+            state.overlays().dialog,
+            Some(renderer41::Dialog::Palette(_))
+        ));
         assert!(state.history_deletion.is_none());
     }
     assert_eq!(modal_input_owner(&host), Some(ModalInput::CommandPalette));
@@ -127,14 +130,10 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
     host.modals.history_deletion_opening = true;
     host.handle_message(WindowMessage::AllHistoryLoaded(current, Ok(view)))
         .unwrap();
-    assert!(
-        host.render
-            .input_state
-            .lock()
-            .overlays()
-            .history_deletion
-            .is_some()
-    );
+    assert!(matches!(
+        host.render.input_state.lock().overlays().dialog,
+        Some(renderer41::Dialog::HistoryDeletion(_))
+    ));
     assert_eq!(modal_input_owner(&host), Some(ModalInput::HistoryDeletion));
 }
 
