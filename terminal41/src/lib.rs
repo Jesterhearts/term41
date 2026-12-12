@@ -275,6 +275,54 @@ mod terminal_effects_tests {
     }
 
     #[test]
+    fn powershell_clear_screen_requires_authentication_and_preserves_prompt_identity() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("local"));
+        let redraw = b"\x1b[2J\x1b[?25l\x1b[1;1H\x1b]133;H;term41=local;disabled\x07\
+                       \x1b]133;A;term41=local;powershell=1\x07PS> ";
+        let end = b"\x1b]133;B;term41=local\x07";
+        term.process(redraw);
+        term.process(end);
+        let id = term.shell_prompt_id().unwrap();
+        term.process(b"draft");
+
+        term.process(redraw);
+        assert_eq!(term.shell_prompt_id(), None);
+        assert_eq!(term.shell_prompt_awaiting_execution(), Some(id));
+        term.process(end);
+        term.process(b"draft");
+        assert_eq!(term.shell_prompt_id(), Some(id));
+        assert!(!crate::view::shell_prompt_is_empty(&term));
+        assert_eq!(
+            term.shell_prompt_history_file(),
+            Some(&crate::ShellHistoryFile::Disabled)
+        );
+        term.process(
+            b"\r\n\x1b]133;C;term41=local;powershell-history-unknown\x07\x1b]133;D;23\x07",
+        );
+        assert_eq!(term.last_executed_shell_prompt(), Some(id));
+        assert!(!term.shell_prompt_allows_history(id));
+        assert!(
+            term.active
+                .grid
+                .rows
+                .iter()
+                .any(|row| row.exit_status == Some(23))
+        );
+
+        let next = b"\x1b]133;A;term41=local;powershell=2\x07PS> ";
+        term.process(next);
+        term.process(end);
+        assert!(term.shell_prompt_id().is_some_and(|next| next != id));
+
+        term.process(b"\x1b[2J\x1b[1;1H");
+        term.process(next);
+        term.process(b"\x1b]133;B;term41=wrong\x07");
+        assert_eq!(term.shell_prompt_id(), None);
+        assert_eq!(term.shell_prompt_awaiting_execution(), None);
+    }
+
+    #[test]
     fn replacing_a_right_prompt_notifies_input_when_its_range_disappears() {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("local"));

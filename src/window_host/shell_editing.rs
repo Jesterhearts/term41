@@ -504,6 +504,46 @@ mod tests {
     }
 
     #[test]
+    fn powershell_clear_screen_preserves_the_owned_draft_across_output_chunks() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(
+            b"\x1b]133;A;term41=test-token;powershell=1\x07PS> \x1b]133;B;term41=test-token\x07",
+        );
+        let prompt = term.shell_prompt_id().unwrap();
+        let mut editor = CommandEditor::new();
+        let mut editing = ShellEditing::default();
+        let settings = EditorSettings::default();
+        prepare_shell_input(&term, &mut editor, &mut editing);
+        let draft = "Write-Output draft";
+        apply_input(&mut editor, EditorInput::Insert(draft.into()), &settings);
+        editing.sent = Some((draft.into(), draft.len()));
+        term.process(draft.as_bytes());
+
+        for chunk in [
+            b"\x1b[2J\x1b[?25l\x1b[1;1H".as_slice(),
+            b"\x1b]133;A;term41=test-token;powershell=1\x07PS> ",
+            b"\x1b]133;B;term41=test-token\x07",
+            draft.as_bytes(),
+        ] {
+            term.process(chunk);
+            prepare_shell_input(&term, &mut editor, &mut editing);
+            assert_eq!(editing.prompt, Some(prompt));
+            assert_eq!(editing.sent, Some((draft.into(), draft.len())));
+            assert!(!editing.suspended);
+            assert_eq!(editor.view(&settings).text, draft);
+        }
+        assert_eq!(term.shell_prompt_id(), Some(prompt));
+
+        term.process(b"\r\n\x1b]133;A;term41=test-token;powershell=2\x07PS> \x1b]133;B;term41=test-token\x07");
+        prepare_shell_input(&term, &mut editor, &mut editing);
+        assert_ne!(editing.prompt, Some(prompt));
+        assert_eq!(editing.prompt, term.shell_prompt_id());
+        assert!(!editing.suspended);
+        assert!(editor.is_empty());
+    }
+
+    #[test]
     fn fresh_authenticated_prompt_reacquires_editing_on_the_same_row() {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));

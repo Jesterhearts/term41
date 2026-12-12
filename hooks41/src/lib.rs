@@ -550,6 +550,7 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
     $global:__TERM41_SHELL_INTEGRATION_INSTALLED = $true
     $global:__term41PromptSeen = $false
     $global:__term41PromptSerial = 0L
+    $global:__term41ReadingLine = $false
     $global:__term41CommandRunning = $false
     $global:__term41PreviousNativeExit = $null
     $global:__term41PreviousError = $null
@@ -660,8 +661,12 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
     }
 
     function global:PSConsoleHostReadLine {
-        $term41Line = if ($null -ne $global:__term41OriginalPSConsoleHostReadLine) {
-            & $global:__term41OriginalPSConsoleHostReadLine
+        $term41Line = if ($global:__term41ReadingLine = ($null -ne $global:__term41OriginalPSConsoleHostReadLine)) {
+            try {
+                & $global:__term41OriginalPSConsoleHostReadLine
+            } finally {
+                $global:__term41ReadingLine = $false
+            }
         } else {
             [Console]::ReadLine()
         }
@@ -692,14 +697,16 @@ if (-not (Get-Variable -Name __TERM41_SHELL_INTEGRATION_INSTALLED -Scope Global 
             }
         }
 
-        if ($global:__term41PromptSeen -and $global:__term41CommandRunning) {
-            [Console]::Write("$([char]27)]133;D;$term41Exit`a")
+        if (-not $global:__term41ReadingLine -or -not $global:__term41PromptSeen) {
+            if ($global:__term41PromptSeen -and $global:__term41CommandRunning) {
+                [Console]::Write("$([char]27)]133;D;$term41Exit`a")
+            }
+            $global:__term41PromptSeen = $true
+            $global:__term41CommandRunning = $false
+            $global:__term41PromptSerial++
         }
-        $global:__term41PromptSeen = $true
-        $global:__term41CommandRunning = $false
         __term41EmitCwd
         __term41EmitHistoryPath
-        $global:__term41PromptSerial++
         [Console]::Write("$([char]27)]133;A;powershell=$global:__term41PromptSerial`a")
         "$term41PromptText$([char]27)]133;B`a"
     }
@@ -2763,7 +2770,16 @@ bindkey '^Xr' reset_test_prompt
             $ErrorActionPreference = 'Stop'
             Set-StrictMode -Version Latest
             function global:prompt {{ if ($?) {{ 'success prompt> ' }} else {{ 'failure prompt> ' }} }}
-            function global:PSConsoleHostReadLine {{ 'echo sample' }}
+            $global:term41TestRedraw = $true
+            function global:PSConsoleHostReadLine {{
+                if (-not $?) {{ [Console]::Write('readline failure;') }}
+                if ($global:term41TestRedraw) {{
+                    [Console]::Write((prompt))
+                    [Console]::Write((prompt))
+                    $global:term41TestRedraw = $false
+                }}
+                'echo sample'
+            }}
             {POWERSHELL_HOOK}
             [Console]::Write((prompt))
             $line = PSConsoleHostReadLine
@@ -2791,6 +2807,8 @@ bindkey '^Xr' reset_test_prompt
             $line = PSConsoleHostReadLine
             & $native -NoProfile -NonInteractive -Command 'exit 23'
             [Console]::Write((prompt))
+            & $native -NoProfile -NonInteractive -Command 'exit 23'
+            $line = PSConsoleHostReadLine
             "#
         );
         let output = std::process::Command::new("pwsh")
@@ -2806,11 +2824,16 @@ bindkey '^Xr' reset_test_prompt
             .expect("run PowerShell prompt hook test");
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(stdout.matches("success prompt> \x1b]133;B\x07").count(), 2);
+        assert_eq!(stdout.matches("success prompt> \x1b]133;B\x07").count(), 4);
         assert_eq!(stdout.matches("failure prompt> \x1b]133;B\x07").count(), 5);
+        assert_eq!(stdout.matches("readline failure;").count(), 1);
         assert_eq!(
             osc133_markers(&stdout),
             [
+                "A;powershell=1",
+                "B",
+                "A;powershell=1",
+                "B",
                 "A;powershell=1",
                 "B",
                 "C;term41=;powershell-history-unknown",
@@ -2836,7 +2859,8 @@ bindkey '^Xr' reset_test_prompt
                 "C;term41=;powershell-history-unknown",
                 "D;23",
                 "A;powershell=7",
-                "B"
+                "B",
+                "C;term41=;powershell-history-unknown"
             ]
         );
         assert!(stdout.split('\x07').any(|part| {
