@@ -104,14 +104,28 @@ fn status_row(
     generation: u64,
     palette: &ColorPalette,
 ) -> RowSnapshot {
-    let len = cells.len();
     RowSnapshot {
         screen_row,
         generation,
+        ..direct_color_row(cells, palette.status_line_fg, palette.status_line_bg)
+    }
+}
+
+/// Build a synthetic row with explicit colors, even when they match the
+/// terminal defaults.
+pub fn direct_color_row(
+    cells: Vec<SmolStr>,
+    fg: Srgb<u8>,
+    bg: Srgb<u8>,
+) -> RowSnapshot {
+    let len = cells.len();
+    RowSnapshot {
+        screen_row: 0,
+        generation: 0,
         line_attr: LineAttr::Normal,
         sized_text: Vec::new(),
-        fg: vec![palette.status_line_fg; len],
-        bg: vec![palette.status_line_bg; len],
+        fg: vec![fg; len],
+        bg: vec![bg; len],
         fg_source: vec![ColorSource::Direct; len],
         bg_source: vec![ColorSource::Direct; len],
         attrs: vec![CellAttrs::default(); len],
@@ -347,6 +361,20 @@ pub struct TextCursor {
     pub rows: std::ops::Range<i32>,
     pub col: u32,
     pub width: u32,
+}
+
+impl TextCursor {
+    /// Return the anchor column on rows covered by the cursor.
+    /// An underline only covers the last row of the glyph.
+    pub fn column_on_row(
+        &self,
+        row: u32,
+        shape: CursorShape,
+    ) -> Option<u32> {
+        let row = row as i32;
+        (self.rows.contains(&row) && (shape != CursorShape::Underline || row == self.rows.end - 1))
+            .then_some(self.col)
+    }
 }
 
 fn text_columns(
@@ -591,11 +619,8 @@ mod tests {
         terminal41::dec_assign_alternate_text_color(&mut dec, 1, 2, 3);
         terminal41::dec_select_lookup_table(&mut dec, 1);
         let snap = test_snapshot(dec);
-        let row = RowSnapshot {
-            fg_source: vec![ColorSource::Direct],
-            bg_source: vec![ColorSource::Direct],
-            ..test_row(&snap.palette)
-        };
+        let mut row = direct_color_row(vec!["x".into()], snap.palette.fg, snap.palette.bg);
+        row.attrs[0] = CellAttrs::BOLD;
 
         let painted = resolve_painted_cell(&snap, &row, 0, 0, None, true);
         assert_eq!(painted.base_fg, snap.palette.fg);

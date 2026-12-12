@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn painting_the_same_label_reuses_cached_rasters() {
         let snap = test_snapshot(4, 1, &[0]);
-        let row = label_row("AAAA", snap.palette.fg, snap.palette.bg, false);
+        let row = label_row("AAAA", snap.palette.fg, snap.palette.bg);
         let mut fonts = FontSystem::new(None, 18.0, 1);
         let mut cache = GlyphCache::new();
         let mut pixels = [0; 64 * 24];

@@ -129,19 +129,17 @@ pub(super) fn render_terminal_rows(
             // Padding for sparse snapshots must never share status-row damage.
             continue;
         }
-        let cursor_state = match &cursor {
-            Some((shape, cursor))
-                if cursor.rows.contains(&(row as i32))
-                    && (*shape != CursorShape::Underline || row as i32 == cursor.rows.end - 1) =>
-            {
-                CursorRenderState::Visible {
+        let cursor_state = cursor
+            .as_ref()
+            .and_then(|(shape, cursor)| {
+                let col = cursor.column_on_row(row, *shape)?;
+                Some(CursorRenderState::Visible {
                     row,
-                    col: cursor.col,
+                    col,
                     shape: *shape,
-                }
-            }
-            _ => CursorRenderState::Hidden,
-        };
+                })
+            })
+            .unwrap_or(CursorRenderState::Hidden);
         if row_hidden_by_sticky_prompt(snap_row, snap, layout) {
             renderer.terminal_layer.cell_background_rects[row as usize].clear();
             push_terminal_dirty_rect(

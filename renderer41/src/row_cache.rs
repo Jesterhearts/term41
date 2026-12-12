@@ -182,7 +182,12 @@ mod tests {
             cache.update(tab, &snap),
             RowChanges::Updated([2, 3, 4])
         ));
-        assert_eq!(cache.rows()[2].bg[0], Srgb::new(2, 3, 4));
+        let blank = &cache.rows()[2];
+        assert_eq!(blank.bg[0], Srgb::new(2, 3, 4));
+        assert_eq!(
+            crate::paint::resolve_painted_cell(&snap, blank, 2, 0, None, true).fill_bg,
+            None
+        );
 
         snap.viewport_cols = 3;
         snap.rows = vec![

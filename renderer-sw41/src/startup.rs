@@ -68,6 +68,7 @@ use renderer41::layout::terminal_block_y_offset_rows;
 use renderer41::layout::window_grid_dimensions;
 use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::command_completion;
+use renderer41::paint::direct_color_row;
 use renderer41::paint::gutter_marker_rgb;
 use renderer41::paint::row_blink_attrs;
 use renderer41::paint::status_line_label_row;
@@ -80,7 +81,6 @@ use softbuffer::Context;
 use softbuffer::Surface;
 use tab_bar::paint_tab_bar;
 use tab_bar::paint_tab_tooltip;
-use terminal41::LineAttr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
@@ -814,7 +814,7 @@ fn paint_gutter_popup(
     let max_chars = layout.max_label_chars();
     if let Some(duration) = popup.duration_text.as_ref() {
         let label: String = duration.chars().take(max_chars).collect();
-        let row = label_row(&label, style.muted, style.surface, false);
+        let row = label_row(&label, style.muted, style.surface);
         paint_shaped_label(
             font_system,
             glyph_cache,
@@ -839,7 +839,7 @@ fn paint_gutter_popup(
         }
 
         let label: String = item.label.chars().take(max_chars).collect();
-        let row = label_row(&label, style.text, style.surface, false);
+        let row = label_row(&label, style.text, style.surface);
         paint_shaped_label(
             font_system,
             glyph_cache,
@@ -886,7 +886,7 @@ fn paint_tab_context_menu(
             );
         }
 
-        let row = label_row(item.display_label(), style.text, style.surface, false);
+        let row = label_row(item.display_label(), style.text, style.surface);
         paint_shaped_label(
             font_system,
             glyph_cache,
@@ -905,41 +905,9 @@ fn label_row(
     text: &str,
     fg: Srgb<u8>,
     bg: Srgb<u8>,
-    prompt_start: bool,
 ) -> RowSnapshot {
     let cells = renderer41::text::chrome_cells(text, usize::MAX);
-    label_row_from_cells(cells, fg, bg, prompt_start)
-}
-
-fn label_row_from_cells(
-    cells: Vec<smol_str::SmolStr>,
-    fg: Srgb<u8>,
-    bg: Srgb<u8>,
-    prompt_start: bool,
-) -> RowSnapshot {
-    let len = cells.len();
-    RowSnapshot {
-        screen_row: 0,
-        generation: 0,
-        line_attr: LineAttr::Normal,
-        sized_text: Vec::new(),
-        fg: vec![fg; len],
-        bg: vec![bg; len],
-        fg_source: vec![terminal41::ColorSource::Direct; len],
-        bg_source: vec![terminal41::ColorSource::Direct; len],
-        attrs: vec![CellAttrs::default(); len],
-        selected: vec![false; len],
-        matched: vec![false; len],
-        active_match: vec![false; len],
-        cells,
-        exit_status: None,
-        block_separator: false,
-        sticky_prompt: false,
-        selection_row: None,
-        has_link: vec![false; len],
-        underline_color: vec![None; len],
-        prompt_start,
-    }
+    direct_color_row(cells, fg, bg)
 }
 
 fn paint_shaped_label(
@@ -1019,7 +987,7 @@ fn paint_command_editor(
             CompletionPaint::Label {
                 label, background, ..
             } => {
-                let row = label_row_from_cells(label.cells, label.color, background, false);
+                let row = direct_color_row(label.cells, label.color, background);
                 paint_shaped_label(
                     font_system,
                     glyph_cache,
@@ -1417,7 +1385,7 @@ mod tests {
         };
 
         let snap = output.read();
-        assert_eq!(snap.rows[0].line_attr, LineAttr::DoubleWidth);
+        assert_eq!(snap.rows[0].line_attr, terminal41::LineAttr::DoubleWidth);
         assert_eq!(snap.rows[0].cells[2], "X");
         assert!(snap.rows[0].attrs[2].contains(CellAttrs::RAPID_BLINK));
         assert_eq!(deadline(snap), None);

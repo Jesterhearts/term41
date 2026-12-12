@@ -97,8 +97,8 @@ fn drawable_rows<'a>(
             cell_w: layout.cell_w * f32::from(row.line_attr.text_layout().0.columns_per_cell()),
             visible_cols: visible_row_cols(snap, row),
             block_cursor: block_cursor
-                .filter(|cursor| cursor.text.rows.contains(&(index as i32)))
-                .map(|cursor| (index, cursor.text.col)),
+                .and_then(|cursor| cursor.text.column_on_row(index, cursor.shape))
+                .map(|col| (index, col)),
         })
     })
 }
@@ -334,15 +334,14 @@ pub(super) fn paint_cursor_overlay(
     } = *paint;
     let VisibleCursor { shape, text } = cursor;
     for row in &snap.rows {
-        let index = row.screen_row as i32;
-        if !text.rows.contains(&index)
-            || *shape == CursorShape::Underline && index != text.rows.end - 1
-            || row_hidden_by_sticky_prompt(row, snap, layout)
-        {
+        let Some(col) = text.column_on_row(row.screen_row, *shape) else {
+            continue;
+        };
+        if row_hidden_by_sticky_prompt(row, snap, layout) {
             continue;
         }
         let Some(([x, y, w, h], color)) =
-            renderer41::paint::bar_cursor_rect(snap, row, text.col, *shape, layout)
+            renderer41::paint::bar_cursor_rect(snap, row, col, *shape, layout)
         else {
             continue;
         };
@@ -473,6 +472,50 @@ mod tests {
         snap.palette.cursor = Some(Srgb::new(255, 0, 0));
         paint_bar(&mut buffer, &snap, CursorShape::Underline);
         assert_eq!(&buffer[15 * 32 + 16..], &[0xff0000; 16]);
+    }
+
+    #[test]
+    fn sized_text_cursor_paints_the_rows_covered_by_each_shape() {
+        const WIDTH: usize = 40;
+        const HEIGHT: usize = 48;
+        const CURSOR_RGB: u32 = 0xff0000;
+        let mut term = terminal41::test_support::TestTerm::new(5, 3, 10, 16, 8);
+        term.process(b"\x1b[1;2H\x1b]66;s=2;A\x07\x1b[2;3H");
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let mut snap = output.output_buffer().as_ref().clone();
+        assert_eq!(snap.cursor, Some((1, 2)));
+        snap.palette.cursor = Some(Srgb::new(255, 0, 0));
+        let layout = layout(8.0, 16.0);
+        let paint = RowPaint {
+            snap: &snap,
+            layout: &layout,
+            width: WIDTH,
+            height: HEIGHT,
+            has_background_image: false,
+        };
+        let background = pack_rgb(snap.palette.bg);
+
+        for (shape, x, y) in [
+            (CursorShape::Block, 8..24, 0..32),
+            (CursorShape::Beam, 8..10, 0..32),
+            (CursorShape::Underline, 8..24, 30..32),
+        ] {
+            let cursor = visible_cursor(&snap, shape);
+            let mut pixels = [background; WIDTH * HEIGHT];
+            paint_backgrounds(&mut pixels, &paint, Some(&cursor));
+            paint_cursor_overlay(&mut pixels, &paint, Some(&cursor));
+
+            for (line, scanline) in pixels.as_chunks::<WIDTH>().0.iter().enumerate() {
+                for (column, &pixel) in scanline.iter().enumerate() {
+                    let expected = if x.contains(&column) && y.contains(&line) {
+                        CURSOR_RGB
+                    } else {
+                        background
+                    };
+                    assert_eq!(pixel, expected, "{shape:?} at ({column}, {line})");
+                }
+            }
+        }
     }
 
     #[test]
