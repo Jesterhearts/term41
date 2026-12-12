@@ -81,6 +81,7 @@ pub struct PtyReader {
     output: Arc<parking_lot::Mutex<OutputBuffer>>,
     child_exited_at: Arc<OnceLock<Instant>>,
     exit_drain: ExitDrain,
+    disable_input: Option<ReaderSignal>,
     close_legacy_console: Option<ReaderSignal>,
     cancel_native_read: Option<ReaderSignal>,
     #[cfg(unix)]
@@ -224,11 +225,15 @@ impl PtyReader {
 
     fn stop_reading(&mut self) {
         let mut output = self.output.lock();
-        output.state = match output.state {
+        let state = match output.state {
             PumpOutput::Reading => PumpOutput::Ended(PtyOutputEnd::DrainTimeout),
             PumpOutput::Staged(remaining) => PumpOutput::DrainingStaged(remaining),
             _ => return,
         };
+        if let Some(disable_input) = self.disable_input.take() {
+            disable_input();
+        }
+        output.state = state;
         drop(output);
         self.pump_thread.unpark();
         self.interrupt_native_read();
@@ -326,6 +331,8 @@ pub struct Pty {
     #[cfg(target_os = "linux")]
     cancel_child_poll: Option<std::os::unix::net::UnixStream>,
     _hooks: Option<hooks41::InstalledHooks>,
+    #[cfg(windows)]
+    _retained_console_input: Option<ConsoleInput>,
 }
 
 #[derive(Clone)]
@@ -382,8 +389,6 @@ pub struct PtyWriter {
     queue: Arc<parking_lot::Mutex<WriterQueue>>,
     capacity: usize,
     pump: Thread,
-    stop: Arc<AtomicBool>,
-    deferred: Option<Vec<u8>>,
 }
 
 /// Space owned by a follow-up input message until it is sent or dropped.
@@ -403,12 +408,29 @@ struct WriterQueue {
     chunks: VecDeque<WriterChunk>,
     bytes: usize,
     reserved: usize,
+    deferred: Option<Vec<u8>>,
     closed: bool,
     failure: Option<String>,
     on_failure: Option<Box<dyn FnOnce(String) + Send>>,
 }
 
 impl WriterQueue {
+    fn close(&mut self) {
+        self.closed = true;
+        self.chunks.clear();
+        self.bytes = 0;
+        self.deferred = None;
+    }
+
+    fn finish_chunk(
+        &mut self,
+        len: usize,
+    ) {
+        if !self.closed {
+            self.bytes -= len;
+        }
+    }
+
     fn push(
         &mut self,
         bytes: &[u8],
@@ -532,7 +554,7 @@ impl Pty {
         let size = pty_size(cols, rows, cell_width, cell_height);
         let pair = pty_system.openpty(size).map_err(io::Error::other)?;
 
-        let (mut cmd, hooks) = shell_command(command, shell_hooks, environment)?;
+        let (mut cmd, hooks) = shell_command(command, shell_hooks, environment, cwd.as_deref())?;
         #[cfg(unix)]
         cmd.umask(umask.map(|mask| libc::mode_t::from(mask & 0o777)));
         #[cfg(not(unix))]
@@ -549,15 +571,6 @@ impl Pty {
         if let Some(features) = term_features {
             cmd.env("TERM_FEATURES", features);
         }
-        // A forwarded launch with no cwd must not pick up the master's cwd.
-        if let Some(dir) = &cwd {
-            cmd.cwd(dir);
-        } else if environment.is_none()
-            && let Ok(dir) = std::env::current_dir()
-        {
-            cmd.cwd(dir);
-        }
-
         #[cfg(unix)]
         let (reader, writer, cancel_reader_poll) = unix_master_io(pair.master.as_ref())?;
         #[cfg(windows)]
@@ -565,7 +578,11 @@ impl Pty {
             .downcast_ref::<ConPtyMasterPty>()
             .ok_or_else(|| io::Error::other("native Windows PTY is not ConPTY"))?;
         #[cfg(windows)]
-        let writer = console.take_writer().map_err(io::Error::other)?;
+        let writer = ConsoleInput(Arc::new(parking_lot::Mutex::new(
+            console.take_writer().map_err(io::Error::other)?,
+        )));
+        #[cfg(windows)]
+        let retained_console_input = writer.clone();
         let output = Arc::new(parking_lot::Mutex::new(OutputBuffer::default()));
         let pty_writer = PtyWriter::spawn(writer)?;
 
@@ -609,6 +626,7 @@ impl Pty {
         let pump_stop = stop_pump.clone();
         let pump_output = output.clone();
         let disable_input = pty_writer.input_shutdown();
+        let disable_pump_input = disable_input.clone();
         let child_exited_at = Arc::new(OnceLock::new());
         let watcher_exited_at = child_exited_at.clone();
         let child_consumer = data_thread.clone();
@@ -625,7 +643,7 @@ impl Pty {
                     pump_pending_read,
                     pump_stop,
                     &pump_output,
-                    disable_input,
+                    disable_pump_input,
                 );
                 #[cfg(windows)]
                 if let Some(console) = legacy_pump_console {
@@ -645,6 +663,7 @@ impl Pty {
             output,
             child_exited_at,
             exit_drain: ExitDrain::default(),
+            disable_input: Some(Box::new(disable_input)),
             #[cfg(windows)]
             close_legacy_console: legacy_console
                 .map(|console| Box::new(move || console.close()) as ReaderSignal),
@@ -696,6 +715,8 @@ impl Pty {
                 #[cfg(target_os = "linux")]
                 cancel_child_poll,
                 _hooks: hooks,
+                #[cfg(windows)]
+                _retained_console_input: console_released.then_some(retained_console_input),
             },
             pty_writer,
             pty_reader,
@@ -828,6 +849,7 @@ fn shell_command(
     command: Option<Vec<OsString>>,
     shell_hooks: bool,
     environment: Option<&[(OsString, OsString)]>,
+    cwd: Option<&std::path::Path>,
 ) -> io::Result<(CommandBuilder, Option<hooks41::InstalledHooks>)> {
     let explicit_command = command.filter(|argv| !argv.is_empty());
     let use_hooks = shell_hooks && explicit_command.is_none();
@@ -844,7 +866,21 @@ fn shell_command(
             builder.env(key, value);
         }
     }
+    // A forwarded launch with no cwd must not pick up the master's cwd.
+    if let Some(dir) = cwd {
+        builder.cwd(dir);
+    } else if environment.is_none()
+        && let Ok(dir) = std::env::current_dir()
+    {
+        builder.cwd(dir);
+    }
     let hooks = if use_hooks {
+        #[cfg(unix)]
+        let detection = {
+            let shell = builder.default_shell_path().map_err(io::Error::other)?;
+            hooks41::detect_shell_path(Some(&shell))
+        };
+        #[cfg(windows)]
         let detection = match environment {
             Some(_) => hooks41::detect_shell_path(
                 builder
@@ -871,6 +907,8 @@ fn shell_command(
     };
     if let Some(hooks) = &hooks {
         let command = hooks.command();
+        #[cfg(unix)]
+        builder.env("SHELL", &command.program);
         let argv = builder.get_argv_mut();
         argv.push(command.program.clone());
         argv.extend(command.args.iter().cloned());
@@ -1025,6 +1063,24 @@ fn child_exit_poll(
     Some((exit, read, cancel))
 }
 
+#[cfg(windows)]
+#[derive(Clone)]
+struct ConsoleInput(Arc<parking_lot::Mutex<Box<dyn Write + Send>>>);
+
+#[cfg(windows)]
+impl Write for ConsoleInput {
+    fn write(
+        &mut self,
+        data: &[u8],
+    ) -> io::Result<usize> {
+        self.0.lock().write(data)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.lock().flush()
+    }
+}
+
 impl PtyWriter {
     /// Report permanent native write failures, including one before
     /// registration.
@@ -1042,13 +1098,11 @@ impl PtyWriter {
     }
 
     /// Returns a callback that rejects new input and stops the writer pump.
-    pub fn input_shutdown(&self) -> impl Fn() + Clone + Send + use<> {
+    pub fn input_shutdown(&self) -> impl Fn() + Clone + Send + Sync + use<> {
         let queue = self.queue.clone();
-        let stop = self.stop.clone();
         let pump = self.pump.clone();
         move || {
-            queue.lock().closed = true;
-            stop.store(true, Ordering::Release);
+            queue.lock().close();
             pump.unpark();
         }
     }
@@ -1063,30 +1117,27 @@ impl PtyWriter {
     ) -> io::Result<Self> {
         let queue = Arc::new(parking_lot::Mutex::new(WriterQueue::default()));
         let reader = WriterQueueReader(queue.clone());
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = stop.clone();
         let worker = thread::Builder::new()
             .name("pty-writer".into())
-            .spawn(move || pump_writer(writer, reader, worker_stop))?;
+            .spawn(move || pump_writer(writer, reader))?;
         Ok(Self {
             queue,
             capacity,
-            stop,
             pump: worker.thread().clone(),
-            deferred: None,
         })
     }
 
     /// Reserve the next position among user inputs. Protocol replies can
     /// still reach the child while the paste is pending.
     pub fn begin_deferred_write(&mut self) -> io::Result<()> {
-        if self.queue.lock().closed {
+        let mut queue = self.queue.lock();
+        if queue.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        if self.deferred.is_some() {
+        if queue.deferred.is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        self.deferred = Some(Vec::new());
+        queue.deferred = Some(Vec::new());
         Ok(())
     }
 
@@ -1106,7 +1157,7 @@ impl PtyWriter {
         if queue.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let held = self.deferred.as_ref().map_or(0, Vec::len);
+        let held = queue.deferred.as_ref().map_or(0, Vec::len);
         if bytes > self.capacity - queue.bytes - queue.reserved - held {
             return Err(io::ErrorKind::WouldBlock.into());
         }
@@ -1169,7 +1220,7 @@ impl PtyWriter {
             debug!("Discarding PTY input: writer is closed");
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let held = self.deferred.as_ref().map_or(0, Vec::len);
+        let held = queue.deferred.as_ref().map_or(0, Vec::len);
         if data.len() > self.capacity - queue.bytes - queue.reserved - held {
             debug!(
                 "Discarding {} bytes of PTY input: queue is full",
@@ -1177,7 +1228,7 @@ impl PtyWriter {
             );
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        if !reply && let Some(deferred) = &mut self.deferred {
+        if !reply && let Some(deferred) = &mut queue.deferred {
             deferred.extend_from_slice(data);
             return Ok(());
         }
@@ -1189,7 +1240,11 @@ impl PtyWriter {
 
     /// Discard held user input without affecting queued protocol replies.
     pub fn cancel_deferred_write(&mut self) -> bool {
-        self.deferred.take().is_some_and(|data| !data.is_empty())
+        self.queue
+            .lock()
+            .deferred
+            .take()
+            .is_some_and(|data| !data.is_empty())
     }
 
     /// Send the paste followed by held user input, or discard both if
@@ -1198,17 +1253,11 @@ impl PtyWriter {
         &mut self,
         data: &[u8],
     ) -> io::Result<()> {
-        let Some(deferred) = self.deferred.take() else {
-            return if data.is_empty() {
-                Ok(())
-            } else {
-                self.write(data)
-            };
-        };
         let mut queue = self.queue.lock();
         if queue.closed {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
+        let deferred = queue.deferred.take().unwrap_or_default();
         // Replies also account for the bytes reserved by deferred writes.
         if data.len() > self.capacity - queue.bytes - queue.reserved - deferred.len() {
             return Err(io::ErrorKind::WouldBlock.into());
@@ -1229,7 +1278,7 @@ impl PtyWriter {
 
 impl Drop for PtyWriter {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.queue.lock().close();
         self.pump.unpark();
     }
 }
@@ -1238,23 +1287,24 @@ struct WriterQueueReader(Arc<parking_lot::Mutex<WriterQueue>>);
 
 impl Drop for WriterQueueReader {
     fn drop(&mut self) {
-        let mut queue = self.0.lock();
-        queue.closed = true;
-        queue.chunks.clear();
-        queue.bytes = 0;
+        self.0.lock().close();
     }
 }
 
 fn pump_writer(
     mut writer: impl Write,
     reader: WriterQueueReader,
-    stop: Arc<AtomicBool>,
 ) {
     let mut chunk = WriterChunk::default();
     let mut offset = 0;
-    while !stop.load(Ordering::Acquire) {
+    loop {
         if offset == chunk.bytes.len() {
-            let next = reader.0.lock().chunks.pop_front();
+            let mut queue = reader.0.lock();
+            if queue.closed {
+                break;
+            }
+            let next = queue.chunks.pop_front();
+            drop(queue);
             let Some(next) = next else {
                 thread::park();
                 continue;
@@ -1267,10 +1317,13 @@ fn pump_writer(
             .as_ref()
             .is_some_and(|permitted| !permitted())
         {
-            reader.0.lock().bytes -= chunk.bytes.len();
+            reader.0.lock().finish_chunk(chunk.bytes.len());
             chunk = WriterChunk::default();
             offset = 0;
             continue;
+        }
+        if reader.0.lock().closed {
+            break;
         }
         let end = (offset + MAX_READ_CHUNK).min(chunk.bytes.len());
         match writer.write(&chunk.bytes[offset..end]) {
@@ -1285,7 +1338,7 @@ fn pump_writer(
                     let length = chunk.bytes.len();
                     chunk = WriterChunk::default();
                     offset = 0;
-                    reader.0.lock().bytes -= length;
+                    reader.0.lock().finish_chunk(length);
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -1309,9 +1362,7 @@ fn fail_writer(
     if queue.closed {
         return;
     }
-    queue.closed = true;
-    queue.chunks.clear();
-    queue.bytes = 0;
+    queue.close();
     if let Some(notify) = queue.on_failure.take() {
         drop(queue);
         notify(message);
@@ -1422,6 +1473,7 @@ fn pump_reader(
             Ok(0) => {
                 let mut output = output.lock();
                 if matches!(output.state, PumpOutput::Reading) {
+                    disable_input();
                     output.state = PumpOutput::Ended(PtyOutputEnd::Eof);
                 }
                 break;
@@ -1512,6 +1564,7 @@ mod tests {
             output: Arc::default(),
             child_exited_at: Arc::default(),
             exit_drain: ExitDrain::default(),
+            disable_input: None,
             close_legacy_console: None,
             cancel_native_read: None,
             #[cfg(unix)]
@@ -1595,6 +1648,7 @@ mod tests {
             output,
             child_exited_at: Arc::new(OnceLock::from(started)),
             exit_drain: ExitDrain::default(),
+            disable_input: None,
             close_legacy_console,
             cancel_native_read,
             #[cfg(unix)]
@@ -1922,6 +1976,93 @@ mod tests {
     struct SendBytes(mpsc::Sender<Vec<u8>>);
 
     #[test]
+    fn final_output_cutoff_discards_queued_input_and_preserves_buffered_output() {
+        struct BackpressuredWriter {
+            attempted: mpsc::Sender<Vec<u8>>,
+            release: mpsc::Receiver<()>,
+        }
+
+        impl Write for BackpressuredWriter {
+            fn write(
+                &mut self,
+                data: &[u8],
+            ) -> io::Result<usize> {
+                self.attempted.send(data.to_vec()).unwrap();
+                self.release.recv_timeout(TEST_TIMEOUT).unwrap();
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (attempted, attempts) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let mut writer = PtyWriter::spawn(BackpressuredWriter {
+            attempted,
+            release: released,
+        })
+        .unwrap();
+        let started = Instant::now();
+        let mut reader = PtyReader {
+            pump_thread: thread::current(),
+            #[cfg(windows)]
+            pump: None,
+            stop_pump: Arc::default(),
+            pending_read: Arc::default(),
+            output: Arc::new(parking_lot::Mutex::new(OutputBuffer {
+                bytes: b"final output".iter().copied().collect(),
+                state: PumpOutput::Reading,
+            })),
+            child_exited_at: Arc::new(OnceLock::from(started)),
+            exit_drain: ExitDrain::default(),
+            disable_input: Some(Box::new(writer.input_shutdown())),
+            close_legacy_console: None,
+            cancel_native_read: None,
+            #[cfg(unix)]
+            cancel_poll: None,
+        };
+
+        assert!(!reader.advance_exit_drain(started, started, true, started));
+        writer.write(b"first").unwrap();
+        assert_eq!(attempts.recv_timeout(TEST_TIMEOUT).unwrap(), b"first");
+        writer.write(b"queued").unwrap();
+        writer.begin_deferred_write().unwrap();
+        writer.write(b"held after paste").unwrap();
+        let reservation = writer.reserve_write(1).unwrap();
+
+        assert!(reader.advance_exit_drain(started, started, true, started + EXIT_DRAIN_TIMEOUT));
+        assert_eq!(reader.output_end(), Some(PtyOutputEnd::DrainTimeout));
+        assert_eq!(
+            writer.write(b"later").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(
+            writer
+                .write_reserved(reservation, b"!", false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        {
+            let queue = writer.queue.lock();
+            assert!(queue.chunks.is_empty());
+            assert!(queue.deferred.is_none());
+            assert_eq!(queue.bytes, 0);
+            assert_eq!(queue.reserved, 0);
+        }
+        release.send(()).unwrap();
+        assert_eq!(
+            attempts.recv_timeout(TEST_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        let mut output = [0; 12];
+        assert_eq!(reader.read(&mut output), output.len());
+        assert_eq!(&output, b"final output");
+    }
+
+    #[test]
     fn a_fatal_read_preserves_buffered_output_and_closes_input() {
         let (send, receive) = mpsc::channel();
         let mut writer = PtyWriter::spawn(SendBytes(send)).unwrap();
@@ -2052,10 +2193,98 @@ mod tests {
 
     #[test]
     fn default_shell_without_hooks_uses_portable_default_program() {
-        let (builder, hooks) = shell_command(None, false, None).unwrap();
+        let (builder, hooks) = shell_command(None, false, None, None).unwrap();
 
         assert!(builder.is_default_prog());
         assert!(hooks.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_inherited_shell_uses_account_shell_with_hooks() {
+        const CHILD: &str = "TERM41_TEST_STALE_INHERITED_SHELL";
+        if std::env::var_os(CHILD).is_none() {
+            let dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::stale_inherited_shell_uses_account_shell_with_hooks",
+                ])
+                .current_dir(dir.path())
+                .env(CHILD, "1")
+                .env("HOME", dir.path())
+                .env("SHELL", dir.path().join("fish"))
+                .env_remove("POSIXLY_CORRECT")
+                .env_remove("SHELLOPTS")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let mut account = CommandBuilder::new_default_prog();
+        account.env_remove("SHELL");
+        let expected = account.default_shell_path().unwrap();
+        let (plain, _) = shell_command(None, false, None, None).unwrap();
+        assert_eq!(plain.default_shell_path().unwrap(), expected);
+        let (hooked, hooks) = shell_command(None, true, None, None).unwrap();
+        match hooks41::detect_shell_path(Some(&expected)) {
+            hooks41::ShellDetection::Supported { .. } => {
+                assert_eq!(hooks.unwrap().command().program, expected);
+                assert_eq!(hooked.get_argv().first(), Some(&expected));
+                assert_eq!(hooked.get_env("SHELL"), Some(expected.as_os_str()));
+            }
+            _ => {
+                assert!(hooks.is_none());
+                assert!(hooked.is_default_prog());
+                assert_eq!(hooked.default_shell_path().unwrap(), expected);
+            }
+        }
+        let result = Pty::spawn(
+            1_u64,
+            80,
+            24,
+            8,
+            16,
+            None,
+            None,
+            None,
+            true,
+            None,
+            Arc::default(),
+            |_, _| {},
+        );
+        assert!(result.is_ok(), "{:?}", result.err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forwarded_shell_resolves_using_launch_directory_and_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("cwd");
+        std::fs::create_dir_all(cwd.join("tools")).unwrap();
+        let bash = cwd.join("tools/bash");
+        std::os::unix::fs::symlink("/bin/sh", &bash).unwrap();
+
+        for shell in ["bash", "./tools/bash"] {
+            let environment = [
+                ("SHELL".into(), shell.into()),
+                ("PATH".into(), "tools".into()),
+                ("HOME".into(), dir.path().into()),
+            ];
+            let (plain, _) = shell_command(None, false, Some(&environment), Some(&cwd)).unwrap();
+            let (hooked, hooks) =
+                shell_command(None, true, Some(&environment), Some(&cwd)).unwrap();
+            let resolved = plain.default_shell_path().unwrap();
+            assert_eq!(std::path::Path::new(&resolved), bash);
+            assert_eq!(hooks.unwrap().command().program, resolved);
+            assert_eq!(hooked.get_env("SHELL"), Some(resolved.as_os_str()));
+        }
     }
 
     #[cfg(unix)]
@@ -2065,7 +2294,7 @@ mod tests {
             ("SHELL".into(), "/bin/bash".into()),
             ("ENV".into(), "forwarded startup".into()),
         ];
-        let (builder, hooks) = shell_command(None, true, Some(&environment)).unwrap();
+        let (builder, hooks) = shell_command(None, true, Some(&environment), None).unwrap();
         assert!(hooks.is_some());
         assert_eq!(
             builder.get_env("ENV"),
@@ -2077,7 +2306,7 @@ mod tests {
         );
 
         environment.push(("POSIXLY_CORRECT".into(), "".into()));
-        let (builder, hooks) = shell_command(None, true, Some(&environment)).unwrap();
+        let (builder, hooks) = shell_command(None, true, Some(&environment), None).unwrap();
         assert!(hooks.is_none());
         assert!(builder.is_default_prog());
         assert_eq!(
@@ -2088,13 +2317,20 @@ mod tests {
 
     #[test]
     fn explicit_command_ignores_shell_hooks_flag() {
-        let (builder, hooks) =
-            shell_command(Some(vec!["echo".into(), "hello".into()]), true, None).unwrap();
+        let environment = [("SHELL".into(), "/missing/bash".into())];
+        let (builder, hooks) = shell_command(
+            Some(vec!["/missing/bash".into(), "-i".into()]),
+            true,
+            Some(&environment),
+            None,
+        )
+        .unwrap();
 
         assert_eq!(
             builder.get_argv(),
-            &[OsStr::new("echo"), OsStr::new("hello")]
+            &[OsStr::new("/missing/bash"), OsStr::new("-i")]
         );
+        assert_eq!(builder.get_env("SHELL"), Some(OsStr::new("/missing/bash")));
         assert!(hooks.is_none());
     }
 
@@ -2415,7 +2651,7 @@ mod tests {
             "term41-conpty-quiet-{}-{require_release}",
             std::process::id()
         ));
-        let (pty, writer, mut reader) = spawn_conpty_descendant(&ready, true);
+        let (pty, mut writer, mut reader) = spawn_conpty_descendant(&ready, true);
         let (pump, released) = reader.pump.take().unwrap();
         let deadline = Instant::now() + TEST_TIMEOUT;
         let started = loop {
@@ -2439,6 +2675,10 @@ mod tests {
         thread::sleep(Duration::from_millis(100));
         assert!(!pump.is_finished());
         assert!(reader.advance_exit_drain(started, started, false, started + EXIT_DRAIN_LIMIT));
+        assert_eq!(
+            writer.write(b"later").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
 
         let deadline = Instant::now() + TEST_TIMEOUT;
         while !pump.is_finished() {
@@ -2564,6 +2804,7 @@ mod tests {
             stop_pump,
             pending_read,
             exit_drain: ExitDrain::default(),
+            disable_input: None,
             close_legacy_console: None,
             cancel_native_read: None,
             #[cfg(unix)]

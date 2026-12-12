@@ -379,7 +379,7 @@ pub(crate) fn spawn_session(
             start_failure.finish_session(RecordingEnd::TerminalClosed);
             return Err(std::io::Error::other("terminal session was closed"));
         };
-        let disable_failed_worker_input = disable_input.clone();
+        let disable_finished_input = disable_input.clone();
         let result = worker.spawn_with_shutdown(
             format!("terminal-{}", id.0),
             worker_terminal,
@@ -432,9 +432,7 @@ pub(crate) fn spawn_session(
                 }
             }),
             Box::new(move |end| {
-                if end == terminal41::TerminalOutputEnd::WorkerFailed {
-                    disable_failed_worker_input();
-                }
+                disable_finished_input();
                 crate::perf_ctrl_c::forget_tab(id);
                 if end == terminal41::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::ReadFailed) {
                     drain_route

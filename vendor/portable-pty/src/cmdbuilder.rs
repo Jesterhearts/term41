@@ -91,7 +91,11 @@ fn get_shell() -> String {
                 "passwd database shell could not be represented as utf-8, falling back to /bin/sh"
             ),
             Ok(shell) => {
-                if let Err(err) = access(Path::new(&shell), AccessFlags::X_OK) {
+                if !Path::new(&shell).is_absolute() || !Path::new(&shell).is_file() {
+                    log::warn!(
+                        "passwd database shell={shell:?} is not an absolute file, falling back to /bin/sh"
+                    );
+                } else if let Err(err) = access(Path::new(&shell), AccessFlags::X_OK) {
                     log::warn!(
                         "passwd database shell={shell:?} which is not executable ({err:#}), \
                          falling back to /bin/sh"
@@ -562,32 +566,28 @@ impl CommandBuilder {
     pub(crate) fn as_command(&self) -> anyhow::Result<std::process::Command> {
         use std::os::unix::process::CommandExt;
 
-        let dir = match &self.cwd {
-            Some(dir) => std::path::absolute(dir)?,
-            None => self.get_home_dir()?.into(),
-        };
-        let shell = self.get_shell();
-
-        let mut cmd = if self.is_default_prog() {
+        let dir = self.launch_directory()?;
+        let (mut cmd, default_shell) = if self.is_default_prog() {
+            let shell = self.resolve_default_shell(&dir)?;
             let mut cmd = std::process::Command::new(&shell);
 
             // Run the shell as a login shell by prefixing the shell's
             // basename with `-` and setting that as argv0
-            let basename = shell.rsplit('/').next().unwrap_or(&shell);
-            cmd.arg0(&format!("-{}", basename));
-            cmd
+            let mut argv0 = OsString::from("-");
+            argv0.push(Path::new(&shell).file_name().unwrap_or(&shell));
+            cmd.arg0(argv0);
+            (cmd, Some(shell))
         } else {
             let resolved = self.search_path(&self.args[0], dir.as_os_str())?;
             let mut cmd = std::process::Command::new(&resolved);
             cmd.arg0(&self.args[0]);
             cmd.args(&self.args[1..]);
-            cmd
+            (cmd, None)
         };
 
         cmd.current_dir(dir);
 
         cmd.env_clear();
-        cmd.env("SHELL", shell);
         cmd.envs(self.envs.values().map(
             |EnvEntry {
                  is_from_base_env: _,
@@ -596,6 +596,12 @@ impl CommandBuilder {
              }| (preferred_key.as_os_str(), value.as_os_str()),
         ));
 
+        if let Some(shell) = default_shell {
+            cmd.env("SHELL", shell);
+        } else if self.get_env("SHELL").is_none() {
+            cmd.env("SHELL", get_shell());
+        }
+
         Ok(cmd)
     }
 
@@ -603,20 +609,39 @@ impl CommandBuilder {
     /// We take the contents of the $SHELL env var first, then
     /// fall back to looking it up from the password database.
     pub fn get_shell(&self) -> String {
-        use nix::unistd::access;
-        use nix::unistd::AccessFlags;
+        self.default_shell_path()
+            .map(|shell| shell.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| get_shell())
+    }
 
-        if let Some(shell) = self.get_env("SHELL").and_then(OsStr::to_str) {
-            match access(shell, AccessFlags::X_OK) {
-                Ok(()) => return shell.into(),
-                Err(err) => log::warn!(
-                    "$SHELL -> {shell:?} which is not executable ({err:#}), falling back to \
-                     password db lookup"
+    pub fn default_shell_path(&self) -> anyhow::Result<OsString> {
+        self.resolve_default_shell(&self.launch_directory()?)
+    }
+
+    fn resolve_default_shell(
+        &self,
+        dir: &Path,
+    ) -> anyhow::Result<OsString> {
+        if let Some(shell) = self.get_env("SHELL").filter(|shell| !shell.is_empty()) {
+            let dir = std::path::absolute(dir)?;
+            match self.search_path(shell, dir.as_os_str()) {
+                Ok(path) if Path::new(&path).is_file() => return Ok(path),
+                Ok(path) => log::warn!(
+                    "$SHELL={path:?} is not a regular file, falling back to password db lookup"
+                ),
+                Err(error) => log::warn!(
+                    "Invalid $SHELL={shell:?}: {error}; falling back to password db lookup"
                 ),
             }
         }
+        Ok(get_shell().into())
+    }
 
-        get_shell().into()
+    fn launch_directory(&self) -> anyhow::Result<std::path::PathBuf> {
+        match &self.cwd {
+            Some(dir) => Ok(std::path::absolute(dir)?),
+            None => Ok(self.get_home_dir()?.into()),
+        }
     }
 
     fn get_home_dir(&self) -> anyhow::Result<String> {
@@ -912,6 +937,37 @@ mod tests {
             let iterated_envs = cmd.iter_extra_env_as_str().collect::<Vec<_>>();
             println!("iterated_envs: {:?}", iterated_envs);
             assert!(iterated_envs.is_empty());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn default_and_explicit_programs_handle_invalid_shell_differently() {
+        fn child_shell(cmd: &std::process::Command) -> &OsStr {
+            cmd.get_envs()
+                .find_map(|(key, value)| (key == "SHELL").then_some(value).flatten())
+                .unwrap()
+        }
+
+        let mut builder = CommandBuilder::new_default_prog();
+        builder.env_clear();
+        builder.cwd("/");
+        let account_shell = builder.default_shell_path().unwrap();
+        for invalid in ["/dev/null/bash", "/"] {
+            builder.env("SHELL", invalid);
+            assert_eq!(builder.default_shell_path().unwrap(), account_shell);
+            let cmd = builder.as_command().unwrap();
+            assert_eq!(cmd.get_program(), account_shell);
+            assert_eq!(child_shell(&cmd), account_shell);
+
+            let mut explicit = builder.clone();
+            explicit.args = vec![invalid.into(), "-i".into()];
+            assert!(explicit.as_command().is_err());
+            explicit.args[0] = "/bin/sh".into();
+            let cmd = explicit.as_command().unwrap();
+            assert_eq!(cmd.get_program(), "/bin/sh");
+            assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["-i"]);
+            assert_eq!(child_shell(&cmd), invalid);
         }
     }
 
