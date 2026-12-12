@@ -739,6 +739,9 @@ fn apply_main_csi(
                         n,
                     );
                 } else {
+                    screen
+                        .grid
+                        .clear_scroll_bottom_wrap(&viewport, screen.scroll_bottom);
                     if top == 0 && preserve_top_origin_scrollback {
                         let first = screen.grid.ensure_viewport_rows(&viewport);
                         let end = first + n.min(screen.scroll_bottom + 1) as usize;
@@ -818,6 +821,9 @@ fn apply_main_csi(
             } else if screen.scroll_top == 0 && screen.scroll_bottom == viewport.rows - 1 {
                 screen::scroll_full_viewport_up(screen, &viewport, n);
             } else {
+                screen
+                    .grid
+                    .clear_scroll_bottom_wrap(&viewport, screen.scroll_bottom);
                 let preserve_top_origin_scrollback =
                     preserve_top_origin_scrollback && !screen::page_memory_active(screen);
                 grid::scroll_up_in_region_with_scrollback_policy(

@@ -130,6 +130,15 @@ impl Grid {
                 });
     }
 
+    pub(crate) fn clear_scroll_bottom_wrap(
+        &mut self,
+        viewport: &Viewport,
+        bottom: u32,
+    ) {
+        let first = self.ensure_viewport_rows(viewport);
+        self.clear_predecessor_wrap(first + bottom as usize + 1);
+    }
+
     fn clear_predecessor_wrap(
         &mut self,
         row: usize,

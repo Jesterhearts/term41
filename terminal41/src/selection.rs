@@ -187,6 +187,33 @@ mod integration_tests {
     }
 
     #[test]
+    fn scrolling_up_breaks_the_wrap_into_a_fixed_footer() {
+        for command in [b"\x1b[S", b"\x1b[M"] {
+            for (region, footer, expected) in [
+                (b"\x1b[2;3r\x1b[2;1H".as_slice(), 3, "\nABCD\nXYZ\nE"),
+                (b"\x1b[1;3r", 4, "\n\nABCD\nXYZ\nE"),
+            ] {
+                let mut term = TestTerm::new(4, 4, 100, 16, 8);
+                term.process(b"\x1b[3;1HABCDE");
+                term.process(region);
+                term.process(command);
+                term.process(b"\x1b[3;1HXYZ");
+
+                assert_copied_text(&mut term, footer, 0, expected);
+                term.resize(8, 4);
+                assert_copied_text(&mut term, footer, 0, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_wrap_scrolls_into_the_new_row_above_a_fixed_footer() {
+        let mut term = TestTerm::new(4, 4, 100, 16, 8);
+        term.process(b"\x1b[4;1HEND\x1b[2;3r\x1b[3;1HABCDE");
+        assert_copied_text(&mut term, 3, 2, "\nABCDE\nEND");
+    }
+
+    #[test]
     fn scrolling_down_discards_the_wrap_into_the_removed_row() {
         for command in [b"\x1b[L", b"\x1b[T"] {
             let mut term = TestTerm::new(4, 4, 100, 16, 8);
