@@ -89,6 +89,7 @@ pub(crate) fn create_window(
     };
     let attrs = Window::default_attributes()
         .with_decorations(false)
+        .with_resizable(true)
         .with_title("term41")
         .with_transparent(opacity < 1.0)
         .with_inner_size(size);

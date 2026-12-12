@@ -36,7 +36,8 @@ use winit::keyboard::KeyLocation;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
-use winit::window::Window;
+#[cfg(not(target_os = "macos"))]
+use winit::window::ResizeDirection;
 
 use super::InputEndpoint;
 use super::InputRuntime;
@@ -84,7 +85,6 @@ use super::update_permission_hover;
 use super::update_tab_context_menu;
 use super::write_host_bytes;
 use crate::MULTI_CLICK_WINDOW;
-use crate::RESIZE_BORDER;
 use crate::format_duration;
 use crate::mouse_report_position_from_pixels;
 use crate::popup_item_at;
@@ -110,6 +110,7 @@ pub(crate) fn handle_cursor_moved(
     host.mouse.position_known = true;
     if let Some(owner) = super::modal_input_owner(host) {
         host.mouse.last_motion_position = None;
+        #[cfg(not(target_os = "macos"))]
         update_resize_cursor(host);
         if owner == ModalInput::Permission {
             update_permission_hover(
@@ -184,6 +185,7 @@ pub(crate) fn handle_cursor_moved(
         return;
     }
 
+    #[cfg(not(target_os = "macos"))]
     update_resize_cursor(host);
 
     if host.mouse.left_drag_active && extend_selection_to_mouse(host) {
@@ -415,7 +417,8 @@ pub(crate) fn handle_mouse_input(
     }
     if let Some(owner) = super::modal_input_owner(host) {
         stop_selection_drag(&mut host.mouse);
-        if handle_window_resize(host, pressed, button) == MouseHandling::Handled {
+        #[cfg(not(target_os = "macos"))]
+        if handle_window_resize(host, pressed, button) {
             return;
         }
         if !pressed && button == MouseButton::Left {
@@ -451,6 +454,10 @@ pub(crate) fn handle_mouse_input(
     let Some(term_button) = terminal_mouse_button(button) else {
         return;
     };
+    #[cfg(not(target_os = "macos"))]
+    if handle_window_resize(host, pressed, button) {
+        return;
+    }
     host.mouse.mouse_buttons.set(button, pressed);
 
     if handle_window_mouse_input(host, pressed, button) == MouseHandling::Handled
@@ -590,21 +597,32 @@ fn handle_modal_mouse_input(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn handle_window_resize(
-    host: &mut WindowHost,
+    host: &WindowHost,
     pressed: bool,
     button: MouseButton,
-) -> MouseHandling {
-    if pressed
-        && button == MouseButton::Left
-        && let Some(dir) = resize_direction_at(host.window.as_ref(), &host.mouse, &host.metrics)
-    {
-        if let Some(w) = &host.window {
-            let _ = w.drag_resize_window(dir);
-        }
-        return MouseHandling::Handled;
-    }
-    MouseHandling::Unhandled
+) -> bool {
+    host.window.as_ref().is_some_and(|window| {
+        try_window_resize(
+            pressed,
+            button,
+            host.mouse.pos,
+            host.metrics.window_size,
+            |direction| !window.is_maximized() && window.drag_resize_window(direction).is_ok(),
+        )
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn try_window_resize(
+    pressed: bool,
+    button: MouseButton,
+    position: (f64, f64),
+    size: (u32, u32),
+    start: impl FnOnce(ResizeDirection) -> bool,
+) -> bool {
+    pressed && button == MouseButton::Left && resize_direction_at(position, size).is_some_and(start)
 }
 
 fn handle_window_mouse_input(
@@ -612,9 +630,6 @@ fn handle_window_mouse_input(
     pressed: bool,
     button: MouseButton,
 ) -> MouseHandling {
-    if handle_window_resize(host, pressed, button) == MouseHandling::Handled {
-        return MouseHandling::Handled;
-    }
     if pressed
         && button == MouseButton::Left
         && let Some(btn) = window_button_at(&host.mouse, &host.render, &host.metrics)
@@ -2188,23 +2203,16 @@ pub(crate) fn tab_bar_hover_at(
     layout.hover_at(mx)
 }
 
-pub(crate) fn resize_direction_at(
-    window: Option<&Arc<Window>>,
-    mouse: &MouseRuntime,
-    metrics: &WindowMetrics,
-) -> Option<winit::window::ResizeDirection> {
-    use winit::window::ResizeDirection;
-    if window.is_some_and(|w| w.is_maximized()) {
-        return None;
-    }
-    let (w, h) = metrics.window_size;
-    let (mx, my) = (mouse.pos.0 as f32, mouse.pos.1 as f32);
-    let wf = w as f32;
-    let hf = h as f32;
-    let left = mx < RESIZE_BORDER;
-    let right = mx >= wf - RESIZE_BORDER;
-    let top = my < RESIZE_BORDER;
-    let bottom = my >= hf - RESIZE_BORDER;
+#[cfg(not(target_os = "macos"))]
+fn resize_direction_at(
+    (x, y): (f64, f64),
+    (width, height): (u32, u32),
+) -> Option<ResizeDirection> {
+    const BORDER: f64 = 5.0;
+    let left = x < BORDER;
+    let right = x >= f64::from(width) - BORDER;
+    let top = y < BORDER;
+    let bottom = y >= f64::from(height) - BORDER;
     match (left, right, top, bottom) {
         (true, _, true, _) => Some(ResizeDirection::NorthWest),
         (_, true, true, _) => Some(ResizeDirection::NorthEast),
@@ -2218,9 +2226,14 @@ pub(crate) fn resize_direction_at(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn update_resize_cursor(host: &WindowHost) {
     if let Some(window) = &host.window {
-        let direction = resize_direction_at(Some(window), &host.mouse, &host.metrics);
+        let direction = if window.is_maximized() {
+            None
+        } else {
+            resize_direction_at(host.mouse.pos, host.metrics.window_size)
+        };
         window.set_cursor(direction.map_or(winit::window::CursorIcon::Default, Into::into));
     }
 }
@@ -2288,6 +2301,66 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn edge_press_is_handled_only_if_custom_resize_starts() {
+        for started in [false, true] {
+            assert_eq!(
+                try_window_resize(
+                    true,
+                    MouseButton::Left,
+                    (1.0, 1.0),
+                    (100, 80),
+                    |direction| {
+                        assert_eq!(direction, ResizeDirection::NorthWest);
+                        started
+                    }
+                ),
+                started
+            );
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn custom_resize_only_attempts_left_presses_on_edges() {
+        for (pressed, button, position) in [
+            (false, MouseButton::Left, (1.0, 1.0)),
+            (true, MouseButton::Right, (1.0, 1.0)),
+            (true, MouseButton::Left, (50.0, 40.0)),
+        ] {
+            assert!(!try_window_resize(
+                pressed,
+                button,
+                position,
+                (100, 80),
+                |_| { panic!("unexpected resize request") }
+            ));
+        }
+    }
+
+    #[test]
+    fn client_close_button_receives_click_at_top_edge() {
+        let (mut host, _) = crate::window_host::tests::headless_host();
+        let (tx, rx) = std::sync::mpsc::channel();
+        host.render.event_tx = tx;
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+        }
+        let layout = build_tab_bar_layout(0, host.metrics.window_size.0 as f32, 8.0);
+        let close = layout.buttons[2];
+        host.mouse.pos = (f64::from(close.x + close.width / 2.0), 1.0);
+
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RenderEvent::Action(Action::CloseWindow))
+        ));
+    }
 
     fn report_position(
         term: &TestTerm,

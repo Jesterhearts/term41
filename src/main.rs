@@ -154,8 +154,6 @@ fn reset_tab_viewport_and_invalidate(
     reset_viewport_and_invalidate(&mut target.terminal.lock());
 }
 
-const RESIZE_BORDER: f32 = 5.0;
-
 fn popup_item_at(
     popup: Option<&renderer::GutterPopup>,
     x: f64,
@@ -454,6 +452,8 @@ fn main() -> ExitCode {
         .with(tracing_subscriber::fmt::layer().with_span_events(FmtSpan::CLOSE))
         .with(LogToastLayer)
         .init();
+    #[cfg(target_os = "linux")]
+    window_host::enable_download_picker_diagnostics();
 
     let result = run_launch(start_time, command, umask);
     result.unwrap_or_else(|error| {

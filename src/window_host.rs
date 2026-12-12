@@ -24,6 +24,8 @@ pub(crate) use command_editor::*;
 pub(crate) use command_palette::*;
 use command_runtime::*;
 pub(crate) use downloads::download_cleanup_pending;
+#[cfg(target_os = "linux")]
+pub(crate) use downloads::enable_download_picker_diagnostics;
 pub(crate) use events::activate_input_tab;
 pub(crate) use events::create_window;
 use history_actions::*;
