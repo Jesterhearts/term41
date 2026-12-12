@@ -467,6 +467,19 @@ fn run_launch(
     command: Option<LaunchCommand>,
     umask: Option<u16>,
 ) -> std::io::Result<ExitCode> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        use windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories;
+
+        if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) } == 0 {
+            let error = std::io::Error::last_os_error();
+            return Err(std::io::Error::other(format!(
+                "could not restrict the Windows DLL search path: {error}"
+            )));
+        }
+    }
+
     let cwd = match std::env::current_dir() {
         Ok(path) => Some(path.into_os_string()),
         Err(error) if command.is_some() => {
