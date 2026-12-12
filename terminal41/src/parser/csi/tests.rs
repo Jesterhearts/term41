@@ -23,6 +23,51 @@ fn column_edits_stay_inside_the_active_margins() {
 }
 
 #[test]
+fn line_edits_home_only_inside_the_active_margins() {
+    use crate::test_support::TestTerm;
+    let original = ["ABCDE", "FGHIJ", "KLMNO", "PQRST", "UVWXY"];
+    for (edit, expected) in [
+        (b"\x1b[L", ["ABCDE", "F   J", "KGHIO", "PLMNT", "UVWXY"]),
+        (b"\x1b[M", ["ABCDE", "FLMNJ", "KQRSO", "P   T", "UVWXY"]),
+    ] {
+        let mut term = TestTerm::new(5, 5, 0, 16, 8);
+        term.process(b"ABCDE\r\nFGHIJ\r\nKLMNO\r\nPQRST\r\nUVWXY");
+        term.process(b"\x1b[2;4r\x1b[?69h\x1b[2;4s");
+        for position in [
+            b"\x1b[1;3H".as_slice(),
+            b"\x1b[2;1H",
+            b"\x1b[2;5H",
+            b"\x1b[1;2HBCD",
+        ] {
+            term.process(position);
+            let cursor = term.cursor();
+            term.process(edit);
+            assert_eq!(term.cursor(), cursor);
+            for (row, text) in original.into_iter().enumerate() {
+                assert_eq!(term.row_text(row as u32), text);
+            }
+        }
+        term.process(b"\x1b[2;3H");
+        term.process(edit);
+        assert_eq!(term.cursor(), (1, 1));
+        for (row, text) in expected.into_iter().enumerate() {
+            assert_eq!(term.row_text(row as u32), text);
+        }
+    }
+}
+
+#[test]
+fn line_edits_home_to_column_one_without_horizontal_margins() {
+    use crate::test_support::TestTerm;
+    for edit in [b"\x1b[L", b"\x1b[M"] {
+        let mut term = TestTerm::new(5, 5, 0, 16, 8);
+        term.process(b"\x1b[2;3H");
+        term.process(edit);
+        assert_eq!(term.cursor(), (1, 0));
+    }
+}
+
+#[test]
 fn disabling_margins_on_the_alternate_screen_also_restores_primary_wrapping() {
     let mut term = crate::test_support::TestTerm::new(10, 4, 0, 16, 8);
     term.process(b"\x1b[?69h\x1b[1;5s\x1b[?1049h\x1b[?69l\x1b[?1049l\x1b[?69$pabcdefgh");
@@ -227,6 +272,23 @@ fn csi_f_saturates_at_top() {
     feed(b"\x1b[99F", &mut screen, &mut viewport);
     assert_eq!(screen.cursor.row, 0);
     assert_eq!(screen.cursor.col, 0);
+}
+
+#[test]
+fn cnl_and_cpl_respect_directional_scroll_bounds_without_origin_mode() {
+    use crate::test_support::TestTerm;
+    let mut term = TestTerm::new(8, 6, 0, 16, 8);
+    term.process(b"\x1b[2;4r\x1b[?6l");
+    for (sequence, row) in [
+        (b"\x1b[4;3H\x1b[E", 3),
+        (b"\x1b[2;3H\x1b[F", 1),
+        (b"\x1b[5;3H\x1b[E", 5),
+        (b"\x1b[6;3H\x1b[F", 4),
+        (b"\x1b[1;3H\x1b[E", 1),
+    ] {
+        term.process(sequence);
+        assert_eq!(term.cursor(), (row, 0));
+    }
 }
 
 #[test]

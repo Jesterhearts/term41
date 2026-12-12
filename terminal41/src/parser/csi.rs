@@ -572,7 +572,7 @@ fn apply_main_csi(
                 }
             }
         }
-        MainCsiAction::CursorUp { count } => {
+        MainCsiAction::CursorUp { count } | MainCsiAction::CursorPreviousLine { count } => {
             let n = count.max(1) as u32;
             let top = if screen.origin_mode || screen.cursor.row >= screen.scroll_top {
                 screen.scroll_top
@@ -580,9 +580,13 @@ fn apply_main_csi(
                 0
             };
             screen.cursor.row = screen.cursor.row.saturating_sub(n).max(top);
-            clamp_cursor_to_row_width(screen, &viewport);
+            finish_vertical_move(
+                screen,
+                &viewport,
+                matches!(action, MainCsiAction::CursorPreviousLine { .. }),
+            );
         }
-        MainCsiAction::CursorDown { count } => {
+        MainCsiAction::CursorDown { count } | MainCsiAction::CursorNextLine { count } => {
             let n = count.max(1) as u32;
             let bottom = if screen.origin_mode || screen.cursor.row <= screen.scroll_bottom {
                 screen.scroll_bottom
@@ -590,7 +594,11 @@ fn apply_main_csi(
                 viewport.rows - 1
             };
             screen.cursor.row = (screen.cursor.row + n).min(bottom);
-            clamp_cursor_to_row_width(screen, &viewport);
+            finish_vertical_move(
+                screen,
+                &viewport,
+                matches!(action, MainCsiAction::CursorNextLine { .. }),
+            );
         }
         MainCsiAction::CursorForward { count } => {
             let cols = row_display_cols(screen, &viewport, screen.cursor.row);
@@ -612,22 +620,6 @@ fn apply_main_csi(
                 .col
                 .saturating_sub(count.max(1) as u32)
                 .max(limit);
-        }
-        MainCsiAction::CursorNextLine { count } => {
-            let n = count.max(1) as u32;
-            let (_, bottom) = vertical_bounds(screen, &viewport);
-            screen.cursor.row = (screen.cursor.row + n).min(bottom);
-            screen::ensure_cursor_row_exists(screen, &viewport);
-            screen.cursor.col =
-                horizontal_absolute(screen, 0, current_row_display_cols(screen, &viewport));
-        }
-        MainCsiAction::CursorPreviousLine { count } => {
-            let n = count.max(1) as u32;
-            let (top, _) = vertical_bounds(screen, &viewport);
-            screen.cursor.row = screen.cursor.row.saturating_sub(n).max(top);
-            screen::ensure_cursor_row_exists(screen, &viewport);
-            screen.cursor.col =
-                horizontal_absolute(screen, 0, current_row_display_cols(screen, &viewport));
         }
         MainCsiAction::CursorPosition { row, col } => {
             let row = row.max(1) as u32 - 1;
@@ -715,46 +707,35 @@ fn apply_main_csi(
             screen.cursor.row = (screen.cursor.row + n).min(bottom);
             clamp_cursor_to_row_width(screen, &viewport);
         }
-        MainCsiAction::InsertLines { count } => {
+        MainCsiAction::InsertLines { count } | MainCsiAction::DeleteLines { count } => {
             let n = count.max(1) as u32;
-            if cursor_inside_line_edit_region(screen, modes.declrmm) {
-                let top = screen.cursor.row;
-                if modes.declrmm {
-                    grid::scroll_down_in_rect(
-                        &mut screen.grid,
-                        &viewport,
-                        &mut screen.images,
-                        top,
-                        screen.scroll_bottom,
-                        screen.left_margin,
-                        screen.right_margin,
-                        n,
-                    );
+            let top = screen.cursor.row;
+            let insert = matches!(action, MainCsiAction::InsertLines { .. });
+            if modes.declrmm {
+                let scroll = if insert {
+                    grid::scroll_down_in_rect
                 } else {
+                    grid::scroll_up_in_rect
+                };
+                scroll(
+                    &mut screen.grid,
+                    &viewport,
+                    &mut screen.images,
+                    top,
+                    screen.scroll_bottom,
+                    screen.left_margin,
+                    screen.right_margin,
+                    n,
+                );
+                screen.cursor.col = screen.left_margin;
+            } else {
+                if insert {
                     grid::scroll_down_in_region(
                         &mut screen.grid,
                         &viewport,
                         &mut screen.images,
                         top,
                         screen.scroll_bottom,
-                        n,
-                    );
-                }
-            }
-        }
-        MainCsiAction::DeleteLines { count } => {
-            let n = count.max(1) as u32;
-            if cursor_inside_line_edit_region(screen, modes.declrmm) {
-                let top = screen.cursor.row;
-                if modes.declrmm {
-                    grid::scroll_up_in_rect(
-                        &mut screen.grid,
-                        &viewport,
-                        &mut screen.images,
-                        top,
-                        screen.scroll_bottom,
-                        screen.left_margin,
-                        screen.right_margin,
                         n,
                     );
                 } else {
@@ -780,6 +761,7 @@ fn apply_main_csi(
                         preserve_top_origin_scrollback,
                     );
                 }
+                screen.cursor.col = 0;
             }
         }
         MainCsiAction::DeleteChars { count } => {
@@ -978,13 +960,28 @@ fn apply_main_csi(
     }
 }
 
+fn finish_vertical_move(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    home_column: bool,
+) {
+    if home_column {
+        screen.cursor.col = if screen.origin_mode {
+            screen.left_margin
+        } else {
+            0
+        };
+    }
+    clamp_cursor_to_row_width(screen, viewport);
+}
+
 fn cursor_inside_line_edit_region(
     screen: &Screen,
+    col: u32,
     horizontal_margins: bool,
 ) -> bool {
     (screen.scroll_top..=screen.scroll_bottom).contains(&screen.cursor.row)
-        && (!horizontal_margins
-            || (screen.left_margin..=screen.right_margin).contains(&screen.cursor.col))
+        && (!horizontal_margins || (screen.left_margin..=screen.right_margin).contains(&col))
 }
 
 fn cancels_pending_wrap(action: &ParsedCsiAction<'_>) -> bool {
@@ -1029,9 +1026,19 @@ pub(crate) fn csi_apply(
     effects: &mut crate::TerminalEffects,
 ) {
     if cancels_pending_wrap(&action) {
-        state.screens.active.cursor.col =
-            super::visible_cursor_column(state.screens.active, state.screens.viewport);
-        state.screens.active.last_char = None;
+        let screen = &mut *state.screens.active;
+        let col = super::visible_cursor_column(screen, state.screens.viewport);
+        if matches!(
+            action,
+            ParsedCsiAction::Main(
+                MainCsiAction::InsertLines { .. } | MainCsiAction::DeleteLines { .. }
+            )
+        ) && !cursor_inside_line_edit_region(screen, col, state.modes.declrmm)
+        {
+            return;
+        }
+        screen.cursor.col = col;
+        screen.last_char = None;
     }
     if let ParsedCsiAction::Main(action) = action {
         apply_main_csi(state, action, effects);
