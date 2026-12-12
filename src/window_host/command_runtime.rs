@@ -45,14 +45,10 @@ pub(crate) fn command_palette_is_open(render: &RenderRuntime) -> bool {
 pub(crate) fn open_command_palette(host: &mut WindowHost) {
     host.modals.invalidate_history_lookup();
     super::stop_selection_drag(&mut host.mouse);
+    host.mouse.wheel.reset();
     host.mouse.palette_pressed_row = None;
     host.render.input_state.lock().command_palette = Some(command_palette_view());
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 pub(crate) fn close_command_palette(
@@ -182,12 +178,7 @@ pub(crate) fn set_command_editor_view(
             state.command_editor_views.remove(&tab_id);
         }
     }
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
     sync_result
 }
 
@@ -195,12 +186,7 @@ pub(crate) fn refresh_command_editor_view(host: &mut WindowHost) {
     let Some(tab_id) = host.input.active_tab else {
         host.command.path_completions.clear();
         host.render.input_state.lock().command_editor_views.clear();
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
         return;
     };
     refresh_command_editor_view_for_tab(host, tab_id);

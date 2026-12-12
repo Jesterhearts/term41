@@ -1,3 +1,5 @@
+mod wheel;
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -11,7 +13,6 @@ use renderer41::TabMenuAction;
 use renderer41::TabMenuLayout;
 use renderer41::build_tab_bar_layout;
 use terminal41::HostInput;
-use terminal41::HostInputEffects;
 use terminal41::HostMouse;
 use terminal41::MouseButton as TermMouseButton;
 use terminal41::MouseEventKind;
@@ -30,13 +31,10 @@ use terminal41::selection::extend_rendered_selection;
 use terminal41::selection::start_document_selection;
 use terminal41::selection::start_rendered_selection;
 use terminal41::view;
+pub(crate) use wheel::WheelScroll;
+pub(crate) use wheel::handle_mouse_wheel;
 use winit::event::MouseButton;
-use winit::keyboard::Key;
-use winit::keyboard::KeyCode;
-use winit::keyboard::KeyLocation;
 use winit::keyboard::ModifiersState;
-use winit::keyboard::NamedKey;
-use winit::keyboard::PhysicalKey;
 #[cfg(not(target_os = "macos"))]
 use winit::window::ResizeDirection;
 
@@ -67,12 +65,9 @@ use super::command_editor_view_open_for_input_tab;
 use super::copy_active_selection_to_clipboard;
 use super::emit_host_input;
 use super::extend_selection_to_mouse;
-use super::history_actions::HistoryDeletionScroll;
 use super::layout_snapshot;
-use super::notify_interaction_changed;
 use super::refresh_selection_autoscroll_direction;
 use super::request_permission;
-use super::scroll_host_history_deletion;
 use super::send;
 use super::set_command_editor_view;
 use super::settle_permission_modal;
@@ -82,7 +77,6 @@ use super::update_gutter_popup;
 use super::update_hovered_tab_bar_button;
 use super::update_permission_hover;
 use super::update_tab_context_menu;
-use super::write_host_bytes;
 use crate::MULTI_CLICK_WINDOW;
 use crate::app::WindowLifecycleEvent;
 use crate::format_duration;
@@ -90,13 +84,9 @@ use crate::mouse_report_position_from_pixels;
 use crate::popup_rerun_command_text;
 use crate::popup_rerun_paste;
 use crate::renderer;
-use crate::renderer::KittyInput;
-use crate::renderer::KittyKeyEventType;
 use crate::renderer::PermissionChoice;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabContextMenu;
-use crate::renderer::kitty_encode_press;
-use crate::renderer::legacy_encode_named;
 use crate::reset_viewport_and_invalidate;
 
 pub(crate) fn handle_cursor_moved(
@@ -132,12 +122,7 @@ pub(crate) fn handle_cursor_moved(
         None
     };
     if update_hovered_tab_bar_button(&host.render, hovered_button) {
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
     }
 
     let hit = pointer_hit_at(host);
@@ -165,12 +150,7 @@ pub(crate) fn handle_cursor_moved(
 
     if matches!(hit, PointerHit::Popup(_)) {
         host.mouse.last_motion_position = None;
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
         return;
     }
 
@@ -180,12 +160,7 @@ pub(crate) fn handle_cursor_moved(
         if in_bar && let Some(w) = &host.window {
             w.set_cursor(winit::window::CursorIcon::Grabbing);
         }
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
         return;
     }
 
@@ -200,24 +175,14 @@ pub(crate) fn handle_cursor_moved(
     if !over_status && host.mouse.left_drag_active && extend_selection_to_mouse(host) {
         host.mouse.selection_drag_moved = true;
         refresh_selection_autoscroll_direction(host);
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
         return;
     }
 
     if over_status || matches!(hit, PointerHit::Find(_)) {
         host.mouse.last_motion_position = None;
         if menu_hover_changed || over_status && pointer_moved {
-            notify_interaction_changed(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            );
+            host.notify_interaction_changed();
         }
         return;
     }
@@ -228,12 +193,7 @@ pub(crate) fn handle_cursor_moved(
         let motion_position = mouse_motion_position_key(host, pos);
         if host.mouse.last_motion_position == Some(motion_position) {
             if pointer_moved {
-                notify_interaction_changed(
-                    &host.input,
-                    &mut host.render,
-                    &host.startup,
-                    host.window.as_ref(),
-                );
+                host.notify_interaction_changed();
             }
             return;
         }
@@ -269,12 +229,7 @@ pub(crate) fn handle_cursor_moved(
         return;
     }
 
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 pub(crate) fn right_click_command_editor(host: &mut WindowHost) -> bool {
@@ -409,12 +364,7 @@ pub(crate) fn handle_mouse_input(
     }
     host.mouse.palette_pressed_row = None;
     if pressed && update_hovered_tab_bar_button(&host.render, None) {
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
     }
     if !pressed && button == MouseButton::Left {
         let drag = host.render.input_state.lock().tab_drag.take();
@@ -649,12 +599,7 @@ fn handle_tab_bar_mouse_input(
         close_gutter_popup(&host.render, &mut host.input);
         update_tab_context_menu(&host.render, None);
         super::actions::open_tab_in_current_directory(host);
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
         return MouseHandling::Handled;
     }
 
@@ -697,12 +642,7 @@ fn handle_tab_bar_mouse_input(
                 });
                 super::events::select_input_tab(host, tab_id);
             }
-            notify_interaction_changed(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            );
+            host.notify_interaction_changed();
         }
         return MouseHandling::Handled;
     }
@@ -713,12 +653,7 @@ fn handle_tab_bar_mouse_input(
         if let Some((_, tab_id, _)) = tab_at_mouse(&host.mouse, &host.render, &host.metrics) {
             super::events::request_close_tab(host, tab_id);
         }
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
         return MouseHandling::Handled;
     }
 
@@ -745,12 +680,7 @@ fn handle_tab_bar_mouse_input(
                 }),
             );
         }
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
         return MouseHandling::Handled;
     }
     MouseHandling::Unhandled
@@ -772,12 +702,7 @@ fn handle_popup_mouse_input(
                 PopupHit::Tab(action, tab_id, _) => {
                     update_tab_context_menu(&host.render, None);
                     execute_tab_menu_action(host, action, tab_id);
-                    notify_interaction_changed(
-                        &host.input,
-                        &mut host.render,
-                        &host.startup,
-                        host.window.as_ref(),
-                    );
+                    host.notify_interaction_changed();
                 }
                 PopupHit::Gutter(action, _) => execute_popup_action(host, action),
             }
@@ -803,12 +728,7 @@ fn handle_popup_mouse_input(
         false
     };
     if tab_open || (left_press && gutter_open) || opened {
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
     }
     if in_gutter || (left_press && (tab_open || gutter_open)) {
         MouseHandling::Handled
@@ -889,12 +809,7 @@ fn handle_editor_mouse_input(
             ClipboardKind::Primary => paste_command_editor_selection(host, ClipboardKind::Primary),
         };
         if handled {
-            notify_interaction_changed(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            );
+            host.notify_interaction_changed();
             return MouseHandling::Handled;
         }
     }
@@ -932,12 +847,7 @@ fn finish_mouse_selection(
                 terminal.clear_selection();
             }
         }
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
         return MouseHandling::Handled;
     }
     MouseHandling::Unhandled
@@ -1024,13 +934,67 @@ fn send_reported_mouse_button(
     if sent.is_some() {
         crate::unpark_thread_if_started(&target.terminal_thread);
     }
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
     sent
+}
+
+struct SelectionClick {
+    cell: (u32, u32),
+    count: u32,
+}
+
+impl SelectionClick {
+    fn at(
+        mouse: &MouseRuntime,
+        cell: (u32, u32),
+    ) -> Self {
+        Self {
+            cell,
+            count: next_click_count(mouse, cell),
+        }
+    }
+
+    fn mode(&self) -> SelectionMode {
+        match self.count {
+            2 => SelectionMode::Word,
+            3 => SelectionMode::Line,
+            _ => SelectionMode::Char,
+        }
+    }
+}
+
+enum SelectionGesture {
+    Start(SelectionClick),
+    Extend,
+}
+
+enum SelectionSurface {
+    Live,
+    Captured,
+}
+
+fn begin_selection_drag(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    gesture: SelectionGesture,
+    surface: SelectionSurface,
+) {
+    let extended = matches!(gesture, SelectionGesture::Extend);
+    if let SelectionGesture::Start(click) = gesture {
+        host.mouse.click_count = click.count;
+        host.mouse.last_click_cell = Some(click.cell);
+        host.mouse.last_click_time = Some(Instant::now());
+    }
+    clear_command_editor_selection_for_tab(host, tab_id);
+    host.mouse.left_drag_active = true;
+    host.mouse.selection_drag_moved = extended;
+    match surface {
+        SelectionSurface::Live => {
+            refresh_selection_autoscroll_direction(host);
+        }
+        SelectionSurface::Captured => super::clear_selection_autoscroll(&mut host.mouse),
+    }
+    host.notify_interaction_changed();
 }
 
 pub(super) fn handle_terminal_mouse_input(
@@ -1067,7 +1031,7 @@ pub(super) fn handle_terminal_mouse_input(
                     .is_some_and(|scene| !terminal.matches_render_snapshot(&scene.snapshot))
                 || shift && target.route.captured_selection.lock().is_some()
             {
-                let Some((cell, click_count, extended)) = presented.as_ref().and_then(|scene| {
+                let Some(gesture) = presented.as_ref().and_then(|scene| {
                     capture_mouse_press(host, target, &terminal, &scene.snapshot, shift)
                 }) else {
                     return;
@@ -1075,21 +1039,7 @@ pub(super) fn handle_terminal_mouse_input(
                 terminal.clear_selection();
                 drop(presented);
                 drop(terminal);
-                if !extended {
-                    host.mouse.click_count = click_count;
-                    host.mouse.last_click_cell = Some(cell);
-                    host.mouse.last_click_time = Some(Instant::now());
-                }
-                clear_command_editor_selection_for_tab(host, tab_id);
-                host.mouse.left_drag_active = true;
-                host.mouse.selection_drag_moved = extended;
-                super::clear_selection_autoscroll(&mut host.mouse);
-                notify_interaction_changed(
-                    &host.input,
-                    &mut host.render,
-                    &host.startup,
-                    host.window.as_ref(),
-                );
+                begin_selection_drag(host, tab_id, gesture, SelectionSurface::Captured);
                 return;
             }
             drop(presented);
@@ -1120,32 +1070,22 @@ pub(super) fn handle_terminal_mouse_input(
                     return;
                 }
             }
-            if host.keyboard.modifiers.shift_key()
+            if shift
                 && let Some(selection) =
                     extend_mouse_selection(target, &terminal, (col, viewport_row), true)
             {
                 terminal.set_selection(Some(selection));
                 drop(terminal);
-                clear_command_editor_selection_for_tab(host, tab_id);
-                host.mouse.left_drag_active = true;
-                host.mouse.selection_drag_moved = true;
-                refresh_selection_autoscroll_direction(host);
-                notify_interaction_changed(
-                    &host.input,
-                    &mut host.render,
-                    &host.startup,
-                    host.window.as_ref(),
+                begin_selection_drag(
+                    host,
+                    tab_id,
+                    SelectionGesture::Extend,
+                    SelectionSurface::Live,
                 );
                 return;
             }
-            host.mouse.click_count = next_click_count(&host.mouse, (col, viewport_row));
-            host.mouse.last_click_cell = Some((col, viewport_row));
-            host.mouse.last_click_time = Some(Instant::now());
-            let mode = match host.mouse.click_count {
-                2 => SelectionMode::Word,
-                3 => SelectionMode::Line,
-                _ => SelectionMode::Char,
-            };
+            let click = SelectionClick::at(&host.mouse, (col, viewport_row));
+            let mode = click.mode();
             let selection = if let Some(prompt) = prompt {
                 start_document_selection(terminal.active(), prompt.rendered_row, col, mode)
             } else {
@@ -1160,15 +1100,11 @@ pub(super) fn handle_terminal_mouse_input(
             };
             terminal.set_selection(selection);
             drop(terminal);
-            clear_command_editor_selection_for_tab(host, tab_id);
-            host.mouse.left_drag_active = true;
-            host.mouse.selection_drag_moved = false;
-            refresh_selection_autoscroll_direction(host);
-            notify_interaction_changed(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
+            begin_selection_drag(
+                host,
+                tab_id,
+                SelectionGesture::Start(click),
+                SelectionSurface::Live,
             );
         }
         (MouseButton::Left, false) => {}
@@ -1200,12 +1136,7 @@ pub(super) fn handle_terminal_mouse_input(
                     LocalPasteDestination::Terminal,
                 );
             }
-            notify_interaction_changed(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            );
+            host.notify_interaction_changed();
         }
         _ => {}
     }
@@ -1235,17 +1166,10 @@ fn capture_mouse_press(
     terminal: &terminal41::Terminal,
     snapshot: &Arc<terminal41::TermSnapshot>,
     shift: bool,
-) -> Option<((u32, u32), u32, bool)> {
+) -> Option<SelectionGesture> {
     use terminal41::selection::CapturedSelection;
 
     let (col, display_row, row) = captured_selection_cell(host, snapshot)?;
-    let cell = (col, display_row);
-    let click_count = next_click_count(&host.mouse, cell);
-    let mode = match click_count {
-        2 => SelectionMode::Word,
-        3 => SelectionMode::Line,
-        _ => SelectionMode::Char,
-    };
     let mut captured = target.route.captured_selection.lock();
     let extended = if shift {
         captured
@@ -1262,11 +1186,15 @@ fn capture_mouse_press(
     } else {
         None
     };
-    let moved = extended.is_some();
-    let selection =
-        extended.or_else(|| CapturedSelection::start(snapshot.clone(), row, col, mode))?;
+    let (selection, gesture) = if let Some(selection) = extended {
+        (selection, SelectionGesture::Extend)
+    } else {
+        let click = SelectionClick::at(&host.mouse, (col, display_row));
+        let selection = CapturedSelection::start(snapshot.clone(), row, col, click.mode())?;
+        (selection, SelectionGesture::Start(click))
+    };
     *captured = Some(Arc::new(selection));
-    Some((cell, click_count, moved))
+    Some(gesture)
 }
 
 pub(super) fn captured_selection_cell(
@@ -1355,244 +1283,6 @@ pub(crate) fn extend_mouse_selection(
             row,
         )
     }
-}
-
-/// Convert a raw wheel delta into whole scroll lines, carrying the sub-line
-/// remainder in `carry` so it survives into the next event.
-///
-/// Both delta kinds routinely arrive smaller than one line. winit divides a
-/// high-resolution wheel's `value120` ticks by 120, so a single detent step can
-/// be as little as ~0.083 lines, and pixel deltas from touchpads are a handful
-/// of pixels against a cell tens of pixels tall. Rounding each event on its own
-/// truncates all of those to zero and the view never moves at all.
-///
-/// The returned vertical delta is negated into the caller's convention:
-/// negative scrolls up into scrollback, positive scrolls down toward the live
-/// bottom.
-pub(crate) fn wheel_scroll_lines(
-    carry: &mut (f64, f64),
-    (raw_x, raw_y): (f64, f64),
-    (cell_w, cell_h): (u32, u32),
-    pixels: bool,
-) -> (i32, i32) {
-    let (delta_x, delta_y) = if pixels {
-        (
-            raw_x / f64::from(cell_w.max(1)),
-            raw_y / f64::from(cell_h.max(1)),
-        )
-    } else {
-        (raw_x, raw_y)
-    };
-    (
-        take_whole_lines(&mut carry.0, -delta_x),
-        take_whole_lines(&mut carry.1, -delta_y),
-    )
-}
-
-/// Add `delta` lines to `carry` and return the whole lines that have
-/// accumulated, leaving the fraction behind for the next event.
-fn take_whole_lines(
-    carry: &mut f64,
-    delta: f64,
-) -> i32 {
-    if !delta.is_finite() {
-        return 0;
-    }
-    // Reversing direction should feel immediate instead of first paying off
-    // residue built up scrolling the other way.
-    if delta != 0.0 && *carry != 0.0 && carry.is_sign_positive() != delta.is_sign_positive() {
-        *carry = 0.0;
-    }
-    *carry += delta;
-    let whole = carry.trunc();
-    *carry -= whole;
-    whole as i32
-}
-
-pub(crate) fn handle_mouse_wheel(
-    host: &mut WindowHost,
-    raw_x: f64,
-    raw_y: f64,
-    pixels: bool,
-) {
-    let owner = super::modal_input_owner(host);
-    if owner == Some(ModalInput::CommandPalette) {
-        let (cell_w, cell_h, _, _) = layout_snapshot(&host.render);
-        let (_, lines) = wheel_scroll_lines(
-            &mut host.mouse.scroll_carry,
-            (raw_x, raw_y),
-            (cell_w, cell_h),
-            pixels,
-        );
-        if lines != 0 {
-            super::move_host_command_palette_selection(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-                lines as isize,
-            );
-        }
-        return;
-    }
-    if owner == Some(ModalInput::HistoryDeletion) {
-        let (cell_w, cell_h, _, _) = layout_snapshot(&host.render);
-        let (_, y_lines) = wheel_scroll_lines(
-            &mut host.mouse.scroll_carry,
-            (raw_x, raw_y),
-            (cell_w, cell_h),
-            pixels,
-        );
-        if y_lines != 0 {
-            scroll_host_history_deletion(host, HistoryDeletionScroll::Lines(y_lines as isize));
-        }
-        return;
-    }
-    if owner.is_some()
-        || is_in_tab_bar(&host.mouse, &host.render)
-        || matches!(
-            pointer_hit_at(host),
-            PointerHit::Find(_) | PointerHit::Popup(_) | PointerHit::Status
-        )
-    {
-        return;
-    }
-    close_gutter_popup(&host.render, &mut host.input);
-    let layout = layout_snapshot(&host.render);
-    let (cell_w, cell_h, _, _) = layout;
-    let (x_lines, y_lines) = wheel_scroll_lines(
-        &mut host.mouse.scroll_carry,
-        (raw_x, raw_y),
-        (cell_w, cell_h),
-        pixels,
-    );
-    trace!(
-        "wheel delta ({raw_x}, {raw_y}) pixels={pixels} cell=({cell_w}, {cell_h}) -> lines \
-         ({x_lines}, {y_lines}) carry {:?}",
-        host.mouse.scroll_carry
-    );
-
-    let mods = mouse_modifiers(&host.keyboard);
-    let Some(target) = active_input_target(&mut host.input) else {
-        return;
-    };
-    let bytes = {
-        let mut terminal = target.terminal.lock();
-        let tracking = host::mouse_tracking_enabled(terminal.modes.mouse_tracking);
-        let alternate_scroll =
-            !tracking && terminal.modes.alternate_scroll && terminal.on_alt_screen();
-        let pos = if !mods.shift && (tracking || alternate_scroll) {
-            app_mouse_report_position_for_target(
-                target,
-                &terminal,
-                layout,
-                host.metrics.window_size.1,
-                host.mouse.pos,
-            )
-        } else {
-            None
-        };
-        if let Some(pos) = pos {
-            if tracking {
-                let mut effects = HostInputEffects::default();
-                for (lines, negative, positive) in [
-                    (
-                        y_lines,
-                        TermMouseButton::WheelUp,
-                        TermMouseButton::WheelDown,
-                    ),
-                    (
-                        x_lines,
-                        TermMouseButton::WheelLeft,
-                        TermMouseButton::WheelRight,
-                    ),
-                ] {
-                    let button = if lines < 0 { negative } else { positive };
-                    for _ in 0..lines.unsigned_abs() {
-                        effects.extend(apply_host_input(
-                            &mut terminal,
-                            HostInput::Mouse(HostMouse {
-                                kind: MouseEventKind::Press,
-                                button,
-                                col: pos.col,
-                                row: pos.row,
-                                pixel_x: pos.pixel_x,
-                                pixel_y: pos.pixel_y,
-                                mods,
-                            }),
-                        ));
-                    }
-                }
-                effects.host_bytes
-            } else {
-                alternate_scroll_bytes(&terminal, y_lines)
-            }
-        } else {
-            if y_lines < 0 {
-                terminal.scroll_viewport_up(y_lines.unsigned_abs());
-            } else if y_lines > 0 {
-                terminal.scroll_viewport_down(y_lines as u32);
-            }
-            Vec::new()
-        }
-    };
-    write_host_bytes(target, bytes, false);
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
-}
-
-fn alternate_scroll_bytes(
-    terminal: &terminal41::Terminal,
-    lines: i32,
-) -> Vec<u8> {
-    if lines == 0 {
-        return Vec::new();
-    }
-    let (named, code) = if lines < 0 {
-        (NamedKey::ArrowUp, KeyCode::ArrowUp)
-    } else {
-        (NamedKey::ArrowDown, KeyCode::ArrowDown)
-    };
-    let key = Key::Named(named);
-    let c1_mode = terminal.modes.c1_mode;
-    let vt52_mode = terminal.modes.vt52_mode;
-    let modifiers = ModifiersState::empty();
-    let lock_keys = terminal41::KittyKeys::empty();
-    if !vt52_mode
-        && let Some((mut bytes, release)) = kitty_encode_press(
-            KittyInput {
-                key: &key,
-                key_without_modifiers: &key,
-                text: None,
-                location: KeyLocation::Standard,
-                physical: PhysicalKey::Code(code),
-                modifiers,
-                lock_keys,
-                event_type: KittyKeyEventType::Press,
-            },
-            terminal.kitty_keyboard.current(),
-            c1_mode,
-        )
-    {
-        if let Some(release) = release {
-            bytes.extend(release.release(modifiers, lock_keys, c1_mode));
-        }
-        return bytes.repeat(lines.unsigned_abs() as usize);
-    }
-    legacy_encode_named(
-        named,
-        modifiers,
-        view::app_cursor_keys(terminal.active()),
-        c1_mode,
-        vt52_mode,
-    )
-    .map_or_else(Vec::new, |bytes| {
-        bytes.repeat(lines.unsigned_abs() as usize)
-    })
 }
 
 pub(crate) fn execute_tab_menu_action(
@@ -1796,12 +1486,7 @@ fn execute_popup_action(
             }
         }
     }
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 pub(crate) fn mouse_modifiers(keyboard: &KeyboardRuntime) -> MouseModifiers {
@@ -2116,12 +1801,7 @@ pub(crate) fn finish_tab_drag(host: &mut WindowHost) {
     if let Some(w) = &host.window {
         w.set_cursor(winit::window::CursorIcon::Default);
     }
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 pub(crate) fn tab_drop_in_bar(
@@ -2363,85 +2043,6 @@ mod tab_drag_tests {
 }
 
 #[cfg(test)]
-mod wheel_scroll_tests {
-    use super::*;
-
-    const CELL: (u32, u32) = (10, 20);
-
-    fn scroll_lines(
-        carry: &mut (f64, f64),
-        raw_y: f64,
-        pixels: bool,
-    ) -> i32 {
-        wheel_scroll_lines(carry, (0.0, raw_y), CELL, pixels).1
-    }
-
-    #[test]
-    fn high_resolution_wheel_ticks_accumulate_into_whole_lines() {
-        let mut carry = (0.0, 0.0);
-        // winit divides `value120` ticks by 120, so a hi-res wheel reports a
-        // detent as twelve steps of 1/12 of a line rather than one step of 1.
-        let steps: Vec<i32> = (0..12)
-            .map(|_| scroll_lines(&mut carry, 1.0 / 12.0, false))
-            .collect();
-
-        assert_eq!(steps.iter().sum::<i32>(), -1);
-        assert_eq!(steps.last(), Some(&-1));
-    }
-
-    #[test]
-    fn sub_cell_pixel_deltas_accumulate_into_whole_lines() {
-        let mut carry = (0.0, 0.0);
-        // Each event is 8px against a 20px cell: individually below one line.
-        assert_eq!(scroll_lines(&mut carry, 8.0, true), 0);
-        assert_eq!(scroll_lines(&mut carry, 8.0, true), 0);
-        assert_eq!(scroll_lines(&mut carry, 8.0, true), -1);
-    }
-
-    #[test]
-    fn whole_line_deltas_scroll_immediately() {
-        let mut carry = (0.0, 0.0);
-        assert_eq!(scroll_lines(&mut carry, 1.0, false), -1);
-        assert_eq!(scroll_lines(&mut carry, -3.0, false), 3);
-    }
-
-    #[test]
-    fn direction_reversal_drops_opposite_residue() {
-        let mut carry = (0.0, 0.0);
-        assert_eq!(scroll_lines(&mut carry, 0.5, false), 0);
-        // Without discarding the upward residue this first downward step would
-        // be swallowed paying it off.
-        assert_eq!(scroll_lines(&mut carry, -1.0, false), 1);
-    }
-
-    #[test]
-    fn horizontal_and_vertical_carry_independently() {
-        let mut carry = (0.0, 0.0);
-        assert_eq!(
-            wheel_scroll_lines(&mut carry, (0.5, 0.5), CELL, false),
-            (0, 0)
-        );
-        assert_eq!(
-            wheel_scroll_lines(&mut carry, (0.5, 0.0), CELL, false),
-            (-1, 0)
-        );
-        assert_eq!(
-            wheel_scroll_lines(&mut carry, (0.0, 0.5), CELL, false),
-            (0, -1)
-        );
-    }
-
-    #[test]
-    fn zero_cell_size_does_not_divide_by_zero() {
-        let mut carry = (0.0, 0.0);
-        assert_eq!(
-            wheel_scroll_lines(&mut carry, (0.0, 40.0), (0, 0), true),
-            (0, -40)
-        );
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use terminal41::test_support::TestTerm;
 
@@ -2570,6 +2171,7 @@ mod tests {
     #[test]
     fn mouse_modifiers_include_keyboard_event_state_when_modifier_event_lags() {
         use winit::event::ElementState;
+        use winit::keyboard::Key;
         use winit::keyboard::KeyCode;
         use winit::keyboard::NamedKey;
         use winit::keyboard::PhysicalKey;
@@ -2982,20 +2584,6 @@ mod tests {
         assert_eq!(report_position(&term, 5), None);
     }
 
-    #[test]
-    fn alternate_scroll_arrows_follow_the_active_keyboard_protocol() {
-        let mut term = TestTerm::new_80x24();
-        assert_eq!(alternate_scroll_bytes(&term, -2), b"\x1b[A\x1b[A");
-        term.process(b"\x1b[?1h");
-        assert_eq!(alternate_scroll_bytes(&term, 1), b"\x1bOB");
-        term.process(b"\x1b G");
-        assert_eq!(alternate_scroll_bytes(&term, -1), b"\x8fA");
-        term.process(b"\x1b[>2u");
-        assert_eq!(alternate_scroll_bytes(&term, 1), b"\x9b1;1:1B\x9b1;1:3B");
-        term.process(b"\x1b[?2l");
-        assert_eq!(alternate_scroll_bytes(&term, -1), b"\x1bA");
-    }
-
     #[cfg(unix)]
     #[test]
     fn pty_alternate_scroll_respects_screen_tracking_and_local_overrides() {
@@ -3147,23 +2735,225 @@ mod tests {
             b"\x1b[<0;2;1M\x1b[<0;2;1m\x1b[<66;2;1M\x1b[<67;2;1M\x1b[<0;2;1M\x1b[<32;2;2M\x1b[<0;2;2m|"
         );
     }
+}
 
+#[cfg(all(test, unix))]
+mod displayed_selection_tests {
+    use terminal41::test_support::TestTerm;
+
+    use super::*;
+    use crate::window_host::test_support::headless_host;
+    use crate::window_host::test_support::test_pty;
+
+    #[cfg(unix)]
     #[test]
-    fn horizontal_wheel_deltas_follow_winit_direction_for_lines_and_pixels() {
-        for (step, pixels) in [(0.5, false), (5.0, true)] {
-            let mut carry = (0.0, 0.0);
-            assert_eq!(
-                wheel_scroll_lines(&mut carry, (step, 0.0), (10, 20), pixels),
-                (0, 0)
+    fn synchronized_mouse_selection_copies_the_displayed_word() {
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.process(b"visible text\x1b[?2026h\rprivate text");
+        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let (scene, _) = crate::session::scene_for_synchronized_update(
+            endpoint.snapshot_output.lock().output_buffer(),
+            None,
+        );
+        let scene = scene.unwrap();
+        assert!(
+            !endpoint
+                .terminal
+                .lock()
+                .matches_render_snapshot(&scene.snapshot)
+        );
+        endpoint.route.commit_presentation(scene.clone());
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut layout = host.render.input_state.lock();
+            layout.cell_width = 8;
+            layout.cell_height = 16;
+            layout.gutter_width = 0;
+            layout.tab_count = 1;
+        }
+        host.metrics.window_size = (640, 408);
+        let offset =
+            renderer41::layout::terminal_block_y_offset_rows(&scene.snapshot.rows, &scene.snapshot);
+        host.mouse.pos = (9.0, 25.0 + 16.0 * f64::from(offset));
+
+        for _ in 0..2 {
+            handle_terminal_mouse_input(&mut host, true, MouseButton::Left);
+            assert!(host.mouse.left_drag_active);
+            handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        }
+        let endpoint = &host.input.endpoints[&tab];
+        assert_eq!(
+            endpoint
+                .terminal
+                .lock()
+                .clipboard
+                .get(ClipboardKind::Primary)
+                .as_deref(),
+            Some("visible")
+        );
+        let mut painted = (*scene.snapshot).clone();
+        crate::session::captured_selection_for_scene(&endpoint.route, &scene)
+            .unwrap()
+            .apply_highlights(&mut painted);
+        assert_eq!(
+            painted.rows[0]
+                .selected
+                .iter()
+                .filter(|&&selected| selected)
+                .count(),
+            7
+        );
+
+        host.mouse.last_click_time = None;
+        handle_terminal_mouse_input(&mut host, true, MouseButton::Left);
+        host.mouse.pos.0 = 9.0 * 8.0;
+        assert!(extend_selection_to_mouse(&mut host));
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        let endpoint = &host.input.endpoints[&tab];
+        assert_eq!(
+            endpoint
+                .terminal
+                .lock()
+                .clipboard
+                .get(ClipboardKind::Primary)
+                .as_deref(),
+            Some("isible te")
+        );
+
+        endpoint
+            .route
+            .commit_presentation(crate::session::PresentedTerminalScene {
+                snapshot: std::sync::Arc::new((*scene.snapshot).clone()),
+                ..scene.clone()
+            });
+        assert!(endpoint.route.captured_selection.lock().is_some());
+
+        let changed = {
+            let (_, snapshot) = terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
+            snapshot.output_buffer().clone()
+        };
+        endpoint
+            .route
+            .commit_presentation(crate::session::PresentedTerminalScene {
+                snapshot: changed,
+                ..scene
+            });
+        assert!(endpoint.route.captured_selection.lock().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordinary_presentation_lag_selects_only_displayed_text() {
+        for (update, keep_highlight) in [
+            (b"\x1b[2;1Hupdated".as_slice(), true),
+            (b"\x1b[1;1Hprivate".as_slice(), false),
+        ] {
+            let (mut host, _) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new_80x24();
+            term.clipboard = clip41::Clipboard::in_memory();
+            term.process(b"visible text\r\nsecond row");
+            let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+            let scene = crate::session::PresentedTerminalScene {
+                snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
+                images: Default::default(),
+                blink_sampled_at: std::time::Instant::now(),
+            };
+            endpoint.route.commit_presentation(scene.clone());
+            let next_scene = {
+                let mut terminal = endpoint.terminal.lock();
+                terminal41::TerminalProcessor::new().process_bytes(&mut terminal, update);
+                assert!(!terminal_scene_is_frozen(&endpoint, &terminal));
+                assert!(!terminal.matches_render_snapshot(&scene.snapshot));
+                let (_, snapshot) = terminal41::terminal_snapshot_buffer(&mut terminal);
+                crate::session::PresentedTerminalScene {
+                    snapshot: snapshot.output_buffer().clone(),
+                    ..scene.clone()
+                }
+            };
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            {
+                let mut layout = host.render.input_state.lock();
+                layout.cell_width = 8;
+                layout.cell_height = 16;
+                layout.gutter_width = 0;
+                layout.tab_count = 1;
+                layout.last_presented_tab = Some(tab);
+            }
+            host.metrics.window_size = (640, 408);
+            let offset = renderer41::layout::terminal_block_y_offset_rows(
+                &scene.snapshot.rows,
+                &scene.snapshot,
             );
-            assert_eq!(
-                wheel_scroll_lines(&mut carry, (step, 0.0), (10, 20), pixels),
-                (-1, 0)
+            host.mouse.pos = (9.0, 25.0 + 16.0 * f64::from(offset));
+
+            host.mouse.position_known = true;
+
+            for _ in 0..2 {
+                handle_mouse_input(&mut host, true, MouseButton::Left, false);
+                assert!(host.mouse.left_drag_active);
+                handle_mouse_input(&mut host, false, MouseButton::Left, false);
+            }
+            assert!(
+                copy_active_selection_to_clipboard(
+                    &mut host,
+                    tab,
+                    ClipboardKind::Clipboard,
+                    false,
+                    false,
+                )
+                .is_some()
             );
+            let endpoint = &host.input.endpoints[&tab];
+            assert!(endpoint.terminal.lock().selection().is_none());
+            for kind in [ClipboardKind::Primary, ClipboardKind::Clipboard] {
+                assert_eq!(
+                    endpoint.terminal.lock().clipboard.get(kind).as_deref(),
+                    Some("visible")
+                );
+            }
+
+            let mut painted = (*next_scene.snapshot).clone();
+            let selection =
+                crate::session::captured_selection_for_scene(&endpoint.route, &next_scene);
+            assert_eq!(selection.is_some(), keep_highlight);
+            if let Some(selection) = selection {
+                selection.apply_highlights(&mut painted);
+                assert_eq!(
+                    painted.rows[0]
+                        .selected
+                        .iter()
+                        .filter(|&&selected| selected)
+                        .count(),
+                    7
+                );
+            }
+            endpoint.route.commit_presentation(next_scene);
             assert_eq!(
-                wheel_scroll_lines(&mut carry, (-2.0 * step, 0.0), (10, 20), pixels),
-                (1, 0)
+                endpoint.route.captured_selection.lock().is_some(),
+                keep_highlight
             );
+            if keep_highlight {
+                host.keyboard.modifiers = winit::keyboard::ModifiersState::SHIFT;
+                host.mouse.pos = (49.0, host.mouse.pos.1 + 16.0);
+                handle_mouse_input(&mut host, true, MouseButton::Left, false);
+                assert!(host.mouse.selection_drag_moved);
+                handle_mouse_input(&mut host, false, MouseButton::Left, false);
+                assert_eq!(
+                    host.input.endpoints[&tab]
+                        .terminal
+                        .lock()
+                        .clipboard
+                        .get(ClipboardKind::Primary)
+                        .as_deref(),
+                    Some("visible text\nupdated")
+                );
+            }
         }
     }
 }

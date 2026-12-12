@@ -17,7 +17,6 @@ use super::active_input_target;
 use super::cell_at;
 use super::layout_snapshot;
 use super::mouse::extend_mouse_selection;
-use super::notify_interaction_changed;
 use super::refresh_command_editor_view;
 use super::show_toast;
 use crate::SELECTION_AUTOSCROLL_INTERVAL;
@@ -209,12 +208,7 @@ pub(crate) fn finish_copy_selection(
     };
     if cleared && host.input.active_tab == Some(tab_id) {
         refresh_command_editor_view(host);
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
     }
 }
 
@@ -351,12 +345,7 @@ pub(crate) fn run_selection_autoscroll(host: &mut WindowHost) {
     }
 
     if apply_selection_autoscroll(host, direction) {
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
         host.mouse.selection_autoscroll_next = Some(now + SELECTION_AUTOSCROLL_INTERVAL);
     } else {
         clear_selection_autoscroll(&mut host.mouse);

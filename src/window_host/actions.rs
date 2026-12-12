@@ -16,7 +16,6 @@ use super::TabId;
 use super::WindowHost;
 use super::command_editor_is_open_for_tab;
 use super::copy_active_selection_to_clipboard;
-use super::notify_interaction_changed;
 use super::open_clear_all_history_confirmation;
 use super::open_clear_directory_history_confirmation;
 use super::open_command_palette;
@@ -76,12 +75,7 @@ pub(super) fn dispatch_action(
 ) {
     let action = invocation.action;
     if run_local_command_palette_invocation(host, invocation, tab_id) {
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
     } else {
         send(&mut host.render, RenderEvent::Action(action));
     }

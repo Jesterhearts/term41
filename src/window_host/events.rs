@@ -42,7 +42,6 @@ use super::handle_mouse_input;
 use super::handle_mouse_wheel;
 use super::input::handle_ime_commit_for_target;
 use super::input::resolve_input_target;
-use super::notify_interaction_changed;
 use super::permissions::apply_approved_kitty_file;
 use super::permissions::receive_permission_requests;
 use super::present_startup_frame;
@@ -927,12 +926,7 @@ impl WindowHost {
                     }
                 }
                 set_window_focus(&mut self.input, f);
-                notify_interaction_changed(
-                    &self.input,
-                    &mut self.render,
-                    &self.startup,
-                    self.window.as_ref(),
-                );
+                self.notify_interaction_changed();
                 return;
             }
 
@@ -986,12 +980,7 @@ impl WindowHost {
                 self.mouse.position_known = false;
                 update_hovered_tab_bar_button(&self.render, None);
                 self.render.input_state.lock().image_hover_pointer = None;
-                notify_interaction_changed(
-                    &self.input,
-                    &mut self.render,
-                    &self.startup,
-                    self.window.as_ref(),
-                );
+                self.notify_interaction_changed();
                 return;
             }
 
@@ -1541,6 +1530,7 @@ fn set_input_tab(
         host.modals.invalidate_history_lookup();
         super::close_gutter_popup(&host.render, &mut host.input);
         super::stop_selection_drag(&mut host.mouse);
+        host.mouse.wheel.reset();
         host.mouse.last_click_cell = None;
         host.mouse.last_click_time = None;
         if matches!(

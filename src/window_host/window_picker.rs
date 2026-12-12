@@ -5,7 +5,6 @@ use winit::keyboard::NamedKey;
 use super::TabDestination;
 use super::TabId;
 use super::WindowHost;
-use super::notify_interaction_changed;
 use crate::app::WindowAddress;
 use crate::app::WindowLifecycleEvent;
 
@@ -145,12 +144,7 @@ fn accept(
 }
 
 fn refresh(host: &mut WindowHost) {
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 #[cfg(test)]

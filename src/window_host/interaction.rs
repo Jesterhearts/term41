@@ -219,12 +219,7 @@ pub(crate) fn update_preedit(
     preedit: Option<PreeditState>,
 ) {
     host.render.input_state.lock().preedit = preedit;
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 pub(crate) fn update_hovered_tab_bar_button(
@@ -249,6 +244,17 @@ pub(crate) fn update_gutter_popup(
     popup: Option<renderer::GutterPopup>,
 ) {
     render.input_state.lock().gutter_popup = popup;
+}
+
+impl WindowHost {
+    pub(super) fn notify_interaction_changed(&mut self) {
+        notify_interaction_changed(
+            &self.input,
+            &mut self.render,
+            &self.startup,
+            self.window.as_ref(),
+        );
+    }
 }
 
 pub(crate) fn notify_interaction_changed(
@@ -297,12 +303,7 @@ pub(crate) fn update_history_confirmation_view(
         super::stop_selection_drag(&mut host.mouse);
     }
     host.render.input_state.lock().history_confirmation = modal;
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 pub(crate) fn update_toast_view(
@@ -310,12 +311,7 @@ pub(crate) fn update_toast_view(
     toast: Option<ToastView>,
 ) {
     host.render.input_state.lock().toast = toast;
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 pub(crate) fn show_toast(

@@ -32,12 +32,7 @@ pub(crate) fn update_recording_popup_view(
         super::stop_selection_drag(&mut host.mouse);
     }
     host.render.input_state.lock().recording_popup = popup;
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 pub(crate) fn show_recording_start_popup(

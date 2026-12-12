@@ -397,12 +397,7 @@ pub(crate) fn scroll_host_history_deletion(
         }
     }
     drop(state);
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 pub(crate) fn command_editor_history_entries(
@@ -745,7 +740,9 @@ pub(crate) fn open_clear_directory_history_confirmation(
 pub(crate) fn open_history_deletion(host: &mut WindowHost) {
     let generation = host.modals.invalidate_history_lookup();
     host.modals.history_deletion_opening = queue_history_deletion_load(host, generation);
-    if !host.modals.history_deletion_opening {
+    if host.modals.history_deletion_opening {
+        host.mouse.wheel.reset();
+    } else {
         show_toast(host, "Could not schedule persistent history lookup");
     }
 }
@@ -821,12 +818,7 @@ pub(crate) fn show_history_deletion(
                 }
                 *view = refreshed;
                 drop(state);
-                notify_interaction_changed(
-                    &host.input,
-                    &mut host.render,
-                    &host.startup,
-                    host.window.as_ref(),
-                );
+                host.notify_interaction_changed();
             }
             Err(message) => {
                 view.load = HistoryDeletionLoad::Stale;
@@ -850,12 +842,7 @@ pub(crate) fn show_history_deletion(
         Ok(view) => {
             super::stop_selection_drag(&mut host.mouse);
             host.render.input_state.lock().history_deletion = Some(view);
-            notify_interaction_changed(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            );
+            host.notify_interaction_changed();
         }
         Err(message) => show_toast(host, message),
     }
@@ -869,12 +856,7 @@ pub(crate) fn close_history_deletion(host: &mut WindowHost) {
         // while a window-close request is waiting behind the dialog.
         super::show_pending_close_confirmation(host);
     }
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 pub(crate) fn submit_history_mutation(

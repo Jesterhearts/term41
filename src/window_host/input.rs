@@ -59,7 +59,6 @@ use super::keyboard::handle_key_release;
 use super::keyboard::kitty_event_modifiers;
 use super::keyboard::native_option_text;
 use super::keyboard::show_pty_input_error;
-use super::notify_interaction_changed;
 use super::paste::cancel_paste_for_interrupt;
 use super::paste::is_paste_submit_key;
 use super::paste::note_input_after_paste;
@@ -359,12 +358,7 @@ pub(super) fn handle_key_press(
             } else {
                 super::close_gutter_popup(&host.render, &mut host.input);
             }
-            notify_interaction_changed(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            );
+            host.notify_interaction_changed();
         }
         return;
     }
@@ -795,12 +789,7 @@ fn route_find_input(
                 .retain(|_, owner| *owner != LocalKeyOwner::Find(tab_id));
         }
     }
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 #[derive(Clone, Copy)]
@@ -937,12 +926,7 @@ pub(super) fn handle_ime_commit_for_target(
     }
     reset_viewport_and_invalidate(&mut target.terminal.lock());
     unpark_thread_if_started(&target.terminal_thread);
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 #[cfg(test)]

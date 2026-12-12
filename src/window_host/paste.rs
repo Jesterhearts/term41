@@ -30,7 +30,6 @@ use super::input::editor::EditorInputOrigin;
 use super::input::editor::handle_command_editor_input;
 use super::input::handle_search_key;
 use super::keyboard::discard_unforwarded_input;
-use super::notify_interaction_changed;
 use super::show_toast;
 use crate::renderer::ctrl_byte;
 use crate::renderer::latin_shortcut_letter;
@@ -601,12 +600,7 @@ pub(crate) fn finish_local_paste(
             show_paste_cancellation(host, reason, canceled);
         }
     }
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 pub(super) fn raw_paste_pending(

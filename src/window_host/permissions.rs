@@ -15,7 +15,6 @@ use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
 use super::close_gutter_popup;
-use super::notify_interaction_changed;
 use super::paste::resolve_raw_paste;
 use super::show_toast;
 use super::stop_selection_drag;
@@ -84,12 +83,7 @@ pub(super) fn navigate_permission_modal_at(
                 reviewed_bytes,
             );
         }
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
     }
 }
 
@@ -101,12 +95,7 @@ pub(crate) fn update_permission_modal_view(
         host.modals.invalidate_history_lookup();
     }
     host.render.input_state.lock().permission_modal = modal;
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 pub(crate) fn update_permission_hover(
@@ -120,12 +109,7 @@ pub(crate) fn update_permission_hover(
     if modal.hovered != hovered {
         modal.hovered = hovered;
         drop(state);
-        notify_interaction_changed(
-            &host.input,
-            &mut host.render,
-            &host.startup,
-            host.window.as_ref(),
-        );
+        host.notify_interaction_changed();
     }
 }
 

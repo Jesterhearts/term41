@@ -21,7 +21,6 @@ use super::TabId;
 use super::WindowHost;
 use super::dec_local_function_key_selector;
 use super::dec_udk_selector;
-use super::notify_interaction_changed;
 use super::show_toast;
 use crate::renderer::KittyInput;
 use crate::renderer::KittyKeyEventType;
@@ -93,12 +92,7 @@ pub(super) fn forward_key_press(
                     | terminal41::LocalFunctionKeyControl::Disabled
             )
         ) {
-            notify_interaction_changed(
-                &host.input,
-                &mut host.render,
-                &host.startup,
-                host.window.as_ref(),
-            );
+            host.notify_interaction_changed();
             return;
         }
     }
@@ -190,12 +184,7 @@ fn deliver_press(
             release,
         },
     );
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 fn write_key_press(
@@ -316,12 +305,7 @@ pub(crate) fn handle_key_release(
         show_pty_input_error(host, error);
         return;
     }
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 pub(super) fn forward_recorded_repeat(
@@ -417,12 +401,7 @@ pub(super) fn forward_recorded_repeat(
         return;
     }
     reset_viewport_and_invalidate(&mut target.terminal.lock());
-    notify_interaction_changed(
-        &host.input,
-        &mut host.render,
-        &host.startup,
-        host.window.as_ref(),
-    );
+    host.notify_interaction_changed();
 }
 
 fn forwarded_logical_key<'a>(

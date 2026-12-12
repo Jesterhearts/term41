@@ -1,0 +1,577 @@
+use terminal41::HostInput;
+use terminal41::HostInputEffects;
+use terminal41::HostMouse;
+use terminal41::MouseButton as TermMouseButton;
+use terminal41::MouseEventKind;
+use terminal41::apply_host_input;
+use terminal41::host;
+use terminal41::view;
+use winit::keyboard::Key;
+use winit::keyboard::KeyCode;
+use winit::keyboard::KeyLocation;
+use winit::keyboard::ModifiersState;
+use winit::keyboard::NamedKey;
+use winit::keyboard::PhysicalKey;
+
+use super::PointerHit;
+use super::app_mouse_report_position_for_target;
+use super::close_gutter_popup;
+use super::is_in_tab_bar;
+use super::mouse_modifiers;
+use super::pointer_hit_at;
+use crate::renderer::KittyInput;
+use crate::renderer::KittyKeyEventType;
+use crate::renderer::kitty_encode_press;
+use crate::renderer::legacy_encode_named;
+use crate::window_host::ModalInput;
+use crate::window_host::TabId;
+use crate::window_host::WindowHost;
+use crate::window_host::history_actions::HistoryDeletionScroll;
+use crate::window_host::history_deletion_is_open;
+use crate::window_host::layout_snapshot;
+use crate::window_host::modal_input_owner;
+use crate::window_host::move_host_command_palette_selection;
+use crate::window_host::scroll_host_history_deletion;
+use crate::window_host::write_host_bytes;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WheelDestination {
+    CommandPalette,
+    HistoryDeletion,
+    Terminal(TabId),
+}
+
+#[derive(Default)]
+pub(crate) struct WheelScroll {
+    destination: Option<WheelDestination>,
+    carry: (f64, f64),
+}
+
+impl WheelScroll {
+    pub(in crate::window_host) fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn lines(
+        &mut self,
+        destination: WheelDestination,
+        delta: (f64, f64),
+        cell: (u32, u32),
+        pixels: bool,
+    ) -> (i32, i32) {
+        if self.destination != Some(destination) {
+            self.carry = (0.0, 0.0);
+            self.destination = Some(destination);
+        }
+        wheel_scroll_lines(&mut self.carry, delta, cell, pixels)
+    }
+}
+
+fn route_wheel(host: &mut WindowHost) -> Option<WheelDestination> {
+    match modal_input_owner(host) {
+        Some(ModalInput::CommandPalette) => return Some(WheelDestination::CommandPalette),
+        Some(ModalInput::HistoryDeletion) if history_deletion_is_open(&host.render) => {
+            return Some(WheelDestination::HistoryDeletion);
+        }
+        Some(_) => return None,
+        None => {}
+    }
+    if is_in_tab_bar(&host.mouse, &host.render)
+        || matches!(
+            pointer_hit_at(host),
+            PointerHit::Find(_) | PointerHit::Popup(_) | PointerHit::Status
+        )
+    {
+        return None;
+    }
+    close_gutter_popup(&host.render, &mut host.input);
+    let tab = host.input.active_tab?;
+    host.input
+        .endpoints
+        .contains_key(&tab)
+        .then_some(WheelDestination::Terminal(tab))
+}
+
+/// Convert a raw wheel delta into whole scroll lines, carrying the sub-line
+/// remainder in `carry` so it survives into the next event.
+///
+/// Both delta kinds routinely arrive smaller than one line. winit divides a
+/// high-resolution wheel's `value120` ticks by 120, so a single detent step can
+/// be as little as ~0.083 lines, and pixel deltas from touchpads are a handful
+/// of pixels against a cell tens of pixels tall. Rounding each event on its own
+/// truncates all of those to zero and the view never moves at all.
+///
+/// The returned vertical delta is negated into the caller's convention:
+/// negative scrolls up into scrollback, positive scrolls down toward the live
+/// bottom.
+fn wheel_scroll_lines(
+    carry: &mut (f64, f64),
+    (raw_x, raw_y): (f64, f64),
+    (cell_w, cell_h): (u32, u32),
+    pixels: bool,
+) -> (i32, i32) {
+    let (delta_x, delta_y) = if pixels {
+        (
+            raw_x / f64::from(cell_w.max(1)),
+            raw_y / f64::from(cell_h.max(1)),
+        )
+    } else {
+        (raw_x, raw_y)
+    };
+    (
+        take_whole_lines(&mut carry.0, -delta_x),
+        take_whole_lines(&mut carry.1, -delta_y),
+    )
+}
+
+/// Add `delta` lines to `carry` and return the whole lines that have
+/// accumulated, leaving the fraction behind for the next event.
+fn take_whole_lines(
+    carry: &mut f64,
+    delta: f64,
+) -> i32 {
+    if !delta.is_finite() {
+        return 0;
+    }
+    // Reversing direction should feel immediate instead of first paying off
+    // residue built up scrolling the other way.
+    if delta != 0.0 && *carry != 0.0 && carry.is_sign_positive() != delta.is_sign_positive() {
+        *carry = 0.0;
+    }
+    *carry += delta;
+    let whole = carry.trunc();
+    *carry -= whole;
+    whole as i32
+}
+
+pub(crate) fn handle_mouse_wheel(
+    host: &mut WindowHost,
+    raw_x: f64,
+    raw_y: f64,
+    pixels: bool,
+) {
+    let Some(destination) = route_wheel(host) else {
+        host.mouse.wheel.reset();
+        return;
+    };
+    let layout = layout_snapshot(&host.render);
+    let (cell_w, cell_h, _, _) = layout;
+    let lines = host
+        .mouse
+        .wheel
+        .lines(destination, (raw_x, raw_y), (cell_w, cell_h), pixels);
+    match destination {
+        WheelDestination::CommandPalette if lines.1 != 0 => {
+            move_host_command_palette_selection(
+                &host.input,
+                &mut host.render,
+                &host.startup,
+                host.window.as_ref(),
+                lines.1 as isize,
+            );
+        }
+        WheelDestination::HistoryDeletion if lines.1 != 0 => {
+            scroll_host_history_deletion(host, HistoryDeletionScroll::Lines(lines.1 as isize));
+        }
+        WheelDestination::Terminal(tab) => {
+            trace!(
+                "wheel delta ({raw_x}, {raw_y}) pixels={pixels} cell=({cell_w}, {cell_h}) -> \
+                 lines {lines:?} carry {:?}",
+                host.mouse.wheel.carry
+            );
+            scroll_terminal(host, tab, layout, lines);
+        }
+        _ => {}
+    }
+}
+
+fn scroll_terminal(
+    host: &mut WindowHost,
+    tab: TabId,
+    layout: (u32, u32, u32, usize),
+    (x_lines, y_lines): (i32, i32),
+) {
+    let mods = mouse_modifiers(&host.keyboard);
+    let Some(target) = host.input.endpoints.get_mut(&tab) else {
+        return;
+    };
+    let bytes = {
+        let mut terminal = target.terminal.lock();
+        let tracking = host::mouse_tracking_enabled(terminal.modes.mouse_tracking);
+        let alternate_scroll =
+            !tracking && terminal.modes.alternate_scroll && terminal.on_alt_screen();
+        let pos = if !mods.shift && (tracking || alternate_scroll) {
+            app_mouse_report_position_for_target(
+                target,
+                &terminal,
+                layout,
+                host.metrics.window_size.1,
+                host.mouse.pos,
+            )
+        } else {
+            None
+        };
+        if let Some(pos) = pos {
+            if tracking {
+                let mut effects = HostInputEffects::default();
+                for (lines, negative, positive) in [
+                    (
+                        y_lines,
+                        TermMouseButton::WheelUp,
+                        TermMouseButton::WheelDown,
+                    ),
+                    (
+                        x_lines,
+                        TermMouseButton::WheelLeft,
+                        TermMouseButton::WheelRight,
+                    ),
+                ] {
+                    let button = if lines < 0 { negative } else { positive };
+                    for _ in 0..lines.unsigned_abs() {
+                        effects.extend(apply_host_input(
+                            &mut terminal,
+                            HostInput::Mouse(HostMouse {
+                                kind: MouseEventKind::Press,
+                                button,
+                                col: pos.col,
+                                row: pos.row,
+                                pixel_x: pos.pixel_x,
+                                pixel_y: pos.pixel_y,
+                                mods,
+                            }),
+                        ));
+                    }
+                }
+                effects.host_bytes
+            } else {
+                alternate_scroll_bytes(&terminal, y_lines)
+            }
+        } else {
+            if y_lines < 0 {
+                terminal.scroll_viewport_up(y_lines.unsigned_abs());
+            } else if y_lines > 0 {
+                terminal.scroll_viewport_down(y_lines as u32);
+            }
+            Vec::new()
+        }
+    };
+    write_host_bytes(target, bytes, false);
+    host.notify_interaction_changed();
+}
+
+fn alternate_scroll_bytes(
+    terminal: &terminal41::Terminal,
+    lines: i32,
+) -> Vec<u8> {
+    if lines == 0 {
+        return Vec::new();
+    }
+    let (named, code) = if lines < 0 {
+        (NamedKey::ArrowUp, KeyCode::ArrowUp)
+    } else {
+        (NamedKey::ArrowDown, KeyCode::ArrowDown)
+    };
+    let key = Key::Named(named);
+    let c1_mode = terminal.modes.c1_mode;
+    let vt52_mode = terminal.modes.vt52_mode;
+    let modifiers = ModifiersState::empty();
+    let lock_keys = terminal41::KittyKeys::empty();
+    if !vt52_mode
+        && let Some((mut bytes, release)) = kitty_encode_press(
+            KittyInput {
+                key: &key,
+                key_without_modifiers: &key,
+                text: None,
+                location: KeyLocation::Standard,
+                physical: PhysicalKey::Code(code),
+                modifiers,
+                lock_keys,
+                event_type: KittyKeyEventType::Press,
+            },
+            terminal.kitty_keyboard.current(),
+            c1_mode,
+        )
+    {
+        if let Some(release) = release {
+            bytes.extend(release.release(modifiers, lock_keys, c1_mode));
+        }
+        return bytes.repeat(lines.unsigned_abs() as usize);
+    }
+    legacy_encode_named(
+        named,
+        modifiers,
+        view::app_cursor_keys(terminal.active()),
+        c1_mode,
+        vt52_mode,
+    )
+    .map_or_else(Vec::new, |bytes| {
+        bytes.repeat(lines.unsigned_abs() as usize)
+    })
+}
+
+#[cfg(test)]
+mod wheel_scroll_tests {
+    use super::*;
+
+    const CELL: (u32, u32) = (10, 20);
+
+    #[test]
+    fn alternate_scroll_arrows_follow_the_active_keyboard_protocol() {
+        use terminal41::test_support::TestTerm;
+
+        let mut term = TestTerm::new_80x24();
+        assert_eq!(alternate_scroll_bytes(&term, -2), b"\x1b[A\x1b[A");
+        term.process(b"\x1b[?1h");
+        assert_eq!(alternate_scroll_bytes(&term, 1), b"\x1bOB");
+        term.process(b"\x1b G");
+        assert_eq!(alternate_scroll_bytes(&term, -1), b"\x8fA");
+        term.process(b"\x1b[>2u");
+        assert_eq!(alternate_scroll_bytes(&term, 1), b"\x9b1;1:1B\x9b1;1:3B");
+        term.process(b"\x1b[?2l");
+        assert_eq!(alternate_scroll_bytes(&term, -1), b"\x1bA");
+    }
+
+    fn scroll_lines(
+        carry: &mut (f64, f64),
+        raw_y: f64,
+        pixels: bool,
+    ) -> i32 {
+        wheel_scroll_lines(carry, (0.0, raw_y), CELL, pixels).1
+    }
+
+    #[test]
+    fn high_resolution_wheel_ticks_accumulate_into_whole_lines() {
+        let mut carry = (0.0, 0.0);
+        // winit divides `value120` ticks by 120, so a hi-res wheel reports a
+        // detent as twelve steps of 1/12 of a line rather than one step of 1.
+        let steps: Vec<i32> = (0..12)
+            .map(|_| scroll_lines(&mut carry, 1.0 / 12.0, false))
+            .collect();
+
+        assert_eq!(steps.iter().sum::<i32>(), -1);
+        assert_eq!(steps.last(), Some(&-1));
+    }
+
+    #[test]
+    fn sub_cell_pixel_deltas_accumulate_into_whole_lines() {
+        let mut carry = (0.0, 0.0);
+        // Each event is 8px against a 20px cell: individually below one line.
+        assert_eq!(scroll_lines(&mut carry, 8.0, true), 0);
+        assert_eq!(scroll_lines(&mut carry, 8.0, true), 0);
+        assert_eq!(scroll_lines(&mut carry, 8.0, true), -1);
+    }
+
+    #[test]
+    fn whole_line_deltas_scroll_immediately() {
+        let mut carry = (0.0, 0.0);
+        assert_eq!(scroll_lines(&mut carry, 1.0, false), -1);
+        assert_eq!(scroll_lines(&mut carry, -3.0, false), 3);
+    }
+
+    #[test]
+    fn direction_reversal_drops_opposite_residue() {
+        let mut carry = (0.0, 0.0);
+        assert_eq!(scroll_lines(&mut carry, 0.5, false), 0);
+        // Without discarding the upward residue this first downward step would
+        // be swallowed paying it off.
+        assert_eq!(scroll_lines(&mut carry, -1.0, false), 1);
+    }
+
+    #[test]
+    fn horizontal_and_vertical_carry_independently() {
+        let mut carry = (0.0, 0.0);
+        assert_eq!(
+            wheel_scroll_lines(&mut carry, (0.5, 0.5), CELL, false),
+            (0, 0)
+        );
+        assert_eq!(
+            wheel_scroll_lines(&mut carry, (0.5, 0.0), CELL, false),
+            (-1, 0)
+        );
+        assert_eq!(
+            wheel_scroll_lines(&mut carry, (0.0, 0.5), CELL, false),
+            (0, -1)
+        );
+    }
+
+    #[test]
+    fn zero_cell_size_does_not_divide_by_zero() {
+        let mut carry = (0.0, 0.0);
+        assert_eq!(
+            wheel_scroll_lines(&mut carry, (0.0, 40.0), (0, 0), true),
+            (0, -40)
+        );
+    }
+    #[test]
+    fn horizontal_wheel_deltas_follow_winit_direction_for_lines_and_pixels() {
+        for (step, pixels) in [(0.5, false), (5.0, true)] {
+            let mut carry = (0.0, 0.0);
+            assert_eq!(
+                wheel_scroll_lines(&mut carry, (step, 0.0), (10, 20), pixels),
+                (0, 0)
+            );
+            assert_eq!(
+                wheel_scroll_lines(&mut carry, (step, 0.0), (10, 20), pixels),
+                (-1, 0)
+            );
+            assert_eq!(
+                wheel_scroll_lines(&mut carry, (-2.0 * step, 0.0), (10, 20), pixels),
+                (1, 0)
+            );
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod destination_tests {
+    use terminal41::test_support::TestTerm;
+
+    use super::*;
+    use crate::window_host::close_command_palette;
+    use crate::window_host::close_history_deletion;
+    use crate::window_host::consent_geometry;
+    use crate::window_host::history_deletion_view;
+    use crate::window_host::open_command_palette;
+    use crate::window_host::select_input_tab;
+    use crate::window_host::test_support::headless_host;
+    use crate::window_host::test_support::test_pty;
+
+    fn wheel_host() -> WindowHost {
+        let (mut host, _) = headless_host();
+        let mut state = host.render.input_state.lock();
+        state.cell_width = 8;
+        state.cell_height = 16;
+        state.tab_count = 1;
+        drop(state);
+        host.mouse.pos = (12.0, 40.0);
+        host
+    }
+
+    fn scrollback() -> TestTerm {
+        let mut term = TestTerm::new(10, 3, 100, 16, 8);
+        term.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive");
+        term
+    }
+
+    fn viewport_offset(
+        host: &WindowHost,
+        tab: TabId,
+    ) -> u32 {
+        view::viewport_offset(host.input.endpoints[&tab].terminal.lock().active())
+    }
+
+    #[test]
+    fn fractional_wheel_input_starts_fresh_at_each_modal_destination() {
+        let mut host = wheel_host();
+        let tab = TabId(1);
+        let (endpoint, _pty, _reader) = test_pty(tab, scrollback().inner, "exec cat");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let half_line_up = |host: &mut WindowHost| handle_mouse_wheel(host, 0.0, 8.0, true);
+
+        half_line_up(&mut host);
+        assert_eq!(viewport_offset(&host, tab), 0);
+        open_command_palette(&mut host);
+        host.render
+            .input_state
+            .lock()
+            .command_palette
+            .as_mut()
+            .unwrap()
+            .selected = 2;
+        let palette_row = |host: &WindowHost| {
+            host.render
+                .input_state
+                .lock()
+                .command_palette
+                .as_ref()
+                .unwrap()
+                .selected
+        };
+        half_line_up(&mut host);
+        assert_eq!(palette_row(&host), 2);
+        half_line_up(&mut host);
+        assert_eq!(palette_row(&host), 1);
+        half_line_up(&mut host);
+        close_command_palette(&host.input, &mut host.render, &host.startup, None);
+
+        let geometry = consent_geometry(&host.render.input_state.lock(), host.metrics.window_size);
+        let visible_rows = renderer41::overlay::history_deletion_visible_rows(geometry);
+        let dir = tempfile::tempdir().unwrap();
+        let store = history41::open(&dir.path().join("history.sqlite3")).unwrap();
+        for index in 0..=visible_rows {
+            history41::store_command(
+                &store,
+                history41::StoreCommandRequest {
+                    command: format!("echo {index}"),
+                    cwd: dir.path().to_owned(),
+                    submitted_at: std::time::SystemTime::now(),
+                    retention: history41::HistoryRetention::default(),
+                    ignore_leading_space: true,
+                },
+            )
+            .unwrap();
+        }
+        let mut history = history_deletion_view(history41::all_commands(&store).unwrap());
+        crate::window_host::scroll_history_deletion_view(&mut history, 1, visible_rows);
+        host.render.input_state.lock().history_deletion = Some(history);
+        let history_scroll = |host: &WindowHost| {
+            host.render
+                .input_state
+                .lock()
+                .history_deletion
+                .as_ref()
+                .unwrap()
+                .render_view()
+                .scroll
+        };
+        assert_eq!(history_scroll(&host), 1);
+        half_line_up(&mut host);
+        assert_eq!(history_scroll(&host), 1);
+        half_line_up(&mut host);
+        assert_eq!(history_scroll(&host), 0);
+        half_line_up(&mut host);
+        close_history_deletion(&mut host);
+
+        half_line_up(&mut host);
+        assert_eq!(viewport_offset(&host, tab), 0);
+        half_line_up(&mut host);
+        assert_eq!(viewport_offset(&host, tab), 1);
+    }
+
+    #[test]
+    fn fractional_wheel_input_does_not_follow_tab_switches_or_cross_tab_chrome() {
+        let mut host = wheel_host();
+        let first = TabId(1);
+        let second = TabId(2);
+        let (first_endpoint, _first_pty, _first_reader) =
+            test_pty(first, scrollback().inner, "exec cat");
+        let (second_endpoint, _second_pty, _second_reader) =
+            test_pty(second, scrollback().inner, "exec cat");
+        host.input.endpoints.insert(first, first_endpoint);
+        host.input.endpoints.insert(second, second_endpoint);
+        host.input.active_tab = Some(first);
+        let half_line_up = |host: &mut WindowHost| handle_mouse_wheel(host, 0.0, 0.5, false);
+
+        half_line_up(&mut host);
+        assert_eq!(viewport_offset(&host, first), 0);
+        select_input_tab(&mut host, second);
+        half_line_up(&mut host);
+        assert_eq!(viewport_offset(&host, second), 0);
+
+        host.mouse.pos.1 = 2.0;
+        half_line_up(&mut host);
+        host.mouse.pos.1 = 40.0;
+        half_line_up(&mut host);
+        assert_eq!(viewport_offset(&host, second), 0);
+        half_line_up(&mut host);
+        assert_eq!(viewport_offset(&host, second), 1);
+
+        half_line_up(&mut host);
+        select_input_tab(&mut host, first);
+        select_input_tab(&mut host, second);
+        half_line_up(&mut host);
+        assert_eq!(viewport_offset(&host, second), 1);
+        assert_eq!(viewport_offset(&host, first), 0);
+    }
+}
