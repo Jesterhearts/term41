@@ -89,7 +89,69 @@ pub fn image_tooltip(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
+
+    #[test]
+    fn iterm_image_name_tooltip_follows_the_clipped_image() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(
+            concat!(
+                "\x1b]1337;File=inline=1;name=cGljdHVyZS5wbmc=;width=2;height=2:",
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+                "iZk9HQAAAABJRU5ErkJggg==\x07",
+            )
+            .as_bytes(),
+        );
+        let mut images: Vec<_> = terminal41::view::visible_images(
+            term.active(),
+            term.viewport(),
+            term.cell_height(),
+            term.cell_width(),
+            term.kitty_images(),
+            term.palette(),
+            Instant::now(),
+        )
+        .collect();
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 0.0,
+            gutter_px: 12.0,
+            tab_bar_h: 24.0,
+            block_y_offset: 16.0,
+        };
+        let style = CardStyle::new(term.palette(), layout.cell_h);
+        let tooltip = |images: &[VisibleImage], pointer| {
+            image_tooltip(
+                images,
+                pointer,
+                &layout,
+                &style,
+                (120.0, 96.0),
+                ClipRect {
+                    left: 12.0,
+                    top: 24.0,
+                    right: 120.0,
+                    bottom: 96.0,
+                },
+            )
+        };
+        assert!(tooltip(&images, (13.0, 39.0)).is_none());
+        assert!(tooltip(&images, (13.0, 47.0)).is_none());
+        assert!(tooltip(&images, (11.0, 49.0)).is_none());
+        let overlay = tooltip(&images, (13.0, 49.0)).unwrap();
+        assert_eq!(overlay.labels[0].cells.concat(), "picture.png");
+
+        let mut covering = images[0].clone();
+        covering.name = None;
+        covering.z_index += 1;
+        covering.clip_cell = Some((0, 0));
+        images.push(covering);
+        assert!(tooltip(&images, (13.0, 49.0)).is_none());
+        assert!(tooltip(&images, (21.0, 49.0)).is_some());
+    }
 
     #[test]
     fn interactive_overlays_suppress_the_image_tooltip() {

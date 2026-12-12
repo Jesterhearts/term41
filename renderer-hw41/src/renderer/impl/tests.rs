@@ -353,6 +353,7 @@ mod geometry_tests {
     use renderer41::layout::command_completion_layout;
     use renderer41::layout::terminal_row_y;
     use renderer41::text::GlyphLayout;
+    use renderer41::text::glyph_y;
     use terminal41::LineAttr;
 
     use super::ClipRect;
@@ -369,7 +370,6 @@ mod geometry_tests {
     use super::TermSnapshot;
     use super::append_gutter_marker;
     use super::clip_image_quad;
-    use super::collect_row_glyphs;
     use super::dirty_rect_clear_geometry;
     use super::drcs_geometry_class;
     use super::fg_batch_for_page;
@@ -377,12 +377,9 @@ mod geometry_tests {
     use super::frame::append_block_separator_row;
     use super::frame::cell_background_cutout;
     use super::frame::surface_clear_color;
-    use super::glyph_x;
-    use super::glyph_y;
     use super::gutter_fill_bg_for_col0;
     use super::gutter_marker_color;
     use super::image_batch_for_page;
-    use super::image_render_order;
     use super::image_vertex_z;
     use super::push_terminal_dirty_rect;
     use super::row_hidden_by_sticky_prompt;
@@ -774,32 +771,6 @@ mod geometry_tests {
     }
 
     #[test]
-    fn image_render_order_uses_page_position_within_z_index() {
-        let layout = FrameLayout {
-            cell_w: 10.0,
-            cell_h: 20.0,
-            baseline: 14.0,
-            gutter_px: 0.0,
-            tab_bar_h: 0.0,
-            block_y_offset: 0.0,
-        };
-        let mut images = [
-            visible_image(1, 0, 8, 0, 0, 0),
-            visible_image(2, 1, 0, 0, 0, 0),
-            visible_image(3, 0, 9, 0, 0, 0),
-            visible_image(4, 0, 0, 0, 5, 0),
-        ];
-
-        for image in &mut images {
-            image.kitty_image_id = Some(42);
-        }
-        images.sort_by(|left, right| image_render_order(left, right, &layout));
-
-        let ids: Vec<u64> = images.iter().map(|image| image.id).collect();
-        assert_eq!(ids, vec![1, 3, 4, 2]);
-    }
-
-    #[test]
     fn terminal_row_y_includes_block_offset_for_chrome_alignment() {
         let layout = FrameLayout {
             cell_w: 10.0,
@@ -900,106 +871,6 @@ mod geometry_tests {
     }
 
     #[test]
-    fn double_height_glyph_halves_meet_at_the_same_target_resolution_atlas_coordinate() {
-        use renderer41::text::raster_terminal_glyph_y;
-
-        let top = raster_terminal_glyph_y(
-            false,
-            0.0,
-            20.25,
-            GlyphLayout::line(LineAttr::DoubleHeightTop),
-            1.125,
-            64.0..104.0,
-            None,
-            2.0,
-        )
-        .expect("top half");
-        let bottom = raster_terminal_glyph_y(
-            false,
-            20.25,
-            20.25,
-            GlyphLayout::line(LineAttr::DoubleHeightBottom),
-            1.125,
-            64.0..104.0,
-            None,
-            2.0,
-        )
-        .expect("bottom half");
-
-        assert_eq!(top, (2.25..20.25, 64.0..82.0));
-        assert_eq!(bottom, (20.25..40.5, 82.0..102.25));
-    }
-
-    #[test]
-    fn kitty_text_shares_row_clipping_and_has_a_horizontal_boundary() {
-        let mut term = terminal41::test_support::TestTerm::new_80x24();
-        term.process(b"\x1b]66;s=2:n=1:d=2:v=2:h=1;A\x07");
-        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
-        let snap = output.read();
-        let cursor = renderer41::paint::text_cursor(snap, 1, 1);
-        assert_eq!(cursor.rows, 0..2);
-        assert_eq!((cursor.col, cursor.width), (0, 2));
-        let layouts = [&snap.rows[0].sized_text[0], &snap.rows[1].sized_text[0]]
-            .map(|slice| GlyphLayout::new(slice.size, slice.row_offset, Some(slice.width)));
-
-        assert_eq!(
-            glyph_x(0.0, 8.0, layouts[0], 0.0, 32.0..44.0),
-            Some((8.0..16.0, 32.0..40.0))
-        );
-        assert_eq!(
-            glyph_y(0.0, 16.0, layouts[0], 3.0, 0.0..12.0),
-            Some((11.0..16.0, 0.0..5.0))
-        );
-        assert_eq!(
-            glyph_y(16.0, 16.0, layouts[1], 3.0, 0.0..12.0),
-            Some((16.0..23.0, 5.0..12.0))
-        );
-    }
-
-    #[test]
-    fn kitty_text_fits_a_wide_symbol_in_one_column_without_cropping_ink() {
-        let mut fonts = font41::FontSystem::new(None, 20.0, 1);
-        let mut term = terminal41::test_support::TestTerm::new_80x24();
-        term.process("\x1b]66;w=1;Ｍ\x07X".as_bytes());
-        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
-        let snap = output.read();
-        let row = &snap.rows[0];
-        assert_eq!(row.cells[1], "X");
-
-        let glyphs = collect_row_glyphs(&mut fonts, snap, row, 0, 2, None, false, false);
-        let glyph = glyphs
-            .iter()
-            .find(|glyph| glyph.col == 0 && glyph.layout.columns.is_some())
-            .unwrap();
-        let raster =
-            fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, glyph.cells_wide.into());
-        let ink: Vec<_> = raster
-            .bitmap
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .enumerate()
-            .filter(|(_, pixel)| pixel[3] != 0)
-            .map(|(index, _)| (index as u32 % raster.width) as f32)
-            .collect();
-        let ink_left = ink.iter().copied().reduce(f32::min).unwrap();
-        let ink_right = ink.iter().copied().reduce(f32::max).unwrap() + 1.0;
-        let width = fonts.cell_width as f32;
-        assert!(ink_right - ink_left > width);
-
-        let (draw, samples) = glyph_x(
-            0.0,
-            width,
-            glyph.layout,
-            raster.bearing_x as f32 + glyph.x_offset,
-            0.0..raster.width as f32,
-        )
-        .unwrap();
-        assert!(draw.start >= 0.0 && draw.end <= width);
-        assert!(samples.start <= ink_left + 0.001 && samples.end >= ink_right - 0.001);
-    }
-
-    #[test]
     fn suspended_terminal_area_keeps_status_row_paintable() {
         let mut snap = snapshot(80, 24);
         snap.status_line_row = Some(24);
@@ -1088,38 +959,6 @@ mod geometry_tests {
         snap.viewport_offset = 0;
         snap.command_editor_hidden = true;
         assert!(visible_command_editor(Some(&view), &snap).is_none());
-    }
-
-    fn visible_image(
-        id: u64,
-        screen_row: i32,
-        screen_col: u32,
-        cell_x_offset: u32,
-        cell_y_offset: u32,
-        z_index: i32,
-    ) -> terminal41::VisibleImage {
-        terminal41::VisibleImage {
-            name: None,
-            source_rect: None,
-            image: image41::DecodedImage::single_frame(1, 1, vec![0, 0, 0, 255]),
-            id,
-            placement_order: id,
-            kitty_image_id: None,
-            kitty_pixel_revision: None,
-            screen_row,
-            screen_col: screen_col as i32,
-            clip_cell: None,
-            clip_bottom_row: None,
-            cell_fit: None,
-            cell_x_offset,
-            cell_y_offset,
-            clipped_top_px: 0,
-            display_width: 1,
-            display_height: 1,
-            frame_index: 0,
-            next_frame_in: None,
-            z_index,
-        }
     }
 
     fn assert_close(

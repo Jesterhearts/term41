@@ -88,17 +88,11 @@ pub fn image_render_order(
     let (right_x, right_y, _, _) = layout.image_rect(right);
     left.z_index
         .cmp(&right.z_index)
-        .then_with(|| {
-            left.kitty_image_id
-                .unwrap_or(u32::MAX)
-                .cmp(&right.kitty_image_id.unwrap_or(u32::MAX))
-        })
-        .then_with(|| {
-            if left.kitty_image_id.is_none() && right.kitty_image_id.is_none() {
-                left.placement_order.cmp(&right.placement_order)
-            } else {
-                Ordering::Equal
-            }
+        .then_with(|| match (left.kitty_image_id, right.kitty_image_id) {
+            (Some(left), Some(right)) => left.cmp(&right),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => left.placement_order.cmp(&right.placement_order),
         })
         .then_with(|| left_y.total_cmp(&right_y))
         .then_with(|| left_x.total_cmp(&right_x))
@@ -675,6 +669,53 @@ mod image_tests {
             image_render_order(&original, &newer, &layout),
             Ordering::Greater
         );
+    }
+
+    #[test]
+    fn image_render_order_uses_page_position_within_z_index() {
+        let mut term = TestTerm::new(10, 8, 0, 1, 1);
+        term.process(b"\x1b_Ga=T,i=42,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
+        let original = image(&term);
+        let layout = layout(10.0, 20.0);
+        let mut images = [(1, 0, 8, 0), (2, 1, 0, 0), (3, 0, 9, 0), (4, 0, 0, 5)].map(
+            |(order, row, col, y_offset)| VisibleImage {
+                placement_order: order,
+                screen_row: row,
+                screen_col: col,
+                cell_y_offset: y_offset,
+                ..original.clone()
+            },
+        );
+        images.sort_by(|left, right| image_render_order(left, right, &layout));
+
+        assert_eq!(images.map(|image| image.placement_order), [1, 3, 4, 2]);
+    }
+
+    #[test]
+    fn maximum_kitty_id_sorts_before_non_kitty_placements_transitively() {
+        let mut term = TestTerm::new(10, 8, 0, 1, 1);
+        term.process(b"\x1b[2;1H\x1b_Ga=T,i=4294967295,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
+        let kitty = image(&term);
+        assert_eq!(kitty.kitty_image_id, Some(u32::MAX));
+
+        let mut term = TestTerm::new(10, 8, 0, 1, 1);
+        term.process(b"\x1b[3;1H");
+        place(&mut term, "width=1;height=1");
+        let older = image(&term);
+        let mut newer = older.clone();
+        newer.screen_row = 0;
+        newer.placement_order += 1;
+
+        let layout = layout(1.0, 1.0);
+        for (left, right) in [(&kitty, &older), (&older, &newer), (&kitty, &newer)] {
+            assert_eq!(
+                image_render_order(left, right, &layout),
+                Ordering::Less,
+                "expected row {} to sort before row {}",
+                left.screen_row,
+                right.screen_row,
+            );
+        }
     }
 
     #[test]

@@ -44,10 +44,6 @@ use renderer41::paint::visible_row_cols;
 use renderer41::row_cache::SnapshotRows;
 use renderer41::text::collect_row_glyphs;
 use renderer41::text::drcs_geometry_class;
-#[cfg(test)]
-use renderer41::text::glyph_x;
-#[cfg(test)]
-use renderer41::text::glyph_y;
 use smol_str::SmolStr;
 use smol_str::ToSmolStr;
 use terminal41::TermSnapshot;

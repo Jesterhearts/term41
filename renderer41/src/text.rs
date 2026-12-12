@@ -582,6 +582,104 @@ mod tests {
     use super::*;
 
     #[test]
+    fn double_height_glyph_halves_meet_at_the_same_target_resolution_atlas_coordinate() {
+        let top = raster_terminal_glyph_y(
+            false,
+            0.0,
+            20.25,
+            GlyphLayout::line(terminal41::LineAttr::DoubleHeightTop),
+            1.125,
+            64.0..104.0,
+            None,
+            2.0,
+        )
+        .expect("top half");
+        let bottom = raster_terminal_glyph_y(
+            false,
+            20.25,
+            20.25,
+            GlyphLayout::line(terminal41::LineAttr::DoubleHeightBottom),
+            1.125,
+            64.0..104.0,
+            None,
+            2.0,
+        )
+        .expect("bottom half");
+
+        assert_eq!(top, (2.25..20.25, 64.0..82.0));
+        assert_eq!(bottom, (20.25..40.5, 82.0..102.25));
+    }
+
+    #[test]
+    fn kitty_text_shares_row_clipping_and_has_a_horizontal_boundary() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b]66;s=2:n=1:d=2:v=2:h=1;A\x07");
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        let cursor = crate::paint::text_cursor(snap, 1, 1);
+        assert_eq!(cursor.rows, 0..2);
+        assert_eq!((cursor.col, cursor.width), (0, 2));
+        let layouts = [&snap.rows[0].sized_text[0], &snap.rows[1].sized_text[0]]
+            .map(|slice| GlyphLayout::new(slice.size, slice.row_offset, Some(slice.width)));
+
+        assert_eq!(
+            glyph_x(0.0, 8.0, layouts[0], 0.0, 32.0..44.0),
+            Some((8.0..16.0, 32.0..40.0))
+        );
+        assert_eq!(
+            glyph_y(0.0, 16.0, layouts[0], 3.0, 0.0..12.0),
+            Some((11.0..16.0, 0.0..5.0))
+        );
+        assert_eq!(
+            glyph_y(16.0, 16.0, layouts[1], 3.0, 0.0..12.0),
+            Some((16.0..23.0, 5.0..12.0))
+        );
+    }
+
+    #[test]
+    fn kitty_text_fits_a_wide_symbol_in_one_column_without_cropping_ink() {
+        let mut fonts = FontSystem::new(None, 20.0, 1);
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process("\x1b]66;w=1;Ｍ\x07X".as_bytes());
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        let row = &snap.rows[0];
+        assert_eq!(row.cells[1], "X");
+
+        let glyphs = collect_row_glyphs(&mut fonts, snap, row, 0, 2, None, false, false);
+        let glyph = glyphs
+            .iter()
+            .find(|glyph| glyph.col == 0 && glyph.layout.columns.is_some())
+            .unwrap();
+        let raster =
+            fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, glyph.cells_wide.into());
+        let ink: Vec<_> = raster
+            .bitmap
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, pixel)| pixel[3] != 0)
+            .map(|(index, _)| (index as u32 % raster.width) as f32)
+            .collect();
+        let ink_left = ink.iter().copied().reduce(f32::min).unwrap();
+        let ink_right = ink.iter().copied().reduce(f32::max).unwrap() + 1.0;
+        let width = fonts.cell_width as f32;
+        assert!(ink_right - ink_left > width);
+
+        let (draw, samples) = glyph_x(
+            0.0,
+            width,
+            glyph.layout,
+            raster.bearing_x as f32 + glyph.x_offset,
+            0.0..raster.width as f32,
+        )
+        .unwrap();
+        assert!(draw.start >= 0.0 && draw.end <= width);
+        assert!(samples.start <= ink_left + 0.001 && samples.end >= ink_right - 0.001);
+    }
+
+    #[test]
     fn bold_without_a_bold_face_thickens_outline_ink() {
         let mut term = terminal41::test_support::TestTerm::new_80x24();
         term.process(b"H\x1b[1mH");
