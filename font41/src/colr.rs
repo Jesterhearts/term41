@@ -24,8 +24,10 @@ use raqote::Source;
 use raqote::Spread;
 use raqote::Transform;
 use read_fonts::FontRef;
+use read_fonts::ReadError;
 use read_fonts::TableProvider;
 use read_fonts::tables::colr::ColorLine;
+use read_fonts::tables::colr::ColorStop;
 use read_fonts::tables::colr::Colr;
 use read_fonts::tables::colr::CompositeMode;
 use read_fonts::tables::colr::Extend;
@@ -167,7 +169,7 @@ fn rasterize_colr_v1<'a>(
         dt: DrawTarget::new(width, height),
         width,
         height,
-        transforms: vec![layout.base_transform],
+        transform: layout.base_transform,
         layout_scale: layout.layout_scale,
         current_path: clip,
         outer_paths: Vec::new(),
@@ -221,7 +223,7 @@ fn rasterize_colr_v0<'a>(
         dt: DrawTarget::new(width, height),
         width,
         height,
-        transforms: vec![layout.base_transform],
+        transform: layout.base_transform,
         layout_scale: layout.layout_scale,
         current_path: None,
         outer_paths: Vec::new(),
@@ -257,7 +259,7 @@ struct Painter<'a> {
     dt: DrawTarget,
     width: i32,
     height: i32,
-    transforms: Vec<Transform>,
+    transform: Transform,
     layout_scale: [f32; 2],
     /// Base clip box or the current `PaintGlyph` outline.
     current_path: Option<Path>,
@@ -269,24 +271,17 @@ struct Painter<'a> {
 }
 
 impl<'a> Painter<'a> {
-    fn current_transform(&self) -> Transform {
-        *self.transforms.last().expect("transform stack is empty")
-    }
-
-    fn push_transform(
+    fn paint_transformed(
         &mut self,
-        t: Transform,
+        local: Transform,
+        child: Result<Paint<'_>, ReadError>,
     ) {
-        let current = self.current_transform();
-        // The new transform applies in the coordinate space the *child*
-        // paints see; composing as `t.then(&current)` means child coords go
-        // through `t` first and then the outer transform - matches the COLR
-        // spec's inside-out composition order.
-        self.transforms.push(t.then(&current));
-    }
-
-    fn pop_transform(&mut self) {
-        self.transforms.pop();
+        let Ok(child) = child else { return };
+        let parent = self.transform;
+        // Child coordinates pass through the local transform first.
+        self.transform = local.then(&parent);
+        self.paint(&child);
+        self.transform = parent;
     }
 
     fn paint(
@@ -455,7 +450,7 @@ impl<'a> Painter<'a> {
                 if !self.visited.insert(id) {
                     return;
                 }
-                if let Some(path) = clip_box_path(&self.colr, gid, self.current_transform()) {
+                if let Some(path) = clip_box_path(&self.colr, gid, self.transform) {
                     self.paint_in_path(path, &sub);
                 } else {
                     self.paint(&sub);
@@ -472,11 +467,7 @@ impl<'a> Painter<'a> {
                     a.dx().to_f32(),
                     a.dy().to_f32(),
                 );
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::VarTransform(p) => {
                 let Ok(a) = p.transform() else { return };
@@ -488,43 +479,23 @@ impl<'a> Painter<'a> {
                     a.dx().to_f32(),
                     a.dy().to_f32(),
                 );
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::Translate(p) => {
                 let t = Transform::translation(p.dx().to_i16() as f32, p.dy().to_i16() as f32);
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::VarTranslate(p) => {
                 let t = Transform::translation(p.dx().to_i16() as f32, p.dy().to_i16() as f32);
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::Scale(p) => {
                 let t = Transform::scale(p.scale_x().to_f32(), p.scale_y().to_f32());
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::VarScale(p) => {
                 let t = Transform::scale(p.scale_x().to_f32(), p.scale_y().to_f32());
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::ScaleAroundCenter(p) => {
                 let cx = p.center_x().to_i16() as f32;
@@ -532,11 +503,7 @@ impl<'a> Painter<'a> {
                 let t = Transform::translation(-cx, -cy)
                     .then_scale(p.scale_x().to_f32(), p.scale_y().to_f32())
                     .then_translate(raqote::Vector::new(cx, cy));
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::VarScaleAroundCenter(p) => {
                 let cx = p.center_x().to_i16() as f32;
@@ -544,29 +511,17 @@ impl<'a> Painter<'a> {
                 let t = Transform::translation(-cx, -cy)
                     .then_scale(p.scale_x().to_f32(), p.scale_y().to_f32())
                     .then_translate(raqote::Vector::new(cx, cy));
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::ScaleUniform(p) => {
                 let s = p.scale().to_f32();
                 let t = Transform::scale(s, s);
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::VarScaleUniform(p) => {
                 let s = p.scale().to_f32();
                 let t = Transform::scale(s, s);
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::ScaleUniformAroundCenter(p) => {
                 let s = p.scale().to_f32();
@@ -575,11 +530,7 @@ impl<'a> Painter<'a> {
                 let t = Transform::translation(-cx, -cy)
                     .then_scale(s, s)
                     .then_translate(raqote::Vector::new(cx, cy));
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::VarScaleUniformAroundCenter(p) => {
                 let s = p.scale().to_f32();
@@ -588,28 +539,16 @@ impl<'a> Painter<'a> {
                 let t = Transform::translation(-cx, -cy)
                     .then_scale(s, s)
                     .then_translate(raqote::Vector::new(cx, cy));
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::Rotate(p) => {
                 // A COLR angle of 1.0 represents 180 degrees.
                 let radians = p.angle().to_f32() * std::f32::consts::PI;
-                self.push_transform(rotation(radians));
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(rotation(radians), p.paint());
             }
             Paint::VarRotate(p) => {
                 let radians = p.angle().to_f32() * std::f32::consts::PI;
-                self.push_transform(rotation(radians));
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(rotation(radians), p.paint());
             }
             Paint::RotateAroundCenter(p) => {
                 let radians = p.angle().to_f32() * std::f32::consts::PI;
@@ -618,11 +557,7 @@ impl<'a> Painter<'a> {
                 let t = Transform::translation(-cx, -cy)
                     .then(&rotation(radians))
                     .then_translate(raqote::Vector::new(cx, cy));
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::VarRotateAroundCenter(p) => {
                 let radians = p.angle().to_f32() * std::f32::consts::PI;
@@ -631,31 +566,19 @@ impl<'a> Painter<'a> {
                 let t = Transform::translation(-cx, -cy)
                     .then(&rotation(radians))
                     .then_translate(raqote::Vector::new(cx, cy));
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::Skew(p) => {
                 let xk = p.x_skew_angle().to_f32() * std::f32::consts::PI;
                 let yk = p.y_skew_angle().to_f32() * std::f32::consts::PI;
                 let t = skew(xk, yk);
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::VarSkew(p) => {
                 let xk = p.x_skew_angle().to_f32() * std::f32::consts::PI;
                 let yk = p.y_skew_angle().to_f32() * std::f32::consts::PI;
                 let t = skew(xk, yk);
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::SkewAroundCenter(p) => {
                 let xk = p.x_skew_angle().to_f32() * std::f32::consts::PI;
@@ -665,11 +588,7 @@ impl<'a> Painter<'a> {
                 let t = Transform::translation(-cx, -cy)
                     .then(&skew(xk, yk))
                     .then_translate(raqote::Vector::new(cx, cy));
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::VarSkewAroundCenter(p) => {
                 let xk = p.x_skew_angle().to_f32() * std::f32::consts::PI;
@@ -679,11 +598,7 @@ impl<'a> Painter<'a> {
                 let t = Transform::translation(-cx, -cy)
                     .then(&skew(xk, yk))
                     .then_translate(raqote::Vector::new(cx, cy));
-                self.push_transform(t);
-                if let Ok(sub) = p.paint() {
-                    self.paint(&sub);
-                }
-                self.pop_transform();
+                self.paint_transformed(t, p.paint());
             }
             Paint::Composite(p) => {
                 let Ok(backdrop) = p.backdrop_paint() else {
@@ -791,7 +706,7 @@ impl<'a> Painter<'a> {
         } else {
             Transform::scale(layout_x.recip(), layout_y.recip())
         };
-        let tfm = self.current_transform().then(&unstretch);
+        let tfm = self.transform.then(&unstretch);
         let [p0, p1, p2] = points.map(|[x, y]| tfm.transform_point(raqote::Point::new(x, y)));
         // Project p1 onto the normal of the constant-color line p0–p2 in
         // unstretched device space.
@@ -836,7 +751,7 @@ impl<'a> Painter<'a> {
         if stops.is_empty() {
             return;
         }
-        let Some(to_paint) = self.current_transform().inverse() else {
+        let Some(to_paint) = self.transform.inverse() else {
             return;
         };
         let (first, last) = gradient_domain(&stops, extend);
@@ -880,7 +795,7 @@ impl<'a> Painter<'a> {
                 return;
             }
         }
-        let Some(to_paint) = self.current_transform().inverse() else {
+        let Some(to_paint) = self.transform.inverse() else {
             return;
         };
         let mut mask = DrawTarget::new(self.width, self.height);
@@ -989,7 +904,7 @@ impl<'a> Painter<'a> {
         // Transform the raw outline (in font units, y-up) into the current
         // pixel-space coordinate system. raqote fills with the DrawTarget's
         // identity transform, so we bake our transform into the geometry.
-        Some(raw.transform(&self.current_transform()))
+        Some(raw.transform(&self.transform))
     }
 }
 
@@ -1070,42 +985,35 @@ fn color_line_stops(
     line: &ColorLine,
     palette: &ColrPalette,
 ) -> Vec<ColrStop> {
-    let mut stops: Vec<_> = line
-        .color_stops()
-        .iter()
-        .map(|stop| {
-            let rgba = apply_alpha(
-                palette_color(palette, stop.palette_index()),
-                stop.alpha().to_f32(),
-            );
-            ColrStop {
-                position: stop.stop_offset().to_f32(),
-                rgba,
-            }
-        })
-        .collect();
-    stops.sort_by(|left, right| left.position.total_cmp(&right.position));
-    stops
+    convert_color_stops(line.color_stops().iter().copied(), palette)
 }
 
 fn var_color_line_stops(
     line: &VarColorLine,
     palette: &ColrPalette,
 ) -> Vec<ColrStop> {
-    let mut stops: Vec<_> = line
-        .color_stops()
-        .iter()
-        .map(|stop| {
-            let rgba = apply_alpha(
+    let default_stops = line.color_stops().iter().map(|stop| ColorStop {
+        stop_offset: stop.stop_offset,
+        palette_index: stop.palette_index,
+        alpha: stop.alpha,
+    });
+    convert_color_stops(default_stops, palette)
+}
+
+fn convert_color_stops(
+    stops: impl Iterator<Item = ColorStop>,
+    palette: &ColrPalette,
+) -> Vec<ColrStop> {
+    let mut stops: Vec<_> = stops
+        .map(|stop| ColrStop {
+            position: stop.stop_offset().to_f32(),
+            rgba: apply_alpha(
                 palette_color(palette, stop.palette_index()),
                 stop.alpha().to_f32(),
-            );
-            ColrStop {
-                position: stop.stop_offset().to_f32(),
-                rgba,
-            }
+            ),
         })
         .collect();
+    // Equal positions form sharp transitions, so preserve their table order.
     stops.sort_by(|left, right| left.position.total_cmp(&right.position));
     stops
 }
@@ -1387,7 +1295,103 @@ fn rotation(radians: f32) -> Transform {
 
 #[cfg(test)]
 mod tests {
+    use read_fonts::FontData;
+    use read_fonts::FontRead;
+
     use super::*;
+
+    #[test]
+    fn nested_transforms_restore_the_parent_before_painting_siblings() {
+        let font = FontRef::new(include_bytes!("../resources/fonts/colr-clip-test.ttf")).unwrap();
+        let mut painter = Painter {
+            colr: font.colr().unwrap(),
+            palette: ColrPalette {
+                entries: vec![[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]],
+                foreground: [0; 4],
+            },
+            loca: font.loca(None).unwrap(),
+            glyf: font.glyf().unwrap(),
+            dt: DrawTarget::new(64, 32),
+            width: 64,
+            height: 32,
+            transform: Transform::scale(0.04, 0.04),
+            layout_scale: [1.0; 2],
+            current_path: None,
+            outer_paths: Vec::new(),
+            visited: HashSet::new(),
+            paint_depth: 0,
+            paints_left: 1024,
+        };
+        let layered = [
+            14, 0, 0, 8, 0x03, 0x20, 0, 0, // Translate by (800, 0).
+            32, 0, 0, 31, 3, 0, 0, 8, // Composite source over backdrop.
+            17, 0, 0, 12, 0x20, 0, 0x20, 0, 0xff, 0xff, 0xff, 0xff, // VarScale by 0.5.
+            10, 0, 0, 6, 0, 3, // Backdrop: outline of glyph 3.
+            2, 0, 0, 0x40, 0, // Opaque red.
+            10, 0, 0, 6, 0, 3, // Source: same outline, without the nested scale.
+            2, 0, 1, 0x40, 0, // Opaque blue.
+        ];
+        let untransformed = [
+            10, 0, 0, 6, 0, 3, // Same outline, without either transform.
+            2, 0, 2, 0x40, 0, // Opaque green.
+        ];
+        painter.paint(&Paint::read(FontData::new(&layered)).unwrap());
+        painter.paint(&Paint::read(FontData::new(&untransformed)).unwrap());
+
+        for (index, &pixel) in painter.dt.get_data().iter().enumerate() {
+            let (x, y) = (index % 64, index / 64);
+            let expected = if (38..60).contains(&x) && (8..30).contains(&y) {
+                0xff00_00ff
+            } else if (35..46).contains(&x) && (4..15).contains(&y) {
+                0xffff_0000
+            } else if (6..28).contains(&x) && (8..30).contains(&y) {
+                0xff00_ff00
+            } else {
+                0
+            };
+            assert_eq!(pixel, expected, "pixel at ({x}, {y})");
+        }
+    }
+
+    #[test]
+    fn fixed_and_variable_gradient_stops_preserve_equal_offset_order() {
+        let header = [0, 0, 3]; // Pad extend mode, three stops.
+        let records = [
+            [0x30, 0, 0xff, 0xff, 0x20, 0], // 0.75, foreground, half alpha.
+            [0x10, 0, 0, 0, 0x40, 0],       // 0.25, palette entry 0, full alpha.
+            [0x30, 0, 0, 1, 0x40, 0],       // 0.75, palette entry 1, full alpha.
+        ];
+        let mut fixed = header.to_vec();
+        let mut variable = header.to_vec();
+        for record in records {
+            fixed.extend(record);
+            variable.extend(record);
+            variable.extend([0xff; 4]); // No variation for this stop.
+        }
+        let fixed = ColorLine::read(FontData::new(&fixed)).unwrap();
+        let variable = VarColorLine::read(FontData::new(&variable)).unwrap();
+        let palette = ColrPalette {
+            entries: vec![[255, 0, 0, 255], [0, 0, 255, 255]],
+            foreground: [0, 255, 0, 200],
+        };
+        for stops in [
+            color_line_stops(&fixed, &palette),
+            var_color_line_stops(&variable, &palette),
+        ] {
+            let stops: Vec<_> = stops
+                .iter()
+                .map(|stop| (stop.position, stop.rgba))
+                .collect();
+            assert_eq!(
+                stops,
+                [
+                    (0.25, [255, 0, 0, 255]),
+                    (0.75, [0, 255, 0, 100]),
+                    (0.75, [0, 0, 255, 255]),
+                ]
+            );
+        }
+    }
 
     #[test]
     fn degenerate_repeating_sweeps_leave_the_paint_layer_transparent() {
@@ -1408,7 +1412,7 @@ mod tests {
                     dt: DrawTarget::new(2, 2),
                     width: 2,
                     height: 2,
-                    transforms: vec![Transform::identity()],
+                    transform: Transform::identity(),
                     layout_scale: [1.0; 2],
                     current_path: None,
                     outer_paths: Vec::new(),
@@ -1469,7 +1473,7 @@ mod tests {
                 dt: DrawTarget::new(width, height),
                 width,
                 height,
-                transforms: vec![Transform::scale(sx, sy)],
+                transform: Transform::scale(sx, sy),
                 layout_scale,
                 current_path: None,
                 outer_paths: Vec::new(),
