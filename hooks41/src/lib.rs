@@ -2100,13 +2100,15 @@ exit 0
     #[ignore = "requires pwsh on PATH and permission to run a test .ps1 file"]
     fn powershell_hook_security_error_warns_and_keeps_the_shell_open() {
         use std::io::Write;
-        use std::process::{Command, Stdio};
+        use std::process::Command;
+        use std::process::Stdio;
 
         let root = create_temp_dir().unwrap();
         let hook = install_powershell_hooks(&root, OsString::from("pwsh"), "test").unwrap();
         fs::write(
             root.join("term41.ps1"),
-            "throw [System.Management.Automation.PSSecurityException]::new('simulated hook ' + 'denial')",
+            "throw [System.Management.Automation.PSSecurityException]::new('simulated hook ' + \
+             'denial')",
         )
         .unwrap();
         let mut child = Command::new(hook.program)
