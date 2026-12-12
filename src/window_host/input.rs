@@ -954,6 +954,8 @@ mod tests {
 
     #[cfg(unix)]
     use clip41::ClipboardKind;
+    #[cfg(target_os = "linux")]
+    use pty_pipe41::test_support::read_output_until;
     use terminal41::test_support::TestTerm;
 
     #[cfg(unix)]
@@ -2566,32 +2568,20 @@ mod tests {
         host.input.active_tab = Some(id);
         let mut processor = terminal41::TerminalProcessor::new();
         let mut pump = |host: &mut WindowHost, expected: &[u8]| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut output = Vec::new();
-            let mut bytes = [0; 512];
-            loop {
-                reader.clear_pending();
-                let len = reader.read(&mut bytes);
-                if len != 0 {
-                    let effects = processor.process_bytes(&mut terminal.lock(), &bytes[..len]);
-                    apply_terminal_effects(host, id, effects);
-                    output.extend_from_slice(&bytes[..len]);
-                }
-                if output
+            let contains_prompt = |output: &[u8]| {
+                output
                     .windows(expected.len())
                     .any(|window| window == expected)
-                {
-                    return;
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                assert!(
-                    !remaining.is_zero() && !reader.output_ended(),
-                    "waiting for {expected:?}: {output:?}"
-                );
-                if len == 0 {
-                    std::thread::park_timeout(remaining);
-                }
-            }
+            };
+            let output = read_output_until(&mut reader, Duration::from_secs(5), |chunk, output| {
+                let effects = processor.process_bytes(&mut terminal.lock(), chunk);
+                apply_terminal_effects(host, id, effects);
+                contains_prompt(output)
+            });
+            assert!(
+                contains_prompt(&output),
+                "waiting for {expected:?}: {output:?}"
+            );
         };
         let press = |host: &mut WindowHost, key: Key, code| {
             handle_key_press(
@@ -2788,28 +2778,22 @@ mod tests {
             );
         };
         let read_argument = |reader: &mut pty_pipe41::PtyReader| {
-            let deadline = Instant::now() + std::time::Duration::from_secs(5);
-            let mut output = Vec::new();
-            let mut chunk = [0; 512];
-            loop {
-                reader.clear_pending();
-                let len = reader.read(&mut chunk);
-                output.extend_from_slice(&chunk[..len]);
+            let mut argument = None;
+            let output = read_output_until(reader, Duration::from_secs(5), |_, output| {
                 if let Some(start) = output.iter().position(|byte| *byte == b'\x1e')
                     && let Some(len) = output[start + 1..].iter().position(|byte| *byte == b'\x1f')
                 {
-                    return output[start + 1..][..len].to_vec();
+                    argument = Some(start + 1..start + 1 + len);
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                assert!(
-                    !remaining.is_zero() && !reader.output_ended(),
+                argument.is_some()
+            });
+            let range = argument.unwrap_or_else(|| {
+                panic!(
                     "Zsh did not report an argument: {:?}",
                     String::from_utf8_lossy(&output)
                 );
-                if len == 0 {
-                    std::thread::park_timeout(remaining);
-                }
-            }
+            });
+            output[range].to_vec()
         };
         for (sample, handoff) in [
             ("a", false),

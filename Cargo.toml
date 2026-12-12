@@ -138,6 +138,7 @@ winit.workspace                = true
 
 [dev-dependencies]
 criterion          = { version = "0.8.2", default-features = false, features = ["html_reports"] }
+pty-pipe41         = { workspace = true, features = ["test-support"] }
 rusqlite.workspace = true
 
 [build-dependencies]

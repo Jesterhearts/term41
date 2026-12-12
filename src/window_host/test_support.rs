@@ -1,6 +1,10 @@
 #[cfg(unix)]
 use commands41::CommandEditor;
 #[cfg(unix)]
+use pty_pipe41::PtyReader;
+#[cfg(unix)]
+use pty_pipe41::test_support::read_output_until;
+#[cfg(unix)]
 use terminal41::Terminal;
 #[cfg(unix)]
 use winit::keyboard::Key;
@@ -297,27 +301,11 @@ pub(super) fn capture_pty_input(
 
 #[cfg(unix)]
 pub(crate) fn read_pty_until(
-    reader: &mut pty_pipe41::PtyReader,
+    reader: &mut PtyReader,
     expected: &[u8],
     timeout: std::time::Duration,
 ) -> Vec<u8> {
-    let deadline = std::time::Instant::now() + timeout;
-    let mut output = Vec::new();
-    let mut buffer = [0; 512];
-    loop {
-        reader.clear_pending();
-        let len = reader.read(&mut buffer);
-        output.extend_from_slice(&buffer[..len]);
-        if output.ends_with(expected) && !expected.is_empty()
-            || reader.output_ended()
-            || deadline <= std::time::Instant::now()
-        {
-            return output;
-        }
-        if len == 0 {
-            std::thread::park_timeout(
-                deadline.saturating_duration_since(std::time::Instant::now()),
-            );
-        }
-    }
+    read_output_until(reader, timeout, |_, output| {
+        !expected.is_empty() && output.ends_with(expected)
+    })
 }

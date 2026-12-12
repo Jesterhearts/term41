@@ -27,6 +27,9 @@ use std::time::Instant;
 extern crate log;
 
 mod paste;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -1265,6 +1268,7 @@ mod tests {
     use std::time::Duration;
     use std::time::Instant;
 
+    use super::test_support::read_output_until;
     use super::writer::tests::SendBytes;
     use super::*;
 
@@ -1301,10 +1305,12 @@ mod tests {
         close: impl FnOnce() + Send + Sync + 'static,
         legacy: bool,
         started: Instant,
+        tail: &'static [u8],
     ) -> (PtyReader, mpsc::Sender<()>, thread::JoinHandle<()>) {
         struct DelayedRead {
             started: Option<mpsc::Sender<()>>,
             release: mpsc::Receiver<()>,
+            tail: &'static [u8],
         }
 
         impl Read for DelayedRead {
@@ -1317,8 +1323,8 @@ mod tests {
                 };
                 started.send(()).unwrap();
                 self.release.recv_timeout(TEST_TIMEOUT).unwrap();
-                buf[..4].copy_from_slice(b"tail");
-                Ok(4)
+                buf[..self.tail.len()].copy_from_slice(self.tail);
+                Ok(self.tail.len())
             }
         }
 
@@ -1327,6 +1333,7 @@ mod tests {
         let input = DelayedRead {
             started: Some(entered_read),
             release: release_rx,
+            tail,
         };
         let stop_pump = Arc::new(AtomicBool::new(false));
         let pending_read = Arc::new(AtomicBool::new(false));
@@ -1377,7 +1384,7 @@ mod tests {
         let (close, close_rx) = mpsc::channel();
         let started = Instant::now();
         let (mut reader, release, pump) =
-            console_drain_test_reader(move || close.send(()).unwrap(), true, started);
+            console_drain_test_reader(move || close.send(()).unwrap(), true, started, b"tail");
         let idle = started + EXIT_DRAIN_TIMEOUT;
         assert!(!reader.advance_exit_drain(started, started, true, idle));
         close_rx.try_recv().unwrap();
@@ -1395,11 +1402,24 @@ mod tests {
     }
 
     #[test]
+    fn completed_output_is_drained_across_multiple_reads() {
+        const TAIL: [u8; 1536] = [b'x'; 1536];
+        let (mut reader, release, pump) =
+            console_drain_test_reader(|| {}, false, Instant::now(), &TAIL);
+        release.send(()).unwrap();
+        pump.join().unwrap();
+        assert_eq!(reader.output_end(), Some(PtyOutputEnd::Eof));
+
+        let output = read_output_until(&mut reader, TEST_TIMEOUT, |_, _| false);
+        assert_eq!(output, TAIL);
+    }
+
+    #[test]
     fn legacy_close_grace_cannot_extend_the_hard_drain_limit() {
         let (close, close_rx) = mpsc::channel();
         let started = Instant::now();
         let (mut reader, release, pump) =
-            console_drain_test_reader(move || close.send(()).unwrap(), true, started);
+            console_drain_test_reader(move || close.send(()).unwrap(), true, started, b"tail");
         let hard_limit = started + EXIT_DRAIN_LIMIT;
         let idle = hard_limit - Duration::from_millis(20);
         let last_output = idle - EXIT_DRAIN_TIMEOUT;
@@ -1423,7 +1443,7 @@ mod tests {
         let (cancel, cancel_rx) = mpsc::channel();
         let started = Instant::now();
         let (mut reader, release, pump) =
-            console_drain_test_reader(move || cancel.send(()).unwrap(), false, started);
+            console_drain_test_reader(move || cancel.send(()).unwrap(), false, started, b"tail");
         let idle = started + EXIT_DRAIN_TIMEOUT;
         assert!(reader.advance_exit_drain(started, started, true, idle));
         cancel_rx.try_recv().unwrap();
@@ -2455,23 +2475,10 @@ mod tests {
             std::env::temp_dir().join(format!("term41-conpty-ready-{}", std::process::id()));
         let (_pty, _writer, mut reader) = spawn_conpty_descendant(&ready, false);
         std::fs::File::create_new(&ready).unwrap();
-        let deadline = Instant::now() + EXIT_DRAIN_TIMEOUT;
-        let mut output = Vec::new();
-        let mut buf = [0; 4096];
         let marker = b"descendant-output-after-parent-exit";
-        while Instant::now() < deadline {
-            reader.clear_pending();
-            let read = reader.read(&mut buf);
-            output.extend_from_slice(&buf[..read]);
-            if output.windows(marker.len()).any(|bytes| bytes == marker)
-                || (read == 0 && reader.output_ended())
-            {
-                break;
-            }
-            if read == 0 {
-                thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
-            }
-        }
+        let output = read_output_until(&mut reader, EXIT_DRAIN_TIMEOUT, |_, output| {
+            output.windows(marker.len()).any(|bytes| bytes == marker)
+        });
         std::fs::remove_file(ready).unwrap();
         assert!(output.windows(marker.len()).any(|bytes| bytes == marker));
     }
