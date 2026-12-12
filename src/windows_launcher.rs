@@ -219,6 +219,18 @@ mod windows {
         }
 
         #[test]
+        fn a_failed_software_restore_has_a_dialog_but_a_plain_nonzero_exit_does_not() {
+            let failed = ExitStatus::from_raw(1);
+            assert!(child_failure_message(failed, b"").is_none());
+            let message = child_failure_message(
+                failed,
+                b"term41: window failed: software: cannot restore a drawing surface\n",
+            )
+            .unwrap();
+            assert!(message.contains("software: cannot restore a drawing surface"));
+        }
+
+        #[test]
         fn capture_drains_live_child_output_and_stops_after_exit() {
             let mut command = Command::new(std::env::current_exe().unwrap());
             command
