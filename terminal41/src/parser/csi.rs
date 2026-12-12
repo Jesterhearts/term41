@@ -477,6 +477,40 @@ pub(crate) fn csi_parse<'a>(
     }
 }
 
+enum PageNavigation {
+    Select(u16),
+    Next(u16),
+    Previous(u16),
+}
+
+fn navigate_page<'a>(
+    screen: &'a mut Screen,
+    viewport: &Viewport,
+    navigation: PageNavigation,
+) -> Option<&'a mut screen::PageMemory> {
+    screen::ensure_page_memory(screen, viewport);
+    let page = screen.page_memory.as_mut()?;
+    let target = match navigation {
+        PageNavigation::Select(number) => u32::from(number.saturating_sub(1)),
+        PageNavigation::Next(count) => page.active_page.saturating_add(u32::from(count.max(1))),
+        PageNavigation::Previous(count) => page.active_page.saturating_sub(u32::from(count.max(1))),
+    };
+    page.active_page = target.min(page.page_count().saturating_sub(1));
+    Some(page)
+}
+
+fn navigate_page_and_home(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    navigation: PageNavigation,
+) {
+    if let Some(page) = navigate_page(screen, viewport, navigation) {
+        page.display_top = 0;
+    }
+    screen.cursor.row = 0;
+    screen.cursor.col = 0;
+}
+
 fn apply_main_csi(
     state: crate::control::ControlState<'_>,
     action: MainCsiAction<'_>,
@@ -859,24 +893,10 @@ fn apply_main_csi(
             sync_screen_erase_defaults(screen, dec_color);
         }
         MainCsiAction::NextPage { count } => {
-            let n = count.max(1) as u32;
-            screen::ensure_page_memory(screen, &viewport);
-            if let Some(page) = screen.page_memory.as_mut() {
-                page.active_page = (page.active_page + n).min(page.page_count().saturating_sub(1));
-                page.display_top = 0;
-            }
-            screen.cursor.row = 0;
-            screen.cursor.col = 0;
+            navigate_page_and_home(screen, &viewport, PageNavigation::Next(count));
         }
         MainCsiAction::PrevPage { count } => {
-            let n = count.max(1) as u32;
-            screen::ensure_page_memory(screen, &viewport);
-            if let Some(page) = screen.page_memory.as_mut() {
-                page.active_page = page.active_page.saturating_sub(n);
-                page.display_top = 0;
-            }
-            screen.cursor.row = 0;
-            screen.cursor.col = 0;
+            navigate_page_and_home(screen, &viewport, PageNavigation::Previous(count));
         }
         MainCsiAction::CursorForwardTabulation { count } => {
             let (_, cols) = super::cursor_tab_columns(screen, &viewport);
@@ -1342,26 +1362,13 @@ pub(crate) fn csi_apply(
             );
         }
         ParsedCsiAction::SelectPage { page } => {
-            screen::ensure_page_memory(screen, viewport);
-            if let Some(page_memory) = screen.page_memory.as_mut() {
-                page_memory.active_page = u32::from(page.saturating_sub(1))
-                    .min(page_memory.page_count().saturating_sub(1));
-            }
+            navigate_page(screen, viewport, PageNavigation::Select(page));
         }
         ParsedCsiAction::NextPage { count } => {
-            let n = count.max(1) as u32;
-            screen::ensure_page_memory(screen, viewport);
-            if let Some(page_memory) = screen.page_memory.as_mut() {
-                page_memory.active_page =
-                    (page_memory.active_page + n).min(page_memory.page_count().saturating_sub(1));
-            }
+            navigate_page(screen, viewport, PageNavigation::Next(count));
         }
         ParsedCsiAction::PrevPage { count } => {
-            let n = count.max(1) as u32;
-            screen::ensure_page_memory(screen, viewport);
-            if let Some(page_memory) = screen.page_memory.as_mut() {
-                page_memory.active_page = page_memory.active_page.saturating_sub(n);
-            }
+            navigate_page(screen, viewport, PageNavigation::Previous(count));
         }
         ParsedCsiAction::SetCharacterProtection { mode } => match mode {
             1 => screen.attrs.insert(CellAttrs::PROTECTED),
@@ -1477,3 +1484,38 @@ pub(crate) fn csi_apply(
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod page_tests {
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn page_navigation_bounds_and_position_policies() {
+        for (sequence, expected_page, home) in [
+            (b"\x1b[0U".as_slice(), 3, true),
+            (b"\x1b[65535V", 0, true),
+            (b"\x1b[65535 Q", 3, false),
+            (b"\x1b[0 R", 1, false),
+            (b"\x1b[0 P", 0, false),
+            (b"\x1b[65535 P", 3, false),
+        ] {
+            let mut term = TestTerm::new(10, 6, 100, 16, 8);
+            term.allow_host_resize();
+            term.process(b"\x1b[1 P\x1b[36t\x1b[3 P\x1b[6;4H\n");
+            let page = term.active.page_memory.as_ref().unwrap();
+            assert_eq!((page.active_page, page.display_top), (2, 1));
+            assert_eq!(term.cursor(), (5, 3));
+
+            term.process(sequence);
+
+            let page = term.active.page_memory.as_ref().unwrap();
+            assert_eq!(page.active_page, expected_page, "{sequence:?}");
+            assert_eq!(page.display_top, u32::from(!home), "{sequence:?}");
+            assert_eq!(
+                term.cursor(),
+                if home { (0, 0) } else { (5, 3) },
+                "{sequence:?}"
+            );
+        }
+    }
+}

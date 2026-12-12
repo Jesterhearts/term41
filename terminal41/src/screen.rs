@@ -1,3 +1,4 @@
+mod document;
 pub(crate) mod grid;
 pub(crate) mod hyperlink;
 pub(crate) mod palette_sync;
@@ -11,6 +12,11 @@ use font41::attrs::CellAttrs;
 use palette::Srgb;
 use smol_str::SmolStr;
 
+pub(super) use self::document::active_block_document_base;
+pub(super) use self::document::active_row_for_local_row;
+pub(super) use self::document::completed_document_blocks;
+pub(super) use self::document::document_row_for_local_row;
+pub(super) use self::document::local_row_for_document_row;
 use crate::ColorPalette;
 use crate::charset::CharsetState;
 use crate::charset::UserPreferredSupplementalSet;
@@ -159,6 +165,7 @@ pub struct Screen {
     /// Completed primary-screen command blocks. The writable active block is
     /// `grid`; alternate screens keep this empty and behave as a single block.
     pub(crate) scrollback_blocks: Vec<CommandBlock>,
+    /// Sum of retained block heights, including one separator per block.
     pub(crate) completed_block_rows: usize,
     pub(crate) archived_kitty_anchors:
         parking_lot::Mutex<Option<crate::lifecycle_ops::ArchivedKittyAnchors>>,
@@ -729,8 +736,8 @@ pub(super) fn cursor_viewport_row(
     let visible_rows = rendered_len.min(viewport.rows).max(1);
     let row_offset = viewport.rows.saturating_sub(visible_rows);
     let rendered_top = rendered_len.saturating_sub(visible_rows);
-    let rendered_cursor =
-        rendered_active_block_top(screen).saturating_add(active_row_index(screen, viewport) as u32);
+    let rendered_cursor = (screen.completed_block_rows as u32)
+        .saturating_add(active_row_index(screen, viewport) as u32);
     row_offset
         + rendered_cursor
             .saturating_sub(rendered_top)
@@ -750,15 +757,6 @@ pub(super) fn cursor_within_horizontal_margins(screen: &Screen) -> bool {
     col >= screen.left_margin
         && (col <= screen.right_margin
             || (col == screen.right_margin + 1 && screen.last_char.is_some()))
-}
-
-fn rendered_active_block_top(screen: &Screen) -> u32 {
-    screen
-        .scrollback_blocks
-        .iter()
-        .map(command_block_rendered_rows_len)
-        .map(|rows| rows as u32 + 1)
-        .sum()
 }
 
 pub(super) fn rendered_scrollback_len(
@@ -826,92 +824,6 @@ fn active_block_has_pty_backed_content(
             || None,
             0,
         ) > 0
-}
-
-/// Rendered-document row number of the first row of the active block.
-///
-/// Completed blocks occupy `rendered_row_base ..` in order, each followed by a
-/// separator row; `total_popped` then carries the active grid's own recycling
-/// so its rows keep their identity as it scrolls.
-pub(super) fn active_block_document_base(screen: &Screen) -> u64 {
-    screen.rendered_row_base
-        + completed_block_rendered_rows_len(screen)
-        + screen.grid.total_popped as u64
-}
-
-/// Retained command blocks and the document row where each starts.
-pub(super) fn completed_document_blocks(
-    screen: &Screen
-) -> impl Iterator<Item = (u64, &CommandBlock)> {
-    screen
-        .scrollback_blocks
-        .iter()
-        .scan(screen.rendered_row_base, |base, block| {
-            let start = *base;
-            *base += command_block_rendered_rows_len(block) as u64 + 1;
-            Some((start, block))
-        })
-}
-
-/// Translate a local row -- a zero-based index into the rows the screen still
-/// retains -- into the document row that names it.
-///
-/// The two spaces only coincide on a screen that has never evicted a block and
-/// whose active grid has never recycled a row. Anything that walks the visible
-/// document counts locally; anything that records a position (prompt refs,
-/// selections, search spans) records document rows.
-pub(super) fn document_row_for_local_row(
-    screen: &Screen,
-    viewport: &Viewport,
-    local_row: usize,
-) -> Option<u64> {
-    let mut remaining = local_row;
-    let mut document_row = screen.rendered_row_base;
-    for block in &screen.scrollback_blocks {
-        let block_rows = command_block_rendered_rows_len(block);
-        if remaining < block_rows {
-            return Some(document_row + remaining as u64);
-        }
-        remaining -= block_rows;
-        document_row += block_rows as u64;
-        if remaining == 0 {
-            return Some(document_row);
-        }
-        remaining -= 1;
-        document_row += 1;
-    }
-    (remaining < active_block_rendered_rows_len_for_viewport(screen, viewport))
-        .then(|| active_block_document_base(screen) + remaining as u64)
-}
-
-/// Inverse of [`document_row_for_local_row`]: `None` once the document row has
-/// been evicted or has not been written yet.
-pub(super) fn local_row_for_document_row(
-    screen: &Screen,
-    viewport: &Viewport,
-    document_row: u64,
-) -> Option<usize> {
-    let mut local_row = 0_usize;
-    let mut block_base = screen.rendered_row_base;
-    if document_row < block_base {
-        return None;
-    }
-    for block in &screen.scrollback_blocks {
-        let block_rows = command_block_rendered_rows_len(block) as u64;
-        if document_row < block_base + block_rows {
-            return Some(local_row + (document_row - block_base) as usize);
-        }
-        block_base += block_rows;
-        local_row += block_rows as usize;
-        if document_row == block_base {
-            return Some(local_row);
-        }
-        block_base += 1;
-        local_row += 1;
-    }
-    let local = document_row.checked_sub(active_block_document_base(screen))? as usize;
-    (local < active_block_rendered_rows_len_for_viewport(screen, viewport))
-        .then_some(local_row + local)
 }
 
 /// Rendered rows occupied by the retained completed blocks, separators

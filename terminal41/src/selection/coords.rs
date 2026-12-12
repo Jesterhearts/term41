@@ -60,26 +60,14 @@ pub fn active_screen_row_at_viewport_row(
 ) -> Option<u32> {
     let screen_row =
         rendered_screen_row_at_viewport_row(screen, viewport, on_alt_screen, viewport_row)?;
-    if on_alt_screen || screen.scrollback_blocks.is_empty() || screen::page_memory_active(screen) {
+    if on_alt_screen || screen.completed_block_rows == 0 || screen::page_memory_active(screen) {
         return Some(screen_row);
     }
 
-    let rendered_len = screen::rendered_rows_len_for_viewport(screen, viewport) as u32;
-    let max_top = rendered_len.saturating_sub(viewport.rows);
-    let top = max_top.saturating_sub(screen.offset);
-    let mut idx = top + screen_row;
-    for block in &screen.scrollback_blocks {
-        let block_rows = screen::command_block_rendered_rows_len(block) as u32;
-        if idx < block_rows {
-            return None;
-        }
-        idx -= block_rows;
-        if idx == 0 {
-            return None;
-        }
-        idx -= 1;
-    }
-    Some(idx)
+    let rendered_len = screen::rendered_rows_len_for_viewport(screen, viewport);
+    let max_top = rendered_len.saturating_sub(viewport.rows as usize);
+    let top = max_top.saturating_sub(screen.offset as usize);
+    screen::active_row_for_local_row(screen, top + screen_row as usize).map(|row| row as u32)
 }
 
 impl Terminal {
@@ -103,7 +91,7 @@ impl Terminal {
         let rendered_top = rendered_len
             .saturating_sub(viewport_rows)
             .saturating_sub(screen.offset as usize);
-        let grid_row = (rendered_top + rendered_row).checked_sub(screen.completed_block_rows)?;
+        let grid_row = screen::active_row_for_local_row(screen, rendered_top + rendered_row)?;
         let live_top = screen::screen_viewport(screen, viewport).top_index(screen.grid.rows.len());
         let live_row = grid_row.checked_sub(live_top)?;
         (grid_row < screen.grid.rows.len() && live_row < viewport_rows).then_some(live_row as u32)
