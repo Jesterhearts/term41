@@ -44,6 +44,52 @@ fn height_only_resize_keeps_the_view_in_completed_command_history() {
 }
 
 #[test]
+fn page_memory_activation_leaves_scrollback_and_shows_the_cursor() {
+    let mut term = TestTerm::new(16, 3, 100, 16, 8);
+    term.process(b"history\r\nlive\r\nsecond\r\nthird");
+    assert_eq!(term.scroll_viewport_up(1), 1);
+    let (mut publisher, mut output) = terminal_snapshot_buffer(&mut term);
+    output.update();
+    assert_eq!(output.read().viewport_offset, 1);
+    assert_eq!(output.read().cursor, None);
+    assert_eq!(output.read().rows[0].cells.concat().trim_end(), "history");
+
+    term.process(b"\x1b[V");
+    publish_terminal_snapshot(&mut term, &mut publisher);
+    output.update();
+    let snapshot = output.read();
+    assert_eq!(snapshot.viewport_offset, 0);
+    assert_eq!(snapshot.cursor, Some((0, 0)));
+    assert_eq!(snapshot.rows[0].cells.concat().trim_end(), "live");
+}
+
+#[test]
+fn cursor_information_restore_refreshes_find_on_the_displayed_page() {
+    let mut term = TestTerm::new(16, 4, 100, 16, 8);
+    term.process(b"hit page one\x1b[U\x1b[Hpage two hit hit");
+    term.update_search(SearchAction::Open);
+    term.update_search(SearchAction::Append("hit"));
+    let (mut publisher, mut output) = terminal_snapshot_buffer(&mut term);
+    output.update();
+    assert_eq!(output.read().search.as_ref().unwrap().match_count, 2);
+
+    for (page, line, count, first_match) in
+        [(1, "hit page one", 1, 0), (2, "page two hit hit", 2, 9)]
+    {
+        term.process(format!("\x1bP1$t1;1;{page};@;@;@;0;2;@;BB%5%5\x1b\\").as_bytes());
+        publish_terminal_snapshot(&mut term, &mut publisher);
+        output.update();
+        let snapshot = output.read();
+        assert_eq!(snapshot.rows[0].cells.concat().trim_end(), line);
+        assert_eq!(snapshot.search.as_ref().unwrap().match_count, count);
+        assert_eq!(
+            snapshot.rows[0].matched.iter().position(|&matched| matched),
+            Some(first_match)
+        );
+    }
+}
+
+#[test]
 fn selection_and_search_changes_publish_highlights_without_manual_invalidation() {
     let mut term = TestTerm::new(10, 3, 100, 16, 8);
     term.process(b"\x1b[?1049hhello");

@@ -288,6 +288,11 @@ fn apply_dcs_action(
             apply::define_udk(terminal, params, &payload);
         }
         ParsedDcsAction::RestoreCursorInformationReport { payload } => {
+            let page_before = terminal
+                .active
+                .page_memory
+                .as_ref()
+                .map(|page| page.active_page);
             report::restore_deccir(
                 &payload,
                 &mut terminal.active,
@@ -295,6 +300,15 @@ fn apply_dcs_action(
                 &mut terminal.modes,
                 &terminal.protocol.drcs,
             );
+            let page_after = terminal
+                .active
+                .page_memory
+                .as_ref()
+                .map(|page| page.active_page);
+            if page_before != page_after {
+                terminal.search.invalidate();
+                terminal.invalidate_snapshot_rows();
+            }
         }
         ParsedDcsAction::RestoreTabStopReport { payload } => {
             report::restore_dectabsr(&payload, &mut terminal.active);

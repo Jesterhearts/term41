@@ -1016,6 +1016,7 @@ pub(super) fn activate_page_memory(
         active_page: 0,
         display_top: 0,
     });
+    screen.offset = 0;
 }
 
 /// Drop page memory and return the grid to ordinary scrollback storage.
