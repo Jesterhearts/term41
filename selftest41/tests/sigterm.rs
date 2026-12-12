@@ -1,0 +1,163 @@
+#![cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "illumos",
+))]
+
+use std::fs::File;
+use std::io::Read;
+use std::io::Write;
+use std::process::Child;
+use std::process::Command;
+use std::process::ExitStatus;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+
+use rustix::event::PollFd;
+use rustix::event::PollFlags;
+use rustix::event::Timespec;
+use rustix::fs::OFlags;
+use rustix::io::FdFlags;
+use rustix::process::Pid;
+use rustix::process::Signal;
+use rustix::pty::OpenptFlags;
+use rustix::termios::LocalModes;
+use rustix::termios::Winsize;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+#[test]
+fn sigterm_restores_the_terminal_during_menu_and_demo_input() {
+    for (keys, ready, demo_reset) in [
+        (b"".as_slice(), b"Feature".as_slice(), None),
+        (b"jjjjjjjjjj\r", b"\x1b]52;c;?\x07", None),
+        (
+            b"jjjjjjjjjjjj\r",
+            b"\x1b[?1004h\x1b[?2004h",
+            Some(b"\x1b[?2004l\x1b[?1004l\x1b[?1004;2004r".as_slice()),
+        ),
+        (
+            b"jjjjjjjjjjjjjjjjjjjjjj\r",
+            b"\x1bHVT52 home",
+            Some(b"\x1b<".as_slice()),
+        ),
+    ] {
+        let master = rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        rustix::io::fcntl_setfd(&master, FdFlags::CLOEXEC).unwrap();
+        rustix::pty::grantpt(&master).unwrap();
+        rustix::pty::unlockpt(&master).unwrap();
+        let slave = File::from(
+            rustix::fs::open(
+                rustix::pty::ptsname(&master, Vec::new())
+                    .unwrap()
+                    .as_c_str(),
+                OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap(),
+        );
+        rustix::termios::tcsetwinsize(
+            &slave,
+            Winsize {
+                ws_row: 24,
+                ws_col: 80,
+                ws_xpixel: 640,
+                ws_ypixel: 384,
+            },
+        )
+        .unwrap();
+        let original = rustix::termios::tcgetattr(&slave).unwrap();
+        assert!(original.local_modes.contains(LocalModes::ICANON));
+        let mut child = TestChild(
+            Command::new(env!("CARGO_BIN_EXE_selftest41"))
+                .arg("--disposable-terminal")
+                .env("TERM", "xterm-256color")
+                .stdin(slave.try_clone().unwrap())
+                .stdout(slave.try_clone().unwrap())
+                .stderr(slave.try_clone().unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        let mut master = File::from(master);
+        let mut output = Vec::new();
+        wait_for_output(&mut master, &mut output, b"\x1b[c");
+        assert!(has_bytes(&output, b"\x1b[?1049h"));
+        master.write_all(b"\x1b[?63;4;7c").unwrap();
+        master.write_all(keys).unwrap();
+        wait_for_output(&mut master, &mut output, ready);
+        let raw = rustix::termios::tcgetattr(&slave).unwrap();
+        assert!(!raw.local_modes.contains(LocalModes::ICANON));
+
+        output.clear();
+        rustix::process::kill_process(Pid::from_child(&child.0), Signal::TERM).unwrap();
+        wait_for_output(&mut master, &mut output, b"\x1b[?1049l");
+        assert!(has_bytes(&output, b"\x1b[?25h"));
+        assert!(has_bytes(&output, b"\x1b[?1000l"));
+        if let Some(reset) = demo_reset {
+            assert!(has_bytes(&output, reset));
+        }
+        assert!(child.wait().success());
+        let restored = rustix::termios::tcgetattr(&slave).unwrap();
+        assert_eq!(restored.local_modes, original.local_modes);
+        assert_eq!(restored.input_modes, original.input_modes);
+        assert_eq!(restored.output_modes, original.output_modes);
+        assert_eq!(restored.control_modes, original.control_modes);
+    }
+}
+
+struct TestChild(Child);
+
+impl TestChild {
+    fn wait(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "selftest41 did not exit");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+impl Drop for TestChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn wait_for_output(
+    master: &mut File,
+    output: &mut Vec<u8>,
+    expected: &[u8],
+) {
+    let deadline = Instant::now() + TIMEOUT;
+    while !has_bytes(output, expected) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout = Timespec::try_from(remaining).unwrap();
+        let mut fds = [PollFd::new(master, PollFlags::IN)];
+        let ready =
+            rustix::io::retry_on_intr(|| rustix::event::poll(&mut fds, Some(&timeout))).unwrap();
+        assert!(
+            ready != 0 && !remaining.is_zero(),
+            "missing PTY output: {expected:?}"
+        );
+        let mut bytes = [0; 1024];
+        let count = master.read(&mut bytes).unwrap();
+        assert_ne!(count, 0);
+        output.extend_from_slice(&bytes[..count]);
+    }
+}
+
+fn has_bytes(
+    output: &[u8],
+    expected: &[u8],
+) -> bool {
+    output
+        .windows(expected.len())
+        .any(|bytes| bytes == expected)
+}

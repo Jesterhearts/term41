@@ -5,6 +5,7 @@ mod capabilities;
 mod demo;
 mod reply_bytes;
 mod terminal_io;
+mod termination;
 mod ui;
 
 use std::io;
@@ -25,6 +26,17 @@ fn main() -> io::Result<()> {
             ));
         }
     };
+    termination::install()?;
+    match run(disposable) {
+        Err(error) if error.kind() == io::ErrorKind::Interrupted && termination::requested() => {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn run(disposable: bool) -> io::Result<()> {
+    termination::check()?;
     let mut session = terminal_io::TerminalSession::enter()?;
     let capabilities = session.probe_capabilities()?;
     let demos = demo::catalog();

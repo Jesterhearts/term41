@@ -1,9 +1,9 @@
 use std::io;
 use std::io::Write;
-use std::thread::sleep;
 use std::time::Duration;
 
 use crate::capabilities::CapabilityReport;
+use crate::termination;
 
 pub struct Demo {
     pub title: &'static str,
@@ -289,8 +289,7 @@ fn blank(out: &mut impl Write) -> io::Result<()> {
 
 fn present_step(out: &mut impl Write) -> io::Result<()> {
     out.flush()?;
-    sleep(DEMO_STEP_PAUSE);
-    Ok(())
+    termination::pause(DEMO_STEP_PAUSE)
 }
 
 fn query_and_print(
@@ -1138,8 +1137,10 @@ fn run_vt52_demo(out: &mut impl Write) -> io::Result<()> {
     )?;
     write!(out, "\x1b[?2l")?;
     write!(out, "\x1bHVT52 home\x1bY#$cursor addr")?;
-    present_step(out)?;
-    write!(out, "\x1b<\r\n\x1b[64;2\"p\x1b G")?;
+    let pause = present_step(out);
+    out.write_all(b"\x1b<")?;
+    pause?;
+    write!(out, "\r\n\x1b[64;2\"p\x1b G")?;
     line(
         out,
         "Returned to ANSI level 4 with 8-bit C1 negotiation selected.",

@@ -13,7 +13,6 @@ use crossterm::event::Event;
 use crossterm::terminal;
 use rustix::event::PollFd;
 use rustix::event::PollFlags;
-use rustix::event::Timespec;
 use signal_hook::SigId;
 
 use super::DCS_REPLY_PREFIXES;
@@ -25,6 +24,8 @@ use super::incomplete_reply_recovery;
 use super::read_terminal_reply_from_fd;
 use super::string_reply_header;
 use crate::reply_bytes::Utf8Boundary;
+use crate::termination;
+use crate::termination::poll_until;
 
 const ESCAPE_DELAY: Duration = Duration::from_millis(25);
 const MAX_CSI_BYTES: usize = 1024;
@@ -80,6 +81,7 @@ impl Input {
         ];
         let mut bytes = [0; 256];
         loop {
+            termination::check()?;
             self.poll_deadline(deadline)?;
             if let Some(event) = self.decoder.next_event(
                 &mut self.unread,
@@ -398,20 +400,6 @@ pub(super) fn read_tty(
         return read(fd, bytes).map(Some);
     }
     Ok(None)
-}
-
-fn poll_until(
-    fds: &mut [PollFd<'_>],
-    deadline: Instant,
-) -> io::Result<bool> {
-    loop {
-        let timeout = Timespec::try_from(deadline.saturating_duration_since(Instant::now()))
-            .map_err(io::Error::other)?;
-        match rustix::event::poll(fds, Some(&timeout)) {
-            Err(rustix::io::Errno::INTR) => continue,
-            result => return Ok(result.map_err(io::Error::other)? != 0),
-        }
-    }
 }
 
 fn read(
