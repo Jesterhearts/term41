@@ -782,12 +782,8 @@ fn parse_bash_history(
                 record.push(b'\n');
                 record.extend_from_slice(bash_history_line(line));
             }
-            let eof_ends_record = raw.ends_with(b"\n")
-                && match format {
-                    BashHistoryFormat::Unframed => false,
-                    BashHistoryFormat::Lines => !multiline,
-                    BashHistoryFormat::Timestamped => true,
-                };
+            let eof_ends_record =
+                !multiline && first.ends_with(b"\n") && format != BashHistoryFormat::Unframed;
             if lines.peek().is_some() || eof_ends_record {
                 push(&record);
             }
@@ -1065,21 +1061,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bash_line_mode_respects_timestamps_and_omits_ambiguous_multiline_tails() {
+    fn bash_history_preserves_framed_records_but_omits_ambiguous_multiline_tails() {
         let stamped = b"plain\n#1710000000\nfirst\nsecond\n#1710000001\nthird\n";
-        assert_eq!(
-            parse_bash_history(stamped, b'#', BashHistoryFormat::Lines),
-            ["plain", "first\nsecond", "third"]
-        );
         let mixed = [stamped.as_slice(), b"plain tail one\nplain tail two\n"].concat();
-        assert_eq!(
-            parse_bash_history(&mixed, b'#', BashHistoryFormat::Lines),
-            ["plain", "first\nsecond"]
-        );
-        assert_eq!(
-            parse_bash_history(&mixed, b'#', BashHistoryFormat::Timestamped),
-            ["first\nsecond", "third\nplain tail one\nplain tail two"]
-        );
+        for (format, single_line_tail, multiline_tail) in [
+            (
+                BashHistoryFormat::Lines,
+                &["plain", "first\nsecond", "third"][..],
+                &["plain", "first\nsecond"][..],
+            ),
+            (
+                BashHistoryFormat::Timestamped,
+                &["first\nsecond", "third"][..],
+                &["first\nsecond"][..],
+            ),
+            (
+                BashHistoryFormat::Unframed,
+                &["first\nsecond"][..],
+                &["first\nsecond"][..],
+            ),
+        ] {
+            assert_eq!(parse_bash_history(stamped, b'#', format), single_line_tail);
+            assert_eq!(parse_bash_history(&mixed, b'#', format), multiline_tail);
+        }
+    }
+
+    #[test]
+    fn bash_line_mode_imports_unstamped_lines() {
         assert_eq!(
             parse_bash_history(b"plain one\nplain two\n", b'#', BashHistoryFormat::Lines),
             ["plain one", "plain two"]
@@ -1111,15 +1119,12 @@ mod tests {
             BashHistoryFormat::Unframed,
         ] {
             assert!(parse_bash_history(b"#1710000000\nprintf 'one\ntw", b'#', format).is_empty());
+            assert!(parse_bash_history(b"#1710000000\necho partial", b'#', format).is_empty());
+            assert!(
+                parse_bash_history(b"#1710000000\nprintf 'one\ntwo'\n#1710000001", b'#', format)
+                    .is_empty()
+            );
         }
-        assert!(
-            parse_bash_history(
-                b"#1710000000\nprintf 'one\ntwo'\n#1710000001",
-                b'#',
-                BashHistoryFormat::Unframed,
-            )
-            .is_empty()
-        );
         assert_eq!(
             parse_bash_history(b"echo complete\necho par", b'#', BashHistoryFormat::Lines),
             ["echo complete"]
@@ -1160,24 +1165,26 @@ mod tests {
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
-            let commands = load_history_file(
-                &path,
-                ShellHistorySource::Bash,
-                &ShellHistoryOptions {
-                    bash_history_format: BashHistoryFormat::Unframed,
-                    bash_timestamp_marker: marker,
-                    ..Default::default()
-                },
-            );
+            for format in [BashHistoryFormat::Unframed, BashHistoryFormat::Timestamped] {
+                let commands = load_history_file(
+                    &path,
+                    ShellHistorySource::Bash,
+                    &ShellHistoryOptions {
+                        bash_history_format: format,
+                        bash_timestamp_marker: marker,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    commands
+                        .into_iter()
+                        .map(|entry| entry.command)
+                        .collect::<Vec<_>>(),
+                    ["printf \"%s\\n\" \"first\nsecond\""]
+                );
+            }
             fs::remove_file(&path).unwrap();
-            assert_eq!(
-                commands
-                    .unwrap()
-                    .into_iter()
-                    .map(|entry| entry.command)
-                    .collect::<Vec<_>>(),
-                ["printf \"%s\\n\" \"first\nsecond\""]
-            );
         }
     }
 
@@ -1474,7 +1481,8 @@ mod tests {
         let mut raw = b"\xC31700000000\r\n".to_vec();
         raw.extend(std::iter::repeat_n(b'x', MAX_HISTORY_BYTES as usize));
         raw.extend_from_slice(
-            b"\r\nfragment\r\n\xC31700000001\r\nfirst\r\n#1700000002\r\nlast\r\n",
+            b"\r\nfragment\r\n\xC31700000001\r\nfirst\r\n#1700000002\r\nlast\r\n\
+              \xC31700000003\r\n#1700000004\r\ndefault tail\r\n",
         );
         fs::write(&path, raw).unwrap();
         let commands = |options: &ShellHistoryOptions| {
@@ -1500,20 +1508,23 @@ mod tests {
             ..default.clone()
         };
         for _ in 0..2 {
-            assert_eq!(commands(&default), ["last"]);
+            assert_eq!(commands(&default), ["default tail"]);
             assert_eq!(commands(&custom), ["first\n#1700000002\nlast"]);
         }
         custom.bash_history_format = BashHistoryFormat::Unframed;
-        assert!(commands(&custom).is_empty());
+        assert_eq!(commands(&custom), ["first\n#1700000002\nlast"]);
 
         fs::write(
             &path,
-            b"plain\r\n;1700000000\r\nfirst\r\n;not a timestamp\r\nlast\r\n",
+            b"plain\r\n;1700000000\r\nfirst\r\n;not a timestamp\r\nlast\r\n;1700000001\r\nfinal\r\n",
         )
         .unwrap();
         custom.bash_timestamp_marker = b';';
         custom.bash_history_format = BashHistoryFormat::Timestamped;
-        assert_eq!(commands(&custom), ["first\n;not a timestamp\nlast"]);
+        assert_eq!(
+            commands(&custom),
+            ["first\n;not a timestamp\nlast", "final"]
+        );
         fs::remove_file(path).unwrap();
     }
 
