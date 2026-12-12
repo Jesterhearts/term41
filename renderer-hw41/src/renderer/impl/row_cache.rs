@@ -1,43 +1,312 @@
+use std::sync::Arc;
+use std::time::Instant;
+
 use config41::CursorShape;
+use font41::FontSystem;
 use font41::attrs::CellAttrs;
+use renderer41::TabId;
+use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
+use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
+use renderer41::frame_state::blink_phase_off;
+use renderer41::frame_state::cursor_blink_phase;
+use renderer41::frame_state::next_text_blink_deadline;
+use renderer41::frame_state::terminal_cursor;
+use renderer41::paint::cell_background_spans;
+use renderer41::paint::row_blink_attrs;
+use renderer41::row_cache::RowChanges;
+use renderer41::text::raster_glyph_x;
+use renderer41::text::raster_terminal_glyph_y;
+use renderer41::text::terminal_ink_rows;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
 use super::CursorRenderState;
+use super::FrameLayout;
+use super::RenderGeometry;
+use super::Renderer;
+use super::RowGeometry;
+use super::append_gutter_marker;
+use super::collect_row_glyphs;
+use super::drcs_geometry_class;
+use super::geometry::LayerRect;
+use super::geometry::append_cached_row_geometry;
+use super::gutter_fill_bg_for_col0;
+use super::pack_color;
+use super::push_fg_quad;
+use super::push_rect;
+use super::resolve_painted_cell;
+use super::row_hidden_by_sticky_prompt;
+use super::snapshot_row_y;
+use super::visible_row_cols;
+
+pub(super) fn apply_terminal_snapshot_rows(
+    renderer: &mut Renderer,
+    tab_id: TabId,
+    snap: &TermSnapshot,
+    block_y_offset_rows: u32,
+) {
+    let layout_changed = renderer.terminal_block_y_offset_rows != block_y_offset_rows;
+    renderer.terminal_block_y_offset_rows = block_y_offset_rows;
+    let changes = renderer.terminal_rows.update(tab_id, snap);
+    let reset = matches!(changes, RowChanges::Reset);
+    if let RowChanges::Updated(indices) = changes {
+        for &index in indices {
+            if index < renderer.row_geometry_cache.len() {
+                invalidate_row_cache_with_neighbors(&mut renderer.row_geometry_cache, index);
+            }
+        }
+    }
+    if reset
+        || layout_changed
+        || renderer.row_geometry_cache.len() != renderer.terminal_rows.rows().len()
+    {
+        invalidate_terminal_layer(renderer);
+        renderer
+            .row_geometry_cache
+            .resize_with(renderer.terminal_rows.rows().len(), || None);
+    }
+}
+
+pub(super) fn apply_terminal_snapshot_status_row(
+    renderer: &mut Renderer,
+    snap: &TermSnapshot,
+) {
+    if let Some(index) = renderer.terminal_rows.update_status_row(snap) {
+        renderer
+            .row_geometry_cache
+            .resize_with(renderer.terminal_rows.rows().len(), || None);
+        invalidate_row_cache_with_neighbors(&mut renderer.row_geometry_cache, index);
+    }
+}
+
+pub(super) fn invalidate_terminal_layer(renderer: &mut Renderer) {
+    renderer.row_geometry_cache.clear();
+    renderer.terminal_layer.needs_full_repaint = true;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_terminal_rows(
+    renderer: &mut Renderer,
+    font_system: &mut FontSystem,
+    snap: &TermSnapshot,
+    rows: &[Arc<RowSnapshot>],
+    layout: &FrameLayout,
+    command_editor: Option<&commands41::CommandLineView>,
+    suspend_terminal_area: bool,
+    frame_time: Instant,
+    geometry: &mut RenderGeometry,
+) {
+    let elapsed = frame_time.duration_since(renderer.app_started);
+    let (cursor_off, cursor_deadline) = cursor_blink_phase(frame_time, elapsed);
+    renderer.cursor_blink_deadline = cursor_deadline;
+    let cursor = terminal_cursor(snap, command_editor, cursor_off).map(|cursor| {
+        (
+            cursor.shape,
+            renderer41::paint::text_cursor(snap, cursor.row, cursor.col),
+        )
+    });
+    let blink_off = blink_phase_off(elapsed, TEXT_BLINK_HALF_PERIOD);
+    let rapid_blink_off = blink_phase_off(elapsed, RAPID_TEXT_BLINK_HALF_PERIOD);
+    let mut visible_blink_attrs = CellAttrs::empty();
+    let font_generation = font_system.font_generation();
+    if renderer.terminal_layer.needs_full_repaint {
+        renderer.terminal_layer.cell_background_rects.clear();
+    }
+    renderer
+        .terminal_layer
+        .cell_background_rects
+        .resize_with(rows.len(), Vec::new);
+
+    for snap_row in rows {
+        if row_suspended_by_terminal_area(snap_row, snap, suspend_terminal_area) {
+            continue;
+        }
+        let row = snap_row.screen_row;
+        if snap.status_line_row != Some(row)
+            && row.saturating_add(renderer.terminal_block_y_offset_rows) >= snap.viewport_rows
+            && !snap_row.sticky_prompt
+        {
+            // Padding for sparse snapshots must never share status-row damage.
+            continue;
+        }
+        let cursor_state = match &cursor {
+            Some((shape, cursor))
+                if cursor.rows.contains(&(row as i32))
+                    && (*shape != CursorShape::Underline || row as i32 == cursor.rows.end - 1) =>
+            {
+                CursorRenderState::Visible {
+                    row,
+                    col: cursor.col,
+                    shape: *shape,
+                }
+            }
+            _ => CursorRenderState::Hidden,
+        };
+        if row_hidden_by_sticky_prompt(snap_row, snap, layout) {
+            renderer.terminal_layer.cell_background_rects[row as usize].clear();
+            push_terminal_dirty_rect(
+                geometry,
+                snap,
+                row,
+                layout,
+                renderer.surface_config.width,
+                renderer.surface_config.height,
+            );
+            if let Some(cache) = renderer.row_geometry_cache.get_mut(row as usize) {
+                *cache = None;
+            }
+            continue;
+        }
+        let blink_attrs = row_blink_attrs(snap, snap_row);
+        visible_blink_attrs |= blink_attrs;
+        let blink_key = row_blink_key(blink_attrs, blink_off, rapid_blink_off);
+        let cache_key = row_render_key(
+            renderer,
+            snap,
+            snap_row,
+            row,
+            cursor_state,
+            blink_key,
+            font_generation,
+            layout,
+        );
+        if let Some(cached) = renderer
+            .row_geometry_cache
+            .get(row as usize)
+            .and_then(Option::as_ref)
+            && cached.key == cache_key
+        {
+            continue;
+        }
+
+        push_terminal_dirty_rect(
+            geometry,
+            snap,
+            row,
+            layout,
+            renderer.surface_config.width,
+            renderer.surface_config.height,
+        );
+        let mut row_geometry = RowGeometry::default();
+        let cell_background_rect = append_row_geometry(
+            renderer,
+            font_system,
+            snap,
+            snap_row,
+            row,
+            cursor_state,
+            blink_off,
+            rapid_blink_off,
+            layout,
+            &mut row_geometry,
+        );
+        renderer.terminal_layer.cell_background_rects[row as usize] = cell_background_rect;
+        append_cached_row_geometry(geometry, &row_geometry);
+        if row as usize >= renderer.row_geometry_cache.len() {
+            renderer
+                .row_geometry_cache
+                .resize_with(row as usize + 1, || None);
+        }
+        renderer.row_geometry_cache[row as usize] =
+            (!row_geometry.incomplete_glyphs).then_some(CachedRowKey { key: cache_key });
+    }
+    renderer.text_blink_deadline =
+        next_text_blink_deadline(frame_time, elapsed, visible_blink_attrs);
+}
+
+pub(super) fn push_terminal_dirty_rect(
+    geometry: &mut RenderGeometry,
+    snap: &TermSnapshot,
+    row: u32,
+    layout: &FrameLayout,
+    surface_width: u32,
+    surface_height: u32,
+) {
+    let y = snapshot_row_y(row, snap, layout);
+    let top = y.max(0.0);
+    let bottom = (y + layout.cell_h).min(surface_height as f32);
+    let h = (bottom - top).max(0.0);
+    if h <= 0.0 {
+        return;
+    }
+    geometry.terminal_dirty_rects.push(LayerRect {
+        x: 0.0,
+        y: top,
+        w: surface_width as f32,
+        h,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row_render_key(
+    renderer: &Renderer,
+    snap: &TermSnapshot,
+    snap_row: &RowSnapshot,
+    row: u32,
+    cursor_state: CursorRenderState,
+    blink: RowBlinkKey,
+    font_generation: u64,
+    layout: &FrameLayout,
+) -> RowRenderKey {
+    RowRenderKey {
+        layout: RowLayoutKey {
+            cell_w: layout.cell_w.to_bits(),
+            cell_h: layout.cell_h.to_bits(),
+            baseline_bits: layout.baseline.to_bits(),
+            gutter_px: layout.gutter_px.to_bits(),
+            tab_bar_h: layout.tab_bar_h.to_bits(),
+            block_y_offset: layout.block_y_offset.to_bits(),
+        },
+        cursor: row_cursor_key(cursor_state, row),
+        blink,
+        gutter_marker: RowGutterMarkerKey {
+            prompt_start: snap_row.prompt_start,
+            exit_status: snap_row.exit_status,
+            block_separator: snap_row.block_separator,
+        },
+        background_present: renderer.has_wallpaper() || renderer.under_text_images_visible,
+        screen_reverse: snap.screen_reverse,
+        bg_alpha: renderer.bg_alpha,
+        viewport_cols: snap.viewport_cols,
+        total_rows: snap.total_rows,
+        drcs_generation: snap.drcs_generation,
+        font_generation,
+    }
+}
 
 /// Reuse tracks baked pixels in the terminal layer, not atlas-backed geometry.
 /// A cache hit holds no atlas references and does not need frame pins.
 pub(super) struct CachedRowKey {
-    pub(super) key: RowRenderKey,
+    key: RowRenderKey,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RowRenderKey {
-    pub(super) layout: RowLayoutKey,
-    pub(super) cursor: RowCursorKey,
-    pub(super) blink: RowBlinkKey,
-    pub(super) gutter_marker: RowGutterMarkerKey,
-    pub(super) background_present: bool,
-    pub(super) screen_reverse: bool,
-    pub(super) bg_alpha: u8,
-    pub(super) viewport_cols: u32,
-    pub(super) total_rows: u32,
-    pub(super) drcs_generation: u64,
-    pub(super) font_generation: u64,
+struct RowRenderKey {
+    layout: RowLayoutKey,
+    cursor: RowCursorKey,
+    blink: RowBlinkKey,
+    gutter_marker: RowGutterMarkerKey,
+    background_present: bool,
+    screen_reverse: bool,
+    bg_alpha: u8,
+    viewport_cols: u32,
+    total_rows: u32,
+    drcs_generation: u64,
+    font_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RowLayoutKey {
-    pub(super) cell_w: u32,
-    pub(super) cell_h: u32,
-    pub(super) baseline_bits: u32,
-    pub(super) gutter_px: u32,
-    pub(super) tab_bar_h: u32,
-    pub(super) block_y_offset: u32,
+struct RowLayoutKey {
+    cell_w: u32,
+    cell_h: u32,
+    baseline_bits: u32,
+    gutter_px: u32,
+    tab_bar_h: u32,
+    block_y_offset: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RowCursorKey {
+enum RowCursorKey {
     None,
     Block { col: u32 },
     Underline { col: u32 },
@@ -45,19 +314,19 @@ pub(super) enum RowCursorKey {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct RowBlinkKey {
+struct RowBlinkKey {
     blink_off: bool,
     rapid_blink_off: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct RowGutterMarkerKey {
-    pub(super) prompt_start: bool,
-    pub(super) exit_status: Option<i32>,
-    pub(super) block_separator: bool,
+struct RowGutterMarkerKey {
+    prompt_start: bool,
+    exit_status: Option<i32>,
+    block_separator: bool,
 }
 
-pub(super) fn invalidate_row_cache_with_neighbors(
+fn invalidate_row_cache_with_neighbors(
     row_geometry_cache: &mut [Option<CachedRowKey>],
     row: usize,
 ) {
@@ -71,7 +340,7 @@ pub(super) fn invalidate_row_cache_with_neighbors(
     }
 }
 
-pub(super) fn row_cursor_key(
+fn row_cursor_key(
     cursor_state: CursorRenderState,
     row: u32,
 ) -> RowCursorKey {
@@ -94,7 +363,7 @@ pub(super) fn row_suspended_by_terminal_area(
     suspend_terminal_area && snap.status_line_row != Some(snap_row.screen_row)
 }
 
-pub(super) fn row_blink_key(
+fn row_blink_key(
     blink_attrs: CellAttrs,
     blink_off: bool,
     rapid_blink_off: bool,
@@ -102,5 +371,299 @@ pub(super) fn row_blink_key(
     RowBlinkKey {
         blink_off: blink_off && blink_attrs.contains(CellAttrs::BLINK),
         rapid_blink_off: rapid_blink_off && blink_attrs.contains(CellAttrs::RAPID_BLINK),
+    }
+}
+
+fn append_row_geometry(
+    renderer: &mut Renderer,
+    font_system: &mut FontSystem,
+    snap: &TermSnapshot,
+    snap_row: &RowSnapshot,
+    row: u32,
+    cursor_state: CursorRenderState,
+    blink_off: bool,
+    rapid_blink_off: bool,
+    layout: &FrameLayout,
+    geometry: &mut RowGeometry,
+) -> Vec<LayerRect> {
+    let y = snapshot_row_y(row, snap, layout);
+    if snap_row.block_separator {
+        append_block_separator_row(snap, y, layout, renderer.has_wallpaper(), geometry);
+        return Vec::new();
+    }
+    let effective_cell_w =
+        layout.cell_w * f32::from(snap_row.line_attr.text_layout().0.columns_per_cell());
+    let show_behind_cells = renderer.has_wallpaper() || renderer.under_text_images_visible;
+    let visible_cols = visible_row_cols(snap, snap_row);
+    let mut cutouts: Vec<LayerRect> = Vec::new();
+
+    for col in 0..visible_cols {
+        let x = col as f32 * effective_cell_w + layout.gutter_px;
+        let block_cursor = cursor_state.block_cursor();
+        let painted =
+            resolve_painted_cell(snap, snap_row, row, col, block_cursor, show_behind_cells);
+        let mut left = x;
+        if col == 0
+            && layout.gutter_px > 0.0
+            && let Some(gutter_bg) =
+                gutter_fill_bg_for_col0(snap, snap_row, row, block_cursor, show_behind_cells)
+        {
+            left = 0.0;
+            push_rect(
+                0.0,
+                y,
+                layout.gutter_px,
+                layout.cell_h,
+                pack_color(&gutter_bg, renderer.bg_alpha),
+                &mut geometry.bg.vertices,
+                &mut geometry.bg.indices,
+            );
+        }
+        for span in cell_background_spans(
+            snap,
+            snap_row,
+            row,
+            col,
+            &painted,
+            show_behind_cells,
+            (x, effective_cell_w, renderer.surface_config.width as f32),
+        ) {
+            if let Some(cutout) = cell_background_cutout(left, span.right, y, layout.cell_h) {
+                if let Some(previous) = cutouts.last_mut()
+                    && previous.x + previous.w >= left
+                {
+                    previous.w = span.right - previous.x;
+                } else {
+                    cutouts.push(cutout);
+                }
+            }
+            left = span.right;
+            let alpha = if span.is_block_cursor {
+                255
+            } else {
+                renderer.bg_alpha
+            };
+            push_rect(
+                span.left,
+                y,
+                span.right - span.left,
+                layout.cell_h,
+                pack_color(&span.color, alpha),
+                &mut geometry.bg.vertices,
+                &mut geometry.bg.indices,
+            );
+        }
+
+        renderer41::decorations::cell_decoration_spans(
+            snap,
+            snap_row,
+            col as usize,
+            (x, y, effective_cell_w, layout.cell_h),
+            painted.fg,
+            |(x, y, w, h), color| {
+                push_rect(
+                    x,
+                    y,
+                    w,
+                    h,
+                    pack_color(&color, 255),
+                    &mut geometry.decorations.vertices,
+                    &mut geometry.decorations.indices,
+                )
+            },
+        );
+    }
+
+    append_gutter_marker(snap_row, layout.gutter_px, layout.cell_h, y, geometry);
+
+    append_bar_cursor(snap, snap_row, cursor_state, layout, &mut geometry.cursor);
+
+    append_row_glyphs(
+        renderer,
+        font_system,
+        snap,
+        snap_row,
+        row,
+        y,
+        effective_cell_w,
+        visible_cols,
+        cursor_state,
+        blink_off,
+        rapid_blink_off,
+        layout,
+        geometry,
+    );
+    cutouts
+}
+
+pub(super) fn append_block_separator_row(
+    snap: &TermSnapshot,
+    y: f32,
+    layout: &FrameLayout,
+    has_background_image: bool,
+    geometry: &mut RowGeometry,
+) {
+    let (x, y, width, thickness) = renderer41::decorations::block_separator_span(snap, y, layout);
+    let foreground = renderer41::paint::block_separator_foreground(snap, has_background_image);
+    push_rect(
+        x,
+        y,
+        width,
+        thickness,
+        pack_color(&foreground, 72),
+        &mut geometry.decorations.vertices,
+        &mut geometry.decorations.indices,
+    );
+}
+
+pub(super) fn cell_background_cutout(
+    left: f32,
+    right: f32,
+    y: f32,
+    height: f32,
+) -> Option<LayerRect> {
+    if left >= right {
+        return None;
+    }
+    Some(LayerRect {
+        x: left,
+        y,
+        w: right - left,
+        h: height,
+    })
+}
+
+pub(super) fn append_bar_cursor(
+    snap: &TermSnapshot,
+    row: &RowSnapshot,
+    cursor: CursorRenderState,
+    layout: &FrameLayout,
+    geometry: &mut super::geometry::BgGeometry,
+) {
+    if let CursorRenderState::Visible { col, shape, .. } = cursor
+        && let Some(([x, y, w, h], color)) =
+            renderer41::paint::bar_cursor_rect(snap, row, col, shape, layout)
+    {
+        push_rect(
+            x,
+            y,
+            w,
+            h,
+            pack_color(&color, 255),
+            &mut geometry.vertices,
+            &mut geometry.indices,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_row_glyphs(
+    renderer: &mut Renderer,
+    font_system: &mut FontSystem,
+    snap: &TermSnapshot,
+    snap_row: &RowSnapshot,
+    row: u32,
+    y: f32,
+    effective_cell_w: f32,
+    visible_cols: u32,
+    cursor_state: CursorRenderState,
+    blink_off: bool,
+    rapid_blink_off: bool,
+    layout: &FrameLayout,
+    geometry: &mut RowGeometry,
+) {
+    let block_cursor = match cursor_state {
+        CursorRenderState::Visible {
+            row,
+            col,
+            shape: CursorShape::Block,
+        } => Some((row, col)),
+        _ => None,
+    };
+    let glyphs = collect_row_glyphs(
+        font_system,
+        snap,
+        snap_row,
+        row,
+        visible_cols,
+        block_cursor,
+        blink_off,
+        rapid_blink_off,
+    );
+    let drcs = drcs_geometry_class(snap).map(|geometry| font41::DrcsContext {
+        geometry,
+        glyphs: &snap.drcs_glyphs,
+    });
+    for glyph in glyphs {
+        let request = glyph.raster_request(drcs);
+        let raster_scale = request.raster_scale;
+        let slot = match renderer.glyph_atlas.ensure_cached(
+            &renderer.device,
+            &renderer.queue,
+            font_system,
+            request,
+        ) {
+            Some(e) => e,
+            None => {
+                geometry.incomplete_glyphs = true;
+                continue;
+            }
+        };
+        if slot.is_empty() {
+            continue;
+        }
+
+        let sx = slot.x();
+        let sy = slot.y();
+        let sw = slot.width();
+        let sh = slot.height();
+        let Some((glyph_x, atlas_x)) = raster_glyph_x(
+            glyph.col as f32 * effective_cell_w + layout.gutter_px,
+            layout.cell_w,
+            glyph.layout,
+            slot.bearing_x as f32 / raster_scale[0] + glyph.x_offset,
+            sx as f32..(sx + sw) as f32,
+            raster_scale[0],
+        ) else {
+            continue;
+        };
+
+        let glyph_offset =
+            layout.baseline - slot.bearing_y as f32 / raster_scale[1] - glyph.y_offset;
+        let Some((glyph_y, atlas_y)) = raster_terminal_glyph_y(
+            glyph.fills_cell,
+            y,
+            layout.cell_h,
+            glyph.layout,
+            glyph_offset,
+            sy as f32..(sy + sh) as f32,
+            terminal_ink_rows(
+                slot.ink_rows,
+                slot.is_color,
+                layout.cell_h,
+                font_system.cell_height,
+            ),
+            raster_scale[1],
+        ) else {
+            continue;
+        };
+
+        let baseline_y = glyph.layout.baseline_y(y, layout.cell_h, layout.baseline);
+        let shear = renderer41::text::italic_shear(glyph.synth_italic, glyph.layout);
+        let shear_at = |vy: f32| -> f32 { shear * (baseline_y - vy) };
+        let fg_color = pack_color(&glyph.fg, 255);
+        push_fg_quad(
+            &mut geometry.fg,
+            slot.page_index,
+            [
+                [glyph_x.start + shear_at(glyph_y.start), glyph_y.start],
+                [glyph_x.end + shear_at(glyph_y.start), glyph_y.start],
+                [glyph_x.start + shear_at(glyph_y.end), glyph_y.end],
+                [glyph_x.end + shear_at(glyph_y.end), glyph_y.end],
+            ],
+            [atlas_x.start, atlas_y.start, atlas_x.end, atlas_y.end],
+            fg_color,
+            slot.is_color,
+        );
     }
 }

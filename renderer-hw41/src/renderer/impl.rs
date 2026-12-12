@@ -76,10 +76,8 @@ use cursor::CursorRenderState;
 use geometry::FgGeometry;
 use geometry::RenderGeometry;
 use geometry::RowGeometry;
-use geometry::append_cached_row_geometry;
 use geometry::dirty_rect_clear_geometry;
 use geometry::push_fg_quad;
-use geometry::push_terminal_dirty_rect;
 use gutter::append_gutter_marker;
 #[cfg(test)]
 use gutter::gutter_marker_color;
@@ -98,13 +96,6 @@ use pipelines::LayerPipeline;
 use pipelines::build_pipeline_for_format;
 use renderer41::layout::image_render_order;
 use row_cache::CachedRowKey;
-use row_cache::RowGutterMarkerKey;
-use row_cache::RowLayoutKey;
-use row_cache::RowRenderKey;
-use row_cache::invalidate_row_cache_with_neighbors;
-use row_cache::row_blink_key;
-use row_cache::row_cursor_key;
-use row_cache::row_suspended_by_terminal_area;
 use uploads::GeometryUpload;
 use uploads::PageGeometryUpload;
 use uploads::RendererUploads;
@@ -870,8 +861,7 @@ impl Renderer {
         had_wallpaper: bool,
     ) {
         if had_wallpaper != self.has_wallpaper() {
-            self.terminal_layer.needs_full_repaint = true;
-            self.row_geometry_cache.clear();
+            row_cache::invalidate_terminal_layer(self);
         }
     }
 
@@ -1040,13 +1030,13 @@ impl Renderer {
         let mut layout = frame::frame_layout(self, font_system, tabs, snap);
         let block_y_offset_rows = apply_terminal_layout_offsets(&mut layout, snap);
         if suspend_terminal_area {
-            frame::apply_terminal_snapshot_status_row(self, snap);
+            row_cache::apply_terminal_snapshot_status_row(self, snap);
         } else {
             if self.terminal_cell_pitch != layout.cell_h {
                 self.terminal_cell_pitch = layout.cell_h;
                 self.invalidate_terminal_rows();
             }
-            frame::apply_terminal_snapshot_rows(self, tab_id, snap, block_y_offset_rows);
+            row_cache::apply_terminal_snapshot_rows(self, tab_id, snap, block_y_offset_rows);
         }
         let terminal_rows = std::mem::take(&mut self.terminal_rows);
         self.glyph_atlas
@@ -1149,8 +1139,7 @@ impl Renderer {
     /// font size. Called when the DPI scale factor changes.
     pub fn reset_glyph_atlas(&mut self) {
         self.glyph_atlas.clear();
-        self.row_geometry_cache.clear();
-        self.terminal_layer.needs_full_repaint = true;
+        row_cache::invalidate_terminal_layer(self);
     }
 
     pub fn invalidate_terminal_rows(&mut self) {

@@ -377,14 +377,14 @@ mod geometry_tests {
     use super::append_gutter_marker;
     use super::clip_image_quad;
     use super::dirty_rect_clear_geometry;
-    use super::frame::append_block_separator_row;
-    use super::frame::cell_background_cutout;
     use super::frame::surface_clear_color;
     use super::gutter_fill_bg_for_col0;
     use super::gutter_marker_color;
     use super::image_vertex_z;
-    use super::push_terminal_dirty_rect;
-    use super::row_suspended_by_terminal_area;
+    use super::row_cache::append_block_separator_row;
+    use super::row_cache::cell_background_cutout;
+    use super::row_cache::push_terminal_dirty_rect;
+    use super::row_cache::row_suspended_by_terminal_area;
     use super::snapshot_row_y;
 
     fn snapshot(
@@ -575,8 +575,8 @@ mod geometry_tests {
         use config41::CursorShape;
 
         use super::CursorRenderState;
-        use super::frame::append_bar_cursor;
         use super::pack_color;
+        use super::row_cache::append_bar_cursor;
 
         let mut snap = snapshot(1, 1);
         snap.palette.cursor = None;

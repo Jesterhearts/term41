@@ -328,6 +328,7 @@ mod tests {
 
     use super::super::frame::draw_wallpaper;
     use super::super::push_rect;
+    use super::super::row_cache::cell_background_cutout;
     use super::*;
     use crate::renderer::background;
 

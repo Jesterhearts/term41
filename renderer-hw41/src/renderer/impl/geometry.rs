@@ -1,10 +1,6 @@
-use terminal41::TermSnapshot;
-
 use super::BgVertex;
 use super::FgVertex;
-use super::FrameLayout;
 use super::push_rect;
-use super::snapshot_row_y;
 
 #[derive(Clone, Default)]
 pub(super) struct BgGeometry {
@@ -168,29 +164,6 @@ pub(super) fn append_cached_row_geometry(
         &mut target.terminal_cursor_indices,
         &row.cursor,
     );
-}
-
-pub(super) fn push_terminal_dirty_rect(
-    geometry: &mut RenderGeometry,
-    snap: &TermSnapshot,
-    row: u32,
-    layout: &FrameLayout,
-    surface_width: u32,
-    surface_height: u32,
-) {
-    let y = snapshot_row_y(row, snap, layout);
-    let top = y.max(0.0);
-    let bottom = (y + layout.cell_h).min(surface_height as f32);
-    let h = (bottom - top).max(0.0);
-    if h <= 0.0 {
-        return;
-    }
-    geometry.terminal_dirty_rects.push(LayerRect {
-        x: 0.0,
-        y: top,
-        w: surface_width as f32,
-        h,
-    });
 }
 
 pub(super) fn dirty_rect_clear_geometry<'a>(
