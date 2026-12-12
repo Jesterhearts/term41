@@ -453,15 +453,11 @@ fn append_visible_physical_images(
         if rendered_row >= viewport_bottom as i64 || img_bottom <= viewport_top as i64 {
             continue;
         }
-        let col = if img.is_kitty {
-            let scale = usize::try_from(row)
-                .ok()
-                .and_then(|row| rows.get(row))
-                .map_or(1, |row| row.line_attr.text_layout().0.columns_per_cell());
-            col.saturating_mul(i64::from(scale))
-        } else {
-            col
-        };
+        let scale = usize::try_from(row)
+            .ok()
+            .and_then(|row| rows.get(row))
+            .map_or(1, |row| row.line_attr.text_layout().0.columns_per_cell());
+        let col = col.saturating_mul(i64::from(scale));
         let (image, source_rect, id, kitty_pixel_revision, frame_index, next_frame_in) =
             match &img.image {
                 crate::PlacedImageData::Inline(image) => {

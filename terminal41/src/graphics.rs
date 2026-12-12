@@ -2796,6 +2796,42 @@ mod tests {
         assert_eq!(images[0].name.as_deref(), Some("picture.png"));
     }
 
+    fn assert_inline_image_anchor_and_cursor(
+        placement: &str,
+        cursor: (u32, u32),
+    ) {
+        for (line_size, screen_col) in [(5, 2), (6, 4), (3, 4), (4, 4)] {
+            let mut term = TestTerm::new(10, 4, 0, 16, 8);
+            term.process(format!("\x1b#{line_size}\x1b[1;3H{placement}").as_bytes());
+
+            let images = visible_images(&term);
+            assert_eq!(images.len(), 1, "DEC #{line_size}");
+            assert_eq!(
+                (images[0].screen_row, images[0].screen_col),
+                (0, screen_col),
+                "DEC #{line_size}"
+            );
+            assert_eq!((term.active.cursor.row, term.active.cursor.col), cursor);
+        }
+    }
+
+    #[test]
+    fn sixel_image_uses_physical_anchor_and_keeps_logical_cursor_advancement() {
+        assert_inline_image_anchor_and_cursor("\x1bP7q@\x1b\\", (1, 0));
+    }
+
+    #[test]
+    fn iterm_image_uses_physical_anchor_and_keeps_logical_cursor_advancement() {
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+            "iZk9HQAAAABJRU5ErkJggg==",
+        );
+        assert_inline_image_anchor_and_cursor(
+            &format!("\x1b]1337;File=inline=1:{PNG}\x07"),
+            (0, 3),
+        );
+    }
+
     #[test]
     fn inline_images_anchor_at_the_visible_column_during_pending_wrap() {
         const PNG: &str = concat!(
