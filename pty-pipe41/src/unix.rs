@@ -251,7 +251,8 @@ pub(super) fn shell_command(
         _ => None,
     };
     let (mut command, hooks) = if let Some(argv) = argv {
-        let mut command = Command::new(resolve_executable(&argv[0], &dir, path)?);
+        let search_path = path.unwrap_or(default_exec_path());
+        let mut command = Command::new(resolve_executable(&argv[0], &dir, Some(search_path))?);
         command.arg0(&argv[0]).args(&argv[1..]);
         env.entry("SHELL".into())
             .or_insert_with(|| account_shell().into_os_string());
@@ -312,6 +313,16 @@ pub(super) fn shell_command(
     };
     command.current_dir(dir).env_clear().envs(env);
     Ok((command, hooks))
+}
+
+fn default_exec_path() -> &'static OsStr {
+    OsStr::new(if cfg!(target_vendor = "apple") {
+        "/usr/bin:/bin"
+    } else if cfg!(all(target_os = "linux", target_env = "musl")) {
+        "/usr/local/bin:/bin:/usr/bin"
+    } else {
+        "/bin:/usr/bin"
+    })
 }
 
 fn resolve_executable(
@@ -394,5 +405,67 @@ fn account_paths() -> Option<(PathBuf, PathBuf)> {
             libc::ERANGE if buffer.len() < 1024 * 1024 => buffer.resize(buffer.len() * 2, 0),
             _ => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_path_finds_system_command_without_setting_child_path() {
+        let cwd = tempfile::tempdir().unwrap();
+        let (command, hooks) = shell_command(
+            Some(LaunchCommand::Argv(vec!["printenv".into(), "PATH".into()])),
+            true,
+            Some(&[]),
+            Some(cwd.path()),
+        )
+        .unwrap();
+        assert!(hooks.is_none());
+        assert!(Path::new(command.get_program()).is_absolute());
+        assert!(!command.get_envs().any(|(key, _)| key == "PATH"));
+
+        let (_master, slave) = open(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+        let mut child = spawn(command, slave, None).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(1));
+    }
+
+    #[test]
+    fn empty_path_searches_only_the_launch_directory() {
+        let cwd = tempfile::tempdir().unwrap();
+        let name = "term41-cwd-only-fixture";
+        let executable = cwd.path().join(name);
+        std::os::unix::fs::symlink("/bin/true", &executable).unwrap();
+        let launch = |name: &str, environment: &[(OsString, OsString)]| {
+            shell_command(
+                Some(LaunchCommand::Argv(vec![name.into()])),
+                false,
+                Some(environment),
+                Some(cwd.path()),
+            )
+        };
+        let empty_path = [("PATH".into(), OsString::new())];
+        let (command, _) = launch(name, &empty_path).unwrap();
+        assert_eq!(command.get_program(), executable.as_os_str());
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "PATH" && value == Some(OsStr::new("")))
+        );
+        assert_eq!(
+            launch("true", &empty_path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            launch(name, &[]).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
     }
 }
