@@ -749,23 +749,29 @@ enum PendingConfig {
     Reload(ConfigReload),
 }
 
+type ConfigReplacement = (Result<Config, ConfigLoadError>, ConfigReload);
+
+struct ConfigBusy;
+
 impl PendingConfig {
     fn load(
-        self,
+        &self,
         path: &Path,
-    ) -> Option<(Result<Config, ConfigLoadError>, ConfigReload)> {
+    ) -> Result<Option<ConfigReplacement>, ConfigBusy> {
         match self {
             Self::Confirmed(Some(generation)) => match generation.load(path, false) {
                 #[cfg(target_os = "linux")]
-                PublicationLoad::Ready(text, reload) => Some((
+                PublicationLoad::Ready(text, reload) => Ok(Some((
                     text.and_then(|text| parse_loaded_config(path, &text)),
                     reload,
-                )),
+                ))),
                 #[cfg(target_os = "linux")]
-                PublicationLoad::Busy(_) | PublicationLoad::Superseded => None,
+                PublicationLoad::Busy(_) => Err(ConfigBusy),
+                #[cfg(target_os = "linux")]
+                PublicationLoad::Superseded => Ok(None),
             },
-            Self::Confirmed(None) => None,
-            Self::Reload(reload) => Some((load_from(path), reload)),
+            Self::Confirmed(None) => Ok(None),
+            Self::Reload(reload) => Ok(Some((load_from(path), *reload))),
         }
     }
 }
@@ -848,9 +854,13 @@ fn watch_config_events(
                     create.access.ready() && (retry || (flush && !create.applied_tentatively))
                 });
                 let from_rescan = flush && std::mem::take(&mut pending_rescan);
-                let pending = if flush { pending_config.take() } else { None }
-                    .or((create.is_some() || from_rescan)
-                        .then_some(PendingConfig::Reload(ConfigReload::Unconfirmed)));
+                let pending = if flush || retry {
+                    pending_config.take()
+                } else {
+                    None
+                }
+                .or((create.is_some() || from_rescan)
+                    .then_some(PendingConfig::Reload(ConfigReload::Unconfirmed)));
                 let replacement = pending.and_then(|pending| {
                     if let Some(create) = create
                         && let Some(generation) = &create.generation
@@ -881,7 +891,14 @@ fn watch_config_events(
                             }
                         }
                     } else {
-                        pending.load(config_path)
+                        match pending.load(config_path) {
+                            Ok(replacement) => replacement,
+                            Err(ConfigBusy) => {
+                                pending_config = Some(pending);
+                                publication_retry = Some(Instant::now() + DEBOUNCE);
+                                None
+                            }
+                        }
                     }
                 });
                 let (completions_changed, completion_links) = if flush {
@@ -1921,13 +1938,6 @@ mod tests {
                         ))
                         .unwrap();
                     };
-                    let flush = || {
-                        send.send(WatchMessage::Flush(
-                            Instant::now() + Duration::from_secs(30),
-                        ))
-                        .unwrap();
-                        changes.recv_timeout(Duration::from_secs(5)).unwrap();
-                    };
                     if !writer_open {
                         report(save, &path);
                     }
@@ -1946,6 +1956,10 @@ mod tests {
                         None
                     };
                     report(EventKind::Create(CreateKind::Folder), &base.join("scripts"));
+                    send.send(WatchMessage::Flush(
+                        Instant::now() + Duration::from_secs(30),
+                    ))
+                    .unwrap();
                     let watched = &path;
                     let shared = &current;
                     scope.spawn(move || {
@@ -1959,7 +1973,7 @@ mod tests {
                             || changed.send(()).unwrap(),
                         );
                     });
-                    flush();
+                    changes.recv_timeout(Duration::from_secs(5)).unwrap();
                     {
                         let config = current.lock();
                         let config = config.as_ref().unwrap();
@@ -1969,11 +1983,13 @@ mod tests {
                         assert_eq!(config.command_editor.max_persistent_history_per_dir, 2_000);
                     }
                     drop(draft);
-                    report(
-                        EventKind::Access(AccessKind::Close(AccessMode::Write)),
-                        &path,
-                    );
-                    flush();
+                    if !writer_open {
+                        report(
+                            EventKind::Access(AccessKind::Close(AccessMode::Write)),
+                            &path,
+                        );
+                    }
+                    changes.recv_timeout(Duration::from_secs(5)).unwrap();
                     let config = current.lock();
                     let config = config.as_ref().unwrap();
                     assert_eq!(config.reload, ConfigReload::Confirmed);
