@@ -1871,6 +1871,7 @@ exit 0
             __term41_emit_history /work
             shopt -u cmdhist
             __term41_emit_history /work
+            unset HISTFILE
             "#,
         );
         let output = std::process::Command::new("bash")
