@@ -42,8 +42,6 @@ pub(crate) use self::esc::esc_apply;
 pub(crate) use self::esc::esc_parse;
 pub(crate) use self::status::apply_status_line_csi;
 pub(crate) use self::status::execute_status;
-#[cfg(test)]
-pub(crate) use self::text::execute;
 pub(crate) use self::text::execute_with_scrollback_policy;
 pub(crate) use self::write::put_8bit_byte_with_scrollback_policy;
 pub(crate) use self::write::put_ascii_run_with_scrollback_policy;

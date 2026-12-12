@@ -11,53 +11,6 @@ use terminal41::test_support::TestTerm as VtTerm;
 // ---------------------------------------------------------------------------
 
 #[test]
-fn cup_positions_cursor_one_based() {
-    let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b[5;10H");
-    assert_eq!(t.cursor(), (4, 9));
-}
-
-#[test]
-fn cup_defaults_to_home() {
-    let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b[5;10H");
-    t.process(b"\x1b[H");
-    assert_eq!(t.cursor(), (0, 0));
-}
-
-#[test]
-fn cup_clamps_to_viewport() {
-    let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b[999;999H");
-    assert_eq!(t.cursor(), (23, 79));
-}
-
-#[test]
-fn cuu_cud_cuf_cub_move_relative() {
-    let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b[10;10H"); // row 9, col 9
-    t.process(b"\x1b[3A"); // up 3 → row 6
-    assert_eq!(t.cursor(), (6, 9));
-    t.process(b"\x1b[2B"); // down 2 → row 8
-    assert_eq!(t.cursor(), (8, 9));
-    t.process(b"\x1b[4C"); // right 4 → col 13
-    assert_eq!(t.cursor(), (8, 13));
-    t.process(b"\x1b[5D"); // left 5 → col 8
-    assert_eq!(t.cursor(), (8, 8));
-}
-
-#[test]
-fn cnl_cpl_move_and_home_column() {
-    let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b[5;20H"); // row 4, col 19
-    t.process(b"\x1b[2E"); // CNL 2: down 2, col 0
-    assert_eq!(t.cursor(), (6, 0));
-    t.process(b"\x1b[10;40H");
-    t.process(b"\x1b[3F"); // CPL 3: up 3, col 0
-    assert_eq!(t.cursor(), (6, 0));
-}
-
-#[test]
 fn pending_wrap_cancelled_by_cursor_movement() {
     let mut t = VtTerm::new_80x24();
     // Fill row 0 to put cursor in pending wrap (col == 80)
@@ -343,23 +296,6 @@ fn default_tab_stops_every_8_columns() {
     assert_eq!(t.cursor_col(), 8);
     t.process(b"\t");
     assert_eq!(t.cursor_col(), 16);
-}
-
-#[test]
-fn hts_sets_custom_tab_stop() {
-    let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b[1;5H"); // col 4 (0-based)
-    t.process(b"\x1bH"); // HTS
-    t.process(b"\x1b[1;1H\t"); // tab from col 0
-    assert_eq!(t.cursor_col(), 4);
-}
-
-#[test]
-fn tbc_3_clears_all_tab_stops() {
-    let mut t = VtTerm::new_80x24();
-    t.process(b"\x1b[3g"); // clear all
-    t.process(b"\x1b[H\t"); // tab with no stops → last col
-    assert_eq!(t.cursor_col(), 79);
 }
 
 // ---------------------------------------------------------------------------

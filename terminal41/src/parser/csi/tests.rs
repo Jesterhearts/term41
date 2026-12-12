@@ -3,14 +3,13 @@ use config41::default_fg;
 use palette::Srgb;
 
 use super::*;
-use crate::parser::execute;
 use crate::parser::test_support::*;
 use crate::selection::SelectionMode;
 use crate::selection::start_rendered_selection;
+use crate::test_support::TestTerm;
 
 #[test]
 fn column_edits_stay_inside_the_active_margins() {
-    use crate::test_support::TestTerm;
     for (edit, expected) in [(b'}', "ABC DEFHIJ"), (b'~', "ABCEFG HIJ")] {
         let mut term = TestTerm::new(10, 4, 0, 16, 8);
         term.process(b"0123456789\r\nABCDEFGHIJ\r\nabcdefghij\r\n!@#$%^&*()");
@@ -37,7 +36,6 @@ fn column_edits_stay_inside_the_active_margins() {
 
 #[test]
 fn horizontal_scroll_shifts_and_tracks_only_rows_inside_the_scroll_region() {
-    use crate::test_support::TestTerm;
     for (scroll, expected) in [
         (b"\x1b[2 @", ["AGA  ", "LMN  "]),
         (b"\x1b[2 A", ["  AFA", "  JKL"]),
@@ -67,7 +65,6 @@ fn horizontal_scroll_shifts_and_tracks_only_rows_inside_the_scroll_region() {
 
 #[test]
 fn line_edits_home_only_inside_the_active_margins() {
-    use crate::test_support::TestTerm;
     let original = ["ABCDE", "FGHIJ", "KLMNO", "PQRST", "UVWXY"];
     for (edit, expected) in [
         (b"\x1b[L", ["ABCDE", "F   J", "KGHIO", "PLMNT", "UVWXY"]),
@@ -102,7 +99,6 @@ fn line_edits_home_only_inside_the_active_margins() {
 
 #[test]
 fn line_edits_home_to_column_one_without_horizontal_margins() {
-    use crate::test_support::TestTerm;
     for edit in [b"\x1b[L", b"\x1b[M"] {
         let mut term = TestTerm::new(5, 5, 0, 16, 8);
         term.process(b"\x1b[2;3H");
@@ -113,7 +109,7 @@ fn line_edits_home_to_column_one_without_horizontal_margins() {
 
 #[test]
 fn disabling_margins_on_the_alternate_screen_also_restores_primary_wrapping() {
-    let mut term = crate::test_support::TestTerm::new(10, 4, 0, 16, 8);
+    let mut term = TestTerm::new(10, 4, 0, 16, 8);
     term.process(b"\x1b[?69h\x1b[1;5s\x1b[?1049h\x1b[?69l\x1b[?1049l\x1b[?69$pabcdefgh");
     assert_eq!(term.take_pending_output(), b"\x1b[?69;2$y");
     assert_eq!(term.row_text(0).trim_end(), "abcdefgh");
@@ -121,7 +117,6 @@ fn disabling_margins_on_the_alternate_screen_also_restores_primary_wrapping() {
 
 #[test]
 fn column_mode_is_reported_and_restored_only_with_resize_permission() {
-    use crate::test_support::TestTerm;
     let mut term = TestTerm::new_80x24();
     term.allow_host_resize();
     term.process(b"\x1b[?40h\x1b[?3h\x1b[?3s\x1b[?3$p");
@@ -224,103 +219,32 @@ fn csi_parse_uses_declrmm_to_disambiguate_csi_s() {
 // -- csi_dispatch cursor movement --------------------------------------
 
 #[test]
-fn csi_a_moves_cursor_up_by_count() {
-    let (mut screen, mut viewport) = setup();
-    screen.cursor.row = 3;
-    feed(b"\x1b[2A", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.row, 1);
-}
-
-#[test]
-fn csi_a_defaults_to_one() {
-    let (mut screen, mut viewport) = setup();
-    screen.cursor.row = 2;
-    feed(b"\x1b[A", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.row, 1);
-}
-
-#[test]
-fn csi_a_zero_parameter_treated_as_one() {
-    let (mut screen, mut viewport) = setup();
-    screen.cursor.row = 2;
-    feed(b"\x1b[0A", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.row, 1);
-}
-
-#[test]
-fn csi_a_saturates_at_top() {
-    let (mut screen, mut viewport) = setup();
-    screen.cursor.row = 1;
-    feed(b"\x1b[99A", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.row, 0);
-}
-
-#[test]
-fn csi_b_moves_cursor_down_clamped() {
-    let (mut screen, mut viewport) = setup();
-    feed(b"\x1b[99B", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.row, TEST_ROWS - 1);
-}
-
-#[test]
-fn csi_c_moves_cursor_right_clamped() {
-    let (mut screen, mut viewport) = setup();
-    feed(b"\x1b[99C", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.col, TEST_COLS - 1);
-}
-
-#[test]
-fn csi_d_moves_cursor_left_saturating() {
-    let (mut screen, mut viewport) = setup();
-    set_cursor_col(&mut screen, 2);
-    feed(b"\x1b[5D", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.col, 0);
-}
-
-// -- CNL / CPL -----------------------------------------------------------
-
-#[test]
-fn csi_e_moves_down_and_homes_column() {
-    let (mut screen, mut viewport) = setup();
-    screen.cursor.row = 0;
-    set_cursor_col(&mut screen, 5);
-    feed(b"\x1b[2E", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.row, 2);
-    assert_eq!(screen.cursor.col, 0);
-}
-
-#[test]
-fn csi_e_clamps_at_bottom() {
-    let (mut screen, mut viewport) = setup();
-    set_cursor_col(&mut screen, 3);
-    feed(b"\x1b[99E", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.row, TEST_ROWS - 1);
-    assert_eq!(screen.cursor.col, 0);
-}
-
-#[test]
-fn csi_f_moves_up_and_homes_column() {
-    let (mut screen, mut viewport) = setup();
-    screen.cursor.row = 3;
-    set_cursor_col(&mut screen, 7);
-    feed(b"\x1b[2F", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.row, 1);
-    assert_eq!(screen.cursor.col, 0);
-}
-
-#[test]
-fn csi_f_saturates_at_top() {
-    let (mut screen, mut viewport) = setup();
-    screen.cursor.row = 1;
-    set_cursor_col(&mut screen, 5);
-    feed(b"\x1b[99F", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.row, 0);
-    assert_eq!(screen.cursor.col, 0);
+fn relative_cursor_movement() {
+    for (sequence, expected) in [
+        (b"\x1b[3A".as_slice(), (6, 9)),
+        (b"\x1b[A", (8, 9)),
+        (b"\x1b[0A", (8, 9)),
+        (b"\x1b[99A", (0, 9)),
+        (b"\x1b[2B", (11, 9)),
+        (b"\x1b[99B", (23, 9)),
+        (b"\x1b[4C", (9, 13)),
+        (b"\x1b[99C", (9, 79)),
+        (b"\x1b[5D", (9, 4)),
+        (b"\x1b[99D", (9, 0)),
+        (b"\x1b[2E", (11, 0)),
+        (b"\x1b[99E", (23, 0)),
+        (b"\x1b[3F", (6, 0)),
+        (b"\x1b[99F", (0, 0)),
+    ] {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[10;10H");
+        term.process(sequence);
+        assert_eq!(term.cursor(), expected, "sequence {sequence:?}");
+    }
 }
 
 #[test]
 fn cnl_and_cpl_respect_directional_scroll_bounds_without_origin_mode() {
-    use crate::test_support::TestTerm;
     let mut term = TestTerm::new(8, 6, 0, 16, 8);
     term.process(b"\x1b[2;4r\x1b[?6l");
     for (sequence, row) in [
@@ -336,37 +260,18 @@ fn cnl_and_cpl_respect_directional_scroll_bounds_without_origin_mode() {
 }
 
 #[test]
-fn csi_h_positions_cursor_one_based() {
-    let (mut screen, mut viewport) = setup();
-    feed(b"\x1b[3;5H", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.row, 2);
-    assert_eq!(screen.cursor.col, 4);
-}
-
-#[test]
-fn csi_h_defaults_to_origin() {
-    let (mut screen, mut viewport) = setup();
-    screen.cursor.row = 2;
-    set_cursor_col(&mut screen, 5);
-    feed(b"\x1b[H", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.row, 0);
-    assert_eq!(screen.cursor.col, 0);
-}
-
-#[test]
-fn csi_h_clamps_to_viewport() {
-    let (mut screen, mut viewport) = setup();
-    feed(b"\x1b[99;99H", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.row, TEST_ROWS - 1);
-    assert_eq!(screen.cursor.col, TEST_COLS - 1);
-}
-
-#[test]
-fn csi_f_is_alias_of_h() {
-    let (mut screen, mut viewport) = setup();
-    feed(b"\x1b[2;3f", &mut screen, &mut viewport);
-    assert_eq!(screen.cursor.row, 1);
-    assert_eq!(screen.cursor.col, 2);
+fn cup_and_hvp_position_cursor() {
+    for (sequence, expected) in [
+        (b"\x1b[5;10H".as_slice(), (4, 9)),
+        (b"\x1b[H", (0, 0)),
+        (b"\x1b[999;999H", (23, 79)),
+        (b"\x1b[2;3f", (1, 2)),
+    ] {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[7;12H");
+        term.process(sequence);
+        assert_eq!(term.cursor(), expected, "sequence {sequence:?}");
+    }
 }
 
 #[test]
@@ -696,7 +601,7 @@ fn np_switches_page_and_homes_cursor() {
 
 #[test]
 fn saved_private_modes_restore_both_set_and_reset_states() {
-    let mut t = crate::test_support::TestTerm::new_80x24();
+    let mut t = TestTerm::new_80x24();
     t.process(b"\x1b[?2004h\x1b[?1004l\x1b[?2004;1004s");
     t.process(b"\x1b[?2004l\x1b[?1004h\x1b[?2004;1004r");
     t.process(b"\x1b[?2004$p\x1b[?1004$p");
@@ -705,7 +610,7 @@ fn saved_private_modes_restore_both_set_and_reset_states() {
 
 #[test]
 fn private_mode_dispatch_uses_only_the_first_value_in_each_group() {
-    let mut t = crate::test_support::TestTerm::new_80x24();
+    let mut t = TestTerm::new_80x24();
     t.process(b"\x1b[?2004:1004;9999:1004h\x1b[??1004h");
     t.process(b"\x1b[?2004$p\x1b[?1004$p");
     assert_eq!(t.take_pending_output(), b"\x1b[?2004;1$y\x1b[?1004;2$y");
@@ -721,7 +626,7 @@ fn private_mode_dispatch_uses_only_the_first_value_in_each_group() {
 
 #[test]
 fn restoring_deccolm_applies_mode_changes_in_parameter_order() {
-    let mut t = crate::test_support::TestTerm::new_80x24();
+    let mut t = TestTerm::new_80x24();
     t.allow_host_resize();
     t.process(b"\x1b[?40;3h\x1b[?40;3s\x1b[?3;40l");
     assert_eq!(t.effects.resize_request.take(), Some((80, 24)));
@@ -768,14 +673,15 @@ fn fixed_ansi_modes_report_permanently_reset_after_set() {
 // -- Tab stops -----------------------------------------------------------
 
 #[test]
-fn hts_sets_custom_tab_stop() {
-    let (mut screen, mut viewport) = setup();
-    // Move to col 3, set a tab stop with ESC H, then tab from col 0.
-    feed(b"\x1b[1;4H\x1bH", &mut screen, &mut viewport);
-    assert!(screen.tab_stops[3]);
-    set_cursor_col(&mut screen, 0);
-    execute(&mut screen, &viewport, b'\t', &mut false, false);
-    assert_eq!(screen.cursor.col, 3);
+fn hts_sets_a_stop_and_tbc_0_clears_only_that_stop() {
+    let mut term = TestTerm::new(24, 4, 0, 16, 8);
+    term.process(b"\x1b[1;5H\x1bH\r\t");
+    assert_eq!(term.cursor_col(), 4);
+
+    term.process(b"\x1b[0g\r\t");
+    assert_eq!(term.cursor_col(), 8);
+    term.process(b"\x1b[0g\r\t");
+    assert_eq!(term.cursor_col(), 16);
 }
 
 #[test]
@@ -825,27 +731,18 @@ fn cbt_moves_backward_n_tab_stops() {
 }
 
 #[test]
-fn tbc_0_clears_at_cursor() {
-    let (mut screen, mut viewport) = setup();
-    // Default stop at col 8. Move there and clear it.
-    set_cursor_col(&mut screen, 8);
-    feed(b"\x1b[0g", &mut screen, &mut viewport);
-    assert!(!screen.tab_stops[8]);
-    // Tab from col 0 should now go to the last column.
-    set_cursor_col(&mut screen, 0);
-    execute(&mut screen, &viewport, b'\t', &mut false, false);
-    assert_eq!(screen.cursor.col, TEST_COLS - 1);
-}
-
-#[test]
 fn tbc_3_clears_all_tab_stops() {
-    let (mut screen, mut viewport) = setup();
-    feed(b"\x1b[3g", &mut screen, &mut viewport);
-    assert!(screen.tab_stops.iter().all(|&s| !s));
-    // Tab from col 0 should go to last column.
-    set_cursor_col(&mut screen, 0);
-    execute(&mut screen, &viewport, b'\t', &mut false, false);
-    assert_eq!(screen.cursor.col, TEST_COLS - 1);
+    let mut term = TestTerm::new(24, 4, 0, 16, 8);
+    term.process(b"\x1b[1;5H\x1bH\r");
+    for col in [4, 8, 16] {
+        term.process(b"\t");
+        assert_eq!(term.cursor_col(), col);
+    }
+
+    term.process(b"\x1b[3g\r\t");
+    assert_eq!(term.cursor_col(), 23);
+    term.process(b"\x1b[Z");
+    assert_eq!(term.cursor_col(), 0);
 }
 
 // -- Insert Mode (IRM) ---------------------------------------------------
