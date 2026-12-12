@@ -2782,6 +2782,18 @@ mod tests {
     }
 
     #[test]
+    fn sixel_cursor_advancement_scrolls_only_within_vertical_margins() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[24;1HSTATUS\x1b[2;23r\x1b[23;1H\x1bP7q@\x1b\\X");
+
+        assert_eq!(term.row_text(23).trim_end(), "STATUS");
+        assert_eq!(term.row_text(22).trim_end(), "X");
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].screen_row, 21);
+    }
+
+    #[test]
     fn iterm_image_uses_physical_anchor_and_keeps_logical_cursor_advancement() {
         const PNG: &str = concat!(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",

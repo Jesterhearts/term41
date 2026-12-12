@@ -11,6 +11,7 @@ use image41::kitty::KittyPlacementIndex;
 
 use crate::screen;
 use crate::screen::Screen;
+use crate::screen::grid;
 use crate::screen::grid::Viewport;
 
 pub const KITTY_UNICODE_PLACEHOLDER: char = '\u{10EEEE}';
@@ -1253,27 +1254,48 @@ pub(crate) fn advance_cursor_after_inline_image(
     let rows = rows.min(MAX_PLACEMENT_CELLS);
     let reading_position = screen::reading_position(screen, viewport);
     let bottom = viewport.rows - 1;
-    let move_down = rows.min(bottom.saturating_sub(screen.cursor.row));
+    let row_limit = if screen.cursor.row <= screen.scroll_bottom {
+        screen.scroll_bottom
+    } else {
+        bottom
+    };
+    let move_down = rows.min(row_limit.saturating_sub(screen.cursor.row));
     if move_down != 0 {
         screen.cursor.row += move_down;
         screen::ensure_cursor_row_exists(screen, viewport);
     }
     let scroll = rows - move_down;
-    if scroll != 0 {
-        screen.cursor.row = bottom;
-        // Moving the view and scrolling the page contents are separate
-        // operations when the image reaches the last view of a DEC page.
-        let page_move = screen.page_memory.as_ref().map_or(0, |page| {
-            scroll.min(
-                page.lines_per_page
-                    .saturating_sub(viewport.rows + page.display_top),
-            )
-        });
-        if page_move != 0 {
-            screen::scroll_page_down(screen, viewport, page_move);
-        }
-        if scroll > page_move {
-            screen::scroll_full_viewport_up(screen, viewport, scroll - page_move);
+    if scroll != 0 && screen.cursor.row == screen.scroll_bottom {
+        let horizontal_margins =
+            screen.left_margin != 0 || screen.right_margin < viewport.cols.saturating_sub(1);
+        if !horizontal_margins && screen.scroll_top == 0 && screen.scroll_bottom == bottom {
+            screen::scroll_full_viewport_up(screen, viewport, scroll);
+        } else if screen::cursor_within_horizontal_margins(screen) {
+            let view = screen::screen_viewport(screen, viewport);
+            if horizontal_margins {
+                grid::scroll_up_in_rect(
+                    &mut screen.grid,
+                    &view,
+                    &mut screen.images,
+                    screen.scroll_top,
+                    screen.scroll_bottom,
+                    screen.left_margin,
+                    screen.right_margin,
+                    scroll,
+                );
+            } else {
+                let preserve_top_origin_scrollback =
+                    !screen.is_alternate && !screen::page_memory_active(screen);
+                grid::scroll_up_in_region_with_scrollback_policy(
+                    &mut screen.grid,
+                    &view,
+                    &mut screen.images,
+                    screen.scroll_top,
+                    screen.scroll_bottom,
+                    scroll,
+                    preserve_top_origin_scrollback,
+                );
+            }
         }
     }
     screen.cursor.col = 0;
