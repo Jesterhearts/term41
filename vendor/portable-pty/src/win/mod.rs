@@ -19,7 +19,7 @@ use crate::ChildKiller;
 use crate::ExitStatus;
 
 pub mod conpty;
-mod output_pipe;
+mod io_pipe;
 mod procthreadattr;
 mod psuedocon;
 

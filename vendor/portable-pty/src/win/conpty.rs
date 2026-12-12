@@ -4,14 +4,15 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use anyhow::Error;
-use filedescriptor::FileDescriptor;
-use filedescriptor::Pipe;
 use winapi::um::wincon::COORD;
 
 use crate::cmdbuilder::CommandBuilder;
-use crate::win::output_pipe::output_pipe;
-pub use crate::win::output_pipe::CancelOutputRead;
-use crate::win::output_pipe::OutputReader;
+use crate::win::io_pipe::input_pipe;
+use crate::win::io_pipe::output_pipe;
+pub use crate::win::io_pipe::CancelPipeIo as CancelInputWrite;
+pub use crate::win::io_pipe::CancelPipeIo as CancelOutputRead;
+use crate::win::io_pipe::InputWriter;
+use crate::win::io_pipe::OutputReader;
 use crate::win::psuedocon::PsuedoCon;
 use crate::Child;
 use crate::MasterPty;
@@ -28,7 +29,7 @@ impl PtySystem for ConPtySystem {
         &self,
         size: PtySize,
     ) -> anyhow::Result<PtyPair> {
-        let stdin = Pipe::new()?;
+        let (writer, input) = input_pipe()?;
         let (reader, output) = output_pipe()?;
 
         let con = PsuedoCon::new(
@@ -36,7 +37,7 @@ impl PtySystem for ConPtySystem {
                 X: size.cols as i16,
                 Y: size.rows as i16,
             },
-            stdin.read,
+            input,
             output,
         )?;
 
@@ -45,7 +46,8 @@ impl PtySystem for ConPtySystem {
                 con,
                 readable: Some(reader),
                 retained_output: None,
-                writable: Some(stdin.write),
+                writable: Some(writer),
+                retained_input: None,
                 size,
                 released: false,
             })),
@@ -66,7 +68,8 @@ pub(super) struct Inner {
     readable: Option<OutputReader>,
     retained_output: Option<Arc<OwnedHandle>>,
     con: PsuedoCon,
-    writable: Option<FileDescriptor>,
+    writable: Option<InputWriter>,
+    retained_input: Option<Arc<OwnedHandle>>,
     size: PtySize,
     released: bool,
 }
@@ -128,6 +131,21 @@ impl ConPtyMasterPty {
         }
         let cancel = reader.cancel_handle();
         Ok((Box::new(reader), cancel))
+    }
+
+    pub fn take_cancelable_writer(
+        &self
+    ) -> anyhow::Result<(Box<dyn std::io::Write + Send>, CancelInputWrite)> {
+        let mut inner = self.inner.lock().unwrap();
+        let writer = inner
+            .writable
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("writer already taken"))?;
+        if inner.released {
+            inner.retained_input = Some(writer.pipe());
+        }
+        let cancel = writer.cancel_handle();
+        Ok((Box::new(writer), cancel))
     }
 
     /// After spawning, get a close signal and whether ConPTY released its

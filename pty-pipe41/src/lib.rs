@@ -29,6 +29,8 @@ use portable_pty::MasterPty;
 use portable_pty::PtySize;
 use portable_pty::native_pty_system;
 #[cfg(windows)]
+use portable_pty::win::conpty::CancelInputWrite;
+#[cfg(windows)]
 use portable_pty::win::conpty::ConPtyMasterPty;
 
 #[macro_use]
@@ -331,8 +333,6 @@ pub struct Pty {
     #[cfg(target_os = "linux")]
     cancel_child_poll: Option<std::os::unix::net::UnixStream>,
     _hooks: Option<hooks41::InstalledHooks>,
-    #[cfg(windows)]
-    _retained_console_input: Option<ConsoleInput>,
 }
 
 #[derive(Clone)]
@@ -389,6 +389,10 @@ pub struct PtyWriter {
     queue: Arc<parking_lot::Mutex<WriterQueue>>,
     capacity: usize,
     pump: Thread,
+    #[cfg(windows)]
+    cancel_native_write: Option<CancelInputWrite>,
+    #[cfg(all(test, windows))]
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 /// Space owned by a follow-up input message until it is sent or dropped.
@@ -577,13 +581,8 @@ impl Pty {
         let console = (pair.master.as_ref() as &dyn MasterPty)
             .downcast_ref::<ConPtyMasterPty>()
             .ok_or_else(|| io::Error::other("native Windows PTY is not ConPTY"))?;
-        #[cfg(windows)]
-        let writer = ConsoleInput(Arc::new(parking_lot::Mutex::new(
-            console.take_writer().map_err(io::Error::other)?,
-        )));
-        #[cfg(windows)]
-        let retained_console_input = writer.clone();
         let output = Arc::new(parking_lot::Mutex::new(OutputBuffer::default()));
+        #[cfg(unix)]
         let pty_writer = PtyWriter::spawn(writer)?;
 
         let child = ChildGuard {
@@ -602,6 +601,15 @@ impl Pty {
             .map_err(|error| child_started_error(io::Error::other(error)))?;
         #[cfg(windows)]
         let (close_console, console_released) = console.close_handle();
+        #[cfg(windows)]
+        let pty_writer = {
+            let (writer, cancel) = console
+                .take_cancelable_writer()
+                .map_err(|error| child_started_error(io::Error::other(error)))?;
+            let mut pty_writer = PtyWriter::spawn(writer).map_err(child_started_error)?;
+            pty_writer.cancel_native_write = Some(cancel);
+            pty_writer
+        };
         #[cfg(windows)]
         let legacy_console = (!console_released).then_some(close_console);
         #[cfg(windows)]
@@ -715,8 +723,6 @@ impl Pty {
                 #[cfg(target_os = "linux")]
                 cancel_child_poll,
                 _hooks: hooks,
-                #[cfg(windows)]
-                _retained_console_input: console_released.then_some(retained_console_input),
             },
             pty_writer,
             pty_reader,
@@ -1051,24 +1057,6 @@ fn child_exit_poll(
     Some((exit, read, cancel))
 }
 
-#[cfg(windows)]
-#[derive(Clone)]
-struct ConsoleInput(Arc<parking_lot::Mutex<Box<dyn Write + Send>>>);
-
-#[cfg(windows)]
-impl Write for ConsoleInput {
-    fn write(
-        &mut self,
-        data: &[u8],
-    ) -> io::Result<usize> {
-        self.0.lock().write(data)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.0.lock().flush()
-    }
-}
-
 impl PtyWriter {
     /// Report permanent native write failures, including one before
     /// registration.
@@ -1089,8 +1077,14 @@ impl PtyWriter {
     pub fn input_shutdown(&self) -> impl Fn() + Clone + Send + Sync + use<> {
         let queue = self.queue.clone();
         let pump = self.pump.clone();
+        #[cfg(windows)]
+        let cancel_native_write = self.cancel_native_write.clone();
         move || {
             queue.lock().close();
+            #[cfg(windows)]
+            if let Some(cancel) = &cancel_native_write {
+                cancel.cancel();
+            }
             pump.unpark();
         }
     }
@@ -1112,6 +1106,10 @@ impl PtyWriter {
             queue,
             capacity,
             pump: worker.thread().clone(),
+            #[cfg(windows)]
+            cancel_native_write: None,
+            #[cfg(all(test, windows))]
+            worker: Some(worker),
         })
     }
 
@@ -1266,8 +1264,7 @@ impl PtyWriter {
 
 impl Drop for PtyWriter {
     fn drop(&mut self) {
-        self.queue.lock().close();
-        self.pump.unpark();
+        self.input_shutdown()();
     }
 }
 
@@ -2695,6 +2692,21 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[test]
+    fn conpty_cancellation_signaled_before_write_rejects_it() {
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let console = (pair.master.as_ref() as &dyn MasterPty)
+            .downcast_ref::<ConPtyMasterPty>()
+            .unwrap();
+        let (mut writer, cancel) = console.take_cancelable_writer().unwrap();
+        cancel.cancel();
+        assert_eq!(
+            writer.write(b"late input").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[cfg(windows)]
     fn check_conpty_cutoff(require_release: bool) {
         let ready = std::env::temp_dir().join(format!(
             "term41-conpty-quiet-{}-{require_release}",
@@ -2702,6 +2714,9 @@ mod tests {
         ));
         let (pty, mut writer, mut reader) = spawn_conpty_descendant(&ready, true);
         let (pump, released) = reader.pump.take().unwrap();
+        let writer_worker = writer.worker.take().unwrap();
+        let (failed_tx, failed_rx) = mpsc::channel();
+        writer.notify_write_failure(move |error| failed_tx.send(error).unwrap());
         let deadline = Instant::now() + TEST_TIMEOUT;
         let started = loop {
             reader.clear_pending();
@@ -2723,6 +2738,19 @@ mod tests {
         // next native read while the descendant stays quiet.
         thread::sleep(Duration::from_millis(100));
         assert!(!pump.is_finished());
+        let (attempt, attempted) = mpsc::sync_channel(1);
+        writer
+            .enqueue(
+                &vec![b'x'; 4 * 1024 * 1024],
+                false,
+                Some(Box::new(move || {
+                    let _ = attempt.try_send(());
+                    true
+                })),
+            )
+            .unwrap();
+        attempted.recv_timeout(TEST_TIMEOUT).unwrap();
+        thread::sleep(Duration::from_millis(100));
         assert!(reader.advance_exit_drain(started, started, false, started + EXIT_DRAIN_LIMIT));
         assert_eq!(
             writer.write(b"later").unwrap_err().kind(),
@@ -2730,15 +2758,20 @@ mod tests {
         );
 
         let deadline = Instant::now() + TEST_TIMEOUT;
-        while !pump.is_finished() {
+        while !pump.is_finished() || !writer_worker.is_finished() {
             reader.read(&mut [0; MAX_READ_CHUNK]);
             assert!(
                 Instant::now() < deadline,
-                "native PTY read stayed blocked after cutoff"
+                "native PTY I/O stayed blocked after cutoff (reader finished: {}, writer \
+                 finished: {})",
+                pump.is_finished(),
+                writer_worker.is_finished()
             );
             thread::park_timeout(IO_RETRY_INTERVAL);
         }
         pump.join().unwrap();
+        writer_worker.join().unwrap();
+        assert_eq!(failed_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
         assert_eq!(reader.output_end(), Some(PtyOutputEnd::DrainTimeout));
         if require_release {
             pty.resize(81, 24, 8, 16).unwrap();
