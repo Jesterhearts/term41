@@ -617,7 +617,7 @@ impl PendingCreate {
 enum ConfigGeneration {}
 
 #[cfg(target_os = "linux")]
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct ConfigGeneration {
     target: PathBuf,
     device: u64,
@@ -626,6 +626,7 @@ struct ConfigGeneration {
     modified: (i64, i64),
     changed: (i64, i64),
     links: u64,
+    mode: u32,
 }
 
 impl ConfigGeneration {
@@ -660,11 +661,12 @@ impl ConfigGeneration {
             modified: (metadata.mtime(), metadata.mtime_nsec()),
             changed: (metadata.ctime(), metadata.ctime_nsec()),
             links: metadata.nlink(),
+            mode: metadata.mode(),
         }
     }
 
     #[cfg(target_os = "linux")]
-    fn matches(
+    fn same_file_and_mtime(
         &self,
         other: &Self,
     ) -> bool {
@@ -673,7 +675,18 @@ impl ConfigGeneration {
             && self.inode == other.inode
             && self.len == other.len
             && self.modified == other.modified
-            && (self.changed == other.changed || self.links != other.links)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn changed_while_loading(
+        &self,
+        observed: Option<Self>,
+    ) -> Option<PublicationLoad> {
+        match observed {
+            Some(observed) if *self == observed => None,
+            Some(observed) if self.same_file_and_mtime(&observed) => Some(PublicationLoad::Retry),
+            _ => Some(PublicationLoad::Superseded),
+        }
     }
 
     fn load(
@@ -699,9 +712,11 @@ impl ConfigGeneration {
         read_busy: bool,
         acquire_lease: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
     ) -> PublicationLoad {
-        if !Self::read(path).is_some_and(|generation| self.matches(&generation)) {
+        let Some(snapshot) = Self::read(path).filter(|snapshot| self.same_file_and_mtime(snapshot))
+        else {
             return PublicationLoad::Superseded;
-        }
+        };
+        let metadata_changed = *self != snapshot;
         let read_error = |source| ConfigLoadError::Read {
             path: path.to_owned(),
             source,
@@ -711,7 +726,11 @@ impl ConfigGeneration {
             Err(source) => {
                 return PublicationLoad::Ready((
                     Err(read_error(source)),
-                    ReloadStatus::Confidence(ConfigReload::Unconfirmed),
+                    if metadata_changed {
+                        ReloadStatus::MetadataChanged
+                    } else {
+                        ReloadStatus::Confidence(ConfigReload::Unconfirmed)
+                    },
                 ));
             }
         };
@@ -719,24 +738,40 @@ impl ConfigGeneration {
         let busy = lease
             .as_ref()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
-        if !file.metadata().is_ok_and(|metadata| {
-            self.matches(&Self::from_metadata(self.target.clone(), &metadata))
-        }) {
-            return PublicationLoad::Superseded;
+        if let Some(change) = snapshot.changed_while_loading(
+            file.metadata()
+                .ok()
+                .map(|metadata| Self::from_metadata(snapshot.target.clone(), &metadata)),
+        ) {
+            return change;
         }
-        if busy && !read_busy {
-            return PublicationLoad::Busy(None);
+        if busy && (!read_busy || metadata_changed) {
+            return PublicationLoad::Retry;
+        }
+        if metadata_changed && let Err(error) = &lease {
+            let source = std::io::Error::new(
+                error.kind(),
+                format!(
+                    "file metadata changed after saving and Linux read lease is unavailable \
+                     ({error}); save again to retry"
+                ),
+            );
+            return PublicationLoad::Ready((
+                Err(read_error(source)),
+                ReloadStatus::MetadataChanged,
+            ));
         }
         let contents = crate::read_regular_file(&file, MAX_CONFIG_BYTES);
-        if !Self::read(path).is_some_and(|generation| self.matches(&generation)) {
-            return PublicationLoad::Superseded;
+        if let Some(change) = snapshot.changed_while_loading(Self::read(path)) {
+            return change;
         }
         drop(file);
         let contents = contents.map_err(read_error);
         if busy {
-            return PublicationLoad::Busy(Some(contents));
+            return PublicationLoad::Busy(contents);
         }
         let status = match lease {
+            Ok(()) if metadata_changed => ReloadStatus::MetadataChanged,
             Ok(()) => ReloadStatus::Confidence(ConfigReload::Confirmed),
             Err(error) => ReloadStatus::LeaseUnavailable(error),
         };
@@ -786,7 +821,9 @@ enum PublicationLoad {
     #[cfg(target_os = "linux")]
     Ready((Result<String, ConfigLoadError>, ReloadStatus)),
     #[cfg(target_os = "linux")]
-    Busy(Option<Result<String, ConfigLoadError>>),
+    Busy(Result<String, ConfigLoadError>),
+    #[cfg(target_os = "linux")]
+    Retry,
     #[cfg(target_os = "linux")]
     Superseded,
 }
@@ -800,6 +837,8 @@ enum ReloadStatus {
     Confidence(ConfigReload),
     #[cfg(target_os = "linux")]
     LeaseUnavailable(std::io::Error),
+    #[cfg(target_os = "linux")]
+    MetadataChanged,
 }
 
 impl ReloadStatus {
@@ -807,7 +846,7 @@ impl ReloadStatus {
         match self {
             Self::Confidence(confidence) => *confidence,
             #[cfg(target_os = "linux")]
-            Self::LeaseUnavailable(_) => ConfigReload::Unconfirmed,
+            Self::LeaseUnavailable(_) | Self::MetadataChanged => ConfigReload::Unconfirmed,
         }
     }
 
@@ -817,31 +856,36 @@ impl ReloadStatus {
         path: &Path,
         deferred: &[&str],
     ) -> Option<String> {
-        let Self::LeaseUnavailable(error) = self else {
-            return None;
-        };
         if deferred.is_empty() {
             return None;
         }
         let settings = deferred.join(", ");
         let path = path.display();
+        let reason = match self {
+            Self::Confidence(_) => return None,
+            Self::LeaseUnavailable(error) => format!(
+                "Linux read lease unavailable ({error}). Restart term41 after saving to apply \
+                 these settings."
+            ),
+            Self::MetadataChanged => {
+                "file metadata changed after saving. Save again to apply these settings.".into()
+            }
+        };
         Some(format!(
-            "Deferred config settings: {settings}. Could not confirm the save of {path}: Linux \
-             read lease unavailable ({error}). Restart term41 after saving to apply these \
-             settings."
+            "Deferred config settings: {settings}. Could not confirm the save of {path}: {reason}"
         ))
     }
 }
 
 type ConfigReplacement = (Result<ParsedConfig, ConfigLoadError>, ReloadStatus);
 
-struct ConfigBusy;
+struct ConfigRetry;
 
 impl PendingConfig {
     fn load(
         &self,
         path: &Path,
-    ) -> Result<Option<ConfigReplacement>, ConfigBusy> {
+    ) -> Result<Option<ConfigReplacement>, ConfigRetry> {
         match self {
             Self::Confirmed(Some(generation)) => match generation.load(path, false) {
                 #[cfg(target_os = "linux")]
@@ -850,7 +894,7 @@ impl PendingConfig {
                     status,
                 ))),
                 #[cfg(target_os = "linux")]
-                PublicationLoad::Busy(_) => Err(ConfigBusy),
+                PublicationLoad::Busy(_) | PublicationLoad::Retry => Err(ConfigRetry),
                 #[cfg(target_os = "linux")]
                 PublicationLoad::Superseded => Ok(None),
             },
@@ -964,20 +1008,22 @@ fn watch_config_events(
                                     ..create
                                 });
                                 publication_retry = Some(Instant::now() + DEBOUNCE);
-                                text.map(|text| {
-                                    (
-                                        text.and_then(|text| {
-                                            parse_loaded_config(config_path, &text)
-                                        }),
-                                        ReloadStatus::Confidence(ConfigReload::Unconfirmed),
-                                    )
-                                })
+                                Some((
+                                    text.and_then(|text| parse_loaded_config(config_path, &text)),
+                                    ReloadStatus::Confidence(ConfigReload::Unconfirmed),
+                                ))
+                            }
+                            #[cfg(target_os = "linux")]
+                            PublicationLoad::Retry => {
+                                pending_config_create = Some(create);
+                                publication_retry = Some(Instant::now() + DEBOUNCE);
+                                None
                             }
                         }
                     } else {
                         match pending.load(config_path) {
                             Ok(replacement) => replacement,
-                            Err(ConfigBusy) => {
+                            Err(ConfigRetry) => {
                                 pending_config = Some(pending);
                                 publication_retry = Some(Instant::now() + DEBOUNCE);
                                 None
@@ -1013,16 +1059,25 @@ fn watch_config_events(
                             status.deferred_settings_warning(config_path, &installed.deferred)
                         {
                             warn!("{warning}");
-                            tracing::warn!(
-                                target: "term41::user_notification",
-                                "Config settings deferred; restart term41 after saving."
-                            );
+                            let advice = if matches!(status, ReloadStatus::MetadataChanged) {
+                                "save the config again."
+                            } else {
+                                "restart term41 after saving."
+                            };
+                            tracing::warn!(target: "term41::user_notification", "Config settings deferred; {advice}");
                         }
                         refresh_watches(&mut paths, &mut watcher, config_path, current);
                         true
                     }
-                    Some((Err(error), _)) => {
+                    Some((Err(error), _status)) => {
                         warn!("{error}; keeping the last valid configuration");
+                        #[cfg(target_os = "linux")]
+                        if matches!(_status, ReloadStatus::MetadataChanged) {
+                            tracing::warn!(
+                                target: "term41::user_notification",
+                                "Config changed after saving and could not be reloaded; check its permissions and save again."
+                            );
+                        }
                         false
                     }
                     None => false,
@@ -2353,6 +2408,116 @@ mod tests {
                 std::fs::remove_dir_all(base).unwrap();
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn chmod_after_queued_save_retries_without_confirming_changed_metadata() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        use notify::event::AccessKind;
+        use notify::event::AccessMode;
+        use notify::event::CreateKind;
+        use notify::event::MetadataKind;
+        use notify::event::ModifyKind;
+
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "term41-config-chmod-after-save-{}-{stamp}",
+            std::process::id()
+        ));
+        let path = base.join("config.toml");
+        let watcher = watch_config_dir(&path, |_| {}).unwrap();
+        let current = Mutex::new(Some(Config {
+            opacity: 0.7,
+            scrollback_lines: 50_000,
+            command_editor: crate::CommandEditorConfig {
+                max_persistent_history_per_dir: 2_000,
+                ..Default::default()
+            },
+            ..Config::default()
+        }));
+        std::thread::scope(|scope| {
+            let (send, events) = watch_event_channel();
+            let (changed, changes) = mpsc::channel();
+            let report = |kind, touched: &Path| {
+                send.send(WatchMessage::event(
+                    Ok(Event::new(kind).add_path(touched.to_owned())),
+                    &path,
+                ))
+                .unwrap();
+            };
+            let save = EventKind::Access(AccessKind::Close(AccessMode::Write));
+            std::fs::write(
+                &path,
+                "opacity = 0.5\nscrollback_lines = 1000\n[command_editor]\nmax_persistent_history_per_dir = 20",
+            )
+            .unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            report(save, &path);
+            let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            report(
+                EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+                &path,
+            );
+            report(EventKind::Create(CreateKind::Folder), &base.join("scripts"));
+            send.send(WatchMessage::Flush(
+                Instant::now() + Duration::from_secs(30),
+            ))
+            .unwrap();
+            let watched = &path;
+            let shared = &current;
+            scope.spawn(move || {
+                watch_config_events(
+                    watcher,
+                    events,
+                    watched,
+                    shared,
+                    WatchPaths::default(),
+                    CompletionCatalogs::default(),
+                    |change| changed.send(change).unwrap(),
+                );
+            });
+            assert_eq!(
+                changes
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .persistent_history_trim,
+                None
+            );
+            assert_eq!(current.lock().as_ref().unwrap().opacity, 0.7);
+            drop(writer);
+            assert_eq!(
+                changes
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .persistent_history_trim,
+                None
+            );
+            {
+                let config = current.lock();
+                let config = config.as_ref().unwrap();
+                assert_eq!(config.reload, ConfigReload::Unconfirmed);
+                assert_eq!(config.opacity, 0.5);
+                assert_eq!(config.scrollback_lines, 50_000);
+                assert_eq!(config.command_editor.max_persistent_history_per_dir, 2_000);
+            }
+
+            report(save, &path);
+            assert_eq!(
+                changes
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .persistent_history_trim,
+                Some(20)
+            );
+            let config = current.lock();
+            let config = config.as_ref().unwrap();
+            assert_eq!(config.reload, ConfigReload::Confirmed);
+            assert_eq!(config.scrollback_lines, 1_000);
+        });
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(target_os = "linux")]
