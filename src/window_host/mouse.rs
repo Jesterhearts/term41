@@ -141,25 +141,30 @@ pub(crate) fn handle_cursor_moved(
         );
     }
 
-    let menu_hit = {
+    let hit = pointer_hit_at(host);
+    let menu_hover_changed = {
         let mut state = host.render.input_state.lock();
-        let hit = popup_hit_at(&state, &host.metrics, (x, y));
+        let mut changed = false;
         if let Some(menu) = state.tab_context_menu.as_mut() {
-            menu.hovered_item = match hit {
-                Some(PopupHit::Tab(_, _, idx)) => Some(idx),
+            let hovered_item = match hit {
+                PointerHit::Popup(PopupHit::Tab(_, _, idx)) => Some(idx),
                 _ => None,
             };
+            changed |= menu.hovered_item != hovered_item;
+            menu.hovered_item = hovered_item;
         }
         if let Some(popup) = state.gutter_popup.as_mut() {
-            popup.hovered_item = match hit {
-                Some(PopupHit::Gutter(idx)) => Some(idx),
+            let hovered_item = match hit {
+                PointerHit::Popup(PopupHit::Gutter(idx)) => Some(idx),
                 _ => None,
             };
+            changed |= popup.hovered_item != hovered_item;
+            popup.hovered_item = hovered_item;
         }
-        hit
+        changed
     };
 
-    if menu_hit.is_some() {
+    if matches!(hit, PointerHit::Popup(_)) {
         host.mouse.last_motion_position = None;
         notify_interaction_changed(
             &host.input,
@@ -200,8 +205,16 @@ pub(crate) fn handle_cursor_moved(
         return;
     }
 
-    if search_bar_tab_at_pointer(host).is_some() {
+    if matches!(hit, PointerHit::Find(_)) {
         host.mouse.last_motion_position = None;
+        if menu_hover_changed {
+            notify_interaction_changed(
+                &host.input,
+                &mut host.render,
+                &host.startup,
+                host.window.as_ref(),
+            );
+        }
         return;
     }
 
@@ -459,8 +472,12 @@ pub(crate) fn handle_mouse_input(
 
     if handle_window_mouse_input(host, pressed, button) == MouseHandling::Handled
         || handle_tab_bar_mouse_input(host, pressed, button) == MouseHandling::Handled
-        || handle_popup_mouse_input(host, pressed, button) == MouseHandling::Handled
-        || handle_search_mouse_input(host, pressed, button) == MouseHandling::Handled
+    {
+        return;
+    }
+    let hit = pointer_hit_at(host);
+    if handle_popup_mouse_input(host, pressed, button, hit) == MouseHandling::Handled
+        || handle_search_mouse_input(host, pressed, button, hit) == MouseHandling::Handled
         || handle_editor_mouse_input(host, pressed, button) == MouseHandling::Handled
     {
         return;
@@ -772,17 +789,13 @@ fn handle_popup_mouse_input(
     host: &mut WindowHost,
     pressed: bool,
     button: MouseButton,
+    hit: PointerHit,
 ) -> MouseHandling {
     if !pressed {
         return MouseHandling::Unhandled;
     }
     let left_press = button == MouseButton::Left;
-    let hit = popup_hit_at(
-        &host.render.input_state.lock(),
-        &host.metrics,
-        host.mouse.pos,
-    );
-    if let Some(hit) = hit {
+    if let PointerHit::Popup(hit) = hit {
         if left_press {
             match hit {
                 PopupHit::Tab(action, tab_id, _) => {
@@ -811,7 +824,7 @@ fn handle_popup_mouse_input(
     if left_press && gutter_open {
         close_gutter_popup(&host.render, &mut host.input);
     }
-    let in_gutter = left_press && is_in_gutter(&host.mouse, &host.render);
+    let in_gutter = left_press && matches!(hit, PointerHit::Gutter);
     let opened = if in_gutter {
         let (_, screen_row) = cell_at(host, host.mouse.pos.0, host.mouse.pos.1);
         open_gutter_popup(host, screen_row)
@@ -837,8 +850,9 @@ fn handle_search_mouse_input(
     host: &mut WindowHost,
     pressed: bool,
     button: MouseButton,
+    hit: PointerHit,
 ) -> MouseHandling {
-    let Some(tab_id) = search_bar_tab_at_pointer(host) else {
+    let PointerHit::Find(tab_id) = hit else {
         return MouseHandling::Unhandled;
     };
     if pressed {
@@ -1467,13 +1481,10 @@ pub(crate) fn handle_mouse_wheel(
     }
     if owner.is_some()
         || is_in_tab_bar(&host.mouse, &host.render)
-        || search_bar_tab_at_pointer(host).is_some()
-        || popup_hit_at(
-            &host.render.input_state.lock(),
-            &host.metrics,
-            host.mouse.pos,
+        || matches!(
+            pointer_hit_at(host),
+            PointerHit::Find(_) | PointerHit::Popup(_)
         )
-        .is_some()
     {
         return;
     }
@@ -2231,6 +2242,35 @@ fn update_resize_cursor(host: &WindowHost) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PointerHit {
+    Popup(PopupHit),
+    Find(TabId),
+    Gutter,
+    Other,
+}
+
+fn pointer_hit_at(host: &WindowHost) -> PointerHit {
+    let pos = host.mouse.pos;
+    let gutter_width = {
+        let state = host.render.input_state.lock();
+        if let Some(hit) = popup_hit_at(&state, &host.metrics, pos) {
+            return PointerHit::Popup(hit);
+        }
+        state.gutter_width
+    };
+    if let Some(tab_id) = search_bar_tab_at_pointer(host) {
+        PointerHit::Find(tab_id)
+    } else if (0.0..f64::from(gutter_width.min(host.metrics.window_size.0))).contains(&pos.0)
+        && (0.0..f64::from(host.metrics.window_size.1)).contains(&pos.1)
+    {
+        PointerHit::Gutter
+    } else {
+        PointerHit::Other
+    }
+}
+
+#[derive(Clone, Copy)]
 enum PopupHit {
     Tab(TabMenuAction, TabId, usize),
     Gutter(usize),
@@ -2279,14 +2319,6 @@ fn tab_menu_item_at(
     let idx = ((fy - py) / state.cell_height as f32) as usize;
     let action = TAB_MENU_ITEMS.get(idx)?.action;
     Some(PopupHit::Tab(action, menu.tab_id, idx))
-}
-
-pub(crate) fn is_in_gutter(
-    mouse: &MouseRuntime,
-    render: &RenderRuntime,
-) -> bool {
-    let (_, _, gutter_w, _) = layout_snapshot(render);
-    gutter_w > 0 && (mouse.pos.0.max(0.0) as u32) < gutter_w
 }
 
 #[cfg(test)]
@@ -2353,6 +2385,110 @@ mod tests {
             rx.try_recv(),
             Ok(RenderEvent::Action(Action::CloseWindow))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_band_is_not_a_gutter_target_and_still_dismisses_the_menu() {
+        use crate::window_host::tests::headless_host;
+        use crate::window_host::tests::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.clipboard
+            .set(ClipboardKind::Clipboard, "find clipboard");
+        term.clipboard.set(ClipboardKind::Primary, "find primary");
+        term.process(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07ab\r\n\x1b]133;C\x07one\r\ntwo\r\nthree\r\n\x1b]133;D;0\x07",
+        );
+        term.process(b"\x1b]133;A\x07$ next");
+        term.set_viewport_offset(u32::MAX);
+        term.update_search(view::SearchAction::Open);
+        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let terminal = endpoint.terminal.clone();
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.tab_order = vec![tab];
+            state.tab_count = 1;
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.gutter_width = 12;
+        }
+        let find_top = f64::from(renderer41::layout::tab_bar_height(16) + 4 * 16);
+        host.metrics.window_size = (172, find_top as u32 + 16);
+        let click = |host: &mut WindowHost| {
+            handle_mouse_input(host, true, MouseButton::Left, false);
+            handle_mouse_input(host, false, MouseButton::Left, false);
+        };
+
+        handle_cursor_moved(&mut host, 8.0, find_top, false);
+        click(&mut host);
+        assert!(host.render.input_state.lock().gutter_popup.is_none());
+        assert!(terminal.lock().selection().is_none());
+        assert!(!host.mouse.left_drag_active);
+
+        handle_cursor_moved(&mut host, 8.0, find_top - 1.0, false);
+        click(&mut host);
+        assert!(host.render.input_state.lock().gutter_popup.is_some());
+        assert!(terminal.lock().selection().is_some());
+
+        handle_cursor_moved(&mut host, 32.0, find_top, false);
+        assert_eq!(
+            host.render
+                .input_state
+                .lock()
+                .gutter_popup
+                .as_ref()
+                .unwrap()
+                .hovered_item,
+            Some(3)
+        );
+        handle_mouse_wheel(&mut host, 0.0, -1.0, false);
+        assert!(host.render.input_state.lock().gutter_popup.is_some());
+        handle_cursor_moved(&mut host, 8.0, find_top, false);
+        assert!(
+            host.render
+                .input_state
+                .lock()
+                .gutter_popup
+                .as_ref()
+                .unwrap()
+                .hovered_item
+                .is_none()
+        );
+        handle_mouse_wheel(&mut host, 0.0, -1.0, false);
+        assert!(host.render.input_state.lock().gutter_popup.is_some());
+        click(&mut host);
+        assert!(host.render.input_state.lock().gutter_popup.is_none());
+        assert!(terminal.lock().selection().is_none());
+
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            handle_mouse_input(&mut host, true, button, false);
+            handle_mouse_input(&mut host, false, button, false);
+            assert!(matches!(
+                host.input.endpoints[&tab]
+                    .pending_local_paste
+                    .as_ref()
+                    .map(|paste| paste.destination),
+                Some(LocalPasteDestination::Search)
+            ));
+            host.input
+                .endpoints
+                .get_mut(&tab)
+                .unwrap()
+                .pending_local_paste = None;
+        }
+
+        handle_cursor_moved(&mut host, 32.0, find_top - 1.0, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        assert!(host.mouse.left_drag_active);
+        handle_cursor_moved(&mut host, 32.0, find_top, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert!(!host.mouse.left_drag_active);
     }
 
     fn report_position(
