@@ -62,7 +62,9 @@ struct FrameTiming {
 }
 
 struct Picture {
-    pixels: Vec<u8>,
+    // pack_picture converts every decoded format to RGBA before lookahead.
+    image: Image,
+    bytes: usize,
     timing: FrameTiming,
 }
 
@@ -103,23 +105,24 @@ impl Rotation {
         self,
         image: Image,
         bytes: usize,
-    ) -> oxideav_image::Result<Vec<u8>> {
+        mut pixels: Vec<u8>,
+    ) -> Vec<u8> {
+        debug_assert_eq!(image.format(), PixelFormat::Rgba);
+        let plane = &image.frame().image_planes()[0];
+        let (width, height) = (image.width() as usize, image.height() as usize);
+        pixels.clear();
+        pixels.reserve(bytes);
         match self {
-            Self::None => image.to_rgba8(),
-            Self::Half => {
-                let mut pixels = image.to_rgba8()?;
-                pixels.as_chunks_mut::<4>().0.reverse();
-                Ok(pixels)
+            Self::None | Self::Half => {
+                for y in 0..height {
+                    let start = y * plane.stride;
+                    pixels.extend_from_slice(&plane.data[start..start + width * 4]);
+                }
+                if matches!(self, Self::Half) {
+                    pixels.as_chunks_mut::<4>().0.reverse();
+                }
             }
             Self::Clockwise | Self::Counterclockwise => {
-                let image = if image.format() == PixelFormat::Rgba {
-                    image
-                } else {
-                    image.to_format(PixelFormat::Rgba)?
-                };
-                let plane = &image.frame().image_planes()[0];
-                let (width, height) = (image.width() as usize, image.height() as usize);
-                let mut pixels = Vec::with_capacity(bytes);
                 for y in 0..width {
                     for x in 0..height {
                         let (sx, sy) = if matches!(self, Self::Clockwise) {
@@ -131,9 +134,9 @@ impl Rotation {
                         pixels.extend_from_slice(&plane.data[offset..offset + 4]);
                     }
                 }
-                Ok(pixels)
             }
         }
+        pixels
     }
 }
 
@@ -287,11 +290,20 @@ impl FrameReader {
                 "video dimensions changed during playback",
             ));
         }
-        let pixels = self
-            .rotation
-            .pack_rgba(image, bytes)
-            .map_err(|e| Error::invalid(e.to_string()))?;
-        Ok(Picture { pixels, timing })
+        // Validate conversion during the first-frame probe. Defer packing
+        // until the caller supplies the destination slot, even for lookahead.
+        let image = if image.format() == PixelFormat::Rgba {
+            image
+        } else {
+            image
+                .to_format(PixelFormat::Rgba)
+                .map_err(|e| Error::invalid(e.to_string()))?
+        };
+        Ok(Picture {
+            image,
+            bytes,
+            timing,
+        })
     }
 
     fn pull(&mut self) -> oxideav_core::Result<Option<Picture>> {
@@ -340,7 +352,10 @@ impl FrameReader {
         }
     }
 
-    fn timed_frame(&mut self) -> oxideav_core::Result<Option<(Vec<u8>, Duration)>> {
+    fn timed_frame(
+        &mut self,
+        output: &mut Vec<u8>,
+    ) -> oxideav_core::Result<Option<(Vec<u8>, Duration)>> {
         if let Some(error) = self.lookahead_error.take() {
             return Err(error);
         }
@@ -370,15 +385,25 @@ impl FrameReader {
                 duration_from_timebase(d, self.stream.time_base)
             })
         };
+        let pixels = self
+            .rotation
+            .pack_rgba(picture.image, picture.bytes, std::mem::take(output));
         self.last_delay = delay;
-        Ok(Some((picture.pixels, delay)))
+        Ok(Some((pixels, delay)))
     }
 
     pub fn next_frame(&mut self) -> Option<(Vec<u8>, Duration)> {
+        self.next_into(&mut Vec::new())
+    }
+
+    fn next_into(
+        &mut self,
+        output: &mut Vec<u8>,
+    ) -> Option<(Vec<u8>, Duration)> {
         if self.failed {
             return None;
         }
-        self.timed_frame().unwrap_or_else(|e| {
+        self.timed_frame(output).unwrap_or_else(|e| {
             log::warn!("media decode: {e}");
             self.failed = true;
             None
@@ -386,13 +411,20 @@ impl FrameReader {
     }
 
     pub fn next_frame_looping(&mut self) -> Option<(Vec<u8>, Duration)> {
-        if let Some(frame) = self.next_frame() {
+        self.next_frame_reusing(Vec::new())
+    }
+
+    pub(crate) fn next_frame_reusing(
+        &mut self,
+        mut output: Vec<u8>,
+    ) -> Option<(Vec<u8>, Duration)> {
+        if let Some(frame) = self.next_into(&mut output) {
             return Some(frame);
         }
         if self.failed || !self.seek_to_start() {
             return None;
         }
-        self.next_frame()
+        self.next_into(&mut output)
     }
 
     /// Reopen the shared bytes: not every container supports seeking, and
@@ -449,7 +481,7 @@ pub fn decode(
     let height = reader.height;
     let mut frames: Vec<Frame> = Vec::new();
     loop {
-        match reader.timed_frame() {
+        match reader.timed_frame(&mut Vec::new()) {
             Ok(Some((pixels, delay))) => frames.push(Frame { pixels, delay }),
             Ok(None) => break,
             Err(Error::ResourceExhausted(_)) => return None,
@@ -617,7 +649,7 @@ mod tests {
             let image = Image::from_video_frame(frame, &params).unwrap();
             let rotation = Rotation::from_matrix(matrix);
             assert_eq!(rotation.dimensions(3, 2), dimensions);
-            let result = rotation.pack_rgba(image, 24).unwrap();
+            let result = rotation.pack_rgba(image, 24, Vec::new());
             assert_eq!(result.len(), 24);
             assert_eq!(result.as_chunks::<4>().0, order.map(|index| pixels[index]));
         }
@@ -745,9 +777,11 @@ mod tests {
         // frame 1 of the next loop, not None.
         let f1 = reader.next_frame_looping().expect("frame 1");
         let f2 = reader.next_frame_looping().expect("frame 2");
-        let f3 = reader.next_frame_looping().expect("frame 1 of loop 2");
-        assert_eq!(f1.0.len(), 8, "2×1 RGBA");
+        let buffer = f2.0.as_ptr();
         assert_eq!(f2.0.len(), 8);
+        let f3 = reader.next_frame_reusing(f2.0).expect("frame 1 of loop 2");
+        assert_eq!(f3.0.as_ptr(), buffer);
+        assert_eq!(f1.0.len(), 8, "2×1 RGBA");
         assert_eq!(f3.0.len(), 8);
         // Loop restart should land on frame 1 again - same pixel data as f1.
         assert_eq!(f1.0, f3.0, "first-frame content matches across loops");

@@ -256,8 +256,12 @@ impl Background {
         if !self.is_visible() {
             return;
         }
-        let current = self.playback.advance();
-        for frame in current.iter().chain(self.initial_frame.iter()) {
+        let current = self.playback.advance_borrowed();
+        for frame in current
+            .as_deref()
+            .into_iter()
+            .chain(self.initial_frame.iter())
+        {
             if let Some(pixels) = self.upload.premultiplied_pixels(frame) {
                 upload_frame(queue, &self.texture, pixels);
                 if frame.delay.is_none() {
