@@ -1,10 +1,10 @@
 [package]
 name         = "term41"
-version      = "0.2.2"
+version      = "0.3.0"
 edition      = "2024"
-default-run  = "term41"
 rust-version = "1.95.0"
 license      = "Unlicense"
+default-run  = "term41"
 
 [workspace]
 members = [
@@ -162,17 +162,16 @@ rustix = { version = "1.1.6", features = ["event", "fs", "process"] }
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
-default              = ["hardware-accelerated", "oxideav", "vulkan", "wayland-data-control"]
-deadlock-detection   = ["parking_lot/deadlock_detection"]
-windows-desktop-launcher = []
+default                  = ["hardware-accelerated", "oxideav", "vulkan", "wayland-data-control"]
+deadlock-detection       = ["parking_lot/deadlock_detection"]
 # Use the GPU renderer. Without this feature, keep the software presenter.
-hardware-accelerated = ["dep:renderer-hw41"]
+hardware-accelerated     = ["dep:renderer-hw41"]
 # Optional in-memory GIF and video decoding.
-oxideav              = ["renderer-hw41?/oxideav", "renderer-sw41/oxideav"]
+oxideav                  = ["renderer-hw41?/oxideav", "renderer-sw41/oxideav"]
 # Adds a hook which tracks Ctrl+C hits in the PTY output stream, allowing us
 # to measure end-to-end latency of Ctrl+C for performance testing. Used only
 # for development.
-testonly-perf-ctrl-c = []
+testonly-perf-ctrl-c     = []
 # Pulls in the wgpu vulkan feature, enabling pipeline caching on Vulkan.
 # The cache can improve startup times by avoiding shader compilation,
 # but vulkan sometimes just takes O(seconds) to startup even with caching.
@@ -181,12 +180,13 @@ testonly-perf-ctrl-c = []
 # W/ software startup, the delay should be hidden, but if you want the fastest
 # time to handoff from software to GPU rendering, you can disable this and use
 # wgpu's OpenGL backend.
-vulkan               = ["renderer-hw41?/vulkan"]
+vulkan                   = ["renderer-hw41?/vulkan"]
 # Enables arboard's zwlr_data_control_manager_v1 backend on Wayland, giving
 # access to compositors that implement the protocol (sway, wayfire, Hyprland,
 # etc.) without requiring a focused-window hack. Disable only for
 # environments where the dependency is unavailable.
-wayland-data-control = ["clip41/wayland-data-control"]
+wayland-data-control     = ["clip41/wayland-data-control"]
+windows-desktop-launcher = []
 
 [lints]
 workspace = true

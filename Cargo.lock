@@ -579,7 +579,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clip41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "arboard",
  "log",
@@ -617,7 +617,7 @@ dependencies = [
 
 [[package]]
 name = "commands41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "nucleo-matcher",
  "unicode-segmentation",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "config41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "dirs 7.0.0",
  "libc",
@@ -1343,7 +1343,7 @@ dependencies = [
 
 [[package]]
 name = "font41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "bitflags 2.13.2",
  "flate2",
@@ -1615,7 +1615,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "history41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "parking_lot 0.13.0",
  "rusqlite",
@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "hooks41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.4.4",
  "log",
@@ -1727,7 +1727,7 @@ dependencies = [
 
 [[package]]
 name = "image41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "atoi",
  "base64 0.23.1",
@@ -3573,7 +3573,7 @@ dependencies = [
 
 [[package]]
 name = "pty-pipe41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "getrandom 0.4.4",
  "hooks41",
@@ -3925,7 +3925,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "renderer-hw41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "atomic-write-file",
  "bytemuck",
@@ -3948,7 +3948,7 @@ dependencies = [
 
 [[package]]
 name = "renderer-sw41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "commands41",
  "config41",
@@ -3968,7 +3968,7 @@ dependencies = [
 
 [[package]]
 name = "renderer41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "commands41",
  "config41",
@@ -4153,7 +4153,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "selftest41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "crossterm",
  "pty-pipe41",
@@ -4265,7 +4265,7 @@ dependencies = [
 
 [[package]]
 name = "shellhist41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "log",
  "rustix 1.1.6",
@@ -4624,7 +4624,7 @@ dependencies = [
 
 [[package]]
 name = "term41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "arc-swap",
  "bitflags 2.13.2",
@@ -4695,7 +4695,7 @@ dependencies = [
 
 [[package]]
 name = "terminal41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "bitflags 2.13.2",
@@ -5215,7 +5215,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "utils41"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "palette",
 ]
@@ -5271,11 +5271,11 @@ dependencies = [
 
 [[package]]
 name = "vte-mode41"
-version = "0.2.2"
+version = "0.3.0"
 
 [[package]]
 name = "vtepp"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "pulp",
  "smol_str 0.3.7",

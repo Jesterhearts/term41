@@ -2,6 +2,46 @@
 
 All notable changes to `term41` are documented here.
 
+## [0.3.0] - 2026-12-12
+
+Summarizes changes since `0.2.2`.
+
+### Added
+
+- Open a new window with `Ctrl+Shift+N` and drag a live tab to another window's tab bar to move the
+  session without restarting it.
+- Review incoming iTerm2 and Kitty file downloads and choose where to save each file. Kitty
+  downloads support regular files, including zlib-compressed transfers.
+- On Windows, build the optional `term41-desktop.exe` launcher with
+  `--features windows-desktop-launcher` to open a terminal without an extra console window.
+- Lua scripts can replace or append to the status line.
+
+### Changed
+
+- Running `term41` again normally opens a window in the existing process. After upgrading, close all
+  windows and relaunch term41 to use the new version. Use `--cmd` for a dedicated process.
+- Software-only builds (`--no-default-features`) now omit `renderer-hw41` and `wgpu`.
+- Clipboard operations run off the window thread. Multiline pastes require confirmation, and
+  `Ctrl+C` can interrupt a paste.
+- History deletion now shows full commands and working directories for review. History suggestions
+  refresh when another instance saves a command.
+- Limited recording size and Lua resource use, and restricted which files Kitty graphics can read.
+
+### Fixed
+
+- Preserved wrapped text, scrollback position, and inline images across resizes. Find can match text
+  across wrapped rows and keep searching while output scrolls.
+- Fixed font fallback, emoji width, and clipping of tall glyphs. Corrected image placement and
+  scaling in both renderers.
+- Fixed multiline history recall, shell history filtering, and completion fallback when the command
+  editor has no suggestion.
+- Fixed lost or misdirected input during clipboard operations, tab transfers, and input method
+  composition.
+- Restored config reloads after files or directories are replaced. Confirmed scrollback limits now
+  apply to existing tabs.
+- Fixed GPU startup and quit confirmation on macOS, dead key input on Linux, and shell lookup and
+  launch errors on Windows.
+
 ## [0.2.2] - 2026-12-03
 
 Summarizes changes since `0.2.1`.
@@ -253,3 +293,4 @@ Generated from the changes between tags `0.1.0` and `0.1.1`.
 [0.2.0]: https://gitlab.com/Jesterhearts/term41/compare/0.1.1...0.2.0
 [0.2.1]: https://gitlab.com/Jesterhearts/term41/compare/0.2.0...0.2.1
 [0.2.2]: https://gitlab.com/Jesterhearts/term41/compare/0.2.1...0.2.2
+[0.3.0]: https://gitlab.com/Jesterhearts/term41/compare/0.2.2...0.3.0

@@ -51,7 +51,8 @@ What I wanted out of this terminal was pretty straightforward:
   and user-defined keys
 - shell integration, tabs, scrollback search, hyperlinks, and background images
 
-Release notes live in [CHANGELOG.md](CHANGELOG.md).
+In [0.3.0](CHANGELOG.md), you can move live tabs between windows, review incoming file downloads,
+and install a software-only build without GPU dependencies.
 
 <details>
 <summary><strong>Protocol and Spec Compatibility</strong></summary>
@@ -103,7 +104,7 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | Kitty graphics Unicode placeholders            | Supported   | `U=1` virtual placements render from `U+10EEEE` placeholder cells with row/column/image-id combining marks.                  |
 | Kitty graphics animation actions               | Supported   | Frame upload/editing, composition, deletion, client-driven selection, and timed playback with loading mode and loop limits.  |
 | Kitty graphics shared memory (`t=s`)           | Unplanned   | Rejected as a local cross-process attack surface.                                                                            |
-| Kitty file transfer (OSC 5113)                 | Partial     | Regular file downloads, including zlib, use the iTerm2 approval and save dialog. No uploads, links, or directory creation.    |
+| Kitty file transfer (OSC 5113)                 | Partial     | Regular file downloads, including zlib, use the iTerm2 approval and save dialog. No uploads, links, or directory creation.   |
 | Kitty text sizing protocol                     | Supported   | OSC 66 on the main display: explicit widths, integer and fractional scales, and alignment.                                   |
 | Kitty mouse pointer shapes                     | Watching    | Reasonable if real applications use it; should stay scoped to terminal content.                                              |
 | Kitty color protocol additions                 | Watching    | Watch for real app demand beyond existing OSC 4/10/11 and DEC color support.                                                 |
@@ -121,9 +122,9 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | iTerm2 custom buttons                                | Unplanned | Host-defined UI that later emits input is too easy to confuse with trusted terminal controls.             |
 | OSC 1337 current-directory / user-var style metadata | Supported | `CurrentDir` and `SetUserVar` record untrusted session metadata.                                          |
 
-On Linux, the download save dialog requires a working XDG Desktop Portal with a file chooser
-backend for your desktop, or `zenity` on the app's `PATH` as a fallback. If neither is available,
-term41 shows a notification and does not save the file to a default location.
+On Linux, the download save dialog requires a working XDG Desktop Portal with a file chooser backend
+for your desktop, or `zenity` on the app's `PATH` as a fallback. If neither is available, term41
+shows a notification and does not save the file to a default location.
 
 Closing the last window cancels any download that has not started its final save. If the destination
 stops responding, term41 exits after a short grace period. A file named `.term41-download-*` may
@@ -192,7 +193,7 @@ set.
 
 ## Building
 
-If you just want to build it and run it:
+To build and run term41 from source, use Rust 1.95.0 or newer:
 
 ```sh
 cargo build --release
@@ -204,19 +205,19 @@ cargo run --release
 Releases are source-only. To build and install from the GitLab tag into your Cargo binary directory:
 
 ```sh
-cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.2.2 --locked term41
+cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.3.0 --locked term41
 ```
 
 The default install enables OxideAV-backed GIF/video decoding, Vulkan rendering, and Wayland
-data-control clipboard support. If you want the smallest dependency surface, or the fastest build
-times:
+data-control clipboard support. For software rendering without `renderer-hw41`, `wgpu`, or the other
+default features, use:
 
 ```sh
-cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.2.2 --locked --no-default-features term41
+cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.3.0 --locked --no-default-features term41
 ```
 
-The 0.2.2 tag still builds `renderer-hw41` and `wgpu` with `--no-default-features`. To omit those
-dependencies, build a current checkout with `--no-default-features`.
+After upgrading, close all term41 windows before launching the new version. Otherwise, the running
+process may open the new window.
 
 From a local checkout, use:
 
@@ -271,8 +272,8 @@ To use software rendering and disable the other default features:
 cargo build --release --no-default-features
 ```
 
-This checkout build does not include `renderer-hw41` or `wgpu`. To enable GIF and video decoding in
-software, add `--features oxideav`. To use OpenGL acceleration with the other defaults disabled, add
+This build does not include `renderer-hw41` or `wgpu`. To enable GIF and video decoding in software,
+add `--features oxideav`. To use OpenGL acceleration with the other defaults disabled, add
 `--features hardware-accelerated` instead.
 
 ### Logging
@@ -442,15 +443,15 @@ settings live-reload on save. If a reload cannot read or parse the file, term41 
 keeps the last valid configuration until a later save succeeds.
 
 A lower `scrollback_lines` limit applies to existing tabs only when the configuration watcher can
-confirm a completed save. On macOS and Windows, an in-place save may only update the limit for
-new tabs.
+confirm a completed save. On macOS and Windows, an in-place save may only update the limit for new
+tabs.
 
 On macOS, the file watcher cannot confirm that an atomic replacement or an in-place save has
 finished writing. On Windows, in-place saves of `%APPDATA%\term41\config.toml` can likewise lack
 confirmation. If you lower `[command_editor].max_persistent_history_per_dir` without a confirmed
-save, term41 keeps the previous limit while running and warns that the change was deferred. Quit
-and relaunch term41 after the save finishes to apply the new limit and trim existing persistent
-command history.
+save, term41 keeps the previous limit while running and warns that the change was deferred. Quit and
+relaunch term41 after the save finishes to apply the new limit and trim existing persistent command
+history.
 
 Relative `background_image` and `command_editor.completion_files` paths are resolved from the first
 launcher's working directory. Use absolute or home-relative paths to make them work from desktop
@@ -681,19 +682,19 @@ Notes:
   multiline input. When term41 cannot safely replay an edit, it passes standard navigation and
   editing keys, such as arrows, Backspace, and Tab, to the shell. It rejects local-only edits, such
   as term41 Vim commands, if it cannot replay them. If an edit queued during a clipboard read needs
-  a handoff, term41 normally cancels that edit and the remaining queued edits. If Escape cancels
-  a draft through the shell, only the remaining queued edits are dropped. Term41 does not save a
-  local history entry after handing off a line. Running commands and alternate-screen applications
-  receive normal terminal input.
+  a handoff, term41 normally cancels that edit and the remaining queued edits. If Escape cancels a
+  draft through the shell, only the remaining queued edits are dropped. Term41 does not save a local
+  history entry after handing off a line. Running commands and alternate-screen applications receive
+  normal terminal input.
 
-  When Bash has a nonempty `HISTIGNORE`, term41 skips all new editor history entries, both in
-  memory and on disk, even if Bash saves some of those commands. Term41 also skips recording when
-  Bash cannot report this setting at execution time (for example, with `promptvars` disabled).
-  For Zsh, term41 likewise skips all new editor history entries if `HISTORY_IGNORE` is nonempty
-  at the prompt or just before the command executes, or if the Zsh hook cannot confirm the
-  setting at execution. Term41 does not evaluate the pattern or check custom `zshaddhistory`
-  hooks. Zsh applies `HISTORY_IGNORE` when it writes its history file; changing it later does not
-  retroactively filter term41's history.
+  When Bash has a nonempty `HISTIGNORE`, term41 skips all new editor history entries, both in memory
+  and on disk, even if Bash saves some of those commands. Term41 also skips recording when Bash
+  cannot report this setting at execution time (for example, with `promptvars` disabled). For Zsh,
+  term41 likewise skips all new editor history entries if `HISTORY_IGNORE` is nonempty at the prompt
+  or just before the command executes, or if the Zsh hook cannot confirm the setting at execution.
+  Term41 does not evaluate the pattern or check custom `zshaddhistory` hooks. Zsh applies
+  `HISTORY_IGNORE` when it writes its history file; changing it later does not retroactively filter
+  term41's history.
 
   For PowerShell, term41 does not record new editor history entries, even for ordinary commands.
   PSReadLine does not report a per-command history decision to the integration hook, so term41
@@ -723,34 +724,33 @@ Notes:
   recall, term41 reserves up to half of `max_history` (rounded down) for the most recent eligible
   commands found only in shell history. In-session commands still come first, followed by persistent
   history for the current directory, persistent global fallback, and then shell-only commands.
-  Duplicate commands appear once, and either source can fill slots the other leaves unused.
-  Shell history discovery supports Bash, Zsh, Fish, PowerShell/PowerShell Core, and active Atuin
-  sessions. Bash, Zsh, and PowerShell hooks report their current history file and whether native
-  history is disabled. Bash writes timestamps before commands, not after them. In a shared history
-  file, unstamped commands and continuation lines can look identical; the current shell's settings
-  do not tell term41 how other shells wrote the file. Term41 uses the next timestamp as the record
+  Duplicate commands appear once, and either source can fill slots the other leaves unused. Shell
+  history discovery supports Bash, Zsh, Fish, PowerShell/PowerShell Core, and active Atuin sessions.
+  Bash, Zsh, and PowerShell hooks report their current history file and whether native history is
+  disabled. Bash writes timestamps before commands, not after them. In a shared history file,
+  unstamped commands and continuation lines can look identical; the current shell's settings do not
+  tell term41 how other shells wrote the file. Term41 uses the next timestamp as the record
   boundary; it cannot recover any missing boundaries between two timestamps. After the last
   timestamp, it skips a multiline tail rather than guessing where commands end. This can omit a
   genuine final multiline entry. A newline-terminated, single-line tail is still eligible when the
   shell reports timestamped or line-based history. When Bash's `HISTTIMEFORMAT` is unset, unframed
   history is skipped. Set `HISTTIMEFORMAT` in every Bash session that writes to the file for
-  consistent timestamp boundaries.
-  Discovered commands are offered only where a shell command can start, so they do not pollute
-  normal argument completion. For history completions, Tab accepts the next whitespace-delimited
-  token or path element, while Right accepts the full visible history item.
-  When a filesystem path has multiple matches, Tab cycles the ghost candidate and Right accepts the
-  active one; ambiguous completions show up to five ranked matches near the shell cursor, and
-  Up/Down rotates the active match while the list is visible. Command-name and whole-command history
-  candidates also include fuzzy matches after prefix matches; fuzzy matches never create ghost text
-  and require explicit Up/Down selection before Tab or Right accepts them. Suggestions appear at the
-  live shell cursor. The shell handles wrapping, multi-line layout, and any shell syntax
-  highlighting. Up/Down move between input lines when possible. In hooked Bash 5.2 or newer,
-  term41 can also cycle past multiline history entries and restore the draft at its original cursor.
-  This requires bracketed paste and the standard Readline Emacs bindings for `Ctrl+A`, `Ctrl+K`,
-  `Ctrl+X Ctrl+X`, and `Ctrl+L`. The hook checks these at each prompt without rebinding any keys.
-  If the check fails, term41 omits multiline and tabbed Bash entries from inline history and
-  completion. An unsupported Up/Down edit leaves the live multiline draft unchanged; use the
-  shell's history search (`Ctrl+R`) or toggle off inline editing for native history. Bindings
+  consistent timestamp boundaries. Discovered commands are offered only where a shell command can
+  start, so they do not pollute normal argument completion. For history completions, Tab accepts the
+  next whitespace-delimited token or path element, while Right accepts the full visible history
+  item. When a filesystem path has multiple matches, Tab cycles the ghost candidate and Right
+  accepts the active one; ambiguous completions show up to five ranked matches near the shell
+  cursor, and Up/Down rotates the active match while the list is visible. Command-name and
+  whole-command history candidates also include fuzzy matches after prefix matches; fuzzy matches
+  never create ghost text and require explicit Up/Down selection before Tab or Right accepts them.
+  Suggestions appear at the live shell cursor. The shell handles wrapping, multi-line layout, and
+  any shell syntax highlighting. Up/Down move between input lines when possible. In hooked Bash 5.2
+  or newer, term41 can also cycle past multiline history entries and restore the draft at its
+  original cursor. This requires bracketed paste and the standard Readline Emacs bindings for
+  `Ctrl+A`, `Ctrl+K`, `Ctrl+X Ctrl+X`, and `Ctrl+L`. The hook checks these at each prompt without
+  rebinding any keys. If the check fails, term41 omits multiline and tabbed Bash entries from inline
+  history and completion. An unsupported Up/Down edit leaves the live multiline draft unchanged; use
+  the shell's history search (`Ctrl+R`) or toggle off inline editing for native history. Bindings
   changed by custom widgets while the same prompt is active are not rechecked until the next prompt.
 
   Mouse drag uses normal terminal selection, including command text. Copy and right-click copy the
@@ -774,12 +774,12 @@ Notes:
   `Ctrl+R` goes to the shell's history search. Escape clears the current input. For multiline or
   non-ASCII drafts, Escape uses the shell's `Ctrl+C` cancellation and hands back control until the
   next empty prompt; it does not submit the draft. Multiline paste, `Shift+Enter` to insert a
-  newline, and literal tabs require the shell to enable bracketed paste.
-  Without it, the editor rejects these edits because the shell can treat a newline as Enter. Plain
-  Enter submits the command already in the shell. `Ctrl+C` cancels the shell input, and `Ctrl+D` at
-  an empty non-Vim prompt sends EOF. Set `vim_mode = true` to start in normal mode with mostly-vim
-  emulation. I've probably missed just enough commands you use to annoy you, but it's everything I
-  use so I don't know it. File a bug if you want more emulation!
+  newline, and literal tabs require the shell to enable bracketed paste. Without it, the editor
+  rejects these edits because the shell can treat a newline as Enter. Plain Enter submits the
+  command already in the shell. `Ctrl+C` cancels the shell input, and `Ctrl+D` at an empty non-Vim
+  prompt sends EOF. Set `vim_mode = true` to start in normal mode with mostly-vim emulation. I've
+  probably missed just enough commands you use to annoy you, but it's everything I use so I don't
+  know it. File a bug if you want more emulation!
 
 - In Lua scripts, `terminal.set_status_text(text)` replaces the status line text.
   `terminal.append_status_text(text)` adds text in the available space without removing built-in
