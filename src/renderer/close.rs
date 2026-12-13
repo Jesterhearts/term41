@@ -231,6 +231,7 @@ impl RenderHost {
         // while we wait, and newly attached tabs are outside those targets.
         self.tabs.retain(|tab| {
             if closing.contains(&tab.id) {
+                self.scripts.forget_tab(tab.id.0);
                 self.proxy
                     .send_event(WindowMessage::RemoveInputEndpoint(tab.id));
                 false

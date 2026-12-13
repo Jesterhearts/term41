@@ -94,7 +94,53 @@ struct ScriptHandle {
     tx: mpsc::SyncSender<ScriptInput>,
     output: Arc<ArcSwap<ScriptOutput>>,
     delivered: std::cell::RefCell<Option<ScriptInput>>,
+    tab_status: BTreeMap<u64, (ScriptInput, StatusText)>,
     last_error: Option<String>,
+}
+
+impl ScriptHandle {
+    fn status_for(
+        &mut self,
+        input: &ScriptInput,
+        current: Option<&ScriptOutput>,
+    ) -> Option<&StatusText> {
+        if !self.live.load(Ordering::Acquire) {
+            self.tab_status.clear();
+            return None;
+        }
+        if let Some(output) = current {
+            let Some(status) = &output.status_text else {
+                self.tab_status.remove(&input.tab_id);
+                return None;
+            };
+            let (saved, text) = self
+                .tab_status
+                .entry(input.tab_id)
+                .or_insert_with(|| (input.clone(), status.clone()));
+            if saved != input {
+                saved.clone_from(input);
+            }
+            if text != status {
+                text.clone_from(status);
+            }
+            return Some(text);
+        }
+
+        // Switching tabs starts a new request even when all Lua-visible inputs
+        // match.
+        let std::collections::btree_map::Entry::Occupied(mut entry) =
+            self.tab_status.entry(input.tab_id)
+        else {
+            return None;
+        };
+        let (saved, _) = entry.get_mut();
+        saved.generation = input.generation;
+        if saved != input {
+            entry.remove();
+            return None;
+        }
+        Some(&entry.into_mut().1)
+    }
 }
 
 #[derive(Default)]
@@ -270,7 +316,7 @@ impl ScriptRuntime {
             }
         }
         self.send_input(input.clone());
-        let output = self.output_for(input.tab_id, input.generation);
+        let output = self.output_for(&input);
         self.latest_input = Some(input);
         output
     }
@@ -299,21 +345,30 @@ impl ScriptRuntime {
         self.scripts.is_empty() && self.pending.is_none()
     }
 
-    fn output_for(
+    pub fn forget_tab(
         &mut self,
         tab_id: u64,
-        generation: u64,
+    ) {
+        for script in &mut self.scripts {
+            script.tab_status.remove(&tab_id);
+        }
+    }
+
+    fn output_for(
+        &mut self,
+        input: &ScriptInput,
     ) -> ScriptOutput {
         let mut merged = ScriptOutput::default();
         for script in &mut self.scripts {
             let output = script.output.load_full();
-            if output.tab_id == tab_id && output.generation == generation {
-                if merged.title.is_none() {
-                    merged.title = output.title.clone();
-                }
-                if merged.status_text.is_none() {
-                    merged.status_text = output.status_text.clone();
-                }
+            let current = (output.tab_id == input.tab_id && output.generation == input.generation)
+                .then_some(output.as_ref());
+            if merged.title.is_none() {
+                merged.title = current.and_then(|output| output.title.clone());
+            }
+            let status = script.status_for(input, current);
+            if merged.status_text.is_none() {
+                merged.status_text = status.cloned();
             }
             if output.error != script.last_error {
                 if let Some(error) = &output.error {
@@ -440,6 +495,7 @@ fn spawn_script(
         tx,
         output,
         delivered: Default::default(),
+        tab_status: BTreeMap::new(),
     }
 }
 
@@ -1248,6 +1304,7 @@ terminal.set_status_text(terminal.current_cwd())
                     tx,
                     output: Arc::new(ArcSwap::from_pointee(ScriptOutput::default())),
                     delivered: Default::default(),
+                    tab_status: BTreeMap::new(),
                     last_error: None,
                 },
                 rx,
@@ -1352,6 +1409,7 @@ terminal.set_status_text(terminal.current_cwd())
                 tx,
                 output: Arc::new(ArcSwap::from_pointee(ScriptOutput::default())),
                 delivered: Default::default(),
+                tab_status: BTreeMap::new(),
             }],
             ..ScriptRuntime::default()
         };
@@ -1365,11 +1423,14 @@ terminal.set_status_text(terminal.current_cwd())
         }));
     }
 
-    #[test]
-    fn only_the_matching_tab_and_generation_can_set_the_title_or_status() {
+    fn status_runtime() -> (
+        ScriptRuntime,
+        mpsc::Receiver<ScriptInput>,
+        Arc<ArcSwap<ScriptOutput>>,
+    ) {
         let (tx, rx) = mpsc::sync_channel(1);
         let output = Arc::new(ArcSwap::from_pointee(ScriptOutput::default()));
-        let mut runtime = ScriptRuntime {
+        let runtime = ScriptRuntime {
             scripts: vec![ScriptHandle {
                 script: ScriptFile {
                     name: "project".to_owned(),
@@ -1382,9 +1443,57 @@ terminal.set_status_text(terminal.current_cwd())
                 tx,
                 output: output.clone(),
                 delivered: Default::default(),
+                tab_status: BTreeMap::new(),
             }],
             ..ScriptRuntime::default()
         };
+        (runtime, rx, output)
+    }
+
+    #[test]
+    fn closed_tabs_and_stopped_workers_discard_saved_status() {
+        let (mut runtime, rx, output) = status_runtime();
+        for tab_id in [1, 2] {
+            let input = ScriptInput {
+                tab_id,
+                ..Default::default()
+            };
+            runtime.update(input.clone());
+            let request = rx.recv().unwrap();
+            output.store(Arc::new(ScriptOutput {
+                tab_id,
+                generation: request.generation,
+                status_text: Some(StatusText::Replace(tab_id.to_string())),
+                ..Default::default()
+            }));
+            assert!(runtime.update(input).status_text.is_some());
+        }
+        runtime.forget_tab(1);
+        assert_eq!(
+            runtime
+                .update(ScriptInput {
+                    tab_id: 1,
+                    ..Default::default()
+                })
+                .status_text,
+            None
+        );
+        rx.recv().unwrap();
+        runtime.scripts[0].live.store(false, Ordering::Release);
+        assert_eq!(
+            runtime
+                .update(ScriptInput {
+                    tab_id: 2,
+                    ..Default::default()
+                })
+                .status_text,
+            None
+        );
+    }
+
+    #[test]
+    fn tab_switch_preserves_matching_status_until_the_worker_replies() {
+        let (mut runtime, rx, output) = status_runtime();
         let a = ScriptInput {
             tab_id: 1,
             ..Default::default()
@@ -1406,8 +1515,44 @@ terminal.set_status_text(terminal.current_cwd())
             runtime.update(a.clone()).title.as_deref(),
             Some("Project A")
         );
-        assert_eq!(runtime.update(b), ScriptOutput::default());
-        rx.recv().unwrap();
+        assert_eq!(runtime.update(b.clone()), ScriptOutput::default());
+        let second = rx.recv().unwrap();
+        output.store(Arc::new(ScriptOutput {
+            tab_id: second.tab_id,
+            generation: second.generation,
+            status_text: Some(StatusText::Append("B".into())),
+            ..Default::default()
+        }));
+        assert_eq!(
+            runtime.update(b.clone()).status_text,
+            Some(StatusText::Append("B".into()))
+        );
+
+        let pending = runtime.update(a.clone());
+        assert_eq!(pending.title, None);
+        assert_eq!(pending.status_text, Some(StatusText::Replace("A".into())));
+        let refresh = rx.recv().unwrap();
+        output.store(Arc::new(ScriptOutput {
+            tab_id: first.tab_id,
+            generation: first.generation,
+            title: Some("Old title".into()),
+            status_text: Some(StatusText::Replace("Late reply".into())),
+            ..Default::default()
+        }));
+        assert_eq!(runtime.update(a.clone()), pending);
+
+        output.store(Arc::new(ScriptOutput {
+            tab_id: refresh.tab_id,
+            generation: refresh.generation,
+            ..Default::default()
+        }));
         assert_eq!(runtime.update(a), ScriptOutput::default());
+        assert_eq!(
+            runtime.update(ScriptInput {
+                cwd: Some("/changed".into()),
+                ..b
+            }),
+            ScriptOutput::default()
+        );
     }
 }

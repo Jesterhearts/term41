@@ -1882,6 +1882,7 @@ impl RenderHost {
         close_endpoint: bool,
     ) -> Tab {
         let tab = self.tabs.remove(idx);
+        self.scripts.forget_tab(tab.id.0);
         if close_endpoint {
             self.proxy
                 .send_event(WindowMessage::RemoveInputEndpoint(tab.id));
