@@ -316,17 +316,20 @@ impl ResolvedOverlays<'_> {
         layout: &crate::layout::FrameLayout,
         style: &crate::card::CardStyle,
         size: (f32, f32),
+        fonts: &mut font41::FontSystem,
     ) -> Option<crate::overlay::Overlay> {
         use crate::overlay;
         Some(match self.dialog? {
-            Dialog::Permission(modal) => overlay::permission_modal(modal, layout, size),
-            Dialog::Recording(popup) => overlay::recording_popup(popup, layout, style, size),
-            Dialog::Confirmation(modal) => overlay::history_confirmation_modal(modal, layout, size),
+            Dialog::Permission(modal) => overlay::permission_modal(modal, layout, size, fonts),
+            Dialog::Recording(popup) => overlay::recording_popup(popup, layout, style, size, fonts),
+            Dialog::Confirmation(modal) => {
+                overlay::history_confirmation_modal(modal, layout, size, fonts)
+            }
             Dialog::Palette(palette) => {
-                overlay::command_palette(palette, layout, style, size, self.preedit)
+                overlay::command_palette(palette, layout, style, size, self.preedit, fonts)
             }
             Dialog::HistoryDeletion(history) => {
-                overlay::history_deletion(history, layout, style, size, self.preedit)
+                overlay::history_deletion(history, layout, style, size, self.preedit, fonts)
             }
         })
     }

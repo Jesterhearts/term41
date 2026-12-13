@@ -19,7 +19,7 @@ pub(in crate::renderer::r#impl) fn render_command_editor(
     ghost_fg: &mut FgGeometry,
 ) {
     let style = CardStyle::new(&snap.palette, font_system.cell_height as f32);
-    for paint in command_completion(snap, editor, layout, &style) {
+    for paint in command_completion(snap, editor, layout, &style, font_system) {
         match paint {
             CompletionPaint::Rects(rects) => push_card_paint(rects, bg_vertices, bg_indices),
             CompletionPaint::Label { label, ghost, .. } => {

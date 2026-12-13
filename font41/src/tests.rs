@@ -137,6 +137,8 @@ fn ready_fonts_wait_for_sync_and_do_not_change_other_instances() {
     let raster = first.rasterize_glyph(original.font_index, original.glyph_id, 1);
     let dimensions = (first.cell_width, first.cell_height);
     let generation = first.font_generation();
+    first.ambiguous_columns("\u{2026}", CellAttrs::empty());
+    assert!(!first.width_cache.is_empty());
 
     let fonts = Arc::new(loader::FontSet {
         faces: vec![Arc::new(loader::LazyFontFace::new(
@@ -171,6 +173,7 @@ fn ready_fonts_wait_for_sync_and_do_not_change_other_instances() {
     assert!(first.sync_loaded_fonts());
     assert_ne!(first.font_generation(), generation);
     assert_eq!((first.cell_width, first.cell_height), dimensions);
+    assert!(first.width_cache.is_empty());
     let after_sync = first.shape_row(&cells, &attrs).remove(0);
     assert_eq!(after_sync.font_index, 0);
     assert!(first.font_is_bold(after_sync.font_index));
@@ -655,6 +658,28 @@ fn fitted_system_cluster_keeps_script_glyph_order_and_relative_positions() {
     let step = |glyphs: &[ShapedGlyph]| glyphs[1].x_offset - glyphs[0].x_offset;
     assert!(step(&natural) > 0.0);
     assert!((step(&fitted) - step(&natural) * scale).abs() < 0.0001);
+}
+
+#[test]
+fn ambiguous_width_cache_tracks_style_metrics_and_context() {
+    let mut fonts = FontSystem::new(None, 18.0, 1);
+    let regular = CellAttrs::empty();
+    let dot = "\u{2026}";
+    fonts.cell_width = 10;
+    for _ in 0..10 {
+        assert_eq!(fonts.ambiguous_columns(dot, regular), 1);
+    }
+    assert_eq!(fonts.width_cache.len(), 1);
+    fonts.ambiguous_columns(dot, CellAttrs::BOLD);
+    assert_eq!(fonts.width_cache.len(), 2);
+    assert!(fonts.fork().width_cache.is_empty());
+    fonts.cell_width = 5;
+    assert_eq!(fonts.ambiguous_columns(dot, regular), 2);
+    fonts.set_scale_factor(2.0);
+    assert!(fonts.width_cache.is_empty());
+    assert_eq!(fonts.ambiguous_columns(dot, regular), 1);
+    fonts.reload(None, 16.0, 1);
+    assert!(fonts.width_cache.is_empty());
 }
 
 #[test]

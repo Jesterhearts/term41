@@ -4,7 +4,6 @@ use crate::card::CardStyle;
 use crate::card::ConsentGeometry;
 use crate::layout::FrameLayout;
 use crate::permissions::permission_lines;
-use crate::text::chrome_cells;
 
 fn text_area(
     geometry: ConsentGeometry,
@@ -47,6 +46,7 @@ pub fn recording_popup(
     layout: &FrameLayout,
     style: &CardStyle,
     (surface_w, surface_h): (f32, f32),
+    fonts: &mut font41::FontSystem,
 ) -> Overlay {
     let mut overlay = Overlay::default();
     let margin_x = layout.cell_w;
@@ -61,7 +61,7 @@ pub fn recording_popup(
     };
     let mut lines: Vec<_> = required_lines(popup, columns)
         .take(rows.saturating_add(1))
-        .map(|line| chrome_cells(&line, columns))
+        .map(|line| super::cells(fonts, &line, columns))
         .collect();
     if lines.is_empty() {
         return overlay;
@@ -70,7 +70,7 @@ pub fn recording_popup(
         lines = permission_lines("Resize to see recording prompt", columns)
             .into_iter()
             .take(rows)
-            .map(|line| chrome_cells(&line, columns))
+            .map(|line| super::cells(fonts, &line, columns))
             .collect();
     } else if let Some(detail) = &popup.detail
         && let detail_rows = rows - lines.len()
@@ -84,11 +84,12 @@ pub fn recording_popup(
                 .enumerate()
                 .map(|(i, line)| {
                     if i + 1 == detail_rows && detail.len() > detail_rows {
-                        let mut cells = chrome_cells(line, columns - 1);
-                        cells.push("…".into());
+                        let suffix = super::cells(fonts, "\u{2026}", columns);
+                        let mut cells = super::cells(fonts, line, columns - suffix.len());
+                        cells.extend(suffix);
                         cells
                     } else {
-                        chrome_cells(line, columns)
+                        super::cells(fonts, line, columns)
                     }
                 }),
         );
@@ -138,17 +139,23 @@ mod tests {
         };
         let style = CardStyle::consent(layout.cell_h);
         let labels = |height| {
-            recording_popup(&popup, &layout, &style, (284.0, height))
-                .labels
-                .iter()
-                .map(|label| {
-                    assert!(label.x >= layout.gutter_px);
-                    assert!(label.x + label.cells.len() as f32 * layout.cell_w <= 284.0);
-                    assert!(label.y >= layout.tab_bar_h);
-                    assert!(label.y + layout.cell_h <= height);
-                    label.cells.concat()
-                })
-                .collect::<Vec<_>>()
+            recording_popup(
+                &popup,
+                &layout,
+                &style,
+                (284.0, height),
+                &mut crate::overlay::test_fonts(),
+            )
+            .labels
+            .iter()
+            .map(|label| {
+                assert!(label.x >= layout.gutter_px);
+                assert!(label.x + label.cells.len() as f32 * layout.cell_w <= 284.0);
+                assert!(label.y >= layout.tab_bar_h);
+                assert!(label.y + layout.cell_h <= height);
+                label.cells.concat()
+            })
+            .collect::<Vec<_>>()
         };
         let compact = labels(72.0);
         assert_eq!(

@@ -11,7 +11,6 @@ use crate::PreeditState;
 use crate::card::CardStyle;
 use crate::card::ConsentGeometry;
 use crate::layout::FrameLayout;
-use crate::layout::truncate_command_label;
 
 const HEADER_ROWS: usize = 5;
 const TEXT_CHECKPOINT_COLUMNS: usize = 32;
@@ -46,7 +45,7 @@ impl HistoryReviewText {
             if width - checkpoints.last().unwrap().0 >= TEXT_CHECKPOINT_COLUMNS {
                 checkpoints.push((width, byte));
             }
-            width += crate::text::chrome_grapheme_width(grapheme);
+            width += crate::text::reserved_columns(grapheme);
         }
         Self {
             escaped,
@@ -63,26 +62,25 @@ impl HistoryReviewText {
         &self,
         start: usize,
         columns: usize,
+        fonts: &mut font41::FontSystem,
     ) -> Vec<SmolStr> {
         let start = start.min(self.width.saturating_sub(columns));
         let checkpoint = self.checkpoints.partition_point(|&(col, _)| col <= start) - 1;
         let (mut col, byte) = self.checkpoints[checkpoint];
-        let end = start.saturating_add(columns);
-        let mut cells = Vec::new();
-        for grapheme in self.escaped[byte..].graphemes(true) {
-            let next = col + crate::text::chrome_grapheme_width(grapheme);
-            if next > end {
+        // Scroll positions are shared with the input thread. Once we locate
+        // the first whole grapheme, pack the visible text at its actual width.
+        let mut suffix = &self.escaped[byte..];
+        for grapheme in suffix.graphemes(true) {
+            if col >= start {
                 break;
             }
-            if next > start {
-                if col < start {
-                    cells.resize(next - start, SmolStr::default());
-                } else {
-                    cells.push(SmolStr::new(grapheme));
-                    cells.resize(next - start, SmolStr::default());
-                }
-            }
-            col = next;
+            col += crate::text::reserved_columns(grapheme);
+            suffix = &suffix[grapheme.len()..];
+        }
+        let padding = (col - start).min(columns);
+        let mut cells = super::cells(fonts, suffix, columns - padding);
+        if padding > 0 {
+            cells.insert(0, SmolStr::default());
         }
         cells
     }
@@ -193,6 +191,7 @@ pub fn history_deletion(
     style: &CardStyle,
     (surface_w, surface_h): (f32, f32),
     preedit: Option<&PreeditState>,
+    fonts: &mut font41::FontSystem,
 ) -> Overlay {
     let mut overlay = Overlay::default();
     let panel = history_panel(ConsentGeometry {
@@ -225,15 +224,15 @@ pub fn history_deletion(
     } else {
         "Filter history entries"
     };
-    let label = |overlay: &mut Overlay, text: &str, row: usize| {
+    let label = |overlay: &mut Overlay, fonts: &mut font41::FontSystem, text: &str, row: usize| {
         overlay.label(
-            &truncate_command_label(text, panel.width.saturating_sub(2)),
+            super::truncated_cells(fonts, text, panel.width.saturating_sub(2)),
             label_x,
             panel_y + row as f32 * layout.cell_h,
             hint_fg,
         );
     };
-    label(&mut overlay, title, 0);
+    label(&mut overlay, fonts, title, 0);
     if panel.header_rows >= 2 && text_cells > 0 {
         overlay.item(
             (panel_x, panel_y + layout.cell_h, panel_w, layout.cell_h),
@@ -252,6 +251,7 @@ pub fn history_deletion(
             preedit.filter(|state| state.field == PreeditField::HistoryFilter),
             layout,
             text_fg,
+            fonts,
         );
     }
     let count = history_view.rows.len();
@@ -270,7 +270,7 @@ pub fn history_deletion(
         } else {
             "History changed. Escape cancels.".to_owned()
         };
-        label(&mut overlay, &instructions, 2);
+        label(&mut overlay, fonts, &instructions, 2);
         let status = if max_text_scroll > 0 {
             format!(
                 "{count} matches · Pan {text_scroll}/{max_text_scroll} · Shift: page · Home/End"
@@ -278,7 +278,7 @@ pub fn history_deletion(
         } else {
             format!("{count} matches")
         };
-        label(&mut overlay, &status, 3);
+        label(&mut overlay, fonts, &status, 3);
         overlay.rect(
             (
                 panel_x + 1.0,
@@ -296,7 +296,7 @@ pub fn history_deletion(
         } else {
             "History changed. Esc cancels.".to_owned()
         };
-        label(&mut overlay, &instructions, 2);
+        label(&mut overlay, fonts, &instructions, 2);
     }
 
     let (command_cells, cwd_cells) = text_columns(panel.width);
@@ -315,14 +315,14 @@ pub fn history_deletion(
         );
         overlay.labels.extend([
             Label {
-                cells: entry.command.cells(text_scroll, command_cells),
+                cells: entry.command.cells(text_scroll, command_cells, fonts),
                 x: label_x,
                 y: row_y,
                 color: text_fg,
                 round_y_up: false,
             },
             Label {
-                cells: entry.cwd.cells(text_scroll, cwd_cells),
+                cells: entry.cwd.cells(text_scroll, cwd_cells, fonts),
                 x: panel_x + (command_cells + 2) as f32 * layout.cell_w,
                 y: row_y,
                 color: hint_fg,
@@ -399,7 +399,8 @@ fn compact_history_review_paints_whole_result_rows_and_can_scroll() {
             tab_bar_h: 24.0,
         };
         view.acknowledge_if_reviewable(geometry, std::time::Instant::now());
-        let overlay = history_deletion(&view, &layout, &style, size, None);
+        let overlay =
+            history_deletion(&view, &layout, &style, size, None, &mut super::test_fonts());
         let labels: Vec<_> = overlay
             .labels
             .iter()
@@ -440,7 +441,14 @@ fn panning_reaches_both_escaped_tails_in_a_compact_review() {
         [crate::HistoryDeletionRow::new("echo \r\n\t\x1b\\🍋", "/tmp/\\x80\nDIR").into()].into(),
     );
     let labels = |view: &HistoryDeletionView| {
-        let overlay = history_deletion(view, &layout, &style, geometry.surface, None);
+        let overlay = history_deletion(
+            view,
+            &layout,
+            &style,
+            geometry.surface,
+            None,
+            &mut super::test_fonts(),
+        );
         let labels: Vec<_> = overlay
             .labels
             .iter()
@@ -476,18 +484,30 @@ fn panning_reaches_both_escaped_tails_in_a_compact_review() {
 }
 
 #[test]
+fn history_windows_pack_visible_text_using_the_current_font() {
+    let text = HistoryReviewText::new("a\u{2026}bc", true);
+    let mut fonts = font41::FontSystem::new(None, 18.0, 1);
+    fonts.cell_width = 10;
+    assert_eq!(text.cells(0, 3, &mut fonts), ["a", "\u{2026}", "b"]);
+    fonts.cell_width = 5;
+    assert_eq!(text.cells(0, 3, &mut fonts), ["a", "\u{2026}", ""]);
+    assert_eq!(text.cells(2, 3, &mut fonts), ["", "b", "c"]);
+}
+
+#[test]
 fn long_text_windows_use_checkpoints_and_keep_wide_glyphs_whole() {
+    let mut fonts = super::test_fonts();
     let prefix = "🇺🇦界".repeat(20_000);
     let text = HistoryReviewText::new(&format!("{prefix}END"), true);
     let cells = crate::text::chrome_cells(&prefix, usize::MAX);
     let boundary = cells.len();
     assert_eq!(text.width(), boundary + 3);
     assert!(text.checkpoints.last().unwrap().0 > boundary - TEXT_CHECKPOINT_COLUMNS);
-    assert_eq!(text.cells(boundary, 3).concat(), "END");
-    let split = text.cells(boundary - 1, 3);
+    assert_eq!(text.cells(boundary, 3, &mut fonts).concat(), "END");
+    let split = text.cells(boundary - 1, 3, &mut fonts);
     assert_eq!(split, ["", "E", "N"]);
     let oversized_cluster = "\u{903}".repeat(128);
     let text = HistoryReviewText::new(&format!("{oversized_cluster}END"), true);
     assert!(!text.escaped.contains('\u{903}'));
-    assert_eq!(text.cells(usize::MAX, 3).concat(), "END");
+    assert_eq!(text.cells(usize::MAX, 3, &mut fonts).concat(), "END");
 }

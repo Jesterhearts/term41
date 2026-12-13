@@ -5,7 +5,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::card::ConsentGeometry;
 use crate::card::ConsentPresentation;
-use crate::text::chrome_grapheme_width;
+use crate::text::reserved_columns;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PermissionChoice {
@@ -104,11 +104,7 @@ impl PermissionModal {
         let count = lines.len().min(rows);
         let max_cells = lines
             .iter()
-            .map(|line| {
-                line.graphemes(true)
-                    .map(chrome_grapheme_width)
-                    .sum::<usize>()
-            })
+            .map(|line| line.graphemes(true).map(reserved_columns).sum::<usize>())
             .max()
             .unwrap_or_default()
             .max(19);
@@ -264,7 +260,7 @@ pub(crate) fn permission_lines(
         let mut cells = 0;
         let mut start = 0;
         for (offset, grapheme) in sanitized.grapheme_indices(true) {
-            let grapheme_width = chrome_grapheme_width(grapheme);
+            let grapheme_width = reserved_columns(grapheme);
             if cells != 0 && cells + grapheme_width > width {
                 lines.push(sanitized[start..offset].to_owned());
                 cells = 0;

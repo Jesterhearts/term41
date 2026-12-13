@@ -2,8 +2,8 @@ use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use renderer41::paint::resolve_painted_cell;
 use renderer41::paint::visible_row_cols;
+use renderer41::text::truncate_label;
 use terminal41::TermSnapshot;
-use unicode_segmentation::UnicodeSegmentation;
 use utils41::blend_colors;
 
 use super::raster::fill_rect;
@@ -54,7 +54,7 @@ pub fn drag_preview(
         .as_deref()
         .filter(|title| !title.is_empty())
         .unwrap_or("Shell");
-    let title: String = title.graphemes(true).take(text_width).collect();
+    let title = truncate_label(fonts, CellAttrs::empty(), title, text_width);
     let title_y = (TITLE_HEIGHT.saturating_sub(fonts.cell_height as usize) / 2) as f32;
     paint_tab_label(
         fonts,

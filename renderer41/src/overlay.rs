@@ -12,6 +12,8 @@ pub use command_completion::command_completion;
 pub use command_palette::command_palette;
 pub use command_palette::command_palette_can_accept;
 pub use command_palette::command_palette_row_at;
+use font41::FontSystem;
+use font41::attrs::CellAttrs;
 pub use history_confirmation::history_confirmation_fits;
 pub use history_confirmation::history_confirmation_modal;
 pub(crate) use history_deletion::HistoryReviewText;
@@ -36,6 +38,30 @@ use crate::layout::FrameLayout;
 
 pub type ImeAnchor = (f32, f32, f32, f32);
 
+fn columns(
+    fonts: &mut FontSystem,
+    grapheme: &str,
+) -> usize {
+    crate::text::label_columns(fonts, CellAttrs::empty(), grapheme)
+}
+
+fn cells(
+    fonts: &mut FontSystem,
+    text: &str,
+    limit: usize,
+) -> Vec<SmolStr> {
+    crate::text::measured_cells(text, limit, |g| columns(fonts, g))
+}
+
+fn truncated_cells(
+    fonts: &mut FontSystem,
+    text: &str,
+    limit: usize,
+) -> Vec<SmolStr> {
+    let label = crate::text::truncate_label(fonts, CellAttrs::empty(), text, limit);
+    cells(fonts, &label, limit)
+}
+
 #[derive(Default)]
 pub struct Overlay {
     pub rects: Vec<CardPaint>,
@@ -54,13 +80,13 @@ pub struct Label {
 
 impl Label {
     fn new(
-        text: &str,
+        cells: Vec<SmolStr>,
         x: f32,
         y: f32,
         color: Srgb<u8>,
     ) -> Self {
         Self {
-            cells: crate::text::chrome_cells(text, usize::MAX),
+            cells,
             x,
             y,
             color,
@@ -101,29 +127,25 @@ impl Overlay {
 
     fn label(
         &mut self,
-        text: &str,
+        cells: Vec<SmolStr>,
         x: f32,
         y: f32,
         color: Srgb<u8>,
     ) {
-        self.labels.push(Label::new(text, x, y, color));
+        self.labels.push(Label::new(cells, x, y, color));
     }
 
     fn centered_label(
         &mut self,
-        text: &str,
+        cells: Vec<SmolStr>,
         panel: (f32, f32, f32, f32),
         y: f32,
         layout: &FrameLayout,
         color: Srgb<u8>,
     ) {
-        let text_width: usize = text
-            .graphemes(true)
-            .map(crate::text::chrome_grapheme_width)
-            .sum();
-        let text_width = text_width as f32 * layout.cell_w;
+        let text_width = cells.len() as f32 * layout.cell_w;
         let x = panel.0 + (panel.2 - text_width) * 0.5;
-        self.label(text, x, y, color);
+        self.label(cells, x, y, color);
     }
 }
 
@@ -145,20 +167,15 @@ struct QueryText<'a> {
     caret_col: usize,
 }
 
-fn text_columns(text: &str) -> usize {
-    text.graphemes(true)
-        .map(crate::text::chrome_grapheme_width)
-        .sum()
-}
-
-fn trailing_columns(
-    text: &str,
+fn trailing_columns<'a>(
+    fonts: &mut FontSystem,
+    text: &'a str,
     available: usize,
-) -> (&str, usize) {
+) -> (&'a str, usize) {
     let mut width = 0;
     let mut start = text.len();
     for (index, grapheme) in text.grapheme_indices(true).rev() {
-        let columns = crate::text::chrome_grapheme_width(grapheme);
+        let columns = columns(fonts, grapheme);
         if width + columns > available {
             break;
         }
@@ -173,6 +190,7 @@ impl<'a> QueryText<'a> {
         query: &'a str,
         state: Option<&'a crate::PreeditState>,
         available: usize,
+        fonts: &mut FontSystem,
     ) -> Self {
         let composition = state.map_or("", |state| state.text.as_str());
         let cursor = state.and_then(|state| state.cursor);
@@ -184,18 +202,18 @@ impl<'a> QueryText<'a> {
                 .unwrap_or(composition.len())
         });
         let (before_cursor, before_cursor_width) =
-            trailing_columns(&composition[..cursor_index], available);
+            trailing_columns(fonts, &composition[..cursor_index], available);
         let preedit_offset = cursor_index - before_cursor.len();
         let composition = &composition[preedit_offset..];
         let mut composition_width = 0;
         for grapheme in composition.graphemes(true) {
-            let width = crate::text::chrome_grapheme_width(grapheme);
+            let width = columns(fonts, grapheme);
             if composition_width + width > available {
                 break;
             }
             composition_width += width;
         }
-        let (query, query_width) = trailing_columns(query, available - composition_width);
+        let (query, query_width) = trailing_columns(fonts, query, available - composition_width);
         Self {
             query,
             query_width,
@@ -227,8 +245,9 @@ impl QueryLine {
         state: Option<&crate::PreeditState>,
         layout: &FrameLayout,
         color: Srgb<u8>,
+        fonts: &mut FontSystem,
     ) {
-        let field = QueryText::new(query, state, self.cols);
+        let field = QueryText::new(query, state, self.cols, fonts);
         let caret_x = (self.x + field.caret_col as f32 * layout.cell_w).min(self.right - 1.0);
         overlay.ime_anchor = Some((
             caret_x,
@@ -236,9 +255,14 @@ impl QueryLine {
             layout.cell_w.min(self.right - caret_x),
             layout.cell_h,
         ));
-        overlay.label(field.query, self.x, self.y, color);
+        overlay.label(
+            cells(fonts, field.query, field.query_width),
+            self.x,
+            self.y,
+            color,
+        );
         if state.is_some() {
-            field.paint_preedit(overlay, self.x, self.y, self.right, layout);
+            field.paint_preedit(overlay, self.x, self.y, self.right, layout, fonts);
         } else {
             overlay.rect(
                 (caret_x, self.y + 2.0, 1.0, (layout.cell_h - 4.0).max(1.0)),
@@ -256,14 +280,17 @@ impl QueryText<'_> {
         y: f32,
         right: f32,
         layout: &FrameLayout,
+        fonts: &mut FontSystem,
     ) {
         if self.composition_width == 0 {
             return;
         }
+        let cells = cells(fonts, self.composition, self.composition_width);
+        let mark = preedit_mark(&cells, self.cursor, 0);
         paint_preedit(
             overlay,
-            crate::text::chrome_cells(self.composition, self.composition_width),
-            preedit_mark(self.composition, self.cursor, 0, self.composition_width),
+            cells,
+            mark,
             x + self.query_width as f32 * layout.cell_w,
             y,
             right,
@@ -276,16 +303,21 @@ fn find_query<'a>(
     query: &'a str,
     preedit: Option<&'a crate::PreeditState>,
     cols: usize,
+    fonts: &mut FontSystem,
 ) -> Option<(&'static str, QueryText<'a>)> {
     let available = cols.checked_sub(1)?;
     let composition = preedit.map_or("", |state| state.text.as_str());
     let trailing_width = if composition.is_empty() {
-        query
-            .graphemes(true)
-            .next_back()
-            .map(crate::text::chrome_grapheme_width)
+        query.graphemes(true).next_back().map(|g| columns(fonts, g))
     } else {
-        Some(text_columns(composition).min(available))
+        Some(
+            composition
+                .graphemes(true)
+                .take(available)
+                .map(|g| columns(fonts, g))
+                .sum::<usize>()
+                .min(available),
+        )
     };
     let prefix = match trailing_width {
         Some(width) if cols <= 6 + width => "",
@@ -294,7 +326,7 @@ fn find_query<'a>(
     };
     Some((
         prefix,
-        QueryText::new(query, preedit, available - prefix.len()),
+        QueryText::new(query, preedit, available - prefix.len(), fonts),
     ))
 }
 
@@ -302,8 +334,9 @@ pub fn ime_anchor(
     snap: &TermSnapshot,
     layout: &FrameLayout,
     preedit: Option<&crate::PreeditState>,
+    fonts: &mut FontSystem,
 ) -> Option<ImeAnchor> {
-    terminal_overlay(snap, layout, terminal_right(snap, layout), preedit).ime_anchor
+    terminal_overlay(snap, layout, terminal_right(snap, layout), preedit, fonts).ime_anchor
 }
 
 pub fn dialog_query_overlay(
@@ -314,13 +347,14 @@ pub fn dialog_query_overlay(
     palette: Option<&crate::CommandPaletteView>,
     history: Option<&crate::HistoryDeletionView>,
     preedit: Option<&crate::PreeditState>,
+    fonts: &mut FontSystem,
 ) -> Option<Overlay> {
     if blocks_query {
         Some(Overlay::default())
     } else if let Some(view) = palette {
-        Some(command_palette(view, layout, style, size, preedit))
+        Some(command_palette(view, layout, style, size, preedit, fonts))
     } else {
-        history.map(|view| history_deletion(view, layout, style, size, preedit))
+        history.map(|view| history_deletion(view, layout, style, size, preedit, fonts))
     }
 }
 
@@ -329,6 +363,7 @@ pub fn terminal_overlay(
     layout: &FrameLayout,
     width: f32,
     preedit_state: Option<&crate::PreeditState>,
+    fonts: &mut FontSystem,
 ) -> Overlay {
     if snap.search_active {
         search_bar(
@@ -336,10 +371,11 @@ pub fn terminal_overlay(
             layout,
             width,
             preedit_state.filter(|state| state.field == PreeditField::Find),
+            fonts,
         )
     } else if let Some(state) = preedit_state.filter(|state| state.field == PreeditField::Terminal)
     {
-        terminal_preedit(snap, state, layout, width)
+        terminal_preedit(snap, state, layout, width, fonts)
     } else {
         Overlay {
             ime_anchor: snap
@@ -355,12 +391,14 @@ pub fn search_bar(
     layout: &FrameLayout,
     width: f32,
     preedit: Option<&crate::PreeditState>,
+    fonts: &mut FontSystem,
 ) -> Overlay {
     let mut overlay = Overlay::default();
     let Some(search) = snap.search.as_ref() else {
         return overlay;
     };
-    let Some((prefix, field)) = find_query(&search.query, preedit, snap.viewport_cols as usize)
+    let Some((prefix, field)) =
+        find_query(&search.query, preedit, snap.viewport_cols as usize, fonts)
     else {
         return overlay;
     };
@@ -383,9 +421,14 @@ pub fn search_bar(
     if show_counter && field.composition_width == 0 {
         text.push_str(&counter);
     }
-    overlay.label(&text, 0.0, y, color);
+    overlay.label(cells(fonts, &text, usize::MAX), 0.0, y, color);
     if show_counter && field.composition_width != 0 && !counter.is_empty() {
-        overlay.label(&counter, counter_col as f32 * layout.cell_w, y, color);
+        overlay.label(
+            cells(fonts, &counter, usize::MAX),
+            counter_col as f32 * layout.cell_w,
+            y,
+            color,
+        );
     }
     if field.composition_width != 0 {
         field.paint_preedit(
@@ -394,6 +437,7 @@ pub fn search_bar(
             y,
             width,
             layout,
+            fonts,
         );
     } else if preedit.is_none() {
         overlay.rect(
@@ -413,8 +457,9 @@ pub fn preedit(
     snap: &TermSnapshot,
     preedit: &crate::PreeditState,
     layout: &FrameLayout,
+    fonts: &mut FontSystem,
 ) -> Overlay {
-    terminal_preedit(snap, preedit, layout, terminal_right(snap, layout))
+    terminal_preedit(snap, preedit, layout, terminal_right(snap, layout), fonts)
 }
 
 fn terminal_right(
@@ -429,6 +474,7 @@ fn terminal_preedit(
     preedit: &crate::PreeditState,
     layout: &FrameLayout,
     width: f32,
+    fonts: &mut FontSystem,
 ) -> Overlay {
     let mut overlay = Overlay::default();
     let Some(caret) = snap.input_caret else {
@@ -440,7 +486,7 @@ fn terminal_preedit(
         return overlay;
     }
     let cols = ((right - layout.gutter_px) / layout.cell_w).floor() as usize;
-    let (offset, cells) = crate::text::preedit_window(preedit, cols);
+    let (offset, cells) = crate::text::preedit_window(preedit, cols, fonts);
     let full_cell_right = layout.gutter_px + cols as f32 * layout.cell_w;
     let last_start = if cells.is_empty() {
         (right - 1.0).max(layout.gutter_px)
@@ -448,7 +494,7 @@ fn terminal_preedit(
         full_cell_right - cells.len() as f32 * layout.cell_w
     };
     let x = cursor_x.min(last_start);
-    let mark = preedit_mark(&preedit.text[offset..], preedit.cursor, offset, cells.len());
+    let mark = preedit_mark(&cells, preedit.cursor, offset);
     let caret_x = paint_preedit(&mut overlay, cells, mark, x, y, right, layout);
     overlay.ime_anchor = Some((caret_x, y, cursor_width.min(right - caret_x), h));
     overlay
@@ -461,18 +507,16 @@ struct PreeditMark {
 }
 
 fn preedit_mark(
-    text: &str,
+    cells: &[SmolStr],
     cursor: Option<(usize, usize)>,
     offset: usize,
-    visible: usize,
 ) -> Option<PreeditMark> {
     let (start, end) = cursor?;
     let collapsed = start == end;
     let (start, end) = preedit_grapheme_range(
-        text,
+        cells,
         start.saturating_sub(offset),
         end.saturating_sub(offset),
-        visible,
     );
     Some(PreeditMark {
         start,
@@ -551,21 +595,28 @@ fn paint_preedit_caret(
 }
 
 fn preedit_grapheme_range(
-    text: &str,
+    cells: &[SmolStr],
     start: usize,
     end: usize,
-    visible: usize,
 ) -> (usize, usize) {
     let grapheme_at = |byte| {
-        let width: usize = text
-            .grapheme_indices(true)
-            .take_while(|(index, _)| *index < byte)
-            .map(|(_, grapheme)| crate::text::chrome_grapheme_width(grapheme))
-            .sum();
-        width.min(visible)
+        let mut offset = 0;
+        for (col, cell) in cells.iter().enumerate() {
+            // Empty continuation cells belong to the preceding grapheme.
+            if !cell.is_empty() && offset >= byte {
+                return col;
+            }
+            offset += cell.len();
+        }
+        cells.len()
     };
     let start = grapheme_at(start);
     (start, grapheme_at(end).max(start))
+}
+
+#[cfg(test)]
+fn test_fonts() -> FontSystem {
+    FontSystem::new(None, 16.0, 1)
 }
 
 #[cfg(test)]
@@ -604,7 +655,7 @@ mod tests {
                 band.start
             );
             assert_eq!(
-                terminal_overlay(snap, &layout, 160.0, None)
+                terminal_overlay(snap, &layout, 160.0, None, &mut fonts)
                     .ime_anchor
                     .unwrap()
                     .1,
@@ -632,7 +683,7 @@ mod tests {
             cursor: Some(("界".len(), "界".len())),
             field: PreeditField::Find,
         };
-        let overlay = terminal_overlay(snap, &layout, width, Some(&state));
+        let overlay = terminal_overlay(snap, &layout, width, Some(&state), &mut test_fonts());
         assert_eq!(overlay.labels[0].cells.concat(), "Find: l");
         assert_eq!(overlay.labels[1].cells.concat(), "界e\u{301}");
         let caret = overlay.rects.last().unwrap().rect;
@@ -645,8 +696,14 @@ mod tests {
             field: PreeditField::Terminal,
             ..state
         };
-        let idle = terminal_overlay(snap, &layout, width, None);
-        let wrong_field = terminal_overlay(snap, &layout, width, Some(&terminal_state));
+        let idle = terminal_overlay(snap, &layout, width, None, &mut test_fonts());
+        let wrong_field = terminal_overlay(
+            snap,
+            &layout,
+            width,
+            Some(&terminal_state),
+            &mut test_fonts(),
+        );
         assert_eq!(wrong_field.ime_anchor, idle.ime_anchor);
         assert_eq!(wrong_field.labels.len(), idle.labels.len());
     }
@@ -682,8 +739,17 @@ mod tests {
                 field: kind,
             };
             let draw = |blocked, state| {
-                dialog_query_overlay(&layout, &style, size, blocked, palette, history, state)
-                    .unwrap()
+                dialog_query_overlay(
+                    &layout,
+                    &style,
+                    size,
+                    blocked,
+                    palette,
+                    history,
+                    state,
+                    &mut test_fonts(),
+                )
+                .unwrap()
             };
             let painted = draw(false, Some(&state));
             let composition_index = if palette.is_some() { 1 } else { 2 };
@@ -754,6 +820,7 @@ mod tests {
                     field: PreeditField::Terminal,
                 },
                 &layout,
+                &mut test_fonts(),
             )
         };
         let after_wide = "\u{754c}".len();
@@ -791,7 +858,7 @@ mod tests {
             cursor: Some((text.len(), text.len())),
             field: PreeditField::Terminal,
         };
-        let overlay = terminal_overlay(snap, &layout, right, Some(&state));
+        let overlay = terminal_overlay(snap, &layout, right, Some(&state), &mut test_fonts());
         let label = &overlay.labels[0];
         assert_eq!(label.x, right - 16.0);
         assert_eq!(label.cells, [text, ""]);
@@ -803,7 +870,7 @@ mod tests {
         );
 
         state.cursor = Some((0, text.len()));
-        let overlay = terminal_overlay(snap, &layout, right, Some(&state));
+        let overlay = terminal_overlay(snap, &layout, right, Some(&state), &mut test_fonts());
         assert_eq!(overlay.ime_anchor.unwrap().0, label.x);
         assert_eq!(overlay.rects[2].rect.0, label.x);
         assert_eq!(overlay.rects[2].rect.2, 16.0);
@@ -830,7 +897,7 @@ mod tests {
             cursor: Some((text.len(), text.len())),
             field: PreeditField::Terminal,
         };
-        let narrow = terminal_overlay(snap, &layout, 36.0, Some(&state));
+        let narrow = terminal_overlay(snap, &layout, 36.0, Some(&state), &mut test_fonts());
         assert_eq!(narrow.labels[0].cells, ["界", "", "e\u{301}"]);
         assert_eq!(narrow.labels[0].x, 12.0);
         assert_eq!(narrow.ime_anchor, Some((35.0, 0.0, 1.0, 16.0)));
@@ -841,18 +908,18 @@ mod tests {
                 .all(|paint| paint.rect.0 + paint.rect.2 <= 36.0)
         );
 
-        let single = terminal_overlay(snap, &layout, 20.0, Some(&state));
+        let single = terminal_overlay(snap, &layout, 20.0, Some(&state), &mut test_fonts());
         assert_eq!(single.labels[0].cells, ["e\u{301}"]);
         assert_eq!(single.ime_anchor, Some((19.0, 0.0, 1.0, 16.0)));
 
         state.text = "界".into();
         state.cursor = Some((0, 0));
-        let too_narrow = terminal_overlay(snap, &layout, 20.0, Some(&state));
+        let too_narrow = terminal_overlay(snap, &layout, 20.0, Some(&state), &mut test_fonts());
         assert!(too_narrow.labels.is_empty());
         assert_eq!(too_narrow.rects[0].rect, (19.0, 2.0, 1.0, 12.0));
         assert_eq!(too_narrow.ime_anchor, Some((19.0, 0.0, 1.0, 16.0)));
         assert!(
-            terminal_overlay(snap, &layout, 12.0, Some(&state))
+            terminal_overlay(snap, &layout, 12.0, Some(&state), &mut test_fonts())
                 .ime_anchor
                 .is_none()
         );
@@ -873,12 +940,19 @@ mod tests {
         let path = format!("/{}.rec", "\u{754c}\u{1f600}".repeat(30));
         let size = (100.0, 300.0);
         let overlays = [
-            toast(&crate::Toast { text: path.clone() }, &layout, &style, size),
+            toast(
+                &crate::Toast { text: path.clone() },
+                &layout,
+                &style,
+                size,
+                &mut test_fonts(),
+            ),
             recording_popup(
                 &crate::RecordingPopup::new(vec![path.clone()]),
                 &layout,
                 &style,
                 size,
+                &mut test_fonts(),
             ),
         ];
         for (index, overlay) in overlays.into_iter().enumerate() {
@@ -899,11 +973,51 @@ mod tests {
     }
 
     #[test]
+    fn overlays_reserve_the_actual_ellipsis_width_and_keep_the_caret_aligned() {
+        let mut fonts = FontSystem::new(None, 18.0, 1);
+        for (cell_width, suffix_width) in [(10, 1), (5, 2)] {
+            fonts.cell_width = cell_width;
+            let layout = FrameLayout::new(&fonts, 0, false, 320);
+            let style = CardStyle::consent(layout.cell_h);
+            let size = (12.0 * layout.cell_w, 320.0);
+            let toast = toast(
+                &crate::Toast {
+                    text: "x".repeat(40),
+                },
+                &layout,
+                &style,
+                size,
+                &mut fonts,
+            );
+            let label = &toast.labels[0];
+            let suffix = &label.cells[label.cells.len() - suffix_width..];
+            assert_eq!(suffix[0], "\u{2026}");
+            assert!(suffix[1..].iter().all(SmolStr::is_empty));
+            assert!(label.x + label.cells.len() as f32 * layout.cell_w <= size.0);
+
+            let view = crate::CommandPaletteView {
+                query: "x\u{2026}".into(),
+                labels: vec!["\u{2026}y".into()],
+                show_cursor: true,
+                selected: 0,
+            };
+            let panel = command_palette(&view, &layout, &style, size, None, &mut fonts);
+            assert_eq!(panel.labels[1].cells[suffix_width], "y");
+            let caret = panel.labels[0].x + (1 + suffix_width) as f32 * layout.cell_w;
+            assert_eq!(panel.ime_anchor.unwrap().0, caret);
+        }
+    }
+
+    #[test]
     fn preedit_range_uses_visible_grapheme_positions() {
-        assert_eq!(preedit_grapheme_range("hello", 1, 4, 5), (1, 4));
-        assert_eq!(preedit_grapheme_range("hi", 0, 2, 2), (0, 2));
-        assert_eq!(preedit_grapheme_range("abcde", 0, 5, 3), (0, 3));
-        assert_eq!(preedit_grapheme_range("あいう", 3, 6, 4), (2, 4));
-        assert_eq!(preedit_grapheme_range("e\u{301}x", 3, 4, 2), (1, 2));
+        let mut fonts = test_fonts();
+        let mut range = |text, start, end, limit| {
+            preedit_grapheme_range(&cells(&mut fonts, text, limit), start, end)
+        };
+        assert_eq!(range("hello", 1, 4, 5), (1, 4));
+        assert_eq!(range("hi", 0, 2, 2), (0, 2));
+        assert_eq!(range("abcde", 0, 5, 3), (0, 3));
+        assert_eq!(range("あいう", 3, 6, 4), (2, 4));
+        assert_eq!(range("e\u{301}x", 3, 4, 2), (1, 2));
     }
 }

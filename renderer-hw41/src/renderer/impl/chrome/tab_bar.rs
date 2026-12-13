@@ -41,7 +41,7 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         controls.hovered,
         controls.maximized,
         surface_w,
-        cell_w,
+        font_system,
     );
 
     let label_fg = pack_color(&palette.fg, 255);

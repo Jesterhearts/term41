@@ -1,6 +1,5 @@
 use config41::ColorPalette;
 use terminal41::VisibleImage;
-use unicode_segmentation::UnicodeSegmentation;
 
 use super::Label;
 use super::Overlay;
@@ -8,8 +7,6 @@ use crate::card::CardStyle;
 use crate::layout::ClipRect;
 use crate::layout::FrameLayout;
 use crate::layout::image_render_order;
-use crate::text::chrome_cells;
-use crate::text::chrome_grapheme_width;
 
 pub fn image_tooltip(
     images: &[VisibleImage],
@@ -18,6 +15,7 @@ pub fn image_tooltip(
     palette: &ColorPalette,
     (surface_w, surface_h): (f32, f32),
     content: ClipRect,
+    fonts: &mut font41::FontSystem,
 ) -> Option<Overlay> {
     if !images.iter().any(|image| image.name.is_some()) {
         return None;
@@ -42,14 +40,9 @@ pub fn image_tooltip(
     if max_cells == 0 || name.is_empty() || surface_h - layout.tab_bar_h < height {
         return None;
     }
-    let truncated = name
-        .graphemes(true)
-        .map(chrome_grapheme_width)
-        .sum::<usize>()
-        > max_cells;
-    let mut cells = chrome_cells(&name, max_cells - usize::from(truncated));
-    if truncated {
-        cells.push("\u{2026}".into());
+    let cells = super::truncated_cells(fonts, &name, max_cells);
+    if cells.is_empty() {
+        return None;
     }
     let width = cells.len() as f32 * layout.cell_w + 2.0 * padding;
     let left = (x + padding).min(surface_w - width).max(0.0);
@@ -124,6 +117,7 @@ mod tests {
                     right: 120.0,
                     bottom: 96.0,
                 },
+                &mut font41::FontSystem::new(None, 16.0, 1),
             )
         };
         assert!(tooltip(&images, (13.0, 39.0)).is_none());

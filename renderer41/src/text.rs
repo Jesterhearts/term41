@@ -534,9 +534,11 @@ pub fn drcs_geometry_class(snap: &TermSnapshot) -> Option<font41::DrcsGeometryCl
 pub(crate) fn preedit_window(
     state: &PreeditState,
     cols: usize,
+    fonts: &mut FontSystem,
 ) -> (usize, Vec<SmolStr>) {
+    let mut measure = |g: &str| label_columns(fonts, CellAttrs::empty(), g);
     let text = state.text.as_str();
-    let prefix = chrome_cells(text, cols);
+    let prefix = measured_cells(text, cols, &mut measure);
     let prefix_end: usize = prefix.iter().map(|cell| cell.len()).sum();
     if prefix_end == text.len() || cols == 0 {
         return (0, prefix);
@@ -554,22 +556,22 @@ pub(crate) fn preedit_window(
     let mut remaining = cols;
     let mut offset = boundary;
     for (byte, grapheme) in text[..boundary].grapheme_indices(true).rev() {
-        let width = chrome_grapheme_width(grapheme);
+        let width = measure(grapheme);
         if width > remaining {
             break;
         }
         offset = byte;
         remaining -= width;
     }
-    let cells = chrome_cells(&text[offset..], cols);
+    let cells = measured_cells(&text[offset..], cols, &mut measure);
     if !cells.is_empty() {
         return (offset, cells);
     }
 
-    let fits = |(_, grapheme): &(usize, &str)| chrome_grapheme_width(grapheme) <= cols;
+    let mut fits = |(_, grapheme): &(usize, &str)| measure(grapheme) <= cols;
     let nearby = text[boundary..]
         .grapheme_indices(true)
-        .find(fits)
+        .find(&mut fits)
         .map(|(byte, _)| boundary + byte)
         .or_else(|| {
             text[..boundary]
@@ -579,7 +581,7 @@ pub(crate) fn preedit_window(
                 .map(|(byte, _)| byte)
         });
     nearby.map_or((0, prefix), |byte| {
-        (byte, chrome_cells(&text[byte..], cols))
+        (byte, measured_cells(&text[byte..], cols, measure))
     })
 }
 
@@ -587,9 +589,17 @@ pub fn chrome_cells(
     text: &str,
     limit: usize,
 ) -> Vec<SmolStr> {
+    measured_cells(text, limit, chrome_grapheme_width)
+}
+
+pub(crate) fn measured_cells(
+    text: &str,
+    limit: usize,
+    mut measure: impl FnMut(&str) -> usize,
+) -> Vec<SmolStr> {
     let mut cells = Vec::new();
     for grapheme in text.graphemes(true) {
-        let width = chrome_grapheme_width(grapheme);
+        let width = measure(grapheme);
         if width > limit - cells.len() {
             break;
         }
@@ -600,7 +610,58 @@ pub fn chrome_cells(
 }
 
 pub(crate) fn chrome_grapheme_width(grapheme: &str) -> usize {
-    terminal41::sized_grapheme_width(grapheme).max(1)
+    terminal41::grapheme_columns(grapheme, || 1).max(1)
+}
+
+/// Hit testing, consent pagination and history checkpoints also run without a
+/// font context. Reserve enough space for either width of an ambiguous glyph.
+pub(crate) fn reserved_columns(grapheme: &str) -> usize {
+    terminal41::grapheme_columns(grapheme, || 2).max(1)
+}
+
+pub(crate) fn label_columns(
+    fonts: &mut FontSystem,
+    attrs: CellAttrs,
+    grapheme: &str,
+) -> usize {
+    terminal41::grapheme_columns(grapheme, || fonts.ambiguous_columns(grapheme, attrs)).max(1)
+}
+
+/// Fit a single-line label to the same grid used to shape its glyphs.
+pub fn truncate_label(
+    fonts: &mut FontSystem,
+    attrs: CellAttrs,
+    label: &str,
+    max_cells: usize,
+) -> String {
+    truncate_measured_label(label, max_cells, |g| label_columns(fonts, attrs, g))
+}
+
+fn truncate_measured_label(
+    text: &str,
+    max_cells: usize,
+    mut measure: impl FnMut(&str) -> usize,
+) -> String {
+    let mut cells = 0;
+    for (offset, grapheme) in text.grapheme_indices(true) {
+        let width = measure(grapheme);
+        if grapheme.contains(['\n', '\r']) || cells + width > max_cells {
+            let Some(budget) = max_cells.checked_sub(measure("\u{2026}")) else {
+                return String::new();
+            };
+            let mut end = offset;
+            for (start, previous) in text[..offset].grapheme_indices(true).rev() {
+                if cells <= budget {
+                    break;
+                }
+                cells -= measure(previous);
+                end = start;
+            }
+            return format!("{}\u{2026}", &text[..end]);
+        }
+        cells += width;
+    }
+    text.to_owned()
 }
 
 #[cfg(test)]

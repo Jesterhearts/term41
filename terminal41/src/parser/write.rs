@@ -1,7 +1,6 @@
 use font41::attrs::CellAttrs;
 use icu_properties::CodePointMapData;
 use icu_properties::props::BinaryProperty;
-use icu_properties::props::EastAsianWidth;
 use icu_properties::props::EmojiModifier;
 use icu_properties::props::EmojiModifierBase;
 use icu_properties::props::EmojiPresentation;
@@ -448,28 +447,7 @@ fn grapheme_width(
     attrs: CellAttrs,
     widths: Option<&mut font41::GraphemeWidths>,
 ) -> usize {
-    if crate::image::is_kitty_unicode_placeholder_cell(text) {
-        // Kitty addresses each image tile with a single grid cell.
-        return 1;
-    }
-    // Box Drawing and Block Elements must tile in adjacent cells, even when
-    // Unicode classifies the character as East Asian Ambiguous.
-    if matches!(text.chars().next(), Some('\u{2500}'..='\u{259F}')) {
-        return 1;
-    }
-    let width = text.width().min(2);
-    // The CJK width rules still treat some ambiguous letters as narrow.
-    if let Some(widths) = widths
-        && width == 1
-        && (text.width_cjk() > 1
-            || text.chars().any(|ch| {
-                CodePointMapData::<EastAsianWidth>::new().get(ch) == EastAsianWidth::Ambiguous
-                    && ch.width() == Some(1)
-            }))
-    {
-        return widths.columns(text, attrs);
-    }
-    width
+    crate::grapheme_columns(text, || widths.map_or(1, |w| w.columns(text, attrs)))
 }
 
 enum GraphemeExtension<'a> {

@@ -50,7 +50,7 @@ pub(super) fn paint_tab_bar(
         hovered_button,
         maximized,
         width as f32,
-        cell_w as f32,
+        font_system,
     );
     let fg = snap.palette.fg;
     let cell_h = font_system.cell_height as f32;
@@ -386,6 +386,59 @@ mod tests {
                     .iter()
                     .all(|&pixel| pixel == 0x123456)
             );
+        }
+    }
+
+    #[test]
+    fn wide_ellipses_paint_inside_the_tooltip_border() {
+        let mut fonts = FontSystem::new(None, 18.0, 4);
+        fonts.cell_width = 5;
+        let snap = test_snapshot(60, 4, &[0]);
+        let title = "\u{2026}".repeat(29);
+        let tabs = [TabBarEntry::Tab(renderer41::TabInfo {
+            label: &title,
+            active: true,
+            activity: None,
+            drag_left: None,
+        })];
+        let width = 300;
+        let bar_h = tab_bar_height(fonts.cell_height) as i32;
+        let height = 4 * bar_h as usize;
+        let mut tooltip = build_tab_bar_plan(
+            &tabs,
+            &snap.palette,
+            "+".into(),
+            Some(TabBarHover::Tab(0)),
+            false,
+            width as f32,
+            &mut fonts,
+        )
+        .tooltip
+        .unwrap();
+        let paint = |fonts: &mut FontSystem, tooltip: &TabTooltip| {
+            let mut buffer = vec![0; width * height];
+            paint_tab_tooltip(
+                fonts,
+                &mut GlyphCache::new(),
+                &snap,
+                &mut buffer,
+                width,
+                height,
+                tooltip,
+                bar_h,
+            );
+            buffer
+        };
+        let painted = paint(&mut fonts, &tooltip);
+        tooltip.lines[0].clear();
+        let background = paint(&mut fonts, &tooltip);
+        let right = (tooltip.x + tooltip.width) as usize - 1;
+        assert_ne!(painted, background);
+        for (line, blank) in painted
+            .chunks_exact(width)
+            .zip(background.chunks_exact(width))
+        {
+            assert_eq!(&line[right..], &blank[right..]);
         }
     }
 

@@ -176,8 +176,13 @@ fn gpu_toast_shapes_the_truncated_wide_path() {
     };
     let style = CardStyle::new(&ColorPalette::default(), layout.cell_h);
     let mut shape = |text| {
-        let overlay =
-            renderer41::overlay::toast(&renderer41::Toast { text }, &layout, &style, (56.0, 120.0));
+        let overlay = renderer41::overlay::toast(
+            &renderer41::Toast { text },
+            &layout,
+            &style,
+            (56.0, 120.0),
+            &mut fonts,
+        );
         let label = &overlay.labels[0];
         let mut geometry = FgGeometry::default();
         render_label_cells(
@@ -228,7 +233,7 @@ fn gpu_shapes_the_last_page_of_long_permission_details() {
         "Open link in browser\nhttps://example.test/{}REVIEW",
         "x".repeat(4000)
     ));
-    let first = renderer41::overlay::permission_modal(&modal, &layout, surface);
+    let first = renderer41::overlay::permission_modal(&modal, &layout, surface, &mut fonts);
     assert!(
         !first
             .labels
@@ -242,7 +247,7 @@ fn gpu_shapes_the_last_page_of_long_permission_details() {
         modal.acknowledge_if_readable(geometry, now);
         assert!(modal.navigate(geometry, true, now));
     }
-    let last = renderer41::overlay::permission_modal(&modal, &layout, surface);
+    let last = renderer41::overlay::permission_modal(&modal, &layout, surface, &mut fonts);
     for target in ["REVIEW", "[y]es"] {
         let label = last
             .labels

@@ -8,6 +8,7 @@ pub fn permission_modal(
     modal: &PermissionModal,
     layout: &FrameLayout,
     surface: (f32, f32),
+    fonts: &mut font41::FontSystem,
 ) -> Overlay {
     let mut overlay = Overlay::default();
     let style = &CardStyle::consent(layout.cell_h);
@@ -26,7 +27,7 @@ pub fn permission_modal(
         };
         overlay.item(button.rect, style, fill);
         overlay.label(
-            button.label,
+            super::cells(fonts, button.label, usize::MAX),
             button.rect.0 + layout.cell_w,
             button.rect.1,
             style.text,
@@ -34,7 +35,7 @@ pub fn permission_modal(
     }
     for (row, line) in view.lines.iter().enumerate() {
         overlay.label(
-            line,
+            super::cells(fonts, line, usize::MAX),
             panel.0 + 2.0 * layout.cell_w,
             panel.1 + (row as f32 + 1.0) * layout.cell_h,
             style.text,
@@ -42,7 +43,7 @@ pub fn permission_modal(
     }
     if let Some((page, total)) = view.page.filter(|&(_, total)| total > 1) {
         overlay.centered_label(
-            &format!("{}/{}", page + 1, total),
+            super::cells(fonts, &format!("{}/{}", page + 1, total), usize::MAX),
             panel,
             panel.1 + panel.3 - 3.0 * layout.cell_h,
             layout,

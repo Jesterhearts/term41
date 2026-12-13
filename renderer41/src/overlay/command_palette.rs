@@ -1,7 +1,8 @@
+use unicode_segmentation::UnicodeSegmentation;
+
 use super::Label;
 use super::Overlay;
 use super::QueryLine;
-use super::text_columns;
 use crate::CommandPaletteView;
 use crate::PreeditField;
 use crate::PreeditState;
@@ -58,12 +59,17 @@ fn palette_layout(
     let max_label_cells = palette_view
         .labels
         .iter()
-        .map(|label| text_columns(label))
+        .chain([&palette_view.query])
+        .map(|label| {
+            label
+                .graphemes(true)
+                .take(62)
+                .map(crate::text::reserved_columns)
+                .sum::<usize>()
+        })
         .max()
         .unwrap_or(0);
-    let width_cells = (max_label_cells.max(text_columns(&palette_view.query)) + 2)
-        .clamp(28, 64)
-        .min(surface_cols);
+    let width_cells = (max_label_cells + 2).clamp(28, 64).min(surface_cols);
     let width = width_cells as f32 * cell_w;
     let x = ((surface_w - width) * 0.5).floor().max(0.0);
     let total_rows = ((surface_h - tab_bar_h) / cell_h).floor() as usize;
@@ -104,6 +110,7 @@ pub fn command_palette(
     style: &CardStyle,
     surface: (f32, f32),
     preedit: Option<&PreeditState>,
+    fonts: &mut font41::FontSystem,
 ) -> Overlay {
     let mut overlay = Overlay::default();
     let Some(PaletteLayout {
@@ -158,10 +165,11 @@ pub fn command_palette(
             preedit.filter(|state| state.field == PreeditField::CommandPalette),
             layout,
             text_fg,
+            fonts,
         );
     } else {
         overlay.labels.push(Label {
-            cells: crate::text::chrome_cells(&palette_view.query, text_cells),
+            cells: super::cells(fonts, &palette_view.query, text_cells),
             x: text_x,
             y: query_y,
             color: text_fg,
@@ -187,7 +195,7 @@ pub fn command_palette(
         }
 
         overlay.labels.push(Label {
-            cells: crate::text::chrome_cells(label, text_cells),
+            cells: super::cells(fonts, label, text_cells),
             x: text_x,
             y: row_y,
             color: text_fg,
@@ -203,7 +211,7 @@ mod tests {
 
     #[test]
     fn long_paths_show_their_distinct_endings_in_the_query() {
-        let fonts = font41::FontSystem::new(None, 16.0, 1);
+        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
         let layout = FrameLayout::new(&fonts, 0, true, 320);
         let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
         for ending in ["-one", "\u{754c}-two"] {
@@ -213,14 +221,14 @@ mod tests {
                 selected: 0,
                 show_cursor: true,
             };
-            let overlay = command_palette(&view, &layout, &style, (900.0, 320.0), None);
+            let overlay = command_palette(&view, &layout, &style, (900.0, 320.0), None, &mut fonts);
             assert!(overlay.labels[0].cells.concat().ends_with(ending));
         }
     }
 
     #[test]
     fn wide_query_and_labels_respect_the_panel_columns() {
-        let fonts = font41::FontSystem::new(None, 16.0, 1);
+        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
         let layout = FrameLayout::new(&fonts, 0, true, 320);
         let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
         let view = CommandPaletteView {
@@ -229,7 +237,14 @@ mod tests {
             selected: 0,
             show_cursor: true,
         };
-        let overlay = command_palette(&view, &layout, &style, (7.0 * layout.cell_w, 320.0), None);
+        let overlay = command_palette(
+            &view,
+            &layout,
+            &style,
+            (7.0 * layout.cell_w, 320.0),
+            None,
+            &mut fonts,
+        );
         let query = &overlay.labels[0];
         assert_eq!(query.cells.len(), 2);
         let caret_x = query.x + 2.0 * layout.cell_w;

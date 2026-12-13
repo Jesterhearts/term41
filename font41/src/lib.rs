@@ -111,7 +111,6 @@ pub struct ShapedGlyph {
 /// grid.
 pub struct GraphemeWidths {
     fonts: FontSystem,
-    widths: HashMap<(SmolStr, CellAttrs), usize>,
 }
 
 impl std::fmt::Debug for GraphemeWidths {
@@ -145,33 +144,7 @@ impl GraphemeWidths {
         text: &str,
         attrs: CellAttrs,
     ) -> usize {
-        const MAX_CACHED_WIDTHS: usize = 1024;
-        const MAX_MEASURED_BYTES: usize = 64;
-        if text.len() > MAX_MEASURED_BYTES {
-            return 1;
-        }
-        let cell = SmolStr::new(text);
-        let style = attrs & (CellAttrs::BOLD | CellAttrs::ITALIC);
-        let key = (cell, style);
-        if let Some(&width) = self.widths.get(&key) {
-            return width;
-        }
-        let cells = [key.0.clone(), SmolStr::default()];
-        let advance: f32 =
-            shape::shape_row(&mut self.fonts, &cells, &[style; 2], None, None, false)
-                .iter()
-                .map(|glyph| glyph.x_advance)
-                .sum();
-        let width = if advance >= self.fonts.cell_width as f32 * 1.5 {
-            2
-        } else {
-            1
-        };
-        if self.widths.len() == MAX_CACHED_WIDTHS {
-            self.widths.clear();
-        }
-        self.widths.insert(key, width);
-        width
+        self.fonts.ambiguous_columns(text, attrs)
     }
 }
 
@@ -187,6 +160,7 @@ pub struct FontSystem {
     fonts_config: Option<String>,
 
     plan_cache: HashMap<shape::PlanKey, ShapePlan>,
+    width_cache: HashMap<(SmolStr, CellAttrs, u32, u32), usize>,
     font_generation: u64,
     /// Current terminal cell width in physical pixels.
     pub cell_width: u32,
@@ -202,6 +176,48 @@ pub struct FontSystem {
 }
 
 impl FontSystem {
+    /// Measure an ambiguous grapheme before fitting the glyph to the grid.
+    /// Cache up to 1024 measurements per context, clearing the cache when full.
+    /// Clusters longer than 64 bytes use one cell without shaping.
+    pub fn ambiguous_columns(
+        &mut self,
+        text: &str,
+        attrs: CellAttrs,
+    ) -> usize {
+        const MAX_CACHED_WIDTHS: usize = 1024;
+        const MAX_MEASURED_BYTES: usize = 64;
+        if text.len() > MAX_MEASURED_BYTES {
+            return 1;
+        }
+        let style = attrs & (CellAttrs::BOLD | CellAttrs::ITALIC);
+        // Callers can override the public metrics without changing the
+        // generation.
+        let key = (
+            SmolStr::new(text),
+            style,
+            self.cell_width,
+            self.font_size.to_bits(),
+        );
+        if let Some(&width) = self.width_cache.get(&key) {
+            return width;
+        }
+        let cells = [key.0.clone(), SmolStr::default()];
+        let advance: f32 = shape::shape_row(self, &cells, &[style; 2], None, None, false)
+            .iter()
+            .map(|glyph| glyph.x_advance)
+            .sum();
+        let width = if advance >= self.cell_width as f32 * 1.5 {
+            2
+        } else {
+            1
+        };
+        if self.width_cache.len() == MAX_CACHED_WIDTHS {
+            self.width_cache.clear();
+        }
+        self.width_cache.insert(key, width);
+        width
+    }
+
     /// Create a font system and start asynchronous system-font loading.
     ///
     /// Until loading completes, shaping falls through to the embedded Fairfax
@@ -230,6 +246,7 @@ impl FontSystem {
             pending_fonts: Some(pending_fonts),
             fonts_config,
             plan_cache: HashMap::new(),
+            width_cache: HashMap::new(),
             font_generation: 0,
             cell_width: 0,
             cell_height: 0,
@@ -253,6 +270,7 @@ impl FontSystem {
             pending_fonts: self.pending_fonts.clone(),
             fonts_config: self.fonts_config.clone(),
             plan_cache: HashMap::new(),
+            width_cache: HashMap::new(),
             font_generation: self.font_generation,
             cell_width: self.cell_width,
             cell_height: self.cell_height,
@@ -265,10 +283,7 @@ impl FontSystem {
 
     /// Create a grid width resolver for the installed fonts and current DPI.
     pub fn grapheme_widths(&self) -> GraphemeWidths {
-        GraphemeWidths {
-            fonts: self.fork(),
-            widths: HashMap::new(),
-        }
+        GraphemeWidths { fonts: self.fork() }
     }
 
     /// Horizontal bounds of the positioned outline ink, rounded out to raster
@@ -392,6 +407,9 @@ impl FontSystem {
     /// font metrics and the current effective font_size. Shared by `new()`,
     /// `reload()`, `sync_loaded_fonts()`, and `set_scale_factor()`.
     fn recompute_metrics(&mut self) {
+        // A replacement face can change advances even at identical grid
+        // metrics.
+        self.width_cache.clear();
         let metrics =
             metrics::font_system_metrics(&self.fonts.faces, &self.final_font, self.font_size);
         self.cell_width = metrics.cell_width;

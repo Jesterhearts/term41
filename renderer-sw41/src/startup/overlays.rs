@@ -31,7 +31,8 @@ impl OverlayPainter<'_> {
         layout: &FrameLayout,
         preedit: Option<&PreeditState>,
     ) -> Option<overlay::ImeAnchor> {
-        let overlay = overlay::terminal_overlay(snap, layout, self.width as f32, preedit);
+        let overlay =
+            overlay::terminal_overlay(snap, layout, self.width as f32, preedit, self.font_system);
         let anchor = overlay.ime_anchor;
         self.paint(overlay, layout);
         anchor
@@ -46,9 +47,10 @@ impl OverlayPainter<'_> {
         let style = CardStyle::new(palette, layout.cell_h);
         let size = (self.width as f32, self.height as f32);
         if let Some(toast) = overlays.toast {
-            self.paint(overlay::toast(toast, layout, &style, size), layout);
+            let overlay = overlay::toast(toast, layout, &style, size, self.font_system);
+            self.paint(overlay, layout);
         }
-        let dialog = overlays.dialog_overlay(layout, &style, size)?;
+        let dialog = overlays.dialog_overlay(layout, &style, size, self.font_system)?;
         let anchor = dialog.ime_anchor;
         self.paint(dialog, layout);
         anchor
@@ -306,7 +308,7 @@ mod tests {
             (y + h * 0.5).round() as usize * width + (x + w - layout.cell_w * 0.5).round() as usize;
         assert_eq!(first[pixel], super::super::pack_rgb(style.surface));
         assert_eq!(last[pixel], super::super::pack_rgb(style.control));
-        let overlay = overlay::permission_modal(&modal, &layout, geometry.surface);
+        let overlay = overlay::permission_modal(&modal, &layout, geometry.surface, &mut fonts);
         let tail = overlay
             .labels
             .iter()

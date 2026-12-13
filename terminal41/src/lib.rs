@@ -131,6 +131,7 @@ pub(crate) use crate::screen::resize_screen;
 pub use crate::screen::row::LineAttr;
 pub use crate::text_size::TextSize;
 pub use crate::text_size::TextSlice;
+pub use crate::text_size::grapheme_columns;
 pub use crate::text_size::sized_grapheme_width;
 
 mod text_size;

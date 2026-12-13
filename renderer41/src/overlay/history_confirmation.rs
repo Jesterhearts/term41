@@ -1,11 +1,8 @@
-use unicode_segmentation::UnicodeSegmentation;
-
 use super::Overlay;
 use crate::HistoryConfirmationModal;
 use crate::card::CardStyle;
 use crate::layout::FrameLayout;
 use crate::permissions::permission_lines;
-use crate::text::chrome_grapheme_width;
 
 const CONFIRM_HINT: &str = "[Enter] confirm   [Esc] cancel";
 
@@ -76,6 +73,7 @@ pub fn history_confirmation_modal(
     modal: &HistoryConfirmationModal,
     layout: &FrameLayout,
     (surface_w, surface_h): (f32, f32),
+    fonts: &mut font41::FontSystem,
 ) -> Overlay {
     let mut overlay = Overlay::default();
     let width = confirmation_width(layout.cell_w, surface_w);
@@ -93,17 +91,11 @@ pub fn history_confirmation_modal(
     } else {
         permission_lines("Resize to see details. [Esc] cancels.", width)
     };
-    let width_cells = lines
+    let lines: Vec<_> = lines
         .iter()
-        .map(|line| {
-            line.graphemes(true)
-                .map(chrome_grapheme_width)
-                .sum::<usize>()
-        })
-        .max()
-        .unwrap_or_default()
-        .max(8)
-        + 4;
+        .map(|line| super::cells(fonts, line, width))
+        .collect();
+    let width_cells = lines.iter().map(Vec::len).max().unwrap_or_default().max(8) + 4;
     let panel_w = width_cells as f32 * layout.cell_w;
     let panel_h = (lines.len() + 2) as f32 * layout.cell_h;
     if panel_h > surface_h - layout.tab_bar_h {
@@ -115,7 +107,7 @@ pub fn history_confirmation_modal(
 
     let style = CardStyle::consent(layout.cell_h);
     overlay.card(panel, &style);
-    for (row, line) in lines.iter().enumerate() {
+    for (row, line) in lines.into_iter().enumerate() {
         overlay.centered_label(
             line,
             panel,

@@ -231,6 +231,7 @@ pub(super) fn build_render_geometry(
         layout,
         renderer.surface_config.width as f32,
         overlays.terminal_preedit(),
+        font_system,
     );
     let terminal_anchor = terminal_overlay.ime_anchor;
     render_overlay(
@@ -271,6 +272,7 @@ pub(super) fn build_render_geometry(
             &snap.palette,
             surface_size,
             layout.terminal_image_clip(snap, surface_size.0, surface_size.1),
+            font_system,
         )
     {
         render_overlay(
@@ -285,10 +287,17 @@ pub(super) fn build_render_geometry(
     }
 
     if let Some(toast) = overlays.toast {
+        let overlay = renderer41::overlay::toast(
+            toast,
+            &chrome_layout,
+            &card_style,
+            surface_size,
+            font_system,
+        );
         render_overlay(
             renderer,
             font_system,
-            renderer41::overlay::toast(toast, &chrome_layout, &card_style, surface_size),
+            overlay,
             &chrome_layout,
             &mut geometry.toast_bg_vertices,
             &mut geometry.toast_bg_indices,
@@ -297,7 +306,7 @@ pub(super) fn build_render_geometry(
     }
 
     let dialog_anchor = overlays
-        .dialog_overlay(&chrome_layout, &card_style, surface_size)
+        .dialog_overlay(&chrome_layout, &card_style, surface_size, font_system)
         .and_then(|dialog| {
             let anchor = dialog.ime_anchor;
             render_overlay(

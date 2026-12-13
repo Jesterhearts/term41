@@ -10,6 +10,8 @@ use icu_properties::props::EmojiModifierBase;
 use icu_properties::props::GeneralCategory;
 use icu_properties::props::RegionalIndicator;
 use smol_str::SmolStr;
+use unicode_width::UnicodeWidthChar;
+use unicode_width::UnicodeWidthStr;
 
 pub(crate) const MAX_TEXT_BYTES: usize = 4096;
 
@@ -132,6 +134,32 @@ impl TextSlice {
             && self.col < columns.end
             && self.col + self.width > columns.start
     }
+}
+
+/// Grid columns for one grapheme. Only ambiguous characters need font metrics.
+pub fn grapheme_columns(
+    text: &str,
+    ambiguous: impl FnOnce() -> usize,
+) -> usize {
+    // Image tiles, box drawing and block elements must tile in adjacent cells.
+    if crate::image::is_kitty_unicode_placeholder_cell(text)
+        || matches!(text.chars().next(), Some('\u{2500}'..='\u{259F}'))
+    {
+        return 1;
+    }
+    let width = text.width().min(2);
+    // The CJK width rules still treat some ambiguous letters as narrow.
+    if width == 1
+        && !text.is_ascii()
+        && (text.width_cjk() > 1
+            || text.chars().any(|ch| {
+                CodePointMapData::<EastAsianWidth>::new().get(ch) == EastAsianWidth::Ambiguous
+                    && ch.width() == Some(1)
+            }))
+    {
+        return ambiguous();
+    }
+    width
 }
 
 /// Natural width of one grapheme under the kitty text sizing rules.

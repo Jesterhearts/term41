@@ -3,14 +3,13 @@ use crate::Toast;
 use crate::card::CardStyle;
 use crate::card::card_gap;
 use crate::layout::FrameLayout;
-use crate::layout::truncate_command_label;
-use crate::text::chrome_cells;
 
 pub fn toast(
     toast: &Toast,
     layout: &FrameLayout,
     style: &CardStyle,
     (surface_w, surface_h): (f32, f32),
+    fonts: &mut font41::FontSystem,
 ) -> Overlay {
     let mut overlay = Overlay::default();
     let gap = card_gap(layout.cell_h);
@@ -24,8 +23,7 @@ pub fn toast(
         .cell_w
         .min((card_space - layout.cell_w).max(0.0) * 0.5);
     let max_cells = ((card_space - 2.0 * padding) / layout.cell_w) as usize;
-    let text = truncate_command_label(&toast.text, max_cells.min(98));
-    let cells = chrome_cells(&text, max_cells);
+    let cells = super::truncated_cells(fonts, &toast.text, max_cells.min(98));
     if cells.is_empty() {
         return overlay;
     }

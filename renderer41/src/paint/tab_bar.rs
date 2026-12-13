@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use config41::ColorPalette;
+use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use palette::Srgb;
 use smol_str::SmolStr;
@@ -15,6 +16,9 @@ use crate::tab_ui::BUTTON_CELLS;
 use crate::tab_ui::BUTTONS_REGION_CELLS;
 use crate::tab_ui::MIN_TITLEBAR_DRAG_CELLS;
 use crate::text::blend;
+use crate::text::label_columns;
+use crate::text::measured_cells;
+use crate::text::truncate_label;
 
 const MAX_TAB_WIDTH: f32 = 30.0;
 
@@ -485,8 +489,9 @@ pub fn build_tab_bar_plan(
     hovered_button: Option<TabBarHover>,
     maximized: bool,
     surface_w: f32,
-    cell_w: f32,
+    fonts: &mut FontSystem,
 ) -> TabBarPlan {
+    let cell_w = fonts.cell_width as f32;
     let active_bg = palette.bg;
     let base_bg = blend(palette.bg, palette.fg, 0.06);
     let inactive_bg = blend(palette.bg, palette.fg, 0.13);
@@ -514,9 +519,9 @@ pub fn build_tab_bar_plan(
             } else {
                 margin
             };
-            let max_label_chars =
+            let max_label_cells =
                 ((region.width - label_inset - margin) / cell_w).max(0.0) as usize;
-            let label = truncate_label(tab.label, max_label_chars);
+            let label = truncate_label(fonts, CellAttrs::empty(), tab.label, max_label_cells);
             if hovered_button == Some(TabBarHover::Tab(idx)) && region.width > 0.0 {
                 let title_truncated = label != tab.label;
                 if title_truncated || tab.activity.is_some() {
@@ -525,7 +530,7 @@ pub fn build_tab_bar_plan(
                         tab.activity,
                         region.x,
                         surface_w,
-                        cell_w,
+                        fonts,
                     ));
                 }
             }
@@ -578,7 +583,9 @@ pub fn build_tab_bar_plan(
             Some(TabBarHover::NewTab) => hover_bg,
             _ => inactive_bg,
         }),
-        label: crate::layout::truncate_command_label(
+        label: truncate_label(
+            fonts,
+            CellAttrs::empty(),
             &new_tab_text,
             (layout.new_tab_button.width / cell_w).floor() as usize,
         )
@@ -628,15 +635,29 @@ fn build_tab_tooltip(
     activity: Option<&TabActivity>,
     tab_x: f32,
     surface_w: f32,
-    cell_w: f32,
+    fonts: &mut FontSystem,
 ) -> TabTooltip {
+    let cell_w = fonts.cell_width as f32;
     let edge = (cell_w * 0.35)
         .round()
         .clamp(1.0, 6.0)
         .min(((surface_w - 2.0 * cell_w) * 0.5).max(0.0));
     let available_w = surface_w - 2.0 * edge;
-    let max_chars = ((available_w - cell_w) / cell_w).max(1.0) as usize;
-    let mut text = vec![truncate_label(label, max_chars.saturating_mul(8))];
+    let max_cells = ((available_w - cell_w) / cell_w).max(1.0) as usize;
+    let emphasize_title = activity.is_some_and(|activity| {
+        activity.state == ActivityState::Working || activity.progress.is_some()
+    });
+    let title_attrs = if emphasize_title {
+        CellAttrs::BOLD
+    } else {
+        CellAttrs::empty()
+    };
+    let mut text = vec![truncate_label(
+        fonts,
+        title_attrs,
+        label,
+        max_cells.saturating_mul(8),
+    )];
     if let Some(activity) = activity {
         let state = match activity.state {
             ActivityState::Working => "Working",
@@ -651,32 +672,43 @@ fn build_tab_tooltip(
                 .map_or_else(|| state.to_owned(), |p| format!("{state} ({p}%)")),
         );
         if let Some(detail) = &activity.detail {
-            text.push(truncate_label(detail, max_chars.saturating_mul(3)));
+            text.push(truncate_label(
+                fonts,
+                CellAttrs::empty(),
+                detail,
+                max_cells.saturating_mul(3),
+            ));
         }
     }
-    let mut width_chars = 0;
+    let mut width_cells = 0;
     let mut lines = Vec::new();
     let mut bold_title_lines = 0;
-    let emphasize_title = activity.is_some_and(|activity| {
-        activity.state == ActivityState::Working || activity.progress.is_some()
-    });
     for (index, text) in text.into_iter().enumerate() {
+        let attrs = if index == 0 {
+            title_attrs
+        } else {
+            CellAttrs::empty()
+        };
         let mut line = String::new();
         let mut line_width = 0;
         for grapheme in text.graphemes(true) {
-            let width = crate::text::chrome_grapheme_width(grapheme);
-            if line_width + width > max_chars && !line.is_empty() {
+            let width = label_columns(fonts, attrs, grapheme);
+            if line_width + width > max_cells && !line.is_empty() {
                 lines.push(std::mem::take(&mut line));
                 line_width = 0;
             }
-            if width <= max_chars {
+            if width <= max_cells {
                 line.push_str(grapheme);
                 line_width += width;
             } else {
-                line.push('\u{2026}');
+                line.push(if label_columns(fonts, attrs, "\u{2026}") == 1 {
+                    '\u{2026}'
+                } else {
+                    '.'
+                });
                 line_width += 1;
             }
-            width_chars = width_chars.max(line_width);
+            width_cells = width_cells.max(line_width);
         }
         if !line.is_empty() {
             lines.push(line);
@@ -685,7 +717,7 @@ fn build_tab_tooltip(
             bold_title_lines = lines.len();
         }
     }
-    let width = ((width_chars + 1) as f32 * cell_w).min(available_w);
+    let width = ((width_cells + 1) as f32 * cell_w).min(available_w);
     TabTooltip {
         x: tab_x.clamp(edge, (surface_w - edge - width).max(edge)),
         width,
@@ -795,7 +827,7 @@ pub fn shape_chrome_label(
     text: &str,
     attrs: CellAttrs,
 ) -> Vec<font41::ShapedGlyph> {
-    let cells = crate::text::chrome_cells(text, usize::MAX);
+    let cells = measured_cells(text, usize::MAX, |g| label_columns(font_system, attrs, g));
     font_system.shape_row(&cells, &vec![attrs; cells.len()])
 }
 
@@ -815,37 +847,17 @@ pub fn fitted_ink_origin_y(
     origin_y + 0.0_f32.clamp(minimum_offset, maximum_offset)
 }
 
-fn truncate_label(
-    label: &str,
-    max_chars: usize,
-) -> String {
-    let mut width = 0;
-    let mut truncated_end = 0;
-    let mut complete = true;
-    for (start, grapheme) in label.grapheme_indices(true) {
-        width += crate::text::chrome_grapheme_width(grapheme);
-        if width > max_chars {
-            complete = false;
-            break;
-        }
-        if width <= max_chars.saturating_sub(2) {
-            truncated_end = start + grapheme.len();
-        }
-    }
-    if complete {
-        return label.to_string();
-    }
-    if max_chars <= 1 {
-        return "\u{2026}".repeat(max_chars);
-    }
-    format!("{}\u{2026} ", &label[..truncated_end])
-}
-
 #[cfg(test)]
 mod tests {
     use smol_str::ToSmolStr;
 
     use super::*;
+
+    fn test_fonts() -> FontSystem {
+        let mut fonts = FontSystem::new(None, 18.0, 1);
+        fonts.cell_width = 10;
+        fonts
+    }
 
     #[test]
     fn centered_ink_origin_centers_visible_bounds_in_region() {
@@ -895,7 +907,7 @@ mod tests {
                 Some(TabBarHover::Tab(1)),
                 false,
                 surface_w,
-                10.0,
+                &mut test_fonts(),
             );
             let [idle, busy] = plan.tabs.as_slice() else {
                 panic!("expected two tabs");
@@ -919,7 +931,15 @@ mod tests {
     #[test]
     fn new_tab_button_hover_uses_window_button_hover_strength() {
         let palette = ColorPalette::default();
-        let normal = build_tab_bar_plan(&[], &palette, '🞦'.to_smolstr(), None, false, 200.0, 10.0);
+        let normal = build_tab_bar_plan(
+            &[],
+            &palette,
+            '🞦'.to_smolstr(),
+            None,
+            false,
+            200.0,
+            &mut test_fonts(),
+        );
         let hovered = build_tab_bar_plan(
             &[],
             &palette,
@@ -927,7 +947,7 @@ mod tests {
             Some(TabBarHover::NewTab),
             false,
             200.0,
-            10.0,
+            &mut test_fonts(),
         );
 
         assert_ne!(normal.new_tab_button.bg, hovered.new_tab_button.bg);
@@ -938,7 +958,7 @@ mod tests {
             Some(TabBarHover::Maximize),
             false,
             200.0,
-            10.0,
+            &mut test_fonts(),
         );
         assert_eq!(hovered.new_tab_button.bg, window_hover.buttons[1].bg);
     }
@@ -947,7 +967,15 @@ mod tests {
     fn new_tab_labels_and_their_ink_fit_the_hit_region() {
         let palette = ColorPalette::default();
         for label in ["Open new tab", "\u{754c}\u{754c}\u{754c}"] {
-            let plan = build_tab_bar_plan(&[], &palette, label.into(), None, false, 200.0, 10.0);
+            let plan = build_tab_bar_plan(
+                &[],
+                &palette,
+                label.into(),
+                None,
+                false,
+                200.0,
+                &mut test_fonts(),
+            );
             let button = plan.new_tab_button;
             assert!(button.label.ends_with('\u{2026}'));
             assert!(crate::text::chrome_cells(&button.label, usize::MAX).len() <= 4);
@@ -1010,7 +1038,15 @@ mod tests {
             }),
         ];
         let build = |tabs: &[TabBarEntry<'_>]| {
-            build_tab_bar_plan(tabs, &palette, "+".into(), None, false, 360.0, 10.0)
+            build_tab_bar_plan(
+                tabs,
+                &palette,
+                "+".into(),
+                None,
+                false,
+                360.0,
+                &mut test_fonts(),
+            )
         };
         let check_drag = |tabs: &[TabBarEntry<'_>], neighbor_x| {
             let plan = build(tabs);
@@ -1058,7 +1094,15 @@ mod tests {
             drag_left: None,
         });
         let entries = [before, TabBarEntry::DropSlot, after];
-        let plan = build_tab_bar_plan(&entries, &palette, "+".into(), None, false, 460.0, 10.0);
+        let plan = build_tab_bar_plan(
+            &entries,
+            &palette,
+            "+".into(),
+            None,
+            false,
+            460.0,
+            &mut test_fonts(),
+        );
         let (slot, _) = plan.drop_slot.unwrap();
         assert_eq!((slot.x, slot.width), (100.0, 100.0));
         assert_eq!(plan.tabs[1].x, 200.0);
@@ -1115,7 +1159,15 @@ mod tests {
             Some(TabBarHover::NewTab),
             Some(TabBarHover::Close),
         ] {
-            let plan = build_tab_bar_plan(&tabs, &palette, "+".into(), hover, false, 1000.0, 10.0);
+            let plan = build_tab_bar_plan(
+                &tabs,
+                &palette,
+                "+".into(),
+                hover,
+                false,
+                1000.0,
+                &mut test_fonts(),
+            );
             assert_eq!(plan.tabs[0].label, "Shell");
             assert_ne!(plan.tabs[1].label, title);
             assert_eq!(plan.tooltip.is_some(), hover == Some(TabBarHover::Tab(1)));
@@ -1150,7 +1202,7 @@ mod tests {
                 Some(TabBarHover::Tab(0)),
                 false,
                 width,
-                10.0,
+                &mut test_fonts(),
             );
             assert_eq!(
                 plan.tooltip.is_some(),
@@ -1158,6 +1210,21 @@ mod tests {
                 "title={title:?}, width={width}"
             );
         }
+    }
+
+    #[test]
+    fn wide_ellipsis_uses_two_cells_in_titles_tooltips_and_shaping() {
+        let mut fonts = test_fonts();
+        fonts.cell_width = 5;
+        let attrs = CellAttrs::empty();
+        let title = truncate_label(&mut fonts, attrs, "abcdef", 4);
+        assert_eq!(title, "ab\u{2026}");
+        let tooltip = build_tab_tooltip(&title, None, 0.0, 100.0, &mut fonts);
+        assert_eq!(tooltip.width, 25.0);
+        let shaped = shape_chrome_label(&mut fonts, "ab\u{2026}c", attrs);
+        assert_eq!(shaped.last().unwrap().col, 4);
+        let wrapped = build_tab_tooltip("ab\u{2026}c", None, 0.0, 24.0, &mut fonts);
+        assert_eq!(wrapped.lines, ["ab", "\u{2026}c"]);
     }
 
     #[test]
@@ -1176,7 +1243,7 @@ mod tests {
             Some(TabBarHover::Tab(0)),
             false,
             400.0,
-            10.0,
+            &mut test_fonts(),
         );
         let tooltip = plan.tooltip.unwrap();
         assert_eq!(tooltip.lines.concat(), title);
@@ -1211,7 +1278,7 @@ mod tests {
                 progress,
                 detail: Some("Building".to_owned()),
             };
-            let tooltip = build_tab_tooltip(title, Some(&activity), 0.0, 100.0, 10.0);
+            let tooltip = build_tab_tooltip(title, Some(&activity), 0.0, 100.0, &mut test_fonts());
             assert_eq!(tooltip.lines[..3].concat(), title);
             assert_eq!(tooltip.lines[3..].concat(), format!("{status}Building"));
             for index in 0..tooltip.lines.len() {
@@ -1248,7 +1315,7 @@ mod tests {
             Some(TabBarHover::Tab(1)),
             false,
             500.0,
-            10.0,
+            &mut test_fonts(),
         );
         let tooltip = plan.tooltip.unwrap();
         assert_eq!(tooltip.lines, [title]);
@@ -1259,7 +1326,12 @@ mod tests {
     #[test]
     fn narrow_tabs_keep_labels_within_their_text_budget() {
         for max_chars in 0..=3 {
-            assert!(truncate_label("title", max_chars).graphemes(true).count() <= max_chars);
+            assert!(
+                truncate_label(&mut test_fonts(), CellAttrs::empty(), "title", max_chars)
+                    .graphemes(true)
+                    .count()
+                    <= max_chars
+            );
         }
         let tabs = [TabBarEntry::Tab(crate::TabInfo {
             label: "title",
@@ -1275,7 +1347,7 @@ mod tests {
                 Some(TabBarHover::Tab(0)),
                 false,
                 width,
-                10.0,
+                &mut test_fonts(),
             );
             assert!(plan.tabs[0].label.is_empty());
             assert_eq!(plan.tooltip.is_some(), visible);

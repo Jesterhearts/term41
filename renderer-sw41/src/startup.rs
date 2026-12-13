@@ -639,6 +639,7 @@ fn paint_frame(
             &snap.palette,
             (width as f32, height as f32),
             image_clip,
+            overlay_painter.font_system,
         )
     {
         overlay_painter.paint(tooltip, &layout);
@@ -972,7 +973,7 @@ fn paint_command_editor(
     height: usize,
 ) {
     let style = CardStyle::new(&snap.palette, font_system.cell_height as f32);
-    for paint in command_completion(snap, editor, layout, &style) {
+    for paint in command_completion(snap, editor, layout, &style, font_system) {
         match paint {
             CompletionPaint::Rects(rects) => paint_card_spans(buffer, width, height, rects),
             CompletionPaint::Label {
@@ -1185,10 +1186,11 @@ mod tests {
                 field: renderer41::PreeditField::Terminal,
             },
             &layout,
+            &mut fonts,
         );
         assert_eq!(anchor, (32.0, 0.0, 16.0, 16.0));
         assert_eq!(
-            renderer41::overlay::ime_anchor(&snap, &layout, None),
+            renderer41::overlay::ime_anchor(&snap, &layout, None, &mut fonts),
             Some(anchor)
         );
         assert_eq!(
@@ -1253,7 +1255,7 @@ mod tests {
             paint_visible_images(&mut pixels, 16, 16, &images, &layout, clip);
             assert_eq!(pixels[0], if pinned { 0 } else { 0xff0000 });
             assert_eq!(pixels[8 * 16], 0xff0000);
-            let hit = |y| {
+            let mut hit = |y| {
                 renderer41::overlay::image_tooltip(
                     &images,
                     (4.0, y),
@@ -1261,6 +1263,7 @@ mod tests {
                     term.palette(),
                     (16.0, 16.0),
                     clip,
+                    &mut fonts,
                 )
                 .is_some()
             };
@@ -1397,6 +1400,7 @@ mod tests {
 
     #[test]
     fn find_keeps_the_query_suffix_and_caret_visible_when_text_is_wide() {
+        let mut fonts = FontSystem::new(None, 16.0, 1);
         let layout = FrameLayout {
             cell_w: 8.0,
             cell_h: 16.0,
@@ -1419,8 +1423,13 @@ mod tests {
                 match_count: 1,
                 active_idx: 0,
             });
-            let overlay =
-                renderer41::overlay::search_bar(&snap, &layout, cols as f32 * layout.cell_w, None);
+            let overlay = renderer41::overlay::search_bar(
+                &snap,
+                &layout,
+                cols as f32 * layout.cell_w,
+                None,
+                &mut fonts,
+            );
             assert_eq!(overlay.labels[0].cells.concat(), expected);
             assert_eq!(overlay.rects[1].rect.0, caret as f32 * layout.cell_w);
         }
@@ -1727,12 +1736,12 @@ mod tests {
         assert_eq!(resumed.snap.input_caret, Some((1, 1)));
         assert_ne!(resumed.blink_off, first.blink_off);
 
-        let fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::new(None, 16.0, 1);
         let height = fonts.cell_height * 3;
         let layout = FrameLayout::new(&fonts, 0, false, height);
         let positions = [&first, &frozen, &resumed].map(|frame| {
             let snap = &frame.snap;
-            let anchor = renderer41::overlay::ime_anchor(snap, &layout, None).unwrap();
+            let anchor = renderer41::overlay::ime_anchor(snap, &layout, None, &mut fonts).unwrap();
             let preedit = renderer41::overlay::preedit(
                 snap,
                 &renderer41::PreeditState {
@@ -1741,6 +1750,7 @@ mod tests {
                     field: renderer41::PreeditField::Terminal,
                 },
                 &layout,
+                &mut fonts,
             );
             assert_eq!(
                 (preedit.labels[0].x, preedit.labels[0].y),

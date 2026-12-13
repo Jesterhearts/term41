@@ -6,7 +6,6 @@ use terminal41::ItermCellFit;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
-use unicode_segmentation::UnicodeSegmentation;
 
 /// Keep the number of whole font cells and share leftover pixels between them.
 pub fn fitted_cell_pitch(
@@ -581,29 +580,6 @@ pub(crate) fn command_completion_popup(
         completion.y - visible_rows as f32 * layout.cell_h
     };
     Some((y, visible_rows))
-}
-
-pub fn truncate_command_label(
-    text: &str,
-    max_cells: usize,
-) -> String {
-    let mut cells = 0;
-    let mut ellipsis_at = 0;
-    for (offset, grapheme) in text.grapheme_indices(true) {
-        let width = crate::text::chrome_grapheme_width(grapheme);
-        if grapheme.contains(['\n', '\r']) || cells + width > max_cells {
-            return if max_cells == 0 {
-                String::new()
-            } else {
-                format!("{}\u{2026}", &text[..ellipsis_at])
-            };
-        }
-        cells += width;
-        if cells < max_cells {
-            ellipsis_at = offset + grapheme.len();
-        }
-    }
-    text.to_owned()
 }
 
 pub fn command_cursor_shape(
