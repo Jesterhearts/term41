@@ -36,8 +36,8 @@ impl<'a> PaletteColorRemap<'a> {
         Self {
             new_text_fg: new_palette.fg,
             new_text_bg: new_palette.bg,
-            new_status_fg: new_palette.status_line_fg,
-            new_status_bg: new_palette.status_line_bg,
+            new_status_fg: new_palette.status_line_fg(),
+            new_status_bg: new_palette.status_line_bg(),
             palette: new_palette,
             dec_color,
         }

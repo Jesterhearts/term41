@@ -82,8 +82,8 @@ pub(crate) fn apply_status_line_csi(
     match action {
         StatusLineCsiAction::SetGraphicsRendition { params } => {
             let mut palette = palette.clone();
-            palette.fg = palette.status_line_fg;
-            palette.bg = palette.status_line_bg;
+            palette.fg = palette.status_line_fg();
+            palette.bg = palette.status_line_bg();
             apply_sgr_groups(
                 &mut status.fg,
                 &mut status.fg_index,

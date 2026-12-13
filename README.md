@@ -576,6 +576,9 @@ keybindings = [
 # max_persistent_history_per_dir = 200
 
 [colors.status_line]
+# By default, the foreground follows the application's foreground. The background
+# blends 75% of the application's background with 25% of the status foreground.
+# Set either color to keep it fixed.
 # foreground = "#d8dee9"
 # background = "#3b4252"
 

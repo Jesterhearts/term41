@@ -1009,7 +1009,7 @@ fn paint_status_line_chrome(
     };
     let top = snapshot_row_y(row, snap, layout);
     let (y, cell_h) = pixel_span(top, top + layout.cell_h);
-    let color = pack_rgb(snap.palette.status_line_fg);
+    let color = pack_rgb(snap.palette.status_line_fg());
     let gutter_w = layout.gutter_px.round() as i32;
     let total_w = width as i32;
     let border = renderer41::layout::status_border_thickness(layout.cell_h) as i32;
@@ -1601,7 +1601,7 @@ mod tests {
         last_row.bg[0] = Srgb::new(0, 0, 0);
         last_row.fg_source[0] = terminal41::ColorSource::Direct;
         last_row.bg_source[0] = terminal41::ColorSource::Direct;
-        let status_fg = snap.palette.status_line_fg;
+        let status_fg = snap.palette.status_line_fg();
         let overlays = Overlays {
             preedit: Some(renderer41::PreeditState {
                 text: "あ".into(),

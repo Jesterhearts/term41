@@ -792,8 +792,8 @@ max_persistent_history_per_dir = 75
         let cfg = parse("");
         assert_eq!(cfg.palette.fg, Srgb::new(204, 204, 204));
         assert_eq!(cfg.palette.bg, Srgb::new(0, 0, 0));
-        assert_eq!(cfg.palette.status_line_fg, cfg.palette.fg);
-        assert_eq!(cfg.palette.status_line_bg, Srgb::new(51, 51, 51));
+        assert_eq!(cfg.palette.status_line_fg(), cfg.palette.fg);
+        assert_eq!(cfg.palette.status_line_bg(), Srgb::new(51, 51, 51));
         assert!(cfg.palette.cursor.is_none());
         assert!(cfg.palette.cursor_text.is_none());
         assert!(cfg.palette.selection_bg.is_none());
@@ -809,8 +809,22 @@ foreground = "#f1f2f3"
 background = "#101820"
 "##,
         );
-        assert_eq!(cfg.palette.status_line_fg, cfg.palette.fg);
-        assert_eq!(cfg.palette.status_line_bg, Srgb::new(72, 79, 85));
+        assert_eq!(cfg.palette.status_line_fg(), cfg.palette.fg);
+        assert_eq!(cfg.palette.status_line_bg(), Srgb::new(72, 79, 85));
+    }
+
+    #[test]
+    fn status_line_overrides_can_pin_either_initial_default() {
+        let mut palette = parse("[colors.status_line]\nforeground = '#cccccc'").palette;
+        palette.fg = Srgb::new(0, 0, 0);
+        palette.bg = Srgb::new(100, 0, 0);
+        assert_eq!(palette.status_line_fg(), Srgb::new(204, 204, 204));
+        assert_eq!(palette.status_line_bg(), Srgb::new(126, 51, 51));
+
+        let mut palette = parse("[colors.status_line]\nbackground = '#333333'").palette;
+        palette.fg = Srgb::new(100, 0, 0);
+        assert_eq!(palette.status_line_fg(), palette.fg);
+        assert_eq!(palette.status_line_bg(), Srgb::new(51, 51, 51));
     }
 
     #[test]
@@ -822,8 +836,8 @@ foreground = "#123456"
 background = "#654321"
 "##,
         );
-        assert_eq!(cfg.palette.status_line_fg, Srgb::new(0x12, 0x34, 0x56));
-        assert_eq!(cfg.palette.status_line_bg, Srgb::new(0x65, 0x43, 0x21));
+        assert_eq!(cfg.palette.status_line_fg(), Srgb::new(0x12, 0x34, 0x56));
+        assert_eq!(cfg.palette.status_line_bg(), Srgb::new(0x65, 0x43, 0x21));
     }
 
     #[test]

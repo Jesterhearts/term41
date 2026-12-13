@@ -873,8 +873,8 @@ fn status_line_indicator_row(
         screen_row,
         generation,
         cols as usize,
-        palette.status_line_fg,
-        palette.status_line_bg,
+        palette.status_line_fg(),
+        palette.status_line_bg(),
     );
     let right = format_udk_indicator(udks);
     let right_width = status_text_width(&right);
@@ -887,13 +887,13 @@ fn status_line_indicator_row(
 
     let mut col = 0;
     for grapheme in clipped_left.graphemes(true) {
-        col = set_status_cell(&mut row, col, grapheme, palette.status_line_fg);
+        col = set_status_cell(&mut row, col, grapheme, palette.status_line_fg());
     }
 
     if !right.is_empty() {
         let mut col = (cols as usize).saturating_sub(right_width);
         let warning_fg = Srgb::new(224, 116, 116);
-        let dim_fg = blend_colors(palette.status_line_fg, palette.status_line_bg, 0.45);
+        let dim_fg = blend_colors(palette.status_line_fg(), palette.status_line_bg(), 0.45);
         let mut in_badge = false;
         for grapheme in right.graphemes(true) {
             if grapheme == "[" {
@@ -2052,8 +2052,8 @@ mod tests {
         let row = snap.rows.last().unwrap();
         assert_eq!(row.screen_row, terminal.viewport.rows);
         let cols = row.cells.len();
-        assert_eq!(row.fg, vec![terminal.palette.status_line_fg; cols]);
-        assert_eq!(row.bg, vec![terminal.palette.status_line_bg; cols]);
+        assert_eq!(row.fg, vec![terminal.palette.status_line_fg(); cols]);
+        assert_eq!(row.bg, vec![terminal.palette.status_line_bg(); cols]);
         assert_eq!(row.fg_source, vec![crate::ColorSource::Default; cols]);
         assert_eq!(row.bg_source, vec![crate::ColorSource::Default; cols]);
     }

@@ -1251,6 +1251,25 @@ mod tests {
     }
 
     #[test]
+    fn writable_status_defaults_follow_dynamic_colors_and_resets() {
+        let mut term = TestTerm::new(4, 3, 10, 16, 8);
+        let original = term.palette.clone();
+        term.process(b"\x1b[2$~\x1b[1$}A\x1b[38;2;1;2;3mB");
+        term.process(b"\x1b]10;#c80000\x07\x1b]11;#0000c8\x07\x1b[0mC");
+
+        let row = &term.active.status_line.as_ref().unwrap().row;
+        let red = palette::Srgb::new(200, 0, 0);
+        let direct = palette::Srgb::new(1, 2, 3);
+        assert_eq!(row.fg[..3], [red, direct, red]);
+        assert_eq!(row.bg[..3], [palette::Srgb::new(50, 0, 150); 3]);
+
+        term.process(b"\x1b]110\x07\x1b]111\x07");
+        let row = &term.active.status_line.as_ref().unwrap().row;
+        assert_eq!(row.fg[..3], [original.fg, direct, original.fg]);
+        assert_eq!(row.bg[..3], [original.status_line_bg(); 3]);
+    }
+
+    #[test]
     fn writable_status_erases_retain_indexed_background_identity() {
         let mut term = TestTerm::new(4, 3, 10, 16, 8);
         term.process(b"\x1b[2$~\x1b[1$}\x1b[48;5;196m\x1b[2K\x1b]4;196;#123456\x07");

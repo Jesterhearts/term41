@@ -245,8 +245,8 @@ impl Terminal {
                 scrollback_limit,
                 palette.fg,
                 palette.bg,
-                palette.status_line_fg,
-                palette.status_line_bg,
+                palette.status_line_fg(),
+                palette.status_line_bg(),
             ),
             // The alternate screen does not retain scrollback.
             stash: Screen::new(
@@ -255,8 +255,8 @@ impl Terminal {
                 0,
                 palette.fg,
                 palette.bg,
-                palette.status_line_fg,
-                palette.status_line_bg,
+                palette.status_line_fg(),
+                palette.status_line_bg(),
             ),
             viewport: Viewport { rows, cols, top: 0 },
             on_alt_screen: false,

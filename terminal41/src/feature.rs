@@ -124,8 +124,8 @@ pub(crate) fn apply_status_display_mode(
         total_rows,
         cols,
         status_display,
-        palette.status_line_fg,
-        palette.status_line_bg,
+        palette.status_line_fg(),
+        palette.status_line_bg(),
     );
     if new_rows != old_rows {
         screen::resize_screen(screen, cols, old_rows, cols, new_rows, None);

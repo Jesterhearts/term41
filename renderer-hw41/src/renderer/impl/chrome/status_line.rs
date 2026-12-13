@@ -13,7 +13,7 @@ pub(in crate::renderer::r#impl) fn render_status_line_chrome(
         return;
     };
     let y = snapshot_row_y(row, snap, layout);
-    let border = pack_color(&snap.palette.status_line_fg, 255);
+    let border = pack_color(&snap.palette.status_line_fg(), 255);
     let left = 0.0;
     let width = renderer.surface_config.width as f32;
     let thickness = renderer41::layout::status_border_thickness(layout.cell_h);

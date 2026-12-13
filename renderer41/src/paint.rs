@@ -106,7 +106,7 @@ fn status_row(
     RowSnapshot {
         screen_row,
         generation,
-        ..direct_color_row(cells, palette.status_line_fg, palette.status_line_bg)
+        ..direct_color_row(cells, palette.status_line_fg(), palette.status_line_bg())
     }
 }
 

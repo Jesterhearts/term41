@@ -26,10 +26,10 @@ pub struct ColorPalette {
     pub fg: Srgb<u8>,
     /// Default background (SGR 49 / row clear / wallpaper transparency).
     pub bg: Srgb<u8>,
-    /// Default foreground for the DEC status line.
-    pub status_line_fg: Srgb<u8>,
-    /// Default background for the DEC status line.
-    pub status_line_bg: Srgb<u8>,
+    /// Configured status foreground. `None` follows the active foreground.
+    pub status_line_fg_override: Option<Srgb<u8>>,
+    /// Configured status background. `None` uses the active color blend.
+    pub status_line_bg_override: Option<Srgb<u8>>,
     /// Cursor color. `None` = use cell foreground (current behavior).
     pub cursor: Option<Srgb<u8>>,
     /// Text color used under a block cursor. `None` = invert against the
@@ -46,6 +46,15 @@ pub struct ColorPalette {
 }
 
 impl ColorPalette {
+    pub fn status_line_fg(&self) -> Srgb<u8> {
+        self.status_line_fg_override.unwrap_or(self.fg)
+    }
+
+    pub fn status_line_bg(&self) -> Srgb<u8> {
+        self.status_line_bg_override
+            .unwrap_or_else(|| blend_colors(self.bg, self.status_line_fg(), 0.25))
+    }
+
     pub fn indexed_color(
         &self,
         index: u8,
@@ -77,8 +86,8 @@ impl Default for ColorPalette {
         Self {
             fg,
             bg,
-            status_line_fg: fg,
-            status_line_bg: blend_colors(bg, fg, 0.25),
+            status_line_fg_override: None,
+            status_line_bg_override: None,
             cursor: None,
             cursor_text: None,
             selection_bg: None,
@@ -236,16 +245,14 @@ pub(crate) fn build_palette(colors: Option<ColorsConfig>) -> ColorPalette {
     }
 
     if let Some(ref status) = c.status_line {
-        pal.status_line_fg =
-            parse_color_or_default(&status.foreground, pal.fg, "colors.status_line.foreground");
-        pal.status_line_bg = parse_color_or_default(
-            &status.background,
-            blend_colors(pal.bg, pal.status_line_fg, 0.25),
-            "colors.status_line.background",
-        );
-    } else {
-        pal.status_line_fg = pal.fg;
-        pal.status_line_bg = blend_colors(pal.bg, pal.status_line_fg, 0.25);
+        pal.status_line_fg_override = status
+            .foreground
+            .as_deref()
+            .and_then(|s| parse_color_optional(s, "colors.status_line.foreground"));
+        pal.status_line_bg_override = status
+            .background
+            .as_deref()
+            .and_then(|s| parse_color_optional(s, "colors.status_line.background"));
     }
 
     if let Some(ref cursor) = c.cursor {
