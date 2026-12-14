@@ -164,7 +164,7 @@ fn gpu_toast_shapes_the_truncated_wide_path() {
     let (device, queue) = crate::graphics_device();
     let mut atlas = GlyphAtlas::new(&device);
     let mut fonts = FontSystem::new(None, 16.0, 1);
-    atlas.begin_frame(fonts.font_generation(), &Default::default());
+    atlas.begin_frame(0);
     let layout = FrameLayout {
         cell_w: 8.0,
         cell_h: 16.0,
@@ -221,7 +221,7 @@ fn gpu_shapes_the_last_page_of_long_permission_details() {
     let (device, queue) = crate::graphics_device();
     let mut atlas = GlyphAtlas::new(&device);
     let mut fonts = FontSystem::new(None, 16.0, 1);
-    atlas.begin_frame(fonts.font_generation(), &Default::default());
+    atlas.begin_frame(0);
     let surface = (640.0, 320.0);
     let layout = FrameLayout::new(&fonts, 0, true, surface.1 as u32);
     let geometry = renderer41::card::ConsentGeometry {

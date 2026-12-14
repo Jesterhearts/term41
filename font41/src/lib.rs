@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::LazyLock;
 
 use harfrust::ShapePlan;
 use smol_str::SmolStr;
@@ -219,7 +220,30 @@ pub struct FontSystem {
     base_font_size: f32,
 }
 
+/// Identifies compatible glyph rasters across independent font systems.
+/// Font indices are stable within one published set, even as fallback loads.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RasterContext {
+    fonts: loader::FontSetId,
+    cell: [u32; 2],
+    size: u32,
+    ascent: u32,
+    supersample: u32,
+}
+
 impl FontSystem {
+    /// Combine with `GlyphCacheKey` and the applicable downloaded glyph
+    /// definitions.
+    pub fn raster_context(&self) -> RasterContext {
+        RasterContext {
+            fonts: self.fonts.id,
+            cell: [self.cell_width, self.cell_height],
+            size: self.font_size.to_bits(),
+            ascent: self.ascent.to_bits(),
+            supersample: self.supersample,
+        }
+    }
+
     /// Measure an ambiguous grapheme before fitting the glyph to the grid.
     /// Cache up to 1024 measurements per context, clearing the cache when full.
     /// Clusters longer than 64 bytes use one cell without shaping.
@@ -285,12 +309,19 @@ impl FontSystem {
         supersample: u32,
         pending_fonts: loader::PendingFonts,
     ) -> Self {
-        let final_font = loader::load_font(Arc::new(FAIRFAX_HD), 0, false, false)
-            .expect("Failed to load embedded font");
+        // New windows can share rasters before discovery publishes the first
+        // set.
+        static INITIAL: LazyLock<Arc<loader::FontSet>> = LazyLock::new(Arc::default);
+        static EMBEDDED: LazyLock<Arc<loader::LoadedFont>> = LazyLock::new(|| {
+            Arc::new(
+                loader::load_font(Arc::new(FAIRFAX_HD), 0, false, false)
+                    .expect("Failed to load embedded font"),
+            )
+        });
 
         let mut font_system = Self {
-            final_font: Arc::new(final_font),
-            fonts: Arc::new(loader::FontSet::default()),
+            final_font: EMBEDDED.clone(),
+            fonts: INITIAL.clone(),
             pending_fonts: Some(pending_fonts),
             fallback_revision: 0,
             fallback_misses: 0,

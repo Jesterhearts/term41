@@ -213,7 +213,7 @@ pub struct PreparedRenderer {
     bg_image_layout: wgpu::BindGroupLayout,
     background_textures: Arc<background::BackgroundTextures>,
     background_load: Option<background::BackgroundLoad>,
-    glyph_atlas: GlyphAtlasResources,
+    glyph_atlas: Arc<GlyphAtlasResources>,
     image_atlas: ImageAtlasResources,
 }
 
@@ -223,6 +223,7 @@ pub struct PreparedSurface(wgpu::Surface<'static>);
 
 #[derive(Clone)]
 struct SharedGpu {
+    glyph_atlas: Arc<GlyphAtlasResources>,
     background_textures: Arc<background::BackgroundTextures>,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
@@ -366,6 +367,7 @@ impl Renderer {
         background_opacity: f32,
     ) -> Option<PreparedRenderer> {
         let SharedGpu {
+            glyph_atlas,
             background_textures,
             instance,
             adapter,
@@ -403,7 +405,6 @@ impl Renderer {
             }],
         });
         let bg_image_layout = background::bind_group_layout(&device);
-        let glyph_atlas = GlyphAtlasResources::new(&device);
         let image_atlas = ImageAtlasResources::new(&device);
         let background_load = background_image.and_then(|path| {
             background::start_load(path, background_opacity.clamp(0.0, 1.0), false)
@@ -510,6 +511,7 @@ async fn open_gpu(
         }
     });
     Some(SharedGpu {
+        glyph_atlas: Arc::new(GlyphAtlasResources::new(&device)),
         background_textures: Arc::default(),
         instance,
         adapter,
@@ -1046,8 +1048,7 @@ impl Renderer {
             row_cache::apply_terminal_snapshot_rows(self, tab_id, snap, block_y_offset_rows);
         }
         let terminal_rows = std::mem::take(&mut self.terminal_rows);
-        self.glyph_atlas
-            .begin_frame(font_system.font_generation(), &snap.drcs_glyphs);
+        self.glyph_atlas.begin_frame(snap.drcs_generation);
         let image_clip = layout.terminal_image_clip(
             snap,
             self.surface_config.width as f32,
@@ -1141,10 +1142,9 @@ impl Renderer {
         presented.then_some(PresentedFrame { ime_anchor })
     }
 
-    /// Clear all cached glyphs so they are re-rasterized at the current
-    /// font size. Called when the DPI scale factor changes.
+    /// Rebuild this window's layer. Raster keys already include DPI-dependent
+    /// metrics.
     pub fn reset_glyph_atlas(&mut self) {
-        self.glyph_atlas.clear();
         row_cache::invalidate_terminal_layer(self);
     }
 

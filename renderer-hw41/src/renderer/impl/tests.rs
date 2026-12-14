@@ -287,9 +287,7 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry() {
                 maximized: false,
                 tab_menu,
             };
-            renderer
-                .glyph_atlas
-                .begin_frame(fonts.font_generation(), &snap.drcs_glyphs);
+            renderer.glyph_atlas.begin_frame(snap.drcs_generation);
             let (geometry, _) = frame::build_render_geometry(
                 &mut renderer,
                 &mut fonts,
@@ -471,9 +469,7 @@ mod geometry_tests {
             row.attrs[2] = rapid;
             row.generation += 1;
 
-            renderer
-                .glyph_atlas
-                .begin_frame(fonts.font_generation(), &snap.drcs_glyphs);
+            renderer.glyph_atlas.begin_frame(snap.drcs_generation);
             frame::build_render_geometry(
                 &mut renderer,
                 &mut fonts,

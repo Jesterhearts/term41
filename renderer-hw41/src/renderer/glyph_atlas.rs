@@ -1,19 +1,21 @@
-//! Glyph atlas: lazily created texture pages packed with
-//! rasterized glyphs, each backed by a [`ShelfPacker`] and a shared LRU cache
-//! (`evictor::Lru`).
-//!
-//! Two separate resources constrain the atlas: currently-created pages (which
-//! can fill up even with the cache well under capacity) and the cache's own
-//! entry limit. Only entries unused by the current frame may be evicted.
-//! When the frame exceeds either limit, additional glyphs are omitted and a
-//! warning is logged. Returned slots stay valid until the frame is submitted.
+//! One bounded atlas per GPU queue. Windows pin entries independently until
+//! submission. A miss reserves space under the allocator lock, but
+//! rasterization and upload run outside it. Only requests for the same key wait
+//! for publication.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::hash::BuildHasher;
+use std::hash::RandomState;
 use std::num::NonZeroU64;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::RwLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 
-use evictor::Lru;
 use font41::FontSystem;
 use font41::GlyphCacheKey;
 use font41::GlyphRasterRequest;
@@ -75,24 +77,51 @@ struct GlyphAtlasPage {
 }
 
 pub struct GlyphAtlas {
+    shared: Arc<GlyphAtlasResources>,
+    frame_pins: HashMap<AtlasKey, Arc<Entry>>,
+    bindings: [Option<wgpu::BindGroup>; MAX_ATLAS_PAGES],
+    drcs_id: u64,
+    overflow_reported: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct AtlasKey {
+    context: font41::RasterContext,
+    glyph: GlyphCacheKey,
+    drcs_id: u64,
+}
+
+#[derive(Default)]
+struct Entry {
+    resident: OnceLock<Option<Resident>>,
+    referenced: AtomicBool,
+}
+
+struct Resident {
+    slot: GlyphSlot,
+    binding: Option<wgpu::BindGroup>,
+}
+
+struct Allocator {
     bind_group_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     pages: Vec<Option<GlyphAtlasPage>>,
-    cache: Lru<GlyphCacheKey, GlyphSlot>,
-    frame_pins: HashSet<GlyphCacheKey>,
-    eviction_candidates: Option<Vec<GlyphCacheKey>>,
-    font_generation: u64,
-    drcs_glyphs: Option<font41::DrcsGlyphMap>,
-    device_texture_limit: u32,
+    clock: VecDeque<AtlasKey>,
+    all_pinned_at: Option<u64>,
+    capacity: usize,
     page_limit: usize,
-    overflow_reported: bool,
-    generation: u64,
 }
+
+type Shard = RwLock<HashMap<AtlasKey, Arc<Entry>>>;
 
 pub(super) struct GlyphAtlasResources {
     bind_group_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
     device_texture_limit: u32,
+    allocator: Mutex<Allocator>,
+    releases: AtomicU64,
+    full_at: AtomicU64,
+    shards: [Shard; 32],
+    hash: RandomState,
 }
 
 impl GlyphAtlasResources {
@@ -136,136 +165,133 @@ impl GlyphAtlasResources {
         });
 
         Self {
+            allocator: Mutex::new(Allocator {
+                bind_group_layout: bind_group_layout.clone(),
+                sampler,
+                pages: Vec::new(),
+                clock: VecDeque::new(),
+                all_pinned_at: None,
+                capacity: CACHE_CAPACITY,
+                page_limit: MAX_ATLAS_PAGES,
+            }),
+            releases: AtomicU64::new(1),
+            full_at: AtomicU64::new(0),
+            shards: Default::default(),
+            hash: RandomState::new(),
             bind_group_layout,
-            sampler,
             device_texture_limit: device.limits().max_texture_dimension_2d,
         }
+    }
+
+    fn shard(
+        &self,
+        key: &AtlasKey,
+    ) -> &Shard {
+        &self.shards[self.hash.hash_one(key) as usize % self.shards.len()]
+    }
+
+    fn pin(
+        &self,
+        key: AtlasKey,
+    ) -> Arc<Entry> {
+        let shard = self.shard(&key);
+        if let Some(entry) = shard.read().unwrap().get(&key) {
+            entry.referenced.store(true, Ordering::Relaxed);
+            return entry.clone();
+        }
+        shard.write().unwrap().entry(key).or_default().clone()
+    }
+}
+
+impl Allocator {
+    // Lock order: allocator, then one shard. A reader clones the entry under
+    // the shard lock, so observing a sole owner here excludes all frame pins.
+    fn evict_unused(
+        &mut self,
+        shared: &GlyphAtlasResources,
+    ) -> bool {
+        // A failed scan stays valid until a window releases pins. Read the
+        // counter before scanning so a concurrent release invalidates it too.
+        let releases = shared.releases.load(Ordering::Acquire);
+        if self.all_pinned_at == Some(releases) {
+            return false;
+        }
+        // Give recent hits one second chance. Bound the scan even when every
+        // renderer is still using its slots.
+        for _ in 0..2 * self.clock.len() {
+            let key = self.clock.pop_front().unwrap();
+            let mut shard = shared.shard(&key).write().unwrap();
+            let entry = &shard[&key];
+            if Arc::strong_count(entry) > 1 || entry.referenced.swap(false, Ordering::Relaxed) {
+                self.clock.push_back(key);
+                continue;
+            }
+            let resident = entry.resident.get().unwrap().as_ref().unwrap();
+            free_slot(&mut self.pages, &resident.slot);
+            shard.remove(&key);
+            return true;
+        }
+        self.all_pinned_at = Some(releases);
+        if self.clock.len() == self.capacity {
+            shared.full_at.store(releases, Ordering::Release);
+        }
+        false
+    }
+}
+
+impl Drop for GlyphAtlas {
+    fn drop(&mut self) {
+        self.end_frame();
     }
 }
 
 impl GlyphAtlas {
     #[cfg(test)]
     pub fn new(device: &wgpu::Device) -> Self {
-        Self::from_resources(GlyphAtlasResources::new(device))
+        Self::from_resources(Arc::new(GlyphAtlasResources::new(device)))
     }
 
-    pub(super) fn from_resources(resources: GlyphAtlasResources) -> Self {
+    pub(super) fn from_resources(shared: Arc<GlyphAtlasResources>) -> Self {
         Self {
-            bind_group_layout: resources.bind_group_layout,
-            sampler: resources.sampler,
-            pages: Vec::new(),
-            cache: Lru::new(NonZeroUsize::new(CACHE_CAPACITY).unwrap()),
-            frame_pins: HashSet::new(),
-            eviction_candidates: None,
-            font_generation: 0,
-            drcs_glyphs: None,
-            device_texture_limit: resources.device_texture_limit,
-            page_limit: MAX_ATLAS_PAGES,
+            shared,
+            frame_pins: HashMap::new(),
+            bindings: Default::default(),
+            drcs_id: 0,
             overflow_reported: false,
-            generation: 0,
         }
     }
 
-    /// Discard all cached glyphs. Called when the DPI scale factor changes
-    /// so every glyph is re-rasterized at the new resolution.
-    pub fn clear(&mut self) {
-        assert!(
-            self.frame_pins.is_empty(),
-            "cannot clear glyphs referenced by an unfinished frame"
-        );
-        self.cache = Lru::new(NonZeroUsize::new(self.cache.capacity()).unwrap());
-        self.pages.clear();
-        self.generation = self.generation.wrapping_add(1);
-    }
-
-    /// Pin every slot returned during this frame until submission. Font and
-    /// DRCS replacements invalidate rasters even when their dimensions match.
+    /// The terminal assigns process-wide generations to downloaded glyph sets.
     pub fn begin_frame(
         &mut self,
-        font_generation: u64,
-        glyphs: &font41::DrcsGlyphMap,
+        drcs_generation: u64,
     ) {
         assert!(
             self.frame_pins.is_empty(),
             "previous glyph frame was not submitted"
         );
-        if self.font_generation != font_generation {
-            self.clear();
-            self.font_generation = font_generation;
-        } else if self.drcs_glyphs.as_ref().is_none_or(|previous| {
-            !(Arc::ptr_eq(previous, glyphs) || previous.is_empty() && glyphs.is_empty())
-        }) {
-            let outdated: Vec<_> = self
-                .cache
-                .keys()
-                .filter(|key| key.is_drcs())
-                .copied()
-                .collect();
-            for key in outdated {
-                if let Some(slot) = self.cache.remove(&key) {
-                    free_slot(&mut self.pages, &slot);
-                    self.generation = self.generation.wrapping_add(1);
-                }
-            }
-        }
-        self.drcs_glyphs = Some(glyphs.clone());
+        self.drcs_id = drcs_generation;
         self.overflow_reported = false;
-        self.eviction_candidates = None;
     }
 
     /// Release pins only after commands using this frame's slots are submitted.
     pub fn end_frame(&mut self) {
-        self.frame_pins.clear();
-    }
-
-    fn evict_unused(&mut self) -> bool {
-        if self.frame_pins.len() == self.cache.len() {
-            return false;
+        if !self.frame_pins.is_empty() {
+            self.frame_pins.clear();
+            self.shared.releases.fetch_add(1, Ordering::Release);
         }
-        let candidates = self.eviction_candidates.get_or_insert_with(|| {
-            let mut candidates: Vec<_> = self
-                .cache
-                .keys()
-                .filter(|key| !self.frame_pins.contains(key))
-                .copied()
-                .collect();
-            candidates.reverse();
-            candidates
-        });
-        let key =
-            std::iter::from_fn(|| candidates.pop()).find(|key| !self.frame_pins.contains(key));
-        let Some(slot) = key.and_then(|key| self.cache.remove(&key)) else {
-            return false;
-        };
-        free_slot(&mut self.pages, &slot);
-        self.generation = self.generation.wrapping_add(1);
-        true
-    }
-
-    fn report_full_frame(&mut self) {
-        if !self.overflow_reported {
-            warn!("glyph atlas frame capacity exceeded; omitting additional glyphs");
-            self.overflow_reported = true;
-        }
-    }
-
-    #[cfg(test)]
-    pub fn generation(&self) -> u64 {
-        self.generation
+        self.bindings.fill(None);
     }
 
     pub fn bind_group(
         &self,
         page_index: usize,
     ) -> Option<&wgpu::BindGroup> {
-        self.pages
-            .get(page_index)?
-            .as_ref()
-            .map(|page| &page.bind_group)
+        self.bindings.get(page_index)?.as_ref()
     }
 
     pub fn bind_group_layout(&self) -> &wgpu::BindGroupLayout {
-        &self.bind_group_layout
+        &self.shared.bind_group_layout
     }
 
     /// Look up a glyph in the cache or rasterize and upload on miss. Returns
@@ -279,18 +305,57 @@ impl GlyphAtlas {
         font_system: &FontSystem,
         request: GlyphRasterRequest<'_>,
     ) -> Option<GlyphSlot> {
-        let key = request.cache_key(font_system);
-
-        if let Some(slot) = self.cache.get(&key).copied() {
-            self.frame_pins.insert(key);
-            return Some(slot);
+        let glyph = request.cache_key(font_system);
+        let key = AtlasKey {
+            context: font_system.raster_context(),
+            glyph,
+            drcs_id: if glyph.is_drcs() { self.drcs_id } else { 0 },
+        };
+        if let Some(entry) = self.frame_pins.get(&key) {
+            return entry.resident.get()?.as_ref().map(|resident| resident.slot);
         }
 
-        if self.cache.len() >= self.cache.capacity() && !self.evict_unused() {
-            self.report_full_frame();
+        let shared = &self.shared;
+        let entry = shared.pin(key);
+        let resident = entry.resident.get_or_init(|| {
+            let result = shared.populate(device, queue, font_system, request, key);
+            if result.is_none() {
+                // A later frame can retry once another window releases its
+                // pins.
+                shared.shard(&key).write().unwrap().remove(&key);
+            }
+            result
+        });
+        let Some(resident) = resident else {
+            if !self.overflow_reported {
+                warn!("glyph atlas could not fit all visible glyphs");
+                self.overflow_reported = true;
+            }
+            return None;
+        };
+        let slot = resident.slot;
+        if let Some(binding) = &resident.binding {
+            self.bindings[slot.page_index].get_or_insert_with(|| binding.clone());
+        }
+        self.frame_pins.insert(key, entry);
+        Some(slot)
+    }
+}
+
+impl GlyphAtlasResources {
+    fn populate(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        font_system: &FontSystem,
+        request: GlyphRasterRequest<'_>,
+        key: AtlasKey,
+    ) -> Option<Resident> {
+        // Only the entry limit precludes every miss. When texture space runs
+        // out, a smaller glyph may still fit without eviction.
+        if self.full_at.load(Ordering::Acquire) == self.releases.load(Ordering::Acquire) {
             return None;
         }
-
         let glyph = request.rasterize(font_system);
 
         let dimensions = if glyph.width == 0 || glyph.height == 0 {
@@ -316,37 +381,43 @@ impl GlyphAtlas {
             is_color: glyph.is_color,
             alloc: None,
         };
-        if let Some(dimensions) = dimensions {
+        let mut atlas = self.allocator.lock().unwrap();
+        if atlas.clock.len() == atlas.capacity && !atlas.evict_unused(self) {
+            return None;
+        }
+        let upload = if let Some(dimensions) = dimensions {
             let tile = loop {
-                if let Some(tile) = allocate_glyph(self, device, dimensions) {
+                if let Some(tile) = allocate_glyph(&mut atlas, device, dimensions) {
                     break tile;
                 }
-                if !self.evict_unused() {
-                    self.report_full_frame();
+                if !atlas.evict_unused(self) {
                     return None;
                 }
             };
-            upload_glyph(
-                queue,
-                &self.pages[tile.page_index].as_ref().unwrap().texture,
-                &tile.alloc,
-                &glyph,
-            );
             slot.page_index = tile.page_index;
             slot.alloc = Some(tile.alloc);
-            if !key.is_drcs()
+            let page = atlas.pages[tile.page_index].as_ref().unwrap();
+            Some((page.texture.clone(), page.bind_group.clone(), tile.alloc))
+        } else {
+            None
+        };
+        atlas.clock.push_back(key);
+        drop(atlas);
+
+        // The initializer holds a pin until the write is queued. Other windows
+        // can only observe the slot after OnceLock publishes the result.
+        let binding = upload.map(|(texture, binding, alloc)| {
+            upload_glyph(queue, &texture, &alloc, &glyph);
+            if !key.glyph.is_drcs()
                 || request
                     .drcs_context()
                     .is_some_and(|context| font41::drcs_fills_cell(context, request.glyph_id))
             {
                 slot.ink_rows = glyph.ink_rows();
             }
-        }
-        if release_evicted(&mut self.pages, self.cache.insert(key, slot)) {
-            self.generation = self.generation.wrapping_add(1);
-        }
-        self.frame_pins.insert(key);
-        Some(slot)
+            binding
+        });
+        Some(Resident { slot, binding })
     }
 }
 
@@ -408,7 +479,7 @@ struct GlyphTile {
 }
 
 fn allocate_glyph(
-    atlas: &mut GlyphAtlas,
+    atlas: &mut Allocator,
     device: &wgpu::Device,
     dimensions: GlyphDimensions,
 ) -> Option<GlyphTile> {
@@ -533,20 +604,6 @@ fn create_page(
     }
 }
 
-/// Return the packer region owned by a cache entry that `insert()` just
-/// evicted, if any. Empty-glyph slots carry no allocation.
-fn release_evicted(
-    pages: &mut [Option<GlyphAtlasPage>],
-    evicted: Option<GlyphSlot>,
-) -> bool {
-    if let Some(slot) = evicted {
-        free_slot(pages, &slot);
-        true
-    } else {
-        false
-    }
-}
-
 fn free_slot(
     pages: &mut [Option<GlyphAtlasPage>],
     slot: &GlyphSlot,
@@ -595,6 +652,93 @@ mod tests {
 
     use super::*;
     use crate::graphics_device;
+
+    fn page_texture(
+        atlas: &GlyphAtlas,
+        slot: GlyphSlot,
+    ) -> wgpu::Texture {
+        atlas.shared.allocator.lock().unwrap().pages[slot.page_index]
+            .as_ref()
+            .unwrap()
+            .texture
+            .clone()
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn downloaded_glyphs_stay_distinct_while_windows_overlap() {
+        let (device, queue) = graphics_device();
+        let mut a = GlyphAtlas::new(&device);
+        let mut b = GlyphAtlas::from_resources(a.shared.clone());
+        a.shared.allocator.lock().unwrap().capacity = 2;
+        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let solid = downloadable_glyphs(255);
+        let blank = downloadable_glyphs(0);
+        a.begin_frame(1);
+        b.begin_frame(2);
+        let old = cache_glyph(&mut a, &device, &queue, &mut fonts, &solid, 0).unwrap();
+        let new = cache_glyph(&mut b, &device, &queue, &mut fonts, &blank, 0).unwrap();
+        assert_ne!(old.ink_rows, new.ink_rows);
+        for id in [1, 2] {
+            assert!(cache_glyph(&mut b, &device, &queue, &mut fonts, &blank, id).is_none());
+        }
+        let hit = cache_glyph(&mut a, &device, &queue, &mut fonts, &solid, 0).unwrap();
+        assert_eq!(hit.ink_rows, old.ink_rows);
+        drop(a);
+        assert!(cache_glyph(&mut b, &device, &queue, &mut fonts, &blank, 1).is_some());
+        queue.submit([]);
+        b.end_frame();
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn concurrent_windows_share_one_upload_and_release_pins_independently() {
+        let (device, queue) = graphics_device();
+        let shared = Arc::new(GlyphAtlasResources::new(&device));
+        shared.allocator.lock().unwrap().capacity = 1;
+        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let shape = |fonts: &mut FontSystem, text: &str| {
+            fonts
+                .shape_row(&[text.into()], &[font41::attrs::CellAttrs::empty()])
+                .remove(0)
+        };
+        let first = shape(&mut fonts, "H");
+        let second = shape(&mut fonts, "X");
+        let start = std::sync::Barrier::new(2);
+        let render = |fonts: FontSystem, drcs| {
+            let mut atlas = GlyphAtlas::from_resources(shared.clone());
+            atlas.begin_frame(drcs);
+            start.wait();
+            let slot = atlas
+                .ensure_cached(
+                    &device,
+                    &queue,
+                    &fonts,
+                    GlyphRasterRequest::unscaled(&first, [0; 3]),
+                )
+                .unwrap();
+            assert!(atlas.bind_group(slot.page_index).is_some());
+            atlas
+        };
+        let (mut a, mut b) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| render(FontSystem::new(None, 18.0, 1), 1));
+            (render(fonts.fork(), 2), other.join().unwrap())
+        });
+        assert!(Arc::ptr_eq(
+            a.frame_pins.values().next().unwrap(),
+            b.frame_pins.values().next().unwrap()
+        ));
+        queue.submit([]);
+        a.end_frame();
+        a.begin_frame(2);
+        let request = GlyphRasterRequest::unscaled(&second, [0; 3]);
+        assert!(a.ensure_cached(&device, &queue, &fonts, request).is_none());
+        queue.submit([]);
+        b.end_frame();
+        assert!(a.ensure_cached(&device, &queue, &fonts, request).is_some());
+        queue.submit([]);
+        a.end_frame();
+    }
 
     fn downloadable_glyphs(coverage: u8) -> font41::DrcsGlyphMap {
         Arc::new(
@@ -660,7 +804,7 @@ mod tests {
     fn bundled_three_em_dash_uses_an_oversized_page_without_replacing_pinned_glyphs() {
         let (device, queue) = graphics_device();
         let mut atlas = GlyphAtlas::new(&device);
-        atlas.page_limit = 1;
+        atlas.shared.allocator.lock().unwrap().page_limit = 1;
         let mut fonts = FontSystem::new(None, 256.0, 1);
         fonts.set_scale_factor(4.0);
         let attrs = [font41::attrs::CellAttrs::empty()];
@@ -677,7 +821,6 @@ mod tests {
                 .any(|pixel| pixel[3] != 0)
         );
 
-        let glyphs = Arc::default();
         let cache = |atlas: &mut GlyphAtlas, glyph: &font41::ShapedGlyph| {
             atlas.ensure_cached(
                 &device,
@@ -686,13 +829,10 @@ mod tests {
                 GlyphRasterRequest::unscaled(glyph, [0; 3]),
             )
         };
-        atlas.begin_frame(fonts.font_generation(), &glyphs);
+        atlas.begin_frame(0);
         let letter_slot = cache(&mut atlas, &letter).unwrap();
-        let page = atlas.pages[letter_slot.page_index].as_ref().unwrap();
-        assert_eq!(
-            (page.texture.width(), page.texture.height()),
-            (ATLAS_SIZE, ATLAS_SIZE)
-        );
+        let page = page_texture(&atlas, letter_slot);
+        assert_eq!((page.width(), page.height()), (ATLAS_SIZE, ATLAS_SIZE));
         assert!(cache(&mut atlas, &dash).is_none());
         assert_eq!(
             cache(&mut atlas, &letter).unwrap().page_index,
@@ -701,7 +841,7 @@ mod tests {
         queue.submit([]);
         atlas.end_frame();
 
-        atlas.begin_frame(fonts.font_generation(), &glyphs);
+        atlas.begin_frame(0);
         let slot = cache(&mut atlas, &dash).unwrap();
         assert!(!slot.is_empty());
         assert_eq!(slot.ink_rows, raster.ink_rows());
@@ -710,9 +850,9 @@ mod tests {
             (slot.bearing_x, slot.bearing_y),
             (raster.bearing_x, raster.bearing_y)
         );
-        let page = atlas.pages[slot.page_index].as_ref().unwrap();
-        assert!(page.texture.width() > ATLAS_SIZE);
-        assert!(page.texture.height() < ATLAS_SIZE);
+        let page = page_texture(&atlas, slot);
+        assert!(page.width() > ATLAS_SIZE);
+        assert!(page.height() < ATLAS_SIZE);
         let hit = cache(&mut atlas, &dash).unwrap();
         assert_eq!(
             (hit.page_index, hit.x(), hit.y()),
@@ -732,7 +872,7 @@ mod tests {
         term.process(b"H\r\n\x1b#6H\r\n\x1b#3H\r\n\x1b#4H");
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.read();
-        atlas.begin_frame(fonts.font_generation(), &snap.drcs_glyphs);
+        atlas.begin_frame(snap.drcs_generation);
         let [normal, wide, top, bottom] = [0, 1, 2, 3].map(|row| {
             let glyph = renderer41::text::collect_row_glyphs(
                 &mut fonts,
@@ -750,7 +890,7 @@ mod tests {
                 .unwrap()
         });
         let location = |slot: GlyphSlot| (slot.page_index, slot.x(), slot.y());
-        assert_eq!(atlas.cache.len(), 3);
+        assert_eq!(atlas.frame_pins.len(), 3);
         assert_ne!(location(normal), location(wide));
         assert_ne!(location(wide), location(top));
         assert_eq!(location(top), location(bottom));
@@ -798,31 +938,28 @@ mod tests {
     fn pinned_texture_slots_survive_exhaustion_until_submission() {
         let (device, queue) = graphics_device();
         let mut atlas = GlyphAtlas::new(&device);
-        atlas.page_limit = 1;
+        atlas.shared.allocator.lock().unwrap().page_limit = 1;
         let mut fonts = FontSystem::new(None, 18.0, 1);
         fonts.cell_width = 600;
         fonts.cell_height = 600;
         let glyphs = downloadable_glyphs(255);
-        atlas.begin_frame(fonts.font_generation(), &glyphs);
+        atlas.begin_frame(1);
         let first = cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 0).unwrap();
-        let generation = atlas.generation();
         assert!(cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 1).is_none());
         let hit = cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 0).unwrap();
         assert_eq!(
             (hit.page_index, hit.x(), hit.y()),
             (first.page_index, first.x(), first.y())
         );
-        assert_eq!(atlas.generation(), generation);
         queue.submit([]);
         atlas.end_frame();
 
-        atlas.begin_frame(fonts.font_generation(), &glyphs);
+        atlas.begin_frame(1);
         let next = cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 1).unwrap();
         assert_eq!(
             (next.page_index, next.x(), next.y()),
             (first.page_index, first.x(), first.y())
         );
-        assert_ne!(atlas.generation(), generation);
         queue.submit([]);
         atlas.end_frame();
     }
@@ -839,8 +976,8 @@ mod tests {
         terminal.process(b"\x1bP1;0;1;6;0;2;16;0{ @~~~~~~\x1b\\\x1b( @!");
         let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal.inner);
         let before = output.read().clone();
-        atlas.begin_frame(fonts.font_generation(), &before.drcs_glyphs);
-        cache_glyph(
+        atlas.begin_frame(before.drcs_generation);
+        let old = cache_glyph(
             &mut atlas,
             &device,
             &queue,
@@ -851,16 +988,14 @@ mod tests {
         .unwrap();
         queue.submit([]);
         atlas.end_frame();
-        let generation = atlas.generation();
 
         terminal.process(b"\x1bP1;0;1;6;0;2;16;0{ @??????\x1b\\");
         terminal41::publish_terminal_snapshot(&mut terminal.inner, &mut publisher);
         let after = output.read();
         assert_eq!(after.rows[0].cells, before.rows[0].cells);
         assert_ne!(after.drcs_generation, before.drcs_generation);
-        atlas.begin_frame(fonts.font_generation(), &after.drcs_glyphs);
-        assert_ne!(atlas.generation(), generation);
-        cache_glyph(
+        atlas.begin_frame(after.drcs_generation);
+        let new = cache_glyph(
             &mut atlas,
             &device,
             &queue,
@@ -869,6 +1004,7 @@ mod tests {
             0,
         )
         .unwrap();
+        assert_ne!(old.ink_rows, new.ink_rows);
         queue.submit([]);
         atlas.end_frame();
     }
@@ -878,17 +1014,17 @@ mod tests {
     fn cache_capacity_keeps_hits_pinned_and_replacements_invalidate() {
         let (device, queue) = graphics_device();
         let mut atlas = GlyphAtlas::new(&device);
-        atlas.cache = Lru::new(NonZeroUsize::new(2).unwrap());
+        atlas.shared.allocator.lock().unwrap().capacity = 2;
         let mut fonts = FontSystem::new(None, 18.0, 1);
         let glyphs = downloadable_glyphs(255);
-        atlas.begin_frame(fonts.font_generation(), &glyphs);
+        atlas.begin_frame(1);
         cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 0).unwrap();
         cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 1).unwrap();
         assert!(cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 2).is_none());
         queue.submit([]);
         atlas.end_frame();
 
-        atlas.begin_frame(fonts.font_generation(), &glyphs);
+        atlas.begin_frame(1);
         let hit = cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 0).unwrap();
         cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 2).unwrap();
         assert!(cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 1).is_none());
@@ -898,28 +1034,18 @@ mod tests {
         queue.submit([]);
         atlas.end_frame();
 
-        let generation = atlas.generation();
         let replacement = downloadable_glyphs(0);
-        atlas.begin_frame(fonts.font_generation(), &replacement);
-        assert_ne!(atlas.generation(), generation);
-        assert!(atlas.cache.is_empty());
-        cache_glyph(&mut atlas, &device, &queue, &mut fonts, &replacement, 0).unwrap();
+        atlas.begin_frame(2);
+        let new = cache_glyph(&mut atlas, &device, &queue, &mut fonts, &replacement, 0).unwrap();
+        assert_ne!(hit.ink_rows, new.ink_rows);
         queue.submit([]);
         atlas.end_frame();
 
-        let generation = atlas.generation();
-        atlas.begin_frame(fonts.font_generation() + 1, &replacement);
-        assert_ne!(atlas.generation(), generation);
-        assert!(atlas.cache.is_empty());
-        atlas.end_frame();
-
-        let empty_tab = Arc::new(HashMap::new());
-        atlas.begin_frame(fonts.font_generation() + 1, &empty_tab);
-        let generation = atlas.generation();
-        atlas.end_frame();
-        let another_empty_tab = Arc::new(HashMap::new());
-        atlas.begin_frame(fonts.font_generation() + 1, &another_empty_tab);
-        assert_eq!(atlas.generation(), generation);
+        fonts.set_scale_factor(2.0);
+        atlas.begin_frame(2);
+        let scaled = cache_glyph(&mut atlas, &device, &queue, &mut fonts, &replacement, 0).unwrap();
+        assert!(scaled.width() > new.width());
+        queue.submit([]);
         atlas.end_frame();
     }
 }

@@ -135,9 +135,22 @@ impl LazyFontFace {
 /// Faces and their family indices are published and retained as one snapshot.
 #[derive(Default)]
 pub(crate) struct FontSet {
+    pub(crate) id: FontSetId,
     pub(crate) faces: Vec<Arc<LazyFontFace>>,
     pub(crate) families: Vec<FamilyVariants>,
     pub(crate) system: SystemFonts,
+}
+
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+pub(crate) struct FontSetId(u64);
+
+impl Default for FontSetId {
+    fn default() -> Self {
+        use std::sync::atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
 }
 
 impl FontSet {
@@ -604,6 +617,7 @@ pub(crate) fn load_fonts_from_database(
         })
         .collect();
     FontSet {
+        id: FontSetId::default(),
         faces: fonts,
         families: family_variants,
         system: SystemFonts::new(db, system_faces),

@@ -187,6 +187,23 @@ fn ready_fonts_wait_for_sync_and_do_not_change_other_instances() {
 }
 
 #[test]
+fn equal_local_generations_can_have_different_rasters() {
+    let mut first = FontSystem::new(None, 18.0, 1);
+    let mut second = FontSystem::new(None, 18.0, 1);
+    assert!(first.raster_context() == second.raster_context());
+    second.fonts = Arc::new(loader::FontSet::default());
+    assert_eq!(first.font_generation(), second.font_generation());
+    assert!(first.raster_context() != second.raster_context());
+
+    let mut fork = first.fork();
+    first.set_scale_factor(1.0001);
+    fork.set_scale_factor(1.0002);
+    assert_eq!(first.font_generation(), fork.font_generation());
+    assert_eq!(first.cell_width, fork.cell_width);
+    assert!(first.raster_context() != fork.raster_context());
+}
+
+#[test]
 fn fork_shares_font_loading_but_installs_at_independent_boundaries() {
     let mut first = FontSystem::new(None, 18.0, 1);
     let pending = Arc::new(loader::FontLoad::default());
