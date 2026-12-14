@@ -57,9 +57,6 @@ and install a software-only build without GPU dependencies.
 <details>
 <summary><strong>Protocol and Spec Compatibility</strong></summary>
 
-See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
-[terminal extensions roadmap](TERMINAL_EXTENSIONS_ROADMAP.md) for details and known gaps.
-
 ### DEC / VT Compatibility
 
 | Area                                       | Status      | Notes                                                                                                                   |
