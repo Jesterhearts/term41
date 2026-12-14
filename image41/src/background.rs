@@ -67,6 +67,10 @@ pub struct BackgroundPlayback {
     active: bool,
 }
 
+/// Identifies a decoder generation across file renames without keeping it
+/// alive.
+pub struct BackgroundSource(Weak<PlaybackLease>);
+
 impl Clone for BackgroundPlayback {
     fn clone(&self) -> Self {
         let mut playback = Self::new(self.source.clone(), self.active);
@@ -82,6 +86,23 @@ impl Drop for BackgroundPlayback {
 }
 
 impl BackgroundPlayback {
+    pub fn source(&self) -> BackgroundSource {
+        BackgroundSource(Arc::downgrade(&self.source))
+    }
+
+    pub fn shares_source(
+        &self,
+        source: &BackgroundSource,
+    ) -> bool {
+        Arc::as_ptr(&self.source) == source.0.as_ptr()
+    }
+
+    /// Sequence of the last frame returned to this view, or zero before the
+    /// first read.
+    pub fn last_sequence(&self) -> u64 {
+        self.seen
+    }
+
     fn new(
         source: Arc<PlaybackLease>,
         active: bool,
@@ -220,11 +241,18 @@ impl BackgroundPlayback {
     /// Pin just the selected slot while uploading its pixels. Drop the guard
     /// after upload so the decoder can reuse the storage.
     pub fn advance_borrowed(&mut self) -> Option<AtomicRef<'_, Arc<BackgroundFrame>>> {
+        self.advance_numbered().map(|(_, frame)| frame)
+    }
+
+    /// Return the sequence with the pinned pixels so shared uploaders can
+    /// reject stale frames.
+    pub fn advance_numbered(&mut self) -> Option<(u64, AtomicRef<'_, Arc<BackgroundFrame>>)> {
         if !self.active {
             return None;
         }
         let shared = &self.source.0;
-        shared.read_frame(&shared.schedule(), &mut self.seen)
+        let frame = shared.read_frame(&shared.schedule(), &mut self.seen)?;
+        Some((self.seen, frame))
     }
 
     pub fn next_frame_in(&self) -> Option<Duration> {

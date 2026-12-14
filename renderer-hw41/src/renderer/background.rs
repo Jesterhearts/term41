@@ -1,12 +1,7 @@
 //! Wallpaper-style background image painted behind terminal cells.
 //!
-//! Owns the GPU resources for one optional image: a single 2D texture, a
-//! linear-clamped sampler, a 4-vertex full-window quad, and the bookkeeping
-//! to swap the texture's pixels when an animated image advances frames.
-//!
-//! Backgrounds for the same source share a decoder and playback clock.
-//! Each renderer uploads the current frame to its own texture when the
-//! shared frame changes.
+//! Windows on one device share a texture and uploader per decoder generation.
+//! Each window keeps its own playback cursor, visibility and cover geometry.
 //!
 //! The `Renderer` draws the background quad at the start of the bg pass,
 //! before any cell quads. The cell loop then skips bg quads for cells
@@ -16,12 +11,16 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::Weak;
 use std::sync::mpsc;
 
+use atomic_refcell::AtomicRefCell;
 use bytemuck::Pod;
 use bytemuck::Zeroable;
 use image41::background::BackgroundFrame;
 use image41::background::BackgroundPlayback;
+use image41::background::BackgroundSource;
 use image41::background::BackgroundUpload;
 use wgpu::util::DeviceExt;
 
@@ -45,12 +44,12 @@ pub(crate) struct Background {
     width: u32,
     height: u32,
     playback: BackgroundPlayback,
-    upload: BackgroundUpload,
-    initial_frame: Option<Arc<BackgroundFrame>>,
+    initial_frame: Option<(u64, Arc<BackgroundFrame>)>,
+    upload_busy: bool,
     /// `background_opacity` config - RGB multiplier in `[0.0, 1.0]`.
     dim: f32,
 
-    texture: wgpu::Texture,
+    shared: Arc<SharedTexture>,
     bind_group: wgpu::BindGroup,
 
     vbuf: wgpu::Buffer,
@@ -59,6 +58,81 @@ pub(crate) struct Background {
     /// Last window size used to compute the fill UVs. UVs are recomputed
     /// when the window resizes (and on opacity / image swap).
     window_size: (u32, u32),
+}
+
+/// Only loads touch the registry. Drawing and uploading never lock it.
+#[derive(Default)]
+pub(crate) struct BackgroundTextures(Mutex<Vec<Weak<SharedTexture>>>);
+
+struct SharedTexture {
+    source: BackgroundSource,
+    texture: wgpu::Texture,
+    uploader: AtomicRefCell<Uploader>,
+}
+
+struct Uploader {
+    upload: BackgroundUpload,
+    last_uploaded: Option<u64>,
+    #[cfg(test)]
+    writes: usize,
+}
+
+impl BackgroundTextures {
+    fn get_or_create(
+        &self,
+        device: &wgpu::Device,
+        playback: &BackgroundPlayback,
+        upload: BackgroundUpload,
+    ) -> Arc<SharedTexture> {
+        let mut entries = self.0.lock().expect("background texture registry");
+        entries.retain(|entry| entry.strong_count() != 0);
+        if let Some(shared) = entries
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|entry| playback.shares_source(&entry.source))
+        {
+            return shared;
+        }
+        let (width, height) = upload.size();
+        let shared = Arc::new(SharedTexture {
+            source: playback.source(),
+            texture: create_texture(device, width, height),
+            uploader: AtomicRefCell::new(Uploader {
+                upload,
+                last_uploaded: None,
+                #[cfg(test)]
+                writes: 0,
+            }),
+        });
+        entries.push(Arc::downgrade(&shared));
+        shared
+    }
+}
+
+impl Uploader {
+    fn ensure_uploaded(
+        &mut self,
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        sequence: u64,
+        frame: &BackgroundFrame,
+    ) -> Option<()> {
+        // A loader or a newly visible window can still hold an older frame.
+        if self.last_uploaded.is_some_and(|last| last >= sequence) {
+            return Some(());
+        }
+        let pixels = self.upload.premultiplied_pixels(frame)?;
+        upload_frame(queue, texture, pixels);
+        #[cfg(test)]
+        {
+            self.writes += 1;
+        }
+        self.last_uploaded = Some(sequence);
+        if frame.delay.is_none() {
+            self.upload.release_scratch();
+        }
+        Some(())
+    }
 }
 
 pub(crate) struct BackgroundLoad {
@@ -116,32 +190,36 @@ impl Background {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         layout: &wgpu::BindGroupLayout,
+        textures: &BackgroundTextures,
         path: PathBuf,
         dim: f32,
         window_size: (u32, u32),
         mut playback: BackgroundPlayback,
         first: Arc<BackgroundFrame>,
     ) -> Option<Self> {
-        let mut upload = BackgroundUpload::new(
+        let upload = BackgroundUpload::new(
             (first.width, first.height),
             device.limits().max_texture_dimension_2d,
         )?;
-        let (width, height) = upload.size();
         if !upload.accepts_frame(&first) {
             warn!("Cannot prepare background {} for upload", path.display());
             return None;
         }
-        let texture = create_texture(device, width, height);
-        if dim != 0.0 {
-            let Some(pixels) = upload.premultiplied_pixels(&first) else {
+        let shared = textures.get_or_create(device, &playback, upload);
+        let uploaded = if dim != 0.0
+            && let Ok(mut uploader) = shared.uploader.try_borrow_mut()
+        {
+            if uploader
+                .ensure_uploaded(queue, &shared.texture, playback.last_sequence(), &first)
+                .is_none()
+            {
                 warn!("Cannot prepare background {} for upload", path.display());
                 return None;
-            };
-            upload_frame(queue, &texture, pixels);
-            if first.delay.is_none() {
-                upload.release_scratch();
             }
-        }
+            true
+        } else {
+            false
+        };
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("bg_image_sampler"),
@@ -154,7 +232,9 @@ impl Background {
             ..Default::default()
         });
 
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let view = shared
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bg_image_bind_group"),
             layout,
@@ -188,11 +268,11 @@ impl Background {
             path,
             width: first.width,
             height: first.height,
+            initial_frame: (!uploaded).then_some((playback.last_sequence(), first)),
+            upload_busy: !uploaded && dim != 0.0,
             playback,
-            upload,
-            initial_frame: (dim == 0.0).then_some(first),
             dim,
-            texture,
+            shared,
             bind_group,
             vbuf,
             ibuf,
@@ -205,7 +285,7 @@ impl Background {
     }
 
     pub(crate) fn is_visible(&self) -> bool {
-        self.dim != 0.0
+        self.dim != 0.0 && self.initial_frame.is_none()
     }
 
     /// Update the dim multiplier. Cheap - just rewrites the vertex buffer
@@ -215,16 +295,16 @@ impl Background {
         queue: &wgpu::Queue,
         dim: f32,
     ) {
-        let was_visible = self.is_visible();
-        if (self.dim - dim).abs() < f32::EPSILON && was_visible == (dim != 0.0) {
+        let was_active = self.dim != 0.0;
+        if (self.dim - dim).abs() < f32::EPSILON && was_active == (dim != 0.0) {
             return;
         }
         self.dim = dim;
-        self.playback.set_active(self.is_visible());
-        if !self.is_visible() {
+        self.playback.set_active(dim != 0.0);
+        if dim == 0.0 {
             return;
         }
-        if !was_visible {
+        if !was_active {
             self.frame_advance(queue);
         }
         let verts = fill_vertices(self.window_size, self.width, self.height, dim);
@@ -242,7 +322,7 @@ impl Background {
             return;
         }
         self.window_size = window_size;
-        if !self.is_visible() {
+        if self.dim == 0.0 {
             return;
         }
         let verts = fill_vertices(window_size, self.width, self.height, self.dim);
@@ -253,22 +333,37 @@ impl Background {
         &mut self,
         queue: &wgpu::Queue,
     ) {
-        if !self.is_visible() {
+        if self.dim == 0.0 {
             return;
         }
-        let current = self.playback.advance_borrowed();
-        for frame in current
-            .as_deref()
-            .into_iter()
-            .chain(self.initial_frame.iter())
+        // Claim before advancing so contention leaves this window's deadline
+        // due. Draws can sample whichever write precedes their submission on
+        // the shared queue.
+        let Ok(mut uploader) = self.shared.uploader.try_borrow_mut() else {
+            self.upload_busy = true;
+            return;
+        };
+        self.upload_busy = false;
+        let current = self.playback.advance_numbered();
+        if let Some((sequence, frame)) = current
+            && uploader
+                .ensure_uploaded(queue, &self.shared.texture, sequence, &frame)
+                .is_some()
         {
-            if let Some(pixels) = self.upload.premultiplied_pixels(frame) {
-                upload_frame(queue, &self.texture, pixels);
-                if frame.delay.is_none() {
-                    self.upload.release_scratch();
-                }
+            self.initial_frame = None;
+            return;
+        }
+        if let Some((sequence, frame)) = &self.initial_frame {
+            if uploader
+                .ensure_uploaded(queue, &self.shared.texture, *sequence, frame)
+                .is_some()
+            {
                 self.initial_frame = None;
-                break;
+            } else {
+                warn!(
+                    "Cannot prepare background {} for upload",
+                    self.path.display()
+                );
             }
         }
     }
@@ -278,7 +373,17 @@ impl Background {
     }
 
     pub(crate) fn next_frame_in(&self) -> Option<std::time::Duration> {
-        self.playback.next_frame_in()
+        // Avoid driving full redraws at maximum speed while another window
+        // prepares a large frame. Unrelated redraws can still retry sooner.
+        const RETRY: std::time::Duration = std::time::Duration::from_millis(8);
+        if self.upload_busy && self.dim != 0.0 && self.initial_frame.is_some() {
+            return Some(RETRY);
+        }
+        let wait = self.playback.next_frame_in()?;
+        if wait.is_zero() && self.upload_busy {
+            return Some(RETRY);
+        }
+        Some(wait)
     }
 
     pub(crate) fn bind_group(&self) -> &wgpu::BindGroup {
@@ -395,12 +500,111 @@ fn fill_vertices(
 mod tests {
     use super::*;
 
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn windows_share_uploads_until_reload_or_last_close() {
+        let (device, queue) = crate::graphics_device();
+        let textures = BackgroundTextures::default();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../resources/icon.png");
+        let load = |mut playback: BackgroundPlayback, dim| {
+            let first = playback.first_frame().unwrap();
+            Background::from_loaded(
+                &device,
+                &queue,
+                &bind_group_layout(&device),
+                &textures,
+                path.clone(),
+                dim,
+                (4, 4),
+                playback,
+                first,
+            )
+            .unwrap()
+        };
+        let mut first = load(BackgroundPlayback::open(&path).unwrap(), 0.0);
+        let mut second = load(BackgroundPlayback::open(&path).unwrap(), 0.0);
+        assert!(Arc::ptr_eq(&first.shared, &second.shared));
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                first.set_dim(&queue, 1.0);
+            });
+            start.wait();
+            second.set_dim(&queue, 0.5);
+        });
+        first.frame_advance(&queue);
+        second.frame_advance(&queue);
+        assert!(first.is_visible() && second.is_visible());
+        assert_eq!(first.shared.uploader.borrow().writes, 1);
+
+        let busy = first.shared.uploader.borrow_mut();
+        let mut late = load(BackgroundPlayback::open(&path).unwrap(), 0.0);
+        late.set_dim(&queue, 1.0);
+        assert!(!late.is_visible());
+        assert!(!late.next_frame_in().unwrap().is_zero());
+        drop(busy);
+        late.frame_advance(&queue);
+        assert!(late.is_visible());
+        assert_eq!(late.next_frame_in(), None);
+        assert_eq!(first.shared.uploader.borrow().writes, 1);
+
+        let replacement = load(BackgroundPlayback::reload(&path).unwrap(), 1.0);
+        assert!(!Arc::ptr_eq(&first.shared, &replacement.shared));
+        let old = Arc::downgrade(&first.shared);
+        drop((first, late));
+        second.resize(&queue, (8, 4));
+        assert!(old.upgrade().is_some());
+        drop(second);
+        assert!(old.upgrade().is_none());
+    }
+
     fn uvs(
         window: (u32, u32),
         img: (u32, u32),
     ) -> ([f32; 2], [f32; 2]) {
         let v = fill_vertices(window, img.0, img.1, 1.0);
         (v[0].uv, v[3].uv)
+    }
+
+    #[cfg(feature = "oxideav")]
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn delayed_loader_cannot_overwrite_newer_animation_frame() {
+        let (device, queue) = crate::graphics_device();
+        let textures = BackgroundTextures::default();
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../image41/tests/fixtures/vp8-25fps.webm");
+        let mut playback = BackgroundPlayback::open_with_activity(&path, true, false).unwrap();
+        let first = playback.first_frame().unwrap();
+        let load = |playback| {
+            Background::from_loaded(
+                &device,
+                &queue,
+                &bind_group_layout(&device),
+                &textures,
+                path.clone(),
+                1.0,
+                (4, 4),
+                playback,
+                first.clone(),
+            )
+            .unwrap()
+        };
+        let mut window = load(playback.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while window.playback.last_sequence() == playback.last_sequence() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            window.frame_advance(&queue);
+        }
+        let late = load(playback);
+        let uploader = late.shared.uploader.borrow();
+        assert_eq!(
+            uploader.last_uploaded,
+            Some(window.playback.last_sequence())
+        );
+        assert_eq!(uploader.writes, 2);
     }
 
     #[cfg(feature = "oxideav")]
@@ -416,6 +620,7 @@ mod tests {
             &device,
             &queue,
             &bind_group_layout(&device),
+            &BackgroundTextures::default(),
             path,
             0.0,
             (4, 4),
@@ -425,7 +630,7 @@ mod tests {
         .unwrap();
         wallpaper.frame_advance(&queue);
         assert!(Arc::ptr_eq(
-            wallpaper.initial_frame.as_ref().unwrap(),
+            &wallpaper.initial_frame.as_ref().unwrap().1,
             &first
         ));
         assert!(wallpaper.next_frame_in().is_none());

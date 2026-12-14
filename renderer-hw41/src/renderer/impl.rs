@@ -148,6 +148,7 @@ pub struct Renderer {
     /// (config hot-reload) can build a fresh `Background` without
     /// re-deriving the layout.
     bg_image_layout: wgpu::BindGroupLayout,
+    background_textures: Arc<background::BackgroundTextures>,
     /// Currently loaded background image, if any. `None` when the user
     /// hasn't set `background_image` (or the load failed).
     background: Option<Background>,
@@ -210,6 +211,7 @@ pub struct PreparedRenderer {
     screen_size_bind_group: wgpu::BindGroup,
     screen_size_layout: wgpu::BindGroupLayout,
     bg_image_layout: wgpu::BindGroupLayout,
+    background_textures: Arc<background::BackgroundTextures>,
     background_load: Option<background::BackgroundLoad>,
     glyph_atlas: GlyphAtlasResources,
     image_atlas: ImageAtlasResources,
@@ -221,6 +223,7 @@ pub struct PreparedSurface(wgpu::Surface<'static>);
 
 #[derive(Clone)]
 struct SharedGpu {
+    background_textures: Arc<background::BackgroundTextures>,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -363,6 +366,7 @@ impl Renderer {
         background_opacity: f32,
     ) -> Option<PreparedRenderer> {
         let SharedGpu {
+            background_textures,
             instance,
             adapter,
             device,
@@ -406,6 +410,7 @@ impl Renderer {
         });
 
         Some(PreparedRenderer {
+            background_textures,
             instance,
             adapter,
             device,
@@ -505,6 +510,7 @@ async fn open_gpu(
         }
     });
     Some(SharedGpu {
+        background_textures: Arc::default(),
         instance,
         adapter,
         device,
@@ -526,6 +532,7 @@ impl Renderer {
         app_started: Instant,
     ) -> Option<Self> {
         let PreparedRenderer {
+            background_textures,
             adapter,
             device,
             device_lost,
@@ -661,6 +668,7 @@ impl Renderer {
             image_atlas,
             bg_image_layout,
             background: None,
+            background_textures,
             background_load,
             bg_alpha: (effective_opacity * 255.0) as u8,
             bell_started: None,
@@ -809,6 +817,7 @@ impl Renderer {
             &self.device,
             &self.queue,
             &self.bg_image_layout,
+            &self.background_textures,
             path,
             opacity.clamp(0.0, 1.0),
             (self.surface_config.width, self.surface_config.height),
@@ -873,6 +882,7 @@ impl Renderer {
                             &self.device,
                             &self.queue,
                             &self.bg_image_layout,
+                            &self.background_textures,
                             pending.path.clone(),
                             pending.dim,
                             (self.surface_config.width, self.surface_config.height),
@@ -892,8 +902,11 @@ impl Renderer {
         let Some(bg) = self.background.as_mut() else {
             return false;
         };
+        let had_wallpaper = bg.is_visible();
         bg.frame_advance(&self.queue);
-        bg.is_animated()
+        let animated = bg.is_animated();
+        self.invalidate_on_wallpaper_visibility_change(had_wallpaper);
+        animated
     }
 
     pub fn has_animated_background(&self) -> bool {

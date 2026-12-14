@@ -3936,6 +3936,7 @@ name = "renderer-hw41"
 version = "0.3.0"
 dependencies = [
  "atomic-write-file",
+ "atomic_refcell",
  "bytemuck",
  "commands41",
  "config41",
