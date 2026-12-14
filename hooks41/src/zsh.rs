@@ -336,10 +336,9 @@ exit 0
             assert!(
                 first_prompt.contains(&format!("\x1b]133;H;term41={token};zsh;file://localhost"))
             );
-            assert!(
-                commands
-                    .contains("direct-precmd:1\nfirst-precmd:1\nsecond-precmd:1\n\x1b]133;D;1\x07")
-            );
+            assert!(commands.contains(&format!(
+                "direct-precmd:1\nfirst-precmd:1\nsecond-precmd:1\n\x1b]133;D;1;term41={token}\x07"
+            )));
         }
     }
 
@@ -499,7 +498,7 @@ bindkey '^Xr' reset_test_prompt
         let c = format!("\x1b]133;C;term41={token};zsh-history\x07");
         assert_eq!(hooked.matches(&c).count(), 4, "{hooked:?}");
         assert!(
-            hooked.contains(&format!("{c}\x1b]133;D;1\x07")),
+            hooked.contains(&format!("{c}\x1b]133;D;1;term41={token}\x07")),
             "{hooked:?}"
         );
         let ready = "\x1b[?2004h";

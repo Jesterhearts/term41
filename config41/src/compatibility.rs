@@ -56,10 +56,21 @@ pub(crate) struct CompatibilitySettings {
     emoji: Option<EmojiCompatibilityMode>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ShellIntegrationConfig {
     /// Opt in to shell startup hooks that emit OSC 133 lifecycle markers.
     pub hooks: bool,
+    /// Notify the desktop when a command finishes in an unfocused window.
+    pub notify_on_finish: bool,
+}
+
+impl Default for ShellIntegrationConfig {
+    fn default() -> Self {
+        Self {
+            hooks: false,
+            notify_on_finish: true,
+        }
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -68,6 +79,8 @@ pub(crate) struct ShellIntegrationSettings {
     #[serde(deserialize_with = "crate::deserialize::bool_opt")]
     #[serde(default)]
     hooks: Option<bool>,
+    #[serde(default, deserialize_with = "crate::deserialize::bool_opt")]
+    notify_on_finish: Option<bool>,
 }
 
 pub(crate) fn build_compatibility(raw: Option<CompatibilitySettings>) -> CompatibilityConfig {
@@ -84,5 +97,8 @@ pub(crate) fn build_shell_integration(
     let defaults = ShellIntegrationConfig::default();
     ShellIntegrationConfig {
         hooks: settings.hooks.unwrap_or(defaults.hooks),
+        notify_on_finish: settings
+            .notify_on_finish
+            .unwrap_or(defaults.notify_on_finish),
     }
 }

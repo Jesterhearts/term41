@@ -105,7 +105,7 @@ pub(crate) fn create_window(
         .with_transparent(opacity < 1.0)
         .with_inner_size(size);
     #[cfg(target_os = "linux")]
-    let attrs = attrs.with_name("com.jesterhearts.term41", "com.jesterhearts.term41");
+    let attrs = attrs.with_name(super::DESKTOP_APP_ID, super::DESKTOP_APP_ID);
     #[cfg(target_os = "linux")]
     let attrs = if let Some(token) = activation {
         use winit::platform::startup_notify::WindowAttributesExtStartupNotify;
@@ -127,6 +127,9 @@ impl WindowHost {
         message: TabMessage,
     ) {
         match message {
+            TabMessage::LaunchCommandFinished(code) => {
+                super::notifications::command_finished(self, id, code.map(i64::from));
+            }
             TabMessage::TerminalEffects(effects) => apply_terminal_effects(self, id, effects),
             TabMessage::PtyWriteFailed(error) => {
                 show_toast(
@@ -222,6 +225,7 @@ impl WindowHost {
         run_selection_autoscroll(self);
         let clipboard_deadline = super::expire_local_pastes(self, Instant::now());
         let path_completion_deadline = super::command_runtime::tick_path_completion(self);
+        let job_deadline = super::notifications::tick(self);
         if self
             .modals
             .toast_deadline
@@ -237,6 +241,7 @@ impl WindowHost {
             .chain(self.modals.toast_deadline)
             .chain(clipboard_deadline)
             .chain(path_completion_deadline)
+            .chain(job_deadline)
             .min()
     }
 

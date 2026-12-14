@@ -205,6 +205,29 @@ mod terminal_effects_tests {
     }
 
     #[test]
+    fn only_a_hook_completion_during_output_reports_an_exit() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("local"));
+        term.process(b"\x1b]133;D;0;term41=local\x07");
+        assert_eq!(term.effects.command_finished, None);
+        for end in [
+            "133;D;0",
+            "133;D;0;term41=other",
+            "633;D;0;term41=local",
+            "133;D;bad;term41=local",
+        ] {
+            term.process(format!("\x1b]133;C\x07\x1b]{end}\x07").as_bytes());
+            assert_eq!(term.effects.command_finished, None);
+        }
+        term.process(
+            b"\x1b]133;C;term41=local\x07output\x1b]133;D;7;term41=local\x07\x1b]133;A\x07",
+        );
+        assert_eq!(term.effects.command_finished.take(), Some(7));
+        term.process(b"\x1b]133;D;7;term41=local\x07");
+        assert_eq!(term.effects.command_finished, None);
+    }
+
+    #[test]
     fn existing_prompt_markers_coexist_with_authenticated_hooks() {
         for start in [
             b"\x1b]133;A;term41=local;bash=1\x07".as_slice(),

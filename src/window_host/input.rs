@@ -136,6 +136,7 @@ pub(crate) fn apply_terminal_effects(
         resize_request,
         text_area_changed: _,
         bell,
+        command_finished,
         clipboard_requests,
         kitty_file_requests,
         iterm_downloads,
@@ -156,6 +157,9 @@ pub(crate) fn apply_terminal_effects(
     if bell && host.input.active_tab == Some(tab_id) {
         host.render.input_state.lock().pending_bell = Some(tab_id);
         unpark_thread_if_started(&host.render.thread_handle);
+    }
+    if let Some(exit) = command_finished {
+        super::notifications::command_finished(host, tab_id, Some(exit.into()));
     }
     debug_assert!(
         clipboard_requests.is_empty()

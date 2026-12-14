@@ -181,6 +181,7 @@ pub(crate) fn apply(
         }
         if !terminal.shell_prompt_trust.observe(
             bytes,
+            effects,
             terminal.metadata.shell_integration_phase,
             terminal.on_alt_screen,
             terminal

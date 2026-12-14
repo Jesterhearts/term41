@@ -126,6 +126,7 @@ impl ShellPromptTrust {
     pub(crate) fn observe(
         &mut self,
         bytes: &[u8],
+        effects: &mut crate::TerminalEffects,
         phase: ShellIntegrationPhase,
         on_alt_screen: bool,
         logical: Option<&std::path::Path>,
@@ -257,14 +258,17 @@ impl ShellPromptTrust {
                 }
             }
             Some(ShellIntegrationAction::CommandFinished { .. }) => {
+                let (exit, args) = split_osc(args);
+                let (token, policy) = split_osc(args);
                 if protocol == b"133"
                     && phase == ShellIntegrationPhase::Output
-                    && let Some(history_enabled) = self.fish_execution_allows_history
-                    && let Some((prompt, Some(PromptShell::Fish))) = self.execution_prompt
+                    && self.matches_token(token)
+                    && let Some(exit) = parse_exit_status(exit)
                 {
-                    let (exit, args) = split_osc(args);
-                    let (token, policy) = split_osc(args);
-                    if self.matches_token(token) && parse_exit_status(exit).is_some() {
+                    effects.command_finished = Some(exit);
+                    if let Some(history_enabled) = self.fish_execution_allows_history
+                        && let Some((prompt, Some(PromptShell::Fish))) = self.execution_prompt
+                    {
                         self.executed_prompt =
                             Some((prompt, history_enabled && policy == b"fish-history"));
                     }

@@ -346,6 +346,8 @@ pub(crate) fn test_pty_with_wakeup(
         terminal_worker: Default::default(),
         writer,
         foreground: pty.foreground(),
+        #[cfg(unix)]
+        job_watch: None,
         recorder: crate::output_recording::RecorderControl::new(),
         recording_start: Default::default(),
         command_editor: CommandEditor::new(),

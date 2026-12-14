@@ -415,6 +415,15 @@ fn write_hook(
         .replace("133;A;zsh=", &format!("133;A;term41={prompt_token};zsh="))
         .replace("133;A;fish=", &format!("133;A;term41={prompt_token};fish="))
         .replace(
+            "D;${__term41_status}",
+            &format!("D;${{__term41_status}};term41={prompt_token}"),
+        )
+        .replace("133;D;%d", &format!("133;D;%d;term41={prompt_token}"))
+        .replace(
+            "133;D;$term41Exit",
+            &format!("133;D;$term41Exit;term41={prompt_token}"),
+        )
+        .replace(
             "133;D;%s;term41=;",
             &format!("133;D;%s;term41={prompt_token};"),
         )

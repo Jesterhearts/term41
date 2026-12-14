@@ -39,6 +39,7 @@ pub(crate) use runtime::dedupe_paths;
 pub(crate) use runtime::expand_path;
 pub use runtime::init_config;
 pub use runtime::scripts_dir_path;
+pub use runtime::shell_integration;
 pub use security::ClipboardPermissions;
 pub use security::FeaturePermissions;
 pub use security::PermissionPolicy;
@@ -606,6 +607,15 @@ process_info = true
                 .emoji,
             EmojiCompatibilityMode::Auto
         );
+    }
+
+    #[test]
+    fn command_notifications_can_be_disabled_independently_of_hooks() {
+        assert!(parse("").shell_integration.notify_on_finish);
+        let settings = parse("[shell_integration]\nhooks = true\nnotify_on_finish = false\n")
+            .shell_integration;
+        assert!(settings.hooks);
+        assert!(!settings.notify_on_finish);
     }
 
     #[test]

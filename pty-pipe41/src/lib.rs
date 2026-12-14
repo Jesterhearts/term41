@@ -444,6 +444,8 @@ impl Drop for PtyReader {
 
 /// PTY resize and child lifetime control, owned by the render thread.
 pub struct Pty {
+    #[cfg(unix)]
+    child_pid: u32,
     master: Arc<parking_lot::Mutex<PlatformMaster>>,
     sent_size: Arc<parking_lot::Mutex<PtySize>>,
     stop_child: Arc<AtomicBool>,
@@ -455,6 +457,8 @@ pub struct Pty {
 
 #[derive(Clone)]
 pub struct PtyForeground {
+    #[cfg(unix)]
+    child_pid: u32,
     #[cfg(unix)]
     master: Arc<parking_lot::Mutex<PlatformMaster>>,
 }
@@ -471,6 +475,12 @@ impl std::fmt::Debug for PtyForeground {
 }
 
 impl PtyForeground {
+    /// Whether a job other than the original PTY child owns the foreground.
+    #[cfg(unix)]
+    pub fn foreground_job_active(&self) -> Option<bool> {
+        self.process_group().map(|group| group != self.child_pid)
+    }
+
     /// Read the process group currently receiving input from this PTY.
     pub fn process_group(&self) -> Option<u32> {
         #[cfg(unix)]
@@ -742,6 +752,8 @@ impl Pty {
         #[cfg(not(unix))]
         debug!("Spawned child with PID {}.", child.child.id());
 
+        #[cfg(unix)]
+        let child_pid = child.child.id();
         let pending_read = Arc::new(AtomicBool::new(false));
         let stop_pump = Arc::new(AtomicBool::new(false));
         let pump_pending_read = pending_read.clone();
@@ -838,6 +850,8 @@ impl Pty {
 
         Ok((
             Self {
+                #[cfg(unix)]
+                child_pid,
                 master: Arc::new(parking_lot::Mutex::new(master)),
                 sent_size: Arc::new(parking_lot::Mutex::new(size)),
                 stop_child,
@@ -920,6 +934,8 @@ impl Pty {
 
     pub fn foreground(&self) -> PtyForeground {
         PtyForeground {
+            #[cfg(unix)]
+            child_pid: self.child_pid,
             #[cfg(unix)]
             master: self.master.clone(),
         }

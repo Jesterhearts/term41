@@ -144,6 +144,7 @@ pub(crate) enum WindowMessage {
 
 /// Worker replies addressed to a session follow it across window moves.
 pub(crate) enum TabMessage {
+    LaunchCommandFinished(Option<u32>),
     TerminalEffects(TerminalEffects),
     PtyWriteFailed(String),
     ClipboardWritten(clip41::WriteOutcome),
@@ -232,6 +233,8 @@ pub(crate) struct InputEndpoint {
     pub(crate) terminal_worker: std::sync::Weak<terminal41::TerminalThread>,
     pub(crate) writer: PtyWriter,
     pub(crate) foreground: pty_pipe41::PtyForeground,
+    #[cfg(unix)]
+    pub(crate) job_watch: Option<super::notifications::JobWatch>,
     pub(crate) recorder: RecorderControl,
     pub(crate) recording_start: RecordingStart,
     pub(crate) command_editor: CommandEditor,

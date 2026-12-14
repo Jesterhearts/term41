@@ -407,6 +407,7 @@ in a tooltip. term41 does not use the name as a local path.
 - xterm mouse tracking modes and encodings
 - scrollback search
 - OSC 133 / OSC 633 shell integration with prompt navigation and gutter status markers
+- Desktop notifications when a command finishes while its window is unfocused
 - copy/paste, primary selection, hyperlink opening, and image paste as wallpaper
 - closing a window with multiple live sessions requires confirmation
 
@@ -554,6 +555,8 @@ keybindings = [
 # Supports Bash, Zsh, Fish, PowerShell, and Nushell 0.116 or later.
 # Shell startup files load as usual.
 # hooks = false
+# Notify when a command finishes while this window is unfocused.
+# notify_on_finish = true
 
 [command_editor]
 # Edit directly at the shell prompt using term41's editing keys and completions.
@@ -651,6 +654,19 @@ Notes:
   default sandbox has only basic string/table/math/utf8 support plus `require("terminal")`. The Lua
   instruction limit applies to interpreted Lua code. The terminal stops a script worker if it does
   not respond within three seconds, including when a native call blocks.
+
+- `[shell_integration] notify_on_finish = true` sends a desktop notification when a command finishes
+  while its window is unfocused. Switching tabs in the same window does not count. Notifications
+  omit command text and include the exit status when available. Set `notify_on_finish = false` to
+  turn them off.
+
+  term41 detects commands launched directly and commands reported by its Bash, Zsh, Fish, and
+  PowerShell hooks. Hooks report when the shell returns to the prompt, even if a job continues in
+  the background. If one batch of output reports several completions, only the last one triggers a
+  notification. On Unix without these hooks, term41 checks every half second while the window is
+  unfocused. It notifies when the shell regains the foreground from a job. This can miss short jobs
+  and shell builtins, and suspending a job can also trigger a notification. On Windows, enable the
+  PowerShell hook for interactive commands.
 
 - `[shell_integration] hooks = true` opts in to runtime shell hooks for the default spawned shell.
   The hooks emit OSC 133 `A`, `B`, `C`, and `D` markers for prompt start, command start, output

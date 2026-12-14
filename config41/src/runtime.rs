@@ -284,6 +284,16 @@ pub fn config() -> Config {
     CONFIG.lock().clone().unwrap_or_default()
 }
 
+/// Read the live shell settings without cloning the full config on each window
+/// tick.
+pub fn shell_integration() -> crate::ShellIntegrationConfig {
+    CONFIG
+        .lock()
+        .as_ref()
+        .map(|config| config.shell_integration)
+        .unwrap_or_default()
+}
+
 fn config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("term41").join("config.toml"))
 }

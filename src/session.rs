@@ -365,6 +365,7 @@ pub(crate) fn spawn_session(
         }
     });
     let child_route = route.clone();
+    let child_events = events.clone();
     let (pty, writer, pty_reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
         let term_features = terminal41::iterm_features::term_features(&config.feature_permissions);
         Pty::spawn_with_options(
@@ -380,6 +381,12 @@ pub(crate) fn spawn_session(
             },
             terminal_thread_handle.clone(),
             move |_, status| {
+                if child_route.retain_on_exit
+                    && let Some(status) = &status
+                {
+                    let code = status.signal().is_none().then(|| status.exit_code());
+                    child_events.send(AppEvent::Tab(id, TabMessage::LaunchCommandFinished(code)));
+                }
                 *child_route.exit_status.lock() = status.map(|status| status.to_string());
                 child_route.exited.store(true, Ordering::Release);
                 unpark_thread_if_started(&child_route.view.lock().renderer);
@@ -501,6 +508,9 @@ pub(crate) fn spawn_session(
             terminal_worker: Arc::downgrade(&terminal_thread),
             writer,
             foreground,
+            #[cfg(unix)]
+            job_watch: (!route.retain_on_exit && pty.shell_prompt_token().is_none())
+                .then(Default::default),
             recorder,
             recording_start: Default::default(),
             command_editor: CommandEditor::new(),

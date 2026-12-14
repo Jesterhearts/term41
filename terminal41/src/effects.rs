@@ -36,6 +36,8 @@ pub struct TerminalEffects {
     pub text_area_changed: bool,
     /// True if at least one BEL was seen while producing this batch.
     pub bell: bool,
+    /// Last exit status reported by a term41 shell hook in this batch.
+    pub command_finished: Option<i32>,
     /// Host-driven OSC 52 clipboard requests that need app-level approval.
     pub clipboard_requests: Vec<ClipboardRequest>,
     /// Host-driven kitty graphics file reads that need app-level approval.
@@ -67,6 +69,7 @@ impl TerminalEffects {
             && self.resize_request.is_none()
             && !self.text_area_changed
             && !self.bell
+            && self.command_finished.is_none()
             && self.clipboard_requests.is_empty()
             && self.kitty_file_requests.is_empty()
             && self.iterm_downloads.is_empty()
@@ -87,6 +90,7 @@ impl TerminalEffects {
             self.resize_request = other.resize_request;
         }
         self.bell |= other.bell;
+        self.command_finished = other.command_finished.or(self.command_finished);
         for request in other.clipboard_requests {
             push_permission(&mut self.clipboard_requests, request);
         }

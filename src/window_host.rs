@@ -10,6 +10,7 @@ pub(crate) mod input;
 mod interaction;
 mod keyboard;
 mod mouse;
+mod notifications;
 mod paste;
 mod permissions;
 mod recording;
@@ -20,6 +21,9 @@ mod startup;
 mod state;
 mod tab_preview;
 mod window_picker;
+
+#[cfg(target_os = "linux")]
+const DESKTOP_APP_ID: &str = "com.jesterhearts.term41";
 
 pub(crate) use actions::*;
 pub(crate) use command_editor::*;
