@@ -184,6 +184,7 @@ impl FontSet {
 #[derive(Default)]
 pub(crate) struct SystemFonts {
     pub(crate) faces: Arc<[SystemFace]>,
+    pub(crate) coverage: Arc<OnceLock<IntSet<u32>>>,
     requests: Option<mpsc::Sender<FallbackRequest>>,
     scan_requested: AtomicBool,
     revision: Arc<AtomicUsize>,
@@ -225,9 +226,10 @@ impl SystemFonts {
             ..Self::default()
         };
         let revision = system.revision.clone();
+        let coverage = system.coverage.clone();
         if let Err(err) = thread::Builder::new()
             .name("font-fallback".into())
-            .spawn(move || run_fallback_worker(database, faces, revision, rx))
+            .spawn(move || run_fallback_worker(database, faces, coverage, revision, rx))
         {
             warn!("system fallback disabled for this font set: failed to start worker: {err}");
             return Self::default();
@@ -288,6 +290,7 @@ impl SystemFonts {
 fn run_fallback_worker(
     database: Arc<fontdb::Database>,
     faces: Arc<[SystemFace]>,
+    coverage: Arc<OnceLock<IntSet<u32>>>,
     revision: Arc<AtomicUsize>,
     requests: mpsc::Receiver<FallbackRequest>,
 ) {
@@ -307,12 +310,18 @@ fn run_fallback_worker(
                 continue;
             }
             FallbackRequest::Scan => {
+                let mut combined = IntSet::empty();
                 for face in faces.iter() {
                     if Arc::strong_count(&faces) == 1 {
                         return;
                     }
                     let _ = face.coverage.set(read_coverage(&database, face.id));
+                    if let Some(face) = face.coverage() {
+                        combined.union(&face.codepoints);
+                    }
                 }
+                // Publish the negative lookup filter before the first revision.
+                let _ = coverage.set(combined);
             }
             FallbackRequest::Load(index) => {
                 let face = &faces[index];

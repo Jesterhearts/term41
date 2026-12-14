@@ -2,8 +2,8 @@ use super::*;
 use crate::families::FamilyVariants;
 use crate::families::NERD_SYMBOL_FAMILY;
 use crate::families::NERD_SYMBOL_FAMILY_MONO;
+use crate::families::cluster_has_private_use;
 use crate::families::cluster_prefers_color;
-use crate::families::cluster_prefers_nerd_symbol;
 use crate::families::nerd_symbol_family_priority;
 use crate::families::preferred_font_for_cell;
 use crate::metrics::ScaledCellMetrics;
@@ -300,10 +300,11 @@ fn nerd_font_private_use_symbols_stay_on_text_fallback_path() {
     assert!(!cluster_prefers_color("\u{e0b0}"));
     assert!(!cluster_prefers_color("\u{f000}"));
     assert!(!cluster_prefers_color("\u{f0001}"));
-    assert!(cluster_prefers_nerd_symbol("\u{e0b0}"));
-    assert!(cluster_prefers_nerd_symbol("\u{f000}"));
-    assert!(cluster_prefers_nerd_symbol("\u{f0001}"));
-    assert!(!cluster_prefers_nerd_symbol("H"));
+    assert!(cluster_has_private_use("\u{e0b0}"));
+    assert!(cluster_has_private_use("\u{f000}"));
+    assert!(cluster_has_private_use("\u{f0001}"));
+    assert!(cluster_has_private_use("\u{10fffd}"));
+    assert!(!cluster_has_private_use("H"));
 }
 
 #[test]
@@ -552,6 +553,36 @@ fn renderer_wakes_for_fallback_work_requested_by_a_fork() {
 }
 
 #[test]
+fn settled_misses_and_hits_survive_unrelated_fallback_loads() {
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fixture_face("First", 0x0915, false));
+    db.push_face_info(fixture_face("Other", 0x0917, false));
+    let mut fonts = fixture_system(db, None);
+    let cells = ["\u{10fffd}", "\u{0915}", "\u{0378}"].map(SmolStr::new);
+    let attrs = [CellAttrs::empty(); 3];
+    let keys = |fonts: &mut FontSystem| {
+        let mut glyphs = fonts.shape_settled(&cells, &attrs);
+        glyphs.sort_by_key(|g| g.col);
+        glyphs
+            .into_iter()
+            .map(|g| (g.font_index, g.glyph_id))
+            .collect::<Vec<_>>()
+    };
+    let before = keys(&mut fonts);
+    assert_eq!(before.len(), 3);
+    assert_eq!(before[0], (rasterize::MISSING_FONT_INDEX, 0));
+    assert_eq!(before[1].0, 1);
+    assert_eq!(before[2], before[0]);
+    let misses = fonts.fallback_misses();
+    fonts.shape_row(&cells, &attrs);
+    let dependency = fonts.fallback_since(misses);
+    let other = fonts.shape_settled(&[SmolStr::new("\u{0917}")], &[CellAttrs::empty()]);
+    assert_eq!(other[0].font_index, 2);
+    assert!(dependency.is_current(&fonts));
+    assert_eq!(keys(&mut fonts), before);
+}
+
+#[test]
 fn fallback_requests_distinct_faces_together_without_skipping_priority() {
     let mut db = fontdb::Database::new();
     db.push_face_info(fixture_face("First", 0x0915, false));
@@ -645,6 +676,33 @@ fn installed_unicode_fallback_loads_only_covering_faces_and_keeps_grid_metrics()
 }
 
 #[test]
+fn private_use_skips_system_discovery_and_unrelated_installed_faces() {
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fixture_face("Symbols", 0xe03e, false));
+    db.push_face_info(fixture_face("Text", 0x0915, false));
+    let mut fonts = fixture_system(db.clone(), None);
+    let cells = ["\u{e03e}", "\u{f0001}", "\u{10fffd}"].map(SmolStr::new);
+    let mut glyphs = fonts.shape_settled(&cells, &[CellAttrs::empty(); 3]);
+    glyphs.sort_by_key(|g| g.col);
+    assert_eq!(glyphs.len(), cells.len());
+    assert_eq!(glyphs[0].font_index, rasterize::MISSING_FONT_INDEX);
+    assert_eq!(glyphs[1].font_index, fonts.fonts.final_font_index());
+    assert_eq!(glyphs[2].font_index, rasterize::MISSING_FONT_INDEX);
+    assert_eq!(fonts.fallback_misses(), 0);
+
+    let mixed = [cells[0].clone(), SmolStr::new("\u{0915}")];
+    let mut glyphs = fonts.shape_settled(&mixed, &[CellAttrs::empty(); 2]);
+    glyphs.sort_by_key(|g| g.col);
+    assert_eq!(glyphs[0].font_index, rasterize::MISSING_FONT_INDEX);
+    assert_eq!(glyphs[1].font_index, 2);
+    assert!(!fonts.fonts.system.faces[0].is_loaded());
+
+    let mut configured = fixture_system(db, Some("Symbols"));
+    let glyphs = configured.shape_row(&cells[..1], &[CellAttrs::empty()]);
+    assert_eq!((glyphs[0].font_index, glyphs[0].glyph_id), (0, 1));
+}
+
+#[test]
 fn installed_fallback_respects_configured_and_nerd_symbol_priority() {
     let mut db = fontdb::Database::new();
     db.push_face_info(fixture_face("Installed", 0x0915, false));
@@ -681,10 +739,10 @@ fn installed_fallback_uses_the_available_cell_span() {
 #[test]
 fn oversized_system_outline_rasterizes_within_allocated_cell() {
     let mut db = fontdb::Database::new();
-    db.push_face_info(fixture_face("Wide", 0xe03e, true));
+    db.push_face_info(fixture_face("Wide", 0x2b56, true));
     let mut fonts = fixture_system(db, None);
     let cells = [
-        SmolStr::new("\u{e03e}"),
+        SmolStr::new("\u{2b56}"),
         SmolStr::new("A"),
         SmolStr::new("\u{0378}"),
     ];
@@ -835,10 +893,10 @@ fn ambiguous_width_cache_tracks_style_metrics_and_context() {
 #[test]
 fn width_resolver_expires_when_fallback_changes_without_new_metrics() {
     let mut db = fontdb::Database::new();
-    db.push_face_info(fixture_face("Wide", 0xe03e, true));
+    db.push_face_info(fixture_face("Wide", 0x2b56, true));
     let mut fonts = fixture_system(db, None);
     let mut widths = fonts.grapheme_widths();
-    let text = "\u{e03e}";
+    let text = "\u{2b56}";
     let style = CellAttrs::empty();
     let earlier = fonts.fork();
     assert_eq!(widths.columns(text, style), 1);
@@ -856,10 +914,10 @@ fn width_resolver_expires_when_fallback_changes_without_new_metrics() {
 #[test]
 fn ambiguous_grapheme_width_measures_the_two_cell_fallback() {
     let mut db = fontdb::Database::new();
-    db.push_face_info(fixture_face("Wide", 0xe03e, true));
-    db.push_face_info(fixture_face("Narrow", 0xe03e, false));
+    db.push_face_info(fixture_face("Wide", 0x2b56, true));
+    db.push_face_info(fixture_face("Narrow", 0x2b56, false));
     let mut fonts = fixture_system(db, None);
-    let cells = [SmolStr::new("\u{e03e}"), SmolStr::default()];
+    let cells = [SmolStr::new("\u{2b56}"), SmolStr::default()];
     let attrs = [CellAttrs::empty(); 2];
 
     let narrow = fonts.shape_settled(&cells[..1], &attrs[..1]);

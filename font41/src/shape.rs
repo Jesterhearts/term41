@@ -71,9 +71,9 @@ pub(crate) fn shape_row(
         .iter()
         .map(|c| families::cluster_prefers_color(c))
         .collect();
-    let wants_nerd_symbol: Vec<bool> = cells
+    let private_use: Vec<bool> = cells
         .iter()
-        .map(|c| families::cluster_prefers_nerd_symbol(c))
+        .map(|c| families::cluster_has_private_use(c))
         .collect();
     let nerd_symbol_font_index = font_faces.iter().position(|font| font.is_nerd_symbol_hint);
     let preferred = preferred_fonts_for_cells(
@@ -82,7 +82,7 @@ pub(crate) fn shape_row(
         family_variants,
         final_font_index,
         &wants_color,
-        &wants_nerd_symbol,
+        &private_use,
         nerd_symbol_font_index,
     );
 
@@ -104,7 +104,7 @@ pub(crate) fn shape_row(
             family_variants,
             preferred: &preferred,
             wants_color: &wants_color,
-            wants_nerd_symbol: &wants_nerd_symbol,
+            private_use: &private_use,
             attrs,
             foregrounds,
             fit_oversized,
@@ -144,7 +144,7 @@ struct ShapeFallbackInputs<'a> {
     family_variants: &'a [FamilyVariants],
     preferred: &'a [Option<usize>],
     wants_color: &'a [bool],
-    wants_nerd_symbol: &'a [bool],
+    private_use: &'a [bool],
     attrs: &'a [CellAttrs],
     foregrounds: Option<&'a [u32]>,
     fit_oversized: bool,
@@ -164,7 +164,7 @@ struct ApplyShapedInputs<'a> {
     font_ref: &'a read_fonts::FontRef<'a>,
     output: &'a Buffer,
     preferred: &'a [Option<usize>],
-    wants_nerd_symbol: &'a [bool],
+    private_use: &'a [bool],
     mode: ApplyMode,
 }
 
@@ -246,7 +246,7 @@ fn preferred_fonts_for_cells(
     family_variants: &[FamilyVariants],
     final_font_index: usize,
     wants_color: &[bool],
-    wants_nerd_symbol: &[bool],
+    private_use: &[bool],
     nerd_symbol_font_index: Option<usize>,
 ) -> Vec<Option<usize>> {
     cells
@@ -258,7 +258,7 @@ fn preferred_fonts_for_cells(
                 final_font_index,
                 attrs[col],
                 wants_color[col],
-                wants_nerd_symbol[col],
+                private_use[col],
                 nerd_symbol_font_index,
             )
         })
@@ -477,7 +477,7 @@ fn shape_with_font_pass(
                 font_ref: &font_ref,
                 output: &buffer,
                 preferred: inputs.preferred,
-                wants_nerd_symbol: inputs.wants_nerd_symbol,
+                private_use: inputs.private_use,
                 mode,
             };
             if apply_shaped_output(&shaped, state) {
@@ -564,12 +564,30 @@ fn shape_with_system_fonts(
             continue;
         };
         let cols = usize::from(first)..=usize::from(last);
-        let eligible = |col: usize| {
-            (!color_only || inputs.wants_color[col]) && system_visible(&inputs.cells[col])
+        let coverage = if font_system.fallback_revision == 0 {
+            None
+        } else {
+            inputs.fonts.system.coverage.get()
         };
-        let unresolved =
-            |has_glyph: &[bool]| cols.clone().any(|col| !has_glyph[col] && eligible(col));
-        if !unresolved(state.has_glyph) {
+        let mut remaining: Vec<_> = cols
+            .filter(|&col| {
+                // An unrelated font can assign a different meaning to the same
+                // private-use code. Only the selected faces may supply it.
+                if state.has_glyph[col]
+                    || inputs.private_use[col]
+                    || (color_only && !inputs.wants_color[col])
+                {
+                    return false;
+                }
+                let cell = &inputs.cells[col];
+                // Composition can choose different pairs in different faces.
+                // Only reject single scalars using the combined coverage.
+                system_visible(cell)
+                    && (cell.chars().nth(1).is_some()
+                        || coverage.is_none_or(|set| cluster_covered(set, cell)))
+            })
+            .collect();
+        if remaining.is_empty() {
             continue;
         }
         if font_system.fallback_revision == 0 {
@@ -580,7 +598,6 @@ fn shape_with_system_fonts(
         let mut segment = Buffer::new();
         segment.push_str(&inputs.row_text[run.clone()]);
         segment.guess_segment_properties();
-        let mut pending = Vec::new();
         for (index, face) in inputs.fonts.system.faces.iter().enumerate() {
             let Some(coverage) = face.coverage() else {
                 continue;
@@ -588,15 +605,9 @@ fn shape_with_system_fonts(
             if color_only && !coverage.is_color {
                 continue;
             }
-            let can_supply = |col: usize| {
-                eligible(col)
-                    && !pending.get(col).copied().unwrap_or(false)
-                    && cluster_covered(&coverage.codepoints, &inputs.cells[col])
-            };
-            if !cols
-                .clone()
-                .any(|col| !state.has_glyph[col] && can_supply(col))
-            {
+            let can_supply =
+                |&col: &usize| cluster_covered(&coverage.codepoints, &inputs.cells[col]);
+            if !remaining.iter().any(can_supply) {
                 continue;
             }
             if !face.published_at(font_system.fallback_revision) {
@@ -604,16 +615,8 @@ fn shape_with_system_fonts(
                 // in the run can still use or request later faces this frame.
                 font_system.fallback_misses = font_system.fallback_misses.wrapping_add(1);
                 inputs.fonts.system.request_face(index);
-                pending.resize(inputs.cells.len(), false);
-                for col in cols.clone() {
-                    if !state.has_glyph[col] && eligible(col) {
-                        pending[col] |= cluster_covered(&coverage.codepoints, &inputs.cells[col]);
-                    }
-                }
-                if cols
-                    .clone()
-                    .all(|col| pending[col] || state.has_glyph[col] || !eligible(col))
-                {
+                remaining.retain(|col| !can_supply(col));
+                if remaining.is_empty() {
                     break;
                 }
                 continue;
@@ -630,7 +633,7 @@ fn shape_with_system_fonts(
                 .chunk_by(|a, b| a == b)
                 .map(|bytes| {
                     let col = usize::from(bytes[0]);
-                    let eligible = !state.has_glyph[col] && can_supply(col);
+                    let eligible = remaining.binary_search(&col).is_ok() && can_supply(&col);
                     (bytes.len(), eligible)
                 })
                 .collect::<Vec<_>>();
@@ -662,13 +665,14 @@ fn shape_with_system_fonts(
                         font_ref: &font_ref,
                         output: &buffer,
                         preferred: inputs.preferred,
-                        wants_nerd_symbol: inputs.wants_nerd_symbol,
+                        private_use: inputs.private_use,
                         mode,
                     },
                     state,
                 );
             }
-            if !unresolved(state.has_glyph) {
+            remaining.retain(|&col| !state.has_glyph[col]);
+            if remaining.is_empty() {
                 break;
             }
         }
@@ -938,7 +942,7 @@ fn apply_shaped_output(
             }
             let y_offset = pos.y_offset as f32 * scale
                 + symbol_cell_y_offset(
-                    inputs.wants_nerd_symbol[col as usize],
+                    inputs.private_use[col as usize],
                     inputs.font_ref,
                     glyph_id,
                     scale,
@@ -1058,14 +1062,14 @@ pub(crate) fn glyph_cells_wide(
 }
 
 fn symbol_cell_y_offset(
-    is_symbol_cell: bool,
+    private_use: bool,
     font: &read_fonts::FontRef<'_>,
     glyph_id: u16,
     scale: f32,
     cell_height: u32,
     baseline: f32,
 ) -> f32 {
-    if !is_symbol_cell {
+    if !private_use {
         return 0.0;
     }
 
@@ -1304,7 +1308,7 @@ mod tests {
                 family_variants: &[family(0, None), family(1, Some(2))],
                 preferred: &[Some(0)],
                 wants_color: &[false],
-                wants_nerd_symbol: &[false],
+                private_use: &[false],
                 attrs: &[CellAttrs::BOLD],
                 foregrounds: None,
                 fit_oversized: true,
@@ -1339,7 +1343,7 @@ mod tests {
                     fonts: &FontSet::default(),
                     preferred: &preferred,
                     wants_color: &[false; 3],
-                    wants_nerd_symbol: &[false; 3],
+                    private_use: &[false; 3],
                     attrs: &[CellAttrs::empty(); 3],
                     foregrounds: None,
                     fit_oversized: true,

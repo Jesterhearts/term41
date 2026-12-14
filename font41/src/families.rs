@@ -265,14 +265,14 @@ pub(crate) fn preferred_font_for_cell(
     final_font_index: usize,
     attrs: CellAttrs,
     wants_color: bool,
-    wants_nerd_symbol: bool,
+    private_use: bool,
     nerd_symbol_font_index: Option<usize>,
 ) -> Option<usize> {
     if wants_color {
         return None;
     }
 
-    if wants_nerd_symbol && let Some(font_index) = nerd_symbol_font_index {
+    if private_use && let Some(font_index) = nerd_symbol_font_index {
         return Some(font_index);
     }
 
@@ -285,9 +285,8 @@ pub(crate) fn preferred_font_for_cell(
     Some(font_index)
 }
 
-pub(crate) fn cluster_prefers_nerd_symbol(cell: &str) -> bool {
-    cell.chars()
-        .any(|ch| is_private_use_codepoint(ch) && ch != '\u{FE0F}')
+pub(crate) fn cluster_has_private_use(cell: &str) -> bool {
+    cell.chars().any(is_private_use_codepoint)
 }
 
 fn is_private_use_codepoint(ch: char) -> bool {
