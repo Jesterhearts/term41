@@ -31,6 +31,7 @@ pub(crate) use downloads::enable_download_picker_diagnostics;
 #[cfg(test)]
 pub(crate) use events::activate_input_tab;
 pub(crate) use events::create_window;
+pub(crate) use events::initial_window_size;
 use history_actions::*;
 pub(crate) use history_deletion::*;
 use input::*;

@@ -471,25 +471,6 @@ impl FontSystem {
         true
     }
 
-    /// Give initial font discovery time to settle before sizing a new PTY.
-    /// The fallback remains available if system font discovery stalls.
-    pub fn wait_for_initial_fonts(
-        &mut self,
-        timeout: std::time::Duration,
-    ) {
-        let Some(pending) = &self.pending_fonts else {
-            return;
-        };
-        let deadline = std::time::Instant::now() + timeout;
-        pending.wake_when_ready(std::thread::current());
-        while !self.sync_loaded_fonts() {
-            let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
-                break;
-            };
-            std::thread::park_timeout(remaining);
-        }
-    }
-
     /// Recompute cell_width, cell_height, and ascent from the largest loaded
     /// font metrics and the current effective font_size. Shared by `new()`,
     /// `reload()`, `sync_loaded_fonts()`, and `set_scale_factor()`.

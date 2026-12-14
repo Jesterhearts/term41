@@ -78,21 +78,26 @@ fn initial_window_dimensions(
     (width, height)
 }
 
-pub(crate) fn create_window(
-    event_loop: &ActiveEventLoop,
+pub(crate) fn initial_window_size(
     cell_width: u32,
     cell_height: u32,
-    opacity: f32,
     gutter: bool,
     fixed_pixels: bool,
-    #[cfg(target_os = "linux")] activation: Option<winit::window::ActivationToken>,
-) -> Result<Arc<Window>, OsError> {
+) -> winit::dpi::Size {
     let (width, height) = initial_window_dimensions(cell_width, cell_height, gutter);
-    let size = if fixed_pixels {
+    if fixed_pixels {
         winit::dpi::Size::Physical(PhysicalSize::new(width, height))
     } else {
         winit::dpi::Size::Logical(winit::dpi::LogicalSize::new(width.into(), height.into()))
-    };
+    }
+}
+
+pub(crate) fn create_window(
+    event_loop: &ActiveEventLoop,
+    size: winit::dpi::Size,
+    opacity: f32,
+    #[cfg(target_os = "linux")] activation: Option<winit::window::ActivationToken>,
+) -> Result<Arc<Window>, OsError> {
     let attrs = Window::default_attributes()
         .with_decorations(false)
         .with_resizable(true)

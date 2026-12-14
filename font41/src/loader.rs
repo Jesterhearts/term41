@@ -847,7 +847,7 @@ mod tests {
         let (mut new, pending) = launch();
         let refresh_time = || start + DATABASE_MAX_AGE;
         load_fonts(&pending, &cache, Some(config), false, refresh_time, || {
-            new.wait_for_initial_fonts(Duration::ZERO);
+            assert!(new.sync_loaded_fonts());
             assert!(Arc::ptr_eq(&old.fonts, &new.fonts));
             assert_eq!(indices(&mut new), [1, MISSING_FONT_INDEX]);
             assert!(!new.sync_loaded_fonts());
