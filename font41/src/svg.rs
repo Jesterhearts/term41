@@ -10,7 +10,11 @@
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 
+use arc_swap::ArcSwap;
 use flate2::read::GzDecoder;
 use read_fonts::FontRef;
 use read_fonts::TableProvider;
@@ -25,14 +29,27 @@ use crate::rasterize::MAX_GLYPH_PIXELS;
 use crate::rasterize::color_raster_dimensions;
 
 const MAX_SVG_BYTES: usize = 1024 * 1024;
+const MAX_DOCUMENTS: usize = 8;
 
+/// One snapshot per loaded font, ordered from oldest to newest.
 #[derive(Default)]
-pub(crate) struct SvgCache(Mutex<Option<CachedDocument>>);
+pub(crate) struct SvgCache {
+    documents: ArcSwap<Vec<Arc<CachedDocument>>>,
+    // Only writers move the SIEVE hand or publish a new snapshot.
+    hand: Mutex<usize>,
+}
 
-struct CachedDocument {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DocumentKey {
+    // The loaded font owns the immutable source bytes for the cache's lifetime.
     source: (usize, usize),
     foreground: [u8; 3],
-    tree: Option<Arc<usvg::Tree>>,
+}
+
+struct CachedDocument {
+    key: DocumentKey,
+    visited: AtomicBool,
+    tree: OnceLock<Option<Arc<usvg::Tree>>>,
 }
 
 impl SvgCache {
@@ -41,19 +58,70 @@ impl SvgCache {
         raw: &[u8],
         foreground: [u8; 3],
     ) -> Option<Arc<usvg::Tree>> {
-        let source = (raw.as_ptr() as usize, raw.len());
-        let mut cached = self.0.lock().unwrap();
-        if cached
-            .as_ref()
-            .is_none_or(|doc| doc.source != source || doc.foreground != foreground)
-        {
-            *cached = Some(CachedDocument {
-                source,
-                foreground,
-                tree: parse_svg(raw, foreground).map(Arc::new),
-            });
+        let key = DocumentKey {
+            source: (raw.as_ptr() as usize, raw.len()),
+            foreground,
+        };
+        let doc = self.lookup(key).unwrap_or_else(|| self.insert(key));
+        // Publish before parsing so only callers for this key wait for the
+        // result. A failed parse is cached for the same lifetime as a tree.
+        doc.tree
+            .get_or_init(|| parse_svg(raw, foreground).map(Arc::new))
+            .clone()
+    }
+
+    fn lookup(
+        &self,
+        key: DocumentKey,
+    ) -> Option<Arc<CachedDocument>> {
+        let snapshot = self.documents.load();
+        let doc = snapshot.iter().rev().find(|doc| doc.key == key)?;
+        // The bit is only an eviction hint. ArcSwap and OnceLock publish data.
+        doc.visited.store(true, Ordering::Relaxed);
+        Some(Arc::clone(doc))
+    }
+
+    fn insert(
+        &self,
+        key: DocumentKey,
+    ) -> Arc<CachedDocument> {
+        let mut hand = self.hand.lock().unwrap();
+        // Another writer may have published this key while we waited.
+        if let Some(doc) = self.lookup(key) {
+            return doc;
         }
-        cached.as_ref()?.tree.clone()
+        let snapshot = self.documents.load();
+        let mut next = Vec::with_capacity(MAX_DOCUMENTS);
+        next.extend(snapshot.iter().cloned());
+        if next.len() == MAX_DOCUMENTS {
+            evict(&mut next, &mut hand);
+        }
+        let doc = Arc::new(CachedDocument {
+            key,
+            visited: AtomicBool::new(false),
+            tree: OnceLock::new(),
+        });
+        next.push(Arc::clone(&doc));
+        self.documents.store(Arc::new(next));
+        doc
+    }
+}
+
+fn evict(
+    documents: &mut Vec<Arc<CachedDocument>>,
+    hand: &mut usize,
+) {
+    // Limit the sweep to one lap even if readers keep setting cleared bits.
+    for _ in 0..documents.len() {
+        if !documents[*hand].visited.swap(false, Ordering::Relaxed) {
+            break;
+        }
+        *hand = (*hand + 1) % documents.len();
+    }
+    // Removal shifts the next newer entry under the hand.
+    documents.remove(*hand);
+    if *hand == documents.len() {
+        *hand = 0;
     }
 }
 
@@ -226,6 +294,81 @@ fn font_scale(
 mod tests {
     use super::*;
     use crate::rasterize::COLOR_BITMAP_PAD;
+
+    static SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4">
+        <rect width="4" height="4" fill="currentColor"/>
+    </svg>"#;
+
+    #[test]
+    fn sieve_skips_visited_documents_and_resumes_after_the_victim() {
+        let cache = SvgCache::default();
+        let tree = |i: usize| cache.tree(SVG, [i as u8, 0, 0]).unwrap();
+        let original: Vec<_> = (0..MAX_DOCUMENTS).map(tree).collect();
+        assert!(Arc::ptr_eq(&original[0], &tree(0)));
+        let newest = tree(MAX_DOCUMENTS);
+        tree(MAX_DOCUMENTS + 1);
+
+        // The first sweep cleared 0 and evicted 1. The next started at 2.
+        assert!(Arc::ptr_eq(&original[0], &tree(0)));
+        assert!(Arc::ptr_eq(&newest, &tree(MAX_DOCUMENTS)));
+        assert!(!Arc::ptr_eq(&original[1], &tree(1)));
+        assert!(!Arc::ptr_eq(&original[2], &tree(2)));
+        assert_eq!(cache.documents.load().len(), MAX_DOCUMENTS);
+        assert!(render_svg(&original[1], None, 1.0, 4, 4, 1, [1.0; 2]).is_some());
+    }
+
+    #[test]
+    fn full_sieve_sweep_clears_visits_and_wraps_to_the_oldest() {
+        let cache = SvgCache::default();
+        let tree = |i: usize| cache.tree(SVG, [i as u8, 0, 0]).unwrap();
+        let original: Vec<_> = (0..MAX_DOCUMENTS).map(tree).collect();
+        for (i, doc) in original.iter().enumerate() {
+            assert!(Arc::ptr_eq(doc, &tree(i)));
+        }
+        let newest = tree(MAX_DOCUMENTS);
+        tree(MAX_DOCUMENTS + 1);
+        // After the full sweep, the second insertion should evict 1 rather
+        // than skip past the rest of the original documents to the new one.
+        assert!(Arc::ptr_eq(&newest, &tree(MAX_DOCUMENTS)));
+        assert!(!Arc::ptr_eq(&original[0], &tree(0)));
+        assert!(!Arc::ptr_eq(&original[1], &tree(1)));
+    }
+
+    #[test]
+    fn concurrent_misses_share_one_tree_per_key() {
+        let cache = SvgCache::default();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|i| {
+                    let cache = &cache;
+                    let start = &start;
+                    scope.spawn(move || {
+                        start.wait();
+                        cache.tree(SVG, [i % 2; 3]).unwrap()
+                    })
+                })
+                .collect();
+            for (i, worker) in workers.into_iter().enumerate() {
+                let tree = worker.join().unwrap();
+                let cached = cache.tree(SVG, [(i % 2) as u8; 3]).unwrap();
+                assert!(Arc::ptr_eq(&tree, &cached));
+            }
+        });
+        assert_eq!(cache.documents.load().len(), 2);
+    }
+
+    #[test]
+    fn failed_parse_survives_intervening_documents() {
+        let cache = SvgCache::default();
+        let invalid = b"invalid";
+        assert!(cache.tree(invalid, [0; 3]).is_none());
+        let failed = Arc::clone(&cache.documents.load()[0]);
+        assert!(cache.tree(SVG, [0; 3]).is_some());
+        assert!(cache.tree(invalid, [0; 3]).is_none());
+        assert!(matches!(failed.tree.get(), Some(None)));
+        assert!(failed.visited.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn current_color_follows_foreground_across_cached_renders() {
