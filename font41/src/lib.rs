@@ -131,10 +131,31 @@ impl GraphemeWidths {
         &self,
         fonts: &FontSystem,
     ) -> bool {
+        self.same_grid_fonts(fonts) && self.fonts.fallback_revision == fonts.fallback_revision
+    }
+
+    fn same_grid_fonts(
+        &self,
+        fonts: &FontSystem,
+    ) -> bool {
         Arc::ptr_eq(&self.fonts.fonts, &fonts.fonts)
             && Arc::ptr_eq(&self.fonts.final_font, &fonts.final_font)
             && self.fonts.font_size == fonts.font_size
             && self.fonts.cell_width == fonts.cell_width
+    }
+
+    /// Follow the renderer's frame boundary without discarding settled widths.
+    pub fn refresh(
+        &mut self,
+        fonts: &FontSystem,
+    ) {
+        // A tab can move to a window that has not installed the same results
+        // yet.
+        if self.same_grid_fonts(fonts) && self.fonts.fallback_revision <= fonts.fallback_revision {
+            self.fonts.fallback_revision = fonts.fallback_revision;
+        } else {
+            *self = fonts.grapheme_widths();
+        }
     }
 
     /// Resolve the shaped advance to the nearest one- or two-cell span.
@@ -148,6 +169,26 @@ impl GraphemeWidths {
     }
 }
 
+struct CachedWidth {
+    columns: usize,
+    fallback: FallbackDependency,
+}
+
+/// A cached text result may need another shaping pass after a fallback miss.
+/// Only compare within one context and raster generation.
+#[derive(Clone, Copy)]
+pub struct FallbackDependency(Option<usize>);
+
+impl FallbackDependency {
+    pub fn is_current(
+        self,
+        fonts: &FontSystem,
+    ) -> bool {
+        self.0
+            .is_none_or(|revision| revision == fonts.fallback_revision)
+    }
+}
+
 /// Font system: manages an ordered list of fonts with fallback and plan
 /// caching. Families are kept in user-declared order; the first entry is the
 /// primary text face, and later entries provide fallback glyphs for cells the
@@ -157,10 +198,13 @@ pub struct FontSystem {
     final_font: Arc<loader::LoadedFont>,
     fonts: Arc<loader::FontSet>,
     pending_fonts: Option<loader::PendingFonts>,
+    fallback_revision: usize,
+    fallback_misses: u64,
+    fallback_waiter: arc_swap::ArcSwapOption<std::thread::Thread>,
     fonts_config: Option<String>,
 
     plan_cache: HashMap<shape::PlanKey, ShapePlan>,
-    width_cache: HashMap<(SmolStr, CellAttrs, u32, u32), usize>,
+    width_cache: HashMap<(SmolStr, CellAttrs, u32, u32), CachedWidth>,
     font_generation: u64,
     /// Current terminal cell width in physical pixels.
     pub cell_width: u32,
@@ -198,24 +242,28 @@ impl FontSystem {
             self.cell_width,
             self.font_size.to_bits(),
         );
-        if let Some(&width) = self.width_cache.get(&key) {
-            return width;
+        if let Some(width) = self.width_cache.get(&key) {
+            if width.fallback.is_current(self) {
+                return width.columns;
+            }
+        } else if self.width_cache.len() == MAX_CACHED_WIDTHS {
+            self.width_cache.clear();
         }
+        let misses = self.fallback_misses;
         let cells = [key.0.clone(), SmolStr::default()];
         let advance: f32 = shape::shape_row(self, &cells, &[style; 2], None, None, false)
             .iter()
             .map(|glyph| glyph.x_advance)
             .sum();
-        let width = if advance >= self.cell_width as f32 * 1.5 {
+        let columns = if advance >= self.cell_width as f32 * 1.5 {
             2
         } else {
             1
         };
-        if self.width_cache.len() == MAX_CACHED_WIDTHS {
-            self.width_cache.clear();
-        }
-        self.width_cache.insert(key, width);
-        width
+        let fallback = self.fallback_since(misses);
+        self.width_cache
+            .insert(key, CachedWidth { columns, fallback });
+        columns
     }
 
     /// Create a font system and start asynchronous system-font loading.
@@ -244,6 +292,9 @@ impl FontSystem {
             final_font: Arc::new(final_font),
             fonts: Arc::new(loader::FontSet::default()),
             pending_fonts: Some(pending_fonts),
+            fallback_revision: 0,
+            fallback_misses: 0,
+            fallback_waiter: Default::default(),
             fonts_config,
             plan_cache: HashMap::new(),
             width_cache: HashMap::new(),
@@ -268,6 +319,9 @@ impl FontSystem {
             final_font: self.final_font.clone(),
             fonts: self.fonts.clone(),
             pending_fonts: self.pending_fonts.clone(),
+            fallback_revision: self.fallback_revision,
+            fallback_misses: 0,
+            fallback_waiter: Default::default(),
             fonts_config: self.fonts_config.clone(),
             plan_cache: HashMap::new(),
             width_cache: HashMap::new(),
@@ -341,27 +395,63 @@ impl FontSystem {
         self.recompute_metrics();
     }
 
+    /// Wake the rendering thread for discovery and subsequent fallback results.
+    /// Each fork registers its own rendering thread.
     pub fn wake_when_fonts_ready(
         &self,
         thread: std::thread::Thread,
     ) {
         if let Some(pending) = &self.pending_fonts {
-            pending.wake_when_ready(thread);
+            pending.wake_when_ready(thread.clone());
         }
+        let waiter = Arc::new(thread);
+        self.fonts.system.watch(&waiter, self.fallback_revision);
+        self.fallback_waiter.store(Some(waiter));
     }
 
-    /// Cache generation for the installed fonts and their raster settings.
-    /// Changes when fonts, scale, or other raster settings change.
+    /// Cache generation for glyph rasters. Publishing additional fallback
+    /// faces preserves every existing font index and raster.
     /// Compare generations only within one instance, including after a fork.
     pub fn font_generation(&self) -> u64 {
         self.font_generation
     }
 
-    /// Pull in newly installed background fonts and recompute the aggregate
-    /// cell metrics at a frame boundary. Returns true whenever fonts changed,
-    /// including replacements with identical metrics. Callers must invalidate
-    /// raster caches on true before starting the next frame.
+    /// Capture before shaping a batch of text, then pass to `fallback_since`.
+    pub fn fallback_misses(&self) -> u64 {
+        self.fallback_misses
+    }
+
+    /// Track provisional output, including emoji temporarily shaped as text.
+    pub fn fallback_since(
+        &self,
+        misses: u64,
+    ) -> FallbackDependency {
+        FallbackDependency((misses != self.fallback_misses).then_some(self.fallback_revision))
+    }
+
+    /// Install discovered fonts and fallback results at a frame boundary.
+    /// A fallback miss can take multiple frames: the worker publishes coverage
+    /// first, then loads matching faces on demand. On true, retry provisional
+    /// text. Only discard rasters when `font_generation()` also changes.
     pub fn sync_loaded_fonts(&mut self) -> bool {
+        let replaced = self.install_pending_fonts();
+        let revision = self.fonts.system.revision();
+        if !replaced && revision == self.fallback_revision {
+            return false;
+        }
+        self.fallback_revision = revision;
+        if replaced {
+            if let Some(waiter) = self.fallback_waiter.load().as_ref() {
+                self.fonts.system.watch(waiter, revision);
+            }
+            self.recompute_metrics();
+            self.plan_cache.clear();
+            self.font_generation = self.font_generation.wrapping_add(1);
+        }
+        true
+    }
+
+    fn install_pending_fonts(&mut self) -> bool {
         let Some(pending) = &self.pending_fonts else {
             return false;
         };
@@ -378,9 +468,6 @@ impl FontSystem {
             return false;
         }
         self.fonts = fonts;
-        self.plan_cache.clear();
-        self.font_generation = self.font_generation.wrapping_add(1);
-        self.recompute_metrics();
         true
     }
 
@@ -390,11 +477,11 @@ impl FontSystem {
         &mut self,
         timeout: std::time::Duration,
     ) {
-        if self.pending_fonts.is_none() {
+        let Some(pending) = &self.pending_fonts else {
             return;
-        }
+        };
         let deadline = std::time::Instant::now() + timeout;
-        self.wake_when_fonts_ready(std::thread::current());
+        pending.wake_when_ready(std::thread::current());
         while !self.sync_loaded_fonts() {
             let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) else {
                 break;

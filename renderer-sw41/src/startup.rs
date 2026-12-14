@@ -203,8 +203,9 @@ impl StartupPresenter {
     }
 
     pub fn sync_loaded_fonts(&mut self) -> bool {
+        let generation = self.font_system.font_generation();
         let changed = self.font_system.sync_loaded_fonts();
-        if changed {
+        if generation != self.font_system.font_generation() {
             self.glyph_cache.clear();
         }
         changed

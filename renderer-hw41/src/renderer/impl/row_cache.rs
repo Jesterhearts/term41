@@ -173,6 +173,7 @@ pub(super) fn render_terminal_rows(
             .get(row as usize)
             .and_then(Option::as_ref)
             && cached.key == cache_key
+            && cached.fallback.is_current(font_system)
         {
             continue;
         }
@@ -186,6 +187,7 @@ pub(super) fn render_terminal_rows(
             renderer.surface_config.height,
         );
         let mut row_geometry = RowGeometry::default();
+        let misses = font_system.fallback_misses();
         let cell_background_rect = append_row_geometry(
             renderer,
             font_system,
@@ -206,7 +208,10 @@ pub(super) fn render_terminal_rows(
                 .resize_with(row as usize + 1, || None);
         }
         renderer.row_geometry_cache[row as usize] =
-            (!row_geometry.incomplete_glyphs).then_some(CachedRowKey { key: cache_key });
+            (!row_geometry.incomplete_glyphs).then_some(CachedRowKey {
+                key: cache_key,
+                fallback: font_system.fallback_since(misses),
+            });
     }
     renderer.text_blink_deadline =
         next_text_blink_deadline(frame_time, elapsed, visible_blink_attrs);
@@ -276,6 +281,7 @@ fn row_render_key(
 /// A cache hit holds no atlas references and does not need frame pins.
 pub(super) struct CachedRowKey {
     key: RowRenderKey,
+    fallback: font41::FallbackDependency,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -572,18 +572,26 @@ fn shape_with_system_fonts(
         if !unresolved(state.has_glyph) {
             continue;
         }
+        if font_system.fallback_revision == 0 {
+            font_system.fallback_misses = font_system.fallback_misses.wrapping_add(1);
+            inputs.fonts.system.request_scan();
+            return;
+        }
         let mut segment = Buffer::new();
         segment.push_str(&inputs.row_text[run.clone()]);
         segment.guess_segment_properties();
+        let mut pending = Vec::new();
         for (index, face) in inputs.fonts.system.faces.iter().enumerate() {
-            let Some(coverage) = face.coverage(&inputs.fonts.system) else {
+            let Some(coverage) = face.coverage() else {
                 continue;
             };
             if color_only && !coverage.is_color {
                 continue;
             }
             let can_supply = |col: usize| {
-                eligible(col) && cluster_covered(&coverage.codepoints, &inputs.cells[col])
+                eligible(col)
+                    && !pending.get(col).copied().unwrap_or(false)
+                    && cluster_covered(&coverage.codepoints, &inputs.cells[col])
             };
             if !cols
                 .clone()
@@ -591,10 +599,29 @@ fn shape_with_system_fonts(
             {
                 continue;
             }
-            let Some(loaded) = face.font.load() else {
+            if !face.published_at(font_system.fallback_revision) {
+                // Reserve only the cells this face could supply. Other cells
+                // in the run can still use or request later faces this frame.
+                font_system.fallback_misses = font_system.fallback_misses.wrapping_add(1);
+                inputs.fonts.system.request_face(index);
+                pending.resize(inputs.cells.len(), false);
+                for col in cols.clone() {
+                    if !state.has_glyph[col] && eligible(col) {
+                        pending[col] |= cluster_covered(&coverage.codepoints, &inputs.cells[col]);
+                    }
+                }
+                if cols
+                    .clone()
+                    .all(|col| pending[col] || state.has_glyph[col] || !eligible(col))
+                {
+                    break;
+                }
+                continue;
+            }
+            let Some(loaded) = face.loaded() else {
                 continue;
             };
-            let Ok(font_ref) = loaded_font_ref(&loaded) else {
+            let Ok(font_ref) = loaded_font_ref(loaded) else {
                 continue;
             };
             let shaper = ShaperFont::new(&loaded.shaping_font);
@@ -631,7 +658,7 @@ fn shape_with_system_fonts(
                         cells: inputs.cells,
                         col_map: &col_map[span],
                         font_idx,
-                        loaded: &loaded,
+                        loaded,
                         font_ref: &font_ref,
                         output: &buffer,
                         preferred: inputs.preferred,

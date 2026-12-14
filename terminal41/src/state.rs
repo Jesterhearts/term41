@@ -506,11 +506,9 @@ impl Terminal {
         &mut self,
         fonts: &font41::FontSystem,
     ) {
-        if self
-            .grapheme_widths
-            .as_ref()
-            .is_none_or(|widths| !widths.matches(fonts))
-        {
+        if let Some(widths) = &mut self.grapheme_widths {
+            widths.refresh(fonts);
+        } else {
             self.grapheme_widths = Some(fonts.grapheme_widths());
         }
     }

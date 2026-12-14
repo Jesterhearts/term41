@@ -921,8 +921,17 @@ impl RenderHost {
     }
 
     fn sync_loaded_font_metrics(&mut self) {
+        let generation = self.font_system.font_generation();
         let old_pitch = (self.font_system.cell_width, self.font_system.cell_height);
         if !self.font_system.sync_loaded_fonts() {
+            return;
+        }
+        if generation == self.font_system.font_generation() {
+            // Fallback only changes text choices. The software presenter
+            // installs the shared results on its next redraw.
+            for tab in &self.tabs {
+                tab.terminal.lock().set_grapheme_fonts(&self.font_system);
+            }
             return;
         }
         let cell_width = self.font_system.cell_width;

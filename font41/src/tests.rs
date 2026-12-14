@@ -447,6 +447,139 @@ fn fixture_system(
     fonts
 }
 
+impl FontSystem {
+    pub(crate) fn shape_settled(
+        &mut self,
+        cells: &[SmolStr],
+        attrs: &[CellAttrs],
+    ) -> Vec<ShapedGlyph> {
+        loop {
+            let glyphs = self.shape_row(cells, attrs);
+            self.fonts.system.flush();
+            if !self.sync_loaded_fonts() {
+                return glyphs;
+            }
+        }
+    }
+}
+
+#[test]
+fn fallback_publication_waits_for_each_context_to_sync() {
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fixture_face("Installed", 0x0915, false));
+    let mut fonts = fixture_system(db, None);
+    let mut fork = fonts.fork();
+    let shape = |fonts: &mut FontSystem| {
+        fonts.shape_row(&[SmolStr::new("क")], &[CellAttrs::empty()])[0].font_index
+    };
+    let generation = fonts.font_generation();
+    let before_text = fonts.fallback_misses();
+    fonts.shape_row(&[SmolStr::new("A")], &[CellAttrs::empty()]);
+    let settled = fonts.fallback_since(before_text);
+    let before_scan = fonts.fallback_misses();
+    assert_eq!(shape(&mut fonts), rasterize::MISSING_FONT_INDEX);
+    let scanning = fonts.fallback_since(before_scan);
+    assert!(scanning.is_current(&fonts));
+    fonts.fonts.system.flush();
+    assert!(!fonts.fonts.system.faces[0].is_loaded());
+    assert!(fonts.sync_loaded_fonts());
+    assert!(!scanning.is_current(&fonts));
+    assert!(settled.is_current(&fonts));
+    assert_eq!(fonts.font_generation(), generation);
+    let before_load = fonts.fallback_misses();
+    assert_eq!(shape(&mut fonts), rasterize::MISSING_FONT_INDEX);
+    let loading = fonts.fallback_since(before_load);
+    fonts.fonts.system.flush();
+    assert!(fonts.fonts.system.faces[0].is_loaded());
+    assert_eq!(shape(&mut fonts), rasterize::MISSING_FONT_INDEX);
+    assert!(loading.is_current(&fonts));
+    let plans = fonts.plan_cache.len();
+    assert!(plans > 0);
+    assert!(fonts.sync_loaded_fonts());
+    assert_eq!(fonts.plan_cache.len(), plans);
+    assert_eq!(fonts.font_generation(), generation);
+    assert!(settled.is_current(&fonts));
+    assert!(!loading.is_current(&fonts));
+    assert_eq!(shape(&mut fonts), 1);
+    assert_eq!(fork.font_generation(), generation);
+    assert_eq!(shape(&mut fork), rasterize::MISSING_FONT_INDEX);
+    assert!(fork.sync_loaded_fonts());
+    assert_eq!(shape(&mut fork), 1);
+    fonts.fonts.system.flush();
+    assert!(!fonts.sync_loaded_fonts());
+    assert!(!fork.sync_loaded_fonts());
+}
+
+#[test]
+fn renderer_wakes_for_fallback_work_requested_by_a_fork() {
+    use std::time::Duration;
+    use std::time::Instant;
+
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fixture_face("Installed", 0x0915, false));
+    let mut renderer = fixture_system(db, None);
+    renderer.wake_when_fonts_ready(std::thread::current());
+    let mut fork = renderer.fork();
+    let cells = [SmolStr::new("क")];
+    let attrs = [CellAttrs::empty()];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    for _ in 0..2 {
+        fork.shape_row(&cells, &attrs);
+        while !renderer.sync_loaded_fonts() {
+            std::thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+            assert!(Instant::now() < deadline, "renderer did not wake");
+        }
+        assert!(fork.sync_loaded_fonts());
+    }
+    assert_eq!(renderer.shape_row(&cells, &attrs)[0].font_index, 1);
+}
+
+#[test]
+fn fallback_requests_distinct_faces_together_without_skipping_priority() {
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fixture_face("First", 0x0915, false));
+    db.push_face_info(fixture_face("Duplicate", 0x0915, false));
+    db.push_face_info(fixture_face("Other", 0x0917, false));
+    let mut fonts = fixture_system(db, None);
+    let cells = ["क", "ग"].map(SmolStr::new);
+    let attrs = [CellAttrs::empty(); 2];
+    fonts.shape_row(&cells, &attrs);
+    fonts.fonts.system.flush();
+    assert!(fonts.sync_loaded_fonts());
+    fonts.shape_row(&cells, &attrs);
+    fonts.fonts.system.flush();
+    assert!(fonts.sync_loaded_fonts());
+    let glyphs = fonts.shape_row(&cells, &attrs);
+    assert_eq!(
+        glyphs.iter().map(|g| g.font_index).collect::<Vec<_>>(),
+        [1, 3]
+    );
+    assert!(!fonts.fonts.system.faces[1].is_loaded());
+}
+
+#[test]
+fn disappeared_fallback_advances_to_the_next_covering_face() {
+    let mut db = fontdb::Database::new();
+    let mut first = fixture_face("Removed", 0x0915, false);
+    let fontdb::Source::Binary(bytes) = first.source else {
+        unreachable!();
+    };
+    let path = std::env::temp_dir().join(format!("term41-removed-{}.ttc", std::process::id()));
+    std::fs::write(&path, bytes.as_ref().as_ref()).unwrap();
+    first.source = fontdb::Source::File(path.clone());
+    db.push_face_info(first);
+    db.push_face_info(fixture_face("Available", 0x0915, false));
+    let mut fonts = fixture_system(db, None);
+    let cells = [SmolStr::new("क")];
+    let attrs = [CellAttrs::empty()];
+    fonts.shape_row(&cells, &attrs);
+    fonts.fonts.system.flush();
+    std::fs::remove_file(path).unwrap();
+    assert!(fonts.sync_loaded_fonts());
+    assert_eq!(fonts.shape_settled(&cells, &attrs)[0].font_index, 2);
+    assert!(!fonts.fonts.system.faces[0].is_loaded());
+}
+
 #[test]
 fn installed_unicode_fallback_loads_only_covering_faces_and_keeps_grid_metrics() {
     let mut db = fontdb::Database::new();
@@ -468,7 +601,7 @@ fn installed_unicode_fallback_loads_only_covering_faces_and_keeps_grid_metrics()
     assert_eq!(loaded(&fonts), [false, false, false]);
     let cells = ["A", "█", "क", "\u{0378}"].map(SmolStr::new);
     let attrs = [CellAttrs::empty(); 4];
-    let glyphs = fonts.shape_row(&cells, &attrs);
+    let glyphs = fonts.shape_settled(&cells, &attrs);
     let at = |col| glyphs.iter().find(|glyph| glyph.col == col).unwrap();
     assert_eq!(at(0).font_index, 0);
     assert_eq!(at(1).font_index, legacy::FONT_INDEX);
@@ -521,7 +654,7 @@ fn installed_fallback_uses_the_available_cell_span() {
     db.push_face_info(fixture_face("Narrow", 0x4e01, false));
     let mut fonts = fixture_system(db, None);
     let cells = [SmolStr::new("丁"), SmolStr::default()];
-    let narrow = fonts.shape_row(&cells[..1], &[CellAttrs::empty()]);
+    let narrow = fonts.shape_settled(&cells[..1], &[CellAttrs::empty()]);
     assert_eq!((narrow[0].font_index, narrow[0].cells_wide), (2, 1));
     assert_eq!(narrow[0].x_scale, 1.0);
     let wide = fonts.shape_row(&cells, &[CellAttrs::empty(); 2]);
@@ -539,7 +672,7 @@ fn oversized_system_outline_rasterizes_within_allocated_cell() {
         SmolStr::new("\u{0378}"),
     ];
     let attrs = [CellAttrs::empty(); 3];
-    let glyphs = fonts.shape_row(&cells, &attrs);
+    let glyphs = fonts.shape_settled(&cells, &attrs);
     let at = |col| glyphs.iter().find(|glyph| glyph.col == col).unwrap();
     let fitted = at(0);
     assert_eq!(
@@ -634,7 +767,7 @@ fn fitted_system_cluster_keeps_script_glyph_order_and_relative_positions() {
     let mut fonts = fixture_system(db, None);
     let text = SmolStr::new("कि");
     let attrs = [CellAttrs::empty(); 2];
-    let fitted = fonts.shape_row(std::slice::from_ref(&text), &attrs[..1]);
+    let fitted = fonts.shape_settled(std::slice::from_ref(&text), &attrs[..1]);
     let natural = fonts.shape_row(&[text, SmolStr::default()], &attrs);
     let ids = |glyphs: &[ShapedGlyph]| glyphs.iter().map(|g| g.glyph_id).collect::<Vec<_>>();
     assert_eq!(ids(&natural), [1, 2]);
@@ -683,6 +816,27 @@ fn ambiguous_width_cache_tracks_style_metrics_and_context() {
 }
 
 #[test]
+fn width_resolver_expires_when_fallback_changes_without_new_metrics() {
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fixture_face("Wide", 0xe03e, true));
+    let mut fonts = fixture_system(db, None);
+    let mut widths = fonts.grapheme_widths();
+    let text = "\u{e03e}";
+    let style = CellAttrs::empty();
+    let earlier = fonts.fork();
+    assert_eq!(widths.columns(text, style), 1);
+    assert!(widths.matches(&fonts));
+
+    fonts.shape_settled(&[SmolStr::new(text), SmolStr::default()], &[style; 2]);
+    assert!(!widths.matches(&fonts));
+    widths.refresh(&fonts);
+    assert!(widths.matches(&fonts));
+    assert_eq!(widths.columns(text, style), 2);
+    widths.refresh(&earlier);
+    assert_eq!(widths.columns(text, style), 1);
+}
+
+#[test]
 fn ambiguous_grapheme_width_measures_the_two_cell_fallback() {
     let mut db = fontdb::Database::new();
     db.push_face_info(fixture_face("Wide", 0xe03e, true));
@@ -691,7 +845,7 @@ fn ambiguous_grapheme_width_measures_the_two_cell_fallback() {
     let cells = [SmolStr::new("\u{e03e}"), SmolStr::default()];
     let attrs = [CellAttrs::empty(); 2];
 
-    let narrow = fonts.shape_row(&cells[..1], &attrs[..1]);
+    let narrow = fonts.shape_settled(&cells[..1], &attrs[..1]);
     assert_eq!((narrow[0].font_index, narrow[0].cells_wide), (2, 1));
     let wide = fonts.shape_row(&cells, &attrs);
     assert_eq!((wide[0].font_index, wide[0].cells_wide), (1, 2));
@@ -718,7 +872,7 @@ fn installed_color_emoji_takes_precedence_only_for_emoji_presentation() {
     db.push_face_info(color_fixture_face("Installed Color", 0x2600));
     let mut fonts = fixture_system(db, None);
     for (text, expected) in [("☀\u{fe0e}", 0), ("☀\u{fe0f}", 1)] {
-        let glyphs = fonts.shape_row(&[SmolStr::new(text)], &[CellAttrs::empty()]);
+        let glyphs = fonts.shape_settled(&[SmolStr::new(text)], &[CellAttrs::empty()]);
         assert_eq!(glyphs[0].font_index, expected);
         let glyph = &glyphs[0];
         let raster = fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, 1);
@@ -738,7 +892,7 @@ fn configured_monochrome_defers_to_installed_color_for_emoji_presentation() {
         db.push_face_info(color_fixture_face("Unrelated Color", 0x2615));
         let shape = |fonts: &mut FontSystem, cluster| {
             let cells = [SmolStr::new(cluster), SmolStr::default()];
-            let glyphs = fonts.shape_row(&cells, &[CellAttrs::empty(); 2]);
+            let glyphs = fonts.shape_settled(&cells, &[CellAttrs::empty(); 2]);
             let glyph = &glyphs[0];
             assert_eq!((glyph.col, glyph.cells_wide), (0, 2));
             let raster = fonts.rasterize_glyph(glyph.font_index, glyph.glyph_id, 2);

@@ -6,10 +6,15 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::Weak;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use arc_swap::ArcSwap;
 use harfrust::Font;
 use log::info;
 use log::warn;
@@ -164,14 +169,26 @@ impl FontSet {
 
 #[derive(Default)]
 pub(crate) struct SystemFonts {
-    database: Option<Arc<fontdb::Database>>,
-    pub(crate) faces: Vec<SystemFace>,
+    pub(crate) faces: Arc<[SystemFace]>,
+    requests: Option<mpsc::Sender<FallbackRequest>>,
+    scan_requested: AtomicBool,
+    revision: Arc<AtomicUsize>,
+}
+
+enum FallbackRequest {
+    Watch(Weak<thread::Thread>, usize),
+    Scan,
+    Load(usize),
+    #[cfg(test)]
+    Flush(mpsc::Sender<()>),
 }
 
 pub(crate) struct SystemFace {
     id: fontdb::ID,
-    pub(crate) font: Arc<LazyFontFace>,
+    font: Arc<LazyFontFace>,
     coverage: OnceLock<Option<SystemCoverage>>,
+    requested: AtomicBool,
+    published: OnceLock<usize>,
 }
 
 pub(crate) struct SystemCoverage {
@@ -179,35 +196,168 @@ pub(crate) struct SystemCoverage {
     pub(crate) codepoints: IntSet<u32>,
 }
 
+impl SystemFonts {
+    fn new(
+        database: Arc<fontdb::Database>,
+        faces: Arc<[SystemFace]>,
+    ) -> Self {
+        if faces.is_empty() {
+            return Self::default();
+        }
+        let (tx, rx) = mpsc::channel();
+        let system = Self {
+            faces: faces.clone(),
+            requests: Some(tx),
+            ..Self::default()
+        };
+        let revision = system.revision.clone();
+        if let Err(err) = thread::Builder::new()
+            .name("font-fallback".into())
+            .spawn(move || run_fallback_worker(database, faces, revision, rx))
+        {
+            warn!("system fallback disabled for this font set: failed to start worker: {err}");
+            return Self::default();
+        }
+        system
+    }
+
+    pub(crate) fn revision(&self) -> usize {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn watch(
+        &self,
+        thread: &Arc<thread::Thread>,
+        revision: usize,
+    ) {
+        if let Some(tx) = &self.requests {
+            let _ = tx.send(FallbackRequest::Watch(Arc::downgrade(thread), revision));
+        }
+    }
+
+    pub(crate) fn request_scan(&self) {
+        self.request_once(&self.scan_requested, FallbackRequest::Scan);
+    }
+
+    pub(crate) fn request_face(
+        &self,
+        index: usize,
+    ) {
+        self.request_once(&self.faces[index].requested, FallbackRequest::Load(index));
+    }
+
+    // The queue holds at most one scan and one load per face across all
+    // windows.
+    fn request_once(
+        &self,
+        requested: &AtomicBool,
+        request: FallbackRequest,
+    ) {
+        if let Some(tx) = &self.requests
+            && !requested.swap(true, Ordering::Relaxed)
+            && tx.send(request).is_err()
+        {
+            warn!("font fallback worker stopped");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn flush(&self) {
+        if let Some(tx) = &self.requests {
+            let (done, rx) = mpsc::channel();
+            tx.send(FallbackRequest::Flush(done)).unwrap();
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+    }
+}
+
+fn run_fallback_worker(
+    database: Arc<fontdb::Database>,
+    faces: Arc<[SystemFace]>,
+    revision: Arc<AtomicUsize>,
+    requests: mpsc::Receiver<FallbackRequest>,
+) {
+    let mut watchers = Vec::new();
+    let mut current = 0;
+    for request in requests {
+        match request {
+            FallbackRequest::Watch(thread, seen) => {
+                if let Some(waiter) = thread.upgrade() {
+                    // Publication may have raced with registration.
+                    if seen != current {
+                        waiter.unpark();
+                    }
+                    watchers.retain(|w: &Weak<thread::Thread>| w.strong_count() != 0);
+                    watchers.push(thread);
+                }
+                continue;
+            }
+            FallbackRequest::Scan => {
+                for face in faces.iter() {
+                    if Arc::strong_count(&faces) == 1 {
+                        return;
+                    }
+                    let _ = face.coverage.set(read_coverage(&database, face.id));
+                }
+            }
+            FallbackRequest::Load(index) => {
+                let face = &faces[index];
+                face.font.load();
+                // Publish failures too so the next pass can try later faces.
+                let _ = face.published.set(current + 1);
+            }
+            #[cfg(test)]
+            FallbackRequest::Flush(done) => {
+                let _ = done.send(());
+                continue;
+            }
+        }
+        // One writer, one coverage scan, and at most one result per face.
+        current += 1;
+        revision.store(current, Ordering::Release);
+        for thread in watchers.iter().filter_map(Weak::upgrade) {
+            thread.unpark();
+        }
+    }
+}
+
+fn read_coverage(
+    database: &fontdb::Database,
+    id: fontdb::ID,
+) -> Option<SystemCoverage> {
+    database.with_face_data(id, |data, index| {
+        let font = FontRef::from_index(data, index).ok()?;
+        let is_color = color_tables(&font).any();
+        if !(is_color || font.glyf().is_ok() && font.loca(None).is_ok()) {
+            return None;
+        }
+        let (_, _, cmap) = font.cmap().ok()?.best_subtable()?;
+        let limits = CmapIterLimits::default_for_font(&font);
+        let codepoints = cmap
+            .iter_with_limits(limits)
+            .filter_map(|(cp, glyph)| (glyph.to_u32() != 0).then_some(cp))
+            .collect::<IntSet<_>>();
+        (!codepoints.is_empty()).then_some(SystemCoverage {
+            is_color,
+            codepoints,
+        })
+    })?
+}
+
 impl SystemFace {
-    pub(crate) fn coverage<'a>(
-        &'a self,
-        system: &SystemFonts,
-    ) -> Option<&'a SystemCoverage> {
-        self.coverage
-            .get_or_init(|| {
-                system
-                    .database
-                    .as_ref()?
-                    .with_face_data(self.id, |data, index| {
-                        let font = FontRef::from_index(data, index).ok()?;
-                        let is_color = color_tables(&font).any();
-                        if !(is_color || font.glyf().is_ok() && font.loca(None).is_ok()) {
-                            return None;
-                        }
-                        let (_, _, cmap) = font.cmap().ok()?.best_subtable()?;
-                        let limits = CmapIterLimits::default_for_font(&font);
-                        let codepoints = cmap
-                            .iter_with_limits(limits)
-                            .filter_map(|(cp, glyph)| (glyph.to_u32() != 0).then_some(cp))
-                            .collect::<IntSet<_>>();
-                        (!codepoints.is_empty()).then_some(SystemCoverage {
-                            is_color,
-                            codepoints,
-                        })
-                    })?
-            })
-            .as_ref()
+    pub(crate) fn coverage(&self) -> Option<&SystemCoverage> {
+        self.coverage.get()?.as_ref()
+    }
+
+    pub(crate) fn published_at(
+        &self,
+        revision: usize,
+    ) -> bool {
+        self.published.get().is_some_and(|&at| at <= revision)
+    }
+
+    pub(crate) fn loaded(&self) -> Option<&LoadedFont> {
+        self.font.loaded.get()?.as_deref()
     }
 
     #[cfg(test)]
@@ -220,7 +370,7 @@ impl SystemFace {
 pub(crate) struct FontLoad {
     pub(crate) fonts: OnceLock<Arc<FontSet>>,
     pub(crate) cached_fonts: OnceLock<Arc<FontSet>>,
-    waiters: Mutex<Vec<thread::Thread>>,
+    waiters: ArcSwap<Vec<thread::Thread>>,
 }
 
 impl FontLoad {
@@ -228,16 +378,17 @@ impl FontLoad {
         &self,
         thread: thread::Thread,
     ) {
-        let mut waiters = self.waiters.lock().expect("font loader waiters");
-        if self.fonts.get().is_some() {
+        self.waiters.rcu(|current| {
+            let mut waiters = current.as_ref().clone();
+            if !waiters.iter().any(|waiter| waiter.id() == thread.id()) {
+                waiters.push(thread.clone());
+            }
+            waiters
+        });
+        // Register before checking so a concurrent publication cannot be
+        // missed.
+        if self.fonts.get().is_some() || self.cached_fonts.get().is_some() {
             thread.unpark();
-            return;
-        }
-        if self.cached_fonts.get().is_some() {
-            thread.unpark();
-        }
-        if !waiters.iter().any(|waiter| waiter.id() == thread.id()) {
-            waiters.push(thread);
         }
     }
 
@@ -245,9 +396,8 @@ impl FontLoad {
         &self,
         fonts: Arc<FontSet>,
     ) {
-        let waiters = self.waiters.lock().expect("font loader waiters");
         let _ = self.cached_fonts.set(fonts);
-        for waiter in waiters.iter() {
+        for waiter in self.waiters.load().iter() {
             waiter.unpark();
         }
     }
@@ -256,9 +406,8 @@ impl FontLoad {
         &self,
         fonts: Arc<FontSet>,
     ) {
-        let mut waiters = self.waiters.lock().expect("font loader waiters");
         let _ = self.fonts.set(fonts);
-        for waiter in waiters.drain(..) {
+        for waiter in self.waiters.swap(Arc::default()).iter() {
             waiter.unpark();
         }
     }
@@ -425,16 +574,15 @@ pub(crate) fn load_fonts_from_database(
                 id,
                 font,
                 coverage: OnceLock::new(),
+                requested: AtomicBool::new(false),
+                published: OnceLock::new(),
             })
         })
         .collect();
     FontSet {
         faces: fonts,
         families: family_variants,
-        system: SystemFonts {
-            database: Some(db),
-            faces: system_faces,
-        },
+        system: SystemFonts::new(db, system_faces),
     }
 }
 
@@ -531,7 +679,13 @@ pub(crate) fn load_font_candidate<'a>(
     if font_idx == fonts.final_font_index() {
         return Some(LoadedFontCandidate::Final(final_font));
     }
-    fonts.face(font_idx)?.load().map(LoadedFontCandidate::Lazy)
+    let face = fonts.face(font_idx)?;
+    let loaded = if font_idx < fonts.final_font_index() {
+        face.load()?
+    } else {
+        face.loaded.get()?.clone()?
+    };
+    Some(LoadedFontCandidate::Lazy(loaded))
 }
 
 pub(crate) fn load_font(
@@ -575,18 +729,25 @@ fn shared_font_data_from_source(source: &fontdb::Source) -> Option<SharedFontDat
     };
     // A replacement can have the same path and size. Compare owned bytes
     // across scans so updates cannot change a live shaping snapshot.
-    static FILES: LazyLock<Mutex<HashMap<PathBuf, Weak<Vec<u8>>>>> = LazyLock::new(Mutex::default);
-    let bytes = std::fs::read(path).ok()?;
-    let mut files = FILES.lock().expect("font file snapshots");
-    if let Some(previous) = files.get(path).and_then(Weak::upgrade)
-        && *previous == bytes
-    {
-        return Some(previous);
+    static FILES: LazyLock<ArcSwap<HashMap<PathBuf, Weak<Vec<u8>>>>> =
+        LazyLock::new(ArcSwap::default);
+    let data = Arc::new(std::fs::read(path).ok()?);
+    loop {
+        let files = FILES.load();
+        if let Some(previous) = files.get(path).and_then(Weak::upgrade)
+            && *previous == *data
+        {
+            return Some(previous);
+        }
+        let mut updated = files.as_ref().clone();
+        updated.retain(|_, data| data.strong_count() != 0);
+        updated.insert(path.clone(), Arc::downgrade(&data));
+        // If another worker published first, check its bytes before retrying.
+        let previous = FILES.compare_and_swap(&files, Arc::new(updated));
+        if Arc::ptr_eq(&previous, &files) {
+            return Some(data);
+        }
     }
-    files.retain(|_, data| data.strong_count() != 0);
-    let data = Arc::new(bytes);
-    files.insert(path.clone(), Arc::downgrade(&data));
-    Some(data)
 }
 
 pub(crate) fn lazy_font_face(
@@ -638,7 +799,7 @@ mod tests {
         };
         let indices = |fonts: &mut FontSystem| {
             ["क", "ग"].map(|text| {
-                fonts.shape_row(&[SmolStr::new(text)], &[CellAttrs::empty()])[0].font_index
+                fonts.shape_settled(&[SmolStr::new(text)], &[CellAttrs::empty()])[0].font_index
             })
         };
         let (mut old, pending) = launch();
