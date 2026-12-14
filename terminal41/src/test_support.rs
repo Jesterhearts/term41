@@ -45,6 +45,7 @@ pub fn empty_snapshot(
         drcs_glyphs: Default::default(),
         drcs_generation: 0,
         dec_color: dec_color_state_from_palette(&palette),
+        runtime_colors: Default::default(),
         palette,
         search_active: false,
         search: None,

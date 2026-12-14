@@ -139,6 +139,7 @@ pub struct Terminal {
     /// Per-session OSC indexed and dynamic-color overrides.
     #[doc(hidden)]
     pub(crate) runtime_colors: RuntimeColorOverrides,
+    pub(crate) color_stack: crate::dynamic_color::ColorStack,
 
     /// State machine for the VT52 `ESC Y Pr Pc` direct cursor address. After
     /// `ESC Y` is dispatched, the next 1-2 byte actions carry the row and
@@ -288,6 +289,7 @@ impl Terminal {
             base_palette,
             dec_color,
             runtime_colors: RuntimeColorOverrides::default(),
+            color_stack: Default::default(),
             vt52_cursor_addr: Vt52CursorAddr::Idle,
             default_status_display,
             emoji_compatibility_mode: EmojiCompatibilityMode::Auto,

@@ -1,5 +1,6 @@
 use config41::ColorPalette;
 use palette::Srgb;
+use palette::Srgba;
 
 use crate::DecColorState;
 use crate::Screen;
@@ -9,19 +10,114 @@ use crate::dec::color::rebase_default_entries;
 use crate::dec::color::rebase_indexed_entry;
 use crate::screen::palette_sync::apply_palette_to_screens;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeColorOverrides {
-    indexed: [Option<Srgb<u8>>; 256],
-    foreground: Option<Srgb<u8>>,
-    background: Option<Srgb<u8>>,
-    cursor: CursorOverride,
+    pub(crate) indexed: [Option<Srgba<u8>>; 256],
+    pub(crate) foreground: Option<Srgba<u8>>,
+    pub(crate) background: Option<Srgba<u8>>,
+    pub(crate) cursor: SpecialColor,
+    pub(crate) cursor_text: SpecialColor,
+    pub(crate) selection_fg: SpecialColor,
+    pub(crate) selection_bg: SpecialColor,
+    pub(crate) visual_bell: SpecialColor,
+    pub(crate) transparent: [Option<BackgroundColor>; 7],
 }
 
-#[derive(Debug, Clone, Copy)]
-enum CursorOverride {
+/// A match without an explicit opacity follows the window, even after reload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundColor {
+    Window(Srgb<u8>),
+    Explicit(Srgba<u8>),
+}
+
+impl BackgroundColor {
+    pub fn rgb(self) -> Srgb<u8> {
+        match self {
+            Self::Window(rgb) => rgb,
+            Self::Explicit(rgba) => rgba.color,
+        }
+    }
+
+    pub fn resolve(
+        self,
+        window: u8,
+    ) -> Srgba<u8> {
+        match self {
+            Self::Window(color) => Srgba::new(color.red, color.green, color.blue, window),
+            Self::Explicit(color) => color,
+        }
+    }
+}
+
+impl RuntimeColorOverrides {
+    pub fn transparent_match(
+        &self,
+        rgb: Srgb<u8>,
+    ) -> Option<BackgroundColor> {
+        self.transparent
+            .iter()
+            .flatten()
+            .copied()
+            .find(|entry| entry.rgb() == rgb)
+    }
+
+    pub fn indexed(
+        &self,
+        index: u8,
+    ) -> Option<Srgba<u8>> {
+        self.indexed[usize::from(index)]
+    }
+
+    /// DEC reserves two table slots for the default colors. SGR indexed
+    /// colors with the same numbers still use their own palette entries.
+    pub fn dec(
+        &self,
+        index: u8,
+    ) -> Option<Srgba<u8>> {
+        match index {
+            crate::dec::color::DEFAULT_TEXT_FG_INDEX => self.foreground,
+            crate::dec::color::DEFAULT_TEXT_BG_INDEX => self.background,
+            _ => self.indexed(index),
+        }
+    }
+
+    pub fn cursor(&self) -> Option<Srgba<u8>> {
+        self.cursor.color()
+    }
+
+    pub fn cursor_text(&self) -> Option<Srgba<u8>> {
+        self.cursor_text.color()
+    }
+
+    pub fn selection_fg(&self) -> Option<Srgba<u8>> {
+        self.selection_fg.color()
+    }
+
+    pub fn selection_bg(&self) -> Option<Srgba<u8>> {
+        self.selection_bg.color()
+    }
+
+    pub fn visual_bell(&self) -> Option<Srgba<u8>> {
+        self.visual_bell.color()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpecialColor {
     Inherit,
-    Color(Srgb<u8>),
+    Dynamic,
+    Color(Srgba<u8>),
+    // OSC 112 falls back to the configured foreground, unlike OSC 21.
     Configured,
+}
+
+impl SpecialColor {
+    fn color(self) -> Option<Srgba<u8>> {
+        match self {
+            Self::Color(color) => Some(color),
+            _ => None,
+        }
+    }
 }
 
 impl Default for RuntimeColorOverrides {
@@ -30,7 +126,12 @@ impl Default for RuntimeColorOverrides {
             indexed: [None; 256],
             foreground: None,
             background: None,
-            cursor: CursorOverride::Inherit,
+            cursor: SpecialColor::Inherit,
+            cursor_text: SpecialColor::Inherit,
+            selection_fg: SpecialColor::Inherit,
+            selection_bg: SpecialColor::Inherit,
+            visual_bell: SpecialColor::Inherit,
+            transparent: [None; 7],
         }
     }
 }
@@ -66,24 +167,52 @@ pub(crate) fn apply_mutations(
     overrides: &mut RuntimeColorOverrides,
     mutations: impl IntoIterator<Item = ColorMutation>,
 ) {
-    let old_runtime_palette = runtime_palette(base_palette, overrides);
-    let mut changed_indices = [false; 256];
-    let mut changed = false;
+    let mut next = overrides.clone();
     for mutation in mutations {
-        match mutation {
-            ColorMutation::SetIndexed { index, .. } | ColorMutation::ResetIndexed(index) => {
-                changed_indices[index as usize] = true;
-            }
-            ColorMutation::ResetAllIndexed => changed_indices.fill(true),
-            ColorMutation::SetDynamic { .. } | ColorMutation::ResetDynamic(_) => {}
-        }
-        mutate(overrides, mutation);
-        changed = true;
+        mutate(&mut next, mutation);
     }
-    if !changed {
+    commit(
+        active,
+        stash,
+        palette,
+        base_palette,
+        dec_color,
+        overrides,
+        next,
+    );
+}
+
+pub(crate) fn commit(
+    active: &mut Screen,
+    stash: &mut Screen,
+    palette: &mut ColorPalette,
+    base_palette: &ColorPalette,
+    dec_color: &mut DecColorState,
+    overrides: &mut RuntimeColorOverrides,
+    next: RuntimeColorOverrides,
+) {
+    if *overrides == next {
         return;
     }
-    let new_runtime_palette = runtime_palette(base_palette, overrides);
+    let updated = rebase_palette(base_palette, dec_color, overrides, &next);
+    *overrides = next;
+    if *palette != updated {
+        *palette = updated;
+        apply_palette_to_screens(active, stash, palette, dec_color);
+    }
+}
+
+/// Query batches can preview the same DEC resolution on a copy of the table.
+pub(crate) fn rebase_palette(
+    base_palette: &ColorPalette,
+    dec_color: &mut DecColorState,
+    overrides: &RuntimeColorOverrides,
+    next: &RuntimeColorOverrides,
+) -> ColorPalette {
+    let old_runtime_palette = runtime_palette(base_palette, overrides);
+    let changed_indices: [bool; 256] =
+        std::array::from_fn(|i| overrides.indexed[i] != next.indexed[i]);
+    let new_runtime_palette = runtime_palette(base_palette, next);
     if changed_indices.iter().all(|changed| *changed) {
         rebase_all_indexed_entries(dec_color, &old_runtime_palette, &new_runtime_palette);
     } else {
@@ -100,8 +229,7 @@ pub(crate) fn apply_mutations(
     }
     rebase_default_entries(dec_color, &old_runtime_palette, &new_runtime_palette);
 
-    *palette = effective_palette(&new_runtime_palette, dec_color);
-    apply_palette_to_screens(active, stash, palette, dec_color);
+    effective_palette(&new_runtime_palette, dec_color)
 }
 
 pub(crate) fn runtime_palette(
@@ -111,20 +239,30 @@ pub(crate) fn runtime_palette(
     let mut palette = base_palette.clone();
     for (index, color) in overrides.indexed.iter().enumerate() {
         if let Some(color) = color {
-            palette.set_indexed_color(index as u8, *color);
+            palette.set_indexed_color(index as u8, color.color);
         }
     }
     if let Some(color) = overrides.foreground {
-        palette.fg = color;
+        palette.fg = color.color;
     }
     if let Some(color) = overrides.background {
-        palette.bg = color;
+        palette.bg = color.color;
     }
-    match overrides.cursor {
-        CursorOverride::Inherit => {}
-        CursorOverride::Color(color) => palette.cursor = Some(color),
-        CursorOverride::Configured => {
-            palette.cursor = Some(base_palette.cursor.unwrap_or(base_palette.fg));
+    for (setting, value) in [
+        (overrides.cursor, &mut palette.cursor),
+        (overrides.cursor_text, &mut palette.cursor_text),
+        (overrides.selection_fg, &mut palette.selection_fg),
+        (overrides.selection_bg, &mut palette.selection_bg),
+    ] {
+        match setting {
+            SpecialColor::Inherit => {}
+            SpecialColor::Dynamic => *value = None,
+            SpecialColor::Configured => {
+                *value = Some(base_palette.cursor.unwrap_or(base_palette.fg))
+            }
+            SpecialColor::Color(color) => {
+                *value = Some(color.color);
+            }
         }
     }
     palette
@@ -148,19 +286,95 @@ fn mutate(
 ) {
     match mutation {
         ColorMutation::SetIndexed { index, color } => {
-            overrides.indexed[index as usize] = Some(color);
+            overrides.indexed[index as usize] =
+                Some(Srgba::new(color.red, color.green, color.blue, 255));
         }
         ColorMutation::ResetIndexed(index) => overrides.indexed[index as usize] = None,
         ColorMutation::ResetAllIndexed => overrides.indexed.fill(None),
-        ColorMutation::SetDynamic { target, color } => match target {
-            DynamicColorTarget::Foreground => overrides.foreground = Some(color),
-            DynamicColorTarget::Background => overrides.background = Some(color),
-            DynamicColorTarget::Cursor => overrides.cursor = CursorOverride::Color(color),
-        },
+        ColorMutation::SetDynamic { target, color } => {
+            let color = Srgba::new(color.red, color.green, color.blue, 255);
+            match target {
+                DynamicColorTarget::Foreground => overrides.foreground = Some(color),
+                DynamicColorTarget::Background => overrides.background = Some(color),
+                DynamicColorTarget::Cursor => overrides.cursor = SpecialColor::Color(color),
+            }
+        }
         ColorMutation::ResetDynamic(target) => match target {
             DynamicColorTarget::Foreground => overrides.foreground = None,
             DynamicColorTarget::Background => overrides.background = None,
-            DynamicColorTarget::Cursor => overrides.cursor = CursorOverride::Configured,
+            DynamicColorTarget::Cursor => overrides.cursor = SpecialColor::Configured,
         },
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct ColorStack {
+    slots: Vec<Option<RuntimeColorOverrides>>,
+    depth: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StackAction {
+    Push(usize),
+    Pop(usize),
+    Report,
+}
+
+pub(crate) fn apply_stack(
+    action: StackAction,
+    state: crate::control::ControlState<'_>,
+    effects: &mut crate::TerminalEffects,
+) {
+    let colors = state.colors;
+    let stack = colors.stack;
+    match action {
+        StackAction::Report => {
+            let depth = stack.depth;
+            let index = depth.saturating_sub(1);
+            crate::conformance::write_csi(
+                &mut effects.host_bytes,
+                state.modes.c1_mode,
+                format_args!("?{index};{depth}#Q"),
+            );
+        }
+        StackAction::Push(slot) => {
+            // Numbered slots share storage with pushes but do not move the top.
+            let index = if slot == 0 {
+                if stack.depth == 10 {
+                    stack.slots.rotate_left(1);
+                } else {
+                    stack.depth += 1;
+                }
+                stack.depth - 1
+            } else {
+                slot - 1
+            };
+            if stack.slots.len() <= index {
+                stack.slots.resize_with(index + 1, || None);
+            }
+            stack.slots[index] = Some(colors.overrides.clone());
+        }
+        StackAction::Pop(slot) => {
+            let saved = if slot == 0 {
+                if stack.depth == 0 {
+                    return;
+                }
+                stack.depth -= 1;
+                stack.slots[stack.depth].take()
+            } else {
+                stack.slots.get(slot - 1).cloned().flatten()
+            };
+            if let Some(saved) = saved {
+                commit(
+                    state.screens.active,
+                    state.screens.stash,
+                    colors.palette,
+                    colors.base,
+                    colors.dec,
+                    colors.overrides,
+                    saved,
+                );
+            }
+        }
     }
 }

@@ -26,6 +26,7 @@ pub(crate) struct CursorStyles<'a> {
 }
 
 pub(crate) struct TerminalColors<'a> {
+    pub stack: &'a mut crate::dynamic_color::ColorStack,
     pub palette: &'a mut crate::ColorPalette,
     pub base: &'a crate::ColorPalette,
     pub dec: &'a mut crate::DecColorState,
@@ -67,6 +68,7 @@ impl<'a> ControlState<'a> {
                 saved_alt: &mut terminal.saved_alt_cursor_style,
             },
             colors: TerminalColors {
+                stack: &mut terminal.color_stack,
                 palette: &mut terminal.palette,
                 base: &terminal.base_palette,
                 dec: &mut terminal.dec_color,
@@ -87,6 +89,7 @@ impl<'a> ControlState<'a> {
     }
 
     pub(crate) fn hard_reset(self) {
+        *self.colors.stack = Default::default();
         *self.activity = Default::default();
         self.iterm_chunked.cancel();
         self.protocol.kitty_transfers = Default::default();
@@ -130,6 +133,10 @@ pub(crate) fn apply_csi(
 ) -> crate::dispatch::PendingApplication {
     match action {
         crate::CsiAction::Ignore => crate::dispatch::PendingApplication::None,
+        crate::CsiAction::ColorStack(action) => {
+            crate::dynamic_color::apply_stack(action, state, effects);
+            crate::dispatch::PendingApplication::None
+        }
         crate::CsiAction::Special(special) => crate::dispatch::apply_special_csi()
             .special(special)
             .active(state.screens.active)

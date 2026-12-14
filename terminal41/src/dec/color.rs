@@ -17,7 +17,7 @@ pub const DEC_COLOR_TABLE_SIZE: usize = 256;
 pub const DEC_ALT_TEXT_COMBINATIONS: usize = 16;
 const DEC_COLOR_SPACE_HLS: u16 = 1;
 const DEC_COLOR_SPACE_RGB: u16 = 2;
-const DEFAULT_TEXT_FG_INDEX: u8 = 7;
+pub(crate) const DEFAULT_TEXT_FG_INDEX: u8 = 7;
 pub(crate) const DEFAULT_TEXT_BG_INDEX: u8 = 0;
 
 /// DEC color lookup table selected by DECATC-style controls.

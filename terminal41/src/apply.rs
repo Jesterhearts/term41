@@ -115,7 +115,9 @@ fn action_preparation(
         TerminalAction::Csi(action) => {
             let csi = match action {
                 CsiAction::Parsed(parsed) => csi_preparation(parsed),
-                CsiAction::Ignore | CsiAction::Special(_) => CsiPreparation::None,
+                CsiAction::Ignore | CsiAction::Special(_) | CsiAction::ColorStack(_) => {
+                    CsiPreparation::None
+                }
             };
             let scrollback = match csi {
                 CsiPreparation::Resize => ScrollbackPreparation::Resize,

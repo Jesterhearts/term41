@@ -219,7 +219,7 @@ fn parse_value(field: &str) -> Option<ColorValue> {
     }
 }
 
-fn parse_color(text: &str) -> Option<Srgb<u8>> {
+pub(super) fn parse_color(text: &str) -> Option<Srgb<u8>> {
     if text
         .as_bytes()
         .get(..4)
@@ -351,7 +351,7 @@ fn write_dynamic_query_reply(
     );
 }
 
-fn write_color_reply(
+pub(super) fn write_color_reply(
     output: &mut Vec<u8>,
     c1_mode: C1Mode,
     terminator: vtepp::OscTerminator,

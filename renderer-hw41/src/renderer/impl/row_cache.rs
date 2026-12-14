@@ -412,13 +412,20 @@ fn append_row_geometry(
             && let Some(gutter_bg) =
                 gutter_fill_bg_for_col0(snap, snap_row, row, block_cursor, show_behind_cells)
         {
-            left = 0.0;
+            let gutter = renderer41::paint::background_paint(
+                gutter_bg,
+                renderer.bg_alpha,
+                show_behind_cells,
+            );
+            if renderer.bg_alpha < 255 || gutter.alpha == 255 {
+                left = 0.0;
+            }
             push_rect(
                 0.0,
                 y,
                 layout.gutter_px,
                 layout.cell_h,
-                pack_color(&gutter_bg, renderer.bg_alpha),
+                pack_color(&gutter.color, gutter.alpha),
                 &mut geometry.bg.vertices,
                 &mut geometry.bg.indices,
             );
@@ -432,7 +439,14 @@ fn append_row_geometry(
             show_behind_cells,
             (x, effective_cell_w, renderer.surface_config.width as f32),
         ) {
-            if let Some(cutout) = cell_background_cutout(left, span.right, y, layout.cell_h) {
+            let fill = renderer41::paint::background_paint(
+                span.color,
+                renderer.bg_alpha,
+                show_behind_cells,
+            );
+            if (renderer.bg_alpha < 255 || fill.alpha == 255)
+                && let Some(cutout) = cell_background_cutout(left, span.right, y, layout.cell_h)
+            {
                 if let Some(previous) = cutouts.last_mut()
                     && previous.x + previous.w >= left
                 {
@@ -442,17 +456,12 @@ fn append_row_geometry(
                 }
             }
             left = span.right;
-            let alpha = if span.is_block_cursor {
-                255
-            } else {
-                renderer.bg_alpha
-            };
             push_rect(
                 span.left,
                 y,
                 span.right - span.left,
                 layout.cell_h,
-                pack_color(&span.color, alpha),
+                pack_color(&fill.color, fill.alpha),
                 &mut geometry.bg.vertices,
                 &mut geometry.bg.indices,
             );
@@ -463,14 +472,14 @@ fn append_row_geometry(
             snap_row,
             col as usize,
             (x, y, effective_cell_w, layout.cell_h),
-            painted.fg,
+            painted.fg.color,
             |(x, y, w, h), color| {
                 push_rect(
                     x,
                     y,
                     w,
                     h,
-                    pack_color(&color, 255),
+                    pack_color(&color, painted.fg.alpha),
                     &mut geometry.decorations.vertices,
                     &mut geometry.decorations.indices,
                 )
@@ -553,7 +562,7 @@ fn append_bar_cursor(
             y,
             w,
             h,
-            pack_color(&color, 255),
+            pack_color(&color.color, color.alpha),
             &mut geometry.vertices,
             &mut geometry.indices,
         );
@@ -655,7 +664,7 @@ fn append_row_glyphs(
         let baseline_y = glyph.layout.baseline_y(y, layout.cell_h, layout.baseline);
         let shear = renderer41::text::italic_shear(glyph.synth_italic, glyph.layout);
         let shear_at = |vy: f32| -> f32 { shear * (baseline_y - vy) };
-        let fg_color = pack_color(&glyph.fg, 255);
+        let fg_color = pack_color(&glyph.fg.color, glyph.fg.alpha);
         push_fg_quad(
             &mut geometry.fg,
             slot.page_index,
@@ -726,7 +735,10 @@ mod tests {
 
         let fill = gutter_fill_bg_for_col0(&snap, &snap.rows[0], 0, Some((0, 0)), false);
 
-        assert_eq!(fill, Some(Srgb::new(0, 32, 64)));
+        assert_eq!(
+            fill,
+            Some(terminal41::BackgroundColor::Window(Srgb::new(0, 32, 64)))
+        );
     }
 
     #[test]

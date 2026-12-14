@@ -115,10 +115,12 @@ fn paint_terminal_thumbnail(
             }
             let cell =
                 resolve_painted_cell(snap, row, row.screen_row, col as u32, snap.cursor, false);
-            let bg = cell.fill_bg.unwrap_or(snap.palette.bg);
+            let bg = cell.fill_bg.map_or(snap.palette.bg, |fill| {
+                renderer41::paint::background_paint(fill, 255, false).color
+            });
             let center_of_row = (y * source_rows % ROWS) >= ROWS / 3;
             let color = if center_of_row && !row.cells[col].trim().is_empty() {
-                blend_colors(bg, cell.fg, 0.72)
+                blend_colors(bg, cell.fg.color, 0.72 * f32::from(cell.fg.alpha) / 255.)
             } else {
                 bg
             };

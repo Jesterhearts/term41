@@ -540,7 +540,12 @@ fn paint_frame(
     let image_clip = layout.terminal_image_clip(&frame.snap, width as f32, height as f32);
     let tab_bar_h = layout.tab_bar_h.round() as i32;
 
-    buffer.fill(pack_rgb(renderer41::paint::terminal_base_background(snap)));
+    let base = renderer41::paint::background_paint(
+        renderer41::paint::terminal_base_paint(snap),
+        255,
+        false,
+    );
+    buffer.fill(pack_rgb(base.color));
     let (has_wallpaper, background_deadline) = background.map_or((false, None), |background| {
         background.paint(buffer, width, height)
     });
@@ -613,13 +618,14 @@ fn paint_frame(
     let bell_deadline = bell_started.and_then(|started| {
         let sampled_at = Instant::now();
         let alpha = renderer41::frame_state::bell_flash_alpha(sampled_at.duration_since(started))?;
+        let bell = renderer41::paint::bell_color(snap, alpha);
         fill_rect_rgba(
             buffer,
             width,
             height,
             rect_i32(0.0, 0.0, width as f32, height as f32),
-            Srgb::new(255, 255, 255),
-            alpha,
+            bell.color,
+            bell.alpha,
         );
         Some(sampled_at + Duration::from_millis(16))
     });

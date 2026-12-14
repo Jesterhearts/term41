@@ -657,16 +657,25 @@ mod tests {
     #[test]
     #[ignore = "requires a graphics adapter"]
     fn explicit_sgr_backgrounds_mask_deep_kitty_images_at_every_opacity() {
-        verify_image_layers(false);
+        verify_image_layers(false, false);
     }
 
     #[test]
     #[ignore = "requires a graphics adapter"]
     fn streaming_image_tiles_preserves_blending_and_terminal_layers() {
-        verify_image_layers(true);
+        verify_image_layers(true, false);
     }
 
-    fn verify_image_layers(stream_images: bool) {
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn kitty_alpha_replaces_wallpaper_on_transparent_surfaces() {
+        verify_image_layers(false, true);
+    }
+
+    fn verify_image_layers(
+        stream_images: bool,
+        kitty_alpha: bool,
+    ) {
         use image41::background::BackgroundFrame;
         use image41::background::BackgroundPlayback;
         use renderer41::layout::FrameLayout;
@@ -740,6 +749,9 @@ mod tests {
 
         let mut term = TestTerm::new_80x24();
         term.process(b" \x1b[48;2;0;0;255m  ");
+        if kitty_alpha {
+            term.process(b"\x1b]21;transparent_background_color1=blue@0.25\x07");
+        }
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.read();
         let row = &snap.rows[0];
@@ -833,6 +845,9 @@ mod tests {
                 upload_bg(&mut uploads.bg, &chrome);
             }
             for opacity in [0, 128, 255] {
+                if kitty_alpha && opacity == 255 {
+                    continue;
+                }
                 let mut bg_geometry = BgGeometry::default();
                 let mut cutouts = Vec::new();
                 for col in 0..3 {
@@ -846,13 +861,13 @@ mod tests {
                         true,
                         (col as f32 * 2.0, 2.0, 7.0),
                     ) {
-                        let [r, g, b] = [span.color.red, span.color.green, span.color.blue];
+                        let color = renderer41::paint::background_paint(span.color, opacity, true);
                         push_rect(
                             span.left,
                             0.0,
                             span.right - span.left,
                             1.0,
-                            u32::from_be_bytes([r, g, b, opacity]),
+                            u32::from_be_bytes([color.red, color.green, color.blue, color.alpha]),
                             &mut bg_geometry.vertices,
                             &mut bg_geometry.indices,
                         );
@@ -928,7 +943,8 @@ mod tests {
                         [base.r, base.g, base.b, base.a]
                             .map(|channel| (channel * 255.0).round() as u8)
                     };
-                    let blue = [0, 0, opacity, opacity];
+                    let cell_alpha = if kitty_alpha { 64 } else { opacity };
+                    let blue = [0, 0, cell_alpha, cell_alpha];
                     let expected = if split_ink {
                         [
                             base_pixel,

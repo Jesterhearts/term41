@@ -81,6 +81,7 @@ pub use crate::dec::udk::LocalFunctionKeyControl;
 pub use crate::dec::udk::ModifierKeyControl;
 pub(crate) use crate::dispatch::CsiAction;
 pub(crate) use crate::drcs::DrcsStore;
+pub use crate::dynamic_color::BackgroundColor;
 #[doc(hidden)]
 pub use crate::dynamic_color::RuntimeColorOverrides;
 pub use crate::effects::ItermDownload;

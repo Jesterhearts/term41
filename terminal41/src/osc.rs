@@ -36,6 +36,7 @@ mod color_query;
 mod directory;
 mod hyperlink;
 mod iterm;
+mod kitty_color;
 pub(crate) mod kitty_transfer;
 pub(crate) mod shell_integration;
 pub(crate) use shell_integration::ShellPromptTrust;
@@ -55,6 +56,9 @@ pub enum OscCommand {
     FgColor = 10,
     BgColor = 11,
     CursorColor = 12,
+    KittyColor = 21,
+    PushColors = 30001,
+    PopColors = 30101,
     Clipboard = 52,
     ResetPalette = 104,
     ResetFg = 110,
@@ -74,6 +78,8 @@ enum ParsedOscAction<'a> {
     SetDirectory(DirectoryAction),
     SetHyperlink(HyperlinkAction<'a>),
     ColorControl(ColorControlAction),
+    KittyColor(&'a [u8]),
+    ColorStack(crate::dynamic_color::StackAction),
     Clipboard(ClipboardAction),
     ShellIntegration(ShellIntegrationAction),
     VscodeShellIntegration(VscodeShellIntegrationAction),
@@ -102,6 +108,9 @@ impl TryFrom<u16> for OscCommand {
             10 => Ok(Self::FgColor),
             11 => Ok(Self::BgColor),
             12 => Ok(Self::CursorColor),
+            21 => Ok(Self::KittyColor),
+            30001 => Ok(Self::PushColors),
+            30101 => Ok(Self::PopColors),
             52 => Ok(Self::Clipboard),
             104 => Ok(Self::ResetPalette),
             110 => Ok(Self::ResetFg),
@@ -192,6 +201,18 @@ fn parse_osc_with_permissions<'a>(
     }
 
     match cmd {
+        OscCommand::KittyColor => ParsedOscAction::KittyColor(rest),
+        OscCommand::PushColors | OscCommand::PopColors => {
+            use crate::dynamic_color::StackAction;
+            if !rest.is_empty() {
+                return ParsedOscAction::Unsupported;
+            }
+            ParsedOscAction::ColorStack(if cmd == OscCommand::PushColors {
+                StackAction::Push(0)
+            } else {
+                StackAction::Pop(0)
+            })
+        }
         OscCommand::SetIconAndTitle | OscCommand::SetIcon | OscCommand::SetTitle => {
             title::parse(rest)
                 .map(ParsedOscAction::SetTitle)
@@ -271,6 +292,12 @@ fn apply_parsed_osc(
     let c1_mode = terminal.modes.c1_mode;
     match action {
         Unsupported => {}
+        KittyColor(data) => kitty_color::apply(data, terminal, terminator, &mut effects.host_bytes),
+        ColorStack(action) => crate::dynamic_color::apply_stack(
+            action,
+            crate::control::ControlState::new(terminal),
+            effects,
+        ),
         SetTitle(title) => title::apply(title, &mut metadata.current_title),
         SetDirectory(action)
         | VscodeShellIntegration(VscodeShellIntegrationAction::SetDirectory(action)) => {

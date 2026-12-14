@@ -149,6 +149,7 @@ pub struct TermSnapshot {
     pub drcs_generation: u64,
     pub dec_color: crate::DecColorState,
     pub palette: ColorPalette,
+    pub runtime_colors: crate::RuntimeColorOverrides,
     pub search_active: bool,
     pub search: Option<SearchSnapshot>,
     /// Cursor position (row, col) if visible and not scrolled off.
@@ -465,6 +466,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         drcs_generation: terminal.protocol.drcs.render_generation(),
         dec_color: terminal.dec_color_state().clone(),
         palette: terminal.palette.clone(),
+        runtime_colors: terminal.runtime_colors.clone(),
         search_active,
         search,
         cursor: input_caret.filter(|_| terminal.active.cursor_visible),

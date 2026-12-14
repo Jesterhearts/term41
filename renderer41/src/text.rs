@@ -79,7 +79,7 @@ pub struct CollectedGlyph {
     pub x_scale: f32,
     pub x_offset: f32,
     pub y_offset: f32,
-    pub fg: Srgb<u8>,
+    pub fg: palette::Srgba<u8>,
     pub synth_bold: bool,
     pub synth_italic: bool,
     pub layout: GlyphLayout,

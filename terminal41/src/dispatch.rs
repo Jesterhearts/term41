@@ -89,6 +89,7 @@ pub(super) enum Vt52Action<'a> {
 pub(super) enum CsiAction<'a> {
     Ignore,
     Special(SpecialCsi),
+    ColorStack(crate::dynamic_color::StackAction),
     Parsed(ParsedCsiAction<'a>),
 }
 
@@ -587,6 +588,24 @@ fn classify_csi_action<'a>(
     action: char,
 ) -> CsiAction<'a> {
     let special = match (intermediates.as_slice(), action) {
+        (b"#", 'P' | 'Q' | 'R') => {
+            use crate::dynamic_color::StackAction;
+            let mut groups = params.iter();
+            let slot = match groups.next() {
+                None => 0,
+                Some(&[slot @ 0..=10]) => slot as usize,
+                _ => return CsiAction::Ignore,
+            };
+            if groups.next().is_some() {
+                return CsiAction::Ignore;
+            }
+            return CsiAction::ColorStack(match action {
+                'P' => StackAction::Push(slot),
+                'Q' => StackAction::Pop(slot),
+                _ if slot == 0 => StackAction::Report,
+                _ => return CsiAction::Ignore,
+            });
+        }
         (b"*", 'z') => SpecialCsi::InvokeMacro(first_param(params)),
         (b",", '|') => {
             let Some((item, fg, bg)) = first_triplet(params) else {

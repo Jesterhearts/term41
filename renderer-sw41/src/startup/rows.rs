@@ -19,12 +19,11 @@ use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
 use super::glyph_cache::GlyphCache;
-use super::raster::blit_glyph_region;
-use super::raster::fill_rect;
+use super::raster::blit_tinted_glyph_region;
 use super::raster::fill_rect_rgba;
+#[cfg(test)]
 use super::raster::pack_rgb;
 use super::raster::pixel_edge;
-use super::raster::pixel_span;
 use super::raster::rect_i32;
 
 pub(super) struct RowPaint<'a> {
@@ -115,7 +114,7 @@ pub(super) fn paint_backgrounds(
         height,
         has_background_image,
     } = *paint;
-    let gutter_w = layout.gutter_px as i32;
+    let gutter_w = layout.gutter_px;
     for drawable in drawable_rows(paint, cursor).filter(|drawable| !drawable.row.block_separator) {
         let DrawableRow {
             row,
@@ -125,25 +124,24 @@ pub(super) fn paint_backgrounds(
             block_cursor,
         } = drawable;
         let index = row.screen_row;
-        let (y, row_height) = pixel_span(top, top + layout.cell_h);
         for col in 0..visible_cols {
             let cell_x = layout.gutter_px + col as f32 * cell_w;
             let painted =
                 resolve_painted_cell(snap, row, index, col, block_cursor, has_background_image);
             if col == 0
-                && gutter_w > 0
+                && gutter_w > 0.0
                 && let Some(gutter_bg) =
                     gutter_fill_bg_for_col0(snap, row, index, block_cursor, has_background_image)
             {
-                fill_rect(
+                let fill =
+                    renderer41::paint::background_paint(gutter_bg, 255, has_background_image);
+                fill_rect_rgba(
                     buffer,
                     width,
                     height,
-                    0,
-                    y,
-                    gutter_w,
-                    row_height,
-                    pack_rgb(gutter_bg),
+                    rect_i32(0., top, gutter_w, layout.cell_h),
+                    fill.color,
+                    fill.alpha,
                 );
             }
             for span in cell_background_spans(
@@ -155,16 +153,15 @@ pub(super) fn paint_backgrounds(
                 has_background_image,
                 (cell_x, cell_w, width as f32),
             ) {
-                let (x, width_px) = pixel_span(span.left, span.right);
-                fill_rect(
+                let fill =
+                    renderer41::paint::background_paint(span.color, 255, has_background_image);
+                fill_rect_rgba(
                     buffer,
                     width,
                     height,
-                    x,
-                    y,
-                    width_px,
-                    row_height,
-                    pack_rgb(span.color),
+                    rect_i32(span.left, top, span.right - span.left, layout.cell_h),
+                    fill.color,
+                    fill.alpha,
                 );
             }
         }
@@ -258,7 +255,7 @@ pub(super) fn paint_content(
             ) else {
                 continue;
             };
-            blit_glyph_region(
+            blit_tinted_glyph_region(
                 buffer,
                 width,
                 height,
@@ -309,9 +306,16 @@ fn paint_decorations(
             row,
             col as usize,
             (cell_x, top, cell_w, layout.cell_h),
-            painted.fg,
+            painted.fg.color,
             |(x, y, w, h), color| {
-                fill_rect_rgba(buffer, width, height, rect_i32(x, y, w, h), color, 255);
+                fill_rect_rgba(
+                    buffer,
+                    width,
+                    height,
+                    rect_i32(x, y, w, h),
+                    color,
+                    painted.fg.alpha,
+                );
             },
         );
     }
@@ -345,9 +349,14 @@ pub(super) fn paint_cursor_overlay(
         else {
             continue;
         };
-        let (x, w) = pixel_span(x, x + w);
-        let (y, h) = pixel_span(y, y + h);
-        fill_rect(buffer, width, height, x, y, w, h, pack_rgb(color));
+        fill_rect_rgba(
+            buffer,
+            width,
+            height,
+            rect_i32(x, y, w, h),
+            color.color,
+            color.alpha,
+        );
     }
 }
 
@@ -384,6 +393,28 @@ mod tests {
     ) -> VisibleCursor {
         let (row, col) = snap.cursor.unwrap();
         VisibleCursor::new(snap, FrameCursor { row, col, shape })
+    }
+
+    #[test]
+    fn kitty_alpha_blends_with_wallpaper_or_black() {
+        let mut term = terminal41::test_support::TestTerm::new(2, 1, 0, 1, 1);
+        term.process(b"\x1b]21;transparent_background_color1=red@0.5;transparent_background_color2=blue@0\x07\x1b[48;2;255;0;0m \x1b[48;2;0;0;255m ");
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let layout = layout(1., 1.);
+        for (has_background_image, expected) in
+            [(false, [0x800000, 0]), (true, [0x807f00, 0x00ff00])]
+        {
+            let mut buffer = [0x00ff00; 2];
+            let paint = RowPaint {
+                snap: output.output_buffer(),
+                layout: &layout,
+                width: 2,
+                height: 1,
+                has_background_image,
+            };
+            paint_backgrounds(&mut buffer, &paint, None);
+            assert_eq!(buffer, expected);
+        }
     }
 
     #[test]

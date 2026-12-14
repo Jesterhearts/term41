@@ -2,7 +2,9 @@ use config41::ColorPalette;
 use config41::CursorShape;
 use font41::attrs::CellAttrs;
 use palette::Srgb;
+use palette::Srgba;
 use smol_str::SmolStr;
+use terminal41::BackgroundColor;
 use terminal41::ColorSource;
 use terminal41::DecColorLookupTable;
 use terminal41::RowSnapshot;
@@ -38,9 +40,9 @@ pub use tab_bar::tab_title_offset;
 pub use tab_bar::tab_tooltip_y;
 
 pub struct PaintedCell {
-    pub fg: Srgb<u8>,
+    pub fg: Srgba<u8>,
     pub base_fg: Srgb<u8>,
-    pub fill_bg: Option<Srgb<u8>>,
+    pub fill_bg: Option<BackgroundColor>,
     pub fill_is_block_cursor: bool,
 }
 
@@ -179,7 +181,7 @@ pub fn cell_background_width(
 pub struct CellBackgroundSpan {
     pub left: f32,
     pub right: f32,
-    pub color: Srgb<u8>,
+    pub color: BackgroundColor,
     pub is_block_cursor: bool,
 }
 
@@ -226,6 +228,94 @@ pub fn terminal_base_background(snap: &TermSnapshot) -> Srgb<u8> {
     }
 }
 
+pub fn scale_alpha(
+    a: u8,
+    b: u8,
+) -> u8 {
+    ((u16::from(a) * u16::from(b) + 127) / 255) as u8
+}
+
+/// Opaque surfaces without a wallpaper have black behind the terminal.
+pub fn over_black(
+    color: Srgb<u8>,
+    alpha: u8,
+) -> Srgb<u8> {
+    Srgb::new(
+        scale_alpha(color.red, alpha),
+        scale_alpha(color.green, alpha),
+        scale_alpha(color.blue, alpha),
+    )
+}
+
+/// Window alpha replaces the surface underneath a cell. Only opaque windows
+/// composite translucent colors against a wallpaper or the black backing.
+pub fn background_paint(
+    color: BackgroundColor,
+    window: u8,
+    wallpaper: bool,
+) -> Srgba<u8> {
+    let mut paint = color.resolve(window);
+    if window == 255 && !wallpaper && paint.alpha < 255 {
+        paint.color = over_black(paint.color, paint.alpha);
+        paint.alpha = 255;
+    }
+    paint
+}
+
+pub fn bell_color(
+    snap: &TermSnapshot,
+    fade: u8,
+) -> Srgba<u8> {
+    let mut bell = snap
+        .runtime_colors
+        .visual_bell()
+        .unwrap_or(Srgba::new(255, 255, 255, 255));
+    bell.alpha = scale_alpha(bell.alpha, fade);
+    bell
+}
+
+fn rgba(
+    rgb: Srgb<u8>,
+    setting: Option<Srgba<u8>>,
+) -> Srgba<u8> {
+    Srgba::new(
+        rgb.red,
+        rgb.green,
+        rgb.blue,
+        setting.map_or(255, |c| c.alpha),
+    )
+}
+
+fn background(
+    snap: &TermSnapshot,
+    color: Srgba<u8>,
+) -> BackgroundColor {
+    snap.runtime_colors
+        .transparent_match(color.color)
+        .unwrap_or({
+            if color.alpha == 255 {
+                BackgroundColor::Window(color.color)
+            } else {
+                BackgroundColor::Explicit(color)
+            }
+        })
+}
+
+pub fn terminal_base_paint(snap: &TermSnapshot) -> BackgroundColor {
+    let colors = &snap.runtime_colors;
+    background(
+        snap,
+        rgba(
+            terminal_base_background(snap),
+            if snap.screen_reverse {
+                colors.dec(snap.dec_color.text.fg)
+            } else {
+                colors.dec(snap.dec_color.text.bg)
+            },
+        ),
+    )
+}
+
 pub fn block_separator_foreground(
     snap: &TermSnapshot,
     has_wallpaper: bool,
@@ -268,43 +358,53 @@ pub fn resolve_painted_cell(
         snap_row.bg_source[col as usize],
         cell_attrs,
     );
-    let fg = if active_match {
-        base_fg
+    let p = &snap.palette;
+    let c = &snap.runtime_colors;
+    let (mut fg, fill_bg) = if active_match {
+        (
+            base_fg,
+            Some(BackgroundColor::Window(blend(
+                base_fg.color,
+                base_bg.color,
+                0.5,
+            ))),
+        )
     } else if selected {
-        snap.palette.selection_fg.unwrap_or(base_bg)
+        let fg = p
+            .selection_fg
+            .map_or(base_bg, |v| rgba(v, c.selection_fg()));
+        let bg = p
+            .selection_bg
+            .map_or(base_fg, |v| rgba(v, c.selection_bg()));
+        (fg, Some(background(snap, bg)))
     } else if block_cursor_here {
-        snap.palette.cursor_text.unwrap_or(base_bg)
-    } else if matched {
-        base_bg
-    } else {
-        base_fg
-    };
-    let fill_bg = if active_match {
-        Some(blend(base_fg, base_bg, 0.5))
-    } else if selected {
-        Some(snap.palette.selection_bg.unwrap_or(base_fg))
-    } else if block_cursor_here {
-        snap.palette.cursor.or_else(|| {
+        let fg = p.cursor_text.map_or(base_bg, |v| rgba(v, c.cursor_text()));
+        let bg = p.cursor.map(|v| rgba(v, c.cursor())).or_else(|| {
             if cell_attrs.contains(CellAttrs::HIDDEN) {
                 default_cursor_color(snap, snap_row, col as usize)
             } else {
                 Some(base_fg)
             }
-        })
+        });
+        (fg, bg.map(BackgroundColor::Explicit))
     } else if matched {
-        Some(base_fg)
+        (base_bg, Some(background(snap, base_fg)))
     } else if has_background_image
+        && base_bg.alpha == 255
+        && c.transparent_match(base_bg.color).is_none()
         && background_source == ColorSource::Default
-        && base_bg == snap.palette.bg
+        && base_bg.color == p.bg
     {
-        None
+        (base_fg, None)
     } else {
-        Some(base_bg)
+        (base_fg, Some(background(snap, base_bg)))
     };
-
+    if cell_attrs.contains(CellAttrs::HIDDEN) {
+        fg.alpha = 0;
+    }
     PaintedCell {
         fg,
-        base_fg,
+        base_fg: base_fg.color,
         fill_bg,
         fill_is_block_cursor: block_cursor_here && !active_match && !selected,
     }
@@ -325,13 +425,14 @@ pub fn gutter_fill_bg_for_col0(
     row: u32,
     block_cursor: Option<(u32, u32)>,
     has_background_image: bool,
-) -> Option<Srgb<u8>> {
+) -> Option<BackgroundColor> {
     let block_cursor = if block_cursor == Some((row, 0)) {
         None
     } else {
         block_cursor
     };
-    resolve_painted_cell(snap, snap_row, row, 0, block_cursor, has_background_image).fill_bg
+    let painted = resolve_painted_cell(snap, snap_row, row, 0, block_cursor, has_background_image);
+    painted.fill_bg
 }
 
 pub struct TextCursor {
@@ -420,7 +521,7 @@ pub fn bar_cursor_rect(
     column: u32,
     shape: CursorShape,
     layout: &FrameLayout,
-) -> Option<([f32; 4], Srgb<u8>)> {
+) -> Option<([f32; 4], Srgba<u8>)> {
     if row.block_separator || row.sticky_prompt {
         return None;
     }
@@ -447,6 +548,7 @@ pub fn bar_cursor_rect(
     let color = snap
         .palette
         .cursor
+        .map(|color| rgba(color, snap.runtime_colors.cursor()))
         .or_else(|| default_cursor_color(snap, row, column as usize))?;
     Some((rect, color))
 }
@@ -455,8 +557,8 @@ fn default_cursor_color(
     snap: &TermSnapshot,
     row: &RowSnapshot,
     col: usize,
-) -> Option<Srgb<u8>> {
-    let (fg, _, _) = resolve_dec_color_cell(
+) -> Option<Srgba<u8>> {
+    let (fg, ..) = resolve_dec_color_cell(
         snap,
         row.fg.get(col)?,
         row.bg.get(col)?,
@@ -474,7 +576,7 @@ fn resolve_dec_color_cell(
     raw_fg_source: ColorSource,
     raw_bg_source: ColorSource,
     attrs: CellAttrs,
-) -> (Srgb<u8>, Srgb<u8>, ColorSource) {
+) -> (Srgba<u8>, Srgba<u8>, ColorSource) {
     let mut color_attrs = attrs;
     let mut fg = *raw_fg;
     let mut bg = *raw_bg;
@@ -500,8 +602,18 @@ fn resolve_dec_color_cell(
         _ => {}
     }
 
+    let colors = &snap.runtime_colors;
+    let setting = |source, default| match source {
+        ColorSource::Default => default,
+        ColorSource::Direct => None,
+        ColorSource::Indexed(i) => colors.indexed(i),
+        ColorSource::Dec(i) => colors.dec(i),
+    };
+    let mut fg_setting = setting(fg_source, colors.dec(snap.dec_color.text.fg));
+    let mut bg_setting = setting(bg_source, colors.dec(snap.dec_color.text.bg));
     if color_attrs.contains(CellAttrs::REVERSE) != snap.screen_reverse {
         std::mem::swap(&mut fg_source, &mut bg_source);
+        std::mem::swap(&mut fg_setting, &mut bg_setting);
     }
     if color_attrs.contains(CellAttrs::HIDDEN) {
         fg_source = bg_source;
@@ -518,7 +630,7 @@ fn resolve_dec_color_cell(
         }
     }
 
-    (fg, bg, bg_source)
+    (rgba(fg, fg_setting), rgba(bg, bg_setting), bg_source)
 }
 
 fn brighten_basic_color(
@@ -572,6 +684,47 @@ mod tests {
     }
 
     #[test]
+    fn selection_and_search_backgrounds_follow_window_opacity() {
+        let snap = empty_snapshot(1, 1);
+        let mut row = test_row(&snap.palette);
+        for (selected, matched) in [(true, false), (false, true)] {
+            row.selected = vec![selected];
+            row.matched = vec![matched];
+            let painted = resolve_painted_cell(&snap, &row, 0, 0, None, true);
+            assert_eq!(painted.fill_bg.unwrap().resolve(123).alpha, 123);
+        }
+    }
+
+    #[test]
+    fn alpha_follows_sources_and_matching_rules_across_reverse_video() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b]21;1=#ff0000@0.5;visual_bell=green@0.5\x07\x1b[41mA\x1b[48;2;255;0;0mB\x1b[41;7mC");
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.output_buffer();
+        let cell = |col| resolve_painted_cell(snap, &snap.rows[0], 0, col, None, false);
+        let fill = cell(0).fill_bg.unwrap();
+        assert_eq!(
+            background_paint(fill, 255, false),
+            Srgba::new(128, 0, 0, 255)
+        );
+        assert_eq!(
+            background_paint(fill, 255, true),
+            Srgba::new(255, 0, 0, 128)
+        );
+        assert_eq!(background_paint(fill, 90, true), Srgba::new(255, 0, 0, 128));
+        assert_eq!(cell(1).fill_bg.unwrap().resolve(255).alpha, 255);
+        assert_eq!(cell(2).fg.alpha, 128);
+        assert_eq!(bell_color(snap, 100), Srgba::new(0, 255, 0, 50));
+        term.process(b"\x1b]21;transparent_background_color2=red@0\x07");
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.output_buffer();
+        for col in 0..2 {
+            let cell = resolve_painted_cell(snap, &snap.rows[0], 0, col, None, true);
+            assert_eq!(cell.fill_bg.unwrap().resolve(90).alpha, 0);
+        }
+    }
+
+    #[test]
     fn alternate_lookup_table_recolors_default_cell_by_attrs() {
         let mut dec = terminal41::dec_color_state_from_palette(&ColorPalette::default());
         terminal41::dec_assign_alternate_text_color(&mut dec, 1, 2, 3);
@@ -585,7 +738,7 @@ mod tests {
             terminal41::dec_table_color(&snap.dec_color, 2)
         );
         assert_eq!(
-            painted.fill_bg,
+            painted.fill_bg.map(BackgroundColor::rgb),
             Some(terminal41::dec_table_color(&snap.dec_color, 3))
         );
     }
@@ -601,7 +754,10 @@ mod tests {
 
         let painted = resolve_painted_cell(&snap, &row, 0, 0, None, true);
         assert_eq!(painted.base_fg, snap.palette.fg);
-        assert_eq!(painted.fill_bg, Some(snap.palette.bg));
+        assert_eq!(
+            painted.fill_bg,
+            Some(BackgroundColor::Window(snap.palette.bg))
+        );
     }
 
     #[test]
@@ -628,7 +784,10 @@ mod tests {
         let row = test_row(&snap.palette);
 
         let painted = resolve_painted_cell(&snap, &row, 0, 0, None, true);
-        assert_eq!(painted.fill_bg, Some(snap.palette.bg));
+        assert_eq!(
+            painted.fill_bg,
+            Some(BackgroundColor::Window(snap.palette.bg))
+        );
     }
 
     #[test]
@@ -647,7 +806,10 @@ mod tests {
         let painted = resolve_painted_cell(&snap, &row, 0, 0, None, false);
         assert_eq!(painted.base_fg.red, painted.base_fg.green);
         assert_eq!(painted.base_fg.green, painted.base_fg.blue);
-        let fill = painted.fill_bg.expect("mono mode still fills the cell");
+        let fill = painted
+            .fill_bg
+            .expect("mono mode still fills the cell")
+            .rgb();
         assert_eq!(fill.red, fill.green);
         assert_eq!(fill.green, fill.blue);
     }
@@ -660,7 +822,7 @@ mod tests {
         let row = test_row(&snap.palette);
 
         let painted = resolve_painted_cell(&snap, &row, 0, 0, Some((0, 0)), false);
-        assert_eq!(painted.fg, Srgb::new(1, 2, 3));
+        assert_eq!(painted.fg, Srgba::new(1, 2, 3, 255));
     }
 
     #[test]
@@ -676,8 +838,14 @@ mod tests {
 
         let painted = resolve_painted_cell(snap, row, 0, 0, snap.cursor, false);
         assert!(painted.fill_is_block_cursor);
-        assert_eq!(painted.fill_bg, Some(snap.palette.fg));
-        assert_ne!(painted.fill_bg, Some(snap.palette.bg));
+        assert_eq!(
+            painted.fill_bg.map(BackgroundColor::rgb),
+            Some(snap.palette.fg)
+        );
+        assert_ne!(
+            painted.fill_bg.map(BackgroundColor::rgb),
+            Some(snap.palette.bg)
+        );
         let layout = FrameLayout {
             cell_w: 8.0,
             cell_h: 16.0,
@@ -689,7 +857,7 @@ mod tests {
         };
         for shape in [CursorShape::Beam, CursorShape::Underline] {
             assert_eq!(
-                painted.fill_bg,
+                painted.fill_bg.map(|color| color.resolve(255)),
                 bar_cursor_rect(snap, row, 0, shape, &layout).map(|(_, color)| color)
             );
         }

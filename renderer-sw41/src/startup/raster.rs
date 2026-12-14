@@ -83,10 +83,32 @@ pub(super) fn blit_glyph_region(
     buffer: &mut [u32],
     width: usize,
     height: usize,
+    x: (Range<f32>, Range<f32>),
+    y: (Range<f32>, Range<f32>),
+    glyph: &RasterizedGlyph,
+    fg: Srgb<u8>,
+    transform: (f32, f32),
+) {
+    blit_tinted_glyph_region(
+        buffer,
+        width,
+        height,
+        x,
+        y,
+        glyph,
+        palette::Srgba::new(fg.red, fg.green, fg.blue, 255),
+        transform,
+    );
+}
+
+pub(super) fn blit_tinted_glyph_region(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
     (x, tex_x): (Range<f32>, Range<f32>),
     (y, tex_y): (Range<f32>, Range<f32>),
     glyph: &RasterizedGlyph,
-    fg: Srgb<u8>,
+    fg: palette::Srgba<u8>,
     (shear, baseline_y): (f32, f32),
 ) {
     let glyph_w = glyph.width as usize;
@@ -102,7 +124,9 @@ pub(super) fn blit_glyph_region(
         for px in pixel_start(left)..pixel_start(right).min(width) {
             let gx = (tex_x.start + (px as f32 + 0.5 - left) * sample_x) as usize;
             let src = (gy.min(glyph_h - 1) * glyph_w + gx.min(glyph_w - 1)) * 4;
-            let alpha = glyph.bitmap[src + 3];
+            use renderer41::paint::scale_alpha;
+            let opacity = fg.alpha;
+            let alpha = scale_alpha(glyph.bitmap[src + 3], opacity);
             if alpha == 0 {
                 continue;
             }
@@ -110,9 +134,9 @@ pub(super) fn blit_glyph_region(
             *dst = if glyph.is_color {
                 blend_premultiplied_rgba_over(
                     *dst,
-                    glyph.bitmap[src],
-                    glyph.bitmap[src + 1],
-                    glyph.bitmap[src + 2],
+                    scale_alpha(glyph.bitmap[src], opacity),
+                    scale_alpha(glyph.bitmap[src + 1], opacity),
+                    scale_alpha(glyph.bitmap[src + 2], opacity),
                     alpha,
                 )
             } else {

@@ -141,8 +141,12 @@ pub(super) fn surface_clear_color(
     snap: &TermSnapshot,
     bg_alpha: u8,
 ) -> wgpu::Color {
-    let background = renderer41::paint::terminal_base_background(snap);
-    let alpha = f64::from(bg_alpha) / 255.0;
+    let background = renderer41::paint::background_paint(
+        renderer41::paint::terminal_base_paint(snap),
+        bg_alpha,
+        false,
+    );
+    let alpha = f64::from(background.alpha) / 255.0;
     wgpu::Color {
         r: f64::from(background.red) / 255.0 * alpha,
         g: f64::from(background.green) / 255.0 * alpha,
@@ -195,7 +199,7 @@ pub(super) fn build_render_geometry(
         &mut geometry,
     );
 
-    append_visual_bell_overlay(renderer, &mut geometry);
+    append_visual_bell_overlay(renderer, snap, &mut geometry);
 
     render_status_line_chrome(
         renderer,
@@ -359,6 +363,7 @@ pub(super) fn build_render_geometry(
 
 pub(super) fn append_visual_bell_overlay(
     renderer: &mut Renderer,
+    snap: &TermSnapshot,
     geometry: &mut RenderGeometry,
 ) {
     if let Some(start) = renderer.bell_started {
@@ -366,7 +371,8 @@ pub(super) fn append_visual_bell_overlay(
         if let Some(alpha) = renderer41::frame_state::bell_flash_alpha(elapsed) {
             let surface_w = renderer.surface_config.width as f32;
             let surface_h = renderer.surface_config.height as f32;
-            let color = u32::from_be_bytes([255, 255, 255, alpha]);
+            let bell = renderer41::paint::bell_color(snap, alpha);
+            let color = super::pack_color(&bell.color, bell.alpha);
             push_rect(
                 0.0,
                 0.0,
@@ -391,7 +397,7 @@ pub(super) fn upload_surface_cutouts(
     has_deep_images: bool,
 ) {
     // At partial opacity, the base and cell would otherwise both add alpha.
-    let cutouts_needed = (1..255).contains(&bg_alpha) || has_deep_images;
+    let cutouts_needed = bg_alpha < 255 || has_deep_images;
     let (vertices, indices) = dirty_rect_clear_geometry(
         layer
             .cell_background_rects
