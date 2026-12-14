@@ -57,14 +57,6 @@ and install a software-only build without GPU dependencies.
 <details>
 <summary><strong>Protocol and Spec Compatibility</strong></summary>
 
-Legend:
-
-- Supported
-- Unplanned
-- Planned, not supported yet
-- Watching, not committed yet
-- Unsupported: not implemented, with no roadmap decision recorded
-
 See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 [terminal extensions roadmap](TERMINAL_EXTENSIONS_ROADMAP.md) for details and known gaps.
 
@@ -96,18 +88,18 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 
 | Area                                           | Status      | Notes                                                                                                                        |
 | ---------------------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Kitty file transfer (OSC 5113)                 | Partial     | Regular file downloads, including zlib, use the iTerm2 approval and save dialog. No uploads, links, or directory creation.   |
 | Kitty keyboard protocol                        | Supported   | Per-screen mode stacks, alternate keys, press/repeat/release events, associated text, IME commits, and 7-bit/8-bit controls. |
 | Kitty graphics direct payloads                 | Supported   | RGB, RGBA, PNG, zlib compression, chunking, transmit, transmit-and-display, and placement.                                   |
 | Kitty graphics file payloads (`t=f`)           | Supported   | File media with byte range support, subject to the file access policy.                                                       |
-| Kitty graphics temporary-file payloads (`t=t`) | Unsupported | Requests return `ENOTSUP` and leave the file untouched.                                                                      |
 | Kitty graphics placement model                 | Supported   | Image IDs, image numbers, placement IDs, relative placements, cell offsets, z-index, and expanded delete selectors.          |
 | Kitty graphics Unicode placeholders            | Supported   | `U=1` virtual placements render from `U+10EEEE` placeholder cells with row/column/image-id combining marks.                  |
 | Kitty graphics animation actions               | Supported   | Frame upload/editing, composition, deletion, client-driven selection, and timed playback with loading mode and loop limits.  |
-| Kitty graphics shared memory (`t=s`)           | Unplanned   | Rejected as a local cross-process attack surface.                                                                            |
-| Kitty file transfer (OSC 5113)                 | Partial     | Regular file downloads, including zlib, use the iTerm2 approval and save dialog. No uploads, links, or directory creation.   |
 | Kitty text sizing protocol                     | Supported   | OSC 66 on the main display: explicit widths, integer and fractional scales, and alignment.                                   |
-| Kitty mouse pointer shapes                     | Watching    | Reasonable if real applications use it; should stay scoped to terminal content.                                              |
-| Kitty color protocol additions                 | Watching    | Watch for real app demand beyond existing OSC 4/10/11 and DEC color support.                                                 |
+| Kitty graphics shared memory (`t=s`)           | Unplanned   | Rejected as a local cross-process attack surface.                                                                            |
+| Kitty graphics temporary-file payloads (`t=t`) | Unsupported | Requests return `ENOTSUP` and leave the file untouched.                                                                      |
+| Kitty mouse pointer shapes                     | Unsupported | Reasonable if real applications use it; should stay scoped to terminal content.                                              |
+| Kitty color protocol additions                 | Unsupported | Watch for real app demand beyond existing OSC 4/10/11 and DEC color support.                                                 |
 
 ### iTerm2 / OSC 1337
 
@@ -117,10 +109,10 @@ See the [VT compatibility roadmap](VT_COMPATIBILITY_ROADMAP.md) and the
 | OSC 1337 `ReportCellSize`                            | Supported | Used by image-aware tools to size output.                                                                 |
 | OSC 1337 `Capabilities` / `TERM_FEATURES`            | Supported | iTerm2 Terminal Feature Reporting with policy-filtered clipboard-write advertisement.                     |
 | iTerm2 downloads                                     | Supported | Each file needs approval and a destination chosen in the system save dialog.                              |
+| OSC 1337 current-directory / user-var style metadata | Supported | `CurrentDir` and `SetUserVar` record untrusted session metadata.                                          |
 | iTerm2 upload / silent file placement                | Unplanned | Terminal output cannot read local files for upload or choose where to save a download.                    |
 | iTerm2 terminal chrome controls                      | Unplanned | Profile switching, focus stealing, cursor guides, attention effects, and similar trusted-UI manipulation. |
 | iTerm2 custom buttons                                | Unplanned | Host-defined UI that later emits input is too easy to confuse with trusted terminal controls.             |
-| OSC 1337 current-directory / user-var style metadata | Supported | `CurrentDir` and `SetUserVar` record untrusted session metadata.                                          |
 
 On Linux, the download save dialog requires a working XDG Desktop Portal with a file chooser backend
 for your desktop, or `zenity` on the app's `PATH` as a fallback. If neither is available, term41
@@ -168,7 +160,7 @@ the same session.
 | Arbitrary region styling extensions            | Unplanned   | Retroactive host styling makes spoofing and text ownership harder to reason about.                |
 | Rich non-text clipboard data                   | Unplanned   | Non-text clipboard formats expand local-integration and parser surface.                           |
 | Hierarchical context signalling                | Unsupported | `OSC 3008` context markers emitted by systemd tools.                                              |
-| Glyph Protocol                                 | Watching    | Interesting fit for session-local PUA glyphs once adoption stabilizes.                            |
+| Glyph Protocol                                 | Unsupported | Interesting fit for session-local PUA glyphs once adoption stabilizes.                            |
 
 [Visibility reports](https://rockorager.dev/misc/visibility-reports/) use `CSI ? 999 ; 2 n` for a
 hidden tab and `CSI ? 999 ; 1 n` for a potentially visible tab. Background tabs are hidden. The
