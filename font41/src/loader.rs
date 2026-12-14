@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::LazyLock;
@@ -760,6 +761,38 @@ pub(crate) fn load_font(
     })
 }
 
+fn read_font_snapshot(
+    mut file: std::fs::File,
+    previous: Arc<Vec<u8>>,
+) -> std::io::Result<Arc<Vec<u8>>> {
+    let mut buffer = [0; 64 * 1024];
+    let mut matched = 0;
+    loop {
+        let count = match file.read(&mut buffer) {
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        if count == 0 {
+            return Ok(if matched == previous.len() {
+                previous
+            } else {
+                Arc::new(previous[..matched].to_vec())
+            });
+        }
+        let chunk = &buffer[..count];
+        if !previous[matched..].starts_with(chunk) {
+            // The prefix already matched. Finish the new snapshot without
+            // seeking back or reopening a path that may have been replaced.
+            let mut data = Vec::with_capacity(previous.len().max(matched + count));
+            data.extend_from_slice(&previous[..matched]);
+            data.extend_from_slice(chunk);
+            file.read_to_end(&mut data)?;
+            return Ok(Arc::new(data));
+        }
+        matched += count;
+    }
+}
+
 fn shared_font_data_from_source(source: &fontdb::Source) -> Option<SharedFontData> {
     let path = match source {
         fontdb::Source::Binary(data) => return Some(data.clone()),
@@ -769,11 +802,16 @@ fn shared_font_data_from_source(source: &fontdb::Source) -> Option<SharedFontDat
     // across scans so updates cannot change a live shaping snapshot.
     static FILES: LazyLock<ArcSwap<HashMap<PathBuf, Weak<Vec<u8>>>>> =
         LazyLock::new(ArcSwap::default);
-    let data = Arc::new(std::fs::read(path).ok()?);
+    // Keep only the font alive during I/O. Publication retries never read disk.
+    let cached = FILES.load().get(path).and_then(Weak::upgrade);
+    let data = match cached {
+        Some(previous) => read_font_snapshot(std::fs::File::open(path).ok()?, previous).ok()?,
+        None => Arc::new(std::fs::read(path).ok()?),
+    };
     loop {
         let files = FILES.load();
         if let Some(previous) = files.get(path).and_then(Weak::upgrade)
-            && *previous == *data
+            && (Arc::ptr_eq(&previous, &data) || *previous == *data)
         {
             return Some(previous);
         }
@@ -956,6 +994,34 @@ mod tests {
         let weak = Arc::downgrade(&replacement);
         drop(replacement);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn rediscovery_detects_changes_after_a_matching_prefix() {
+        let path =
+            std::env::temp_dir().join(format!("term41-long-font-{}.ttf", std::process::id()));
+        let source = fontdb::Source::File(path.clone());
+        let mut bytes = vec![1; 150_000];
+        std::fs::write(&path, &bytes).unwrap();
+        let first = shared_font_data_from_source(&source).unwrap();
+        let same = shared_font_data_from_source(&source).unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+
+        bytes[80_000] = 2;
+        std::fs::write(&path, &bytes).unwrap();
+        let changed = shared_font_data_from_source(&source).unwrap();
+        assert_eq!(font_bytes(&changed), bytes);
+        assert_eq!(font_bytes(&first)[80_000], 1);
+
+        bytes.truncate(70_000);
+        std::fs::write(&path, &bytes).unwrap();
+        let shorter = shared_font_data_from_source(&source).unwrap();
+        assert_eq!(font_bytes(&shorter), bytes);
+        bytes.extend_from_slice(b"new suffix");
+        std::fs::write(&path, &bytes).unwrap();
+        let longer = shared_font_data_from_source(&source).unwrap();
+        assert_eq!(font_bytes(&longer), bytes);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
