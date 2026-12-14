@@ -1,7 +1,11 @@
+use std::collections::HashMap;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::Weak;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -266,8 +270,8 @@ const DATABASE_MAX_AGE: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct DatabaseCache {
-    cached: Option<(Instant, Arc<fontdb::Database>)>,
-    refresh: Option<Arc<OnceLock<Arc<fontdb::Database>>>>,
+    cached: Option<(Instant, Arc<FontDiscovery>)>,
+    refresh: Option<Arc<OnceLock<Arc<FontDiscovery>>>>,
 }
 
 static DATABASE: Mutex<DatabaseCache> = Mutex::new(DatabaseCache {
@@ -275,15 +279,33 @@ static DATABASE: Mutex<DatabaseCache> = Mutex::new(DatabaseCache {
     refresh: None,
 });
 
-fn prepare_fonts(
-    db: Arc<fontdb::Database>,
-    fonts_config: Option<&str>,
-) -> Arc<FontSet> {
-    let fonts = load_fonts_from_database(db, fonts_config);
-    for face in &fonts.faces {
-        face.load();
+// Face IDs and fallback coverage belong to one scan. Size, scale and shaping
+// plans belong to the window and do not affect which faces we load.
+struct FontDiscovery {
+    database: Arc<fontdb::Database>,
+    sets: Mutex<HashMap<Option<String>, Weak<FontSet>>>,
+}
+
+impl FontDiscovery {
+    fn prepare_fonts(
+        &self,
+        config: Option<&str>,
+    ) -> Arc<FontSet> {
+        let key = config.map(str::to_owned);
+        // Serialize preparation within this scan so simultaneous launches
+        // cannot build duplicate sets. Rendering never takes this lock.
+        let mut sets = self.sets.lock().expect("prepared font sets");
+        if let Some(fonts) = sets.get(&key).and_then(Weak::upgrade) {
+            return fonts;
+        }
+        sets.retain(|_, fonts| fonts.strong_count() != 0);
+        let fonts = Arc::new(load_fonts_from_database(self.database.clone(), config));
+        for face in &fonts.faces {
+            face.load();
+        }
+        sets.insert(key, Arc::downgrade(&fonts));
+        fonts
     }
-    Arc::new(fonts)
 }
 
 pub(crate) fn load_fonts_from_database(
@@ -434,7 +456,7 @@ fn load_fonts(
         {
             let db = db.clone();
             drop(cache);
-            output.publish(prepare_fonts(db, config));
+            output.publish(db.prepare_fonts(config));
             return;
         }
         let cached = cached.filter(|_| !rescan).map(|(_, db)| db.clone());
@@ -443,16 +465,19 @@ fn load_fonts(
     };
 
     if let Some(db) = cached {
-        output.publish_cached(prepare_fonts(db, config));
+        output.publish_cached(db.prepare_fonts(config));
     }
     let db = refresh.get_or_init(|| {
-        let db = Arc::new(scan());
+        let db = Arc::new(FontDiscovery {
+            database: Arc::new(scan()),
+            sets: Mutex::default(),
+        });
         let mut cache = cache.lock().expect("system font database");
         cache.cached = Some((now(), db.clone()));
         cache.refresh = None;
         db
     });
-    output.publish(prepare_fonts(db.clone(), config));
+    output.publish(db.prepare_fonts(config));
 }
 
 pub(crate) fn start_background_font_load(
@@ -544,19 +569,24 @@ pub(crate) fn load_font(
 }
 
 fn shared_font_data_from_source(source: &fontdb::Source) -> Option<SharedFontData> {
-    match source {
-        fontdb::Source::Binary(data) => Some(data.clone()),
-        fontdb::Source::File(path) => {
-            // Own the bytes so font updates cannot mutate a live shaping
-            // snapshot.
-            let data = std::fs::read(path).ok()?;
-            Some(Arc::new(data))
-        }
-        fontdb::Source::SharedFile(path, _) => {
-            let data = std::fs::read(path).ok()?;
-            Some(Arc::new(data))
-        }
+    let path = match source {
+        fontdb::Source::Binary(data) => return Some(data.clone()),
+        fontdb::Source::File(path) | fontdb::Source::SharedFile(path, _) => path,
+    };
+    // A replacement can have the same path and size. Compare owned bytes
+    // across scans so updates cannot change a live shaping snapshot.
+    static FILES: LazyLock<Mutex<HashMap<PathBuf, Weak<Vec<u8>>>>> = LazyLock::new(Mutex::default);
+    let bytes = std::fs::read(path).ok()?;
+    let mut files = FILES.lock().expect("font file snapshots");
+    if let Some(previous) = files.get(path).and_then(Weak::upgrade)
+        && *previous == bytes
+    {
+        return Some(previous);
     }
+    files.retain(|_, data| data.strong_count() != 0);
+    let data = Arc::new(bytes);
+    files.insert(path.clone(), Arc::downgrade(&data));
+    Some(data)
 }
 
 pub(crate) fn lazy_font_face(
@@ -626,18 +656,21 @@ mod tests {
             || panic!("fresh database must not be scanned again"),
         );
         assert!(recent.sync_loaded_fonts());
+        assert!(Arc::ptr_eq(&old.fonts, &recent.fonts));
         assert_eq!(indices(&mut recent), [1, MISSING_FONT_INDEX]);
 
         let (mut new, pending) = launch();
         let refresh_time = || start + DATABASE_MAX_AGE;
         load_fonts(&pending, &cache, Some(config), false, refresh_time, || {
             new.wait_for_initial_fonts(Duration::ZERO);
+            assert!(Arc::ptr_eq(&old.fonts, &new.fonts));
             assert_eq!(indices(&mut new), [1, MISSING_FONT_INDEX]);
             assert!(!new.sync_loaded_fonts());
             installed
         });
         let metrics = (new.cell_width, new.cell_height);
         assert!(new.sync_loaded_fonts());
+        assert!(!Arc::ptr_eq(&old.fonts, &new.fonts));
         assert_eq!(indices(&mut new), [1, 3]);
         assert_eq!((new.cell_width, new.cell_height), metrics);
         assert!(!new.sync_loaded_fonts());
@@ -648,7 +681,54 @@ mod tests {
             panic!("new windows must reuse a completed refresh");
         });
         assert!(subsequent.sync_loaded_fonts());
+        assert!(Arc::ptr_eq(&new.fonts, &subsequent.fonts));
         assert_eq!(indices(&mut subsequent), [1, 3]);
+    }
+
+    #[test]
+    fn concurrent_launches_share_only_matching_live_sets() {
+        let mut database = fontdb::Database::new();
+        database.push_face_info(fixture_face("Primary", 'A' as u16, false));
+        database.push_face_info(fixture_face("Other", 'B' as u16, false));
+        let cache = Mutex::new(DatabaseCache::default());
+        let load = |config| {
+            let output = FontLoad::default();
+            load_fonts(&output, &cache, Some(config), false, Instant::now, || {
+                database.clone()
+            });
+            output.fonts.into_inner().unwrap()
+        };
+        let first = thread::scope(|scope| {
+            let worker = scope.spawn(|| load("Primary"));
+            let first = load("Primary");
+            assert!(Arc::ptr_eq(&first, &worker.join().unwrap()));
+            first
+        });
+        let other = load("Other");
+        assert!(!Arc::ptr_eq(&first, &other));
+        let weak = Arc::downgrade(&first);
+        drop(first);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn rediscovery_shares_unchanged_bytes_but_detects_same_size_replacements() {
+        let path =
+            std::env::temp_dir().join(format!("term41-shared-font-{}.ttf", std::process::id()));
+        let source = fontdb::Source::File(path.clone());
+        std::fs::write(&path, b"first").unwrap();
+        let first = shared_font_data_from_source(&source).unwrap();
+        let second = shared_font_data_from_source(&source).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        std::fs::write(&path, b"other").unwrap();
+        let replacement = shared_font_data_from_source(&source).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(font_bytes(&replacement), b"other");
+        assert_eq!(font_bytes(&first), b"first");
+        assert!(shared_font_data_from_source(&source).is_none());
+        let weak = Arc::downgrade(&replacement);
+        drop(replacement);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
