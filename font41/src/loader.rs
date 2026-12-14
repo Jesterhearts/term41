@@ -432,7 +432,12 @@ static DATABASE: Mutex<DatabaseCache> = Mutex::new(DatabaseCache {
 // plans belong to the window and do not affect which faces we load.
 struct FontDiscovery {
     database: Arc<fontdb::Database>,
-    sets: Mutex<HashMap<Option<String>, Weak<FontSet>>>,
+    sets: Mutex<HashMap<Option<String>, PreparedSet>>,
+}
+
+enum PreparedSet {
+    Loading(Arc<OnceLock<Arc<FontSet>>>),
+    Ready(Weak<FontSet>),
 }
 
 impl FontDiscovery {
@@ -441,19 +446,38 @@ impl FontDiscovery {
         config: Option<&str>,
     ) -> Arc<FontSet> {
         let key = config.map(str::to_owned);
-        // Serialize preparation within this scan so simultaneous launches
-        // cannot build duplicate sets. Rendering never takes this lock.
-        let mut sets = self.sets.lock().expect("prepared font sets");
-        if let Some(fonts) = sets.get(&key).and_then(Weak::upgrade) {
-            return fonts;
-        }
-        sets.retain(|_, fonts| fonts.strong_count() != 0);
-        let fonts = Arc::new(load_fonts_from_database(self.database.clone(), config));
-        for face in &fonts.faces {
-            face.load();
-        }
-        sets.insert(key, Arc::downgrade(&fonts));
-        fonts
+        let loading = {
+            let mut sets = self.sets.lock().expect("prepared font sets");
+            match sets.get(&key) {
+                Some(PreparedSet::Loading(loading)) => loading.clone(),
+                Some(PreparedSet::Ready(fonts)) if let Some(fonts) = fonts.upgrade() => {
+                    return fonts;
+                }
+                _ => {
+                    sets.retain(|_, entry| match entry {
+                        PreparedSet::Loading(_) => true,
+                        PreparedSet::Ready(fonts) => fonts.strong_count() != 0,
+                    });
+                    let loading = Arc::new(OnceLock::new());
+                    sets.insert(key.clone(), PreparedSet::Loading(loading.clone()));
+                    loading
+                }
+            }
+        };
+
+        // Only windows with the same configuration wait for file reads and
+        // parsing.
+        loading
+            .get_or_init(|| {
+                let fonts = Arc::new(load_fonts_from_database(self.database.clone(), config));
+                for face in &fonts.faces {
+                    face.load();
+                }
+                let mut sets = self.sets.lock().expect("prepared font sets");
+                sets.insert(key, PreparedSet::Ready(Arc::downgrade(&fonts)));
+                fonts
+            })
+            .clone()
     }
 }
 
@@ -844,6 +868,34 @@ mod tests {
         assert!(subsequent.sync_loaded_fonts());
         assert!(Arc::ptr_eq(&new.fonts, &subsequent.fonts));
         assert_eq!(indices(&mut subsequent), [1, 3]);
+    }
+
+    #[test]
+    fn reading_font_bytes_leaves_the_set_cache_available() {
+        struct Probe(Weak<FontDiscovery>, Arc<AtomicBool>);
+
+        impl AsRef<[u8]> for Probe {
+            fn as_ref(&self) -> &[u8] {
+                let discovery = self.0.upgrade().unwrap();
+                assert!(discovery.sets.try_lock().is_ok());
+                self.1.store(true, Ordering::Relaxed);
+                crate::FAIRFAX_HD
+            }
+        }
+
+        let read = Arc::new(AtomicBool::new(false));
+        let discovery = Arc::new_cyclic(|weak| {
+            let mut database = fontdb::Database::new();
+            let mut face = fixture_face("Primary", 'A' as u16, false);
+            face.source = fontdb::Source::Binary(Arc::new(Probe(weak.clone(), read.clone())));
+            database.push_face_info(face);
+            FontDiscovery {
+                database: Arc::new(database),
+                sets: Mutex::default(),
+            }
+        });
+        discovery.prepare_fonts(Some("Primary"));
+        assert!(read.load(Ordering::Relaxed));
     }
 
     #[test]
