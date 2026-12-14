@@ -703,6 +703,32 @@ fn private_use_skips_system_discovery_and_unrelated_installed_faces() {
 }
 
 #[test]
+fn configured_nerd_font_skips_automatic_symbol_fallback() {
+    let mut db = fontdb::Database::new();
+    db.push_face_info(fixture_face("Text", 0x0915, false));
+    db.push_face_info(fixture_face("Chosen Nerd Font", 0xe0b0, false));
+    db.push_face_info(fixture_face("Other Nerd Font Mono", 0xe0a0, false));
+    let mut fonts = fixture_system(db, Some("Text, Chosen Nerd Font"));
+    assert_eq!(fonts.fonts.final_font_index(), 2);
+    let glyphs = fonts.shape_row(&[SmolStr::new("\u{e0b0}")], &[CellAttrs::empty()]);
+    assert_eq!((glyphs[0].font_index, glyphs[0].glyph_id), (1, 1));
+}
+
+#[test]
+fn nerd_font_discovery_uses_the_first_usable_regular_face_per_family() {
+    let mut db = fontdb::Database::new();
+    let mut bold = fixture_face("Test Nerd Font", 0xe0a0, false);
+    bold.weight = fontdb::Weight::BOLD;
+    db.push_face_info(bold);
+    db.push_face_info(fixture_face("Test Nerd Font", 0x0915, false));
+    db.push_face_info(fixture_face("Test Nerd Font", 0xe0b0, false));
+    db.push_face_info(fixture_face("TEST NERD FONT", 0xe0a0, false));
+    let mut fonts = fixture_system(db, None);
+    let glyphs = fonts.shape_row(&[SmolStr::new("\u{e0b0}")], &[CellAttrs::empty()]);
+    assert_eq!((glyphs[0].font_index, glyphs[0].glyph_id), (0, 1));
+}
+
+#[test]
 fn installed_fallback_respects_configured_and_nerd_symbol_priority() {
     let mut db = fontdb::Database::new();
     db.push_face_info(fixture_face("Installed", 0x0915, false));

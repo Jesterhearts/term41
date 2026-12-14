@@ -108,6 +108,9 @@ pub(crate) fn append_nerd_symbol_fallback(
     fonts: &mut Vec<Arc<LazyFontFace>>,
     loaded_face_ids: &mut HashSet<fontdb::ID>,
 ) {
+    if fonts.iter().any(|font| font.is_nerd_symbol_hint) {
+        return;
+    }
     let Some((id, family_name)) = pick_nerd_symbol_face(db, loaded_face_ids) else {
         return;
     };
@@ -125,51 +128,59 @@ fn pick_nerd_symbol_face(
     db: &fontdb::Database,
     loaded_face_ids: &HashSet<fontdb::ID>,
 ) -> Option<(fontdb::ID, String)> {
-    db.faces()
+    let mut candidates: Vec<_> = db
+        .faces()
         .filter(|face| !loaded_face_ids.contains(&face.id))
         .filter_map(|face| {
-            let family_priority = nerd_symbol_family_priority(face)?;
-            let glyph_score = db
-                .with_face_data(face.id, nerd_symbol_coverage_score)
-                .unwrap_or_default();
-            if glyph_score == 0 {
-                return None;
-            }
-
+            let (name, priority) = nerd_symbol_family(face)?;
             let regular_style = face.weight == fontdb::Weight::NORMAL
                 && face.style == fontdb::Style::Normal
                 && face.stretch == fontdb::Stretch::Normal;
-            let rank = (glyph_score, family_priority, regular_style, face.monospaced);
-            let family_name = face
-                .families
-                .iter()
-                .find_map(|(name, _)| is_nerd_symbol_family(name).then(|| name.clone()))
-                .unwrap_or_else(|| face.post_script_name.clone());
-            Some((rank, face.id, family_name))
+            Some((name, priority, regular_style, face))
+        })
+        .collect();
+    candidates.sort_by_key(|&(_, _, regular, face)| (!regular, !face.monospaced));
+
+    // Try another style only if the preferred face has no usable symbols.
+    let mut scored = HashSet::new();
+    candidates
+        .into_iter()
+        .filter_map(|(name, priority, regular, face)| {
+            let key = name.to_lowercase();
+            if scored.contains(&key) {
+                return None;
+            }
+            let glyph_score = db.with_face_data(face.id, nerd_symbol_coverage_score)?;
+            if glyph_score == 0 {
+                return None;
+            }
+            scored.insert(key);
+            debug!("Nerd Font symbol fallback candidate: {name} (score={glyph_score})");
+            let rank = (glyph_score, priority, regular, face.monospaced);
+            Some((rank, face.id, name))
         })
         .max_by_key(|(rank, _, _)| *rank)
-        .map(|(_, id, family_name)| (id, family_name))
+        .map(|(_, id, name)| (id, name.to_owned()))
 }
 
 pub(crate) fn nerd_symbol_family_priority(face: &fontdb::FaceInfo) -> Option<u8> {
+    nerd_symbol_family(face).map(|(_, priority)| priority)
+}
+
+fn nerd_symbol_family(face: &fontdb::FaceInfo) -> Option<(&str, u8)> {
     face.families
         .iter()
         .filter_map(|(name, _)| {
-            debug!("checking family {name} for Nerd Font symbol fallback");
-            let name = name.to_lowercase();
-            if name.contains(NERD_SYMBOL_FAMILY_MONO) {
-                Some(2)
-            } else if name.contains(NERD_SYMBOL_FAMILY) {
-                Some(1)
+            let normalized = name.to_lowercase();
+            if normalized.contains(NERD_SYMBOL_FAMILY_MONO) {
+                Some((name.as_str(), 2))
+            } else if normalized.contains(NERD_SYMBOL_FAMILY) {
+                Some((name.as_str(), 1))
             } else {
                 None
             }
         })
-        .max()
-}
-
-fn is_nerd_symbol_family(name: &str) -> bool {
-    name.to_lowercase().contains(NERD_SYMBOL_FAMILY)
+        .max_by_key(|&(_, priority)| priority)
 }
 
 fn nerd_symbol_coverage_score(

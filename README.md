@@ -470,8 +470,9 @@ Some individual settings accept invalid values by using their field defaults. Ru
 level logging to see parsing issues.
 
 Private-use characters have no standard meaning. Term41 uses downloaded glyphs, Nerd Font symbols,
-the families listed in `fonts`, and the embedded Fairfax HD font for these characters. If none
-provides a glyph, Term41 shows a box instead of searching unrelated system fonts.
+the families listed in `fonts`, and the embedded Fairfax HD font for these characters. Term41
+searches for an installed Nerd Font only if it could not load one from `fonts`. If none of these
+sources provides a glyph, Term41 shows a box instead of searching unrelated system fonts.
 
 `font_supersampling` controls how many samples per axis are used for outline glyphs and COLR or SVG
 color glyphs, including vector emoji. Bitmap emoji use the images embedded in the font and average
