@@ -90,6 +90,7 @@ struct CachedBackground {
     playback: BackgroundPlayback,
     frame: Option<Arc<BackgroundFrame>>,
     dim: f32,
+    startup: bool,
 }
 
 impl CachedBackground {
@@ -98,6 +99,7 @@ impl CachedBackground {
         dim: f32,
     ) {
         self.dim = dim;
+        self.startup = false;
         self.playback.set_active(dim != 0.0);
     }
 
@@ -110,8 +112,22 @@ impl CachedBackground {
         if self.dim == 0.0 {
             return (false, None);
         }
+        if self.startup {
+            // The window thread must not wait on decoder state or request
+            // animation redraws while the compositor is configuring the window.
+            if self.frame.is_none() {
+                self.frame = self.playback.snapshot();
+            }
+            let painted = self.frame.as_ref().is_some_and(|frame| {
+                images::paint_startup_preview(buffer, width, height, frame, self.dim)
+            });
+            return (painted, None);
+        }
         if let Some(frame) = self.playback.advance() {
             self.frame = Some(frame);
+        } else if self.playback.last_sequence() == 0 && !self.playback.is_usable() {
+            self.frame = None;
+            return (false, None);
         }
         let has_wallpaper = self
             .frame
@@ -234,6 +250,9 @@ impl StartupPresenter {
         self.surface.resize(width, height)?;
         let mut buffer = self.surface.buffer_mut()?;
         buffer.fill(0);
+        if let Some(background) = &mut self.background {
+            background.paint(&mut buffer, width.get() as usize, height.get() as usize);
+        }
         window.pre_present_notify();
         buffer.present()
     }
@@ -255,6 +274,26 @@ impl StartupPresenter {
         self.gutter_enabled = gutter;
         self.glyph_cache.clear();
         self.terminal.rows.invalidate();
+    }
+
+    /// Hold one frame until the GPU takes over or the software loop calls
+    /// `set_background` to start the animation clock.
+    pub fn set_startup_background(
+        &mut self,
+        path: PathBuf,
+        dim: f32,
+        mut playback: BackgroundPlayback,
+        frame: Option<Arc<BackgroundFrame>>,
+    ) {
+        let dim = dim.clamp(0.0, 1.0);
+        playback.set_active(false);
+        self.background = Some(CachedBackground {
+            path,
+            playback,
+            frame,
+            dim,
+            startup: true,
+        });
     }
 
     pub fn set_background(
@@ -282,6 +321,7 @@ impl StartupPresenter {
                 playback,
                 frame: None,
                 dim,
+                startup: false,
             })
         });
     }
@@ -304,6 +344,7 @@ impl StartupPresenter {
             playback,
             frame: Some(first),
             dim,
+            startup: false,
         });
     }
 
@@ -1112,6 +1153,33 @@ fn paint_card_spans(
 mod tests {
     use super::*;
 
+    #[test]
+    fn startup_paints_the_preview_until_playback_supplies_pixels() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../resources/icon.png");
+        let playback = BackgroundPlayback::open_with_activity(&path, false, false).unwrap();
+        let mut background = CachedBackground {
+            path,
+            playback,
+            frame: Some(Arc::new(BackgroundFrame {
+                width: 4,
+                height: 1,
+                pixels: vec![
+                    0, 0, 0, 255, 200, 100, 40, 255, 120, 40, 20, 255, 0, 0, 0, 255,
+                ],
+                delay: None,
+            })),
+            dim: 0.5,
+            startup: true,
+        };
+        let mut buffer = [0; 2];
+        assert_eq!(background.paint(&mut buffer, 2, 1), (true, None));
+        assert_eq!(buffer, [0x643214, 0x3c140a]);
+        let live = background.playback.clone().first_frame().unwrap();
+        background.set_dim(0.5);
+        assert!(background.paint(&mut buffer, 2, 1).0);
+        assert!(Arc::ptr_eq(background.frame.as_ref().unwrap(), &live));
+    }
+
     #[cfg(feature = "oxideav")]
     #[test]
     fn hidden_wallpaper_retains_frame_without_scheduling_redraw() {
@@ -1124,6 +1192,7 @@ mod tests {
             playback,
             frame: Some(first.clone()),
             dim: 0.0,
+            startup: false,
         };
         let mut buffer = [0; 1];
         assert_eq!(background.paint(&mut buffer, 1, 1), (false, None));

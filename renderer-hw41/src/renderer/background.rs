@@ -153,6 +153,7 @@ pub(crate) fn start_load(
     path: PathBuf,
     dim: f32,
     reload: bool,
+    playback: Option<BackgroundPlayback>,
 ) -> Option<BackgroundLoad> {
     let (sender, result) = mpsc::sync_channel(1);
     let source = path.clone();
@@ -165,7 +166,10 @@ pub(crate) fn start_load(
             if cancel_load.load(std::sync::atomic::Ordering::Acquire) {
                 return;
             }
-            let playback = BackgroundPlayback::open_with_activity(&source, reload, false);
+            let playback = playback.map_or_else(
+                || BackgroundPlayback::open_with_activity(&source, reload, false),
+                Ok,
+            );
             let loaded = playback
                 .inspect_err(|error| warn!("Cannot open background {}: {error}", source.display()))
                 .ok()

@@ -14,6 +14,7 @@ use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
 use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
@@ -56,6 +57,28 @@ pub struct BackgroundFrame {
     pub height: u32,
     /// Time to show this frame. A static image has no delay.
     pub delay: Option<Duration>,
+}
+
+impl BackgroundFrame {
+    /// Bound the work needed to read and paint a preview on the window thread.
+    pub fn preview(
+        &self,
+        max_side: u32,
+    ) -> Option<BackgroundFrame> {
+        let (width, height) = BackgroundUpload::new((self.width, self.height), max_side)?.size();
+        let source = image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(
+            self.width,
+            self.height,
+            self.pixels.as_slice(),
+        )?;
+        let pixels = image::imageops::thumbnail(&source, width, height).into_raw();
+        Some(BackgroundFrame {
+            pixels,
+            width,
+            height,
+            delay: None,
+        })
+    }
 }
 
 /// A view of a shared decoder's current frame, with its own last-seen frame
@@ -185,7 +208,19 @@ impl BackgroundPlayback {
         reload: bool,
         active: bool,
     ) -> io::Result<Self> {
-        open_playback(path, reload, active)
+        open_playback(path, reload, active, None).map(|(playback, _)| playback)
+    }
+
+    /// Start decoding without starting the clock. The cache key describes the
+    /// opened file, even if the path is replaced while the decoder starts.
+    /// A new decoder sends its first animated frame before advancing. Joining
+    /// an existing decoder disconnects the receiver instead of caching a later
+    /// frame.
+    pub fn open_for_startup(
+        path: &Path,
+        first: mpsc::Sender<Arc<BackgroundFrame>>,
+    ) -> io::Result<(Self, u64)> {
+        open_playback(path, false, false, Some(first))
     }
 
     /// Join the current generation without starting a decoder on a cache miss.
@@ -236,6 +271,16 @@ impl BackgroundPlayback {
     /// decoding.
     pub fn advance(&mut self) -> Option<Arc<BackgroundFrame>> {
         self.advance_borrowed().as_deref().cloned()
+    }
+
+    /// Sample a published frame without activating playback, waiting for the
+    /// decoder, or consuming the first frame of the live renderer.
+    pub fn snapshot(&self) -> Option<Arc<BackgroundFrame>> {
+        let shared = &self.source.0;
+        shared
+            .read_frame(&shared.schedule(), &mut 0)
+            .as_deref()
+            .cloned()
     }
 
     /// Pin just the selected slot while uploading its pixels. Drop the guard
@@ -569,12 +614,20 @@ fn open_playback(
     path: &Path,
     reload: bool,
     active: bool,
-) -> io::Result<BackgroundPlayback> {
+    first: Option<mpsc::Sender<Arc<BackgroundFrame>>>,
+) -> io::Result<(BackgroundPlayback, u64)> {
+    use std::hash::DefaultHasher;
+    use std::hash::Hash;
+    use std::hash::Hasher;
+
     let (key, file) = open_source_file(path)?;
+    let mut hash = DefaultHasher::new();
+    key.hash(&mut hash);
+    let fingerprint = hash.finish();
     let mut sources = SOURCES.lock().unwrap();
     sources.retain(|_, source| source.strong_count() != 0);
     if !reload && let Some(source) = find_source(&sources, &key) {
-        return Ok(BackgroundPlayback::new(source, active));
+        return Ok((BackgroundPlayback::new(source, active), fingerprint));
     }
 
     let shared = Arc::new(SharedFrames::default());
@@ -584,9 +637,9 @@ fn open_playback(
     let path = key.path.clone();
     std::thread::Builder::new()
         .name("bg-decoder".into())
-        .spawn(move || decode_background(worker, file, &path))?;
+        .spawn(move || decode_background(worker, file, &path, first))?;
     sources.insert(key, Arc::downgrade(&source));
-    Ok(playback)
+    Ok((playback, fingerprint))
 }
 
 fn publish_frame(
@@ -679,7 +732,10 @@ fn decode_background(
     worker: PlaybackLease,
     file: File,
     path: &Path,
+    preview: Option<mpsc::Sender<Arc<BackgroundFrame>>>,
 ) {
+    #[cfg(not(feature = "oxideav"))]
+    drop(preview);
     let mut bytes = Vec::new();
     let mut input = file.take((MAX_SOURCE_BYTES + 1) as u64);
     let mut chunk = [0; 64 * 1024];
@@ -727,6 +783,11 @@ fn decode_background(
         };
         if !publish_frame(&worker.0, first) || second.is_none() {
             return;
+        }
+        if let Some(sender) = preview
+            && let Some(frame) = worker.0.read_frame(&worker.0.schedule(), &mut 0)
+        {
+            let _ = sender.send(frame.clone());
         }
         let mut next = second;
         loop {
@@ -797,6 +858,47 @@ mod tests {
     use super::SharedFrames;
     use super::is_animated_format;
     use super::publish_frame;
+
+    #[test]
+    fn startup_snapshot_does_not_wait_for_the_decoder_or_start_the_clock() {
+        let shared = Arc::new(SharedFrames::default());
+        let playback = BackgroundPlayback::new(Arc::new(PlaybackLease(shared.clone())), false);
+        assert!(playback.snapshot().is_none());
+        assert!(publish_frame(
+            &shared,
+            test_frame(42, Duration::from_millis(1))
+        ));
+        let state = shared.state.lock().unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let frame = playback.snapshot().unwrap();
+            sender
+                .send((frame.pixels[0], playback.last_sequence()))
+                .unwrap();
+        });
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(2)).unwrap(),
+            (42, 0)
+        );
+        assert_eq!(state.active, 0);
+        assert!(state.next_frame_at.is_none());
+        drop(state);
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn startup_preview_preserves_aspect_and_limits_the_long_side() {
+        let frame = BackgroundFrame {
+            width: 2,
+            height: 4,
+            pixels: [32, 64, 128, 255].repeat(8),
+            delay: Some(Duration::from_millis(1)),
+        };
+        let preview = frame.preview(2).unwrap();
+        assert_eq!((preview.width, preview.height), (1, 2));
+        assert_eq!(preview.pixels, [32, 64, 128, 255].repeat(2));
+        assert_eq!(preview.delay, None);
+    }
 
     #[cfg(feature = "oxideav")]
     #[test]

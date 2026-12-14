@@ -46,6 +46,7 @@ use crate::renderer::RenderEvent;
 use crate::renderer::RenderHost;
 use crate::renderer::RenderRestartSettings;
 use crate::renderer::compute_gutter_width;
+use crate::renderer::startup_background::StartupBackground;
 use crate::session;
 use crate::session::LaunchEnvironment;
 use crate::window_host::CommandRuntime;
@@ -91,6 +92,8 @@ pub(super) enum WindowStart {
 }
 
 pub(crate) struct PreparedWindow {
+    pending_background: mpsc::Receiver<StartupBackground>,
+    background: Option<StartupBackground>,
     cwd: Option<PathBuf>,
     environment: Option<LaunchEnvironment>,
     umask: Option<u16>,
@@ -361,6 +364,9 @@ impl PendingWindow {
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 match &mut self.phase {
                     WindowLaunchPhase::Configuring(config) => {
+                        config
+                            .prepared
+                            .install_ready_background(self.surface.presenter.as_mut());
                         if self.surface.resize(size) {
                             config.resized(size, now);
                         }
@@ -427,6 +433,20 @@ pub(super) fn presentation_failure(startup: &StartupState) -> Option<&'static st
 }
 
 impl PreparedWindow {
+    fn install_ready_background(
+        &mut self,
+        presenter: Option<&mut StartupPresenter>,
+    ) {
+        if let Ok(background) = self.pending_background.try_recv()
+            && background.matches(self.config.background_image.as_deref())
+        {
+            if let Some(presenter) = presenter {
+                background.install(presenter, self.config.background_opacity);
+            }
+            self.background = Some(background);
+        }
+    }
+
     fn reconcile_config(
         &mut self,
         current: config41::Config,
@@ -452,6 +472,7 @@ fn prepare_window(
     umask: Option<u16>,
 ) -> PreparedWindow {
     let config = config41::config();
+    let pending_background = crate::renderer::startup_background::prepare(&config);
     let font_system = tracing::debug_span!("init_font_system").in_scope(|| {
         FontSystem::new(
             config.fonts.clone(),
@@ -465,6 +486,8 @@ fn prepare_window(
         WindowStart::Session(command) => (session::next_tab_id(), None, Some(command)),
     };
     PreparedWindow {
+        pending_background,
+        background: None,
         cwd,
         environment,
         umask,
@@ -592,6 +615,7 @@ fn create_pending_surface(
         config.gutter,
         app_started,
     );
+    prepared.install_ready_background(presenter.as_mut());
     let ready = match &mut presenter {
         None => Err("software: cannot create a drawing surface".into()),
         Some(presenter) if prepared.command.is_some() => presenter
@@ -1040,11 +1064,13 @@ impl AppHost {
         // Configuration can change while the worker is opening the PTY.
         // Apply it before the terminal starts interpreting child output.
         prepared.reconcile_config(config41::config());
+        prepared.install_ready_background(presenter.as_mut());
         if let Some(session) = &session {
             crate::renderer::grid::apply_tab_settings(&session.tab, &prepared.config);
         }
         let initial_size = session.is_some().then(|| size.into());
         let PreparedWindow {
+            background,
             cwd,
             environment,
             umask,
@@ -1188,7 +1214,14 @@ impl AppHost {
                         tab_id,
                         cwd,
                     );
-                    renderer.run(window, display, startup_release_rx, start_time, app_started)
+                    renderer.run(
+                        window,
+                        display,
+                        startup_release_rx,
+                        start_time,
+                        app_started,
+                        background,
+                    )
                 }))
                 .unwrap_or(Err("render thread panicked"));
                 proxy.send_lifecycle_event(WindowLifecycleEvent::RenderStopped(result));

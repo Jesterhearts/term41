@@ -5,6 +5,47 @@ use terminal41::VisibleImage;
 
 use super::raster::blend_rgba_over;
 
+/// Sample the held startup frame once per output pixel. Full filtering can
+/// otherwise delay the first window configuration, especially for 4K video.
+pub(super) fn paint_startup_preview(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    frame: &BackgroundFrame,
+    dim: f32,
+) -> bool {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    let pixels = frame.pixels.as_chunks::<4>().0;
+    if width == 0 || height == 0 || w == 0 || h == 0 || w.checked_mul(h) != Some(pixels.len()) {
+        return false;
+    }
+    let [left, top, span_x, span_y] = renderer41::layout::wallpaper_cover_rect(
+        [width as f32, height as f32],
+        [w as f32, h as f32],
+    );
+    let scale_x = w as f32 / span_x;
+    let scale_y = h as f32 / span_y;
+    let columns: Vec<_> = (0..width)
+        .map(|x| (((x as f32 + 0.5 - left) * scale_x) as usize).min(w - 1))
+        .collect();
+    let channels: [u8; 256] = std::array::from_fn(|value| (value as f32 * dim).round() as u8);
+    for (y, row) in buffer.chunks_exact_mut(width).enumerate() {
+        let source_y = (((y as f32 + 0.5 - top) * scale_y) as usize).min(h - 1);
+        let source = &pixels[source_y * w..][..w];
+        for (dst, &x) in row.iter_mut().zip(&columns) {
+            let [r, g, b, a] = source[x];
+            *dst = blend_rgba_over(
+                *dst,
+                channels[r as usize],
+                channels[g as usize],
+                channels[b as usize],
+                a,
+            );
+        }
+    }
+    true
+}
+
 pub(super) fn paint_cached_background(
     buffer: &mut [u32],
     width: usize,

@@ -4,6 +4,7 @@ pub(crate) mod grid;
 mod input_encoding;
 mod pasted_background;
 pub(crate) mod script_status;
+pub(crate) mod startup_background;
 pub(crate) mod sticky_prompt;
 pub(crate) mod tab_launch;
 pub(crate) mod tab_presentation;
@@ -488,6 +489,7 @@ impl RenderHost {
         startup_release_rx: mpsc::Receiver<Vec<Tab>>,
         start_time: Instant,
         app_started: Instant,
+        background: Option<startup_background::StartupBackground>,
     ) -> Result<(), &'static str> {
         self.window = Some(window.clone());
         self.sync_input_state();
@@ -511,9 +513,9 @@ impl RenderHost {
 
         cfg_if::cfg_if! {
             if #[cfg(feature = "hardware-accelerated")] {
-                self.run_hardware_loop(window, display, startup_release_rx, start_time, app_started)
+                self.run_hardware_loop(window, display, startup_release_rx, start_time, app_started, background)
             } else {
-                let _ = (display, start_time, app_started);
+                let _ = (display, start_time, app_started, background);
                 info!("hardware acceleration disabled; using software rendering");
                 self.run_software_loop(&startup_release_rx);
                 Ok(())
@@ -529,6 +531,7 @@ impl RenderHost {
         startup_release_rx: mpsc::Receiver<Vec<Tab>>,
         start_time: Instant,
         app_started: Instant,
+        background: Option<startup_background::StartupBackground>,
     ) -> Result<(), &'static str> {
         let power_preference = self.config.power_preference;
         let prepared = self.prepare_gpu(&startup_release_rx, move || {
@@ -539,6 +542,7 @@ impl RenderHost {
             return Ok(());
         }
         let Some(prepared) = prepared else {
+            drop(background);
             error!("gpu: initialization failed; continuing with software rendering");
             self.proxy.send_event(WindowMessage::UseSoftwareRenderer);
             self.run_software_frames();
@@ -556,6 +560,7 @@ impl RenderHost {
             match result.recv() {
                 Ok(Some(surface)) => surface,
                 Ok(None) => {
+                    drop(background);
                     self.proxy.send_event(WindowMessage::UseSoftwareRenderer);
                     self.run_software_frames();
                     return Ok(());
@@ -591,12 +596,25 @@ impl RenderHost {
                 app_started,
             )
         });
-        let Some(renderer) = renderer else {
+        let Some(mut renderer) = renderer else {
+            drop(background);
             self.restore_software_renderer();
             return Ok(());
         };
+        let path = effective_bg_path(&self.config);
+        if let Some(background) =
+            background.filter(|bg| bg.matches(path.as_deref()) && bg.playback.is_usable())
+        {
+            renderer.set_startup_background(
+                background.path,
+                self.config.background_opacity,
+                background.playback,
+                background.preview,
+            );
+        } else {
+            renderer.set_background(path.as_deref(), self.config.background_opacity);
+        }
         self.renderer = Some(renderer);
-        self.update_background(effective_bg_path(&self.config), false);
 
         let mut frames = 0u64;
         let mut first_frame = true;

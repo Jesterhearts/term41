@@ -413,6 +413,11 @@ in a tooltip. term41 does not use the name as a local path.
 Pasting a wallpaper updates the current window and the saved wallpaper used by new windows. Clearing
 the saved wallpaper restores the configured background in all open windows.
 
+For a configured video wallpaper, term41 saves a preview of the first frame in the user cache. On
+later launches, it shows that frame while the video starts. If the file changes or the preview is
+missing, the window opens without waiting for the decoder. The last preview stays in the user cache
+until another video replaces it or you delete `term41/startup-v1.rgba`.
+
 When a wallpaper paste uses native clipboard image conversion, term41 accepts up to 128 MiB of RGBA
 pixels. The clipboard helper also caps its memory use during conversion on Linux and Windows. On
 macOS, the size check applies to the pixels returned by the converter.

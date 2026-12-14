@@ -407,7 +407,7 @@ impl Renderer {
         let bg_image_layout = background::bind_group_layout(&device);
         let image_atlas = ImageAtlasResources::new(&device);
         let background_load = background_image.and_then(|path| {
-            background::start_load(path, background_opacity.clamp(0.0, 1.0), false)
+            background::start_load(path, background_opacity.clamp(0.0, 1.0), false, None)
         });
 
         Some(PreparedRenderer {
@@ -784,6 +784,48 @@ impl Renderer {
         self.load_background(path, opacity, false);
     }
 
+    /// Keep the software wallpaper visible until the shared decoder is ready.
+    pub fn set_startup_background(
+        &mut self,
+        path: std::path::PathBuf,
+        opacity: f32,
+        mut playback: image41::background::BackgroundPlayback,
+        preview: Option<Arc<image41::background::BackgroundFrame>>,
+    ) {
+        let dim = opacity.clamp(0.0, 1.0);
+        playback.set_active(dim != 0.0);
+        let current = playback.advance();
+        let pending = current.is_none();
+        let background = current.or(preview).and_then(|frame| {
+            // A preview can be smaller than the decoded video. Keep its
+            // texture out of the registry shared by live playback.
+            let preview_textures = background::BackgroundTextures::default();
+            Background::from_loaded(
+                &self.device,
+                &self.queue,
+                &self.bg_image_layout,
+                if pending {
+                    &preview_textures
+                } else {
+                    &self.background_textures
+                },
+                path.clone(),
+                dim,
+                (self.surface_config.width, self.surface_config.height),
+                playback.clone(),
+                frame,
+            )
+        });
+        self.install_background(background);
+        // A cached frame is not evidence that decoding succeeded. Keep the
+        // normal completion path for failures and changes in frame dimensions.
+        self.background_load = if pending {
+            background::start_load(path, dim, false, Some(playback))
+        } else {
+            None
+        };
+    }
+
     /// Reload the background after replacing the file at the same path.
     pub fn replace_background(
         &mut self,
@@ -841,7 +883,7 @@ impl Renderer {
         reload: bool,
     ) {
         self.background_load = path.and_then(|path| {
-            background::start_load(path.to_path_buf(), opacity.clamp(0.0, 1.0), reload)
+            background::start_load(path.to_path_buf(), opacity.clamp(0.0, 1.0), reload, None)
         });
         if self.background_load.is_none() {
             self.install_background(None);
