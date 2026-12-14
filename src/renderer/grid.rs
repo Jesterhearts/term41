@@ -35,7 +35,7 @@ pub(crate) fn fit_startup_tab(
     (cols, rows)
 }
 
-pub(super) fn resize_tab_to_grid(
+pub(crate) fn resize_tab_to_grid(
     tab: &Tab,
     cols: u32,
     rows: u32,

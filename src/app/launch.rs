@@ -209,6 +209,7 @@ impl PendingSurface {
 
 struct WindowConfiguration {
     prepared: PreparedWindow,
+    shell: Option<StartingShell>,
     sizing: InitialSizing,
     scale_factor: Option<f64>,
     settle_at: Instant,
@@ -228,10 +229,10 @@ impl WindowConfiguration {
         now: Instant,
     ) -> Self {
         // Wayland can send the tiled size after the first buffer is mapped.
-        // Give that configure a chance to arrive before the child reads its
-        // PTY.
+        // Settle before starting explicit commands or parsing shell output.
         Self {
             prepared,
+            shell: None,
             sizing,
             scale_factor: None,
             settle_at: now + CONFIGURE_SETTLE_TIME,
@@ -579,6 +580,7 @@ fn requested_window_size(prepared: &PreparedWindow) -> Size {
 fn create_pending_surface(
     event_loop: &ActiveEventLoop,
     mut prepared: PreparedWindow,
+    shell: Option<StartingShell>,
     start_time: Instant,
     app_started: Instant,
 ) -> Result<(PendingSurface, WindowConfiguration), LaunchReply> {
@@ -599,7 +601,7 @@ fn create_pending_surface(
         #[cfg(target_os = "linux")]
         std::mem::take(&mut prepared.activation).for_window(event_loop),
     )
-    .map_err(|error| LaunchReply::Failed(error.to_string()))?;
+    .map_err(|error| surface_failure(error.to_string(), shell.is_some()))?;
     #[cfg(target_os = "macos")]
     if let Some(WindowPosition::AppKit(point)) = prepared.position {
         tab_drop::position_macos_window(&window, point);
@@ -623,7 +625,11 @@ fn create_pending_surface(
             .map_err(|error| format!("software: cannot present the initial surface: {error}")),
         Some(_) => Ok(()),
     };
-    check_launch_surface(ready, cfg!(feature = "hardware-accelerated"), false)?;
+    check_launch_surface(
+        ready,
+        cfg!(feature = "hardware-accelerated"),
+        shell.is_some(),
+    )?;
     let surface = PendingSurface {
         window,
         presenter,
@@ -633,10 +639,20 @@ fn create_pending_surface(
         input_events: Vec::new(),
         pointer: None,
     };
-    Ok((
-        surface,
-        WindowConfiguration::new(prepared, sizing, Instant::now()),
-    ))
+    let mut configuration = WindowConfiguration::new(prepared, sizing, Instant::now());
+    configuration.shell = shell;
+    Ok((surface, configuration))
+}
+
+fn surface_failure(
+    error: String,
+    child_started: bool,
+) -> LaunchReply {
+    if child_started {
+        LaunchReply::PossiblyStarted(error)
+    } else {
+        LaunchReply::Failed(error)
+    }
 }
 
 fn check_launch_surface(
@@ -647,38 +663,39 @@ fn check_launch_surface(
     if hardware_available {
         return Ok(());
     }
-    software_result.map_err(|error| {
-        if child_started {
-            LaunchReply::PossiblyStarted(error)
-        } else {
-            LaunchReply::Failed(error)
-        }
-    })
+    software_result.map_err(|error| surface_failure(error, child_started))
+}
+
+fn session_request(
+    prepared: &PreparedWindow,
+    (cols, rows): (u32, u32),
+    command: Option<LaunchCommand>,
+) -> session::SessionRequest {
+    session::SessionRequest {
+        id: prepared.tab_id,
+        cols,
+        rows,
+        scrollback_lines: prepared.config.scrollback_lines,
+        cwd: prepared.cwd.clone(),
+        command,
+        environment: prepared.environment.clone(),
+        umask: prepared.umask,
+        window_sync_epoch: 0,
+    }
 }
 
 fn spawn_prepared_session(
     prepared: &mut PreparedWindow,
-    (cols, rows): (u32, u32),
+    grid: (u32, u32),
     events: WindowEventSender,
 ) -> io::Result<Option<session::Session>> {
-    let config = &prepared.config;
     prepared
         .command
         .take()
         .map(|command| {
             session::spawn_session(
-                session::SessionRequest {
-                    id: prepared.tab_id,
-                    cols,
-                    rows,
-                    scrollback_lines: config.scrollback_lines,
-                    cwd: prepared.cwd.clone(),
-                    command,
-                    environment: prepared.environment.clone(),
-                    umask: prepared.umask,
-                    window_sync_epoch: 0,
-                },
-                config,
+                session_request(prepared, grid, command),
+                &prepared.config,
                 &prepared.font_system,
                 prepared.render_thread_handle.clone(),
                 events,
@@ -698,11 +715,9 @@ fn pty_launch_error(error: io::Error) -> LaunchReply {
     }
 }
 
-fn start_session_worker(
-    setup: SessionSetup,
-    events: WindowEventSender,
+fn run_session_worker(
     workers: &Arc<AtomicUsize>,
-    spawn: impl FnOnce() -> Result<Box<SpawnedSession>, LaunchReply> + Send + 'static,
+    work: impl FnOnce() + Send + 'static,
 ) -> io::Result<()> {
     workers.fetch_add(1, Ordering::AcqRel);
     let lifetime = WindowWorkerLifetime(workers.clone());
@@ -710,19 +725,108 @@ fn start_session_worker(
         .name("window-session".into())
         .spawn(move || {
             let _lifetime = lifetime;
-            if setup.stopped() {
-                return;
-            }
-            let result = catch_unwind(AssertUnwindSafe(spawn)).unwrap_or_else(|_| {
-                Err(LaunchReply::PossiblyStarted(
-                    "Session setup panicked".into(),
-                ))
-            });
-            if !setup.stopped() {
-                events.send(AppEvent::SessionPrepared(setup.address, result));
-            }
+            work();
         })?;
     Ok(())
+}
+
+fn session_result<T>(spawn: impl FnOnce() -> Result<T, LaunchReply>) -> Result<T, LaunchReply> {
+    catch_unwind(AssertUnwindSafe(spawn)).unwrap_or_else(|_| {
+        Err(LaunchReply::PossiblyStarted(
+            "Session setup panicked".into(),
+        ))
+    })
+}
+
+fn start_session_worker(
+    setup: SessionSetup,
+    events: WindowEventSender,
+    workers: &Arc<AtomicUsize>,
+    spawn: impl FnOnce() -> Result<Box<SpawnedSession>, LaunchReply> + Send + 'static,
+) -> io::Result<()> {
+    run_session_worker(workers, move || {
+        if setup.stopped() {
+            return;
+        }
+        let result = session_result(spawn);
+        if !setup.stopped() {
+            events.send(AppEvent::SessionPrepared(setup.address, result));
+        }
+    })
+}
+
+struct SettledWindow {
+    setup: SessionSetup,
+    prepared: PreparedWindow,
+    grid: (u32, u32),
+}
+
+struct StartingShell {
+    settled: mpsc::Sender<SettledWindow>,
+    deadline: Instant,
+}
+
+// Only the worker waits. Dropping the sender on a failed or canceled window
+// releases the session even if the window never acquired an address.
+fn start_shell(
+    prepared: &PreparedWindow,
+    deadline: Instant,
+    events: WindowEventSender,
+    workers: &Arc<AtomicUsize>,
+) -> io::Result<StartingShell> {
+    let request = session_request(prepared, (crate::INITIAL_COLS, crate::INITIAL_ROWS), None);
+    let config = prepared.config.clone();
+    let fonts = prepared.font_system.fork();
+    let renderer = prepared.render_thread_handle.clone();
+    let (settled, window) = mpsc::channel::<SettledWindow>();
+    run_session_worker(workers, move || {
+        let spawn = || {
+            session::spawn_session(request, &config, &fonts, renderer, events.clone())
+                .map_err(pty_launch_error)
+        };
+        if Instant::now() >= deadline {
+            return;
+        }
+        let (session, window) = match window.try_recv() {
+            Err(mpsc::TryRecvError::Disconnected) => return,
+            Ok(window) => {
+                if window.setup.stopped() {
+                    return;
+                }
+                (session_result(spawn), window)
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                let session = session_result(spawn);
+                let Ok(window) = window.recv() else { return };
+                (session, window)
+            }
+        };
+        let SettledWindow {
+            setup,
+            prepared,
+            grid,
+        } = window;
+        if setup.stopped() {
+            return;
+        }
+        let result = session_result(|| {
+            let session = session?;
+            crate::renderer::grid::resize_tab_to_grid(
+                &session.tab,
+                grid.0,
+                grid.1,
+                &prepared.font_system,
+            );
+            Ok(Box::new(SpawnedSession {
+                prepared,
+                session: Some(session),
+            }))
+        });
+        if !setup.stopped() {
+            events.send(AppEvent::SessionPrepared(setup.address, result));
+        }
+    })?;
+    Ok(StartingShell { settled, deadline })
 }
 
 struct WindowWorkerLifetime(Arc<AtomicUsize>);
@@ -1015,7 +1119,7 @@ impl AppHost {
         start_time: Instant,
     ) -> Result<WindowAddress, Box<dyn std::error::Error>> {
         let prepared = prepare_window(cwd, start, environment, umask);
-        create_pending_surface(event_loop, prepared, start_time, self.start_time)
+        create_pending_surface(event_loop, prepared, None, start_time, self.start_time)
             .and_then(|(surface, config)| {
                 let (prepared, _) = config.settle(&surface);
                 debug_assert!(
@@ -1252,39 +1356,36 @@ impl AppHost {
             requester,
             phase,
         } = self.pending_windows.remove(&id).expect("settled window");
-        let WindowLaunchPhase::Configuring(config) = phase else {
+        let WindowLaunchPhase::Configuring(mut config) = phase else {
             unreachable!("only configuring windows can settle");
         };
         let launch = requester.as_ref().and_then(WindowRequester::broker);
-        if launch.is_none()
-            && self.local_session_workers.load(Ordering::Acquire) >= MAX_LOCAL_SESSION_WORKERS
-        {
-            self.finish_window_launch(
-                requester.as_ref(),
-                LaunchReply::Failed("Too many window session setups are still running".into()),
-            );
-            return;
-        }
+        let shell = config.shell.take();
         let (mut prepared, grid) = config.settle(&surface);
-        if !self.advance_window_launch(
-            requester.as_ref(),
-            LaunchStage::Configuring,
-            LaunchStage::StartingSession,
-        ) {
-            return;
-        }
-        let workers = if launch.is_some() {
-            &self.forwarded_session_workers
+        let mut setup = SessionSetup::new(address, launch, Instant::now());
+        let spawned = if let Some(shell) = shell {
+            // The worker's setup budget started before window creation.
+            setup.deadline = shell.deadline;
+            shell
+                .settled
+                .send(SettledWindow {
+                    setup: setup.clone(),
+                    prepared,
+                    grid,
+                })
+                .map_err(|_| LaunchReply::PossiblyStarted("Shell setup worker stopped".into()))
         } else {
-            &self.local_session_workers
+            let Some(workers) = self.begin_session_setup(requester.as_ref()) else {
+                return;
+            };
+            let proxy = self.proxy.clone();
+            start_session_worker(setup.clone(), self.proxy.clone(), &workers, move || {
+                let session =
+                    spawn_prepared_session(&mut prepared, grid, proxy).map_err(pty_launch_error)?;
+                Ok(Box::new(SpawnedSession { prepared, session }))
+            })
+            .map_err(|error| LaunchReply::Failed(error.to_string()))
         };
-        let setup = SessionSetup::new(address, launch, Instant::now());
-        let proxy = self.proxy.clone();
-        let spawned = start_session_worker(setup.clone(), self.proxy.clone(), workers, move || {
-            let session =
-                spawn_prepared_session(&mut prepared, grid, proxy).map_err(pty_launch_error)?;
-            Ok(Box::new(SpawnedSession { prepared, session }))
-        });
         match spawned {
             Ok(()) => {
                 self.pending_windows.insert(
@@ -1296,9 +1397,33 @@ impl AppHost {
                     },
                 );
             }
-            Err(error) => self
-                .finish_window_launch(requester.as_ref(), LaunchReply::Failed(error.to_string())),
+            Err(reply) => self.finish_window_launch(requester.as_ref(), reply),
         }
+    }
+
+    fn begin_session_setup(
+        &mut self,
+        requester: Option<&WindowRequester>,
+    ) -> Option<Arc<AtomicUsize>> {
+        if requester.and_then(WindowRequester::broker).is_some() {
+            // The broker must stop promising a safe retry before the child can
+            // run.
+            return self
+                .advance_window_launch(
+                    requester,
+                    LaunchStage::Configuring,
+                    LaunchStage::StartingSession,
+                )
+                .then(|| self.forwarded_session_workers.clone());
+        }
+        if self.local_session_workers.load(Ordering::Acquire) >= MAX_LOCAL_SESSION_WORKERS {
+            self.finish_window_launch(
+                requester,
+                LaunchReply::Failed("Too many window session setups are still running".into()),
+            );
+            return None;
+        }
+        Some(self.local_session_workers.clone())
     }
 
     fn begin_window_launch(
@@ -1308,7 +1433,33 @@ impl AppHost {
         requester: Option<WindowRequester>,
         start_time: Instant,
     ) {
-        match create_pending_surface(event_loop, prepared, start_time, self.start_time) {
+        // Explicit commands can inspect the PTY size once and exit. Only the
+        // interactive shell can start with a provisional grid.
+        let shell = if matches!(prepared.command, Some(None)) {
+            let Some(workers) = self.begin_session_setup(requester.as_ref()) else {
+                return;
+            };
+            let deadline = requester
+                .as_ref()
+                .and_then(WindowRequester::broker)
+                .map_or_else(
+                    || Instant::now() + LOCAL_SESSION_SETUP_TIMEOUT,
+                    |id| id.deadline,
+                );
+            match start_shell(&prepared, deadline, self.proxy.clone(), &workers) {
+                Ok(shell) => Some(shell),
+                Err(error) => {
+                    self.finish_window_launch(
+                        requester.as_ref(),
+                        LaunchReply::Failed(error.to_string()),
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        match create_pending_surface(event_loop, prepared, shell, start_time, self.start_time) {
             Ok((surface, config)) => {
                 self.pending_windows.insert(
                     surface.window.id(),
@@ -1351,6 +1502,9 @@ impl AppHost {
         phase: &WindowLaunchPhase,
     ) {
         let reply = match phase {
+            WindowLaunchPhase::Configuring(config) if config.shell.is_some() => {
+                LaunchReply::PossiblyStarted("Window closed during shell startup".into())
+            }
             WindowLaunchPhase::Configuring(_) => {
                 LaunchReply::Failed("Window closed before the command started".into())
             }
@@ -2119,6 +2273,106 @@ mod tests {
                 OsString::from("WAYLAND_DISPLAY"),
                 OsString::from("wayland-2")
             )]
+        );
+    }
+
+    #[cfg(unix)]
+    fn running_test_shell() -> (
+        tempfile::TempDir,
+        PreparedWindow,
+        StartingShell,
+        mpsc::Receiver<AppEvent>,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("test-shell");
+        std::fs::write(&script, "#!/bin/sh\n: > ready\nexec /bin/cat\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let prepared = prepare_forwarded_window(Launch {
+            cwd: Some(dir.path().as_os_str().to_owned()),
+            command: None,
+            environment: vec![("SHELL".into(), script.into_os_string())],
+            umask: None,
+        });
+        let (events, replies) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let shell = start_shell(
+            &prepared,
+            deadline,
+            WindowEventSender::Headless(events),
+            &Arc::default(),
+        )
+        .unwrap();
+        while !dir.path().join("ready").exists() {
+            assert!(Instant::now() < deadline, "shell did not start");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(matches!(replies.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        (dir, prepared, shell, replies)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_a_configuring_window_releases_the_shell_without_publishing_it() {
+        let (_dir, prepared, shell, replies) = running_test_shell();
+        let now = Instant::now();
+        let mut config = WindowConfiguration::new(prepared, InitialSizing::Complete, now);
+        config.shell = Some(shell);
+        let phase = WindowLaunchPhase::Configuring(Box::new(config));
+        let (events, messages) = mpsc::channel();
+        let requester = WindowRequester::Local(WindowProxy::headless(events.clone()));
+        let mut app = AppHost::new(WindowEventSender::Headless(events), None, None, now);
+        app.cancel_window_launch(Some(&requester), &phase);
+        drop(phase);
+        assert!(matches!(
+            messages.try_recv(),
+            Ok(AppEvent::Window(_, WindowMessage::ShowToast(message)))
+                if message.contains("shell may have started")
+        ));
+        assert!(matches!(
+            replies.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_runs_before_window_settles_and_receives_the_final_grid() {
+        let (_dir, prepared, shell, replies) = running_test_shell();
+        let setup = SessionSetup::new(
+            WindowAddress {
+                id: WindowId::dummy(),
+                generation: 1,
+            },
+            None,
+            Instant::now(),
+        );
+        shell
+            .settled
+            .send(SettledWindow {
+                setup: setup.clone(),
+                prepared,
+                grid: (103, 37),
+            })
+            .unwrap();
+        let AppEvent::SessionPrepared(address, Ok(spawned)) =
+            replies.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected a shell session");
+        };
+        assert!(address == setup.address);
+        let tab = spawned.session.unwrap().tab;
+        let terminal = tab.terminal.lock();
+        let viewport = terminal.viewport();
+        assert_eq!(viewport.cols, 103);
+        assert_eq!(
+            terminal41::view::total_rows(terminal.active(), viewport),
+            37
+        );
+        assert!(
+            tab.pty
+                .is_current_geometry(session::pty_geometry(&terminal))
         );
     }
 

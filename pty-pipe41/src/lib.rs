@@ -1304,7 +1304,14 @@ fn pump_reader(
                 }
                 break;
             }
-            Ok(n) => n,
+            Ok(n) => {
+                // A shell can write before the terminal thread registers.
+                if !read {
+                    info!("TTFR: {} ms", start_time.elapsed().as_millis());
+                    read = true;
+                }
+                n
+            }
             Err(err)
                 if matches!(
                     err.kind(),
@@ -1359,10 +1366,6 @@ fn pump_reader(
             if !pending_read.swap(true, Ordering::AcqRel)
                 && let Some(t) = consumer_thread.get()
             {
-                if !read {
-                    info!("TTFR: {} ms", start_time.elapsed().as_millis());
-                    read = true;
-                }
                 t.unpark();
             }
         }
