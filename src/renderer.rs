@@ -1197,7 +1197,7 @@ impl RenderHost {
                 self.handle_paste_as_background();
             }
             Action::ClearPastedBackground => {
-                self.handle_clear_pasted_background();
+                self.finish_clear_pasted_background(clear_pasted_backgrounds());
             }
             // Render-owned but without a handler yet.
             unhandled => report_unhandled_action(unhandled, ActionOwner::Render),
@@ -1290,12 +1290,16 @@ impl RenderHost {
         Ok(())
     }
 
-    fn handle_clear_pasted_background(&mut self) {
-        if let Err(error) = clear_pasted_backgrounds() {
+    fn finish_clear_pasted_background(
+        &mut self,
+        result: std::io::Result<()>,
+    ) {
+        if let Err(error) = result {
             warn!("could not clear pasted wallpaper: {error}");
             self.fire_ui_bell();
             return;
         }
+        self.wallpaper_paste = None;
         self.restore_configured_background();
         self.proxy.pasted_background_cleared();
     }
@@ -2434,6 +2438,35 @@ pub(crate) mod test_support {
         let tab = tab_from_pty(id, &endpoint, pty, Default::default());
         (tab, endpoint, reader)
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn clearing_pasted_background_releases_the_pending_paste_slot() {
+    let (mut window, _messages) = crate::window_host::headless_host();
+    let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
+    let (result, receiver) = mpsc::sync_channel(1);
+    let (release_staging, staging_released) = mpsc::channel();
+    let canceled = Arc::new(AtomicBool::new(false));
+    renderer.wallpaper_paste = Some(WallpaperPasteWorker {
+        result: Some(receiver),
+        canceled: canceled.clone(),
+        _release_staging: release_staging,
+    });
+
+    renderer.finish_clear_pasted_background(Ok(()));
+
+    assert!(renderer.wallpaper_paste.is_none());
+    assert!(canceled.load(Ordering::Acquire));
+    assert!(matches!(
+        staging_released.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+    assert!(
+        result
+            .send(Err(std::io::ErrorKind::Interrupted.into()))
+            .is_err()
+    );
 }
 
 #[cfg(all(test, unix))]

@@ -358,18 +358,10 @@ pub(super) fn forward_recorded_repeat(
                 .contains(terminal41::KittyFlags::REPORT_EVENT_TYPES)
                 && let Some((identity, _)) = &forwarded.release
             {
-                let modifiers = if *native_option {
-                    modifiers - ModifiersState::ALT
-                } else {
-                    kitty_input.modifiers
-                };
-                Some(identity.repeat(
-                    modifiers,
-                    kitty_input.lock_keys,
-                    kitty_input.text,
-                    modes.kitty,
-                    modes.c1,
-                ))
+                if *native_option {
+                    kitty_input.modifiers.remove(ModifiersState::ALT);
+                }
+                Some(identity.repeat(kitty_input, modes.kitty, modes.c1))
             } else {
                 kitty_encode_input(kitty_input, modes.kitty, modes.c1)
             };
@@ -737,7 +729,8 @@ mod tests {
             (
                 b"\x1b[>31u",
                 false,
-                b"\x1b[97;5:1u\x1b[97;2:2;65u\x1b[97;1:2;97u\x1b[97;1:3u|",
+                // Shifted key and associated text both report 'A'.
+                b"\x1b[97;5:1u\x1b[97:65;2:2;65u\x1b[97;1:2;97u\x1b[97;1:3u|",
             ),
         ] {
             let (mut host, _) = headless_host();

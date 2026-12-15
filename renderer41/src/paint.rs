@@ -534,13 +534,11 @@ pub fn bar_cursor_rect(
         CursorShape::Beam => [x, y, (cell_width * 0.12).max(2.0), height],
         CursorShape::Underline => {
             let thickness = (height * 0.12).max(2.0);
-            let columns = row
-                .sized_text_at(column as usize)
-                .map_or(1, |slice| slice.width);
+            let columns = text_columns(row, column);
             [
                 x,
                 y + height - thickness,
-                cell_width * columns as f32,
+                cell_width * (columns.end - columns.start) as f32,
                 thickness,
             ]
         }
@@ -887,6 +885,32 @@ mod tests {
                 !resolve_painted_cell(snap, row, 0, 2, Some((0, cursor_col)), false)
                     .fill_is_block_cursor
             );
+        }
+    }
+
+    #[test]
+    fn underline_cursor_spans_a_wide_glyph_from_either_column() {
+        let mut terminal = terminal41::test_support::TestTerm::new_80x24();
+        terminal.process("A\u{ff2d}".as_bytes());
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut terminal.inner);
+        let snap = output.output_buffer();
+        let row = &snap.rows[0];
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 12.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
+        };
+        let shape = CursorShape::Underline;
+        for cursor_col in [1, 2] {
+            let column = text_cursor(snap, 0, cursor_col)
+                .column_on_row(0, shape)
+                .unwrap();
+            let (rect, _) = bar_cursor_rect(snap, row, column, shape, &layout).unwrap();
+            assert_eq!(rect, [8.0, 14.0, 16.0, 2.0]);
         }
     }
 

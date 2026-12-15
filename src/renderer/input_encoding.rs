@@ -196,7 +196,7 @@ fn kitty_encode_event(
                     .flatten()
                     .filter(|code| *code != primary);
                 (
-                    KittyKeyIdentity(KittyKeyForm::CsiU(KittyKeyCodes {
+                    KittyKeyIdentity(KittyKeyForm::Character(KittyKeyCodes {
                         primary,
                         shifted,
                         base,
@@ -241,14 +241,15 @@ pub(crate) struct KittyKeyIdentity(KittyKeyForm);
 
 #[derive(Clone, Copy)]
 enum KittyKeyForm {
-    CsiU(KittyKeyCodes),
+    Character(KittyKeyCodes),
+    CsiU(u32),
     Letter(char),
     Tilde(u32),
 }
 
 impl KittyKeyIdentity {
     fn csi_u(code: u32) -> Self {
-        Self(KittyKeyForm::CsiU(KittyKeyCodes::new(code)))
+        Self(KittyKeyForm::CsiU(code))
     }
 
     fn encode(
@@ -258,38 +259,45 @@ impl KittyKeyIdentity {
         text: Option<&str>,
         c1_mode: C1Mode,
     ) -> Vec<u8> {
-        match self.0 {
-            KittyKeyForm::CsiU(mut codes) => {
-                if mod_bits & KittyKeys::SHIFT.bits() == 0 {
-                    codes.shifted = None;
-                }
-                format_csi_u(codes, mod_bits, event, text, c1_mode)
-            }
+        let mut codes = match self.0 {
+            KittyKeyForm::Character(codes) => codes,
+            KittyKeyForm::CsiU(code) => KittyKeyCodes::new(code),
             KittyKeyForm::Letter(action) if mod_bits == 0 && event.is_none() => {
-                encode_csi_bytes(format_args!("{action}"), c1_mode)
+                return encode_csi_bytes(format_args!("{action}"), c1_mode);
             }
             KittyKeyForm::Letter(action) => {
-                format_legacy_function_key(1, mod_bits, event, action, c1_mode)
+                return format_legacy_function_key(1, mod_bits, event, action, c1_mode);
             }
-            KittyKeyForm::Tilde(code) => format_legacy_tilde_key(code, mod_bits, event, c1_mode),
+            KittyKeyForm::Tilde(code) => {
+                return format_legacy_tilde_key(code, mod_bits, event, c1_mode);
+            }
+        };
+        if mod_bits & KittyKeys::SHIFT.bits() == 0 {
+            codes.shifted = None;
         }
+        format_csi_u(codes, mod_bits, event, text, c1_mode)
     }
 
     pub(crate) fn repeat(
-        self,
-        modifiers: ModifiersState,
-        lock_keys: KittyKeys,
-        text: Option<&str>,
+        mut self,
+        input: KittyInput<'_>,
         flags: KittyFlags,
         c1_mode: C1Mode,
     ) -> Vec<u8> {
+        if let KittyKeyForm::Character(codes) = &mut self.0 {
+            codes.shifted = flags
+                .contains(KittyFlags::REPORT_ALTERNATE_KEYS)
+                .then(|| shifted_key_code(input.key, input.modifiers))
+                .flatten()
+                .filter(|code| *code != codes.primary);
+        }
         let report_text = flags.contains(
             KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES | KittyFlags::REPORT_ASSOCIATED_TEXT,
         );
         self.encode(
-            kitty_modifier_bits(modifiers, lock_keys),
+            kitty_modifier_bits(input.modifiers, input.lock_keys),
             Some(KittyKeyEventType::Repeat),
-            text.filter(|_| report_text),
+            input.text.filter(|_| report_text),
             c1_mode,
         )
     }
@@ -1054,17 +1062,69 @@ mod kitty_encode_tests {
         assert_eq!(press, b"\x1b[229::97;1:1;229u");
         assert_eq!(
             identity.repeat(
-                ModifiersState::empty(),
-                KittyKeys::empty(),
-                Some("a"),
+                KittyInput {
+                    key: &base,
+                    modifiers: ModifiersState::empty(),
+                    text: Some("a"),
+                    ..input(KittyKeyEventType::Repeat)
+                },
                 flags,
-                mode
+                mode,
             ),
             b"\x1b[229::97;1:2;97u"
         );
         assert_eq!(
             identity.release(ModifiersState::empty(), KittyKeys::empty(), mode),
             b"\x1b[229::97;1:3u"
+        );
+    }
+
+    #[test]
+    fn recorded_repeat_uses_the_current_shifted_key_without_changing_press_identity() {
+        let base = char_key("1");
+        let shifted = char_key("!");
+        let input = |key, modifiers, event_type| KittyInput {
+            key,
+            key_without_modifiers: &base,
+            text: None,
+            location: KeyLocation::Standard,
+            physical: PhysicalKey::Code(KeyCode::Digit1),
+            modifiers,
+            lock_keys: KittyKeys::empty(),
+            event_type,
+        };
+        let flags = KittyFlags::REPORT_EVENT_TYPES
+            | KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+            | KittyFlags::REPORT_ALTERNATE_KEYS;
+        let mode = C1Mode::SevenBit;
+        let (press, identity) = kitty_encode_press(
+            input(&base, ModifiersState::empty(), KittyKeyEventType::Press),
+            flags,
+            mode,
+        )
+        .unwrap();
+        assert_eq!(press, b"\x1b[49;1:1u");
+        let identity = identity.unwrap();
+        for (key, modifiers, expected) in [
+            (
+                &shifted,
+                ModifiersState::SHIFT,
+                b"\x1b[49:33;2:2u".as_slice(),
+            ),
+            (&base, ModifiersState::empty(), b"\x1b[49;1:2u".as_slice()),
+        ] {
+            assert_eq!(
+                identity.repeat(
+                    input(key, modifiers, KittyKeyEventType::Repeat),
+                    flags,
+                    mode
+                ),
+                expected
+            );
+        }
+        assert_eq!(
+            identity.release(ModifiersState::empty(), KittyKeys::empty(), mode),
+            b"\x1b[49;1:3u"
         );
     }
 
@@ -1420,13 +1480,7 @@ mod kitty_encode_tests {
             );
             let identity = identity.unwrap();
             assert_eq!(
-                identity.repeat(
-                    ModifiersState::empty(),
-                    KittyKeys::empty(),
-                    Some("7"),
-                    flags,
-                    mode
-                ),
+                identity.repeat(input(KittyKeyEventType::Repeat), flags, mode),
                 expected_repeat
             );
             assert_eq!(
