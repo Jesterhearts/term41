@@ -36,7 +36,7 @@ pub enum LookupTable {
 /// Color-space encoding used by DEC color-table reports/restores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColorSpace {
-    /// Hue/lightness/saturation percentages.
+    /// Hue in degrees, followed by lightness and saturation percentages.
     Hls = 1,
     /// Red/green/blue percentages.
     Rgb = 2,
@@ -297,7 +297,9 @@ pub fn report_color_table(
             ColorSpace::Rgb => {
                 format!(
                     "{index};{DEC_COLOR_SPACE_RGB};{};{};{}",
-                    color.red, color.green, color.blue
+                    rgb_component_to_percent(color.red),
+                    rgb_component_to_percent(color.green),
+                    rgb_component_to_percent(color.blue)
                 )
             }
             ColorSpace::Hls => {
@@ -384,11 +386,10 @@ fn restore_color(
             if x > 360 || y > 100 || z > 100 {
                 return None;
             }
-            let hsl = Hsl::new(
-                RgbHue::from_degrees(x as f32),
-                y as f32 / 100.0,
-                z as f32 / 100.0,
-            );
+            let hue = RgbHue::from_degrees(x as f32);
+            let lightness = y as f32 / 100.0;
+            let saturation = z as f32 / 100.0;
+            let hsl = Hsl::new(hue, saturation, lightness);
             let rgb: Srgb<f32> = Srgb::from_color(hsl);
             Some(rgb.into_format())
         }
@@ -405,6 +406,10 @@ fn rgb_to_hls(color: Srgb<u8>) -> (u16, u16, u16) {
 
 fn scale_percent(value: u16) -> u8 {
     ((value as f32 / 100.0) * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+fn rgb_component_to_percent(value: u8) -> u16 {
+    (f32::from(value) * 100.0 / 255.0).round() as u16
 }
 
 fn default_alternate_text_assignments() -> [ColorAssignment; DEC_ALT_TEXT_COMBINATIONS] {

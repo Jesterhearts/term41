@@ -651,15 +651,14 @@ pub(crate) fn restore_deccir(
         font41::attrs::CellAttrs::BOLD
             | font41::attrs::CellAttrs::BLINK
             | font41::attrs::CellAttrs::RAPID_BLINK
-            | font41::attrs::CellAttrs::REVERSE,
+            | font41::attrs::CellAttrs::REVERSE
+            | font41::attrs::CellAttrs::UNDERLINE_MASK,
     );
     if srend_bits & 1 != 0 {
         attrs.insert(font41::attrs::CellAttrs::BOLD);
     }
     if srend_bits & 2 != 0 {
         attrs.insert(font41::attrs::CellAttrs::SINGLE_UNDERLINE);
-    } else {
-        attrs &= !font41::attrs::CellAttrs::UNDERLINE_MASK;
     }
     if srend_bits & 4 != 0 {
         attrs.insert(font41::attrs::CellAttrs::BLINK);
@@ -1080,6 +1079,23 @@ mod integration_tests {
     }
 
     #[test]
+    fn decctr_rgb_report_can_be_restored_as_percentages() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1bP2$p16;2;100;50;0\x1b\\\x1b[2;2$u");
+        let report = term.take_pending_output();
+        let payload = report.strip_prefix(b"\x1bP2$s").unwrap();
+        let entry = payload.split(|&byte| byte == b'/').nth(16).unwrap();
+        assert_eq!(entry, b"16;2;100;50;0");
+
+        term.process(b"\x1bP2$p16;2;0;0;0\x1b\\");
+        term.process(&[b"\x1bP2$p", payload].concat());
+        assert_eq!(term.dec_color.table[16], Srgb::new(255, 128, 0));
+
+        term.process(b"\x1b[2;2$u");
+        assert_eq!(term.take_pending_output(), report);
+    }
+
+    #[test]
     fn decac_changes_effective_default_colors() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         term.process(b"\x1b[1;4;7,|x");
@@ -1158,11 +1174,8 @@ mod integration_tests {
     #[test]
     fn decctr_restore_accepts_hls_entries() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
-        term.process(b"\x1bP2$p4;1;240;50;100\x1b\\");
-        assert_ne!(
-            term.dec_color.table[4],
-            crate::color::palette_color(&term.base_palette, 4)
-        );
+        term.process(b"\x1bP2$p4;1;240;40;0\x1b\\");
+        assert_eq!(term.dec_color.table[4], Srgb::new(102, 102, 102));
     }
 
     #[test]
@@ -1247,6 +1260,32 @@ mod integration_tests {
                 .designated(crate::charset::GraphicSetSlot::G2),
             crate::charset::CharacterSet::DecSupplemental
         );
+    }
+
+    #[test]
+    fn decrsps_replaces_existing_underline_style() {
+        use font41::attrs::CellAttrs;
+
+        for (restore, expected) in [
+            (
+                b"\x1bP1$t1;1;1;B;@;@;0;2;@;BB%5%5\x1b\\",
+                CellAttrs::SINGLE_UNDERLINE,
+            ),
+            (
+                b"\x1bP1$t1;1;1;@;@;@;0;2;@;BB%5%5\x1b\\",
+                CellAttrs::empty(),
+            ),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1b[3;4:3m");
+            assert_eq!(
+                term.active.attrs,
+                CellAttrs::ITALIC | CellAttrs::CURLY_UNDERLINE
+            );
+
+            term.process(restore);
+            assert_eq!(term.active.attrs, CellAttrs::ITALIC | expected);
+        }
     }
 
     #[test]

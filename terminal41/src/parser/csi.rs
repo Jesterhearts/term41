@@ -408,7 +408,9 @@ pub(crate) fn csi_parse<'a>(
                 params,
             },
             (b'>', 'q') => ParsedCsiAction::ReportXtVersion,
-            (b'>', 'c') => ParsedCsiAction::ReportSecondaryDeviceAttrs,
+            (b'>', 'c') if params.len() <= 1 && matches!(params.get(0), None | Some([0])) => {
+                ParsedCsiAction::ReportSecondaryDeviceAttrs
+            }
             (b'=', 'c') => ParsedCsiAction::ReportTertiaryDeviceAttrs,
             _ => ParsedCsiAction::Unsupported,
         },
@@ -1384,6 +1386,26 @@ pub(crate) fn csi_apply(
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn da2_responds_to_requests_but_ignores_replies() {
+    use crate::test_support::TestTerm;
+
+    let mut term = TestTerm::new_80x24();
+    for request in [b"\x1b[>c".as_slice(), b"\x1b[>0c"] {
+        term.process(request);
+        let reply = term.take_pending_output();
+        assert_eq!(reply, b"\x1b[>41;0;0c");
+        term.process(&reply);
+        assert!(term.take_pending_output().is_empty());
+    }
+
+    for non_request in [b"\x1b[>1c".as_slice(), b"\x1b[>0;0;0c", b"\x1b[>0:0c"] {
+        term.process(non_request);
+        assert!(term.take_pending_output().is_empty(), "{non_request:?}");
+    }
+}
 
 #[cfg(test)]
 mod preparation_tests {

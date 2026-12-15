@@ -28,7 +28,8 @@ pub(crate) fn execute_status(
         AsciiControlBytes::Bell => *bell_pending = true,
         AsciiControlBytes::Backspace => {
             if let Some(status) = status_line_mut(screen) {
-                status.cursor.col = status.cursor.col.saturating_sub(1);
+                let last_col = status.row.len().saturating_sub(1);
+                status.cursor.col = status.cursor.col.min(last_col).saturating_sub(1);
             }
         }
         AsciiControlBytes::HorizontalTab => {
@@ -106,7 +107,7 @@ pub(crate) fn apply_status_line_csi(
             cursor.col = (cursor.col + count as u32).min(cols - 1);
         }
         StatusLineCsiAction::CursorBackward { count } => {
-            cursor.col = cursor.col.saturating_sub(count as u32);
+            cursor.col = cursor.col.min(cols - 1).saturating_sub(count as u32);
         }
         StatusLineCsiAction::CursorHorizontalAbsolute { col } => {
             cursor.col = (col.max(1) as u32 - 1).min(cols - 1);
@@ -226,6 +227,27 @@ mod tests {
         let line = status.active.status_line.as_ref().unwrap();
         assert_eq!(line.row.cells(), main.visible_row(0).cells());
         assert_eq!(line.cursor.col, main.cursor_col());
+    }
+
+    #[test]
+    fn status_line_backward_movements_start_at_the_last_visible_column() {
+        use crate::test_support::TestTerm;
+
+        for (movement, col, expected) in [
+            (b"\x08".as_slice(), 2, "ABxD"),
+            (b"\x1b[D", 2, "ABxD"),
+            (b"\x1b[2D", 1, "AxCD"),
+        ] {
+            let mut term = TestTerm::new(4, 4, 0, 16, 8);
+            term.process(b"\x1b[2$~\x1b[1$}ABCD");
+            assert_eq!(term.active.status_line.as_ref().unwrap().cursor.col, 4);
+
+            term.process(movement);
+            assert_eq!(term.active.status_line.as_ref().unwrap().cursor.col, col);
+            term.process(b"x");
+            let line = term.active.status_line.as_ref().unwrap();
+            assert_eq!(line.row.cells().concat(), expected);
+        }
     }
 
     #[test]
