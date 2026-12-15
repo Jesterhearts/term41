@@ -178,11 +178,11 @@ impl Command {
         &self,
         path: &Path,
     ) -> Option<PathBuf> {
-        if path.is_file() {
+        if path.extension().is_some() && path.is_file() {
             return Some(path.to_path_buf());
         }
-        std::env::split_paths(self.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"))).find_map(
-            |ext| {
+        std::env::split_paths(self.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE")))
+            .find_map(|ext| {
                 let suffix = ext.as_os_str().as_encoded_bytes().strip_prefix(b".")?;
                 if suffix.is_empty() || suffix.iter().any(|b| matches!(b, b'/' | b'\\' | b':' | 0))
                 {
@@ -193,8 +193,9 @@ impl Command {
                 Path::new(&candidate)
                     .is_file()
                     .then(|| PathBuf::from(candidate))
-            },
-        )
+            })
+            // An extensionless shell wrapper may sit beside the Windows program.
+            .or_else(|| path.is_file().then(|| path.to_path_buf()))
     }
 
     pub(super) fn prepare(&self) -> io::Result<Prepared> {
@@ -411,6 +412,32 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert!(launch.resolve(OsStr::new(r".\tool")).unwrap().is_file());
+    }
+
+    #[test]
+    fn pathext_candidates_take_precedence_over_an_extensionless_wrapper() {
+        let cwd = tempfile::tempdir().unwrap();
+        let wrapper = cwd.path().join("tool");
+        let executable = cwd.path().join("tool.EXE");
+        let preferred = cwd.path().join("tool.COM");
+        for path in [&wrapper, &executable, &preferred] {
+            std::fs::write(path, b"").unwrap();
+        }
+        let environment = [
+            ("PATH".into(), ".".into()),
+            ("PATHEXT".into(), ".COM;.EXE".into()),
+        ];
+        let launch = Command::new(
+            LaunchCommand::Argv(vec!["tool".into()]),
+            Some(&environment),
+            Some(cwd.path()),
+        );
+        assert_eq!(launch.resolve(OsStr::new("tool")).unwrap(), preferred);
+        assert_eq!(launch.resolve(executable.as_os_str()).unwrap(), executable);
+        std::fs::remove_file(preferred).unwrap();
+        assert_eq!(launch.resolve(OsStr::new("tool")).unwrap(), executable);
+        std::fs::remove_file(executable).unwrap();
+        assert_eq!(launch.resolve(OsStr::new("tool")).unwrap(), wrapper);
     }
 
     #[test]
