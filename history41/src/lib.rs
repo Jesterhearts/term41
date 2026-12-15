@@ -401,24 +401,33 @@ fn quarantine_database(path: &Path) -> Result<(), HistoryError> {
 
 #[cfg(unix)]
 fn create_private_database(path: &Path) -> Result<(), HistoryError> {
-    use rustix::fs::Mode;
-    use rustix::fs::OFlags;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::PermissionsExt;
 
-    let fd = rustix::fs::open(
-        path,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::RUSR | Mode::WUSR,
-    )
-    .map_err(std::io::Error::from)?;
-    let file = fs::File::from(fd);
-    if !file.metadata()?.is_file() {
+    // Closing a descriptor for an existing database releases this process's
+    // POSIX record locks on the inode, including locks held by SQLite.
+    match fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "history database is not a regular file",
         )
         .into());
     }
-    restrict_permissions(&file, 0o600)
+    if metadata.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -759,12 +768,10 @@ pub fn delete_entries(
 }
 
 fn open_connection(path: &Path) -> Result<Connection, HistoryError> {
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_WRITE
-            | OpenFlags::SQLITE_OPEN_CREATE
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    #[cfg(not(unix))]
+    let flags = flags | OpenFlags::SQLITE_OPEN_CREATE;
+    let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
     conn.execute_batch(
         "\
@@ -1321,6 +1328,42 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_history_preserves_existing_sqlite_locks() {
+        const CHILD_DATABASE: &str = "TERM41_TEST_LOCKED_SQLITE_DATABASE";
+        if let Some(path) = std::env::var_os(CHILD_DATABASE) {
+            let conn = Connection::open(path).unwrap();
+            conn.busy_timeout(Duration::ZERO).unwrap();
+            let error = conn.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+            assert_eq!(error.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+            return;
+        }
+
+        let root = temp_root("opening_history_preserves_existing_sqlite_locks");
+        let path = root.join("history.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE")
+            .unwrap();
+
+        let Err(error) = open(&path) else {
+            panic!("history open succeeded while an exclusive transaction was active");
+        };
+        assert!(error.is_busy(), "{error:?}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::opening_history_preserves_existing_sqlite_locks",
+            ])
+            .env(CHILD_DATABASE, &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        conn.execute_batch("ROLLBACK").unwrap();
+        drop(conn);
+        drop(open(&path).unwrap());
     }
 
     #[test]
