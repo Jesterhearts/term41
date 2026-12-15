@@ -688,7 +688,13 @@ fn finish_terminal_paste(
         },
     )
     .host_bytes;
-    if bytes.is_empty() {
+    if bytes.is_empty()
+        || (target.bracketed
+            && matches!(
+                bytes.as_slice(),
+                b"\x1b[200~\x1b[201~" | b"\x9b200~\x9b201~"
+            ))
+    {
         return Err("Clipboard paste contained no usable text");
     }
     endpoint
@@ -958,6 +964,40 @@ mod tests {
             false,
         );
         assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"\r");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_paste_with_only_an_end_marker_cancels_queued_enter() {
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+
+        for mode in [b"\x1b F", b"\x1b G"] {
+            let (mut host, replies) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1b[?2004h");
+            term.process(mode);
+            term.clipboard = clip41::Clipboard::in_memory();
+            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+            let timeout = Duration::from_secs(5);
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+
+            for text in ["\x1b[201~", "\u{009b}201~"] {
+                begin_raw_paste_test(&mut host, tab, text);
+                press_test_key(
+                    &mut host,
+                    Key::Named(NamedKey::Enter),
+                    KeyCode::Enter,
+                    false,
+                );
+                dispatch_raw_paste_reply(&mut host, &replies, timeout);
+                handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
+                let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+                assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
+            }
+        }
     }
 
     #[cfg(unix)]

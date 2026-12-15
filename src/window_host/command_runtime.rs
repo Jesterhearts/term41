@@ -539,8 +539,10 @@ impl PathCompletions {
         if self.desired.as_ref().is_some_and(|(tab, _)| *tab == id)
             && self.retries == MAX_PATH_SCAN_FAILURES
         {
+            let now = Instant::now();
             self.retries = 0;
-            self.scan_at = Some(Instant::now());
+            self.pending_until = Some(now + PATH_COMPLETION_BUDGET);
+            self.scan_at = Some(now);
         }
     }
 
@@ -702,10 +704,19 @@ fn a_path_scan_can_recover_without_changing_the_request() {
     std::fs::create_dir(&directory).unwrap();
     std::fs::write(directory.join("file"), b"").unwrap();
     paths.retry_exhausted_request(id);
+    let now = paths.scan_at.unwrap();
+    let retry_settings = EditorSettings {
+        path_completion: paths.source_at(id, now),
+        ..settings.clone()
+    };
+    assert_eq!(
+        apply_input(&mut editor, EditorInput::Complete, &retry_settings),
+        commands41::EditOutcome::CompletionPending
+    );
     let (send, receive) = std::sync::mpsc::channel();
     paths
         .start(
-            Instant::now(),
+            now,
             PathCompletionRequest::scan_until,
             move |id, generation, result| {
                 send.send((id, generation, result)).unwrap();

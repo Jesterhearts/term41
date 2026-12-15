@@ -474,6 +474,7 @@ fn vim_paste(
     begin_text_edit(editor);
     editor.cursor = cursor;
     replace_selection_or_insert(editor, &text);
+    editor.cursor = previous_grapheme_boundary(&editor.buffer, editor.cursor).unwrap_or(0);
     normalize_vim_normal_cursor(editor);
     EditOutcome::Updated
 }
@@ -1027,6 +1028,7 @@ mod tests {
         set_cursor(&mut editor, "foo ".len());
         assert_eq!(vim_text(&mut editor, "P"), EditOutcome::Updated);
         assert_eq!(editor.view(&settings).text, "foo foo bar");
+        assert_eq!(editor.view(&settings).cursor, "foo foo".len());
 
         set_cursor(&mut editor, 0);
         assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
@@ -1034,6 +1036,24 @@ mod tests {
         assert_eq!(editor.view(&settings).text, "foo bar");
         assert_eq!(vim_text(&mut editor, "p"), EditOutcome::Updated);
         assert_eq!(editor.view(&settings).text, "ffoo oo bar");
+        assert_eq!(editor.view(&settings).cursor, "ffoo".len());
+    }
+
+    #[test]
+    fn vim_delete_after_paste_removes_the_pasted_grapheme() {
+        let settings = EditorSettings::default();
+        for paste in ["P", "p"] {
+            let mut editor = CommandEditor::new();
+            apply_input(
+                &mut editor,
+                EditorInput::Insert("a\u{301}bc".to_owned()),
+                &settings,
+            );
+            for key in ["0", "x", paste, "x"] {
+                assert_eq!(vim_text(&mut editor, key), EditOutcome::Updated);
+            }
+            assert_eq!(editor.view(&settings).text, "bc");
+        }
     }
 
     #[test]
