@@ -441,6 +441,9 @@ impl TerminalProcessor {
                     }
                 }
                 dispatch::PendingApplication::None if stack_depth == 1 => break,
+                // Macro input is finite. Drain any trailing legacy bytes
+                // through the usual action path before returning to the caller.
+                dispatch::PendingApplication::None if frame.parser.finish_input() => {}
                 dispatch::PendingApplication::None => {
                     let reset = self.frames.pop().unwrap().reset_caller_encoding;
                     if reset {
@@ -490,8 +493,23 @@ impl TerminalProcessor {
 
 #[cfg(test)]
 mod tests {
+    use config41::ProgramAllowlist;
+
     use super::*;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn macro_drains_incomplete_utf8_before_resuming_its_caller() {
+        let mut direct = TestTerm::new_80x24();
+        direct.process(b"\xe1\xa0A");
+        assert_eq!(direct.cell_char(0, 2), 'A');
+
+        let mut replay = TestTerm::new_80x24();
+        replay.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
+        replay.process(b"\x1bP1;0;1!zE1A0\x1b\\");
+        replay.process(b"\x1b[1*zA");
+        assert_eq!(replay.row_text(0), direct.row_text(0));
+    }
 
     #[test]
     fn a_batch_with_no_unread_bytes_can_still_have_parser_work() {

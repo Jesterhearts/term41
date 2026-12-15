@@ -1,5 +1,6 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -31,9 +32,9 @@ struct OutputPrefix {
 fn finish_output_prefix(
     prefix: &mut Option<OutputPrefix>,
     end: Option<PtyOutputEnd>,
-) {
+) -> bool {
     let Some(active) = prefix.as_ref() else {
-        return;
+        return false;
     };
     let result = match (active.remaining, end) {
         (_, Some(PtyOutputEnd::ReadFailed)) => Err(PtyOutputEnd::ReadFailed),
@@ -41,11 +42,12 @@ fn finish_output_prefix(
         (0, _) => Ok(()),
         (_, Some(PtyOutputEnd::Eof)) => Err(PtyOutputEnd::DrainTimeout),
         _ if Instant::now() >= active.request.deadline => Err(PtyOutputEnd::DrainTimeout),
-        _ => return,
+        _ => return false,
     };
     if let Some(active) = prefix.take() {
         (active.request.finish)(result);
     }
+    true
 }
 
 const TERMINAL_BATCH_TIME_BUDGET: Duration = Duration::from_millis(4);
@@ -58,7 +60,7 @@ pub(crate) fn run_terminal_thread(
     snapshot_ready: &(dyn Fn() + Send + Sync),
     tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
     deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
-    output_prefix: &Mutex<Option<OutputPrefixRequest>>,
+    output_prefix: &Mutex<VecDeque<OutputPrefixRequest>>,
     output_drained: &mut Option<Box<dyn FnOnce(TerminalOutputEnd) + Send>>,
     batch_now: impl Fn() -> Instant,
 ) {
@@ -72,19 +74,6 @@ pub(crate) fn run_terminal_thread(
 
     while !stop.load(Ordering::Acquire) {
         pty_reader.clear_pending();
-        if prefix.is_none()
-            && let Some(request) = output_prefix.lock().take()
-        {
-            prefix = Some(OutputPrefix {
-                request,
-                remaining: pty_reader.buffered_output_len(),
-            });
-        }
-        let end = prefix
-            .as_ref()
-            .filter(|prefix| prefix.remaining == 0)
-            .and_then(|_| pty_reader.output_end());
-        finish_output_prefix(&mut prefix, end);
         let mut hit_budget = false;
         let mut drained = None;
         let mut batch_effects = TerminalEffects::default();
@@ -94,6 +83,22 @@ pub(crate) fn run_terminal_thread(
             remaining_repeats: 4096,
         };
         while !stop.load(Ordering::Acquire) {
+            if prefix.is_none()
+                && let Some(request) = output_prefix.lock().pop_front()
+            {
+                prefix = Some(OutputPrefix {
+                    request,
+                    remaining: pty_reader.buffered_output_len(),
+                });
+            }
+            let end = prefix
+                .as_ref()
+                .filter(|prefix| prefix.remaining == 0)
+                .and_then(|_| pty_reader.output_end());
+            if finish_output_prefix(&mut prefix, end) {
+                // Give the next request a chance to set its own read limit.
+                continue;
+            }
             if offset == read && !processor.has_pending_work() {
                 if read != 0 {
                     last_output = std::time::Instant::now();
@@ -117,7 +122,9 @@ pub(crate) fn run_terminal_thread(
                     continue;
                 }
                 if read == 0 {
-                    finish_output_prefix(&mut prefix, end);
+                    if finish_output_prefix(&mut prefix, end) {
+                        continue;
+                    }
                     drained = end;
                     break;
                 }
@@ -377,7 +384,7 @@ mod tests {
             },
             Box::new(|_| {}),
             Box::new(|_| {}),
-            &Mutex::new(None),
+            &Mutex::default(),
             &mut None,
             batch_now,
         );
@@ -428,6 +435,56 @@ mod tests {
             std::io::ErrorKind::BrokenPipe
         );
         drop(pty);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn queued_output_prefix_drains_both_complete_in_order() {
+        use std::sync::mpsc;
+
+        let worker = crate::TerminalThread::new();
+        let (_pty, _writer, mut reader) = spawn_shell(
+            TEST_GEOMETRY,
+            "printf prefix; exec cat",
+            worker.thread_handle.clone(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reader.buffered_output_len() < b"prefix".len() {
+            assert!(Instant::now() < deadline, "PTY did not buffer the prefix");
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+
+        let (done, completed) = mpsc::channel();
+        let bytes = std::sync::Arc::new(Mutex::new(Vec::new()));
+        for request in 1..=2 {
+            let done = done.clone();
+            let bytes = bytes.clone();
+            worker.drain_output_prefix(Duration::from_secs(5), move |result| {
+                let _ = done.send((request, result, bytes.lock().clone()));
+            });
+        }
+
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+        worker
+            .spawn_with_shutdown(
+                "queued-prefix-test".into(),
+                std::sync::Arc::new(Mutex::new(terminal)),
+                reader,
+                publisher,
+                Box::new(|| {}),
+                Box::new(move |chunk| bytes.lock().extend_from_slice(chunk)),
+                Box::new(|_| {}),
+                Box::new(|_| {}),
+            )
+            .unwrap();
+
+        for request in 1..=2 {
+            assert_eq!(
+                completed.recv_timeout(Duration::from_secs(5)).unwrap(),
+                (request, Ok(()), b"prefix".to_vec())
+            );
+        }
     }
 
     #[cfg(unix)]

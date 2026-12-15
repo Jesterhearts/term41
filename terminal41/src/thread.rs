@@ -1,5 +1,6 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
+use std::collections::VecDeque;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
 use std::sync::Arc;
@@ -25,7 +26,7 @@ pub struct TerminalThread {
     starting: AtomicBool,
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
-    output_prefix: Arc<Mutex<Option<OutputPrefixRequest>>>,
+    output_prefix: Arc<Mutex<VecDeque<OutputPrefixRequest>>>,
     /// Thread handle populated by the terminal thread after it starts.
     pub thread_handle: Arc<OnceLock<Thread>>,
 }
@@ -73,12 +74,13 @@ impl TerminalThread {
 
     /// Deliver the PTY prefix buffered when the worker handles this request,
     /// then invoke the callback before delivering any later bytes.
+    /// Requests are handled in submission order.
     pub fn drain_output_prefix(
         &self,
         timeout: Duration,
         finish: impl FnOnce(Result<(), PtyOutputEnd>) + Send + 'static,
     ) {
-        self.output_prefix.lock().replace(OutputPrefixRequest {
+        self.output_prefix.lock().push_back(OutputPrefixRequest {
             deadline: Instant::now() + timeout,
             finish: Box::new(finish),
         });

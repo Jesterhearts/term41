@@ -74,6 +74,11 @@ pub fn mouse_report(
         MouseEncoding::SgrPixels => (pixel_x, pixel_y),
         _ => (col, row),
     };
+    let mods = if mouse_tracking == MouseTracking::X10 {
+        MouseModifiers::default()
+    } else {
+        mods
+    };
     encode_mouse_event(
         c1_mode,
         mouse_encoding,
@@ -210,6 +215,25 @@ mod tests {
         );
         assert!(emitted);
         assert_eq!(term.take_pending_output(), b"\x1b[<0;5;10M");
+    }
+
+    #[test]
+    fn x10_mouse_reports_omit_modifiers() {
+        let mut term = TestTerm::new_80x24();
+        let mods = MouseModifiers {
+            shift: true,
+            alt: true,
+            ctrl: true,
+        };
+        let mut report_press = |mode: &[u8]| {
+            term.process(mode);
+            assert!(term.mouse_report(MouseEventKind::Press, MouseButton::Right, 4, 9, mods));
+            term.take_pending_output()
+        };
+
+        assert_eq!(report_press(b"\x1b[?9h"), b"\x1b[M\"%*");
+        assert_eq!(report_press(b"\x1b[?1006h"), b"\x1b[<2;5;10M");
+        assert_eq!(report_press(b"\x1b[?1000h"), b"\x1b[<30;5;10M");
     }
 
     #[test]
