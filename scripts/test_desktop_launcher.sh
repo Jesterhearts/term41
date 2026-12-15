@@ -210,16 +210,20 @@ for file in "applications/com.jesterhearts.term41.desktop" "applications/term41.
     cmp "$XDG_DATA_HOME/$file" "$XDG_DATA_HOME/$file.previous"
 done
 
-for data in "$XDG_DATA_HOME" "$scratch/fresh"; do
-    if sh "$installer" --data-home "$data" --exec '/bin/true %Z'; then
-        echo 'The installer accepted an invalid field code' >&2
-        exit 1
-    fi
-done
-for file in "applications/com.jesterhearts.term41.desktop" "applications/term41.desktop" "$svg" "$png"; do
-    cmp "$XDG_DATA_HOME/$file" "$XDG_DATA_HOME/$file.previous"
-    test ! -e "$scratch/fresh/$file"
-done
+if command -v desktop-file-validate >/dev/null 2>&1; then
+    for data in "$XDG_DATA_HOME" "$scratch/fresh"; do
+        if sh "$installer" --data-home "$data" --exec '/bin/true %Z'; then
+            echo 'The installer accepted an invalid field code' >&2
+            exit 1
+        fi
+    done
+    for file in "applications/com.jesterhearts.term41.desktop" "applications/term41.desktop" "$svg" "$png"; do
+        cmp "$XDG_DATA_HOME/$file" "$XDG_DATA_HOME/$file.previous"
+        test ! -e "$scratch/fresh/$file"
+    done
+else
+    echo 'Skipping invalid field code checks: desktop-file-validate is unavailable.' >&2
+fi
 
 export TERM41_RENAME_READY="$scratch/rename-ready" TERM41_RENAME_RELEASE="$scratch/rename-release"
 mkfifo "$TERM41_RENAME_READY" "$TERM41_RENAME_RELEASE"

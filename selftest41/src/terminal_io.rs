@@ -16,7 +16,11 @@ use std::time::Instant;
 use crossterm::cursor;
 #[cfg(any(not(unix), test))]
 use crossterm::event;
+#[cfg(unix)]
+use crossterm::event::DisableBracketedPaste;
 use crossterm::event::DisableMouseCapture;
+#[cfg(unix)]
+use crossterm::event::EnableBracketedPaste;
 use crossterm::event::EnableMouseCapture;
 use crossterm::event::Event;
 #[cfg(any(not(unix), test))]
@@ -148,6 +152,8 @@ impl Drop for RestoreDemoModes {
 impl Drop for RestoreTerminal {
     fn drop(&mut self) {
         let _ = terminal::disable_raw_mode();
+        #[cfg(unix)]
+        let _ = execute!(io::stdout(), DisableBracketedPaste);
         let _ = execute!(
             io::stdout(),
             cursor::Show,
@@ -168,6 +174,8 @@ impl TerminalSession {
             EnableMouseCapture,
             cursor::Hide
         )?;
+        #[cfg(unix)]
+        execute!(stdout, EnableBracketedPaste)?;
         let backend = CrosstermBackend::new(stdout);
         let terminal = Terminal::new(backend)?;
         #[cfg(unix)]
@@ -346,6 +354,9 @@ impl TerminalSession {
             execute!(out, EnterAlternateScreen)?;
         }
         execute!(out, EnableMouseCapture, cursor::Hide)?;
+        // A demo can reset terminal modes before returning to the menu.
+        #[cfg(unix)]
+        execute!(out, EnableBracketedPaste)?;
         // Fullscreen resize also clears the viewport and resets the diff
         // buffer, without asking the terminal for its cursor position.
         let size = self.terminal.size()?;

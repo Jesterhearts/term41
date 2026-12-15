@@ -72,7 +72,7 @@ fn reprobe_works_after_leaving_the_mouse_reporting_demo() {
 #[test]
 fn c1_bracketed_paste_keeps_pasted_keys_out_of_the_menu() {
     let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
-    wait_for_output(&mut reader, b"\x1b[c");
+    wait_for_output_after(&mut reader, b"\x1b[?2004h", b"\x1b[c");
     writer.write(b"\x1b[?63;4;7c").unwrap();
     wait_for_output(&mut reader, b"Feature");
     writer.write(b"\x9b200~q\xc3").unwrap();
@@ -80,10 +80,28 @@ fn c1_bracketed_paste_keeps_pasted_keys_out_of_the_menu() {
     writer.write(b"1~r").unwrap();
     wait_for_output(&mut reader, b"\x1b[c");
     writer.write(b"\x1b[?63;4;7cq").unwrap();
+    wait_for_output(&mut reader, b"\x1b[?2004l");
     status
         .recv_timeout(Duration::from_secs(5))
         .unwrap()
         .unwrap();
+}
+
+#[test]
+fn the_rectangle_demo_copies_the_drawn_box_to_its_right() {
+    let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
+    wait_for_output(&mut reader, b"\x1b[c");
+    writer.write(b"\x1b[?63;4;7cjjjjjjjjjjjjjj\r").unwrap();
+    wait_for_output(&mut reader, b"\x1b[1mVT420 Rectangular Operations\x1b[0m");
+    let output = wait_for_output(&mut reader, b"Press any key to return to selftest41.");
+    let expected = b"\x1b[5;5;14;30;1;5;32;1$v\x1b[1*x\x1b[5;32;14;57;1$r";
+    assert!(
+        output
+            .windows(expected.len())
+            .any(|bytes| bytes == expected)
+    );
+    writer.write(b"xq").unwrap();
+    wait_for_successful_exit(&status);
 }
 
 #[test]
@@ -146,6 +164,24 @@ fn clipboard_cancellation_discards_the_late_reply_before_accepting_keys() {
             .unwrap()
             .unwrap();
     }
+}
+
+#[test]
+fn paste_and_focus_does_not_display_a_reply_to_a_cancelled_clipboard_query() {
+    let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
+    cancel_clipboard_query(&mut writer, &mut reader, b"");
+    writer.write(b"xjj\r").unwrap();
+    wait_for_output_after(&mut reader, b"\x1b[1mPaste & Focus\x1b[0m", b"\x1b[?2004h");
+
+    writer.write(b"first\x1b]52").unwrap();
+    wait_for_output(&mut reader, b"  first\r\n");
+    writer.write(b";c;qqqq\x07\x1b[I").unwrap();
+    wait_for_output(&mut reader, b"  \\x1b[I\r\n");
+
+    writer.write(b"q").unwrap();
+    wait_for_output_after(&mut reader, b"\x1b[?1004;2004r", b"\x1b[?2004h");
+    writer.write(b"q").unwrap();
+    wait_for_successful_exit(&status);
 }
 
 #[test]
