@@ -112,7 +112,11 @@ pub(crate) fn put_sized_text(
                 let target = WriteTarget::Main {
                     preserve_top_origin_scrollback: preserve_scrollback,
                 };
-                if extend_sized_predecessor(screen, viewport, target, cluster).is_none() {
+                if let Some((text, width)) =
+                    extend_sized_predecessor(screen, viewport, target, cluster)
+                {
+                    set_target_last_char(screen, target, text, width);
+                } else {
                     try_extend_prev_main_cell(screen, viewport, cluster, false);
                 }
             } else {
@@ -137,7 +141,7 @@ impl SizedWriter<'_> {
         text: &str,
         base_width: usize,
     ) {
-        if text.len() > super::MAX_SIZED_TEXT_BYTES {
+        if text.len() > MAX_TEXT_BYTES {
             return;
         }
         let viewport = &screen::screen_viewport(screen, self.viewport);
@@ -384,6 +388,32 @@ mod tests {
         assert_eq!(term.cursor_col(), 2);
         assert_eq!(term.visible_row(0).cells()[0], "CA\u{301}");
         assert_eq!(term.visible_row(1).sized_text()[0].text, "CA\u{301}");
+    }
+
+    #[test]
+    fn accents_do_not_attach_to_lower_slices_after_cursor_movement() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(mode);
+            term.process(b"\x1b]66;s=2:w=1;CA\x07\x1b[2;3H");
+            term.process("\u{301}".as_bytes());
+            assert_eq!(term.cursor(), (1, 2));
+            assert_eq!(term.visible_row(0).sized_text()[0].text, "CA");
+            assert_eq!(term.visible_row(1).sized_text()[0].text, "CA");
+        }
+    }
+
+    #[test]
+    fn repeat_after_extending_sized_text_uses_only_the_last_grapheme() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(mode);
+            term.process("\x1b]66;s=2:w=1;CA\x07\u{301}\x1b[b".as_bytes());
+            let row = term.visible_row(0);
+            assert_eq!(row.sized_text()[0].text, "CA\u{301}");
+            assert_eq!(&row.cells()[2..4], &["A\u{301}", " "]);
+            assert_eq!(term.cursor(), (0, 3));
+        }
     }
 
     #[test]

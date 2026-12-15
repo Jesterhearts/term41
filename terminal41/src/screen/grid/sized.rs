@@ -113,21 +113,15 @@ pub(crate) fn prepare_column_shift(
     }
 }
 
-pub(crate) fn extend_text(
+/// Replace the text of the block anchored at `top` and `col`.
+pub(crate) fn replace_text(
     grid: &mut Grid,
-    row: usize,
+    top: usize,
     col: usize,
-    suffix: &str,
-) -> Option<(SmolStr, usize)> {
-    let slice = grid.rows[row].sized_text_at(col)?;
-    let top = row - usize::from(slice.row_offset);
-    let col = slice.col;
-    let width = slice.width;
+    text: SmolStr,
+) {
+    let slice = grid.rows[top].sized_text_at(col).unwrap();
     let height = usize::from(slice.size.rows());
-    if slice.text.len() + suffix.len() > crate::text_size::MAX_TEXT_BYTES {
-        return Some((slice.text.clone(), width));
-    }
-    let text = SmolStr::from(format!("{}{suffix}", slice.text));
     grid.track_selection_row(top);
     grid.rows[top].invalidate_kitty_placeholders();
     grid.rows[top].cells[col] = text.clone();
@@ -140,5 +134,4 @@ pub(crate) fn extend_text(
         slice.text = text.clone();
     }
     grid.sized_text_changed = true;
-    Some((text, width))
 }

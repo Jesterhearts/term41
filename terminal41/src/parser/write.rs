@@ -405,8 +405,8 @@ pub(crate) fn put_grapheme_text(
         if let Some(mapped) = mapped {
             put_char_to_target(screen, viewport, target, mapped, insert_mode, Some(1));
             screen.grapheme_continuation = false;
-        } else if let Some((text, width)) =
-            extend_sized_predecessor(screen, viewport, target, scalar)
+        } else if screen.grapheme_continuation
+            && let Some((text, width)) = extend_sized_predecessor(screen, viewport, target, scalar)
         {
             set_target_last_char(screen, target, text, width);
             screen.grapheme_continuation = true;
@@ -500,9 +500,10 @@ fn extend_grapheme(
         return false;
     }
 
-    let is_vs16 = matches!(extension, GraphemeExtension::VariationSelector16);
     // Keep the occupied width if a selector or combining mark would narrow it.
-    let mut width = if old_width >= 2 {
+    let mut width = if row.clipped_wide {
+        2
+    } else if old_width >= 2 {
         old_width
     } else {
         match extension {
@@ -532,7 +533,7 @@ fn extend_grapheme(
     {
         row.invalidate_kitty_placeholders();
         row.cells[col] = combined.clone();
-        if is_vs16 && row.len() == 1 {
+        if width == 2 && row.len() == 1 {
             row.clipped_wide = true;
         } else {
             width = old_width;
@@ -1384,7 +1385,7 @@ fn try_extend_prev_main_cell(
     legacy_emoji_compatibility: bool,
 ) -> Option<(SmolStr, usize)> {
     let active_row = screen::active_row_index(screen, viewport);
-    let (prev_row, mut prev_col) = if screen.cursor.col > 0 && screen.cursor.col <= viewport.cols {
+    let (prev_row, tail) = if screen.cursor.col > 0 && screen.cursor.col <= viewport.cols {
         (active_row, (screen.cursor.col - 1) as usize)
     } else if screen.cursor.col == 0 {
         wrapped_predecessor(screen, active_row)?
@@ -1392,9 +1393,9 @@ fn try_extend_prev_main_cell(
         return None;
     };
 
-    while prev_col > 0 && screen.grid.rows[prev_row].cells[prev_col].is_empty() {
-        prev_col -= 1;
-    }
+    let prev = screen.grid.rows.get(prev_row)?;
+    prev.cells.get(tail)?;
+    let prev_col = cell_anchor(&prev.cells, tail);
 
     screen.grid.track_selection_row(prev_row);
     let row = &mut screen.grid.rows[prev_row];
@@ -1448,7 +1449,10 @@ fn extend_sized_predecessor(
         wrapped_predecessor(screen, active_row)?
     };
     let slice = screen.grid.rows.get(row)?.sized_text_at(col)?;
-    if slice.text.len().saturating_add(suffix.len()) > MAX_SIZED_TEXT_BYTES {
+    if slice.row_offset != 0
+        || slice.columns().end != col + 1
+        || slice.text.len().saturating_add(suffix.len()) > crate::text_size::MAX_TEXT_BYTES
+    {
         return None;
     }
     if crate::sized_grapheme_width(suffix) != 0 {
@@ -1458,7 +1462,12 @@ fn extend_sized_predecessor(
             return None;
         }
     }
-    grid::sized::extend_text(&mut screen.grid, row, col, suffix)
+    let text = SmolStr::from(format!("{}{suffix}", slice.text));
+    let last = text.graphemes(true).next_back()?;
+    let repeat = (SmolStr::new(last), crate::sized_grapheme_width(last));
+    let col = slice.col;
+    grid::sized::replace_text(&mut screen.grid, row, col, text);
+    Some(repeat)
 }
 
 fn try_extend_prev_status_cell(
@@ -1516,7 +1525,6 @@ fn try_extend_row_cell(
 }
 
 const MAX_CELL_TEXT_BYTES: usize = 128;
-const MAX_SIZED_TEXT_BYTES: usize = 4096;
 
 fn is_legacy_emoji_cluster(s: &str) -> bool {
     s.chars().any(|ch| {
@@ -1605,6 +1613,7 @@ mod tests {
     use super::super::test_support::*;
     use super::super::*;
     use super::*;
+    use crate::test_support::TestTerm;
 
     // -- put_char -----------------------------------------------------------
 
@@ -1673,6 +1682,35 @@ mod tests {
         let row = term.visible_row(term.cursor_row());
         assert_eq!(row.cells[0].as_str(), "e\u{0301}");
         assert_eq!(term.cursor_col(), 1);
+    }
+
+    #[test]
+    fn combining_mark_without_an_allocated_predecessor_is_ignored() {
+        let mut term = setup_term();
+        term.process(b"old\x1b]133;A\x07\x1b[2;4r\x1b[?6h\t");
+        let cursor = term.cursor();
+        term.process("\u{0301}".as_bytes());
+        assert_eq!(term.cursor(), cursor);
+        term.process(b"X");
+        assert_eq!(term.visible_row(cursor.0).cells()[cursor.1 as usize], "X");
+    }
+
+    #[test]
+    fn widening_restores_clipped_flags_and_keycaps() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            for cluster in ["\u{1f1fa}\u{1f1f8}", "1\u{fe0f}\u{20e3}"] {
+                let mut term = TestTerm::new(1, 3, 10, 16, 8);
+                term.process(mode);
+                term.process(cluster.as_bytes());
+                assert_eq!(term.cursor(), (0, 1));
+                assert_eq!(term.visible_row(0).cells()[0], cluster);
+
+                term.inner.resize(4, 3);
+                assert_eq!(term.cursor(), (0, 2));
+                term.process(b"X");
+                assert_eq!(term.visible_row(0).cells(), &[cluster, "", "X", " "]);
+            }
+        }
     }
 
     #[test]
