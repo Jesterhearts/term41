@@ -180,18 +180,21 @@ impl DrcsStore {
 
         for (idx, glyph) in load.glyphs.into_iter().enumerate() {
             let slot = load.start_index + idx;
-            if let Some(existing) = variation.glyphs[slot].take() {
-                let size = glyph_storage_bytes(&existing);
-                variation.storage_bytes = variation.storage_bytes.saturating_sub(size);
-                self.total_storage_bytes = self.total_storage_bytes.saturating_sub(size);
-            }
-            let size = glyph_storage_bytes(&glyph);
-            if self.total_storage_bytes.saturating_add(size) > limits.drcs_storage_bytes {
+            let previous_size = variation.glyphs[slot]
+                .as_ref()
+                .map_or(0, glyph_storage_bytes);
+            let new_size = glyph_storage_bytes(&glyph);
+            let total_after_replacement = self
+                .total_storage_bytes
+                .saturating_sub(previous_size)
+                .saturating_add(new_size);
+            if total_after_replacement > limits.drcs_storage_bytes {
                 warn!("DRCS store is full, cannot load more glyphs");
                 continue;
             }
-            self.total_storage_bytes += size;
-            variation.storage_bytes += size;
+            self.total_storage_bytes = total_after_replacement;
+            variation.storage_bytes =
+                variation.storage_bytes.saturating_sub(previous_size) + new_size;
             variation.glyphs[slot] = Some(glyph);
         }
 
@@ -664,6 +667,25 @@ mod integration_tests {
             after.drcs_glyphs[&key].pixels,
             before.drcs_glyphs[&key].pixels
         );
+    }
+
+    #[test]
+    fn decdld_over_budget_replacement_preserves_existing_glyph() {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.inner.protocol.limits.drcs_storage_bytes = 6 * 16;
+        let geometry = DrcsGeometryClass::Col80Line24;
+        let key = (geometry, 0);
+        term.process(b"\x1bP1;1;1;6;0;2;16;0{ @~\x1b\\");
+        let before = term.drcs_render_glyphs();
+
+        term.process(b"\x1bP1;1;1;7;0;2;16;0{ @?\x1b\\");
+        term.process(b"\x1bP1;2;1;6;0;2;16;0{ @~\x1b\\");
+        let after = term.drcs_render_glyphs();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[&key].pixels, before[&key].pixels);
+
+        term.process(b"\x1bP1;1;1;6;0;2;16;0{ @?\x1b\\");
+        assert_eq!(term.drcs_render_glyphs()[&key].pixels, vec![0; 6 * 16]);
     }
 
     #[test]

@@ -585,7 +585,7 @@ fn translate_nrc_byte(
             b']' => Some('\u{00DC}'),
             b'{' => Some('\u{00E4}'),
             b'|' => Some('\u{00F6}'),
-            b'}' => Some('\u{00A8}'),
+            b'}' => Some('\u{00FC}'),
             b'~' => Some('\u{00DF}'),
             _ => None,
         },
@@ -667,4 +667,16 @@ fn translate_nrc_byte(
 fn single_char(ch: char) -> SmolStr {
     let mut buf = [0u8; 4];
     SmolStr::new_inline(ch.encode_utf8(&mut buf))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn german_nrcs_maps_right_brace_to_u_with_diaeresis() {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.process(b"\x1b[?42h\x1b(K}");
+        assert_eq!(term.visible_row(0).cells[0].as_str(), "\u{00FC}");
+    }
 }
