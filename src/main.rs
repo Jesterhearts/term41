@@ -3,6 +3,7 @@
 
 mod app;
 mod command_catalog;
+mod file_log;
 mod history_runtime;
 mod instance;
 mod output_recording;
@@ -405,12 +406,19 @@ fn main() -> ExitCode {
         }
     }
 
+    let (file_writer, _log_guard) = file_log::open().unzip();
     tracing_subscriber::registry()
         .with(
             tracing_subscriber::EnvFilter::builder()
                 .with_default_directive(tracing::Level::WARN.into())
                 .from_env_lossy(),
         )
+        .with(file_writer.map(|writer| {
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(writer)
+                .with_span_events(FmtSpan::CLOSE)
+        }))
         .with(tracing_subscriber::fmt::layer().with_span_events(FmtSpan::CLOSE))
         .with(LogToastLayer)
         .init();

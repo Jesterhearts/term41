@@ -131,6 +131,7 @@ tempfile                       = "3.27.0"
 terminal41.workspace           = true
 time                           = { version = "0.3.55", features = ["formatting", "local-offset", "macros"] }
 tracing.workspace              = true
+tracing-appender               = "0.2.5"
 tracing-subscriber             = { version = "0.3.23", features = ["env-filter"] }
 unicode-segmentation.workspace = true
 vtepp.workspace                = true
