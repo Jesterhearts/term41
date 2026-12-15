@@ -1225,28 +1225,26 @@ pub(crate) fn csi_apply(
                 DecCusr::apply(style, cursor_style);
             }
         }
-        ParsedCsiAction::ScrollLeft { count } => {
+        ParsedCsiAction::ScrollLeft { count } | ParsedCsiAction::ScrollRight { count } => {
             let view = screen::screen_viewport(screen, viewport);
-            let n = count.max(1) as u32;
-            grid::scroll_left(
-                &mut screen.grid,
+            let columns = if modes.declrmm {
+                screen.left_margin..screen.right_margin.saturating_add(1).min(view.cols)
+            } else {
+                0..view.cols
+            };
+            let count = i64::from(count.max(1));
+            let delta = if matches!(action, ParsedCsiAction::ScrollLeft { .. }) {
+                -count
+            } else {
+                count
+            };
+            screen.grid.scroll_horizontally(
                 &view,
                 &mut screen.images,
                 screen.scroll_top,
                 screen.scroll_bottom,
-                n,
-            );
-        }
-        ParsedCsiAction::ScrollRight { count } => {
-            let view = screen::screen_viewport(screen, viewport);
-            let n = count.max(1) as u32;
-            grid::scroll_right(
-                &mut screen.grid,
-                &view,
-                &mut screen.images,
-                screen.scroll_top,
-                screen.scroll_bottom,
-                n,
+                columns,
+                delta,
             );
         }
         ParsedCsiAction::SelectPage { page } => {

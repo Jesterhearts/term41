@@ -30,6 +30,7 @@ use crate::activity::{
 use crate::dynamic_color::DynamicColorTarget;
 #[cfg(test)]
 use crate::io::clipboard::ClipboardRequest;
+use crate::screen::ActiveDisplay;
 
 mod clipboard;
 mod color_query;
@@ -308,11 +309,17 @@ fn apply_parsed_osc(
             );
         }
         SetHyperlink(action) => {
-            hyperlink::apply(
-                action,
-                &mut terminal.hyperlinks,
-                &mut terminal.active.current_hyperlink,
-            );
+            let screen = &mut terminal.active;
+            let current_hyperlink = match screen.active_display {
+                ActiveDisplay::Main => &mut screen.current_hyperlink,
+                ActiveDisplay::Status => {
+                    let Some(status) = screen.status_line.as_mut() else {
+                        return;
+                    };
+                    &mut status.current_hyperlink
+                }
+            };
+            hyperlink::apply(action, &mut terminal.hyperlinks, current_hyperlink);
         }
         ColorControl(action) => color_query::apply(
             action,
@@ -946,6 +953,27 @@ mod tests {
         dispatch_osc(&mut term, b"8;;https://example.com");
         dispatch_osc(&mut term, b"8;;");
         assert!(term.active.current_hyperlink.is_none());
+    }
+
+    #[test]
+    fn osc_8_keeps_main_and_status_line_links_separate() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[2$~\x1b]8;;https://main.example\x07A");
+        term.process(b"\x1b[1$}\x1b]8;;https://status.example\x07B");
+        term.process(b"\x1b[0$}C\x1b[1$}\x1b]8;;\x07D\x1b[0$}E");
+
+        let status = &term.active.status_line.as_ref().unwrap().row;
+        assert_eq!(
+            crate::view::hyperlink_in_row(status, &term.hyperlinks, 0),
+            Some("https://status.example")
+        );
+        assert_eq!(
+            crate::view::hyperlink_in_row(status, &term.hyperlinks, 1),
+            None
+        );
+        for col in 0..3 {
+            assert_eq!(term.hyperlink_at(0, col), Some("https://main.example"));
+        }
     }
 
     #[test]

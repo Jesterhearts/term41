@@ -298,14 +298,13 @@ pub(crate) fn scroll_left(
     bottom: u32,
     n: u32,
 ) {
-    scroll_horizontally(
-        grid,
+    grid.scroll_horizontally(
         viewport,
         images,
         top,
         bottom,
-        n,
-        HorizontalDirection::Left,
+        0..viewport.cols,
+        -i64::from(n),
     );
 }
 
@@ -317,35 +316,45 @@ pub(crate) fn scroll_right(
     bottom: u32,
     n: u32,
 ) {
-    scroll_horizontally(
-        grid,
+    grid.scroll_horizontally(
         viewport,
         images,
         top,
         bottom,
-        n,
-        HorizontalDirection::Right,
+        0..viewport.cols,
+        i64::from(n),
     );
 }
 
-fn scroll_horizontally(
-    grid: &mut Grid,
-    viewport: &Viewport,
-    images: &mut BTreeMap<u64, PlacedImage>,
-    top: u32,
-    bottom: u32,
-    n: u32,
-    direction: HorizontalDirection,
-) {
-    let cols = viewport.cols as usize;
-    let count = (n as usize).min(cols);
-    if count == 0 {
-        return;
+impl Grid {
+    /// Shift the selected columns left for a negative delta or right for a
+    /// positive delta.
+    pub(crate) fn scroll_horizontally(
+        &mut self,
+        viewport: &Viewport,
+        images: &mut BTreeMap<u64, PlacedImage>,
+        top: u32,
+        bottom: u32,
+        columns: Range<u32>,
+        delta: i64,
+    ) {
+        let count = delta
+            .unsigned_abs()
+            .min(u64::from(columns.end.saturating_sub(columns.start)));
+        if count == 0 {
+            return;
+        }
+        let direction = if delta < 0 {
+            HorizontalDirection::Left
+        } else {
+            HorizontalDirection::Right
+        };
+        let first_visible = self.ensure_viewport_rows(viewport);
+        let rows = first_visible + top as usize..first_visible + bottom as usize + 1;
+        let cols = columns.start as usize..columns.end as usize;
+        self.record_scrolled_rows(rows.clone());
+        shift_rows_horizontally(self, images, rows, cols, count as usize, direction);
     }
-    let first_visible = grid.ensure_viewport_rows(viewport);
-    let rows = first_visible + top as usize..first_visible + bottom as usize + 1;
-    grid.record_scrolled_rows(rows.clone());
-    shift_rows_horizontally(grid, images, rows, 0..cols, count, direction);
 }
 
 pub(crate) fn insert_cols(

@@ -361,6 +361,26 @@ fn csi_r_clamps_bounds_to_viewport() {
 }
 
 #[test]
+fn horizontal_scroll_stays_within_both_sets_of_margins() {
+    for (sequence, second_row, third_row) in [
+        (b"\x1b[1 @".as_slice(), "B234 5", "Cbcd F"),
+        (b"\x1b[1 A", "B 1235", "C abcF"),
+        (b"\x1b[99 @", "B    5", "C    F"),
+    ] {
+        let mut term = TestTerm::new(6, 4, 100, 16, 8);
+        term.process(b"TOPROW\r\nB12345\r\nCabcdF\r\nBOTTOM");
+        term.process(b"\x1b[2;3r\x1b[?69h\x1b[2;5s\x1b[2;2H");
+        term.process(sequence);
+
+        assert_eq!(term.row_text(0), "TOPROW");
+        assert_eq!(term.row_text(1), second_row);
+        assert_eq!(term.row_text(2), third_row);
+        assert_eq!(term.row_text(3), "BOTTOM");
+        assert_eq!(term.cursor(), (1, 1));
+    }
+}
+
+#[test]
 fn csi_with_intermediate_is_ignored() {
     let mut term = setup_term();
     term.active.cursor.row = 2;

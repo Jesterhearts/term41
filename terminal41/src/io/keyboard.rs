@@ -197,9 +197,8 @@ pub fn handle_kitty_keyboard_groups(
             let mode = second.map(u32::from).unwrap_or(1);
             state.set(flags, mode);
         }
-        b'?' => {
-            // Query: respond with `CSI ? flags u`. Use write! into the Vec so
-            // we only allocate once and skip the formatter detour.
+        b'?' if params.is_empty() => {
+            // Queries have no parameters. A parameter here denotes a reply.
             let flags = state.current().bits();
             conformance::write_csi(pending_output, c1_mode, format_args!("?{flags}u"));
         }
@@ -234,6 +233,17 @@ mod integration_tests {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[>3u\x1b[?u");
         assert_eq!(term.take_pending_output(), b"\x1b[?3u");
+    }
+
+    #[test]
+    fn kitty_keyboard_replies_do_not_trigger_another_reply() {
+        let mut term = TestTerm::new(20, 3, 100, 16, 8);
+        term.process(b"\x1b[>3u\x1b[?u");
+        let reply = term.take_pending_output();
+        term.process(&reply);
+        term.process(b"\x1b[?0u");
+        assert!(term.take_pending_output().is_empty());
+        assert_eq!(term.kitty_keyboard.current().bits(), 3);
     }
 
     #[test]
