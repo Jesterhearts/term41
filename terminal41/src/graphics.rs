@@ -1369,6 +1369,46 @@ mod tests {
     }
 
     #[test]
+    fn reparenting_preserves_the_depth_limit_for_live_and_archived_kitty_descendants() {
+        for archived in [false, true] {
+            let mut term = TestTerm::new_80x24();
+            if archived {
+                term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07show\r\n\x1b]133;C\x07");
+            }
+            term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,p=1,C=1,q=2;/wAA/w==\x1b\\");
+            for id in 2..=17 {
+                let parent = id - 1;
+                term.process(format!("\x1b_Ga=p,i=7,p={id},P=7,Q={parent},q=2\x1b\\").as_bytes());
+            }
+            if archived {
+                term.process(b"\x1b]133;D;0\x07\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+                assert_eq!(term.active.archive.blocks()[0].images.len(), 17);
+            }
+            term.process(b"\x1b[3;5H\x1b_Ga=p,i=7,p=18,C=1,q=2\x1b\\");
+            assert_eq!(visible_images(&term).len(), 18);
+
+            term.process(b"\x1b_Ga=p,i=7,p=1,P=7,Q=18\x1b\\");
+            assert_eq!(term.take_pending_output(), b"\x1b_Gi=7,p=1;ETOODEEP\x1b\\");
+            assert_eq!(visible_images(&term).len(), 18);
+            if archived {
+                assert_eq!(term.active.archive.blocks()[0].images.len(), 17);
+            }
+
+            term.process(b"\x1b_Ga=d,d=i,i=7,p=17,q=2\x1b\\");
+            term.process(b"\x1b_Ga=p,i=7,p=1,P=7,Q=18\x1b\\");
+            assert_eq!(term.take_pending_output(), b"\x1b_Gi=7,p=1;OK\x1b\\");
+            let images = visible_images(&term);
+            assert_eq!(images.len(), 17);
+            let parent_row = images.last().unwrap().screen_row;
+            assert!(
+                images
+                    .iter()
+                    .all(|image| (image.screen_row, image.screen_col) == (parent_row, 4))
+            );
+        }
+    }
+
+    #[test]
     fn grid_scroll_trims_the_parent_anchor_instead_of_the_childs_old_cell() {
         let mut term = TestTerm::new(15, 5, 0, 16, 8);
         term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,p=11,C=1,q=2;/wAA/w==\x1b\\");
@@ -1719,6 +1759,33 @@ mod tests {
             let pixels = images[0].image.frames[0].pixels.as_slice();
             assert_eq!(&pixels[64..68], &[0, 255, 0, 255]);
             assert_eq!(&pixels[128..132], &[0, 0, 255, 255]);
+        }
+    }
+
+    #[test]
+    fn native_kitty_crop_keeps_the_same_pixels_when_cell_height_changes() {
+        let payload = BASE64.encode([255; 48 * 4]);
+        for (y, clipped) in [(0, 16), (10, 6)] {
+            let mut term = TestTerm::new(10, 4, 0, 16, 8);
+            term.process(b"\x1b[?1049h");
+            term.process(
+                format!("\x1b_Ga=T,f=32,s=1,v=48,i=7,Y={y},C=1,q=2;{payload}\x1b\\").as_bytes(),
+            );
+            term.process(b"\x1b[4;1H\n");
+            for cell_height in [16, 8, 24, 16] {
+                term.set_cell_dimensions(8, cell_height);
+                let images = visible_images(&term);
+                assert_eq!(images.len(), 1);
+                let image = &images[0];
+                assert_eq!(image.screen_row, 0);
+                assert_eq!(image.cell_y_offset, 0);
+                assert_eq!(image.clipped_top_px, clipped);
+                assert_eq!(image.display_height, 48 - clipped);
+            }
+            term.process(b"\n");
+            let images = visible_images(&term);
+            assert_eq!(images[0].clipped_top_px, clipped + 16);
+            assert_eq!(images[0].display_height, 32 - clipped);
         }
     }
 
