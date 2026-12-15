@@ -160,7 +160,10 @@ pub(crate) fn run_terminal_thread(
             break;
         }
 
-        if drained == Some(pty_pipe41::PtyOutputEnd::Eof) {
+        if matches!(
+            drained,
+            Some(PtyOutputEnd::Eof | PtyOutputEnd::DrainTimeout)
+        ) {
             batch_effects
                 .extend(processor.finish_input(TerminalAccess::Shared(&mut terminal.lock())));
         }
@@ -605,7 +608,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn child_exit_drains_with_a_deadline_when_a_descendant_keeps_the_pty_open() {
+    fn child_exit_drain_timeout_flushes_a_trailing_legacy_byte() {
         use std::sync::Arc;
         use std::sync::mpsc;
         use std::time::Duration;
@@ -613,11 +616,11 @@ mod tests {
         let worker = crate::TerminalThread::new();
         let (_pty, _writer, reader) = spawn_shell(
             TEST_GEOMETRY,
-            "trap '' HUP; /bin/sleep 8 & printf 'before exit'",
+            "trap '' HUP; /bin/sleep 8 & printf 'before exit\\351'",
             worker.thread_handle.clone(),
         );
         let mut terminal = TestTerm::new_80x24().inner;
-        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+        let (publisher, mut output) = crate::terminal_snapshot_buffer(&mut terminal);
         let (done, drained) = mpsc::channel();
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let tee = bytes.clone();
@@ -632,7 +635,9 @@ mod tests {
             Box::new(move |timed_out| done.send(timed_out).unwrap()),
         );
         assert!(drained.recv_timeout(Duration::from_secs(6)).unwrap());
-        assert_eq!(*bytes.lock(), b"before exit");
+        assert_eq!(*bytes.lock(), b"before exit\xe9");
+        output.update();
+        assert_eq!(output.read().rows[0].cells[11], "\u{e9}");
     }
 
     #[cfg(unix)]
