@@ -218,6 +218,7 @@ pub(super) fn handle_search_key(
 pub(crate) fn handle_key_event(
     host: &mut WindowHost,
     event: KeyEvent,
+    queued_preedit: Option<bool>,
 ) {
     let key_without_modifiers = event.key_without_modifiers();
     handle_platform_key_press(
@@ -229,6 +230,7 @@ pub(crate) fn handle_key_event(
         key_without_modifiers,
         event.text.as_deref(),
         event.text_with_all_modifiers(),
+        queued_preedit,
     );
 }
 
@@ -241,6 +243,7 @@ fn handle_platform_key_press(
     key_without_modifiers: Key,
     text: Option<&str>,
     modified_text: Option<&str>,
+    queued_preedit: Option<bool>,
 ) {
     if !matches!(
         key,
@@ -265,7 +268,7 @@ fn handle_platform_key_press(
         text.or(modified_text)
     }
     .map(smol_str::SmolStr::new);
-    handle_key_press(
+    handle_key_press_with_preedit(
         host,
         key,
         location,
@@ -273,6 +276,7 @@ fn handle_platform_key_press(
         repeat,
         key_without_modifiers,
         text,
+        queued_preedit,
     );
 }
 
@@ -334,6 +338,7 @@ fn is_standalone_modifier(key: &Key) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(super) fn handle_key_press(
     host: &mut WindowHost,
     key: Key,
@@ -342,6 +347,28 @@ pub(super) fn handle_key_press(
     repeat: bool,
     key_without_modifiers: Key,
     text_with_all_modifiers: Option<smol_str::SmolStr>,
+) {
+    handle_key_press_with_preedit(
+        host,
+        key,
+        location,
+        physical,
+        repeat,
+        key_without_modifiers,
+        text_with_all_modifiers,
+        None,
+    );
+}
+
+fn handle_key_press_with_preedit(
+    host: &mut WindowHost,
+    key: Key,
+    location: KeyLocation,
+    physical: PhysicalKey,
+    repeat: bool,
+    key_without_modifiers: Key,
+    text_with_all_modifiers: Option<smol_str::SmolStr>,
+    queued_preedit: Option<bool>,
 ) {
     let fresh_non_modifier = !repeat && !is_standalone_modifier(&key);
     let rejected_paste_submit = if fresh_non_modifier {
@@ -455,6 +482,7 @@ pub(super) fn handle_key_press(
                 InputSource::NativeOption
             },
             text_with_all_modifiers.as_ref(),
+            queued_preedit,
         )
     };
     let Some(active_tab_id) = active_tab_id else {
@@ -705,7 +733,7 @@ pub(super) fn route_local_input(
     produced_text: Option<&smol_str::SmolStr>,
 ) -> Option<TabId> {
     let target = resolve_input_target(host);
-    route_input(host, target, key, source, produced_text)
+    route_input(host, target, key, source, produced_text, None)
 }
 
 fn route_input(
@@ -714,10 +742,10 @@ fn route_input(
     key: &Key,
     source: InputSource,
     produced_text: Option<&smol_str::SmolStr>,
+    queued_preedit: Option<bool>,
 ) -> Option<TabId> {
     let modifiers = source.modifiers(&host.keyboard);
     if source != InputSource::Ime
-        && host.keyboard.ime_preedit_active
         && matches!(key, Key::Character(_))
         && !matches!(
             target,
@@ -725,7 +753,10 @@ fn route_input(
                 ModalInput::Permission | ModalInput::Confirmation
             ))
         )
-        && host.keyboard.ime_owner == Some(target.ime_owner(&host.input))
+        && queued_preedit.unwrap_or_else(|| {
+            host.keyboard.ime_preedit_active
+                && host.keyboard.ime_owner == Some(target.ime_owner(&host.input))
+        })
     {
         return None;
     }
@@ -838,11 +869,7 @@ impl InputTarget {
                 owner,
                 editor_prompt,
             },
-            (Self::Overlay(InputOverlay::Modal(_)) | Self::Unassigned, None)
-                if input.new_tab_input.is_some() =>
-            {
-                ImeOwner::PendingTab
-            }
+            (Self::Unassigned, None) if input.new_tab_input.is_some() => ImeOwner::PendingTab,
             _ => ImeOwner::Canceled,
         }
     }
@@ -902,7 +929,7 @@ pub(super) fn handle_ime_commit_for_target(
     }
     host.keyboard.rejected_paste_submit = None;
     let key = Key::Character(text.into());
-    let Some(tab_id) = route_input(host, target, &key, InputSource::Ime, None) else {
+    let Some(tab_id) = route_input(host, target, &key, InputSource::Ime, None, None) else {
         return;
     };
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
@@ -965,6 +992,50 @@ mod tests {
     use super::super::test_support::quote_shell_path;
     use super::*;
     use crate::renderer::RenderEvent;
+
+    #[cfg(unix)]
+    #[test]
+    fn replayed_keys_follow_preedit_at_arrival_instead_of_preedit_at_launch() {
+        use winit::event::Ime;
+        use winit::event::WindowEvent;
+
+        use super::super::test_support::capture_pty_input;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("next".into(), None)), false);
+        let press = |host: &mut WindowHost, text: &str, code, queued_preedit| {
+            handle_platform_key_press(
+                host,
+                Key::Character(text.into()),
+                KeyLocation::Standard,
+                PhysicalKey::Code(code),
+                false,
+                Key::Character(text.into()),
+                Some(text),
+                Some(text),
+                queued_preedit,
+            );
+        };
+        press(&mut host, "a", KeyCode::KeyA, Some(false));
+        press(&mut host, "b", KeyCode::KeyB, None);
+        assert!(host.keyboard.ime_preedit_active);
+        host.handle_window_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)), false);
+        press(&mut host, "c", KeyCode::KeyC, Some(true));
+        press(&mut host, "d", KeyCode::KeyD, None);
+
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            b"ad|"
+        );
+    }
 
     #[test]
     fn physical_shift_state_tracks_left_and_right_keys_independently() {
@@ -2900,6 +2971,7 @@ mod tests {
                     key.clone(),
                     text,
                     modified,
+                    None,
                 );
             };
             press(&mut host, false, None, None);
@@ -2947,6 +3019,7 @@ mod tests {
                 key.clone(),
                 text,
                 text,
+                None,
             );
             handle_key_release(&mut host, physical);
             assert_eq!(

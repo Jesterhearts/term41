@@ -1024,7 +1024,8 @@ pub(super) fn handle_terminal_mouse_input(
                 window.request_redraw();
                 return;
             }
-            let shift = host.keyboard.modifiers.shift_key();
+            let modifiers = effective_mouse_modifiers(&host.keyboard);
+            let shift = modifiers.shift_key();
             if frozen
                 || presented
                     .as_ref()
@@ -1045,7 +1046,7 @@ pub(super) fn handle_terminal_mouse_input(
             drop(presented);
             target.route.captured_selection.lock().take();
             let prompt = sticky_prompt_at_pointer(target, &terminal, viewport_row);
-            if host.keyboard.modifiers.control_key() {
+            if modifiers.control_key() {
                 let link = if let Some(prompt) = &prompt {
                     view::hyperlink_in_row(prompt.row, &terminal.hyperlinks, col)
                 } else {
@@ -2489,7 +2490,7 @@ mod tests {
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
         assert!(!host.mouse.left_drag_active);
 
-        host.keyboard.modifiers = ModifiersState::CONTROL;
+        host.keyboard.physical_modifiers.control_left = true;
         handle_cursor_moved(&mut host, 20.0, text_y, false);
         click(&mut host);
         assert!(matches!(
@@ -2507,6 +2508,53 @@ mod tests {
         terminal41::TerminalProcessor::new().process_bytes(&mut terminal.lock(), b"\x1b[0$~");
         assert!(!view::status_line_visible(terminal.lock().active()));
         assert!(status_line_at_pointer(&host, status_y));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn motion_in_the_same_cell_is_reported_to_each_selected_tab() {
+        use std::time::Duration;
+
+        use crate::window_host::select_input_tab;
+        use crate::window_host::test_support::capture_pty_input;
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        let first = TabId(1);
+        let second = TabId(2);
+        let spawn = |tab| {
+            let mut term = TestTerm::new(10, 3, 100, 16, 8);
+            term.process(b"one\r\ntwo\r\nthree\x1b[?1003;1006h");
+            ready_echo_pty(tab, term.inner)
+        };
+        let (first_endpoint, _first_pty, mut first_reader) = spawn(first);
+        let (second_endpoint, _second_pty, mut second_reader) = spawn(second);
+        host.input.endpoints.insert(first, first_endpoint);
+        host.input.endpoints.insert(second, second_endpoint);
+        host.input.active_tab = Some(first);
+        {
+            let mut state = host.render.input_state.lock();
+            state.tab_order = vec![first, second];
+            state.tab_count = 2;
+            state.cell_width = 8;
+            state.cell_height = 16;
+        }
+        let tab_bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (80, tab_bar + 48);
+
+        handle_cursor_moved(&mut host, 10.0, f64::from(tab_bar + 8), false);
+        handle_cursor_moved(&mut host, 11.0, f64::from(tab_bar + 8), false);
+        select_input_tab(&mut host, second);
+        handle_cursor_moved(&mut host, 11.0, f64::from(tab_bar + 8), false);
+
+        for (tab, reader) in [(first, &mut first_reader), (second, &mut second_reader)] {
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(
+                capture_pty_input(writer, reader, Duration::from_secs(5)),
+                b"\x1b[<35;2;1M|"
+            );
+        }
     }
 
     fn report_position(
@@ -2939,7 +2987,7 @@ mod displayed_selection_tests {
                 keep_highlight
             );
             if keep_highlight {
-                host.keyboard.modifiers = winit::keyboard::ModifiersState::SHIFT;
+                host.keyboard.physical_modifiers.shift_left = true;
                 host.mouse.pos = (49.0, host.mouse.pos.1 + 16.0);
                 handle_mouse_input(&mut host, true, MouseButton::Left, false);
                 assert!(host.mouse.selection_drag_moved);

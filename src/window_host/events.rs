@@ -625,11 +625,17 @@ impl WindowHost {
         let physical_modifiers = self.keyboard.physical_modifiers;
         for event in events {
             match event {
-                NewTabEvent::Input(event, modifiers, lock_keys, physical_modifiers) => {
+                NewTabEvent::Input {
+                    event,
+                    modifiers,
+                    lock_keys,
+                    physical_modifiers,
+                    ime_preedit_active,
+                } => {
                     self.keyboard.modifiers = modifiers;
                     self.keyboard.lock_keys = lock_keys;
                     self.keyboard.physical_modifiers = physical_modifiers;
-                    self.handle_window_event(event, false);
+                    self.handle_window_event_with_preedit(event, false, Some(ime_preedit_active));
                 }
                 NewTabEvent::ImeCommit(text) => {
                     if let Some(pending) = &mut self.input.new_tab_input {
@@ -783,7 +789,7 @@ impl WindowHost {
         &mut self,
         recipient: ImeOwner,
     ) {
-        if let Some(owner @ ImeOwner::Tab { .. }) = self.keyboard.ime_owner
+        if let Some(owner @ (ImeOwner::Tab { .. } | ImeOwner::PendingTab)) = self.keyboard.ime_owner
             && owner != recipient
         {
             // Keep the canceled owner until the IME commits or begins a fresh
@@ -826,10 +832,11 @@ impl WindowHost {
             }
             Ime::Commit(text) => {
                 let owner = self.keyboard.ime_owner.take();
-                if let Some(input) = &mut self.input.new_tab_input {
-                    if !matches!(owner, Some(ImeOwner::Tab { .. } | ImeOwner::Canceled)) {
-                        input.push(NewTabEvent::ImeCommit(text));
-                    }
+                if recipient == ImeOwner::PendingTab
+                    && matches!(owner, None | Some(ImeOwner::PendingTab))
+                    && let Some(input) = &mut self.input.new_tab_input
+                {
+                    input.push(NewTabEvent::ImeCommit(text));
                 } else if owner.is_none()
                     || (matches!(recipient, ImeOwner::Tab { .. }) && owner == Some(recipient))
                 {
@@ -846,6 +853,15 @@ impl WindowHost {
         event: WindowEvent,
         over_another_bar: bool,
     ) {
+        self.handle_window_event_with_preedit(event, over_another_bar, None);
+    }
+
+    fn handle_window_event_with_preedit(
+        &mut self,
+        event: WindowEvent,
+        over_another_bar: bool,
+        queued_preedit: Option<bool>,
+    ) {
         if let WindowEvent::KeyboardInput { event, .. } = &event {
             sync_modifier_key_from_keyboard_event(
                 &mut self.keyboard,
@@ -858,12 +874,13 @@ impl WindowHost {
             self.handle_ime_event(ime);
             return;
         }
-        if matches!(self.keyboard.ime_owner, Some(ImeOwner::Tab { .. }))
-            && matches!(
-                event,
-                WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
-            )
-        {
+        if matches!(
+            self.keyboard.ime_owner,
+            Some(ImeOwner::Tab { .. } | ImeOwner::PendingTab)
+        ) && matches!(
+            event,
+            WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
+        ) {
             self.cancel_stale_ime_owner(super::input::active_ime_owner(self));
         }
         if let WindowEvent::KeyboardInput {
@@ -877,12 +894,17 @@ impl WindowHost {
             let event = if super::input::is_new_tab_shortcut(self, key, modifiers) {
                 NewTabEvent::OpenFromActiveTab
             } else {
-                NewTabEvent::Input(
+                let ime_preedit_active = queued_preedit.unwrap_or_else(|| {
+                    self.keyboard.ime_preedit_active
+                        && self.keyboard.ime_owner == Some(ImeOwner::PendingTab)
+                });
+                NewTabEvent::Input {
                     event,
                     modifiers,
-                    self.keyboard.lock_keys,
-                    self.keyboard.physical_modifiers,
-                )
+                    lock_keys: self.keyboard.lock_keys,
+                    physical_modifiers: self.keyboard.physical_modifiers,
+                    ime_preedit_active,
+                }
             };
             if let Some(input) = &mut self.input.new_tab_input {
                 input.push(event);
@@ -976,7 +998,7 @@ impl WindowHost {
                     super::finish_tab_drag(self);
                     return;
                 }
-                handle_key_event(self, event);
+                handle_key_event(self, event, queued_preedit);
                 return;
             }
 
@@ -1449,6 +1471,26 @@ fn recording_close_keys_bypass_pending_tab_input() {
 
 #[cfg(test)]
 #[test]
+fn confirmation_ime_commits_do_not_enter_the_pending_tab_queue() {
+    let (mut host, _) = super::headless_host();
+    open_input_tab(&mut host);
+    host.handle_window_event(WindowEvent::Ime(Ime::Preedit("before".into(), None)), false);
+    host.render.input_state.lock().history_confirmation = Some(
+        renderer41::HistoryConfirmationModal::new("Review".into(), "Confirm".into()),
+    );
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("before".into())), false);
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("direct".into())), false);
+    host.handle_window_event(WindowEvent::Ime(Ime::Preedit("during".into(), None)), false);
+    host.render.input_state.lock().history_confirmation = None;
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("during".into())), false);
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
+
+    let queued = &host.input.new_tab_input.as_ref().unwrap().events;
+    assert!(matches!(queued.as_slice(), [NewTabEvent::ImeCommit(text)] if text == "fresh"));
+}
+
+#[cfg(test)]
+#[test]
 fn a_timed_out_tab_launch_retries_queued_opens_but_not_terminal_input() {
     let (mut host, _) = super::headless_host();
     let (sender, events) = std::sync::mpsc::channel();
@@ -1574,6 +1616,7 @@ fn set_input_tab(
         host.modals.invalidate_history_lookup();
         super::close_gutter_popup(&host.render, &mut host.input);
         super::stop_selection_drag(&mut host.mouse);
+        host.mouse.last_motion_position = None;
         host.mouse.wheel.reset();
         host.mouse.last_click_cell = None;
         host.mouse.last_click_time = None;

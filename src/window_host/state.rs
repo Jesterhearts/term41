@@ -539,12 +539,13 @@ pub(crate) struct NewTabInput {
 }
 
 pub(crate) enum NewTabEvent {
-    Input(
-        winit::event::WindowEvent,
-        ModifiersState,
-        terminal41::KittyKeys,
-        PhysicalModifierState,
-    ),
+    Input {
+        event: winit::event::WindowEvent,
+        modifiers: ModifiersState,
+        lock_keys: terminal41::KittyKeys,
+        physical_modifiers: PhysicalModifierState,
+        ime_preedit_active: bool,
+    },
     ImeCommit(String),
     Open(crate::session::SessionLaunch),
     OpenFromActiveTab,
