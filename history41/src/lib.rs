@@ -837,6 +837,14 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
              DROP INDEX IF EXISTS commands_global_recent;",
         )?;
     }
+    // These indexes also apply to existing version 3 databases. Older builds
+    // can still use the same tables and schema version.
+    transaction.execute_batch(
+        "CREATE INDEX IF NOT EXISTS commands_by_cwd_entry_key
+             ON commands_by_cwd (cwd_key, command);
+         CREATE INDEX IF NOT EXISTS commands_global_entry_key
+             ON commands_global (cwd_key, command);",
+    )?;
     transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction.commit()?;
     conn.execute_batch("PRAGMA journal_mode = WAL;")?;
@@ -2183,6 +2191,70 @@ mod tests {
             ["keep me"]
         );
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bulk_delete_uses_exact_keys_on_existing_schema_three() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        const MATCHES: usize = 1_024;
+        let root = temp_root("bulk_delete");
+        let path = root.join("history.sqlite3");
+        let store = open(&path).unwrap();
+        let cwd = resolve_cwd(&root.join("a"));
+        let other = resolve_cwd(&root.join("b"));
+        {
+            let mut conn = store.writer.lock();
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS commands_by_cwd_entry_key;
+                 DROP INDEX IF EXISTS commands_global_entry_key;",
+            )
+            .unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 0..MATCHES {
+                let command = format!("echo match {i}");
+                let order = i as i64 + 1;
+                insert_cwd_record(&tx, &cwd, &command, order, order).unwrap();
+                insert_global_record(&tx, &cwd, &command, order, order).unwrap();
+            }
+            insert_cwd_record(&tx, &other, "echo match 0", 0, MATCHES as i64 + 1).unwrap();
+            insert_global_record(&tx, &other, "echo match 0", 0, MATCHES as i64 + 1).unwrap();
+            tx.commit().unwrap();
+        }
+        drop(store);
+
+        let store = open(&path).unwrap();
+        let entries = all_commands(&store).unwrap();
+        let keys: Vec<_> = entries[1..].iter().map(|entry| entry.key.clone()).collect();
+        let callbacks = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&callbacks);
+        {
+            let mut conn = store.writer.lock();
+            let version: u32 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 3);
+            conn.progress_handler(
+                100,
+                Some(move || {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+        }
+        let outcome = delete_entries(&store, &keys).unwrap();
+        assert_eq!(outcome.deleted_rows, 2 * MATCHES);
+        assert_eq!(outcome.deleted_entries, MATCHES);
+        assert!(outcome.cleanup_error.is_none());
+        assert_eq!(all_commands(&store).unwrap(), entries[..1]);
+        // A table scan per key exceeds this VM work budget even on a fast
+        // machine.
+        let callbacks = callbacks.load(Ordering::Relaxed);
+        assert!(callbacks < 2_000, "{callbacks} SQLite progress callbacks");
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn store_at(
