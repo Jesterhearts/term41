@@ -294,6 +294,51 @@ pub(crate) struct Session {
     pub(crate) start_terminal: Box<dyn FnOnce() -> std::io::Result<()> + Send>,
 }
 
+enum CompletionState {
+    WaitingForEndpoint,
+    Pending(Option<u32>),
+    EndpointReady,
+}
+
+#[derive(Clone)]
+struct LaunchCommandCompletion {
+    id: TabId,
+    events: WindowEventSender,
+    state: Arc<Mutex<CompletionState>>,
+}
+
+impl LaunchCommandCompletion {
+    fn child_exited(
+        &self,
+        code: Option<u32>,
+    ) {
+        let mut state = self.state.lock();
+        if matches!(*state, CompletionState::EndpointReady) {
+            drop(state);
+            self.send(code);
+        } else {
+            *state = CompletionState::Pending(code);
+        }
+    }
+
+    fn endpoint_ready(&self) {
+        let previous = std::mem::replace(&mut *self.state.lock(), CompletionState::EndpointReady);
+        if let CompletionState::Pending(code) = previous {
+            self.send(code);
+        }
+    }
+
+    fn send(
+        &self,
+        code: Option<u32>,
+    ) {
+        self.events.send(AppEvent::Tab(
+            self.id,
+            TabMessage::LaunchCommandFinished(code),
+        ));
+    }
+}
+
 pub(crate) fn pty_geometry(terminal: &Terminal) -> PtyGeometry {
     let viewport = terminal.viewport();
     PtyGeometry {
@@ -365,7 +410,15 @@ pub(crate) fn spawn_session(
         }
     });
     let child_route = route.clone();
-    let child_events = events.clone();
+    // The child can exit before the window thread installs its endpoint.
+    // Keep its completion with the session until start_terminal makes it
+    // routable.
+    let completion = route.retain_on_exit.then(|| LaunchCommandCompletion {
+        id,
+        events: events.clone(),
+        state: Arc::new(Mutex::new(CompletionState::WaitingForEndpoint)),
+    });
+    let child_completion = completion.clone();
     let (pty, writer, pty_reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
         let term_features = terminal41::iterm_features::term_features(&config.feature_permissions);
         Pty::spawn_with_options(
@@ -381,11 +434,9 @@ pub(crate) fn spawn_session(
             },
             terminal_thread_handle.clone(),
             move |_, status| {
-                if child_route.retain_on_exit
-                    && let Some(status) = &status
-                {
+                if let (Some(completion), Some(status)) = (child_completion, &status) {
                     let code = status.signal().is_none().then(|| status.exit_code());
-                    child_events.send(AppEvent::Tab(id, TabMessage::LaunchCommandFinished(code)));
+                    completion.child_exited(code);
                 }
                 *child_route.exit_status.lock() = status.map(|status| status.to_string());
                 child_route.exited.store(true, Ordering::Release);
@@ -495,6 +546,8 @@ pub(crate) fn spawn_session(
         if result.is_err() {
             disable_input();
             start_failure.finish_session(RecordingEnd::TerminalWorkerFailed);
+        } else if let Some(completion) = completion {
+            completion.endpoint_ready();
         }
         result
     });

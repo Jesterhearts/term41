@@ -2450,17 +2450,87 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn wait_for_child_exit(route: &session::SessionRoute) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !route.exited.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "child did not exit");
+            thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    #[cfg(unix)]
+    fn spawn_test_command(script: &str) -> (session::Session, mpsc::Receiver<AppEvent>) {
+        let mut prepared = prepare_window(
+            None,
+            WindowStart::Session(Some(LaunchCommand::Argv(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script.into(),
+            ]))),
+            None,
+            None,
+        );
+        prepared
+            .render_thread_handle
+            .set(thread::current())
+            .unwrap();
+        let (send, events) = mpsc::channel();
+        let session =
+            spawn_prepared_session(&mut prepared, (80, 24), WindowEventSender::Headless(send))
+                .unwrap()
+                .unwrap();
+        (session, events)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_command_completion_survives_exit_before_endpoint_registration() {
+        let (session, events) = spawn_test_command("exit 7");
+        let id = session.tab.id;
+        wait_for_child_exit(&session.tab.route);
+        assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+
+        let (mut host, _) = crate::window_host::headless_host();
+        host.input.endpoints.insert(id, session.endpoint);
+        (session.start_terminal)().unwrap();
+
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            AppEvent::Tab(tab, crate::window_host::TabMessage::LaunchCommandFinished(Some(7)))
+                if tab == id
+        ));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_command_completion_reports_signal_after_endpoint_registration() {
+        let (session, events) = spawn_test_command("read -r line; kill -TERM \"$$\"");
+        let id = session.tab.id;
+        let (mut host, _) = crate::window_host::headless_host();
+        host.input.endpoints.insert(id, session.endpoint);
+        (session.start_terminal)().unwrap();
+        host.input
+            .endpoints
+            .get_mut(&id)
+            .unwrap()
+            .writer
+            .write(b"\n")
+            .unwrap();
+        wait_for_child_exit(&session.tab.route);
+
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            AppEvent::Tab(tab, crate::window_host::TabMessage::LaunchCommandFinished(None))
+                if tab == id
+        ));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn forwarded_sessions_create_files_with_their_requesting_launchers_mask() {
         use std::os::unix::fs::PermissionsExt;
-
-        fn wait_for_exit(route: &session::SessionRoute) {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !route.exited.load(Ordering::Acquire) {
-                assert!(Instant::now() < deadline, "forwarded child did not exit");
-                thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
-            }
-        }
 
         let dir = tempfile::tempdir().unwrap();
         for (umask, mode) in [(0o022, 0o644), (0o077, 0o600)] {
@@ -2489,7 +2559,7 @@ mod tests {
             let session = spawn_prepared_session(&mut prepared, (80, 24), send.clone())
                 .unwrap()
                 .unwrap();
-            wait_for_exit(&session.tab.route);
+            wait_for_child_exit(&session.tab.route);
             let (mut host, requests) = crate::window_host::headless_host();
             let id = session.tab.id;
             host.input.endpoints.insert(id, session.endpoint);
@@ -2516,7 +2586,7 @@ mod tests {
             let follow_up = spawn_prepared_session(&mut follow_up, (80, 24), send)
                 .unwrap()
                 .unwrap();
-            wait_for_exit(&follow_up.tab.route);
+            wait_for_child_exit(&follow_up.tab.route);
             for path in [forwarded_path, follow_up_path] {
                 assert_eq!(
                     std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
