@@ -99,13 +99,16 @@ fn paint_terminal_thumbnail(
     let source_rows = snap.total_rows.max(1) as usize;
     let block_offset = renderer41::layout::terminal_block_y_offset_rows(&snap.rows, snap);
     for y in 0..ROWS {
-        let display_row = (y * source_rows / ROWS) as u32;
+        let source_y = y * source_rows;
+        let display_row = (source_y / ROWS) as u32;
         let Some(row) = snap.rows.iter().find(|row| {
             renderer41::layout::snapshot_display_row(row.screen_row, snap, block_offset)
                 == display_row
         }) else {
             continue;
         };
+        // Show a mark if the pixel reaches the lower two thirds of the row.
+        let covers_text_mark = source_y % ROWS + source_rows > ROWS / 3;
         let visible_cols = visible_row_cols(snap, row) as usize;
         let columns_per_cell = usize::from(row.line_attr.text_layout().0.columns_per_cell());
         for x in 0..COLS {
@@ -118,8 +121,7 @@ fn paint_terminal_thumbnail(
             let bg = cell.fill_bg.map_or(snap.palette.bg, |fill| {
                 renderer41::paint::background_paint(fill, 255, false).color
             });
-            let center_of_row = (y * source_rows % ROWS) >= ROWS / 3;
-            let color = if center_of_row && !row.cells[col].trim().is_empty() {
+            let color = if covers_text_mark && !row.cells[col].trim().is_empty() {
                 blend_colors(bg, cell.fg.color, 0.72 * f32::from(cell.fg.alpha) / 255.)
             } else {
                 bg
@@ -188,6 +190,37 @@ fn paint_pointer(
             };
             let idx = (y * width + x) * 4;
             rgba[idx..idx + 4].copy_from_slice(&[value, value, value, 255]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::super::tests::test_snapshot;
+    use super::*;
+
+    #[test]
+    fn one_pixel_source_rows_keep_their_text_marks() {
+        let top = TITLE_HEIGHT + 2;
+        let bottom = WINDOW_HEIGHT - 3;
+        let thumbnail_rows = (bottom - top) as u32;
+        for rows in [thumbnail_rows - 1, thumbnail_rows, thumbnail_rows + 1] {
+            let mut snap = test_snapshot(2, rows, &(0..rows).collect::<Vec<_>>());
+            snap.cursor = None;
+            for row in &mut snap.rows {
+                Arc::make_mut(row).cells[0] = "x".into();
+            }
+            let mut pixels = vec![0; WIDTH * WINDOW_HEIGHT];
+            paint_terminal_thumbnail(&mut pixels, &snap);
+
+            let bg = pack_rgb(snap.palette.bg);
+            let mark = pack_rgb(blend_colors(snap.palette.bg, snap.palette.fg, 0.72));
+            for y in top..bottom {
+                assert_eq!(pixels[y * WIDTH + 3], mark, "{rows} rows, y = {y}");
+                assert_eq!(pixels[(y + 1) * WIDTH - 4], bg, "{rows} rows, y = {y}");
+            }
         }
     }
 }

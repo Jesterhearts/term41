@@ -14,7 +14,6 @@ use crate::renderer::shelf::ShelfPacker;
 pub const IMAGE_ATLAS_SIZE: u32 = 2048;
 const MAX_ATLAS_PAGES: usize = 12;
 const CACHE_CAPACITY: usize = 256;
-const MINIFICATION_THRESHOLD: u32 = 4;
 
 /// Image ids are terminal-local, but the atlas is shared by all tabs.
 /// Keep each component intact: kitty virtual placements use full-width ids.
@@ -99,10 +98,11 @@ fn sampled_axis(
     source: u32,
     display: f32,
 ) -> u32 {
-    let target = (display.ceil() as u32).max(1);
-    if source / MINIFICATION_THRESHOLD < target {
+    // A bilinear sample covers at most two source pixels along each axis.
+    if f64::from(source) <= f64::from(display) * 2.0 {
         return source;
     }
+    let target = (display.ceil() as u32).max(1);
     let mut size = source;
     while size.div_ceil(2) >= target && size > 1 {
         size = size.div_ceil(2);
@@ -516,6 +516,24 @@ fn least_recent_unpinned_key(
     cache.keys().find(|key| !pinned.contains(key)).copied()
 }
 
+fn sample_span(
+    index: u32,
+    source: u32,
+    sampled: u32,
+) -> [f64; 2] {
+    [index, index + 1].map(|edge| {
+        (f64::from(edge) * f64::from(source) / f64::from(sampled)).min(f64::from(source))
+    })
+}
+
+fn pixel_coverage(
+    pixel: usize,
+    span: [f64; 2],
+) -> f64 {
+    let start = pixel as f64;
+    span[1].min(start + 1.0) - span[0].max(start)
+}
+
 fn tile_rgba(
     region: &TileRegion,
     pixels: &ImagePixels<'_>,
@@ -528,13 +546,9 @@ fn tile_rgba(
         Vec::with_capacity(region.upload_width() as usize * region.upload_height() as usize * 4);
     let data = pixels.pixel_data();
     let stride = pixels.image.width as usize * 4;
-    let sample_edge =
-        |i, source, sampled| (u64::from(i) * u64::from(source) / u64::from(sampled)) as u32;
     for y in start_y..start_y + region.upload_height() {
-        let y0 = crop_y + sample_edge(y, height, sampled_height);
-        let y1 = crop_y + sample_edge(y + 1, height, sampled_height);
         if width == sampled_width && height == sampled_height {
-            let offset = y0 as usize * stride + (crop_x + start_x) as usize * 4;
+            let offset = (crop_y + y) as usize * stride + (crop_x + start_x) as usize * 4;
             for &[r, g, b, alpha] in data[offset..offset + region.upload_width() as usize * 4]
                 .as_chunks::<4>()
                 .0
@@ -544,30 +558,31 @@ fn tile_rgba(
                 rgba.extend_from_slice(&[multiply(r), multiply(g), multiply(b), alpha]);
             }
         } else {
+            let y_span = sample_span(y, height, sampled_height);
             for x in start_x..start_x + region.upload_width() {
-                let x0 = crop_x + sample_edge(x, width, sampled_width);
-                let x1 = crop_x + sample_edge(x + 1, width, sampled_width);
-                let mut sum = [0u64; 4];
-                for src_y in y0..y1 {
-                    let row = src_y as usize * stride;
-                    for &[r, g, b, a] in data[row + x0 as usize * 4..row + x1 as usize * 4]
-                        .as_chunks::<4>()
-                        .0
-                    {
-                        let alpha = u64::from(a);
-                        sum[0] += u64::from(r) * alpha;
-                        sum[1] += u64::from(g) * alpha;
-                        sum[2] += u64::from(b) * alpha;
+                let x_span = sample_span(x, width, sampled_width);
+                let first_x = x_span[0].floor() as usize;
+                let end_x = x_span[1].ceil() as usize;
+                let mut sum = [0.0; 4];
+                for src_y in y_span[0].floor() as usize..y_span[1].ceil() as usize {
+                    let row = (crop_y as usize + src_y) * stride + crop_x as usize * 4;
+                    let dy = pixel_coverage(src_y, y_span);
+                    let (pixels, _) = data[row + first_x * 4..row + end_x * 4].as_chunks::<4>();
+                    for (src_x, &[r, g, b, a]) in (first_x..end_x).zip(pixels) {
+                        let alpha = f64::from(a) * pixel_coverage(src_x, x_span) * dy;
+                        sum[0] += f64::from(r) * alpha;
+                        sum[1] += f64::from(g) * alpha;
+                        sum[2] += f64::from(b) * alpha;
                         sum[3] += alpha;
                     }
                 }
-                let count = u64::from(x1 - x0) * u64::from(y1 - y0);
-                let divisor = count * 255;
+                let area = (x_span[1] - x_span[0]) * (y_span[1] - y_span[0]);
+                let divisor = area * 255.0;
                 rgba.extend_from_slice(&[
-                    ((sum[0] + divisor / 2) / divisor) as u8,
-                    ((sum[1] + divisor / 2) / divisor) as u8,
-                    ((sum[2] + divisor / 2) / divisor) as u8,
-                    ((sum[3] + count / 2) / count) as u8,
+                    (sum[0] / divisor).round() as u8,
+                    (sum[1] / divisor).round() as u8,
+                    (sum[2] / divisor).round() as u8,
+                    (sum[3] / area).round() as u8,
                 ]);
             }
         }
@@ -948,6 +963,9 @@ mod tests {
         assert_eq!(sampled_axis(1080, 100.0), 135);
         assert_eq!(sampled_axis(1080, 540.0), 1080);
         assert_eq!(sampled_axis(1080, 2160.0), 1080);
+        assert_eq!(sampled_axis(6, 2.9), 3);
+        assert_eq!(sampled_axis(6, 3.0), 6);
+        assert_eq!(sampled_axis(6, 3.1), 6);
         assert_eq!(sampled_axis(16, 0.5), 1);
     }
 
@@ -960,6 +978,34 @@ mod tests {
         let pixels = ImagePixels::new(&image, 0, [1, 0, 4, 1], [1.0; 2]).unwrap();
         let region = pixels.regions().next().unwrap();
         assert_eq!(tile_rgba(&region, &pixels), [128, 0, 0, 128]);
+    }
+
+    #[test]
+    fn three_to_one_minification_keeps_thin_stripes() {
+        let row = [255, 255, 255, 255, 0, 0, 0, 255, 0, 0, 0, 255].repeat(3);
+        for (width, height, display) in [(9, 1, [3.0, 1.0]), (1, 9, [1.0, 3.0])] {
+            let image = DecodedImage::single_frame(width, height, row.clone());
+            let pixels = ImagePixels::new(&image, 0, [0, 0, width, height], display).unwrap();
+            let region = pixels.regions().next().unwrap();
+            assert_eq!(tile_rgba(&region, &pixels), [85, 85, 85, 255].repeat(3));
+        }
+    }
+
+    #[test]
+    fn fractional_minification_splits_a_translucent_stripe_by_coverage() {
+        let row = [
+            [0, 0, 0, 255],
+            [0, 0, 0, 255],
+            [255, 0, 0, 128],
+            [0, 0, 0, 255],
+            [0, 0, 0, 255],
+        ];
+        for (width, height, display) in [(5, 1, [2.0, 1.0]), (1, 5, [1.0, 2.0])] {
+            let image = DecodedImage::single_frame(width, height, row.as_flattened().to_vec());
+            let pixels = ImagePixels::new(&image, 0, [0, 0, width, height], display).unwrap();
+            let region = pixels.regions().next().unwrap();
+            assert_eq!(tile_rgba(&region, &pixels), [26, 0, 0, 230].repeat(2));
+        }
     }
 
     #[test]

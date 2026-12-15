@@ -473,6 +473,65 @@ mod tests {
 
     #[test]
     #[ignore = "requires a graphics adapter"]
+    fn translucent_terminal_decorations_and_bar_cursors_blend_over_existing_color() {
+        use super::super::frame::draw_terminal_ink;
+        use super::super::uploads::RendererUploads;
+
+        let (device, queue) = crate::graphics_device();
+        let (screen_layout, screen) = test_screen(&device, 3);
+        let atlas = GlyphAtlas::new(&device);
+        let (FgPipeline(glyph), bg, ..) = build_pipeline_for_format(
+            TextureFormat::Rgba8Unorm,
+            &device,
+            None,
+            &screen_layout,
+            &background::bind_group_layout(&device),
+            &atlas,
+            &ImageAtlas::new(&device),
+        );
+        let mut uploads = RendererUploads::default();
+        for (upload, x, color) in [
+            (&mut uploads.terminal_decorations, 0.0, 0xff000080),
+            (&mut uploads.terminal_cursor, 1.0, 0x00ff0080),
+        ] {
+            let mut vertices = Vec::new();
+            let mut indices = Vec::new();
+            push_rect(x, 0.0, 2.0, 1.0, color, &mut vertices, &mut indices);
+            upload.upload(
+                &device,
+                &queue,
+                "terminal ink vertices",
+                "terminal ink indices",
+                &vertices,
+                &indices,
+            );
+        }
+        let texture = test_target(&device, 3);
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLUE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            draw_terminal_ink(&mut pass, &bg, &glyph, &screen, &atlas, &uploads);
+        }
+        assert_eq!(
+            read_target(&device, &queue, encoder, &texture),
+            [128, 0, 127, 255, 64, 128, 63, 255, 0, 128, 127, 255]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
     fn wallpaper_composes_at_window_opacity_without_dimming_opaque_chrome() {
         use image41::background::BackgroundFrame;
         use image41::background::BackgroundPlayback;

@@ -793,31 +793,26 @@ pub(super) fn update_terminal_layer(
         return;
     }
 
-    {
-        let mut pass = terminal_texture_pass(
-            encoder,
-            &renderer.terminal_layer.background.view,
-            renderer.terminal_layer.needs_full_repaint,
-        );
-
-        draw_bg_upload(
-            &mut pass,
-            &renderer.bg_pipeline.replace,
-            &renderer.screen_size_bind_group,
-            &renderer.uploads.terminal_clear,
-        );
-        draw_bg_upload(
-            &mut pass,
-            &renderer.bg_pipeline.replace,
-            &renderer.screen_size_bind_group,
-            &renderer.uploads.terminal_bg,
-        );
-        if renderer.terminal_layer.ink.is_none() {
-            draw_terminal_ink(&mut pass, renderer);
-        }
-    }
+    let mut pass = terminal_texture_pass(
+        encoder,
+        &renderer.terminal_layer.background.view,
+        renderer.terminal_layer.needs_full_repaint,
+    );
+    draw_bg_upload(
+        &mut pass,
+        &renderer.bg_pipeline.replace,
+        &renderer.screen_size_bind_group,
+        &renderer.uploads.terminal_clear,
+    );
+    draw_bg_upload(
+        &mut pass,
+        &renderer.bg_pipeline.replace,
+        &renderer.screen_size_bind_group,
+        &renderer.uploads.terminal_bg,
+    );
     if let Some(ink) = &renderer.terminal_layer.ink {
-        let mut pass = terminal_texture_pass(
+        drop(pass);
+        pass = terminal_texture_pass(
             encoder,
             &ink.view,
             renderer.terminal_layer.needs_full_repaint,
@@ -828,34 +823,46 @@ pub(super) fn update_terminal_layer(
             &renderer.screen_size_bind_group,
             &renderer.uploads.terminal_clear,
         );
-        draw_terminal_ink(&mut pass, renderer);
     }
+    draw_terminal_ink(
+        &mut pass,
+        &renderer.bg_pipeline,
+        &renderer.fg_pipeline,
+        &renderer.screen_size_bind_group,
+        &renderer.glyph_atlas,
+        &renderer.uploads,
+    );
+    drop(pass);
 
     renderer.terminal_layer.needs_full_repaint = false;
 }
 
-fn draw_terminal_ink<'a>(
+pub(super) fn draw_terminal_ink<'a>(
     pass: &mut wgpu::RenderPass<'a>,
-    renderer: &'a Renderer,
+    background_pipeline: &'a BgPipeline,
+    glyph_pipeline: &'a wgpu::RenderPipeline,
+    screen: &'a wgpu::BindGroup,
+    glyph_atlas: &'a GlyphAtlas,
+    uploads: &'a RendererUploads,
 ) {
     draw_bg_upload(
         pass,
-        &renderer.bg_pipeline.replace,
-        &renderer.screen_size_bind_group,
-        &renderer.uploads.terminal_decorations,
+        &background_pipeline.overlay,
+        screen,
+        &uploads.terminal_decorations,
     );
     draw_fg_upload(
         pass,
-        &renderer.fg_pipeline,
-        &renderer.screen_size_bind_group,
-        &renderer.glyph_atlas,
-        &renderer.uploads.terminal_fg,
+        glyph_pipeline,
+        screen,
+        glyph_atlas,
+        &uploads.terminal_fg,
     );
     draw_bg_upload(
         pass,
-        &renderer.bg_pipeline.replace,
-        &renderer.screen_size_bind_group,
-        &renderer.uploads.terminal_cursor,
+        &background_pipeline.overlay,
+        screen,
+        &uploads.terminal_cursor,
     );
 }
 
