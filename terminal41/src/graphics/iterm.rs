@@ -154,6 +154,9 @@ fn place_iterm_image(
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
     use crate::TerminalLimits;
     use crate::graphics::tests::visible_images;
     use crate::settings;
@@ -267,6 +270,31 @@ mod tests {
         let images = visible_images(&term);
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].name.as_deref(), Some("picture.png"));
+    }
+
+    #[test]
+    fn iterm_automatic_width_fits_remaining_columns_before_enforcing_placement_limits() {
+        let mut png = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut png, 5000, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[255; 5000 * 4]).unwrap();
+        }
+        let payload = BASE64.encode(&png);
+        for height in ["auto", "32px"] {
+            let mut term = TestTerm::new(10, 4, 0, 16, 1);
+            term.process(b"\x1b[1;9H");
+            term.process(
+                format!("\x1b]1337;File=inline=1;doNotMoveCursor=1;height={height}:{payload}\x07")
+                    .as_bytes(),
+            );
+            let images = visible_images(&term);
+            assert_eq!(images.len(), 1, "height={height}");
+            let image = &images[0];
+            assert_eq!(image.screen_col, 8);
+            assert_eq!((image.display_width, image.display_height), (2, 1));
+        }
     }
 
     #[test]

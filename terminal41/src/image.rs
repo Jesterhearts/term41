@@ -258,12 +258,13 @@ impl ItermPlacementGeometry {
                 (0, 0),
             )
         };
-        let layout = fit(width.map(|w| w.min(available)))?;
-        if layout.width <= available {
-            Some(layout)
-        } else {
-            fit(Some(available))
+        if let Some(width) = width {
+            return fit(Some(width.min(available)));
         }
+        // An automatic width can exceed the placement limits before fitting.
+        fit(None)
+            .filter(|layout| layout.width <= available)
+            .or_else(|| fit(Some(available)))
     }
 
     fn bound(

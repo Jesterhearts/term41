@@ -57,6 +57,12 @@ impl CellDimensions {
     }
 }
 
+#[derive(Clone, Copy)]
+struct KittyFilePolicy {
+    permission: PermissionPolicy,
+    generation: u64,
+}
+
 struct KittyTransmissionState<'a> {
     store: &'a mut image41::kitty::KittyImageStore,
     screen: &'a mut Screen,
@@ -177,9 +183,12 @@ pub(crate) fn handle_kitty_graphics(
     let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
     let cell_size = CellDimensions::from_terminal(terminal);
     let limits = terminal.protocol.limits;
-    let file_permission = terminal.protocol.feature_permissions.kitty_graphics_files;
+    let file_policy = KittyFilePolicy {
+        permission: terminal.protocol.feature_permissions.kitty_graphics_files,
+        generation: terminal.protocol.kitty_file_policy_generation,
+    };
     let mut auto_approved = Vec::new();
-    let file_requests = if file_permission == PermissionPolicy::Allow {
+    let file_requests = if file_policy.permission == PermissionPolicy::Allow {
         &mut auto_approved
     } else {
         &mut effects.kitty_file_requests
@@ -199,7 +208,7 @@ pub(crate) fn handle_kitty_graphics(
             pending_output,
             limits,
             file_requests,
-            file_permission,
+            file_policy,
         ),
         b't' | b'T' => handle_kitty_transmit(
             &cmd,
@@ -208,7 +217,7 @@ pub(crate) fn handle_kitty_graphics(
             c1_mode,
             pending_output,
             file_requests,
-            file_permission,
+            file_policy,
             screen_epoch,
         ),
         b'p' => handle_kitty_place(
@@ -242,7 +251,7 @@ pub(crate) fn handle_kitty_graphics(
             pending_output,
             limits,
             file_requests,
-            file_permission,
+            file_policy,
         ),
         b'a' | b'c' => animation::handle_control(&cmd, store, c1_mode, pending_output),
         _ => {}
@@ -384,7 +393,7 @@ fn transmit_kitty_placement(
     image: image41::DecodedImage,
     cmd: &image41::kitty::KittyCommand,
     id: u32,
-    anchor: KittyPlacementAnchor,
+    anchor: Option<KittyPlacementAnchor>,
     state: KittyTransmissionState<'_>,
 ) -> Result<(), &'static str> {
     let KittyTransmissionState {
@@ -413,7 +422,7 @@ fn transmit_kitty_placement(
         store,
         screen,
         cell_size,
-        anchor,
+        anchor.ok_or("EINVAL")?,
         limits.inline_graphics_decoded_bytes,
         (id != 0).then_some(&*stash),
     )?;
@@ -583,16 +592,27 @@ fn handle_kitty_query(
     pending_output: &mut Vec<u8>,
     limits: TerminalLimits,
     file_requests: &mut Vec<KittyFileRequest>,
-    file_permission: PermissionPolicy,
+    file_policy: KittyFilePolicy,
 ) {
     let id = response_image_id(cmd);
     if let Some(message) = unsupported_transmission(cmd) {
         send_kitty_response(cmd, id, false, message, c1_mode, pending_output);
         return;
     }
-    match make_file_request(cmd, KittyFileAction::Query, c1_mode, limits) {
+    match make_file_request(
+        cmd,
+        KittyFileAction::Query,
+        c1_mode,
+        limits,
+        file_policy.generation,
+    ) {
         Ok(Some(request)) => {
-            handle_file_request(request, file_permission, pending_output, file_requests);
+            handle_file_request(
+                request,
+                file_policy.permission,
+                pending_output,
+                file_requests,
+            );
             return;
         }
         Ok(None) => {}
@@ -614,7 +634,7 @@ fn handle_kitty_transmit(
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
     file_requests: &mut Vec<KittyFileRequest>,
-    file_permission: PermissionPolicy,
+    file_policy: KittyFilePolicy,
     screen_epoch: u64,
 ) {
     if let Some(message) = unsupported_transmission(cmd) {
@@ -632,15 +652,20 @@ fn handle_kitty_transmit(
         .then(|| display_target(screen_epoch, cmd, state.screen, state.viewport, state.store))
         .transpose();
     let anchor = match target.and_then(|target| {
-        let anchor = target.as_ref().map(|target| target.anchor);
+        let anchor = target.as_ref().and_then(|target| target.anchor);
         let action = KittyFileAction::Transmit { target };
         Ok((
-            make_file_request(cmd, action, c1_mode, state.limits)?,
+            make_file_request(cmd, action, c1_mode, state.limits, file_policy.generation)?,
             anchor,
         ))
     }) {
         Ok((Some(request), _)) => {
-            handle_file_request(request, file_permission, pending_output, file_requests);
+            handle_file_request(
+                request,
+                file_policy.permission,
+                pending_output,
+                file_requests,
+            );
             return;
         }
         Ok((None, anchor)) => anchor,
@@ -668,9 +693,11 @@ fn finish_kitty_transmission(
     pending_output: &mut Vec<u8>,
 ) {
     let id = state.store.resolve_transmission_id(cmd);
-    let result = match (decoded, anchor) {
-        (Some(image), Some(anchor)) => transmit_kitty_placement(image, cmd, id, anchor, state),
-        (Some(image), None) => store_kitty_image(
+    let result = match decoded {
+        Some(image) if cmd.action == b'T' => {
+            transmit_kitty_placement(image, cmd, id, anchor, state)
+        }
+        Some(image) => store_kitty_image(
             state.store,
             cmd,
             id,
@@ -680,7 +707,7 @@ fn finish_kitty_transmission(
             state.stash,
             HashSet::new(),
         ),
-        (None, _) => Err("EINVAL"),
+        None => Err("EINVAL"),
     };
     match result {
         Ok(()) => send_kitty_response(cmd, id, true, "", c1_mode, pending_output),

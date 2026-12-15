@@ -26,7 +26,7 @@ pub(super) fn handle_frame(
     pending_output: &mut Vec<u8>,
     limits: TerminalLimits,
     file_requests: &mut Vec<KittyFileRequest>,
-    file_permission: PermissionPolicy,
+    file_policy: KittyFilePolicy,
 ) {
     let id = match existing_image_id(cmd, store) {
         Ok(id) => id,
@@ -69,9 +69,14 @@ pub(super) fn handle_frame(
         target,
         base,
     };
-    match make_file_request(cmd, action, c1_mode, limits) {
+    match make_file_request(cmd, action, c1_mode, limits, file_policy.generation) {
         Ok(Some(request)) => {
-            handle_file_request(request, file_permission, pending_output, file_requests);
+            handle_file_request(
+                request,
+                file_policy.permission,
+                pending_output,
+                file_requests,
+            );
         }
         Ok(None) => {
             finish_frame(cmd, id, decoded, store, limits, c1_mode, pending_output);

@@ -131,7 +131,6 @@ pub(super) fn record_file_requests(
     let root = replacement_id(cmd);
     let pending = &mut terminal.images.pending_kitty_roots;
     for request in requests {
-        request.policy_generation = terminal.protocol.kitty_file_policy_generation;
         if let Some(key) = root {
             pending.retain(|_, ticket| ticket.strong_count() > 0);
             let ticket = Arc::new(());
@@ -196,7 +195,7 @@ pub(super) struct KittyDisplayTarget {
     screen_epoch: u64,
     document_base: u64,
     grid_size: (u32, u32),
-    pub(super) anchor: KittyPlacementAnchor,
+    pub(super) anchor: Option<KittyPlacementAnchor>,
     parent: Option<PlacementParent>,
 }
 
@@ -211,7 +210,9 @@ pub(super) fn display_target(
         screen_epoch,
         document_base: screen::active_block_document_base(screen),
         grid_size: (viewport.cols, viewport.rows),
-        anchor: placement_anchor(cmd, screen, viewport, store)?,
+        anchor: (!cmd.virtual_placement)
+            .then(|| placement_anchor(cmd, screen, viewport, store))
+            .transpose()?,
         parent: relative_placement(cmd, screen, store)?.map(|placement| placement.parent),
     })
 }
@@ -221,6 +222,7 @@ pub(super) fn make_file_request(
     action: KittyFileAction,
     c1_mode: C1Mode,
     limits: TerminalLimits,
+    policy_generation: u64,
 ) -> Result<Option<KittyFileRequest>, &'static str> {
     if cmd.transmission != b'f' {
         return Ok(None);
@@ -241,7 +243,7 @@ pub(super) fn make_file_request(
         action,
         c1_mode,
         limits,
-        policy_generation: 0,
+        policy_generation,
         root: None,
     }))
 }
@@ -417,7 +419,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
             finish_kitty_transmission(
                 &cmd,
                 decoded,
-                target.map(|target| target.anchor),
+                target.and_then(|target| target.anchor),
                 state,
                 request.c1_mode,
                 pending_output,
@@ -579,6 +581,7 @@ pub(super) mod tests {
         for (start, update) in [
             (&b"prompt\x1b[?1049h"[..], &b"\x1b[?1049l"[..]),
             (&b"\x1b[24;2H"[..], &b"\n"[..]),
+            (&b"\x1b[2;5H"[..], &b"\x1b[3;7H"[..]),
         ] {
             let mut term = TestTerm::new_80x24();
             term.process(start);
@@ -595,6 +598,25 @@ pub(super) mod tests {
             );
         }
         std::fs::remove_file(payload).unwrap();
+    }
+
+    #[test]
+    fn deferred_virtual_upload_survives_cursor_movement() {
+        let path = write_temp_payload("virtual-after-cursor-move", &[255, 0, 0, 255]);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[2;5H");
+        term.process(
+            format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=47,U=1,p=9,c=1,r=1;{encoded}\x1b\\").as_bytes(),
+        );
+        let file = term.effects.kitty_file_requests.pop().unwrap().prepare();
+        term.process(b"\x1b[3;7H");
+
+        let effects = term.inner.apply_prepared_kitty_file(file);
+        assert_eq!(effects.host_bytes, b"\x1b_Gi=47,p=9;OK\x1b\\");
+        assert!(term.kitty_images().virtual_placement(47, 9).is_some());
+        assert_eq!(term.cursor(), (2, 6));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -820,6 +842,27 @@ pub(super) mod tests {
         assert_eq!(term.take_pending_output(), b"\x1b_Gi=7;OK\x1b\\");
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn kitty_file_queries_coalesce_within_the_new_policy_generation() {
+        let path = write_temp_payload("queries-after-policy-change", &[1, 2, 3, 4]);
+        let query = kitty_file_query(&path);
+        let mut term = TestTerm::new_80x24();
+        term.process(&query);
+        for policy in [PermissionPolicy::Deny, PermissionPolicy::Ask] {
+            let mut permissions = term.inner.protocol.feature_permissions.clone();
+            permissions.kitty_graphics_files = policy;
+            settings::set_feature_permissions(&mut term.inner.protocol, permissions);
+        }
+
+        term.process(&query.repeat(crate::effects::MAX_PERMISSION_REQUESTS + 1));
+        assert!(term.take_pending_output().is_empty());
+        let requests = &term.effects.kitty_file_requests;
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].allowed_by(&term.inner));
+        assert!(requests[1].allowed_by(&term.inner));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
