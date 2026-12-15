@@ -289,7 +289,7 @@ impl KittyImageStore {
 
     /// Store or replace a single-frame RGBA image under `id`.
     /// Replacement resets animation state and invalidates the previous image
-    /// identity.
+    /// identity and its number alias.
     pub fn store(
         &mut self,
         id: u32,
@@ -303,8 +303,13 @@ impl KittyImageStore {
             return Err(KittyStoreError::StorageLimitExceeded);
         }
         self.used_bytes = self.projected_storage_bytes(id, &image);
-        self.images
-            .insert(id, StoredImage::new(image, self.next_generation));
+        let replaces_image = self
+            .images
+            .insert(id, StoredImage::new(image, self.next_generation))
+            .is_some();
+        if replaces_image {
+            self.remove_numbered_ids(|candidate| candidate == id);
+        }
         let mut index = self.placements.0.write();
         index.remove_virtual_placements(id, None);
         index.image_generations.insert(id, self.next_generation);
@@ -656,6 +661,31 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(id, 3);
+    }
+
+    #[test]
+    fn replacing_an_image_id_removes_only_its_number_alias() {
+        let mut store = KittyImageStore::new();
+        let numbered = parse_command(b"I=42");
+        let pixel = DecodedImage::single_frame(1, 1, vec![255; 4]);
+        let first = store.resolve_transmission_id(&numbered);
+        store.store(first, pixel.clone(), 8).unwrap();
+        store.publish_transmission_number(&numbered, first);
+        let latest = store.resolve_transmission_id(&numbered);
+        store.store(latest, pixel, 8).unwrap();
+        store.publish_transmission_number(&numbered, latest);
+
+        let replacement = DecodedImage::single_frame(1, 1, vec![0; 4]);
+        assert_eq!(
+            store.store(latest, replacement.clone(), 4),
+            Err(KittyStoreError::StorageLimitExceeded)
+        );
+        assert_eq!(store.resolve_existing_id(&numbered), Some(latest));
+        store.store(latest, replacement.clone(), 8).unwrap();
+        assert_eq!(store.resolve_existing_id(&numbered), Some(first));
+        store.store(first, replacement, 8).unwrap();
+        assert_eq!(store.resolve_existing_id(&numbered), None);
+        assert_eq!(store.get(latest).unwrap().frames[0].pixels, [0; 4]);
     }
 
     #[test]

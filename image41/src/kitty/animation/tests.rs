@@ -144,6 +144,31 @@ fn terminal_playback_skips_gapless_frames_and_honors_loop_limit() {
 }
 
 #[test]
+fn finite_playback_only_schedules_redraws_until_the_last_visible_frame() {
+    let now = Instant::now();
+    for gapless_tail in [false, true] {
+        let mut store = store();
+        append(&mut store, [0, 255, 0, 255], "z=10", now);
+        append(&mut store, [0, 0, 255, 255], "z=20", now);
+        if gapless_tail {
+            append(&mut store, [255, 255, 255, 255], "z=-1", now);
+        }
+        control(&mut store, "s=3,v=3", now);
+
+        for (ms, next) in [(10, Some(20)), (39, Some(1)), (40, None), (60, None)] {
+            let frame = store
+                .presentation(7, now + Duration::from_millis(ms))
+                .unwrap();
+            assert_eq!(frame.next_frame_in, next.map(Duration::from_millis));
+        }
+        assert_eq!(
+            pixels(&store, now + Duration::from_millis(40)),
+            pixels(&store, now + Duration::from_millis(60))
+        );
+    }
+}
+
+#[test]
 fn root_gap_and_stop_resume_use_one_shared_clock() {
     let now = Instant::now();
     let mut store = store();

@@ -193,7 +193,12 @@ impl KittyPlacementGeometry {
         self,
         cell_size: (u32, u32),
     ) -> Option<ImageLayout> {
-        kitty_image_layout(self.source_size, self.cell_span, cell_size, self.offsets)
+        let (x, mut y) = self.offsets;
+        if self.cell_span == (0, 0) && self.clipped_rows != 0 {
+            // The offset belonged to the first row, which has been removed.
+            y = 0;
+        }
+        kitty_image_layout(self.source_size, self.cell_span, cell_size, (x, y))
     }
 
     pub(crate) fn render_fit(self) -> Option<ImageCellFit> {
@@ -349,7 +354,17 @@ pub(crate) fn resolve_placement_anchor(
     relative: RelativePlacement,
     replacing: Option<u64>,
 ) -> Result<PlacementAnchor, &'static str> {
-    let anchor = walk_parent_anchors(images, relative, replacing, |parent| {
+    resolve_placement_anchor_with_depth(images, index, relative, replacing)
+        .map(|(anchor, _)| anchor)
+}
+
+pub(crate) fn resolve_placement_anchor_with_depth(
+    images: &BTreeMap<u64, PlacedImage>,
+    index: &KittyPlacementIndex,
+    relative: RelativePlacement,
+    replacing: Option<u64>,
+) -> Result<(PlacementAnchor, usize), &'static str> {
+    let (anchor, depth) = walk_parent_anchors(images, relative, replacing, |parent| {
         kitty_placement_is_current(parent, index)
     })?;
     if let PlacementAnchor::Virtual(parent, ..) = anchor
@@ -359,7 +374,7 @@ pub(crate) fn resolve_placement_anchor(
     {
         return Err("ENOPARENT");
     }
-    Ok(anchor)
+    Ok((anchor, depth))
 }
 
 pub(crate) fn kitty_placement_is_current(
@@ -382,15 +397,18 @@ fn walk_parent_anchors(
     relative: RelativePlacement,
     replacing: Option<u64>,
     valid_parent: impl Fn(&PlacedImage) -> bool,
-) -> Result<PlacementAnchor, &'static str> {
+) -> Result<(PlacementAnchor, usize), &'static str> {
     let mut next_parent = relative.parent;
     let mut row_offset = i64::from(relative.row_offset);
     let mut col_offset = i64::from(relative.col_offset);
-    for _ in 0..MAX_RELATIVE_PLACEMENT_DEPTH {
+    for depth in 1..=MAX_RELATIVE_PLACEMENT_DEPTH {
         let parent_id = match next_parent {
             PlacementParent::Physical(id) => id,
             PlacementParent::Virtual(parent) => {
-                return Ok(PlacementAnchor::Virtual(parent, row_offset, col_offset));
+                return Ok((
+                    PlacementAnchor::Virtual(parent, row_offset, col_offset),
+                    depth,
+                ));
             }
         };
         if Some(parent_id) == replacing {
@@ -404,9 +422,12 @@ fn walk_parent_anchors(
             let clipped_rows = parent
                 .kitty_geometry
                 .map_or(0, |geometry| geometry.clipped_rows);
-            return Ok(PlacementAnchor::Grid(
-                parent.row as i64 - i64::from(clipped_rows) + row_offset,
-                i64::from(parent.col) + col_offset,
+            return Ok((
+                PlacementAnchor::Grid(
+                    parent.row as i64 - i64::from(clipped_rows) + row_offset,
+                    i64::from(parent.col) + col_offset,
+                ),
+                depth,
             ));
         };
         next_parent = relative.parent;
@@ -442,7 +463,7 @@ pub(super) fn keep_virtual_descendants(
             let relative = image.relative_to?;
             matches!(
                 walk_parent_anchors(images, relative, None, |_| true),
-                Ok(PlacementAnchor::Virtual(..))
+                Ok((PlacementAnchor::Virtual(..), _))
             )
             .then_some(image.id)
         })
@@ -459,23 +480,44 @@ pub(super) fn move_relative_descendants(
 ) {
     let descendants: Vec<_> = source
         .values()
-        .filter_map(|image| {
-            let physical_parent = |image: &PlacedImage| match image.relative_to?.parent {
-                PlacementParent::Physical(id) => Some(id),
-                PlacementParent::Virtual(_) => None,
-            };
-            let first_parent = physical_parent(image)?;
-            std::iter::successors(Some(first_parent), |id| physical_parent(source.get(id)?))
-                .take(MAX_RELATIVE_PLACEMENT_DEPTH)
-                .any(|id| id == parent)
-                .then_some(image.id)
-        })
+        .filter_map(|image| physical_ancestor_distance(source, image, parent).map(|_| image.id))
         .collect();
     for id in descendants {
         if let Some(image) = source.remove(&id) {
             destination.insert(id, image);
         }
     }
+}
+
+pub(crate) fn validate_descendant_depth(
+    images: &BTreeMap<u64, PlacedImage>,
+    parent: u64,
+    parent_depth: usize,
+) -> Result<(), &'static str> {
+    let remaining_depth = MAX_RELATIVE_PLACEMENT_DEPTH - parent_depth;
+    if images.values().any(|image| {
+        physical_ancestor_distance(images, image, parent)
+            .is_some_and(|depth| depth > remaining_depth)
+    }) {
+        return Err("ETOODEEP");
+    }
+    Ok(())
+}
+
+fn physical_ancestor_distance(
+    images: &BTreeMap<u64, PlacedImage>,
+    image: &PlacedImage,
+    ancestor: u64,
+) -> Option<usize> {
+    let physical_parent = |image: &PlacedImage| match image.relative_to?.parent {
+        PlacementParent::Physical(id) => Some(id),
+        PlacementParent::Virtual(_) => None,
+    };
+    let first_parent = physical_parent(image)?;
+    std::iter::successors(Some(first_parent), |id| physical_parent(images.get(id)?))
+        .take(MAX_RELATIVE_PLACEMENT_DEPTH)
+        .position(|id| id == ancestor)
+        .map(|index| index + 1)
 }
 
 /// Pair a trim of the backing grid with the same trim of its image anchors.
@@ -669,11 +711,11 @@ impl PlacedImage {
                 return;
             }
             self.display_width = layout.width;
-            let pixels_above_anchor = geometry.clipped_rows.saturating_mul(cell_size.1);
-            geometry.clipped_pixels = pixels_above_anchor.saturating_sub(layout.y);
+            // Native placements keep their original pixel scale. Only
+            // scrolling changes the retained source pixels.
             self.display_height = layout.height.saturating_sub(geometry.clipped_pixels);
             self.cell_x_offset = layout.x;
-            self.cell_y_offset = layout.y.saturating_sub(pixels_above_anchor);
+            self.cell_y_offset = layout.y;
         }
     }
 

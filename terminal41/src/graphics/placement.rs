@@ -11,6 +11,8 @@ use crate::image::PlacementParent;
 use crate::image::RelativePlacement;
 use crate::image::kitty_placement_is_current;
 use crate::image::resolve_placement_anchor;
+use crate::image::resolve_placement_anchor_with_depth;
+use crate::image::validate_descendant_depth;
 use crate::screen;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,20 +60,25 @@ pub(super) fn prepare_kitty_placement(
     // A second placement command for the same image generation moves the
     // placement. A new transmission with the same image ID has a new identity.
     let previous_slot = if kitty_image_id != 0 && cmd.placement_id != 0 {
-        find_physical_placement(&screen.images, store, kitty_image_id, cmd.placement_id).or_else(
-            || {
-                screen.archive.blocks().iter().rev().find_map(|block| {
-                    find_physical_placement(&block.images, store, kitty_image_id, cmd.placement_id)
-                })
-            },
-        )
+        let archived = screen
+            .archive
+            .blocks()
+            .iter()
+            .rev()
+            .map(|block| &block.images);
+        std::iter::once(&screen.images)
+            .chain(archived)
+            .find_map(|images| {
+                let image =
+                    find_physical_placement(images, store, kitty_image_id, cmd.placement_id)?;
+                Some((image, images))
+            })
     } else {
         None
     };
     let replace_root = replacement_stash.is_some();
-    let existing = previous_slot
-        .filter(|_| !replace_root)
-        .map(|image| image.id);
+    let moved_slot = previous_slot.filter(|_| !replace_root);
+    let existing = moved_slot.map(|(image, _)| image.id);
     let relative_to = relative_placement(cmd, screen, store)?;
     if relative_to.is_none()
         && screen
@@ -90,12 +97,21 @@ pub(super) fn prepare_kitty_placement(
     {
         return Err("ENOSPC");
     }
-    let virtual_parent = relative_to
-        .map(|relative| {
-            resolve_placement_anchor(&screen.images, &store.placement_index(), relative, existing)
-        })
-        .transpose()?;
-    if let Some(PlacementAnchor::Virtual(parent, ..)) = virtual_parent {
+    let resolved_parent = if let Some(relative) = relative_to {
+        let (anchor, depth) = resolve_placement_anchor_with_depth(
+            &screen.images,
+            &store.placement_index(),
+            relative,
+            existing,
+        )?;
+        if let Some((image, images)) = moved_slot {
+            validate_descendant_depth(images, image.id, depth)?;
+        }
+        Some(anchor)
+    } else {
+        None
+    };
+    if let Some(PlacementAnchor::Virtual(parent, ..)) = resolved_parent {
         if parent.image_id == kitty_image_id
             && parent.placement_id == cmd.placement_id
             && cmd.placement_id != 0
@@ -131,7 +147,7 @@ pub(super) fn prepare_kitty_placement(
         .ok_or("ENOSPC")?
     } else {
         let placement_charge = previous_slot
-            .and_then(|placement| placement.placement_charge.clone())
+            .and_then(|(placement, _)| placement.placement_charge.clone())
             .or_else(|| {
                 let stash = replacement_stash?;
                 // Both screens share this budget, and replacing a root
