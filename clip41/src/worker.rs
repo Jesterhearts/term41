@@ -33,22 +33,18 @@ enum Request {
         Instant,
     ),
     ReadText(ClipboardKind, TextCallback, Instant),
-    SetText(ClipboardKind, String, Reply<()>),
+    SetText(ClipboardKind, String, Reply<()>, Instant),
     SetSelections(Vec<ClipboardKind>, String, WriteCallback, Instant),
     SetPrimarySelection(String, Instant),
     GetImage(Reply<ClipboardImage>),
 }
 
 impl Request {
-    fn write_deadline(
-        &self,
-        now: Instant,
-    ) -> Option<Instant> {
+    fn write_deadline(&self) -> Option<Instant> {
         match self {
-            Self::SetText(..) => Some(now + REQUEST_TIMEOUT),
-            Self::SetSelections(_, _, _, deadline) | Self::SetPrimarySelection(_, deadline) => {
-                Some(*deadline)
-            }
+            Self::SetText(_, _, _, deadline)
+            | Self::SetSelections(_, _, _, deadline)
+            | Self::SetPrimarySelection(_, deadline) => Some(*deadline),
             _ => None,
         }
     }
@@ -204,8 +200,15 @@ impl WorkerBackend {
         let result = match &mut self.clipboard {
             Some(PlatformClipboard::Direct(clipboard)) => get_real(clipboard, kind),
             Some(PlatformClipboard::Process(clipboard)) => clipboard.get(kind, deadline),
-            None => self.fallback_text(kind),
+            None => {
+                let result = self.fallback_text(kind);
+                check_read_deadline(deadline)?;
+                return result;
+            }
         };
+        if result.is_ok() {
+            self.fallback[selection_index(kind)] = FallbackText::System;
+        }
         self.release_failed_worker();
         check_read_deadline(deadline)?;
         match result {
@@ -337,10 +340,8 @@ fn run(
                 next = finish_request(&idle, after_write);
                 callback(text);
             }
-            Request::SetText(kind, text, reply) => {
-                let result = backend
-                    .set(kind, &text, Instant::now() + REQUEST_TIMEOUT)
-                    .map(|_| ());
+            Request::SetText(kind, text, reply, deadline) => {
+                let result = backend.set(kind, &text, deadline).map(|_| ());
                 next = finish_request(&idle, after_write);
                 let _ = reply.send(result);
             }
@@ -383,7 +384,7 @@ fn finish_request(
         return Some(Request::SetPrimarySelection(text, deadline));
     }
     if let Some(write) = state.queued_write.take() {
-        state.active_write_deadline = write.write_deadline(now);
+        state.active_write_deadline = write.write_deadline();
         return Some(write);
     }
     if let Some((text, deadline)) = state.selection_before_read.take() {
@@ -489,7 +490,7 @@ fn admit(
         mpsc::TryRecvError::Empty => "previous clipboard request is still running".to_owned(),
         mpsc::TryRecvError::Disconnected => "clipboard worker stopped".to_owned(),
     })?;
-    let write_deadline = request.write_deadline(now);
+    let write_deadline = request.write_deadline();
     worker
         .requests
         .try_send(request)
@@ -569,8 +570,12 @@ pub(super) fn set_text(
     text: &str,
 ) -> Result<(), String> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    send(worker, Request::SetText(kind, text.to_owned(), reply_tx))?;
-    receive(reply_rx, REQUEST_TIMEOUT)
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    send(
+        worker,
+        Request::SetText(kind, text.to_owned(), reply_tx, deadline),
+    )?;
+    receive(reply_rx, deadline.saturating_duration_since(Instant::now()))
 }
 
 pub(super) fn begin_set_selections(
@@ -716,6 +721,35 @@ mod tests {
             WriteOutcome::LocalOnly
         );
         assert_eq!(backend.get(clipboard, true).unwrap(), "local");
+        peer.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_system_read_supersedes_only_its_own_local_selection() {
+        let (clipboard, peer) = scripted_test_worker(&[
+            (b"\x02\x01primary", b"\x06"),
+            (b"\x02\x00older", b"\x06"),
+            (b"\x01\x00", b"\x00external"),
+            (b"\x01\x00", b"\x02lost"),
+        ]);
+        let mut backend = WorkerBackend {
+            clipboard: Some(PlatformClipboard::Process(clipboard)),
+            ..Default::default()
+        };
+        let primary = ClipboardKind::Primary;
+        let clipboard = ClipboardKind::Clipboard;
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        backend.set(primary, "primary", deadline).unwrap();
+        backend.set(clipboard, "older", deadline).unwrap();
+        assert_eq!(backend.get(clipboard, false).unwrap(), "external");
+        assert!(backend.get(clipboard, false).is_err());
+        assert!(backend.clipboard.is_none());
+        assert!(matches!(
+            backend.get(clipboard, false),
+            Err(arboard::Error::ContentNotAvailable)
+        ));
+        assert_eq!(backend.get(primary, false).unwrap(), "primary");
         peer.join().unwrap();
     }
 
@@ -1093,7 +1127,7 @@ mod tests {
         let (worker, requests, idle) = worker_channels();
         idle.send(()).unwrap();
         let server = thread::spawn(move || {
-            let Request::SetText(kind, text, reply) = requests.recv().unwrap() else {
+            let Request::SetText(kind, text, reply, _) = requests.recv().unwrap() else {
                 panic!("expected write request");
             };
             assert_eq!(kind, ClipboardKind::Clipboard);
@@ -1111,6 +1145,36 @@ mod tests {
             "changed by another application"
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_synchronous_copy_cannot_start_after_the_caller_times_out() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let kind = ClipboardKind::Clipboard;
+        assert_eq!(
+            set_text(&worker, kind, "expired").unwrap_err(),
+            "clipboard request timed out"
+        );
+
+        let mut backend = WorkerBackend {
+            retry_at: Some(Instant::now() + RECONNECT_INTERVAL),
+            ..Default::default()
+        };
+        backend.fallback[selection_index(kind)] = FallbackText::Local("previous".into());
+        let after_write = worker.after_write.clone();
+        let idle_for_worker = idle.clone();
+        let thread = thread::spawn(move || run(requests, idle_for_worker, &after_write, backend));
+        worker
+            .idle
+            .lock()
+            .unwrap()
+            .recv_timeout(REQUEST_TIMEOUT)
+            .unwrap();
+        idle.send(()).unwrap();
+        assert_eq!(get_text(&worker, kind).unwrap(), "previous");
+        drop(worker);
+        thread.join().unwrap();
     }
 
     #[test]

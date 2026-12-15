@@ -577,9 +577,10 @@ pub(crate) fn finish_local_paste(
                     return;
                 }
             }
-            (LocalPasteTarget::Terminal(target), PendingPasteInput::Terminal(_)) => {
-                finish_terminal_paste(endpoint, target, &text, None)
-            }
+            (
+                LocalPasteTarget::Terminal(target),
+                PendingPasteInput::Terminal(TerminalPastePhase::Reading { foreground }),
+            ) => finish_terminal_paste(endpoint, target, &text, *foreground),
             _ => unreachable!("the clipboard reply matched the pending paste destination"),
         }
     } else {
@@ -655,7 +656,7 @@ pub(super) fn resolve_raw_paste(
     {
         Err("Paste canceled because the terminal state changed")
     } else {
-        finish_terminal_paste(endpoint, target, text, Some(foreground))
+        finish_terminal_paste(endpoint, target, text, foreground)
     };
     if let Err(reason) = result {
         let canceled = cancel_pending_paste(endpoint, &pending, devices, tab_id);
@@ -670,14 +671,12 @@ fn finish_terminal_paste(
     endpoint: &mut InputEndpoint,
     target: PasteTerminalState,
     text: &str,
-    consent_foreground: Option<Option<u32>>,
+    foreground: Option<u32>,
 ) -> Result<(), &'static str> {
     let mut terminal = endpoint.terminal.lock();
     if PasteTerminalState::capture(&terminal) != target
-        || consent_foreground.is_some_and(|group| {
-            endpoint.route.exited.load(Ordering::Acquire)
-                || endpoint.foreground.process_group() != group
-        })
+        || endpoint.route.exited.load(Ordering::Acquire)
+        || (!target.bracketed && endpoint.foreground.process_group() != foreground)
     {
         return Err("Paste canceled because the terminal state changed");
     }
@@ -852,22 +851,23 @@ mod tests {
         let (mut endpoint, _pty) =
             endpoint_with_pending_submission(TabId(1), TestTerm::new_80x24());
         let target = PasteTerminalState::capture(&endpoint.terminal.lock());
+        let foreground = endpoint.foreground.process_group();
         let stale = PasteTerminalState {
             bracketed: !target.bracketed,
             ..target
         };
         assert_eq!(
-            finish_terminal_paste(&mut endpoint, stale, "later", None),
+            finish_terminal_paste(&mut endpoint, stale, "later", foreground),
             Err("Paste canceled because the terminal state changed")
         );
         assert_eq!(
-            finish_terminal_paste(&mut endpoint, target, "", None),
+            finish_terminal_paste(&mut endpoint, target, "", foreground),
             Err("Clipboard paste contained no usable text")
         );
         endpoint.writer.begin_deferred_write().unwrap();
         let reservations = reserve_remaining_input(&mut endpoint.writer);
         assert_eq!(
-            finish_terminal_paste(&mut endpoint, target, "later", None),
+            finish_terminal_paste(&mut endpoint, target, "later", foreground),
             Err("Could not paste: terminal input is full or closed; queued input canceled")
         );
         drop(reservations);
@@ -958,6 +958,47 @@ mod tests {
             false,
         );
         assert_eq!(read_pty_until(&mut reader, b"\r", timeout), b"\r");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_line_paste_rechecks_the_foreground_group_before_writing() {
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (other, _other_pty, _other_reader) =
+            ready_echo_pty(TabId(2), TestTerm::new_80x24().inner);
+        let tab_group = endpoint.foreground.process_group().unwrap();
+        let other_group = other.foreground.process_group().unwrap();
+        assert_ne!(tab_group, other_group);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        begin_raw_paste_test(&mut host, tab, "arg");
+        press_test_key(
+            &mut host,
+            Key::Named(NamedKey::Enter),
+            KeyCode::Enter,
+            false,
+        );
+        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
+
+        // Simulate a foreground change without changing the terminal modes or
+        // prompt.
+        host.input.endpoints.get_mut(&tab).unwrap().foreground = other.foreground;
+        let timeout = Duration::from_secs(5);
+        dispatch_raw_paste_reply(&mut host, &replies, timeout);
+        assert!(host.modals.permission_modal.is_none());
+        assert_eq!(
+            host.render.input_state.lock().toast.as_ref().unwrap().text,
+            "Paste canceled because the terminal state changed; queued input canceled"
+        );
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
     }
 
     #[cfg(unix)]
