@@ -167,6 +167,17 @@ fn clipboard_cancellation_discards_the_late_reply_before_accepting_keys() {
 }
 
 #[test]
+fn escape_returns_from_the_demo_after_clipboard_cancellation() {
+    let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
+    cancel_clipboard_query(&mut writer, &mut reader, b"");
+
+    writer.write(b"\x1b").unwrap();
+    wait_for_output(&mut reader, b"Feature");
+    writer.write(b"q").unwrap();
+    wait_for_successful_exit(&status);
+}
+
+#[test]
 fn paste_and_focus_does_not_display_a_reply_to_a_cancelled_clipboard_query() {
     let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
     cancel_clipboard_query(&mut writer, &mut reader, b"");
@@ -190,7 +201,7 @@ fn an_unterminated_cancelled_clipboard_reply_exits_and_restores_the_terminal() {
         (b"\x1b]52;c;dGVz".as_slice(), b"qqqq".as_slice()),
         (b"".as_slice(), b"\x1b]52;c;qqqq".as_slice()),
         (b"".as_slice(), b"\x1b]".as_slice()),
-        (b"".as_slice(), b"\x1b".as_slice()),
+        (b"".as_slice(), b"\x1b]52".as_slice()),
     ] {
         let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
         cancel_clipboard_query(&mut writer, &mut reader, before_cancel);

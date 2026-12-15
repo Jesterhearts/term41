@@ -1503,6 +1503,16 @@ struct DemoInput {
     parser: vtepp::Parser,
     utf8: Utf8Boundary,
     paste_end: Option<PasteEnd>,
+    osc_prefix: DemoOscPrefix,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+enum DemoOscPrefix {
+    #[default]
+    None,
+    Escape,
+    Command,
 }
 
 #[cfg(unix)]
@@ -1522,6 +1532,20 @@ impl DemoInput {
             if byte == 0x9b && !continuation {
                 self.parser.finish_input();
             }
+            // ESC ] can be Alt+]. Only an OSC command number and separator
+            // allow following input to be consumed as OSC payload.
+            if matches!(self.osc_prefix, DemoOscPrefix::Command)
+                && !matches!(byte, b'0'..=b'9' | b';')
+            {
+                self.parser.parse(b"\x18").for_each(drop);
+            }
+            self.osc_prefix = match (&self.osc_prefix, byte) {
+                (_, 0x1b) => DemoOscPrefix::Escape,
+                (DemoOscPrefix::Escape, b']') | (DemoOscPrefix::Command, b'0'..=b'9') => {
+                    DemoOscPrefix::Command
+                }
+                _ => DemoOscPrefix::None,
+            };
             // Stop on the byte that completes the quit key, even when the
             // terminal packed the next menu event into the same read.
             for action in self.parser.parse(&[byte]) {
@@ -1551,6 +1575,24 @@ fn quit_key_between_mouse_events_is_distinct_from_paste_text() {
     let bytes = b"\x1b[<0;2;3Mq\x1b[B";
     let consumed = input.quit_key_end(bytes).unwrap();
     assert_eq!(&bytes[consumed..], b"\x1b[B");
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn raw_demo_accepts_quit_after_alt_right_bracket() {
+    let mut input = DemoInput::default();
+    assert_eq!(input.quit_key_end(b"\x1b"), None);
+    assert_eq!(input.quit_key_end(b"]52"), None);
+    assert_eq!(input.quit_key_end(b"q\x1b[B"), Some(1));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn raw_demo_ignores_quit_inside_an_osc_reply() {
+    let mut input = DemoInput::default();
+    assert_eq!(input.quit_key_end(b"\x1b]52"), None);
+    assert_eq!(input.quit_key_end(b";c;q"), None);
+    assert_eq!(input.quit_key_end(b"\x07Q"), Some(2));
 }
 
 #[cfg(all(test, unix))]

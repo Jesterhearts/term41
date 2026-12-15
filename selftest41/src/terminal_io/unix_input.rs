@@ -283,6 +283,11 @@ impl EventDecoder {
         &self,
         deadline: Instant,
     ) -> io::Result<Instant> {
+        if self.prefix == b"\x1b"
+            && let Some(until) = self.clipboard_prefix_deadline
+        {
+            return self.reply_tail.wait_until(deadline.min(until));
+        }
         self.reply_tail
             .wait_until_with_clipboard_header(deadline, self.clipboard_prefix_deadline)
     }
@@ -297,12 +302,18 @@ impl EventDecoder {
     }
 
     fn finish_escape(&mut self) -> Option<Event> {
-        if !self.ambiguous_escape() {
+        // A lone Escape is still a key if the reply never arrives.
+        let recovered_escape = self.prefix == b"\x1b"
+            && self
+                .clipboard_prefix_deadline
+                .is_some_and(|until| Instant::now() >= until);
+        if !self.ambiguous_escape() && !recovered_escape {
             return None;
         }
         let event = terminput::Event::parse_from(&self.prefix).ok().flatten();
         self.prefix.clear();
         self.interrupted_prefix.clear();
+        self.clipboard_prefix_deadline = None;
         terminput_crossterm::to_crossterm(event?).ok()
     }
 
