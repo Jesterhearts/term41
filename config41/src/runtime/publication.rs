@@ -70,25 +70,30 @@ impl ConfigGeneration {
     }
 
     #[cfg(target_os = "linux")]
-    fn same_file_and_mtime(
+    fn same_file(
         &self,
         other: &Self,
     ) -> bool {
-        self.target == other.target
-            && self.device == other.device
-            && self.inode == other.inode
-            && self.len == other.len
-            && self.modified == other.modified
+        self.target == other.target && self.device == other.device && self.inode == other.inode
+    }
+
+    #[cfg(target_os = "linux")]
+    fn same_content_stamp(
+        &self,
+        other: &Self,
+    ) -> bool {
+        self.len == other.len && self.modified == other.modified
     }
 
     #[cfg(target_os = "linux")]
     fn changed_while_loading(
         &self,
         observed: Option<Self>,
+        source: PublicationSource,
     ) -> Option<PublicationLoad> {
         match observed {
             Some(observed) if *self == observed => None,
-            Some(observed) if self.same_file_and_mtime(&observed) => Some(PublicationLoad::Retry),
+            Some(observed) if source.matches(self, &observed) => Some(PublicationLoad::Retry),
             _ => Some(PublicationLoad::Superseded),
         }
     }
@@ -96,15 +101,15 @@ impl ConfigGeneration {
     fn load(
         &self,
         path: &Path,
-        read_busy: bool,
+        source: PublicationSource,
     ) -> PublicationLoad {
         #[cfg(target_os = "linux")]
         {
-            self.load_with_lease(path, read_busy, read_lease::acquire)
+            self.load_with_lease(path, source, read_lease::acquire)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (path, read_busy);
+            let _ = (path, source);
             match *self {}
         }
     }
@@ -113,14 +118,18 @@ impl ConfigGeneration {
     fn load_with_lease(
         &self,
         path: &Path,
-        read_busy: bool,
+        source: PublicationSource,
         acquire_lease: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
     ) -> PublicationLoad {
-        let Some(snapshot) = Self::read(path).filter(|snapshot| self.same_file_and_mtime(snapshot))
+        let Some(snapshot) = Self::read(path).filter(|snapshot| source.matches(self, snapshot))
         else {
             return PublicationLoad::Superseded;
         };
-        let metadata_changed = *self != snapshot;
+        let contents_changed = !self.same_content_stamp(&snapshot);
+        // On creation, a write through another name may change the size and
+        // timestamps without causing a new event at the config path.
+        let metadata_changed =
+            self.mode != snapshot.mode || (!contents_changed && *self != snapshot);
         let read_error = |source| ConfigLoadError::Read {
             path: path.to_owned(),
             source,
@@ -146,10 +155,11 @@ impl ConfigGeneration {
             file.metadata()
                 .ok()
                 .map(|metadata| Self::from_metadata(snapshot.target.clone(), &metadata)),
+            source,
         ) {
             return change;
         }
-        if busy && (!read_busy || metadata_changed) {
+        if busy && (!matches!(source, PublicationSource::Create) || *self != snapshot) {
             return PublicationLoad::Retry;
         }
         if metadata_changed && let Err(error) = &lease {
@@ -166,7 +176,7 @@ impl ConfigGeneration {
             ));
         }
         let contents = crate::read_regular_file(&file, MAX_CONFIG_BYTES);
-        if let Some(change) = snapshot.changed_while_loading(Self::read(path)) {
+        if let Some(change) = snapshot.changed_while_loading(Self::read(path), source) {
             return change;
         }
         drop(file);
@@ -183,9 +193,28 @@ impl ConfigGeneration {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PublicationSource {
+    Save,
+    Create,
+    CreateAfterTentativeRead,
+}
+
+impl PublicationSource {
+    #[cfg(target_os = "linux")]
+    fn matches(
+        self,
+        expected: &ConfigGeneration,
+        observed: &ConfigGeneration,
+    ) -> bool {
+        expected.same_file(observed)
+            && (!matches!(self, Self::Save) || expected.same_content_stamp(observed))
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-mod read_lease {
+pub(super) mod read_lease {
     use std::fs::File;
     use std::io;
     use std::mem::MaybeUninit;
@@ -193,7 +222,7 @@ mod read_lease {
 
     use linux_raw_sys::general as linux;
 
-    pub(super) fn acquire(file: &File) -> io::Result<()> {
+    pub(in crate::runtime) fn acquire(file: &File) -> io::Result<()> {
         let mut signals = MaybeUninit::<libc::sigset_t>::uninit();
         unsafe {
             if libc::sigemptyset(signals.as_mut_ptr()) != 0
@@ -407,13 +436,20 @@ impl ConfigPublication {
         });
         let pending =
             pending.or(from_rescan.then_some(PendingConfig::Reload(ConfigReload::Unconfirmed)))?;
-        let (generation, read_busy) = match &pending {
-            PendingConfig::Confirmed(generation) => (generation.as_ref()?, false),
+        let (generation, source) = match &pending {
+            PendingConfig::Confirmed(generation) => (generation.as_ref()?, PublicationSource::Save),
             PendingConfig::Create(PendingConfigCreate {
                 generation: Some(generation),
                 read_tentatively,
                 ..
-            }) => (generation, !read_tentatively),
+            }) => (
+                generation,
+                if *read_tentatively {
+                    PublicationSource::CreateAfterTentativeRead
+                } else {
+                    PublicationSource::Create
+                },
+            ),
             PendingConfig::Create(_) => {
                 return Some((
                     load_from(path),
@@ -424,7 +460,7 @@ impl ConfigPublication {
                 return Some((load_from(path), ReloadStatus::Confidence(*reload)));
             }
         };
-        match generation.load(path, read_busy) {
+        match generation.load(path, source) {
             #[cfg(target_os = "linux")]
             PublicationLoad::Ready((text, status)) => Some((
                 text.and_then(|text| parse_loaded_config(path, &text)),
@@ -502,7 +538,7 @@ mod tests {
         let generation = ConfigGeneration::read(&path).unwrap();
         let deny_lease = |_: &std::fs::File| Err(io::Error::from_raw_os_error(libc::EACCES));
         let PublicationLoad::Ready((Ok(text), status)) =
-            generation.load_with_lease(&path, false, deny_lease)
+            generation.load_with_lease(&path, PublicationSource::Save, deny_lease)
         else {
             panic!("expected a readable snapshot despite the denied lease");
         };
@@ -541,7 +577,7 @@ mod tests {
             );
         }
         let PublicationLoad::Ready((Ok(text), status)) =
-            generation.load_with_lease(&path, false, |_| Ok(()))
+            generation.load_with_lease(&path, PublicationSource::Save, |_| Ok(()))
         else {
             panic!("expected a confirmed snapshot when a lease is available");
         };
@@ -564,7 +600,7 @@ mod tests {
             let original = ConfigGeneration::read(path).unwrap();
             std::fs::write(&target, "font_size = 24\ngutter = false").unwrap();
             assert!(matches!(
-                original.load(path, false),
+                original.load(path, PublicationSource::Save),
                 PublicationLoad::Superseded
             ));
 
@@ -572,10 +608,27 @@ mod tests {
             let replacement = target.with_file_name("replacement");
             std::fs::write(&replacement, "font_size = 24\ngutter = false").unwrap();
             std::fs::rename(replacement, &target).unwrap();
-            assert!(matches!(
-                original.load(path, false),
-                PublicationLoad::Superseded
-            ));
+            for source in [PublicationSource::Save, PublicationSource::Create] {
+                assert!(matches!(
+                    original.load(path, source),
+                    PublicationLoad::Superseded
+                ));
+            }
+        });
+    }
+
+    #[test]
+    fn creation_retries_if_the_same_inode_changes_during_loading() {
+        with_config_path("creation-race", |path| {
+            let target = path.with_file_name("draft.toml");
+            std::fs::write(&target, "opacity = 0.5").unwrap();
+            std::fs::hard_link(&target, path).unwrap();
+            let generation = ConfigGeneration::read(path).unwrap();
+            let result = generation.load_with_lease(path, PublicationSource::Create, |_| {
+                std::fs::write(target, "opacity = 0.7\nfont_size = 25").unwrap();
+                Err(std::io::ErrorKind::WouldBlock.into())
+            });
+            assert!(matches!(result, PublicationLoad::Retry));
         });
     }
 

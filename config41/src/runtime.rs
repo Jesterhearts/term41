@@ -23,6 +23,7 @@ use crate::schema::parse_config;
 
 mod catalog_events;
 mod publication;
+mod script_events;
 mod watch_event;
 
 use catalog_events::CatalogEvents;
@@ -30,6 +31,7 @@ use publication::ConfigGeneration;
 use publication::ConfigPublication;
 use publication::ReloadStatus;
 use publication::confirmed_save;
+use script_events::ScriptEvents;
 use watch_event::classify_watch_event;
 use watch_event::record_config_publication;
 
@@ -711,7 +713,7 @@ fn watch_config_events(
     refresh_watches(&mut paths, &mut watcher, config_path, current);
     let mut publication = ConfigPublication::default();
     let mut catalog_events = CatalogEvents::default();
-    let mut scripts_deadline = None;
+    let mut script_events = ScriptEvents::default();
     loop {
         let (watches_updated, entries_updated) = loads.collect(&mut catalogs, &mut paths);
         if watches_updated {
@@ -727,7 +729,7 @@ fn watch_config_events(
         let due = [
             publication.deadline(),
             catalog_events.deadline(),
-            scripts_deadline,
+            script_events.deadline(),
         ]
         .into_iter()
         .flatten()
@@ -754,7 +756,7 @@ fn watch_config_events(
                             publish_config(current, config_path, &mut catalogs, replacement, status)
                         });
                 let config_changed = change.is_some();
-                let scripts_changed = scripts_deadline.take_if(|at| *at <= queued_at).is_some();
+                let scripts_changed = script_events.flush(queued_at);
                 if config_changed || scripts_changed {
                     refresh_watches(&mut paths, &mut watcher, config_path, current);
                 }
@@ -780,7 +782,7 @@ fn watch_config_events(
             let deadline = Instant::now() + WATCH_DEBOUNCE;
             publication.rescan(deadline);
             catalog_events.rescan(deadline);
-            scripts_deadline = Some(deadline);
+            script_events.rescan(deadline);
             continue;
         }
         // A replacement can remove paths from the next watch set. Classify
@@ -818,9 +820,7 @@ fn watch_config_events(
             config_path,
             refreshed_paths,
         );
-        if impact.scripts_changed {
-            scripts_deadline = Some(deadline);
-        }
+        script_events.record(&event, &impact, deadline);
     }
 }
 
@@ -1516,6 +1516,42 @@ mod tests {
                 std::fs::read(catalog).unwrap();
             }
             wait_for_catalog_command(current, changes, "hardlinked");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_watcher_reloads_a_hard_link_after_the_original_writer_finishes() {
+        use std::io::Write as _;
+
+        with_watched_config("hard-link-writer", |path, current, changes| {
+            std::fs::write(path, "font_size = 31").unwrap();
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            let staged = path.parent().unwrap().with_file_name("staged");
+            std::fs::create_dir(&staged).unwrap();
+            let source = staged.join("draft.toml");
+            let mut draft = std::fs::File::create(&source).unwrap();
+            writeln!(draft, "opacity = 0.7").unwrap();
+            std::fs::remove_file(path).unwrap();
+            std::fs::hard_link(&source, path).unwrap();
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(current.lock().as_ref().unwrap().opacity, 0.7);
+
+            // The remaining writes and close occur outside the watched
+            // directories.
+            writeln!(draft, "font_size = 25").unwrap();
+            assert_eq!(
+                changes.recv_timeout(Duration::from_millis(350)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            assert_eq!(current.lock().as_ref().unwrap().font_size, 31.0);
+            drop(draft);
+
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            let config = current.lock();
+            let config = config.as_ref().unwrap();
+            assert_eq!(config.font_size, 25.0);
+            assert_eq!(config.reload, ConfigReload::Confirmed);
         });
     }
 
@@ -2260,6 +2296,85 @@ mod tests {
                 ["old-a", "new-b"]
             );
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_watcher_waits_for_a_new_script_to_finish_writing() {
+        use std::io::Write as _;
+
+        with_watched_config_setup(
+            "script-split-save",
+            |path| std::fs::create_dir_all(path.with_file_name("scripts")).unwrap(),
+            |path, _, changes, _| {
+                let script = path.with_file_name("scripts").join("example.lua");
+                let mut draft = std::fs::File::create(&script).unwrap();
+                writeln!(draft, "local value = 'first'").unwrap();
+                assert_eq!(
+                    changes.recv_timeout(Duration::from_millis(350)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                writeln!(draft, "return value").unwrap();
+                drop(draft);
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            },
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_watcher_notifies_about_a_script_published_by_hard_link() {
+        with_watched_config_setup(
+            "hard-linked-script",
+            |path| std::fs::create_dir_all(path.with_file_name("scripts")).unwrap(),
+            |path, _, changes, delivery| {
+                let staged = path.parent().unwrap().with_file_name("staged");
+                std::fs::create_dir(&staged).unwrap();
+                let source = staged.join("draft.lua");
+                std::fs::write(&source, "return 'published'").unwrap();
+                {
+                    let _delivery = delivery.lock();
+                    let script = path.with_file_name("scripts").join("example.lua");
+                    std::fs::hard_link(&source, &script).unwrap();
+                    // A scan must still happen if the published name is already
+                    // the only link.
+                    std::fs::remove_file(source).unwrap();
+                }
+
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            },
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_watcher_waits_for_writer_after_unlinking_script_source() {
+        use std::io::Write as _;
+
+        with_watched_config_setup(
+            "hard-linked-script-writer",
+            |path| std::fs::create_dir_all(path.with_file_name("scripts")).unwrap(),
+            |path, _, changes, delivery| {
+                let staged = path.parent().unwrap().with_file_name("staged");
+                std::fs::create_dir(&staged).unwrap();
+                let source = staged.join("draft.lua");
+                let mut draft = std::fs::File::create(&source).unwrap();
+                writeln!(draft, "local value = 'first'").unwrap();
+                {
+                    let _delivery = delivery.lock();
+                    let script = path.with_file_name("scripts").join("example.lua");
+                    std::fs::hard_link(&source, &script).unwrap();
+                    std::fs::remove_file(source).unwrap();
+                }
+                assert_eq!(
+                    changes.recv_timeout(Duration::from_millis(350)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                writeln!(draft, "return value").unwrap();
+                drop(draft);
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            },
+        );
     }
 
     #[cfg(target_os = "linux")]

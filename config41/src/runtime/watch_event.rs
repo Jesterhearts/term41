@@ -21,6 +21,8 @@ pub(super) struct WatchEventImpact {
     pub(super) removed: bool,
     pub(super) refresh_paths: bool,
     pub(super) scripts_changed: bool,
+    #[cfg(target_os = "linux")]
+    pub(super) created_scripts: Vec<PathBuf>,
     touches_config: bool,
     config_moved_away: bool,
     config_directory_created: bool,
@@ -64,14 +66,17 @@ pub(super) fn classify_watch_event(
     );
     let script_tree_changed =
         path_tree_changed && event.paths.iter().any(|path| path == scripts_dir);
-    let touches_script = event.paths.iter().any(|path| {
+    let script_file = |path: &PathBuf| {
         path.parent() == Some(scripts_dir) && path.extension().is_some_and(|ext| ext == "lua")
-    });
-    let script_target_changed = event.paths.iter().any(|path| {
+    };
+    let script_target = |path: &PathBuf| {
         previous_paths.scripts.contains(path)
-            || (path_tree_changed && previous_paths.script_links.contains(path))
             || (path.parent() == previous_paths.script_directory.as_deref()
                 && path.extension().is_some_and(|ext| ext == "lua"))
+    };
+    let touches_script = event.paths.iter().any(script_file);
+    let script_target_changed = event.paths.iter().any(|path| {
+        script_target(path) || (path_tree_changed && previous_paths.script_links.contains(path))
     });
     let script_target_parent_changed = path_tree_changed
         && event.paths.iter().any(|path| {
@@ -106,6 +111,17 @@ pub(super) fn classify_watch_event(
             || script_target_parent_changed
             || ((touches_script || script_target_changed || base_changed)
                 && (write_complete || removed)),
+        #[cfg(target_os = "linux")]
+        created_scripts: if matches!(event.kind, EventKind::Create(CreateKind::File)) {
+            event
+                .paths
+                .iter()
+                .filter(|path| (script_file(path) || script_target(path)) && !is_symlink(path))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        },
     }
 }
 
