@@ -943,24 +943,27 @@ pub(super) fn restore_cursor_slot(
             let cols = row.map_or(viewport.cols, |row| {
                 row.line_attr.display_cols(viewport.cols)
             });
+            let right = screen.right_margin.min(cols.saturating_sub(1));
+            let saved_at_margin_end = saved.cursor.col == right + 1;
+            if saved_at_margin_end && right + 1 < cols {
+                // At an interior margin, last_char distinguishes pending wrap
+                // from a cursor addressed just outside the margin.
+                screen.last_char = row
+                    .filter(|_| saved.autowrap && saved.pending_margin_wrap)
+                    .map(|row| {
+                        let last = right as usize;
+                        let start = row.grapheme_start(last);
+                        PrintedCell {
+                            text: row.cells[start].clone(),
+                            width: last - start + 1,
+                        }
+                    });
+            }
+            let pending_wrap = saved.autowrap
+                && saved_at_margin_end
+                && (right + 1 == cols || saved.pending_margin_wrap);
             screen.cursor.col = if saved.origin_mode {
-                let right = screen.right_margin.min(cols.saturating_sub(1));
-                let pending_wrap = saved.autowrap
-                    && saved.cursor.col == right + 1
-                    && (right + 1 == cols || saved.pending_margin_wrap);
                 if pending_wrap {
-                    if right + 1 < cols {
-                        // At a narrow margin, last_char distinguishes pending
-                        // wrap from a cursor addressed just outside the margin.
-                        screen.last_char = row.map(|row| {
-                            let last = right as usize;
-                            let start = row.grapheme_start(last);
-                            PrintedCell {
-                                text: row.cells[start].clone(),
-                                width: last - start + 1,
-                            }
-                        });
-                    }
                     saved.cursor.col
                 } else {
                     saved.cursor.col.clamp(screen.left_margin.min(right), right)
@@ -994,7 +997,7 @@ pub(super) fn restore_cursor_slot(
     }
 }
 
-/// Clear every cell of the visible area. Leaves any scrollback untouched.
+/// Clear every cell of the visible area and break any soft wrap into it.
 /// Also drops images anchored to visible rows - an alt-screen transition
 /// that left sixel images behind would render them on top of the fresh
 /// screen the app is about to draw.
@@ -1011,6 +1014,14 @@ pub(super) fn clear_visible(
     let bg_source = screen.grid.default_bg_source;
     grid::sized::erase_split_at(&mut screen.grid, first_visible);
     grid::sized::erase_split_at(&mut screen.grid, end);
+    if let Some(previous) = first_visible.checked_sub(1)
+        && screen.grid.rows[previous].wrapped
+    {
+        screen.grid.track_selection_row(previous);
+        let row = &mut screen.grid.rows[previous];
+        row.wrapped = false;
+        row.wrap_end = None;
+    }
     for local in first_visible..end {
         screen.grid.track_selection_row(local);
         let row = &mut screen.grid.rows[local];
@@ -1243,6 +1254,43 @@ mod integration_tests {
         assert_eq!(term.cell_char(0, 4), 'd');
         assert_eq!(term.cell_char(0, 5), ' ');
         assert_eq!(term.cell_char(1, 1), 'X');
+    }
+
+    #[test]
+    fn absolute_cursor_restore_distinguishes_pending_wrap_from_a_position_outside_the_margin() {
+        for (setup, restored_position, printed_at) in [
+            (
+                b"\x1b[1;5Hd\x1b7\r".as_slice(),
+                b"\x1b[1;5R".as_slice(),
+                (1, 1),
+            ),
+            (b"\x1b[1;6H\x1b7\rY", b"\x1b[1;6R", (0, 5)),
+        ] {
+            let mut term = TestTerm::new(8, 4, 10, 16, 8);
+            term.process(b"\x1b[?69h\x1b[2;5s");
+            term.process(setup);
+            term.process(b"\x1b8\x1b[6nX");
+
+            assert_eq!(term.take_pending_output(), restored_position);
+            assert_eq!(term.cell_char(printed_at.0, printed_at.1), 'X');
+        }
+    }
+
+    #[test]
+    fn hard_reset_breaks_the_soft_wrap_from_retained_scrollback() {
+        let mut term = TestTerm::new(4, 2, 10, 16, 8);
+        term.process(b"abcde\r\n");
+        assert!(term.active.grid.rows[0].wrapped);
+
+        term.process(b"\x1bcX");
+        let history_row = &term.active.grid.rows[0];
+        assert_eq!(history_row.cells.concat(), "abcd");
+        assert!(!history_row.wrapped);
+        assert_eq!(history_row.wrap_end, None);
+
+        term.resize(8, 2);
+        assert_eq!(term.active.grid.rows[0].cells.concat().trim_end(), "abcd");
+        assert_eq!(term.active.grid.rows[1].cells.concat().trim_end(), "X");
     }
 
     #[test]

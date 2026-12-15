@@ -105,27 +105,47 @@ fn resolve_coordinate(
     value: u16,
     default: u32,
     origin: u32,
-    limit: u32,
+    last: u32,
 ) -> u32 {
-    let value = if value == 0 {
+    if value == 0 {
         default
     } else {
-        u32::from(value)
-    };
-    (value - 1 + origin).min(limit - 1)
+        origin.saturating_add(u32::from(value) - 1).min(last)
+    }
+}
+
+fn coordinate_bounds(
+    screen: &Screen,
+    view: &Viewport,
+) -> Rect<u32> {
+    let page_bottom = view.rows.saturating_sub(1);
+    let page_right = view.cols.saturating_sub(1);
+    if screen.origin_mode {
+        Rect {
+            top: screen.scroll_top.min(page_bottom),
+            left: screen.left_margin.min(page_right),
+            bottom: screen.scroll_bottom.min(page_bottom),
+            right: screen.right_margin.min(page_right),
+        }
+    } else {
+        Rect {
+            top: 0,
+            left: 0,
+            bottom: page_bottom,
+            right: page_right,
+        }
+    }
 }
 
 fn resolve_bounds(
     bounds: Rect<u16>,
-    view: &Viewport,
-    row_origin: u32,
-    col_origin: u32,
+    limits: Rect<u32>,
 ) -> Rect<u32> {
     Rect {
-        top: resolve_coordinate(bounds.top, 1, row_origin, view.rows),
-        left: resolve_coordinate(bounds.left, 1, col_origin, view.cols),
-        bottom: resolve_coordinate(bounds.bottom, view.rows, row_origin, view.rows),
-        right: resolve_coordinate(bounds.right, view.cols, col_origin, view.cols),
+        top: resolve_coordinate(bounds.top, limits.top, limits.top, limits.bottom),
+        left: resolve_coordinate(bounds.left, limits.left, limits.left, limits.right),
+        bottom: resolve_coordinate(bounds.bottom, limits.bottom, limits.top, limits.bottom),
+        right: resolve_coordinate(bounds.right, limits.right, limits.left, limits.right),
     }
 }
 
@@ -152,17 +172,12 @@ pub(super) fn apply(
     let Some(view) = screen::page_viewport(screen, viewport, source_page) else {
         return;
     };
-    let (row_origin, col_origin) = if screen.origin_mode {
-        (screen.scroll_top, screen.left_margin)
-    } else {
-        (0, 0)
-    };
     let Rect {
         top,
         left,
         bottom,
         right,
-    } = resolve_bounds(action.bounds, &view, row_origin, col_origin);
+    } = resolve_bounds(action.bounds, coordinate_bounds(screen, &view));
 
     match action.operation {
         // A stream can start farther right than it ends when it spans multiple
@@ -223,8 +238,13 @@ pub(super) fn apply(
             let Some(dst_view) = screen::page_viewport(screen, viewport, destination.page) else {
                 return;
             };
-            let dst_top = resolve_coordinate(destination.top, 1, row_origin, dst_view.rows);
-            let dst_left = resolve_coordinate(destination.left, 1, col_origin, dst_view.cols);
+            let limits = coordinate_bounds(screen, &dst_view);
+            let dst_top =
+                resolve_coordinate(destination.top, limits.top, limits.top, limits.bottom);
+            let dst_left =
+                resolve_coordinate(destination.left, limits.left, limits.left, limits.right);
+            let bottom = top + (bottom - top).min(limits.bottom - dst_top);
+            let right = left + (right - left).min(limits.right - dst_left);
             grid::copy_rect(
                 &mut screen.grid,
                 &view,
@@ -342,6 +362,30 @@ mod tests {
         assert_eq!(term.row_text(0), "          ");
         assert_eq!(term.row_text(1), "  A       ");
         assert_eq!(term.row_text(2), "   A      ");
+    }
+
+    #[test]
+    fn origin_relative_fill_clips_omitted_and_oversized_coordinates_to_margins() {
+        let mut term = TestTerm::new(10, 5, 100, 16, 8);
+        term.process(b"\x1b[?69h\x1b[3;6s\x1b[2;4r\x1b[?6h\x1b[65$x");
+        assert_eq!(term.row_text(0), "          ");
+        assert_eq!(term.row_text(1), "  AAAA    ");
+        assert_eq!(term.row_text(2), "  AAAA    ");
+        assert_eq!(term.row_text(3), "  AAAA    ");
+        assert_eq!(term.row_text(4), "          ");
+
+        term.process(b"\x1b[66;99;99;99;99$x");
+        assert_eq!(term.row_text(3), "  AAAB    ");
+        assert_eq!(term.row_text(4), "          ");
+    }
+
+    #[test]
+    fn origin_relative_copy_clips_the_destination_to_both_margins() {
+        let mut term = TestTerm::new(10, 5, 100, 16, 8);
+        term.process(b"\x1b[?69h\x1b[3;6s\x1b[2;4r\x1b[?6h");
+        term.process(b"\x1b[65;1;1;2;3$x\x1b[1;1;2;3;1;3;4;1$v");
+        assert_eq!(term.row_text(3), "     A    ");
+        assert_eq!(term.row_text(4), "          ");
     }
 
     #[test]

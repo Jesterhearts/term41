@@ -16,6 +16,7 @@ use crate::parser::Vt52EscAction;
 use crate::parser::can_negotiate_c1;
 use crate::parser::clamp_cursor_to_row_width;
 use crate::parser::row_display_cols;
+use crate::parser::visible_cursor_column;
 use crate::screen;
 use crate::screen::grid;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
@@ -277,6 +278,14 @@ fn apply_esc_index(
     super::text::advance_line(screen, screen_view, preserve_top_origin_scrollback);
 }
 
+fn cancel_index_wrap(
+    screen: &mut Screen,
+    viewport: &Viewport,
+) {
+    screen::ensure_cursor_row_exists(screen, viewport);
+    screen.cursor.col = visible_cursor_column(screen, viewport);
+}
+
 fn apply_esc_next_line(
     screen: &mut Screen,
     screen_view: &Viewport,
@@ -401,7 +410,7 @@ pub(crate) fn esc_apply(
             sync_screen_erase_defaults(screen, dec_color);
         }
         ParsedEscAction::Index => {
-            clamp_cursor_to_row_width(screen, viewport);
+            cancel_index_wrap(screen, viewport);
             let screen_view = screen::screen_viewport(screen, viewport);
             apply_esc_index(screen, &screen_view, !on_alt_screen);
         }
@@ -418,7 +427,7 @@ pub(crate) fn esc_apply(
             }
         }
         ParsedEscAction::ReverseIndex => {
-            clamp_cursor_to_row_width(screen, viewport);
+            cancel_index_wrap(screen, viewport);
             let screen_view = screen::screen_viewport(screen, viewport);
             apply_esc_reverse_index(screen, &screen_view);
         }
@@ -693,6 +702,22 @@ mod tests {
         term.process(b"X");
         assert_eq!(term.row_text(0), "         X");
         assert_eq!(term.row_text(1), "0123456789");
+    }
+
+    #[test]
+    fn index_and_reverse_index_cancel_pending_wrap_at_the_side_margin() {
+        for (control, dest_row) in [(b"\x1bD", 2), (b"\x1bM", 0)] {
+            for (start, col) in [(b"\x1b[2;6HX".as_slice(), 5), (b"\x1b[2;7H", 6)] {
+                let mut term = setup_term();
+                term.process(b"\x1b[?69h\x1b[3;6s");
+                term.process(start);
+                term.process(control);
+                assert_eq!(term.cursor(), (dest_row, col), "{control:?}");
+
+                term.process(b"Y");
+                assert_eq!(term.cell_char(dest_row, col), 'Y');
+            }
+        }
     }
 
     // -- DEC Special Graphics (SCS) ------------------------------------------

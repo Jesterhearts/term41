@@ -26,7 +26,9 @@ pub(super) fn parse(
     permissions: &ClipboardPermissions,
     queue_full: bool,
 ) -> Option<ClipboardAction> {
-    let (pc, pd) = super::split_osc(rest);
+    let mut fields = rest.splitn(2, |&byte| byte == b';');
+    let pc = fields.next()?;
+    let pd = fields.next()?;
     if pc.len() > 16
         || !pc
             .iter()
@@ -158,4 +160,30 @@ fn decode_osc52(data: &[u8]) -> Option<Vec<u8>> {
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
     BASE64.decode(&filtered).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn osc_52_requires_a_separator_before_an_empty_payload() {
+        let mut term = TestTerm::new(4, 2, 10, 16, 8);
+        term.clipboard = Clipboard::in_memory();
+        term.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
+        term.process(b"\x1b]52;c;aGVsbG8=\x07");
+
+        term.process(b"\x1b]52;c\x07");
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("hello")
+        );
+
+        term.process(b"\x1b]52;c;\x07");
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("")
+        );
+    }
 }
