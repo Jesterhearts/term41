@@ -93,17 +93,10 @@ fn parse_charset_esc(
     intermediates: &[u8],
     byte: u8,
 ) -> ParsedEscAction {
-    if let Some((slot, charset)) = charset::parse_designation(intermediates, byte) {
-        return ParsedEscAction::DesignateCharset { slot, charset };
-    }
-
-    let Some(slot) = charset::slot_for_intermediates(intermediates) else {
-        return ParsedEscAction::Unsupported;
-    };
-    let Some(charset) = drcs.lookup_designation(intermediates, byte) else {
-        return ParsedEscAction::Unsupported;
-    };
-    ParsedEscAction::DesignateCharset { slot, charset }
+    charset::parse_designation(drcs, intermediates, byte)
+        .map_or(ParsedEscAction::Unsupported, |(slot, charset)| {
+            ParsedEscAction::DesignateCharset { slot, charset }
+        })
 }
 
 pub(crate) fn esc_parse(
@@ -573,6 +566,20 @@ mod tests {
                 charset: CharacterSet::Drcs(0, crate::drcs::CharsetSize::Cs94)
             }
         ));
+    }
+
+    #[test]
+    fn scs_prefers_downloaded_charsets_with_the_requested_size() {
+        let mut term = setup_term();
+        term.process(b"\x1bP1;3;1;6;0;2;16;0{A~\x1b\\");
+        term.process(b"\x1b(A#"); // 94-character A replaces British.
+        term.process(b"\x1b.A\x1bn#"); // 96-character A is still Latin-1.
+        term.process(b"\x1bP2;3;1;6;0;2;16;1{A~\x1b\\");
+        term.process(b"\x1b.A#\x1b(A\x0f#"); // Each size now uses its own download.
+        let actual: Vec<_> = term.row_text(0).chars().take(4).collect();
+        let soft94 = font41::encode_drcs_char(2).unwrap();
+        let soft96 = font41::encode_drcs_char(font41::DRCS_GLYPHS_PER_SET + 3).unwrap();
+        assert_eq!(actual, [soft94, '\u{00a3}', soft96, soft94]);
     }
 
     #[test]

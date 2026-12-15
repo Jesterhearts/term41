@@ -13,8 +13,8 @@ use smol_str::SmolStr;
 
 use crate::charset::CharacterSet;
 
-const MAX_DRCS_GLYPHS_PER_LOAD: usize = 96;
-const MAX_DRCS_BUFFERS: usize = 256;
+const NUMBERED_BUFFER_COUNT: usize = 2;
+const MAX_BUFFERS: usize = 256;
 static NEXT_GLYPH_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +58,7 @@ pub struct DrcsStore {
 impl Default for DrcsStore {
     fn default() -> Self {
         Self {
-            buffers: vec![None; MAX_DRCS_BUFFERS],
+            buffers: vec![None; NUMBERED_BUFFER_COUNT],
             next_serial: 1,
             total_storage_bytes: 0,
             render_glyphs: Default::default(),
@@ -98,46 +98,15 @@ impl DrcsStore {
     pub fn charset_for_designator(
         &self,
         designator: &[u8],
+        size: CharsetSize,
     ) -> Option<CharacterSet> {
-        let mut best: Option<(u64, CharacterSet)> = None;
-        for (idx, buffer) in self.buffers.iter().enumerate() {
-            let Some(buffer) = buffer else {
-                continue;
-            };
-            if buffer.designator != designator {
-                continue;
-            }
-            let charset = CharacterSet::Drcs(idx as u8, buffer.charset_size);
-            if best.is_none_or(|(serial, _)| buffer.serial > serial) {
-                best = Some((buffer.serial, charset));
-            }
-        }
-        best.map(|(_, charset)| charset)
-    }
-
-    pub fn lookup_designation(
-        &self,
-        intermediates: &[u8],
-        final_byte: u8,
-    ) -> Option<CharacterSet> {
-        let (_, designator_intermediates) = intermediates.split_first()?;
-        let designator = build_designator(designator_intermediates, final_byte)?;
-        let mut best: Option<(u64, usize)> = None;
-        for (idx, buffer) in self.buffers.iter().enumerate() {
-            let Some(buffer) = buffer else {
-                continue;
-            };
-            if buffer.designator != designator {
-                continue;
-            }
-            if best.is_none_or(|(serial, _)| buffer.serial > serial) {
-                best = Some((buffer.serial, idx));
-            }
-        }
-        best.map(|(_, idx)| {
-            let buffer = self.buffers[idx].as_ref().expect("matched buffer");
-            CharacterSet::Drcs(idx as u8, buffer.charset_size)
-        })
+        self.buffers
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, buffer)| Some((idx, buffer.as_ref()?)))
+            .filter(|(_, buffer)| buffer.designator == designator && buffer.charset_size == size)
+            .max_by_key(|(_, buffer)| buffer.serial)
+            .map(|(idx, buffer)| CharacterSet::Drcs(idx as u8, buffer.charset_size))
     }
 
     pub fn define(
@@ -154,9 +123,19 @@ impl DrcsStore {
             warn!("Failed to parse DRCS load, ignoring");
             return;
         };
-        let Some(buffer_idx) = resolve_buffer_index(&load.designator, &self.buffers) else {
-            warn!("Failed to resolve DRCS buffer index, ignoring");
-            return;
+        let buffer_idx = match load.target {
+            BufferTarget::FirstEmpty => self.buffers[..NUMBERED_BUFFER_COUNT]
+                .iter()
+                .position(Option::is_none)
+                .unwrap_or(0),
+            BufferTarget::Numbered(index) => index,
+            BufferTarget::Extended => {
+                let Some(index) = self.extended_buffer_index(&load.designator) else {
+                    warn!("DRCS store has no free buffer for an oversized matrix");
+                    return;
+                };
+                index
+            }
         };
 
         let previous = self.buffers[buffer_idx].take();
@@ -201,9 +180,6 @@ impl DrcsStore {
 
         for (idx, glyph) in load.glyphs.into_iter().enumerate() {
             let slot = load.start_index + idx;
-            if slot >= variation.glyphs.len() {
-                break;
-            }
             if let Some(existing) = variation.glyphs[slot].take() {
                 let size = glyph_storage_bytes(&existing);
                 variation.storage_bytes = variation.storage_bytes.saturating_sub(size);
@@ -225,6 +201,30 @@ impl DrcsStore {
         self.render_glyphs.take();
         // Snapshots from different tabs can reach the same renderer.
         self.render_generation = NEXT_GLYPH_GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn extended_buffer_index(
+        &mut self,
+        designator: &[u8],
+    ) -> Option<usize> {
+        let extended = &self.buffers[NUMBERED_BUFFER_COUNT..];
+        if let Some(index) = extended
+            .iter()
+            .position(|buffer| {
+                buffer
+                    .as_ref()
+                    .is_some_and(|buffer| buffer.designator == designator)
+            })
+            .or_else(|| extended.iter().position(Option::is_none))
+        {
+            return Some(NUMBERED_BUFFER_COUNT + index);
+        }
+        let index = self.buffers.len();
+        if index == MAX_BUFFERS {
+            return None;
+        }
+        self.buffers.push(None);
+        Some(index)
     }
 
     fn build_render_glyphs(&self) -> DrcsGlyphMap {
@@ -259,7 +259,15 @@ impl DrcsStore {
 }
 
 #[derive(Debug)]
+enum BufferTarget {
+    FirstEmpty,
+    Numbered(usize),
+    Extended,
+}
+
+#[derive(Debug)]
 struct LoadRequest {
+    target: BufferTarget,
     start_index: usize,
     erase_control: u16,
     geometry: DrcsGeometryClass,
@@ -298,20 +306,6 @@ fn glyph_id(
     buffer_id as u16 * DRCS_GLYPHS_PER_SET + table_index
 }
 
-fn resolve_buffer_index(
-    designator: &[u8],
-    buffers: &[Option<Buffer>],
-) -> Option<usize> {
-    buffers
-        .iter()
-        .position(|buffer| {
-            buffer
-                .as_ref()
-                .is_some_and(|buffer| buffer.designator == designator)
-        })
-        .or_else(|| buffers.iter().position(Option::is_none))
-}
-
 fn apply_erase_control(
     buffer: &mut Buffer,
     erase_control: u16,
@@ -341,7 +335,10 @@ fn parse_load(
     params: &[u16],
     payload: &[u8],
 ) -> Option<LoadRequest> {
-    let _font_number = params.first().copied().unwrap_or(0);
+    let font_number = params.first().copied().unwrap_or(0);
+    if usize::from(font_number) > NUMBERED_BUFFER_COUNT {
+        return None;
+    }
     let pcn = params.get(1).copied().unwrap_or(0);
     let erase_control = params.get(2).copied().unwrap_or(0);
     let pcmw = params.get(3).copied().unwrap_or(0);
@@ -350,6 +347,15 @@ fn parse_load(
     let pcmh = params.get(6).copied().unwrap_or(0);
     let pcss = params.get(7).copied().unwrap_or(0);
 
+    // The bundled icon demo uses oversized matrices for several sets with the
+    // same font number. Keep this extension outside the numbered VT510 buffers.
+    let target = if pcmw > 10 || (pcmh > 16 && !(2..=4).contains(&pcmw)) {
+        BufferTarget::Extended
+    } else if font_number == 0 {
+        BufferTarget::FirstEmpty
+    } else {
+        BufferTarget::Numbered(usize::from(font_number - 1))
+    };
     let charset_size = match pcss {
         0 => CharsetSize::Cs94,
         1 => CharsetSize::Cs96,
@@ -358,27 +364,15 @@ fn parse_load(
     let start_index = start_index(charset_size, pcn)?;
     let geometry = parse_geometry(pss)?;
     let (designator, bitmap_bytes) = split_designator(payload)?;
-    let (default_w, default_h) = default_dimensions(geometry);
-    let glyph_width = if pcmw == 0 {
-        default_w
-    } else {
-        pcmw.min(16) as u8
-    };
-    let glyph_height = if pcmh == 0 {
-        default_h
-    } else {
-        pcmh.min(16) as u8
-    };
+    let (glyph_width, glyph_height) = matrix_dimensions(geometry, pcmw, pcmh);
     let full_cell = pt == 2;
     let mut glyphs = vec![];
 
-    for pattern in bitmap_bytes.split(|&b| b == b';') {
-        if pattern.is_empty() {
-            continue;
-        }
-        if glyphs.len() >= MAX_DRCS_GLYPHS_PER_LOAD {
-            break;
-        }
+    for pattern in bitmap_bytes
+        .split(|&b| b == b';')
+        .filter(|pattern| !pattern.is_empty())
+        .take(charset_len(charset_size) - start_index)
+    {
         glyphs.push(parse_pattern(
             pattern,
             glyph_width,
@@ -391,6 +385,7 @@ fn parse_load(
     }
 
     Some(LoadRequest {
+        target,
         start_index,
         erase_control,
         geometry,
@@ -410,24 +405,6 @@ fn split_designator(payload: &[u8]) -> Option<(Vec<u8>, &[u8])> {
     }
     idx += 1;
     Some((payload[..idx].to_vec(), &payload[idx..]))
-}
-
-fn build_designator(
-    intermediates: &[u8],
-    final_byte: u8,
-) -> Option<Vec<u8>> {
-    if intermediates.len() > 2 {
-        return None;
-    }
-    if intermediates.iter().any(|b| !(0x20..=0x2F).contains(b)) {
-        return None;
-    }
-    if !(0x30..=0x7E).contains(&final_byte) {
-        return None;
-    }
-    let mut designator = intermediates.to_vec();
-    designator.push(final_byte);
-    Some(designator)
 }
 
 fn parse_geometry(pss: u16) -> Option<DrcsGeometryClass> {
@@ -453,9 +430,32 @@ fn default_dimensions(geometry: DrcsGeometryClass) -> (u8, u8) {
     }
 }
 
+fn matrix_dimensions(
+    geometry: DrcsGeometryClass,
+    width: u16,
+    height: u16,
+) -> (u8, u8) {
+    // VT200 width codes specify a fixed matrix and ignore Pcmh.
+    if (2..=4).contains(&width) {
+        return (width as u8 + 3, 10);
+    }
+    let (default_width, default_height) = default_dimensions(geometry);
+    let width = if width == 0 {
+        default_width
+    } else {
+        width.min(16) as u8
+    };
+    let height = if height == 0 {
+        default_height
+    } else {
+        height.min(16) as u8
+    };
+    (width, height)
+}
+
 fn charset_len(size: CharsetSize) -> usize {
     match size {
-        CharsetSize::Cs94 => 95,
+        CharsetSize::Cs94 => 94,
         CharsetSize::Cs96 => 96,
     }
 }
@@ -558,6 +558,85 @@ mod integration_tests {
     }
 
     #[test]
+    fn decdld_selects_numbered_buffers_and_designates_the_latest_match() {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        let second_buffer = font41::DRCS_GLYPHS_PER_SET;
+        let geometry = DrcsGeometryClass::Col80Line24;
+        let wide_geometry = DrcsGeometryClass::Col132Line24;
+        term.process(b"\x1bP1;1;1;6;0;2;16;0{ @~\x1b\\\x1b( @!");
+        term.process(b"\x1bP1;1;1;6;2;2;16;0{ @~\x1b\\");
+        term.process(b"\x1bP2;1;1;6;0;2;16;0{ @?\x1b\\\x1b( @!");
+        let glyphs = term.drcs_render_glyphs();
+        assert_eq!(glyphs[&(geometry, 0)].pixels[0], 1);
+        assert_eq!(glyphs[&(geometry, second_buffer)].pixels[0], 0);
+        assert!(glyphs.contains_key(&(wide_geometry, 0)));
+
+        term.process(b"\x1bP1;2;1;6;0;2;16;0{ X~\x1b\\\x1b( @!\x1b( X\"");
+        let glyphs = term.drcs_render_glyphs();
+        assert!(!glyphs.contains_key(&(geometry, 0)));
+        assert!(!glyphs.contains_key(&(wide_geometry, 0)));
+        assert!(glyphs.contains_key(&(geometry, 1)));
+        assert!(glyphs.contains_key(&(geometry, second_buffer)));
+        let actual: Vec<_> = term.row_text(0).chars().take(4).collect();
+        let expected =
+            [0, second_buffer, second_buffer, 1].map(|id| font41::encode_drcs_char(id).unwrap());
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn decdld_zero_uses_an_empty_buffer_then_reuses_buffer_one() {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.process(b"\x1bP2;1{ @~\x1b\\\x1bP0;1{ X~\x1b\\");
+        term.process(b"\x1b( X!\x1b( @!");
+        term.process(b"\x1bP0;2{ X~\x1b\\\x1bP3;3{ X~\x1b\\");
+        let glyphs = term.drcs_render_glyphs();
+        let geometry = DrcsGeometryClass::Col80Line24;
+        let second_buffer = font41::DRCS_GLYPHS_PER_SET;
+        assert!(!glyphs.contains_key(&(geometry, 0)));
+        assert!(glyphs.contains_key(&(geometry, 1)));
+        assert!(!glyphs.contains_key(&(geometry, 2)));
+        assert!(glyphs.contains_key(&(geometry, second_buffer)));
+        let actual: Vec<_> = term.row_text(0).chars().take(2).collect();
+        assert_eq!(
+            actual,
+            [0, second_buffer].map(|id| font41::encode_drcs_char(id).unwrap())
+        );
+    }
+
+    #[test]
+    fn decdld_vt200_width_codes_select_fixed_matrices() {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        let geometry = DrcsGeometryClass::Col80Line24;
+        for (code, width) in [(2, 5), (3, 6), (4, 7)] {
+            term.process(format!("\x1bP1;1;0;{code};0;2;1;0{{ @~~~~~~~/~~~~~~~\x1b\\").as_bytes());
+            let glyphs = term.drcs_render_glyphs();
+            let glyph = &glyphs[&(geometry, 0)];
+            assert_eq!((glyph.width, glyph.height), (width, 10));
+            assert_eq!(glyph.pixels, vec![1; usize::from(width) * 10]);
+        }
+    }
+
+    #[test]
+    fn decdld_limits_downloads_to_the_remaining_character_positions() {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        let geometry = DrcsGeometryClass::Col80Line24;
+        term.process(b"\x1bP1;94;1;6;0;2;16;0{ @~;~\x1b\\\x1b( @~");
+        let glyphs = term.drcs_render_glyphs();
+        assert_eq!(glyphs.len(), 1);
+        assert!(glyphs.contains_key(&(geometry, 93)));
+        assert_eq!(
+            term.visible_row(0).cells[0].chars().next(),
+            font41::encode_drcs_char(93)
+        );
+
+        term.process(b"\x1bP1;94;1;6;0;2;16;1{ @~;~;~\x1b\\");
+        let glyphs = term.drcs_render_glyphs();
+        assert_eq!(glyphs.len(), 2);
+        assert!(glyphs.contains_key(&(geometry, 94)));
+        assert!(glyphs.contains_key(&(geometry, 95)));
+    }
+
+    #[test]
     fn snapshots_publish_live_glyph_redefinitions_but_reject_oversized_loads() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1bP1;0;1;6;0;2;16;0{ @~~~~~~\x1b\\\x1b( @!");
@@ -592,12 +671,18 @@ mod integration_tests {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         let script = include_str!("../../selftest41/resources/icon.drcs")
             .replace('\u{0090}', "\x1bP")
-            .replace('\u{009c}', "\x1b\\");
+            .replace('\u{009c}', "\x1b\\")
+            .replace('\n', "\r\n");
         term.process(script.as_bytes());
 
-        let actual = term.visible_row(0).cells[0].chars().next().unwrap();
-        assert_ne!(actual, '!');
-        assert!((actual as u32) >= 0xF0000);
+        let glyphs = term.drcs_render_glyphs();
+        let geometry = DrcsGeometryClass::Col80Line24;
+        for row in 0..16 {
+            let actual = term.visible_row(row).cells[0].chars().next().unwrap();
+            assert!(glyphs.keys().any(|&(class, id)| {
+                class == geometry && font41::encode_drcs_char(id) == Some(actual)
+            }));
+        }
     }
 
     #[test]

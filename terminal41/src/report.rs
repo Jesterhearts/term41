@@ -713,9 +713,7 @@ pub(crate) fn restore_deccir(
     .into_iter()
     .zip(sizes.into_iter().zip(designators))
     {
-        let charset = charset::charset_from_designator(&designator, size)
-            .or_else(|| drcs.charset_for_designator(&designator));
-        let Some(charset) = charset else {
+        let Some(charset) = charset::resolve_designator(drcs, &designator, size) else {
             return false;
         };
         charset_state.designate(slot, charset);
@@ -1260,6 +1258,26 @@ mod integration_tests {
                 .designated(crate::charset::GraphicSetSlot::G2),
             crate::charset::CharacterSet::DecSupplemental
         );
+    }
+
+    #[test]
+    fn decrsps_restores_downloaded_charsets_with_the_reported_sizes() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1bP1;3;1;6;0;2;16;0{A~\x1b\\");
+        let soft94 = font41::encode_drcs_char(2).unwrap();
+        let soft96 = font41::encode_drcs_char(font41::DRCS_GLYPHS_PER_SET + 3).unwrap();
+        let restore = b"\x1bP1$t1;1;1;@;@;@;0;2;B;AA%5%5\x1b\\";
+
+        for (download, expected_96) in [
+            (b"".as_slice(), '\u{00a3}'),
+            (b"\x1bP2;3;1;6;0;2;16;1{A~\x1b\\".as_slice(), soft96),
+        ] {
+            term.process(download);
+            term.process(restore);
+            term.process(b"#\x0e#");
+            let actual: Vec<_> = term.row_text(0).chars().take(2).collect();
+            assert_eq!(actual, [soft94, expected_96]);
+        }
     }
 
     #[test]

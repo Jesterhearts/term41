@@ -701,18 +701,26 @@ fn cluster_covered(
                 None => false,
             }
     }
-    let mut chars = cell.chars().peekable();
+    let mut chars = cell.chars();
     while let Some(ch) = chars.next() {
         if DefaultIgnorableCodePoint::for_char(ch) || ch.is_control() {
             continue;
         }
-        if let Some(composed) = chars
-            .peek()
-            .and_then(|&next| harfrust::unicode::compose(ch.into(), next.into()))
-            && coverage.contains(composed)
-        {
-            chars.next();
-        } else if !covered(coverage, ch.into()) {
+        let mut composed = u32::from(ch);
+        let mut lookahead = chars.clone();
+        let mut found_composition = false;
+        // Hangul can compose L + V + T without a glyph for the intermediate LV.
+        while let Some(next) = lookahead.next() {
+            let Some(pair) = harfrust::unicode::compose(composed, next.into()) else {
+                break;
+            };
+            composed = pair;
+            if coverage.contains(composed) {
+                chars = lookahead.clone();
+                found_composition = true;
+            }
+        }
+        if !found_composition && !covered(coverage, ch.into()) {
             return false;
         }
     }
@@ -1102,6 +1110,23 @@ mod tests {
 
     use super::*;
     use crate::loader::LazyFontFace;
+
+    #[test]
+    fn system_font_coverage_accepts_hangul_composed_in_two_steps() {
+        let jamo = "\u{1100}\u{1161}\u{11a8}";
+        let mut coverage = IntSet::empty();
+        coverage.insert(0xac01);
+        coverage.insert(u32::from('a'));
+        assert!(cluster_covered(&coverage, jamo));
+        assert!(cluster_covered(&coverage, "\u{1100}\u{1161}\u{11a8}a"));
+        assert!(!cluster_covered(&coverage, "\u{1100}\u{1161}"));
+        assert!(!cluster_covered(&coverage, "\u{1100}\u{1161}\u{11a8}b"));
+
+        coverage.remove(0xac01);
+        coverage.insert(0xac00);
+        coverage.insert(0x11a8);
+        assert!(cluster_covered(&coverage, jamo));
+    }
 
     #[test]
     fn shaping_runs_split_at_a_script_change_between_cells() {

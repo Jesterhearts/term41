@@ -1,6 +1,7 @@
 use smol_str::SmolStr;
 
 use crate::drcs::CharsetSize;
+use crate::drcs::DrcsStore;
 
 const SUBSTITUTE: char = '\u{2426}';
 
@@ -137,48 +138,31 @@ impl Default for CharsetState {
 }
 
 pub fn parse_designation(
+    drcs: &DrcsStore,
     intermediates: &[u8],
     final_byte: u8,
 ) -> Option<(GraphicSetSlot, CharacterSet)> {
     let (&slot_byte, rest) = intermediates.split_first()?;
-    let slot = slot_for_byte(slot_byte)?;
-    let is_96 = matches!(slot_byte, b'-' | b'.' | b'/');
-    let prefix = rest.first().copied();
-    let charset = match (is_96, prefix, final_byte) {
-        (false, None, b'B') => CharacterSet::Ascii,
-        (false, None, b'0') => CharacterSet::DecSpecialGraphics,
-        (false, None, b'>') => CharacterSet::DecTechnical,
-        (false, None, b'<') => CharacterSet::UserPreferredSupplemental,
-        (false, None, b'A') => CharacterSet::NationalReplacement(NationalReplacementSet::British),
-        (false, None, b'4') => CharacterSet::NationalReplacement(NationalReplacementSet::Dutch),
-        (false, None, b'5' | b'C') => {
-            CharacterSet::NationalReplacement(NationalReplacementSet::Finnish)
-        }
-        (false, None, b'R') => CharacterSet::NationalReplacement(NationalReplacementSet::French),
-        (false, None, b'Q' | b'9') => {
-            CharacterSet::NationalReplacement(NationalReplacementSet::FrenchCanadian)
-        }
-        (false, None, b'K') => CharacterSet::NationalReplacement(NationalReplacementSet::German),
-        (false, None, b'Y') => CharacterSet::NationalReplacement(NationalReplacementSet::Italian),
-        (false, None, b'`' | b'E' | b'6') => {
-            CharacterSet::NationalReplacement(NationalReplacementSet::NorwegianDanish)
-        }
-        (false, None, b'Z') => CharacterSet::NationalReplacement(NationalReplacementSet::Spanish),
-        (false, None, b'7' | b'H') => {
-            CharacterSet::NationalReplacement(NationalReplacementSet::Swedish)
-        }
-        (false, None, b'=') => CharacterSet::NationalReplacement(NationalReplacementSet::Swiss),
-        (false, Some(b'%'), b'5') => CharacterSet::DecSupplemental,
-        (false, Some(b'%'), b'6') => {
-            CharacterSet::NationalReplacement(NationalReplacementSet::Portuguese)
-        }
-        (true, None, b'A') => CharacterSet::IsoLatin1Supplemental,
-        _ => return None,
-    };
+    let (slot, size) = designation_target(slot_byte)?;
+    if rest.len() > 2 {
+        return None;
+    }
+    let mut designator = [final_byte; 3];
+    designator[..rest.len()].copy_from_slice(rest);
+    let charset = resolve_designator(drcs, &designator[..=rest.len()], size)?;
     Some((slot, charset))
 }
 
-pub fn charset_from_designator(
+pub(crate) fn resolve_designator(
+    drcs: &DrcsStore,
+    designator: &[u8],
+    size: CharsetSize,
+) -> Option<CharacterSet> {
+    drcs.charset_for_designator(designator, size)
+        .or_else(|| builtin_charset_from_designator(designator, size))
+}
+
+fn builtin_charset_from_designator(
     designator: &[u8],
     size: CharsetSize,
 ) -> Option<CharacterSet> {
@@ -253,17 +237,21 @@ pub fn designator_for_charset(charset: CharacterSet) -> Option<&'static [u8]> {
     }
 }
 
-pub fn slot_for_intermediates(intermediates: &[u8]) -> Option<GraphicSetSlot> {
-    let (&slot_byte, _) = intermediates.split_first()?;
-    slot_for_byte(slot_byte)
-}
-
-fn slot_for_byte(slot_byte: u8) -> Option<GraphicSetSlot> {
+fn designation_target(slot_byte: u8) -> Option<(GraphicSetSlot, CharsetSize)> {
+    use CharsetSize::Cs94;
+    use CharsetSize::Cs96;
+    use GraphicSetSlot::G0;
+    use GraphicSetSlot::G1;
+    use GraphicSetSlot::G2;
+    use GraphicSetSlot::G3;
     match slot_byte {
-        b'(' => Some(GraphicSetSlot::G0),
-        b')' | b'-' => Some(GraphicSetSlot::G1),
-        b'*' | b'.' => Some(GraphicSetSlot::G2),
-        b'+' | b'/' => Some(GraphicSetSlot::G3),
+        b'(' => Some((G0, Cs94)),
+        b')' => Some((G1, Cs94)),
+        b'*' => Some((G2, Cs94)),
+        b'+' => Some((G3, Cs94)),
+        b'-' => Some((G1, Cs96)),
+        b'.' => Some((G2, Cs96)),
+        b'/' => Some((G3, Cs96)),
         _ => None,
     }
 }
