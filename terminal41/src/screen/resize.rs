@@ -171,10 +171,13 @@ pub(super) fn reflow_archived_grid(
     images: &mut BTreeMap<u64, PlacedImage>,
     new_cols: u32,
     reading_row: Option<usize>,
+    finished: &mut Option<ReflowPosition>,
 ) -> Option<usize> {
     let mut positions = Vec::new();
     let reading_index = reading_row.map(|row| track_position(&mut positions, row, 0));
+    let finished_index = finished.map(|point| track_position(&mut positions, point.row, point.col));
     reflow_grid_with_images(grid, images, new_cols, usize::MAX, &mut positions);
+    *finished = finished_index.map(|index| positions[index]);
     reading_index.map(|index| positions[index].row)
 }
 

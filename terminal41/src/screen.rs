@@ -37,9 +37,11 @@ use crate::charset::UserPreferredSupplementalSet;
 use crate::color::ColorSource;
 use crate::image::PlacedImage;
 use crate::image::clear_in_range;
+use crate::metadata::CommandMeta;
 use crate::screen::grid::AttrChangeExtent;
 use crate::screen::grid::Cursor;
 use crate::screen::grid::Grid;
+use crate::screen::grid::ReflowPosition;
 use crate::screen::grid::Viewport;
 use crate::screen::hyperlink::HyperlinkId;
 use crate::screen::row::CellSpace;
@@ -63,6 +65,7 @@ pub struct SavedCursor {
     pub origin_mode: bool,
     pub autowrap: bool,
     pub charset: CharsetState,
+    pending_margin_wrap: bool,
 }
 
 /// Which display surface receives host output.
@@ -448,7 +451,7 @@ pub(super) fn start_command_block(
     screen: &mut Screen,
     viewport: &Viewport,
     selection: &mut Option<crate::selection::Selection>,
-    duration: Option<std::time::Duration>,
+    previous: Option<&CommandMeta>,
 ) -> bool {
     if page_memory_active(screen) {
         return false;
@@ -493,12 +496,23 @@ pub(super) fn start_command_block(
         default_bg: screen.grid.default_bg,
         default_bg_source: screen.grid.default_bg_source,
     };
+    let finished = previous.and_then(|meta| {
+        let row = meta
+            .finished_row?
+            .checked_sub(screen.grid.total_popped as u64)? as usize;
+        (row < screen.grid.rows.len()).then_some(ReflowPosition {
+            row,
+            col: meta.finished_col.unwrap_or(0) as usize,
+        })
+    });
+    let finished_rows = finished.map_or(0, |point| point.row + 1);
     let completed_rows = active_block_rows_with_image_anchors(
         screen,
         viewport,
         &screen.kitty_placements.read(),
         || None,
-    );
+    )
+    .max(finished_rows);
     screen.grid.ensure_row_count(completed_rows, viewport.cols);
     grid::sized::erase_split_at(&mut screen.grid, completed_rows);
     if screen.grid.selection_text_changed()
@@ -516,7 +530,9 @@ pub(super) fn start_command_block(
     let mut completed = std::mem::replace(&mut screen.grid, replacement);
     completed.rows.truncate(completed_rows);
     let images = completed_block_images(&mut screen.images, completed_rows);
-    screen.archive.append(completed, images, duration);
+    let duration =
+        previous.and_then(|meta| Some(meta.finished_at?.duration_since(meta.started_at?)));
+    screen.archive.append(completed, images, duration, finished);
     trim_scrollback_blocks(screen, viewport);
     screen.active_command_block_started = true;
     screen.cursor.row = 0;
@@ -900,6 +916,8 @@ pub(super) fn save_cursor_slot(screen: &mut Screen) {
         origin_mode: screen.origin_mode,
         autowrap: screen.autowrap,
         charset: screen.charset,
+        pending_margin_wrap: screen.cursor.col == screen.right_margin + 1
+            && screen.last_char.is_some(),
     });
 }
 
@@ -927,7 +945,26 @@ pub(super) fn restore_cursor_slot(
             });
             screen.cursor.col = if saved.origin_mode {
                 let right = screen.right_margin.min(cols.saturating_sub(1));
-                saved.cursor.col.clamp(screen.left_margin.min(right), right)
+                let pending_wrap = saved.autowrap
+                    && saved.cursor.col == right + 1
+                    && (right + 1 == cols || saved.pending_margin_wrap);
+                if pending_wrap {
+                    if right + 1 < cols {
+                        // At a narrow margin, last_char distinguishes pending
+                        // wrap from a cursor addressed just outside the margin.
+                        screen.last_char = row.map(|row| {
+                            let last = right as usize;
+                            let start = row.grapheme_start(last);
+                            PrintedCell {
+                                text: row.cells[start].clone(),
+                                width: last - start + 1,
+                            }
+                        });
+                    }
+                    saved.cursor.col
+                } else {
+                    saved.cursor.col.clamp(screen.left_margin.min(right), right)
+                }
             } else {
                 insertion_column(saved.cursor.col, cols, row)
             };
@@ -1187,6 +1224,25 @@ mod integration_tests {
 
     fn visible_text_flat(term: &Terminal) -> String {
         visible_text(term).replace('\n', "")
+    }
+
+    #[test]
+    fn origin_mode_cursor_restore_preserves_pending_wrap() {
+        let mut term = TestTerm::new(4, 4, 10, 16, 8);
+        term.process(b"\x1b[?6habcd\x1b7\r\x1b8X");
+
+        assert_eq!(term.cell_char(0, 3), 'd');
+        assert_eq!(term.cell_char(1, 0), 'X');
+    }
+
+    #[test]
+    fn origin_mode_cursor_restore_wraps_inside_horizontal_margins() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"\x1b[?69h\x1b[2;5s\x1b[?6habcd\x1b7\r\x1b8X");
+
+        assert_eq!(term.cell_char(0, 4), 'd');
+        assert_eq!(term.cell_char(0, 5), ' ');
+        assert_eq!(term.cell_char(1, 1), 'X');
     }
 
     #[test]

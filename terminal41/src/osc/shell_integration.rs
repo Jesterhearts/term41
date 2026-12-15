@@ -685,9 +685,8 @@ pub(super) fn apply(
     }
     match action {
         ShellIntegrationAction::PromptStart => {
-            let duration = current_prompt_row
-                .and_then(|row| crate::prompt::command_duration_at(row, command_metas));
-            if crate::screen::start_command_block(screen, viewport, selection, duration) {
+            let previous = current_prompt_row.and_then(|row| command_metas.get(&row));
+            if crate::screen::start_command_block(screen, viewport, selection, previous) {
                 command_metas.clear();
             }
             let abs = mark_current_row(screen, viewport, |row| {

@@ -8,6 +8,7 @@ use crate::Row;
 use crate::Screen;
 use crate::Viewport;
 use crate::screen;
+use crate::screen::row::CellSpace;
 use crate::selection;
 use crate::selection::Selection;
 use crate::selection::SelectionMode;
@@ -188,6 +189,7 @@ struct RenderedRowInfo<'a> {
     rows: &'a std::collections::VecDeque<crate::Row>,
     local: usize,
     len: usize,
+    archived_finish: Option<TextPoint>,
 }
 
 impl<'a> RenderedRowInfo<'a> {
@@ -447,6 +449,10 @@ fn rendered_row_info(
                 rows: &block.grid.rows,
                 local: local as usize,
                 len: block_rows as usize,
+                archived_finish: block.finished.map(|point| TextPoint {
+                    row: base + point.row as u64,
+                    col: point.col as u32,
+                }),
             });
         }
         base += block_rows;
@@ -467,6 +473,7 @@ fn rendered_row_info(
         rows: &screen.grid.rows,
         local,
         len: active_rows,
+        archived_finish: None,
     })
 }
 
@@ -536,23 +543,68 @@ fn rendered_block_end_point(
     prompt: PromptRef,
     screen: &Screen,
 ) -> Option<TextPoint> {
-    Some(text_point_from_row_start(rendered_block_text_end(
-        prompt, screen,
-    )?))
+    let info = rendered_row_info(screen, prompt.rendered_row)?;
+    Some(rendered_block_text_end(prompt, info))
 }
 
 fn rendered_block_text_end(
     prompt: PromptRef,
-    screen: &Screen,
-) -> Option<u64> {
-    let info = rendered_row_info(screen, prompt.rendered_row)?;
+    info: RenderedRowInfo<'_>,
+) -> TextPoint {
     let trailing_empty = info
         .following_rows()
         .skip(1)
         .rev()
-        .take_while(|row| row.content_len() == 0)
+        .take_while(|row| row.printed_len() == 0)
         .count();
-    Some(prompt.rendered_row + (info.len - info.local - trailing_empty) as u64)
+    text_point_from_row_start(prompt.rendered_row + (info.len - info.local - trailing_empty) as u64)
+}
+
+fn rendered_output_end_point(
+    prompt: PromptRef,
+    command_metas: &HashMap<u64, CommandMeta>,
+    screen: &Screen,
+) -> Option<TextPoint> {
+    let active_meta = prompt
+        .active_abs_row
+        .and_then(|prompt_abs| command_metas.get(&prompt_abs));
+    let active_finish = command_finished_point(active_meta).map(|mut finished| {
+        finished.row +=
+            screen::active_block_document_base(screen) - screen.grid.total_popped as u64;
+        finished
+    });
+    let info = rendered_row_info(screen, prompt.rendered_row)?;
+    let Some(finished) = active_finish.or(info.archived_finish) else {
+        return Some(rendered_block_text_end(prompt, info));
+    };
+    Some(trim_padding_before_finish(screen, finished))
+}
+
+fn trim_padding_before_finish(
+    screen: &Screen,
+    finished: TextPoint,
+) -> TextPoint {
+    let Some(info) = rendered_row_info(screen, finished.row) else {
+        return finished;
+    };
+    if !row_has_only_padding_before(info.row, finished.col as usize) {
+        return finished;
+    }
+    // A line feed can leave the cursor partway across an empty line. Resizing
+    // can wrap that padding if text was printed after the finish marker.
+    let mut start = finished.row;
+    for previous in info
+        .rows
+        .range(..info.local)
+        .rev()
+        .take_while(|row| row.wrapped)
+    {
+        if !row_has_only_padding_before(previous, previous.printed_len()) {
+            return finished;
+        }
+        start -= 1;
+    }
+    text_point_from_row_start(start)
 }
 
 fn rendered_command_text_range(
@@ -582,30 +634,38 @@ fn rendered_row_has_only_padding_before(
         .and_then(|row| rendered_row_info(screen, row))
         .is_some_and(|previous| previous.row.wrapped);
     !wraps_from_previous
-        && rendered_row_info(screen, point.row).is_some_and(|info| {
-            info.row
-                .cells
-                .iter()
-                .take(point.col as usize)
-                .all(|cell| cell.trim().is_empty())
-        })
+        && rendered_row_info(screen, point.row)
+            .is_some_and(|info| row_has_only_padding_before(info.row, point.col as usize))
+}
+
+fn row_has_only_padding_before(
+    row: &Row,
+    col: usize,
+) -> bool {
+    row.cells
+        .iter()
+        .zip(&row.spaces)
+        .take(col)
+        .all(|(cell, space)| cell == " " && *space != CellSpace::Printed)
 }
 
 fn rendered_output_text_range(
     prompt: PromptRef,
+    command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<TextRange> {
     let start = rendered_output_start_point(prompt, screen)?;
-    let end = rendered_block_end_point(prompt, screen)?;
+    let end = rendered_output_end_point(prompt, command_metas, screen)?;
     text_range(start, end)
 }
 
 fn rendered_command_and_output_text_range(
     prompt: PromptRef,
+    command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<TextRange> {
     let start = rendered_command_start_point(prompt, screen)?;
-    let end = rendered_block_end_point(prompt, screen)?;
+    let end = rendered_output_end_point(prompt, command_metas, screen)?;
     text_range(start, end)
 }
 
@@ -632,7 +692,7 @@ fn extract_rendered_range_text(
                 .output_start_col
                 .unwrap_or_else(|| first_content_col(row));
             let prefix = output_col.min(row.len()) as usize;
-            if row.cells[..prefix].iter().all(|cell| cell == " ") {
+            if row_has_only_padding_before(row, prefix) {
                 prefix
             } else {
                 0
@@ -735,7 +795,7 @@ pub fn output_text_for_prompt(
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<String> {
-    if let Some(text) = rendered_output_text(prompt, screen) {
+    if let Some(text) = rendered_output_text(prompt, command_metas, screen) {
         return Some(text);
     }
     if let Some(prompt_abs) = prompt.active_abs_row
@@ -748,9 +808,13 @@ pub fn output_text_for_prompt(
 
 fn rendered_output_text(
     prompt: PromptRef,
+    command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<String> {
-    let text = extract_rendered_range_text(screen, rendered_output_text_range(prompt, screen)?);
+    let text = extract_rendered_range_text(
+        screen,
+        rendered_output_text_range(prompt, command_metas, screen)?,
+    );
     if text.is_empty() { None } else { Some(text) }
 }
 
@@ -774,7 +838,7 @@ pub fn command_and_output_text_for_prompt(
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<String> {
-    if let Some(text) = rendered_command_and_output_text(prompt, screen) {
+    if let Some(text) = rendered_command_and_output_text(prompt, command_metas, screen) {
         return Some(text);
     }
     if let Some(prompt_abs) = prompt.active_abs_row
@@ -787,11 +851,12 @@ pub fn command_and_output_text_for_prompt(
 
 fn rendered_command_and_output_text(
     prompt: PromptRef,
+    command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<String> {
     let text = extract_rendered_range_text(
         screen,
-        rendered_command_and_output_text_range(prompt, screen)?,
+        rendered_command_and_output_text_range(prompt, command_metas, screen)?,
     );
     if text.is_empty() { None } else { Some(text) }
 }
@@ -1122,7 +1187,7 @@ fn selection_head_for_range(
         });
     }
     let end_col = selection::absolute_row_to_local(screen, end_abs)
-        .map(|local| screen.grid.rows[local].content_len().saturating_sub(1))
+        .map(|local| screen.grid.rows[local].printed_len().saturating_sub(1) as u32)
         .unwrap_or(0);
     Some(TextPoint {
         row: end_abs,
@@ -1148,7 +1213,7 @@ fn selection_head_for_rendered_range(
         });
     }
     let end_col = rendered_row_info(screen, end_abs)
-        .map(|info| info.row.content_len().saturating_sub(1))
+        .map(|info| info.row.printed_len().saturating_sub(1) as u32)
         .unwrap_or(0);
     Some(SelectionPoint {
         row: end_abs,
@@ -1281,6 +1346,81 @@ mod tests {
             command_and_output_text_at(0, &term.metadata.command_metas, &term.active).as_deref(),
             Some("cargoout")
         );
+    }
+
+    #[test]
+    fn copy_stops_at_command_finish_in_active_and_archived_blocks() {
+        for (output, expected, combined) in [
+            ("result", Some("result"), "runresult"),
+            ("result\r\n", Some("result"), "runresult"),
+            ("result\n", Some("result"), "runresult"),
+            ("", None, "run"),
+        ] {
+            let mut term = TestTerm::new(20, 6, 100, 16, 8);
+            term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07prev\x1b]133;C\x07done\x1b]133;D;0\x07");
+            term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07run\x1b]133;C\x07");
+            term.process(output.as_bytes());
+            term.process(b"\x1b]133;D;0\x07after\r\nbackground");
+
+            for archived in [false, true] {
+                if archived {
+                    term.process(b"\r\n\x1b]133;A\x07$ next");
+                }
+                for cols in [20, 7, 20] {
+                    term.resize(cols, 6);
+                    let document =
+                        command_block_document(&term.active, &term.metadata.command_metas);
+                    let block = &document.blocks[1];
+                    assert_eq!(block.prompt.active_abs_row.is_none(), archived);
+                    assert_eq!(
+                        block.output.as_deref(),
+                        expected,
+                        "width {cols}, archived {archived}"
+                    );
+                    assert_eq!(block.command_and_output.as_deref(), Some(combined));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn command_selection_keeps_printed_trailing_spaces() {
+        for (command, expected) in [("run  \r\n", "run  "), ("run\r\n  ", "run\n  ")] {
+            let mut term = TestTerm::new(20, 4, 100, 16, 8);
+            term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+            term.process(command.as_bytes());
+            term.process(b"\x1b]133;C\x07out");
+
+            let mut selected = None;
+            select_command_at(&mut selected, 0, &term.metadata.command_metas, &term.active);
+            assert_eq!(
+                selection::selection_text(selected.as_ref(), &term.active).as_deref(),
+                Some(expected)
+            );
+
+            for archived in [false, true] {
+                if archived {
+                    term.process(b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ next");
+                }
+                let document = command_block_document(&term.active, &term.metadata.command_metas);
+                let mut selected = None;
+                select_command_for_prompt(
+                    &mut selected,
+                    document.blocks[0].prompt,
+                    &term.metadata.command_metas,
+                    &term.active,
+                );
+                assert!(
+                    selected
+                        .as_ref()
+                        .is_some_and(|selection| selection.rendered)
+                );
+                assert_eq!(
+                    selection::selection_text(selected.as_ref(), &term.active).as_deref(),
+                    Some(expected)
+                );
+            }
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::screen::row::cells_contain_wide;
 
 mod multiline;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Position {
     pub row: usize,
     pub col: usize,

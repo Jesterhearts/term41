@@ -6,6 +6,7 @@ use parking_lot::Mutex;
 
 use super::grid;
 use super::grid::Grid;
+use super::grid::ReflowPosition;
 use super::palette_sync::PaletteColorRemap;
 use super::resize::reflow_archived_grid;
 use crate::image::PlacedImage;
@@ -18,6 +19,8 @@ pub(crate) struct CommandBlock {
     pub grid: Grid,
     pub images: BTreeMap<u64, PlacedImage>,
     pub duration: Option<Duration>,
+    /// Exclusive output end in block-local coordinates.
+    pub finished: Option<ReflowPosition>,
     pub(crate) prompt_markers: Vec<(usize, Option<i32>)>,
 }
 
@@ -63,12 +66,14 @@ impl CommandArchive {
         grid: Grid,
         images: BTreeMap<u64, PlacedImage>,
         duration: Option<Duration>,
+        finished: Option<ReflowPosition>,
     ) {
         let prompt_markers = command_block_prompt_markers(&grid);
         let block = CommandBlock {
             grid,
             images,
             duration,
+            finished,
             prompt_markers,
         };
         self.rendered_rows += command_block_rendered_rows_len(&block) + 1;
@@ -134,8 +139,13 @@ impl CommandArchive {
             let old_rows = command_block_rendered_rows_len(block);
             let row_here = old_top.filter(|&row| row <= old_rows);
             let reading_row = row_here.filter(|&row| row < old_rows);
-            let mapped_row =
-                reflow_archived_grid(&mut block.grid, &mut block.images, new_cols, reading_row);
+            let mapped_row = reflow_archived_grid(
+                &mut block.grid,
+                &mut block.images,
+                new_cols,
+                reading_row,
+                &mut block.finished,
+            );
             block.prompt_markers = command_block_prompt_markers(&block.grid);
             let new_rows = command_block_rendered_rows_len(block);
             if row_here.is_some() {
