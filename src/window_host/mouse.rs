@@ -197,7 +197,6 @@ pub(crate) fn handle_cursor_moved(
             }
             return;
         }
-        host.mouse.last_motion_position = Some(motion_position);
         let buttons = &host.mouse.mouse_buttons;
         let press = [
             (MouseButton::Left, buttons.left),
@@ -217,7 +216,7 @@ pub(crate) fn handle_cursor_moved(
         let Some(tab) = host.input.active_tab else {
             return;
         };
-        send_reported_mouse_button(
+        let sent = send_reported_mouse_button(
             host,
             tab,
             button,
@@ -226,9 +225,11 @@ pub(crate) fn handle_cursor_moved(
             delivery.as_ref(),
             None,
         );
+        host.mouse.last_motion_position = sent.map(|_| motion_position);
         return;
     }
 
+    host.mouse.last_motion_position = None;
     host.notify_interaction_changed();
 }
 
@@ -915,7 +916,16 @@ fn send_reported_mouse_button(
         pixel_y: pos.pixel_y,
         mods,
     });
-    let bytes = apply_host_input(&mut target.terminal.lock(), input).host_bytes;
+    let bytes = {
+        let mut terminal = target.terminal.lock();
+        // The parser can switch screens between hit testing and encoding.
+        if kind != MouseEventKind::Release
+            && !displayed_scene_allows_mouse_forwarding(target, &terminal)
+        {
+            return None;
+        }
+        apply_host_input(&mut terminal, input).host_bytes
+    };
     let sent = if bytes.is_empty() {
         None
     } else if let Some(delivery) = delivery {
@@ -1509,17 +1519,7 @@ pub(crate) fn forward_mouse_to_app(
 ) -> bool {
     let is_shift = effective_mouse_modifiers(keyboard).shift_key();
     active_input_target(input).is_some_and(|target| {
-        let terminal = target.terminal.lock();
-        if is_shift || !host::mouse_tracking_enabled(terminal.modes.mouse_tracking) {
-            return false;
-        }
-        !terminal_scene_is_frozen(target, &terminal)
-            || target
-                .route
-                .presented
-                .lock()
-                .as_ref()
-                .is_some_and(|scene| host::mouse_tracking_enabled(scene.snapshot.mouse_tracking))
+        !is_shift && host::mouse_tracking_enabled(target.terminal.lock().modes.mouse_tracking)
     })
 }
 
@@ -1614,6 +1614,9 @@ fn app_mouse_report_position_for_target(
     window_height: u32,
     (x, y): (f64, f64),
 ) -> Option<MouseReportPosition> {
+    if !displayed_scene_allows_mouse_forwarding(target, terminal) {
+        return None;
+    }
     let tab_bar = renderer41::layout::tab_bar_height(cell_h);
     let available_h = window_height.saturating_sub(tab_bar);
     let pitch = terminal_cell_pitch(terminal, cell_h, window_height);
@@ -1644,6 +1647,29 @@ fn app_mouse_report_position_for_target(
         return None;
     }
     Some(report_pos)
+}
+
+fn displayed_scene_allows_mouse_forwarding(
+    target: &InputEndpoint,
+    terminal: &terminal41::Terminal,
+) -> bool {
+    if !terminal_scene_is_frozen(target, terminal) {
+        return true;
+    }
+    // The live screen, tracking mode and hit test must agree with what the
+    // user can see.
+    let presented = target.route.presented.lock();
+    presented.as_ref().is_some_and(|scene| {
+        let snapshot = &scene.snapshot;
+        let viewport = terminal.viewport();
+        snapshot.on_alt_screen == terminal.on_alt_screen()
+            && snapshot.mouse_tracking == terminal.modes.mouse_tracking
+            && snapshot.viewport_cols == viewport.cols
+            && snapshot.viewport_rows == viewport.rows
+            && snapshot.viewport_offset == view::viewport_offset(terminal.active())
+            && snapshot.total_rows == view::total_rows(terminal.active(), viewport)
+            && snapshot.search_active == terminal41::selection::search_active(&terminal.search)
+    })
 }
 
 pub(crate) fn app_mouse_report_position_for_terminal(
@@ -2792,6 +2818,60 @@ mod displayed_selection_tests {
     use super::*;
     use crate::window_host::test_support::headless_host;
     use crate::window_host::test_support::test_pty;
+
+    #[test]
+    fn synchronized_mouse_reports_require_the_displayed_screen() {
+        use std::time::Duration;
+
+        use crate::window_host::test_support::capture_pty_input;
+        use crate::window_host::test_support::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1003;1006hvisible");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let presented = crate::session::PresentedTerminalScene {
+            snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
+            images: Default::default(),
+            blink_sampled_at: Instant::now(),
+        };
+        let visible_row = renderer41::layout::terminal_block_y_offset_rows(
+            &presented.snapshot.rows,
+            &presented.snapshot,
+        );
+        endpoint.route.commit_presentation(presented);
+        let mut processor = terminal41::TerminalProcessor::new();
+        let process = |host: &WindowHost, processor: &mut terminal41::TerminalProcessor, bytes| {
+            processor.process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), bytes);
+        };
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_count = 1;
+        }
+        let bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (640, bar + 384);
+        let y = f64::from(bar + 16 * visible_row + 8);
+
+        process(&host, &mut processor, b"\x1b[?2026h");
+        handle_cursor_moved(&mut host, 12.0, y, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        process(&host, &mut processor, b"\x1b[?1049h");
+        handle_cursor_moved(&mut host, 20.0, y, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            b"\x1b[<35;2;1M\x1b[<0;2;1M\x1b[<0;2;1m|"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

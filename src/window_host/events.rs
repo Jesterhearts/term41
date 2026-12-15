@@ -398,11 +398,11 @@ impl WindowHost {
             } => {
                 self.input.endpoints.insert(tab_id, *endpoint);
                 let input = self.finish_tab_focus(focus_request, Some(tab_id));
-                if input.is_some() && self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-                    self.keyboard.ime_owner = Some(super::input::active_ime_owner(self));
-                }
                 sync_tab_visibility(&self.input, tab_id);
                 if let Err(error) = start_terminal() {
+                    if input.is_some() && self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
+                        self.keyboard.ime_owner = Some(ImeOwner::Canceled);
+                    }
                     send(&mut self.render, RenderEvent::CloseTab(tab_id));
                     show_tab_open_error(self, "Could not start terminal", error, input);
                     return Ok(());
@@ -578,9 +578,6 @@ impl WindowHost {
         }
         let input = self.input.new_tab_input.take();
         activate_input_tab(self, Some(tab_id));
-        if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-            self.keyboard.ime_owner = Some(super::input::active_ime_owner(self));
-        }
         self.replay_pending_tab_input(tab_id, input);
     }
 
@@ -613,6 +610,11 @@ impl WindowHost {
             show_toast(self, "Input canceled: too many keys while opening the tab");
         }
         self.replay_pending_tab_events(Some(tab_id), input.events);
+        // Queued actions can open Find or start another tab before the
+        // composition reaches its destination.
+        if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
+            self.keyboard.ime_owner = Some(super::input::active_ime_owner(self));
+        }
     }
 
     fn replay_pending_tab_events(
@@ -669,12 +671,19 @@ impl WindowHost {
             report_terminal_focus(endpoint, false);
         }
         discard_tab_permissions(self, tab_id);
-        self.render
-            .input_state
-            .lock()
-            .command_editor_views
-            .remove(&tab_id);
+        let dismissed_overlay = {
+            let mut state = self.render.input_state.lock();
+            state.command_editor_views.remove(&tab_id);
+            let menu = state.tab_context_menu.take_if(|menu| menu.tab_id == tab_id);
+            let picker = state
+                .window_picker
+                .take_if(|picker| picker.tab_id() == tab_id);
+            menu.is_some() || picker.is_some()
+        };
         self.startup.tabs.retain(|tab| tab.id != tab_id);
+        if dismissed_overlay {
+            self.notify_interaction_changed();
+        }
         endpoint
     }
 
@@ -874,13 +883,18 @@ impl WindowHost {
             self.handle_ime_event(ime);
             return;
         }
-        if matches!(
-            self.keyboard.ime_owner,
-            Some(ImeOwner::Tab { .. } | ImeOwner::PendingTab)
-        ) && matches!(
-            event,
-            WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
-        ) {
+        let composition_awaits_replay =
+            queued_preedit.is_some() && self.keyboard.ime_owner == Some(ImeOwner::PendingTab);
+        if !composition_awaits_replay
+            && matches!(
+                self.keyboard.ime_owner,
+                Some(ImeOwner::Tab { .. } | ImeOwner::PendingTab)
+            )
+            && matches!(
+                event,
+                WindowEvent::KeyboardInput { .. } | WindowEvent::MouseInput { .. }
+            )
+        {
             self.cancel_stale_ime_owner(super::input::active_ime_owner(self));
         }
         if let WindowEvent::KeyboardInput {
@@ -1404,6 +1418,54 @@ mod ime_tests {
     }
 
     #[test]
+    fn pending_composition_follows_queued_tab_actions_to_find() {
+        let (mut host, _) = headless_host();
+        let first = TabId(1);
+        let second = TabId(2);
+        let (first_endpoint, _first_pty, mut first_reader) =
+            ready_echo_pty(first, TestTerm::new_80x24().inner);
+        let (second_endpoint, _second_pty, mut second_reader) =
+            ready_echo_pty(second, TestTerm::new_80x24().inner);
+        let second_terminal = second_endpoint.terminal.clone();
+
+        open_input_tab(&mut host);
+        open_input_tab(&mut host);
+        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("界".into(), None)), false);
+        host.handle_message(WindowMessage::OpenInputTab {
+            focus_request: host.input.pending_tab_focus.unwrap(),
+            tab_id: first,
+            endpoint: Box::new(first_endpoint),
+            start_terminal: Box::new(|| Ok(())),
+        })
+        .unwrap();
+        assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::PendingTab));
+        host.handle_message(WindowMessage::OpenInputTab {
+            focus_request: host.input.pending_tab_focus.unwrap(),
+            tab_id: second,
+            endpoint: Box::new(second_endpoint),
+            start_terminal: Box::new(move || {
+                second_terminal
+                    .lock()
+                    .update_search(view::SearchAction::Open);
+                Ok(())
+            }),
+        })
+        .unwrap();
+        host.handle_window_event(WindowEvent::Ime(Ime::Commit("界".into())), false);
+        assert_eq!(
+            host.input.endpoints[&second].terminal.lock().search.query,
+            "界"
+        );
+        for (tab, reader) in [(first, &mut first_reader), (second, &mut second_reader)] {
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(
+                capture_pty_input(writer, reader, Duration::from_secs(5)),
+                b"|"
+            );
+        }
+    }
+
+    #[test]
     fn selecting_an_existing_tab_cancels_ime_composition_from_a_pending_tab() {
         let (mut host, _) = headless_host();
         let original = TabId(1);
@@ -1427,6 +1489,42 @@ mod ime_tests {
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
         assert_eq!(read_pty_until(&mut reader, b"fresh", timeout), b"fresh");
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn removing_a_tab_dismisses_only_its_menu_and_window_picker() {
+    use terminal41::test_support::TestTerm;
+
+    use super::test_support::test_pty;
+
+    let (mut host, _) = super::headless_host();
+    let tab_id = TabId(1);
+    let other_id = TabId(2);
+    let (tab, _tab_pty, _tab_reader) = test_pty(tab_id, TestTerm::new_80x24().inner, "exec cat");
+    let (other, _other_pty, _other_reader) =
+        test_pty(other_id, TestTerm::new_80x24().inner, "exec cat");
+    host.input.endpoints.insert(tab_id, tab);
+    host.input.endpoints.insert(other_id, other);
+    super::window_picker::open_window_picker(&mut host, tab_id, Vec::new());
+    host.render.input_state.lock().tab_context_menu = Some(crate::renderer::TabContextMenu {
+        tab_id,
+        x: 0.0,
+        hovered_item: None,
+    });
+
+    host.handle_message(WindowMessage::RemoveInputEndpoint(other_id))
+        .unwrap();
+    {
+        let state = host.render.input_state.lock();
+        assert!(state.window_picker.is_some());
+        assert!(state.tab_context_menu.is_some());
+    }
+    host.handle_message(WindowMessage::RemoveInputEndpoint(tab_id))
+        .unwrap();
+    let state = host.render.input_state.lock();
+    assert!(state.window_picker.is_none());
+    assert!(state.tab_context_menu.is_none());
 }
 
 #[cfg(test)]

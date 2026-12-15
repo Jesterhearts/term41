@@ -19,12 +19,10 @@ use super::close_gutter_popup;
 use super::is_in_tab_bar;
 use super::mouse_modifiers;
 use super::pointer_hit_at;
-use super::terminal_scene_is_frozen;
 use crate::renderer::KittyInput;
 use crate::renderer::KittyKeyEventType;
 use crate::renderer::kitty_encode_press;
 use crate::renderer::legacy_encode_named;
-use crate::window_host::InputEndpoint;
 use crate::window_host::ModalInput;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
@@ -202,10 +200,7 @@ fn scroll_terminal(
         let tracking = host::mouse_tracking_enabled(terminal.modes.mouse_tracking);
         let alternate_scroll =
             !tracking && terminal.modes.alternate_scroll && terminal.on_alt_screen();
-        let pos = if !mods.shift
-            && (tracking || alternate_scroll)
-            && displayed_scene_allows_wheel_forwarding(target, &terminal)
-        {
+        let pos = if !mods.shift && (tracking || alternate_scroll) {
             app_mouse_report_position_for_target(
                 target,
                 &terminal,
@@ -262,29 +257,6 @@ fn scroll_terminal(
     };
     write_host_bytes(target, bytes, false);
     host.notify_interaction_changed();
-}
-
-fn displayed_scene_allows_wheel_forwarding(
-    target: &InputEndpoint,
-    terminal: &terminal41::Terminal,
-) -> bool {
-    if !terminal_scene_is_frozen(target, terminal) {
-        return true;
-    }
-    // The live screen and tracking mode must agree with the displayed scene,
-    // and the live hit test must still use the displayed viewport.
-    let presented = target.route.presented.lock();
-    presented.as_ref().is_some_and(|scene| {
-        let snapshot = &scene.snapshot;
-        let viewport = terminal.viewport();
-        snapshot.on_alt_screen == terminal.on_alt_screen()
-            && snapshot.mouse_tracking == terminal.modes.mouse_tracking
-            && snapshot.viewport_cols == viewport.cols
-            && snapshot.viewport_rows == viewport.rows
-            && snapshot.viewport_offset == view::viewport_offset(terminal.active())
-            && snapshot.total_rows == view::total_rows(terminal.active(), viewport)
-            && snapshot.search_active == terminal41::selection::search_active(&terminal.search)
-    })
 }
 
 fn alternate_scroll_bytes(

@@ -15,6 +15,10 @@ pub(crate) struct WindowPicker {
 }
 
 impl WindowPicker {
+    pub(super) fn tab_id(&self) -> TabId {
+        self.id
+    }
+
     pub(crate) fn render_view(&self) -> renderer41::CommandPaletteView {
         renderer41::CommandPaletteView {
             query: "Move Tab to Window".into(),
