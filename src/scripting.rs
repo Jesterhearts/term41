@@ -1,8 +1,6 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Read;
-use std::path::Path;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -32,9 +30,14 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
 
+#[path = "scripting/discovery.rs"]
+mod discovery;
 #[path = "scripting/worker.rs"]
 mod worker;
 
+use discovery::Discovery;
+use discovery::DiscoveryUpdate;
+use discovery::ScriptSource;
 pub use worker::run_script_worker;
 pub use worker::supervise as supervise_script_worker;
 
@@ -51,12 +54,19 @@ pub fn script_cleanup_pending() -> bool {
     LIVE_SUPERVISORS.load(Ordering::Acquire) != 0
 }
 
-struct SupervisorLifetime(Arc<AtomicBool>);
+struct SupervisorLifetime {
+    live: Arc<AtomicBool>,
+    render_thread: Arc<OnceLock<Thread>>,
+}
 
 impl Drop for SupervisorLifetime {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.live.store(false, Ordering::Release);
         LIVE_SUPERVISORS.fetch_sub(1, Ordering::AcqRel);
+        // A worker can exit without publishing output to wake the renderer.
+        if let Some(thread) = self.render_thread.get() {
+            thread.unpark();
+        }
     }
 }
 
@@ -104,10 +114,6 @@ impl ScriptHandle {
         input: &ScriptInput,
         current: Option<&ScriptOutput>,
     ) -> Option<&StatusText> {
-        if !self.live.load(Ordering::Acquire) {
-            self.tab_status.clear();
-            return None;
-        }
         if let Some(output) = current {
             let Some(status) = &output.status_text else {
                 self.tab_status.remove(&input.tab_id);
@@ -145,28 +151,10 @@ impl ScriptHandle {
 
 #[derive(Default)]
 pub struct ScriptRuntime {
+    // Name order keeps output priority independent of read completion order.
     scripts: Vec<ScriptHandle>,
     latest_input: Option<ScriptInput>,
-    pending: Option<PendingScripts>,
-    next_scan: Option<ScriptScan>,
-}
-
-struct PendingScripts {
-    files: mpsc::Receiver<std::io::Result<Vec<ScriptSource>>>,
-    render_thread: Arc<OnceLock<Thread>>,
-    superseded: bool,
-}
-
-struct ScriptScan {
-    directory: PathBuf,
-    permissions: BTreeMap<String, ScriptPermissions>,
-    render_thread: Arc<OnceLock<Thread>>,
-}
-
-struct ScriptSource {
-    file: ScriptFile,
-    source: std::io::Result<String>,
-    permissions: ScriptPermissions,
+    discovery: Discovery,
 }
 
 impl ScriptRuntime {
@@ -198,109 +186,55 @@ impl ScriptRuntime {
                 .unwrap_or_default()
                 == script.permissions
         });
-        self.next_scan = scripts_dir.map(|directory| ScriptScan {
-            directory,
-            permissions: permissions.clone(),
-            render_thread: render_thread_handle,
-        });
-        if let Some(pending) = &mut self.pending {
-            pending.superseded = true;
-        } else {
-            self.start_discovery();
-        }
+        self.discovery
+            .request(scripts_dir, permissions, render_thread_handle);
     }
 
-    fn start_discovery(&mut self) {
-        let Some(ScriptScan {
-            directory,
-            permissions,
-            render_thread,
-        }) = self.next_scan.take()
-        else {
-            return;
-        };
-        let worker_thread = render_thread.clone();
-        let (ready, files) = mpsc::channel();
-        let scan = thread::Builder::new()
-            .name("lua-discovery".into())
-            .spawn(move || {
-                let sources = discover_script_files(&directory).map(|files| {
-                    files
-                        .into_iter()
-                        .map(|file| {
-                            let source = read_script(&file.path);
-                            let permissions =
-                                permissions.get(&file.name).copied().unwrap_or_default();
-                            ScriptSource {
-                                file,
-                                source,
-                                permissions,
-                            }
-                        })
-                        .collect()
-                });
-                if ready.send(sources).is_ok()
-                    && let Some(thread) = worker_thread.get()
-                {
-                    thread.unpark();
-                }
-            });
-        if let Err(error) = scan {
-            log::warn!("could not start Lua script discovery: {error}");
-            return;
+    fn install_discovered_scripts(
+        &mut self,
+        update: DiscoveryUpdate,
+    ) {
+        if let Some(files) = update.files {
+            let paths: BTreeSet<_> = files.iter().map(|file| &file.path).collect();
+            self.scripts
+                .retain(|handle| paths.contains(&handle.script.path));
         }
-        self.pending = Some(PendingScripts {
-            files,
-            render_thread,
-            superseded: false,
-        });
-    }
-
-    fn install_discovered_scripts(&mut self) {
-        let Some(pending) = self.pending.as_ref() else {
-            return;
-        };
-        let result = match pending.files.try_recv() {
-            Ok(result) => Some(result),
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => None,
-        };
-        let pending = self.pending.take().unwrap();
-        self.start_discovery();
-        if pending.superseded {
-            return;
-        }
-        let files = match result {
-            Some(Ok(files)) => files,
-            Some(Err(error)) => {
-                log::warn!("could not scan Lua script directory: {error}");
-                return;
-            }
-            None => return,
-        };
-        let mut previous: BTreeMap<_, _> = std::mem::take(&mut self.scripts)
-            .into_iter()
-            .map(|handle| (handle.script.path.clone(), handle))
-            .collect();
         for ScriptSource {
             file,
             source,
             permissions,
-        } in files
+            render_thread,
+        } in update.sources
         {
-            let handle = match previous.remove(&file.path) {
-                Some(handle)
+            let index = self
+                .scripts
+                .binary_search_by(|handle| handle.script.name.cmp(&file.name));
+            let Some(source) = source.transpose() else {
+                if let Ok(index) = index {
+                    self.scripts.remove(index);
+                }
+                continue;
+            };
+            match index {
+                Ok(index) => {
+                    let handle = &self.scripts[index];
                     if handle.live.load(Ordering::Acquire)
                         && source
                             .as_ref()
                             .is_ok_and(|source| Some(source) == handle.source.as_ref())
-                        && permissions == handle.permissions =>
-                {
-                    handle
+                        && permissions == handle.permissions
+                    {
+                        continue;
+                    }
+                    self.scripts[index] = spawn_script(file, source, permissions, render_thread);
                 }
-                _ => spawn_script(file, source, permissions, pending.render_thread.clone()),
-            };
-            self.scripts.push(handle);
+                Err(index) => {
+                    self.scripts.insert(
+                        index,
+                        spawn_script(file, source, permissions, render_thread),
+                    );
+                }
+            }
         }
     }
 
@@ -308,7 +242,8 @@ impl ScriptRuntime {
         &mut self,
         mut input: ScriptInput,
     ) -> ScriptOutput {
-        self.install_discovered_scripts();
+        let discovered = self.discovery.poll(discovery::read_source);
+        self.install_discovered_scripts(discovered);
         if let Some(previous) = &self.latest_input {
             input.generation = previous.generation;
             if input != *previous {
@@ -342,7 +277,7 @@ impl ScriptRuntime {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.scripts.is_empty() && self.pending.is_none()
+        self.scripts.is_empty() && !self.discovery.is_pending()
     }
 
     pub fn forget_tab(
@@ -361,14 +296,19 @@ impl ScriptRuntime {
         let mut merged = ScriptOutput::default();
         for script in &mut self.scripts {
             let output = script.output.load_full();
-            let current = (output.tab_id == input.tab_id && output.generation == input.generation)
-                .then_some(output.as_ref());
-            if merged.title.is_none() {
-                merged.title = current.and_then(|output| output.title.clone());
-            }
-            let status = script.status_for(input, current);
-            if merged.status_text.is_none() {
-                merged.status_text = status.cloned();
+            if script.live.load(Ordering::Acquire) {
+                let current = (output.tab_id == input.tab_id
+                    && output.generation == input.generation)
+                    .then_some(output.as_ref());
+                if merged.title.is_none() {
+                    merged.title = current.and_then(|output| output.title.clone());
+                }
+                let status = script.status_for(input, current);
+                if merged.status_text.is_none() {
+                    merged.status_text = status.cloned();
+                }
+            } else {
+                script.tab_status.clear();
             }
             if output.error != script.last_error {
                 if let Some(error) = &output.error {
@@ -385,35 +325,6 @@ impl ScriptRuntime {
 struct ScriptFile {
     name: String,
     path: PathBuf,
-}
-
-fn discover_script_files(scripts_dir: &Path) -> std::io::Result<Vec<ScriptFile>> {
-    let entries = match fs::read_dir(scripts_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(error),
-    };
-    let mut scripts = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if path.extension().and_then(|ext| ext.to_str()) == Some("lua")
-            && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
-        {
-            match fs::metadata(&path) {
-                Ok(metadata) if metadata.is_file() => scripts.push(ScriptFile {
-                    name: name.to_owned(),
-                    path,
-                }),
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    log::warn!("could not inspect Lua script {}: {error}", path.display())
-                }
-            }
-        }
-    }
-    scripts.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(scripts)
 }
 
 pub fn worker_executable() -> std::io::Result<PathBuf> {
@@ -441,7 +352,10 @@ fn spawn_script(
     let builder = thread::Builder::new().name(thread_name);
     LIVE_SUPERVISORS.fetch_add(1, Ordering::AcqRel);
     let live = Arc::new(AtomicBool::new(true));
-    let lifetime = SupervisorLifetime(live.clone());
+    let lifetime = SupervisorLifetime {
+        live: live.clone(),
+        render_thread: render_thread_handle.clone(),
+    };
     if let Err(e) = builder.spawn(move || {
         let _lifetime = lifetime;
         let report = |message| {
@@ -579,19 +493,6 @@ fn run_script(
         }
         next_update = next_script_update_deadline(update_started, Instant::now());
     }
-}
-
-fn read_script(path: &Path) -> std::io::Result<String> {
-    let mut source = String::new();
-    fs::File::open(path)?
-        .take((MAX_SCRIPT_SOURCE_BYTES + 1) as u64)
-        .read_to_string(&mut source)?;
-    if source.len() > MAX_SCRIPT_SOURCE_BYTES {
-        return Err(std::io::Error::other(
-            "script exceeds the source size limit",
-        ));
-    }
-    Ok(source)
 }
 
 fn install_instruction_limit(lua: &Lua) -> mlua::Result<Rc<Cell<u32>>> {
@@ -978,7 +879,27 @@ fn publish_script_output_if_changed(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::path::Path;
+
     use super::*;
+
+    fn poll_discovery_until(
+        runtime: &mut ScriptRuntime,
+        read_source: impl Fn(&Path) -> std::io::Result<Option<String>> + Clone + Send + 'static,
+        ready: impl Fn(&ScriptRuntime) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let update = runtime.discovery.poll(read_source.clone());
+            runtime.install_discovered_scripts(update);
+            if ready(runtime) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "Lua discovery stalled");
+            thread::park_timeout(Duration::from_millis(1));
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1028,14 +949,88 @@ mod tests {
         let removed = root.path().join("removed.lua");
         fs::write(&changed, "return 1").unwrap();
         fs::write(&removed, "return 2").unwrap();
-        assert_eq!(discover_script_files(root.path()).unwrap().len(), 2);
+        let mut runtime = ScriptRuntime::discover(
+            Some(root.path().to_owned()),
+            &BTreeMap::new(),
+            Arc::default(),
+        );
+        poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
+            !runtime.discovery.is_pending()
+        });
+        assert_eq!(runtime.scripts.len(), 2);
         std::os::unix::fs::symlink("loop.lua", root.path().join("loop.lua")).unwrap();
         fs::write(&changed, "return 3").unwrap();
         fs::remove_file(removed).unwrap();
-        let files = discover_script_files(root.path()).unwrap();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].path, changed);
-        assert_eq!(read_script(&files[0].path).unwrap(), "return 3");
+        runtime.reload(
+            Some(root.path().to_owned()),
+            &BTreeMap::new(),
+            Arc::default(),
+        );
+        poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
+            !runtime.discovery.is_pending()
+        });
+        assert_eq!(runtime.scripts.len(), 1);
+        assert_eq!(runtime.scripts[0].script.path, changed);
+        assert_eq!(runtime.scripts[0].source.as_deref(), Some("return 3"));
+    }
+
+    #[test]
+    fn stalled_script_reads_do_not_hold_up_other_scripts_or_newer_scans() {
+        let root = tempfile::tempdir().unwrap();
+        let stalled = root.path().join("a-stalled.lua");
+        let healthy = root.path().join("b-healthy.lua");
+        fs::write(&stalled, "return 'new'").unwrap();
+        fs::write(&healthy, "return 1").unwrap();
+        let (release, blocked) = mpsc::channel();
+        let blocked = Arc::new(Mutex::new(Some(blocked)));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let started = reads.clone();
+        let read_source = move |path: &Path| {
+            if path.file_name().unwrap() == "a-stalled.lua" {
+                started.fetch_add(1, Ordering::AcqRel);
+                let blocked = blocked.lock().take();
+                if let Some(blocked) = blocked {
+                    let _ = blocked.recv();
+                    return Ok(Some("return 'old'".into()));
+                }
+            }
+            discovery::read_source(path)
+        };
+        let permissions = BTreeMap::new();
+        let mut runtime =
+            ScriptRuntime::discover(Some(root.path().to_owned()), &permissions, Arc::default());
+        poll_discovery_until(&mut runtime, read_source.clone(), |runtime| {
+            reads.load(Ordering::Acquire) == 1
+                && runtime
+                    .scripts
+                    .first()
+                    .is_some_and(|script| script.source.as_deref() == Some("return 1"))
+        });
+        for version in 2..=6 {
+            let updated = format!("return {version}");
+            fs::write(&healthy, &updated).unwrap();
+            runtime.reload(Some(root.path().to_owned()), &permissions, Arc::default());
+            poll_discovery_until(&mut runtime, read_source.clone(), |runtime| {
+                runtime.scripts.len() == 1
+                    && runtime.scripts[0].source.as_deref() == Some(updated.as_str())
+            });
+            assert_eq!(reads.load(Ordering::Acquire), 1);
+        }
+
+        release.send(()).unwrap();
+        poll_discovery_until(&mut runtime, read_source, |runtime| {
+            assert!(
+                runtime
+                    .scripts
+                    .iter()
+                    .all(|script| { script.source.as_deref() != Some("return 'old'") })
+            );
+            !runtime.discovery.is_pending()
+        });
+        assert_eq!(runtime.scripts[0].script.path, stalled);
+        assert_eq!(runtime.scripts[0].source.as_deref(), Some("return 'new'"));
+        assert_eq!(runtime.scripts[1].script.path, healthy);
+        assert_eq!(reads.load(Ordering::Acquire), 2);
     }
 
     #[test]
@@ -1290,13 +1285,16 @@ terminal.set_status_text(terminal.current_cwd())
 
     #[test]
     fn a_rescan_replaces_changed_workers_and_keeps_unchanged_mailboxes() {
-        fn script(name: &str) -> (ScriptHandle, mpsc::Receiver<ScriptInput>) {
+        fn script(
+            root: &Path,
+            name: &str,
+        ) -> (ScriptHandle, mpsc::Receiver<ScriptInput>) {
             let (tx, rx) = mpsc::sync_channel(1);
             (
                 ScriptHandle {
                     script: ScriptFile {
                         name: name.to_owned(),
-                        path: PathBuf::from(format!("{name}.lua")),
+                        path: root.join(format!("{name}.lua")),
                     },
                     source: Some("return true".to_owned()),
                     live: Arc::new(AtomicBool::new(true)),
@@ -1311,40 +1309,27 @@ terminal.set_status_text(terminal.current_cwd())
             )
         }
 
-        let (kept, kept_mailbox) = script("kept");
-        let (removed, removed_mailbox) = script("removed");
-        let (changed, changed_mailbox) = script("changed");
-        let (stopped, stopped_mailbox) = script("stopped");
+        let root = tempfile::tempdir().unwrap();
+        let (kept, kept_mailbox) = script(root.path(), "kept");
+        let (removed, removed_mailbox) = script(root.path(), "removed");
+        let (changed, changed_mailbox) = script(root.path(), "changed");
+        let (stopped, stopped_mailbox) = script(root.path(), "stopped");
         stopped.live.store(false, Ordering::Release);
-        let (ready, files) = mpsc::channel();
-        ready
-            .send(Ok(vec![
-                ScriptSource {
-                    file: kept.script.clone(),
-                    source: Ok(kept.source.clone().unwrap()),
-                    permissions: kept.permissions,
-                },
-                ScriptSource {
-                    file: changed.script.clone(),
-                    source: Ok("return false".to_owned()),
-                    permissions: changed.permissions,
-                },
-                ScriptSource {
-                    file: stopped.script.clone(),
-                    source: Ok(stopped.source.clone().unwrap()),
-                    permissions: stopped.permissions,
-                },
-            ]))
-            .unwrap();
+        fs::write(&kept.script.path, "return true").unwrap();
+        fs::write(&changed.script.path, "return false").unwrap();
+        fs::write(&stopped.script.path, "return true").unwrap();
         let mut runtime = ScriptRuntime {
-            scripts: vec![kept, removed, changed, stopped],
-            pending: Some(PendingScripts {
-                files,
-                render_thread: Arc::default(),
-                superseded: false,
-            }),
+            scripts: vec![changed, kept, removed, stopped],
             ..ScriptRuntime::default()
         };
+        runtime.reload(
+            Some(root.path().to_owned()),
+            &BTreeMap::new(),
+            Arc::default(),
+        );
+        poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
+            !runtime.discovery.is_pending()
+        });
 
         let input = ScriptInput {
             tab_id: 7,
@@ -1365,7 +1350,7 @@ terminal.set_status_text(terminal.current_cwd())
             Err(mpsc::TryRecvError::Disconnected)
         ));
         assert_eq!(runtime.scripts.len(), 3);
-        assert_eq!(runtime.scripts[1].source.as_deref(), Some("return false"));
+        assert_eq!(runtime.scripts[0].source.as_deref(), Some("return false"));
 
         runtime.update(input);
         assert!(matches!(
@@ -1376,18 +1361,15 @@ terminal.set_status_text(terminal.current_cwd())
 
     #[test]
     fn disabling_scripts_discards_a_superseded_discovery() {
-        let (ready, files) = mpsc::channel();
-        let mut runtime = ScriptRuntime {
-            pending: Some(PendingScripts {
-                files,
-                render_thread: Arc::default(),
-                superseded: false,
-            }),
-            ..ScriptRuntime::default()
-        };
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("disabled.lua"), "return true").unwrap();
+        let mut runtime = ScriptRuntime::discover(
+            Some(root.path().to_owned()),
+            &BTreeMap::new(),
+            Arc::default(),
+        );
+        assert!(!runtime.is_empty());
         runtime.reload(None, &BTreeMap::new(), Arc::default());
-
-        assert!(ready.send(Ok(Vec::new())).is_ok());
         runtime.update(ScriptInput::default());
         assert!(runtime.is_empty());
     }
@@ -1489,6 +1471,30 @@ terminal.set_status_text(terminal.current_cwd())
                 .status_text,
             None
         );
+    }
+
+    #[test]
+    fn stopped_workers_discard_titles_for_the_current_snapshot() {
+        let (mut runtime, rx, output) = status_runtime();
+        let input = ScriptInput {
+            tab_id: 1,
+            ..Default::default()
+        };
+        runtime.update(input.clone());
+        let request = rx.recv().unwrap();
+        output.store(Arc::new(ScriptOutput {
+            tab_id: request.tab_id,
+            generation: request.generation,
+            title: Some("Build".into()),
+            ..Default::default()
+        }));
+        assert_eq!(
+            runtime.update(input.clone()).title.as_deref(),
+            Some("Build")
+        );
+
+        runtime.scripts[0].live.store(false, Ordering::Release);
+        assert_eq!(runtime.update(input), ScriptOutput::default());
     }
 
     #[test]
