@@ -163,20 +163,52 @@ struct PendingSurface {
     presenter: Option<StartupPresenter>,
     render_settings: RenderRestartSettings,
     start_time: Instant,
-    size: PhysicalSize<u32>,
+    size: StartupSize,
     input_events: Vec<WindowEvent>,
     pointer: Option<PhysicalPosition<f64>>,
+}
+
+struct StartupSize {
+    current: PhysicalSize<u32>,
+    can_fit_fonts: bool,
+}
+
+impl StartupSize {
+    fn new(
+        current: PhysicalSize<u32>,
+        requested: PhysicalSize<u32>,
+    ) -> Self {
+        Self {
+            current,
+            can_fit_fonts: current == requested,
+        }
+    }
+
+    fn resize(
+        &mut self,
+        size: PhysicalSize<u32>,
+        font_resize_target: Option<PhysicalSize<u32>>,
+    ) -> bool {
+        if size == self.current {
+            return false;
+        }
+        self.current = size;
+        // Only our own font fit can change the size without disabling fitting.
+        // Returning to the launch dimensions does not undo a resize.
+        self.can_fit_fonts &= font_resize_target == Some(size);
+        true
+    }
 }
 
 impl PendingSurface {
     fn resize(
         &mut self,
         size: PhysicalSize<u32>,
+        font_resize_target: Option<PhysicalSize<u32>>,
     ) -> bool {
-        if size == self.size {
+        if !self.size.resize(size, font_resize_target) {
             return false;
         }
-        self.size = size;
         self.repaint();
         true
     }
@@ -257,11 +289,18 @@ impl WindowConfiguration {
     ) {
         // X11 confirms our own resize asynchronously. The window already
         // settled before we requested it, so only other changes need a delay.
-        if matches!(self.sizing, InitialSizing::WaitingForResize(target) if size == target) {
+        if self.font_resize_target() == Some(size) {
             self.sizing = InitialSizing::Complete;
             self.settle_at = now;
         } else {
             self.extend_settle_time(now);
+        }
+    }
+
+    fn font_resize_target(&self) -> Option<PhysicalSize<u32>> {
+        match self.sizing {
+            InitialSizing::WaitingForResize(target) => Some(target),
+            _ => None,
         }
     }
 
@@ -286,18 +325,20 @@ impl WindowConfiguration {
         let window = &surface.window;
         let target = requested_window_size(&self.prepared);
         if target != original
-            && surface.size == original.to_physical(window.scale_factor())
+            && surface.size.can_fit_fonts
+            && window.inner_size() == surface.size.current
+            && surface.size.current == original.to_physical(window.scale_factor())
             && !window.is_maximized()
             && window.fullscreen().is_none()
         {
             // Preserve the default grid only if the compositor or user has
             // not already chosen a different window size.
+            let physical_target = target.to_physical(window.scale_factor());
             if let Some(size) = window.request_inner_size(target) {
-                surface.resize(size);
+                surface.resize(size, Some(physical_target));
             } else {
                 self.extend_settle_time(now);
-                self.sizing =
-                    InitialSizing::WaitingForResize(target.to_physical(window.scale_factor()));
+                self.sizing = InitialSizing::WaitingForResize(physical_target);
                 return now >= self.settle_at;
             }
         }
@@ -321,7 +362,7 @@ impl WindowConfiguration {
         let grid = renderer_sw41::startup_grid_dimensions(
             &prepared.font_system,
             prepared.config.gutter,
-            surface.size,
+            surface.size.current,
         );
         (self.prepared, grid)
     }
@@ -368,13 +409,12 @@ impl PendingWindow {
                         config
                             .prepared
                             .install_ready_background(self.surface.presenter.as_mut());
-                        if self.surface.resize(size) {
+                        if self.surface.resize(size, config.font_resize_target()) {
                             config.resized(size, now);
                         }
                     }
                     WindowLaunchPhase::StartingSession(_) => {
-                        // Keep the size used to spawn the PTY until event
-                        // replay.
+                        self.surface.size.resize(size, None);
                         self.surface.repaint();
                         self.surface.input_events.push(event);
                     }
@@ -606,7 +646,10 @@ fn create_pending_surface(
     if let Some(WindowPosition::AppKit(point)) = prepared.position {
         tab_drop::position_macos_window(&window, point);
     }
-    let size = window.inner_size();
+    let size = StartupSize::new(
+        window.inner_size(),
+        requested.to_physical(window.scale_factor()),
+    );
     let scale = config
         .dpi_scale
         .map_or_else(|| window.scale_factor(), f64::from);
@@ -1172,7 +1215,7 @@ impl AppHost {
         if let Some(session) = &session {
             crate::renderer::grid::apply_tab_settings(&session.tab, &prepared.config);
         }
-        let initial_size = session.is_some().then(|| size.into());
+        let initial_size = (session.is_some() && size.can_fit_fonts).then_some(size.current.into());
         let PreparedWindow {
             background,
             cwd,
@@ -2029,6 +2072,36 @@ mod tests {
             None,
         );
         WindowConfiguration::new(prepared, InitialSizing::Complete, now)
+    }
+
+    #[test]
+    fn font_fitting_preserves_size_choices_made_before_the_session_opens() {
+        let requested = PhysicalSize::new(800, 600);
+        let resized = PhysicalSize::new(1024, 768);
+        let compositor_sized = StartupSize::new(resized, requested);
+        assert!(!compositor_sized.can_fit_fonts);
+
+        let mut startup = StartupSize::new(requested, requested);
+        assert!(!startup.resize(requested, None));
+        assert!(startup.can_fit_fonts);
+
+        assert!(startup.resize(resized, None));
+        assert!(startup.resize(requested, None));
+        assert!(!startup.can_fit_fonts);
+    }
+
+    #[test]
+    fn an_applied_font_fit_allows_later_font_metrics_to_fit_again() {
+        let requested = PhysicalSize::new(800, 600);
+        let target = PhysicalSize::new(820, 620);
+        let mut startup = StartupSize::new(requested, requested);
+
+        assert!(startup.resize(target, Some(target)));
+        assert!(startup.can_fit_fonts);
+
+        let clamped = PhysicalSize::new(825, 625);
+        assert!(startup.resize(clamped, Some(requested)));
+        assert!(!startup.can_fit_fonts);
     }
 
     #[test]

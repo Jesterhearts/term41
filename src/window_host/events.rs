@@ -700,6 +700,9 @@ impl WindowHost {
         &mut self,
         size: PhysicalSize<u32>,
     ) {
+        // An explicit size request takes precedence even if the window system
+        // applies it later.
+        self.metrics.initial_size = None;
         // An immediate resize, such as on Wayland, may not emit Resized.
         if let Some(window) = &self.window
             && let Some(applied) = window.request_inner_size(size)
@@ -1026,6 +1029,21 @@ impl WindowHost {
         };
         send(&mut self.render, ev);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn an_explicit_resize_cancels_font_fitting_before_the_resize_event() {
+    let (mut host, _) = super::headless_host();
+    let initial = PhysicalSize::new(800, 600);
+    host.metrics.initial_size = Some(initial.into());
+
+    host.handle_window_event(WindowEvent::Resized(initial), false);
+    assert_eq!(host.metrics.initial_size, Some(initial.into()));
+
+    host.request_inner_size(PhysicalSize::new(1024, 768));
+    assert_eq!(host.metrics.window_size, initial.into());
+    assert_eq!(host.metrics.initial_size, None);
 }
 
 fn preedit_field(owner: ImeOwner) -> Option<PreeditField> {
