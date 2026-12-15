@@ -53,6 +53,11 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   }
 
   __term41_emit_history() {
+    local __term41_history=${HISTFILE:-}
+    if [[ $__term41_history == /dev/null || $__term41_history -ef /dev/null ]]; then
+      printf '\e]133;H;disabled\a'
+      return
+    fi
     if [[ -n ${ATUIN_SESSION:-}${ATUIN_HISTORY_ID:-} ]]; then
       local __term41_atuin
       if __term41_atuin=$(whence -p atuin); then
@@ -63,7 +68,6 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
         return
       fi
     fi
-    local __term41_history=${HISTFILE:-}
     if [[ -z $__term41_history || ${SAVEHIST:-0} == 0 ]]; then
       printf '\e]133;H;disabled\a'
       return
@@ -340,6 +344,53 @@ exit 0
                 "direct-precmd:1\nfirst-precmd:1\nsecond-precmd:1\n\x1b]133;D;1;term41={token}\x07"
             )));
         }
+    }
+
+    #[test]
+    #[ignore = "requires Zsh on PATH; run the shell integration tests explicitly"]
+    fn zsh_null_history_paths_disable_recording_even_with_atuin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = crate::create_temp_dir().unwrap();
+        std::os::unix::fs::symlink("/dev/null", root.join("null-alias")).unwrap();
+        let atuin = root.join("atuin");
+        fs::write(&atuin, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&atuin, fs::Permissions::from_mode(0o700)).unwrap();
+        let script = format!(
+            r#"
+            unset __TERM41_SHELL_INTEGRATION_INSTALLED ATUIN_SESSION ATUIN_HISTORY_ID
+            {ZSH_HOOK}
+            SAVEHIST=100
+            for HISTFILE in /dev/null /dev/../dev/null null-alias ordinary; do
+              __term41_emit_history "$PWD"
+            done
+            export PATH="$PWD:$PATH" ATUIN_SESSION=synthetic
+            for HISTFILE in /dev/null /dev/../dev/null null-alias ordinary; do
+              __term41_emit_history "$PWD"
+            done
+            "#
+        );
+        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
+        let output = std::process::Command::new(program)
+            .args(["-fc", &script])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let markers: Vec<_> = stdout
+            .split("\x1b]133;H;")
+            .skip(1)
+            .filter_map(|part| part.split_once('\x07').map(|(marker, _)| marker))
+            .collect();
+        assert_eq!(markers.len(), 8, "{markers:?}");
+        assert_eq!(&markers[..3], ["disabled"; 3]);
+        assert!(markers[3].starts_with("zsh;file://localhost"));
+        assert!(markers[3].ends_with("/ordinary"));
+        assert_eq!(&markers[4..7], ["disabled"; 3]);
+        assert!(markers[7].starts_with("atuin;file://localhost"));
+        assert!(markers[7].ends_with("/atuin"));
     }
 
     #[test]

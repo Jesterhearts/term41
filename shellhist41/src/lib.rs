@@ -793,23 +793,23 @@ fn parse_bash_history(
     out
 }
 
+fn complete_history_lines(raw: &str) -> impl Iterator<Item = &str> {
+    // A file read during an append can end before the writer's newline.
+    raw.split_inclusive('\n')
+        .map_while(|line| line.strip_suffix('\n'))
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+}
+
 fn parse_zsh_history(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut command = String::new();
-    for physical_line in raw.split_inclusive('\n') {
-        let line = physical_line
-            .strip_suffix('\n')
-            .map_or(physical_line, |line| {
-                line.strip_suffix('\r').unwrap_or(line)
-            });
+    for line in complete_history_lines(raw) {
         let line = if command.is_empty() {
             zsh_command_start(line)
         } else {
             line
         };
-        if physical_line.ends_with('\n')
-            && let Some(part) = line.strip_suffix('\\')
-        {
+        if let Some(part) = line.strip_suffix('\\') {
             command.push_str(part);
             command.push('\n');
         } else {
@@ -839,7 +839,7 @@ fn zsh_command_start(line: &str) -> &str {
 fn parse_powershell_history(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut command = String::new();
-    for line in raw.lines() {
+    for line in complete_history_lines(raw) {
         // PSReadLine adds exactly one marker before each embedded newline,
         // even if the command already ends that line with a backtick.
         if let Some(part) = line.strip_suffix('`') {
@@ -1346,6 +1346,28 @@ mod tests {
     }
 
     #[test]
+    fn zsh_imports_appended_records_only_after_the_final_newline() {
+        let first = "prior\n";
+        for (record, command) in [
+            ("echo next\n", "echo next"),
+            (
+                ": 1710000000:0;print one \\\\\n two\\\n\n",
+                "print one \\\n two\n",
+            ),
+            (": 1710000000:0;echo final \\ \n", "echo final \\"),
+        ] {
+            for end in 0..record.len() {
+                let raw = format!("{first}{}", &record[..end]);
+                assert_eq!(parse_zsh_history(&raw), ["prior"], "{raw:?}");
+            }
+            assert_eq!(
+                parse_zsh_history(&format!("{first}{record}")),
+                ["prior", command]
+            );
+        }
+    }
+
+    #[test]
     fn parses_powershell_psreadline_history() {
         assert_eq!(
             parse_powershell_history("Get-ChildItem\r\ncargo test  \r\n\n"),
@@ -1357,6 +1379,29 @@ mod tests {
                 parse_powershell_history(&raw),
                 ["Get-Date\nGet-Location", "echo next` "]
             );
+        }
+    }
+
+    #[test]
+    fn powershell_imports_appended_records_only_after_the_final_newline() {
+        for newline in ["\n", "\r\n"] {
+            // WriteLine uses the platform newline, but embedded newlines are
+            // LF.
+            let first = format!("prior{newline}");
+            for (body, command) in [
+                ("Get-Date", "Get-Date"),
+                ("Get-Date``\nGet-Location", "Get-Date`\nGet-Location"),
+            ] {
+                let record = format!("{body}{newline}");
+                for end in 0..record.len() {
+                    let raw = format!("{first}{}", &record[..end]);
+                    assert_eq!(parse_powershell_history(&raw), ["prior"], "{raw:?}");
+                }
+                assert_eq!(
+                    parse_powershell_history(&format!("{first}{record}")),
+                    ["prior", command]
+                );
+            }
         }
     }
 
