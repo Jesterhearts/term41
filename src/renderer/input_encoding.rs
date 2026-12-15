@@ -188,9 +188,7 @@ fn kitty_encode_event(
                     .or_else(|| text.to_lowercase().chars().next())?
                     as u32;
                 let shifted = report_alternates
-                    .then(|| {
-                        shifted_key_code(input.key_without_modifiers, input.key, input.modifiers)
-                    })
+                    .then(|| shifted_key_code(input.key, input.modifiers))
                     .flatten()
                     .filter(|code| *code != primary);
                 let base = report_alternates
@@ -526,11 +524,10 @@ fn key_character(key: &Key) -> Option<char> {
 }
 
 fn shifted_key_code(
-    _key_without_modifiers: &Key,
     key: &Key,
     modifiers: ModifiersState,
 ) -> Option<u32> {
-    if !modifiers.shift_key() || modifiers.alt_key() {
+    if !modifiers.shift_key() {
         return None;
     }
     key_character(key).map(|ch| ch as u32)
@@ -1499,6 +1496,20 @@ mod kitty_encode_tests {
         )
         .expect("base-layout alternate encoded");
         assert_eq!(bytes, b"\x1b[1089::99;5u");
+    }
+
+    #[test]
+    fn alt_shift_reports_the_shifted_layout_character() {
+        let bytes = encode(
+            &char_key("?"),
+            &char_key("ß"),
+            PhysicalKey::Code(KeyCode::Minus),
+            ModifiersState::ALT | ModifiersState::SHIFT,
+            KittyFlags::DISAMBIGUATE_ESCAPE_CODES | KittyFlags::REPORT_ALTERNATE_KEYS,
+            KittyKeyEventType::Press,
+        )
+        .expect("Alt+Shift encoded");
+        assert_eq!(bytes, b"\x1b[223:63:45;4u");
     }
 
     #[test]

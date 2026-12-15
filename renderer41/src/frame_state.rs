@@ -152,6 +152,7 @@ pub fn suspended_terminal_snapshot(
         && let Some(old_row) = snap.rows.iter_mut().find(|row| row.screen_row == status)
     {
         old_row.clone_from(new_row);
+        snap.status_display = incoming.status_display;
     }
     snap
 }
@@ -339,6 +340,35 @@ mod tests {
         assert!(first.input_caret.is_none());
         assert!(first.command_editor_hidden);
         assert!(first.reset_cached_rows);
+    }
+
+    #[test]
+    fn suspended_status_display_kind_follows_the_status_row() {
+        use terminal41::StatusDisplayKind;
+
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[1$~");
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let presented = output.read().clone();
+        term.process(b"\x1b[2$~\x1b[1$}host text\x1b[0$}");
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let incoming = output.read().clone();
+
+        let refreshed = suspended_terminal_snapshot(&presented, &incoming);
+        assert_eq!(refreshed.status_display, StatusDisplayKind::HostWritable);
+        assert_eq!(
+            refreshed.rows.last().unwrap().cells.concat().trim_end(),
+            "host text"
+        );
+
+        term.inner.resize(100, 24);
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let resized = suspended_terminal_snapshot(&presented, output.read());
+        assert_eq!(resized.status_display, StatusDisplayKind::Indicator);
+        assert!(Arc::ptr_eq(
+            resized.rows.last().unwrap(),
+            presented.rows.last().unwrap()
+        ));
     }
 
     #[test]

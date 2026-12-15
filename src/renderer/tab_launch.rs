@@ -242,15 +242,16 @@ impl RenderHost {
         grid::apply_tab_settings(&session.tab, &latest);
         update_terminal_cell_dimensions(&session.tab, &self.font_system);
         self.tabs.push(session.tab);
-        let foreground = {
+        let first_tab = self.tabs.len() == 1;
+        let requested_focus = {
             let state = self.input_state.lock();
-            let foreground = state.tab_focus_generation == focus_request;
-            if foreground {
+            let requested_focus = state.tab_focus_generation == focus_request;
+            if first_tab || requested_focus {
                 self.active_tab_id = id;
             }
-            foreground
+            requested_focus
         };
-        if foreground {
+        if first_tab || requested_focus {
             self.recalculate_grid_size();
         } else {
             self.sync_input_state();
@@ -264,6 +265,11 @@ impl RenderHost {
             endpoint: Box::new(session.endpoint),
             start_terminal: session.start_terminal,
         });
+        // The older launch can replace the departed tab while a newer
+        // focus request is unresolved. Publish the fallback after its endpoint.
+        if first_tab && !requested_focus {
+            self.sync_active_input_tab();
+        }
     }
 }
 
@@ -495,6 +501,60 @@ mod tests {
             assert!(renderer.should_exit);
             drop(renderer);
             assert!(canceled.load(Ordering::Acquire));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detaching_the_last_tab_waits_for_the_replacement_launch() {
+        use crate::app::AppEvent;
+        use crate::renderer::test_support::connect_renderer;
+        use crate::renderer::test_support::test_tab_pty;
+        use crate::window_host::TabTransfer;
+        use crate::window_host::headless_host;
+
+        for (succeeds, focus_request) in [(true, 0), (true, 1), (false, 0)] {
+            let (mut window, messages) = headless_host();
+            let [original, replacement] = [TabId(1), TabId(2)];
+            let mut renderer = connect_renderer(&mut window, original);
+            let (tab, _endpoint, _reader) = test_tab_pty(original, "exec cat");
+            renderer.accept_startup_tabs(vec![tab]);
+            let (finish, result) = mpsc::channel();
+            renderer.tab_launches.pending = Some(PendingTabLaunch {
+                focus_request,
+                deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
+                canceled: Default::default(),
+                result,
+            });
+
+            for transfer in [TabTransfer::Detach(original), TabTransfer::FinishDetach] {
+                window.render.transfer_tx.send(transfer).unwrap();
+            }
+            assert!(renderer.session_tick());
+            assert!(renderer.tabs.is_empty());
+            assert_eq!(renderer.pending_departures, 0);
+
+            let result = if succeeds {
+                let (tab, endpoint, _) = test_tab_pty(replacement, "exec cat");
+                Ok(session::Session {
+                    tab,
+                    endpoint,
+                    start_terminal: Box::new(|| Ok(())),
+                })
+            } else {
+                Err(std::io::Error::other("test launch failure"))
+            };
+            finish.send((Instant::now(), result)).unwrap();
+            assert_eq!(renderer.session_tick(), succeeds);
+            if succeeds {
+                assert_eq!(renderer.active_tab_id, replacement);
+            }
+            assert!(messages.try_iter().any(|message| match message {
+                AppEvent::Window(_, WindowMessage::OpenInputTab { tab_id, .. }) =>
+                    succeeds && tab_id == replacement,
+                AppEvent::Window(_, WindowMessage::NewInputTabFailed { .. }) => !succeeds,
+                _ => false,
+            }));
         }
     }
 

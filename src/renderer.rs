@@ -410,6 +410,60 @@ pub(crate) fn prepare_terminal_frame(
     })
 }
 
+#[cfg(all(test, unix))]
+#[test]
+fn synchronized_status_refresh_preserves_host_text_and_does_not_repeat_script_text() {
+    use terminal41::StatusDisplayKind;
+    use terminal41::TerminalProcessor;
+
+    let (tab, _endpoint, _reader) = test_support::test_tab_pty(TabId(1), "exec cat");
+    let mut processor = TerminalProcessor::new();
+    let mut publish = |bytes: &[u8], cols| {
+        let mut terminal = tab.terminal.lock();
+        terminal.resize(cols, 24);
+        processor.process_bytes(&mut terminal, bytes);
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
+        output.read().clone()
+    };
+    let script = StatusText::Append("SCRIPT".to_owned());
+    let prepare = |incoming: &Arc<terminal41::TermSnapshot>| {
+        prepare_terminal_frame(
+            incoming,
+            &tab.route,
+            &tab.terminal,
+            |_| 16.0,
+            Some((&script, 1)),
+        )
+        .unwrap()
+    };
+    let status_text = |frame: &PreparedTerminalFrame| {
+        let snapshot = &frame.scene.snapshot;
+        snapshot
+            .rows
+            .iter()
+            .find(|row| Some(row.screen_row) == snapshot.status_line_row)
+            .unwrap()
+            .cells
+            .concat()
+    };
+
+    let frozen = prepare(&publish(b"\x1b[1$~\x1b[?2026h", 80));
+    let original_status = status_text(&frozen);
+    assert_eq!(original_status.matches("SCRIPT").count(), 1);
+    frozen.commit_if_presented(&tab.route, true);
+
+    let resized = prepare(&publish(b"", 100));
+    assert!(resized.source == TerminalFrameSource::PreviousPresentation);
+    assert_eq!(status_text(&resized), original_status);
+
+    let host_writable = prepare(&publish(b"\x1b[2$~\x1b[1$}host status\x1b[0$}", 80));
+    assert_eq!(
+        host_writable.scene.snapshot.status_display,
+        StatusDisplayKind::HostWritable
+    );
+    assert_eq!(status_text(&host_writable).trim_end(), "host status");
+}
+
 // ---------------------------------------------------------------------------
 // PTY processing runs on a separate thread. Each byte chunk is parsed and
 // applied under the terminal lock; effects are delivered after releasing it.
@@ -760,8 +814,13 @@ impl RenderHost {
     }
 
     fn session_tick(&mut self) -> bool {
+        let launch_pending = self.tab_launches.has_pending();
         self.drain_render_events();
         self.drain_transfers();
+        // A finished detach can leave the window empty while a launch runs.
+        if self.startup_complete && launch_pending {
+            self.exit_if_no_tabs_or_launches();
+        }
         self.drain_child_exit_notifications();
         if self.should_exit {
             return false;
@@ -912,7 +971,7 @@ impl RenderHost {
                 }
                 TabTransfer::FinishDetach => {
                     self.pending_departures -= 1;
-                    self.should_exit = self.tabs.is_empty() && self.pending_departures == 0;
+                    self.exit_if_no_tabs_or_launches();
                 }
                 TabTransfer::Close(id) => {
                     if let Some(idx) = self.tabs.iter().position(|tab| tab.id == id) {
@@ -920,6 +979,13 @@ impl RenderHost {
                     }
                 }
             }
+        }
+    }
+
+    fn exit_if_no_tabs_or_launches(&mut self) {
+        if self.tabs.is_empty() && self.pending_departures == 0 && !self.tab_launches.has_pending()
+        {
+            self.should_exit = true;
         }
     }
 

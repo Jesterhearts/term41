@@ -33,7 +33,8 @@ pub(crate) fn apply_script_status_line(
         .find(|row| row.screen_row == screen_row);
     match (existing, status_text) {
         (Some(row), StatusText::Append(text)) => {
-            if !row.sized_text.is_empty() {
+            // Resizing during synchronized output can retain a decorated row.
+            if row.generation & SCRIPT_STATUS_GENERATION_BIT != 0 || !row.sized_text.is_empty() {
                 return;
             }
             let gap = largest_status_gap(&row.cells);
