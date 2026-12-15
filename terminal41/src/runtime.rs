@@ -24,8 +24,8 @@ use crate::processing::drain_host_reports;
 use crate::publish_terminal_snapshot;
 use crate::thread::OutputPrefixRequest;
 
-struct OutputPrefix {
-    request: OutputPrefixRequest,
+pub(crate) struct OutputPrefix {
+    pub(crate) request: OutputPrefixRequest,
     remaining: usize,
 }
 
@@ -61,6 +61,7 @@ pub(crate) fn run_terminal_thread(
     tee_read: Box<dyn Fn(&[u8]) + Send + Sync>,
     deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
     output_prefix: &Mutex<VecDeque<OutputPrefixRequest>>,
+    prefix: &mut Option<OutputPrefix>,
     output_drained: &mut Option<Box<dyn FnOnce(TerminalOutputEnd) + Send>>,
     batch_now: impl Fn() -> Instant,
 ) {
@@ -70,7 +71,6 @@ pub(crate) fn run_terminal_thread(
     let mut buf = [0u8; MAX_READ_CHUNK];
     let mut read = 0;
     let mut offset = 0;
-    let mut prefix = None;
 
     while !stop.load(Ordering::Acquire) {
         pty_reader.clear_pending();
@@ -86,7 +86,7 @@ pub(crate) fn run_terminal_thread(
             if prefix.is_none()
                 && let Some(request) = output_prefix.lock().pop_front()
             {
-                prefix = Some(OutputPrefix {
+                *prefix = Some(OutputPrefix {
                     request,
                     remaining: pty_reader.buffered_output_len(),
                 });
@@ -95,7 +95,7 @@ pub(crate) fn run_terminal_thread(
                 .as_ref()
                 .filter(|prefix| prefix.remaining == 0)
                 .and_then(|_| pty_reader.output_end());
-            if finish_output_prefix(&mut prefix, end) {
+            if finish_output_prefix(prefix, end) {
                 // Give the next request a chance to set its own read limit.
                 continue;
             }
@@ -122,7 +122,7 @@ pub(crate) fn run_terminal_thread(
                     continue;
                 }
                 if read == 0 {
-                    if finish_output_prefix(&mut prefix, end) {
+                    if finish_output_prefix(prefix, end) {
                         continue;
                     }
                     drained = end;
@@ -130,14 +130,14 @@ pub(crate) fn run_terminal_thread(
                 }
                 trace!("Read {read} bytes from PTY");
                 tee_read(&buf[..read]);
-                if let Some(prefix) = &mut prefix {
+                if let Some(prefix) = prefix.as_mut() {
                     prefix.remaining -= read;
                 }
                 let end = prefix
                     .as_ref()
                     .filter(|prefix| prefix.remaining == 0)
                     .and(end);
-                finish_output_prefix(&mut prefix, end);
+                finish_output_prefix(prefix, end);
             }
 
             let (consumed, effects) = {
@@ -386,6 +386,7 @@ mod tests {
             Box::new(|_| {}),
             &Mutex::default(),
             &mut None,
+            &mut None,
             batch_now,
         );
         assert!(stop.load(Ordering::Acquire));
@@ -399,11 +400,23 @@ mod tests {
         use std::time::Duration;
 
         let worker = crate::TerminalThread::new();
-        let (pty, mut writer, reader) = spawn_shell(
+        let (pty, mut writer, mut reader) = spawn_shell(
             TEST_GEOMETRY,
             "printf output; exec cat",
             worker.thread_handle.clone(),
         );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reader.buffered_output_len() == 0 {
+            assert!(Instant::now() < deadline, "PTY did not buffer the prefix");
+            std::thread::park_timeout(Duration::from_millis(1));
+        }
+        let (prefix_done, prefixes) = mpsc::channel();
+        for request in 1..=2 {
+            let prefix_done = prefix_done.clone();
+            worker.drain_output_prefix(Duration::from_secs(5), move |result| {
+                prefix_done.send((request, result)).unwrap();
+            });
+        }
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
         let (done, end) = mpsc::channel();
@@ -430,11 +443,66 @@ mod tests {
             crate::TerminalOutputEnd::WorkerFailed
         );
         assert!(worker.has_failed());
+        for request in 1..=2 {
+            assert_eq!(
+                prefixes.recv_timeout(Duration::from_secs(5)).unwrap(),
+                (request, Err(pty_pipe41::PtyOutputEnd::ReadFailed))
+            );
+        }
+        worker.drain_output_prefix(Duration::from_secs(5), move |result| {
+            prefix_done.send((3, result)).unwrap();
+        });
+        assert_eq!(
+            prefixes.try_recv().unwrap(),
+            (3, Err(pty_pipe41::PtyOutputEnd::ReadFailed))
+        );
         assert_eq!(
             writer.write(b"hidden input").unwrap_err().kind(),
             std::io::ErrorKind::BrokenPipe
         );
         drop(pty);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_closure_reports_queued_prefix_as_incomplete() {
+        use std::sync::Arc;
+        use std::sync::mpsc;
+
+        let worker = crate::TerminalThread::new();
+        let (_pty, _writer, reader) =
+            spawn_shell(TEST_GEOMETRY, "exec cat", worker.thread_handle.clone());
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+        let (ready, first_snapshot) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let paused = Mutex::new(paused);
+        let (prefix_done, prefix) = mpsc::channel();
+        worker
+            .spawn_with_shutdown(
+                "terminal-closure-test".into(),
+                Arc::new(Mutex::new(terminal)),
+                reader,
+                publisher,
+                Box::new(move || {
+                    ready.send(()).unwrap();
+                    paused.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+                }),
+                Box::new(|_| {}),
+                Box::new(|_| {}),
+                Box::new(|_| {}),
+            )
+            .unwrap();
+        first_snapshot.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.drain_output_prefix(Duration::from_secs(5), move |result| {
+            prefix_done.send(result).unwrap();
+        });
+        drop(worker);
+        resume.send(()).unwrap();
+        assert_eq!(
+            prefix.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Err(pty_pipe41::PtyOutputEnd::DrainTimeout)
+        );
     }
 
     #[cfg(unix)]

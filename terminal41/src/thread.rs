@@ -36,6 +36,21 @@ pub(crate) struct OutputPrefixRequest {
     pub(crate) finish: Box<dyn FnOnce(Result<(), PtyOutputEnd>) + Send>,
 }
 
+fn cancel_output_prefixes(
+    queue: &Mutex<VecDeque<OutputPrefixRequest>>,
+    active: Option<runtime::OutputPrefix>,
+    end: PtyOutputEnd,
+) {
+    let pending = std::mem::take(&mut *queue.lock());
+    for request in active
+        .into_iter()
+        .map(|active| active.request)
+        .chain(pending)
+    {
+        let _ = catch_unwind(AssertUnwindSafe(|| (request.finish)(Err(end))));
+    }
+}
+
 /// How the terminal worker stopped delivering PTY output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalOutputEnd {
@@ -74,16 +89,33 @@ impl TerminalThread {
 
     /// Deliver the PTY prefix buffered when the worker handles this request,
     /// then invoke the callback before delivering any later bytes.
-    /// Requests are handled in submission order.
+    /// The worker handles queued requests in submission order. An unfinished
+    /// request reports `DrainTimeout` on closure or `ReadFailed` on worker
+    /// failure. If the worker has already failed or closed, the callback runs
+    /// immediately.
     pub fn drain_output_prefix(
         &self,
         timeout: Duration,
         finish: impl FnOnce(Result<(), PtyOutputEnd>) + Send + 'static,
     ) {
-        self.output_prefix.lock().push_back(OutputPrefixRequest {
+        let mut queue = self.output_prefix.lock();
+        let end = if self.has_failed() {
+            Some(PtyOutputEnd::ReadFailed)
+        } else if self.stop.load(Ordering::Acquire) {
+            Some(PtyOutputEnd::DrainTimeout)
+        } else {
+            None
+        };
+        if let Some(end) = end {
+            drop(queue);
+            finish(Err(end));
+            return;
+        }
+        queue.push_back(OutputPrefixRequest {
             deadline: Instant::now() + timeout,
             finish: Box::new(finish),
         });
+        drop(queue);
         if let Some(thread) = self.thread_handle.get() {
             thread.unpark();
         }
@@ -200,6 +232,8 @@ impl TerminalThread {
                     .set(thread::current())
                     .expect("set terminal thread handle");
                 let mut output_drained = Some(output_drained);
+                // Keep the active request available if the output consumer panics.
+                let mut prefix = None;
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     runtime::run_terminal_thread(
                         terminal,
@@ -210,6 +244,7 @@ impl TerminalThread {
                         tee_read,
                         deliver_effects,
                         &output_prefix,
+                        &mut prefix,
                         &mut output_drained,
                         Instant::now,
                     );
@@ -220,11 +255,15 @@ impl TerminalThread {
                     if let Some(notify) = output_drained.take() {
                         let _ = catch_unwind(AssertUnwindSafe(|| notify(TerminalOutputEnd::WorkerFailed)));
                     }
+                    cancel_output_prefixes(&output_prefix, prefix, PtyOutputEnd::ReadFailed);
                     let _ = catch_unwind(AssertUnwindSafe(snapshot_ready));
+                } else {
+                    cancel_output_prefixes(&output_prefix, prefix, PtyOutputEnd::DrainTimeout);
                 }
             });
         if let Err(err) = result {
             self.failed.store(true, Ordering::Release);
+            cancel_output_prefixes(&self.output_prefix, None, PtyOutputEnd::ReadFailed);
             self.starting.store(false, Ordering::Release);
             return Err(err);
         }
@@ -235,7 +274,9 @@ impl TerminalThread {
 impl Drop for TerminalThread {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        if let Some(t) = self.thread_handle.get() {
+        if !self.starting.load(Ordering::Acquire) {
+            cancel_output_prefixes(&self.output_prefix, None, PtyOutputEnd::DrainTimeout);
+        } else if let Some(t) = self.thread_handle.get() {
             t.unpark();
         }
     }
