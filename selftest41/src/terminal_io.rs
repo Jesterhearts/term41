@@ -105,14 +105,14 @@ fn next_console_event(
     mut next_event: impl FnMut(Duration) -> io::Result<Option<Event>>,
 ) -> io::Result<Option<Event>> {
     loop {
-        let until = reply_tail.console_wait_until(deadline)?;
+        let until = reply_tail.console_wait_until(deadline, pending)?;
         if let Some(event) = pending.pop_front() {
             return Ok(Some(event));
         }
         let event = next_event(until.saturating_duration_since(Instant::now()))?;
-        reply_tail.console_wait_until(deadline)?;
+        reply_tail.console_wait_until(deadline, pending)?;
         let Some(event) = event else {
-            return Ok(None);
+            return Ok(pending.pop_front());
         };
         if !discard_reply_event(reply_tail, &event)? {
             reply_tail.retain_console_event(event, pending);
@@ -530,12 +530,24 @@ impl ReplyTail {
 
     #[cfg(any(not(unix), test))]
     fn console_wait_until(
-        &self,
+        &mut self,
         deadline: Instant,
+        pending: &mut VecDeque<Event>,
     ) -> io::Result<Instant> {
         let header_deadline = self
             .clipboard_expected_until
             .filter(|_| !self.console_clipboard_prefix.is_empty());
+        if let Some(until) = header_deadline
+            && matches!(self.console_clipboard_prefix.as_slice(), [Event::Key(key)] if key.code == KeyCode::Esc)
+        {
+            if Instant::now() < until {
+                return self.wait_until(deadline.min(until));
+            }
+            // A lone Escape is still a key if the late reply never arrives.
+            pending.extend(self.console_clipboard_prefix.drain(..));
+            self.clipboard_expected_until = None;
+            return self.wait_until(deadline);
+        }
         self.wait_until_with_clipboard_header(deadline, header_deadline)
     }
 
@@ -1335,6 +1347,27 @@ fn console_clipboard_recovery_replays_a_nonmatching_prefix() {
 }
 
 #[test]
+fn console_clipboard_recovery_replays_lone_escape_at_expiry() {
+    let mut tail = ReplyTail::default();
+    tail.cancel_clipboard(None);
+    let mut pending = VecDeque::new();
+    let escape = Event::Key(KeyCode::Esc.into());
+    let mut input = Some(escape.clone());
+    let deadline = Instant::now() + Duration::from_secs(1);
+    assert_eq!(
+        next_console_event(&mut tail, &mut pending, deadline, |_| Ok(input.take())).unwrap(),
+        None
+    );
+
+    tail.clipboard_expected_until = Some(Instant::now());
+    assert_eq!(
+        next_console_event(&mut tail, &mut pending, deadline, |_| unreachable!()).unwrap(),
+        Some(escape)
+    );
+    assert!(tail.clipboard_expected_until.is_none());
+}
+
+#[test]
 fn console_clipboard_tail_expires_even_when_no_further_events_arrive() {
     let window = Duration::from_millis(50);
     let mut tail = ReplyTail {
@@ -1503,16 +1536,18 @@ struct DemoInput {
     parser: vtepp::Parser,
     utf8: Utf8Boundary,
     paste_end: Option<PasteEnd>,
-    osc_prefix: DemoOscPrefix,
+    prefix: DemoPrefix,
 }
 
 #[cfg(unix)]
-#[derive(Default)]
-enum DemoOscPrefix {
+#[derive(Clone, Copy, Default)]
+enum DemoPrefix {
     #[default]
     None,
     Escape,
-    Command,
+    OscCommand,
+    DcsHeader,
+    Ss3,
 }
 
 #[cfg(unix)]
@@ -1521,6 +1556,11 @@ impl DemoInput {
         &mut self,
         bytes: &[u8],
     ) -> Option<usize> {
+        if bytes.is_empty() && self.paste_end.is_none() {
+            // An idle capture gives up on incomplete escape sequences, but
+            // a bracketed paste can still contain quit keys after a pause.
+            *self = Self::default();
+        }
         for (index, &byte) in bytes.iter().enumerate() {
             if let Some(end) = &mut self.paste_end {
                 if end.push(byte).is_some() {
@@ -1532,19 +1572,30 @@ impl DemoInput {
             if byte == 0x9b && !continuation {
                 self.parser.finish_input();
             }
-            // ESC ] can be Alt+]. Only an OSC command number and separator
-            // allow following input to be consumed as OSC payload.
-            if matches!(self.osc_prefix, DemoOscPrefix::Command)
-                && !matches!(byte, b'0'..=b'9' | b';')
-            {
+            // Alt+] and Alt+Shift+P can look like reply introducers.
+            // Require the start of a reply header before shielding its text.
+            let incomplete_header = match self.prefix {
+                DemoPrefix::OscCommand => !matches!(byte, b'0'..=b'9' | b';'),
+                DemoPrefix::DcsHeader => !matches!(byte, b' '..=b'?'),
+                _ => false,
+            };
+            if incomplete_header {
                 self.parser.parse(b"\x18").for_each(drop);
             }
-            self.osc_prefix = match (&self.osc_prefix, byte) {
-                (_, 0x1b) => DemoOscPrefix::Escape,
-                (DemoOscPrefix::Escape, b']') | (DemoOscPrefix::Command, b'0'..=b'9') => {
-                    DemoOscPrefix::Command
+            // SS3 function and keypad keys use a final byte that can be Q
+            // or q. The output parser treats it as ordinary text.
+            let ss3_final = matches!(self.prefix, DemoPrefix::Ss3) && (b'@'..=b'~').contains(&byte);
+            self.prefix = match (self.prefix, byte) {
+                (_, 0x1b) => DemoPrefix::Escape,
+                (DemoPrefix::Escape, b']') | (DemoPrefix::OscCommand, b'0'..=b'9') => {
+                    DemoPrefix::OscCommand
                 }
-                _ => DemoOscPrefix::None,
+                (DemoPrefix::Escape, b'P') => DemoPrefix::DcsHeader,
+                (DemoPrefix::Escape, b'O') | (DemoPrefix::Ss3, b'0'..=b'9' | b';') => {
+                    DemoPrefix::Ss3
+                }
+                (_, 0x8f) if !continuation => DemoPrefix::Ss3,
+                _ => DemoPrefix::None,
             };
             // Stop on the byte that completes the quit key, even when the
             // terminal packed the next menu event into the same read.
@@ -1557,7 +1608,7 @@ impl DemoInput {
                     } if intermediates.as_slice().is_empty() && params.iter().eq([&[200][..]]) => {
                         self.paste_end = Some(PasteEnd::default());
                     }
-                    vtepp::Action::PrintAscii(b"q" | b"Q") => return Some(index + 1),
+                    vtepp::Action::PrintAscii(b"q" | b"Q") if !ss3_final => return Some(index + 1),
                     _ => {}
                 }
             }
@@ -1597,6 +1648,46 @@ fn raw_demo_ignores_quit_inside_an_osc_reply() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn raw_demo_distinguishes_alt_shift_p_from_a_dcs_reply() {
+    let mut input = DemoInput::default();
+    assert_eq!(input.quit_key_end(b"\x1b"), None);
+    assert_eq!(input.quit_key_end(b"P"), None);
+    assert_eq!(input.quit_key_end(b"q\x1b[B"), Some(1));
+
+    assert_eq!(input.quit_key_end(b"\x1bP"), None);
+    assert_eq!(input.quit_key_end(b"1$rq"), None);
+    assert_eq!(input.quit_key_end(b"\x1b\\Q"), Some(3));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn raw_demo_ignores_ss3_keys_with_a_quit_letter_as_the_final_byte() {
+    for prefix in [b"\x1bO".as_slice(), b"\x8f"] {
+        for final_bytes in [b"Q".as_slice(), b"q", b"1;2Q"] {
+            let mut input = DemoInput::default();
+            for &byte in prefix {
+                assert_eq!(input.quit_key_end(&[byte]), None);
+            }
+            assert_eq!(input.quit_key_end(final_bytes), None);
+            assert_eq!(input.quit_key_end(b"q\x1b[B"), Some(1));
+        }
+    }
+    assert_eq!(DemoInput::default().quit_key_end(b"\xc3\x8fq"), Some(3));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn raw_demo_recovers_from_unfinished_sequences_after_idle() {
+    for prefix in [b"\x1bP1$r".as_slice(), b"\x1b]52;c;", b"\x1b_G", b"\x1bO"] {
+        let mut input = DemoInput::default();
+        assert_eq!(input.quit_key_end(prefix), None);
+        assert_eq!(input.quit_key_end(b""), None);
+        assert_eq!(input.quit_key_end(b"q"), Some(1));
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn raw_demo_ignores_quit_inside_paste_with_either_csi_form() {
     for start in [b"\x1b[200~".as_slice(), b"\x9b200~", b"\xe0\x9b200~"] {
         for end in [b"\x1b[201~".as_slice(), b"\x9b201~", b"\xf4\x9b201~"] {
@@ -1605,6 +1696,7 @@ fn raw_demo_ignores_quit_inside_paste_with_either_csi_form() {
                 assert_eq!(input.quit_key_end(&[byte]), None);
             }
             assert_eq!(input.quit_key_end(b"\xc3"), None);
+            assert_eq!(input.quit_key_end(b""), None);
             assert_eq!(input.quit_key_end(b"\x9b201~q\x1b]unfinished Q"), None);
             for &byte in end {
                 assert_eq!(input.quit_key_end(&[byte]), None);
