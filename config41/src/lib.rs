@@ -62,6 +62,22 @@ fn read_regular_text(
     read_regular_file(&open_regular_file(path)?, max_bytes)
 }
 
+/// Read a regular text file, returning `WouldBlock` if Linux detects an open
+/// writer. Where read leases are unavailable, use the normal bounded read.
+pub fn read_completed_text(
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<String> {
+    let file = open_regular_file(path)?;
+    #[cfg(target_os = "linux")]
+    if let Err(error) = runtime::publication::read_lease::acquire(&file)
+        && error.kind() == io::ErrorKind::WouldBlock
+    {
+        return Err(error);
+    }
+    read_regular_file(&file, max_bytes)
+}
+
 fn open_regular_file(path: &Path) -> io::Result<fs::File> {
     let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "expected a regular file");
     if !fs::metadata(path)?.is_file() {

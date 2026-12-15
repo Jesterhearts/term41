@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::collections::HashSet;
 #[cfg(test)]
 use std::fs;
 use std::path::Path;
@@ -150,7 +152,7 @@ impl CompletionCatalogs {
     ) {
         for path in &editor.completion_files {
             if reload(path) || !self.0.contains_key(path) {
-                self.apply(path.clone(), read_catalog(path));
+                self.apply(path.clone(), read_catalog(path).ok().flatten());
             }
         }
         self.update_editor(editor);
@@ -170,29 +172,33 @@ impl CompletionCatalogs {
         &mut self,
         editor: &mut CommandEditorConfig,
     ) {
-        let mut completions = Vec::new();
-        let paths = &editor.completion_files;
-        self.0.retain(|path, _| paths.contains(path));
-        for path in paths {
-            if let Some(previous) = self.0.get(path) {
-                for completion in previous {
-                    push_command_completion(&mut completions, completion.clone());
-                }
-            }
-        }
-        editor.command_completions = completions;
+        editor.command_completions = self.merge(&editor.completion_files);
+    }
+
+    pub(crate) fn merge(
+        &mut self,
+        paths: &[PathBuf],
+    ) -> Vec<CommandCompletionConfig> {
+        let configured: HashSet<_> = paths.iter().collect();
+        self.0.retain(|path, _| configured.contains(path));
+        merge_command_completions(paths.iter().filter_map(|path| self.0.get(path)).flatten())
     }
 }
 
-pub(crate) fn read_catalog(path: &Path) -> Option<Vec<CommandCompletionConfig>> {
+pub(crate) fn read_catalog(path: &Path) -> std::io::Result<Option<Vec<CommandCompletionConfig>>> {
     match load_command_completion_file(path) {
-        Ok(loaded) => Some(loaded.into_command_completions()),
+        Ok(loaded) => Ok(Some(loaded.into_command_completions())),
+        Err(CommandCompletionLoadError::Io(error))
+            if error.kind() == std::io::ErrorKind::WouldBlock =>
+        {
+            Err(error)
+        }
         Err(error) => {
             warn!(
                 "failed to load command completion file {}: {error}",
                 path.display()
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -201,7 +207,7 @@ fn load_command_completion_file(
     path: &Path
 ) -> Result<CommandCompletionFile, CommandCompletionLoadError> {
     const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
-    let contents = crate::read_regular_text(path, MAX_CATALOG_BYTES)
+    let contents = crate::read_completed_text(path, MAX_CATALOG_BYTES)
         .map_err(CommandCompletionLoadError::Io)?;
     serde_json::from_str(&contents).map_err(CommandCompletionLoadError::Json)
 }
@@ -333,90 +339,86 @@ impl JsonSubcommandValue {
 fn normalize_command_completions(
     commands: impl IntoIterator<Item = JsonCommandCompletion>
 ) -> Vec<CommandCompletionConfig> {
-    let mut out = Vec::new();
-    for command in commands {
-        let command_name = command.command.trim();
-        if command_name.is_empty() {
-            continue;
-        }
-        push_command_completion(
-            &mut out,
-            CommandCompletionConfig {
-                command: command_name.to_owned(),
+    let normalized: Vec<_> = commands
+        .into_iter()
+        .filter_map(|command| {
+            let name = command.command.trim();
+            (!name.is_empty()).then(|| CommandCompletionConfig {
+                command: name.to_owned(),
                 subcommands: normalize_subcommands(command.subcommands),
-            },
-        );
-    }
-    out
+            })
+        })
+        .collect();
+    merge_command_completions(&normalized)
 }
 
 fn normalize_subcommands(
     subcommands: impl IntoIterator<Item = JsonSubcommandCompletion>
 ) -> Vec<SubcommandCompletionConfig> {
-    let mut out = Vec::new();
-    for subcommand in subcommands {
-        let name = subcommand.name.trim();
-        if name.is_empty() {
-            continue;
-        }
-        push_subcommand_completion(
-            &mut out,
-            SubcommandCompletionConfig {
+    subcommands
+        .into_iter()
+        .filter_map(|subcommand| {
+            let name = subcommand.name.trim();
+            (!name.is_empty()).then(|| SubcommandCompletionConfig {
                 name: name.to_owned(),
-                arguments: dedupe_strings(subcommand.arguments),
-            },
-        );
-    }
-    out
+                arguments: subcommand.arguments,
+            })
+        })
+        .collect()
 }
 
-fn push_command_completion(
-    out: &mut Vec<CommandCompletionConfig>,
-    completion: CommandCompletionConfig,
-) {
-    if let Some(existing) = out
-        .iter_mut()
-        .find(|existing| existing.command == completion.command)
-    {
-        for subcommand in completion.subcommands {
-            push_subcommand_completion(&mut existing.subcommands, subcommand);
+fn merge_command_completions<'a>(
+    commands: impl IntoIterator<Item = &'a CommandCompletionConfig>
+) -> Vec<CommandCompletionConfig> {
+    group_by_name(
+        commands
+            .into_iter()
+            .map(|entry| (entry.command.as_str(), entry.subcommands.as_slice())),
+    )
+    .into_iter()
+    .map(|(command, subcommands)| CommandCompletionConfig {
+        command: command.to_owned(),
+        subcommands: merge_subcommand_completions(subcommands.into_iter().flatten()),
+    })
+    .collect()
+}
+
+fn merge_subcommand_completions<'a>(
+    subcommands: impl IntoIterator<Item = &'a SubcommandCompletionConfig>
+) -> Vec<SubcommandCompletionConfig> {
+    group_by_name(
+        subcommands
+            .into_iter()
+            .map(|entry| (entry.name.as_str(), entry.arguments.as_slice())),
+    )
+    .into_iter()
+    .map(|(name, arguments)| {
+        let mut seen = HashSet::new();
+        let arguments = arguments
+            .into_iter()
+            .flatten()
+            .filter(|argument| !argument.is_empty() && seen.insert(argument.as_str()))
+            .cloned()
+            .collect();
+        SubcommandCompletionConfig {
+            name: name.to_owned(),
+            arguments,
         }
-    } else {
-        out.push(completion);
-    }
+    })
+    .collect()
 }
 
-fn push_subcommand_completion(
-    out: &mut Vec<SubcommandCompletionConfig>,
-    completion: SubcommandCompletionConfig,
-) {
-    if let Some(existing) = out
-        .iter_mut()
-        .find(|existing| existing.name == completion.name)
-    {
-        for argument in completion.arguments {
-            push_string(&mut existing.arguments, argument);
-        }
-    } else {
-        out.push(completion);
+fn group_by_name<'a, T>(entries: impl IntoIterator<Item = (&'a str, T)>) -> Vec<(&'a str, Vec<T>)> {
+    let mut positions = HashMap::new();
+    let mut groups: Vec<(_, Vec<_>)> = Vec::new();
+    for (name, value) in entries {
+        let index = *positions.entry(name).or_insert_with(|| {
+            groups.push((name, Vec::new()));
+            groups.len() - 1
+        });
+        groups[index].1.push(value);
     }
-}
-
-fn dedupe_strings(values: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut out = Vec::new();
-    for value in values {
-        push_string(&mut out, value);
-    }
-    out
-}
-
-fn push_string(
-    out: &mut Vec<String>,
-    value: String,
-) {
-    if !value.is_empty() && !out.iter().any(|existing| existing == &value) {
-        out.push(value);
-    }
+    groups
 }
 
 fn build_command_editor_binary_dirs(
@@ -631,5 +633,51 @@ mod tests {
                 ],
             }]
         );
+    }
+
+    #[test]
+    fn merging_catalogs_preserves_first_seen_order_at_every_level() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("z-first.json");
+        let second = root.path().join("a-second.json");
+        fs::write(
+            &first,
+            r#"[
+                {"command":"z","subcommands":[{"name":"y","arguments":["second","first"]},"x"]},
+                {"command":"a"}
+            ]"#,
+        )
+        .unwrap();
+        fs::write(
+            &second,
+            r#"[
+                {"command":"b"},
+                {"command":"z","subcommands":[{"name":"y","arguments":["first","","third"]},"a"]}
+            ]"#,
+        )
+        .unwrap();
+        let mut config = CommandEditorConfig {
+            completion_files: vec![first, second],
+            ..Default::default()
+        };
+        CompletionCatalogs::default().refresh(&mut config, |_| true);
+
+        let commands = &config.command_completions;
+        assert_eq!(
+            commands
+                .iter()
+                .map(|entry| entry.command.as_str())
+                .collect::<Vec<_>>(),
+            ["z", "a", "b"]
+        );
+        let subcommands = &commands[0].subcommands;
+        assert_eq!(
+            subcommands
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["y", "x", "a"]
+        );
+        assert_eq!(subcommands[0].arguments, ["second", "first", "third"]);
     }
 }

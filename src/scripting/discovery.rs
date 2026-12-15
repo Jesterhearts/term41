@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
-use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,6 +9,7 @@ use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::thread;
 use std::thread::Thread;
+use std::time::Duration;
 
 use config41::ScriptPermissions;
 
@@ -20,6 +20,7 @@ use super::ScriptFile;
 // filesystem call keeps its slot even after the scan that started it is gone.
 const MAX_LISTINGS: usize = 2;
 const MAX_READS: usize = 4;
+const BUSY_READ_RETRY: Duration = Duration::from_millis(250);
 
 #[derive(Default)]
 pub(super) struct Discovery {
@@ -27,12 +28,14 @@ pub(super) struct Discovery {
     next_id: u64,
     listings: Vec<Listing>,
     reads: Vec<SourceRead>,
+    retry_ready: Option<mpsc::Receiver<()>>,
 }
 
 struct Scan {
     id: u64,
     directory_to_list: Option<PathBuf>,
     unread: VecDeque<ScriptFile>,
+    busy: VecDeque<ScriptFile>,
     permissions: BTreeMap<String, ScriptPermissions>,
     render_thread: Arc<OnceLock<Thread>>,
 }
@@ -73,6 +76,7 @@ impl Discovery {
             id: self.next_id,
             directory_to_list: Some(directory),
             unread: VecDeque::new(),
+            busy: VecDeque::new(),
             permissions: permissions.clone(),
             render_thread,
         });
@@ -131,22 +135,31 @@ impl Discovery {
             });
         self.reads.retain(|read| match read.source.try_recv() {
             Ok(source) => {
-                if let Some(scan) = &self.current
+                if let Some(scan) = &mut self.current
                     && scan.id == read.scan_id
                 {
-                    update
-                        .sources
-                        .push(scan.source_result(read.file.clone(), source));
+                    if source
+                        .as_ref()
+                        .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+                    {
+                        scan.busy.push_back(read.file.clone());
+                    } else {
+                        update
+                            .sources
+                            .push(scan.source_result(read.file.clone(), source));
+                    }
                 }
                 false
             }
             Err(error) => error == mpsc::TryRecvError::Empty,
         });
+        self.retry_busy_reads();
         self.start_listing();
         self.start_reads(read_source, &mut update);
         if let Some(scan) = &self.current
             && scan.directory_to_list.is_none()
             && scan.unread.is_empty()
+            && scan.busy.is_empty()
             && !self
                 .listings
                 .iter()
@@ -156,6 +169,30 @@ impl Discovery {
             self.current = None;
         }
         update
+    }
+
+    fn retry_busy_reads(&mut self) {
+        let retry_ready = self
+            .retry_ready
+            .take_if(|timer| timer.try_recv() != Err(mpsc::TryRecvError::Empty))
+            .is_some();
+        let Some(scan) = &mut self.current else {
+            return;
+        };
+        if retry_ready {
+            scan.unread.append(&mut scan.busy);
+        } else if self.retry_ready.is_none() && !scan.busy.is_empty() {
+            // One wakeup for all busy paths, without using a source read slot.
+            match spawn_io("lua-source-retry", scan.render_thread.clone(), || {
+                thread::sleep(BUSY_READ_RETRY);
+            }) {
+                Ok(timer) => self.retry_ready = Some(timer),
+                Err(error) => {
+                    log::warn!("could not schedule Lua source retry: {error}");
+                    scan.busy.clear();
+                }
+            }
+        }
     }
 
     fn start_reads(
@@ -254,7 +291,9 @@ fn list_script_files(directory: &Path) -> io::Result<Vec<ScriptFile>> {
 
 pub(super) fn read_source(path: &Path) -> io::Result<Option<String>> {
     match fs::metadata(path) {
-        Ok(metadata) if metadata.is_file() => read_script(path).map(Some),
+        Ok(metadata) if metadata.is_file() => {
+            config41::read_completed_text(path, MAX_SCRIPT_SOURCE_BYTES as u64).map(Some)
+        }
         Ok(_) => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => {
@@ -262,15 +301,4 @@ pub(super) fn read_source(path: &Path) -> io::Result<Option<String>> {
             Ok(None)
         }
     }
-}
-
-fn read_script(path: &Path) -> io::Result<String> {
-    let mut source = String::new();
-    fs::File::open(path)?
-        .take((MAX_SCRIPT_SOURCE_BYTES + 1) as u64)
-        .read_to_string(&mut source)?;
-    if source.len() > MAX_SCRIPT_SOURCE_BYTES {
-        return Err(io::Error::other("script exceeds the source size limit"));
-    }
-    Ok(source)
 }

@@ -214,7 +214,7 @@ impl PublicationSource {
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
-pub(super) mod read_lease {
+pub(crate) mod read_lease {
     use std::fs::File;
     use std::io;
     use std::mem::MaybeUninit;
@@ -222,7 +222,7 @@ pub(super) mod read_lease {
 
     use linux_raw_sys::general as linux;
 
-    pub(in crate::runtime) fn acquire(file: &File) -> io::Result<()> {
+    pub(crate) fn acquire(file: &File) -> io::Result<()> {
         let mut signals = MaybeUninit::<libc::sigset_t>::uninit();
         unsafe {
             if libc::sigemptyset(signals.as_mut_ptr()) != 0

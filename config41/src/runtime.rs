@@ -22,7 +22,7 @@ use crate::schema::ParsedConfig;
 use crate::schema::parse_config;
 
 mod catalog_events;
-mod publication;
+pub(super) mod publication;
 mod script_events;
 mod watch_event;
 
@@ -260,7 +260,7 @@ pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> (Config
             .spawn(move || {
                 let mut catalogs = CompletionCatalogs::default();
                 for path in &editor.completion_files {
-                    catalogs.apply(path.clone(), read_catalog(path));
+                    catalogs.apply(path.clone(), read_catalog(path).ok().flatten());
                 }
                 catalogs.update_editor(&mut editor);
                 if let Some(config) = CONFIG.lock().as_mut() {
@@ -448,14 +448,12 @@ type CatalogResult = (PathBuf, u64, CatalogLoad);
 
 enum CatalogLoad {
     Resolved(CompletionWatchPaths),
-    Loaded(Option<Vec<CommandCompletionConfig>>),
-    NotSymlink,
+    Loaded(std::io::Result<Option<Vec<CommandCompletionConfig>>>),
 }
 
 enum CatalogWork {
     Resolve,
-    ResolveSymlink,
-    Read,
+    Read(Instant),
 }
 
 struct CatalogLoads {
@@ -468,6 +466,8 @@ struct CatalogLoads {
 }
 
 impl CatalogLoads {
+    const MAX_RUNNING: usize = 8;
+
     fn new() -> Self {
         let (sender, results) = mpsc::channel();
         Self {
@@ -484,38 +484,50 @@ impl CatalogLoads {
         &mut self,
         paths: &[PathBuf],
         reload: impl Fn(&Path) -> bool,
-        created: impl Fn(&Path) -> bool,
     ) {
         self.configured.retain(|path, _| paths.contains(path));
         self.pending.retain(|path, _| paths.contains(path));
         for path in paths {
-            let work = if reload(path) || !self.configured.contains_key(path) {
-                Some(CatalogWork::Resolve)
-            } else if created(path) {
-                Some(CatalogWork::ResolveSymlink)
-            } else {
-                None
-            };
-            if let Some(work) = work {
+            if reload(path) || !self.configured.contains_key(path) {
                 self.next_revision += 1;
                 self.configured.insert(path.clone(), self.next_revision);
                 self.pending
-                    .insert(path.clone(), (self.next_revision, work));
+                    .insert(path.clone(), (self.next_revision, CatalogWork::Resolve));
             }
         }
     }
 
+    fn retry_deadline(&self) -> Option<Instant> {
+        if self.running >= Self::MAX_RUNNING {
+            return None;
+        }
+        self.pending
+            .values()
+            .filter_map(|(_, work)| match work {
+                CatalogWork::Read(at) => Some(*at),
+                CatalogWork::Resolve => None,
+            })
+            .min()
+    }
+
     fn start_pending(
         &mut self,
-        read: impl Fn(&Path) -> Option<Vec<CommandCompletionConfig>> + Clone + Send + 'static,
+        read: impl Fn(&Path) -> std::io::Result<Option<Vec<CommandCompletionConfig>>>
+        + Clone
+        + Send
+        + 'static,
     ) {
         // Separate reads so one blocked path does not hold other catalogs
         // or the watcher. Bound the number of threads if storage never
         // responds.
-        while self.running < 8 {
-            let Some((path, (revision, work))) = self.pending.pop_first() else {
+        let now = Instant::now();
+        while self.running < Self::MAX_RUNNING {
+            let Some(path) = self.pending.iter().find_map(|(path, (_, work))| {
+                (!matches!(work, CatalogWork::Read(at) if *at > now)).then(|| path.clone())
+            }) else {
                 break;
             };
+            let (revision, work) = self.pending.remove(&path).unwrap();
             let sender = self.sender.clone();
             let read = read.clone();
             match std::thread::Builder::new()
@@ -525,14 +537,7 @@ impl CatalogLoads {
                         CatalogWork::Resolve => {
                             CatalogLoad::Resolved(completion_watch_paths(&path))
                         }
-                        CatalogWork::ResolveSymlink => {
-                            if path.symlink_metadata().is_ok_and(|meta| meta.is_symlink()) {
-                                CatalogLoad::Resolved(completion_watch_paths(&path))
-                            } else {
-                                CatalogLoad::NotSymlink
-                            }
-                        }
-                        CatalogWork::Read => CatalogLoad::Loaded(read(&path)),
+                        CatalogWork::Read(_) => CatalogLoad::Loaded(read(&path)),
                     };
                     let _ = sender.send((path, revision, result));
                 }) {
@@ -570,14 +575,22 @@ impl CatalogLoads {
         match result {
             CatalogLoad::Resolved(watched) => {
                 paths.completions.insert(path.clone(), watched);
-                self.pending.insert(path, (revision, CatalogWork::Read));
+                self.pending
+                    .insert(path, (revision, CatalogWork::Read(Instant::now())));
                 (true, false)
             }
-            CatalogLoad::Loaded(entries) => {
+            CatalogLoad::Loaded(Ok(entries)) => {
                 catalogs.apply(path, entries);
                 (false, true)
             }
-            CatalogLoad::NotSymlink => (false, false),
+            CatalogLoad::Loaded(Err(_)) => {
+                // A writer using another hard link might never generate a
+                // close event at the configured path.
+                let retry_at = Instant::now() + WATCH_DEBOUNCE;
+                self.pending
+                    .insert(path, (revision, CatalogWork::Read(retry_at)));
+                (false, false)
+            }
         }
     }
 }
@@ -704,11 +717,7 @@ fn watch_config_events(
         .expect("configuration file has a parent");
     let mut loads = CatalogLoads::new();
     if let Some(config) = current.lock().as_ref() {
-        loads.request(
-            &config.command_editor.completion_files,
-            |_| false,
-            |_| false,
-        );
+        loads.request(&config.command_editor.completion_files, |_| false);
     }
     refresh_watches(&mut paths, &mut watcher, config_path, current);
     let mut publication = ConfigPublication::default();
@@ -720,8 +729,15 @@ fn watch_config_events(
             refresh_watches(&mut paths, &mut watcher, config_path, current);
         }
         if entries_updated {
-            if let Some(config) = current.lock().as_mut() {
-                catalogs.update_editor(&mut config.command_editor);
+            let files = current
+                .lock()
+                .as_ref()
+                .map(|config| config.command_editor.completion_files.clone());
+            if let Some(files) = files {
+                let merged = catalogs.merge(&files);
+                if let Some(config) = current.lock().as_mut() {
+                    config.command_editor.command_completions = merged;
+                }
             }
             on_change(ConfigChange::default());
         }
@@ -734,12 +750,13 @@ fn watch_config_events(
         .into_iter()
         .flatten()
         .min();
-        let wait_until = if loads.running != 0 {
-            let check_results = Instant::now() + Duration::from_millis(25);
-            Some(due.map_or(check_results, |at| at.min(check_results)))
-        } else {
-            due
-        };
+        let check_results =
+            (loads.running != 0).then(|| Instant::now() + Duration::from_millis(25));
+        let wait_until = due
+            .into_iter()
+            .chain(check_results)
+            .chain(loads.retry_deadline())
+            .min();
         let (event, event_generation) = match events.recv(Instant::now(), due, wait_until) {
             Ok(WatchMessage::Event(Ok(event), generation)) => (event, generation),
             Ok(WatchMessage::Event(Err(e), _)) => {
@@ -1398,7 +1415,7 @@ mod tests {
         };
         let next =
             |loads: &CatalogLoads| loads.results.recv_timeout(Duration::from_secs(5)).unwrap();
-        loads.request(std::slice::from_ref(&path), |_| true, |_| false);
+        loads.request(std::slice::from_ref(&path), |_| true);
         loads.start_pending(|_| panic!("must register watches before reading"));
         let resolved = next(&loads);
         assert_eq!(
@@ -1407,16 +1424,16 @@ mod tests {
         );
         loads.start_pending(move |_| {
             wait.lock().recv_timeout(Duration::from_secs(5)).unwrap();
-            Some(vec![config("old")])
+            Ok(Some(vec![config("old")]))
         });
-        loads.request(std::slice::from_ref(&path), |_| true, |_| false);
+        loads.request(std::slice::from_ref(&path), |_| true);
         loads.start_pending(|_| panic!("must register watches before reading"));
         let resolved = next(&loads);
         assert_eq!(
             loads.apply_result(resolved, &mut catalogs, &mut watches),
             (true, false)
         );
-        loads.start_pending(move |_| Some(vec![config("new")]));
+        loads.start_pending(move |_| Ok(Some(vec![config("new")])));
 
         let newer = next(&loads);
         assert_eq!(
@@ -1516,6 +1533,71 @@ mod tests {
                 std::fs::read(catalog).unwrap();
             }
             wait_for_catalog_command(current, changes, "hardlinked");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_watcher_retries_a_published_catalog_until_the_alias_writer_closes() {
+        use std::io::Seek as _;
+        use std::io::Write as _;
+
+        with_watched_config("hard-linked-catalog-writer", |path, current, changes| {
+            let catalog = path.with_file_name("commands.json");
+            let healthy = path.with_file_name("healthy.json");
+            std::fs::write(&healthy, r#"{"command":"first"}"#).unwrap();
+            std::fs::write(
+                path,
+                format!(
+                    "[command_editor]\ncompletion_files = ['{}', '{}']",
+                    catalog.display(),
+                    healthy.display()
+                ),
+            )
+            .unwrap();
+            wait_for_catalog_command(current, changes, "first");
+
+            let source = path.parent().unwrap().with_file_name("draft.json");
+            let mut writer = std::fs::File::create(&source).unwrap();
+            // The first draft already parses, but has not been published by
+            // closing the writer.
+            writer.write_all(br#"{"command":"unfinished"}"#).unwrap();
+            std::fs::hard_link(&source, &catalog).unwrap();
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while changes
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .is_ok()
+            {
+                assert_eq!(
+                    current
+                        .lock()
+                        .as_ref()
+                        .unwrap()
+                        .command_editor
+                        .command_completions[0]
+                        .command,
+                    "first"
+                );
+            }
+
+            std::fs::write(&healthy, r#"{"command":"second"}"#).unwrap();
+            wait_for_catalog_command(current, changes, "second");
+            assert_eq!(
+                current
+                    .lock()
+                    .as_ref()
+                    .unwrap()
+                    .command_editor
+                    .command_completions[0]
+                    .command,
+                "second"
+            );
+
+            writer.rewind().unwrap();
+            writer.set_len(0).unwrap();
+            writer.write_all(br#"{"command":"finished"}"#).unwrap();
+            drop(writer);
+            wait_for_first_catalog_command(current, changes, "finished");
         });
     }
 
@@ -2348,7 +2430,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn native_watcher_waits_for_writer_after_unlinking_script_source() {
+    fn native_watcher_notifies_about_completed_script_links_independently() {
         use std::io::Write as _;
 
         with_watched_config_setup(
@@ -2370,6 +2452,12 @@ mod tests {
                     changes.recv_timeout(Duration::from_millis(350)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 );
+                let ready = staged.join("ready.lua");
+                std::fs::write(&ready, "return 'ready'").unwrap();
+                std::fs::hard_link(ready, path.with_file_name("scripts").join("ready.lua"))
+                    .unwrap();
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
+
                 writeln!(draft, "return value").unwrap();
                 drop(draft);
                 changes.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -2893,7 +2981,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         let catalog_path = dir.path().join("commands.json");
         std::fs::write(&catalog_path, r#"{"command":"example"}"#).unwrap();
-        let entries = read_catalog(&catalog_path).unwrap();
+        let entries = read_catalog(&catalog_path).unwrap().unwrap();
         let mut catalogs = CompletionCatalogs::default();
         catalogs.apply(catalog_path.clone(), Some(entries.clone()));
         let previous_editor = crate::CommandEditorConfig {

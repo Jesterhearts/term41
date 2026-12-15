@@ -104,23 +104,20 @@ impl ScriptEvents {
         }
         // Linux reports hard-link publication as creation, even if the source
         // name is already gone. A lease distinguishes it from an open writer.
-        let mut busy = false;
+        let mut completed = false;
         self.creations.retain(|path| match confirm_creation(path) {
-            Ok(()) => true,
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                busy = true;
-                true
+            Ok(()) => {
+                completed = true;
+                false
             }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => true,
             // Without a lease, wait for the normal close-write or rename event.
             Err(_) => false,
         });
-        if busy {
-            // The callback scans the whole directory, so wait for all
-            // candidates.
+        if !self.creations.is_empty() {
             self.creation_deadline = Some(Instant::now() + WATCH_DEBOUNCE);
-            return false;
         }
-        !std::mem::take(&mut self.creations).is_empty()
+        completed
     }
 }
 

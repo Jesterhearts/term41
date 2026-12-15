@@ -974,6 +974,58 @@ mod tests {
         assert_eq!(runtime.scripts[0].source.as_deref(), Some("return 3"));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_and_rescans_skip_open_writers_without_delaying_healthy_scripts() {
+        use std::io::Write as _;
+
+        let root = tempfile::tempdir().unwrap();
+        let busy = root.path().join("a-busy.lua");
+        let healthy = root.path().join("b-healthy.lua");
+        let mut writer = fs::File::create(&busy).unwrap();
+        writeln!(writer, "local value = 'finished'").unwrap();
+        assert_eq!(
+            discovery::read_source(&busy).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        fs::write(&healthy, "return 1").unwrap();
+        let permissions = BTreeMap::new();
+        let mut runtime =
+            ScriptRuntime::discover(Some(root.path().to_owned()), &permissions, Arc::default());
+        let assert_healthy = |runtime: &ScriptRuntime, source| {
+            assert!(
+                runtime
+                    .scripts
+                    .iter()
+                    .all(|script| script.script.path != busy)
+            );
+            runtime
+                .scripts
+                .first()
+                .is_some_and(|script| script.source.as_deref() == Some(source))
+        };
+        poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
+            assert_healthy(runtime, "return 1")
+        });
+        fs::write(&healthy, "return 2").unwrap();
+        runtime.reload(Some(root.path().to_owned()), &permissions, Arc::default());
+        poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
+            assert_healthy(runtime, "return 2")
+        });
+
+        writeln!(writer, "return value").unwrap();
+        drop(writer);
+        poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
+            !runtime.discovery.is_pending()
+        });
+        assert_eq!(runtime.scripts.len(), 2);
+        assert_eq!(runtime.scripts[0].script.path, busy);
+        assert_eq!(
+            runtime.scripts[0].source.as_deref(),
+            Some("local value = 'finished'\nreturn value\n")
+        );
+    }
+
     #[test]
     fn stalled_script_reads_do_not_hold_up_other_scripts_or_newer_scans() {
         let root = tempfile::tempdir().unwrap();
