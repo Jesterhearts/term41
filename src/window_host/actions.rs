@@ -94,6 +94,8 @@ pub(crate) fn run_local_action(
         Action::NextTab => select_adjacent_tab(host, tab_id, true),
         Action::PrevTab => select_adjacent_tab(host, tab_id, false),
         Action::OpenCommandPalette => open_command_palette(host),
+        Action::SetLogLevel(level) => change_log_level(host, Some(level)),
+        Action::RestoreLogLevel => change_log_level(host, None),
         Action::ToggleCommandEditor => toggle_command_editor(host),
         Action::MoveTabToNewWindow => {
             host.render
@@ -161,6 +163,14 @@ pub(crate) fn run_local_action(
         }
     }
     true
+}
+
+fn change_log_level(
+    host: &mut WindowHost,
+    level: Option<log::LevelFilter>,
+) {
+    let message = crate::logging::set_override(level).unwrap_or_else(|error| error);
+    show_toast(host, message);
 }
 
 fn select_adjacent_tab(
@@ -329,6 +339,51 @@ mod tests {
 
     use super::super::input::handle_key_press;
     use super::*;
+
+    #[test]
+    fn palette_reloads_the_process_log_filter() {
+        use log::LevelFilter;
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+
+        // The global subscriber and log facade must be isolated from other
+        // tests.
+        const CHILD: &str = "TERM41_LOG_FILTER_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for directives in ["", "error,term41=info"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .arg("palette_reloads_the_process_log_filter")
+                    .env(CHILD, "1")
+                    .env("RUST_LOG", directives)
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+            }
+            return;
+        }
+
+        tracing_subscriber::registry()
+            .with(crate::logging::filter_layer())
+            .init();
+        let from_file = std::env::var("RUST_LOG").unwrap().is_empty();
+        crate::logging::apply_config(LevelFilter::Trace);
+        let (mut host, _) = super::super::test_support::headless_host();
+        let mut choose = |action| assert!(run_local_action(&mut host, action, TabId(1)));
+        let info_enabled = || tracing::enabled!(tracing::Level::INFO);
+        assert!(info_enabled());
+        assert_eq!(log::log_enabled!(log::Level::Trace), from_file);
+        choose(Action::SetLogLevel(LevelFilter::Off));
+        assert!(!info_enabled());
+        assert!(!tracing::enabled!(tracing::Level::ERROR));
+        #[cfg(target_os = "linux")]
+        assert!(log::max_level() >= LevelFilter::Error);
+        choose(Action::SetLogLevel(LevelFilter::Debug));
+        assert!(log::log_enabled!(log::Level::Debug));
+        assert!(!tracing::enabled!(tracing::Level::TRACE));
+        choose(Action::RestoreLogLevel);
+        assert_eq!(info_enabled(), !from_file);
+        assert!(!log::log_enabled!(log::Level::Debug));
+    }
 
     #[test]
     fn shortcut_forwards_close_window_to_the_renderer_once() {

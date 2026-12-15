@@ -102,6 +102,9 @@ pub enum ConfigReload {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ConfigChange {
+    /// Only report edits to this setting so other saves preserve a palette
+    /// override.
+    pub log_level: Option<log::LevelFilter>,
     pub persistent_history_trim: Option<usize>,
 }
 
@@ -123,6 +126,12 @@ fn install_config(
     let mut replacement = replacement.resolve(current.as_ref());
     let mut deferred = Vec::new();
     let mut change = ConfigChange::default();
+    if current
+        .as_ref()
+        .is_some_and(|old| old.log_level != replacement.log_level)
+    {
+        change.log_level = Some(replacement.log_level);
+    }
     if reload == ConfigReload::Unconfirmed
         && let Some(previous) = current.as_ref()
     {
@@ -265,6 +274,7 @@ fn load_startup_config(path: &Path) -> (Config, ConfigChange) {
     match load_from(path) {
         Ok(parsed) => {
             let change = ConfigChange {
+                log_level: None,
                 persistent_history_trim: parsed.configured_persistent_history_limit,
             };
             (parsed.resolve(None), change)
@@ -1071,6 +1081,20 @@ mod tests {
             std::fs::write(&path, text).unwrap();
             check(limit, trim);
         }
+    }
+
+    #[test]
+    fn log_level_reload_reports_edits_and_removal_only() {
+        let current = Mutex::new(Some(Config::default()));
+        let reload = |text| {
+            let parsed = parse_loaded_config(Path::new("config.toml"), text).unwrap();
+            install_config(&current, parsed, ConfigReload::Confirmed)
+                .change
+                .log_level
+        };
+        assert_eq!(reload("log_level = 'debug'"), Some(log::LevelFilter::Debug));
+        assert_eq!(reload("log_level = 'debug'\ngutter = false"), None);
+        assert_eq!(reload("gutter = false"), Some(log::LevelFilter::Warn));
     }
 
     #[test]
@@ -2827,6 +2851,7 @@ mod tests {
         assert_eq!(
             publish(load_from(&path)),
             Some(ConfigChange {
+                log_level: None,
                 persistent_history_trim: Some(10),
             })
         );

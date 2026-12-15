@@ -279,7 +279,7 @@ add `--features oxideav`. To use OpenGL acceleration with the other defaults dis
 
 ### Logging
 
-The main term41 process logs warnings and errors to the console and to `term41.YYYY-MM-DD.log` in:
+By default, term41 logs warnings and errors to the console and to `term41.YYYY-MM-DD.log` in:
 
 - Linux: `$XDG_STATE_HOME/term41/logs/` (default: `~/.local/state/term41/logs/`)
 - macOS: `~/Library/Logs/term41/`
@@ -290,7 +290,18 @@ file, it continues with console logging. The file log does not capture clipboard
 output. If the disk cannot keep up and the log queue fills, term41 drops new file entries to keep
 the terminal responsive.
 
-Set `RUST_LOG` to get more detail in both places:
+Set `log_level` at the top of `config.toml`, before any table headings. Choose `off`, `error`,
+`warn` (default), `info`, `debug`, or `trace`. Changes apply to both outputs while term41 runs.
+
+```toml
+log_level = "info"
+```
+
+Press `Ctrl+Shift+P`, search for `log level`, and choose a level to override the filter for all
+windows in this process. This does not edit the file. Choose `Restore default log level`, change
+`log_level` in the file, or restart term41 to clear the override.
+
+`RUST_LOG` takes precedence over the file setting. For example:
 
 ```sh
 RUST_LOG=info cargo run --release
@@ -495,6 +506,7 @@ Example:
 ```toml
 # ~/.config/term41/config.toml
 
+log_level = "warn"
 opacity = 1.0
 fonts = "JetBrains Mono, monospace"
 font_size = 24.0

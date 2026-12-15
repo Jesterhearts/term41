@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 dirs.workspace        = true
-log.workspace         = true
+log                   = { workspace = true, features = ["serde"] }
 notify                = "9.0.0"
 palette.workspace     = true
 parking_lot.workspace = true

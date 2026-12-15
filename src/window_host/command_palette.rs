@@ -263,6 +263,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn log_level_queries_select_the_requested_filter() {
+        for level in log::LevelFilter::iter() {
+            let items = command_palette_items(&format!("log level {level}").to_lowercase());
+            assert_eq!(items[0].action, Action::SetLogLevel(level));
+        }
+    }
+
+    #[test]
     fn window_move_commands_match_their_exact_labels() {
         for action in [Action::MoveTabToWindow, Action::MoveTabToNewWindow] {
             let items = command_palette_items(&action.palette_label().to_ascii_lowercase());

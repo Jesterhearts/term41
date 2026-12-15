@@ -10,7 +10,7 @@
 use std::str::FromStr;
 
 use serde::Deserialize;
-use strum::VariantArray;
+use strum::IntoEnumIterator;
 use winit::keyboard::Key;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
@@ -18,7 +18,7 @@ use winit::keyboard::NamedKey;
 /// Things a keybinding can do. Renamed only with care - the names appear
 /// verbatim in `config.toml` (`action = "ScrollPageUp"`), so changing one
 /// silently breaks user configs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, strum::VariantArray)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, strum::EnumIter)]
 pub enum Action {
     /// Scroll the viewport one screenful into history.
     ScrollPageUp,
@@ -86,6 +86,11 @@ pub enum Action {
     ToggleCommandEditor,
     /// Open the command palette.
     OpenCommandPalette,
+    /// Apply a process-wide filter without editing config.toml.
+    #[strum(disabled)]
+    SetLogLevel(log::LevelFilter),
+    /// Clear the override and use RUST_LOG or the configured level.
+    RestoreLogLevel,
     /// Clear all persistent command history. Unbound by default.
     ClearAllHistory,
     /// Clear persistent command history for the current directory. Unbound
@@ -115,10 +120,9 @@ impl Action {
     /// [`Action::OpenCommandPalette`] because opening the palette from inside
     /// itself is not a useful command.
     pub fn command_palette_actions() -> Vec<Action> {
-        Self::VARIANTS
-            .iter()
-            .copied()
+        Self::iter()
             .filter(|action| *action != Action::OpenCommandPalette)
+            .chain(log::LevelFilter::iter().map(Self::SetLogLevel))
             .collect()
     }
 
@@ -148,6 +152,15 @@ impl Action {
             Action::CycleEmojiCompatibility => "Cycle emoji compatibility",
             Action::ToggleCommandEditor => "Toggle command editor",
             Action::OpenCommandPalette => "Open command palette",
+            Action::SetLogLevel(level) => match level {
+                log::LevelFilter::Off => "Set log level to off",
+                log::LevelFilter::Error => "Set log level to error",
+                log::LevelFilter::Warn => "Set log level to warn",
+                log::LevelFilter::Info => "Set log level to info",
+                log::LevelFilter::Debug => "Set log level to debug",
+                log::LevelFilter::Trace => "Set log level to trace",
+            },
+            Action::RestoreLogLevel => "Restore default log level",
             Action::ClearAllHistory => "Clear all history...",
             Action::ClearDirectoryHistory => "Clear directory history...",
             Action::ClearHistoryEntries => "Clear history entries...",

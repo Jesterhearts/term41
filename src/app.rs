@@ -266,9 +266,10 @@ pub(crate) fn run(
     });
     crate::install_log_toast_forwarder(proxy.clone());
     let config_proxy = proxy.clone();
-    let (_, startup_change) = config41::init_config(move |change| {
+    let (config, startup_change) = config41::init_config(move |change| {
         let _ = config_proxy.send_event(AppEvent::ConfigChanged(change));
     });
+    crate::logging::apply_config(config.log_level);
 
     let mut host = AppHost::new(
         WindowEventSender::Native(proxy),
@@ -729,6 +730,9 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 }
             }
             AppEvent::ConfigChanged(change) => {
+                if let Some(level) = change.log_level {
+                    crate::logging::apply_config(level);
+                }
                 self.apply_history_config(change);
                 for host in self.windows.values() {
                     host.render.config_reload.store(true, Ordering::Release);

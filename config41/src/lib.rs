@@ -204,6 +204,7 @@ pub enum BellMode {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub reload: ConfigReload,
+    pub log_level: log::LevelFilter,
     pub opacity: f32,
     pub fonts: Option<String>,
     pub font_size: f32,
@@ -241,6 +242,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             reload: ConfigReload::default(),
+            log_level: log::LevelFilter::Warn,
             opacity: 1.0,
             fonts: None,
             font_size: 24.0,
@@ -279,6 +281,19 @@ mod tests {
         crate::schema::parse_config(s, &"<test>")
             .expect("valid test configuration")
             .resolve(None)
+    }
+
+    #[test]
+    fn log_level_accepts_named_levels_and_defaults_to_warn() {
+        for level in log::LevelFilter::iter() {
+            let name = level.as_str().to_ascii_lowercase();
+            assert_eq!(parse(&format!("log_level = '{name}'")).log_level, level);
+        }
+        for input in ["", "log_level = 'verbose'", "log_level = 42"] {
+            let config = parse(&format!("{input}\ngutter = false"));
+            assert_eq!(config.log_level, log::LevelFilter::Warn);
+            assert!(!config.gutter);
+        }
     }
 
     #[test]

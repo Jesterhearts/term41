@@ -42,6 +42,7 @@ macro_rules! tolerant_options {
 }
 
 tolerant_options! {
+    log_level_opt: log::LevelFilter => "log_level",
     smolstr_opt: SmolStr => "text",
     float_opt: f32 => "float",
     u32_opt: u32 => "integer",

@@ -6,6 +6,7 @@ mod command_catalog;
 mod file_log;
 mod history_runtime;
 mod instance;
+mod logging;
 mod output_recording;
 mod perf_ctrl_c;
 mod renderer;
@@ -408,11 +409,7 @@ fn main() -> ExitCode {
 
     let (file_writer, _log_guard) = file_log::open().unzip();
     tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::builder()
-                .with_default_directive(tracing::Level::WARN.into())
-                .from_env_lossy(),
-        )
+        .with(logging::filter_layer())
         .with(file_writer.map(|writer| {
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
