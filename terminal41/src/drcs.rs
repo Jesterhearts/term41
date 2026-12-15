@@ -138,69 +138,75 @@ impl DrcsStore {
             }
         };
 
-        let previous = self.buffers[buffer_idx].take();
-        let mut buffer = previous.unwrap_or_else(|| Buffer {
-            designator: load.designator.clone(),
-            charset_size: load.charset_size,
-            variations: HashMap::new(),
-            serial: 0,
+        let previous = self.buffers[buffer_idx].as_ref();
+        let retains_buffer = previous.is_some_and(|buffer| {
+            buffer.designator == load.designator && buffer.charset_size == load.charset_size
         });
+        let retains_geometry = |geometry| {
+            retains_buffer
+                && load.erase_control != 2
+                && (load.erase_control != 0 || geometry != load.geometry)
+        };
+        let erased_bytes = previous
+            .into_iter()
+            .flat_map(|buffer| buffer.variations.values())
+            .filter(|variation| !retains_geometry(variation.geometry))
+            .map(|variation| variation.storage_bytes)
+            .sum::<usize>();
+        let previous_variation = previous
+            .filter(|_| retains_geometry(load.geometry))
+            .and_then(|buffer| buffer.variations.get(&load.geometry));
+        let mut total_storage_bytes = self.total_storage_bytes - erased_bytes;
+        let mut variation_storage_bytes =
+            previous_variation.map_or(0, |variation| variation.storage_bytes);
 
-        if buffer.designator != load.designator || buffer.charset_size != load.charset_size {
-            self.total_storage_bytes = self.total_storage_bytes.saturating_sub(
-                buffer
-                    .variations
-                    .values()
-                    .map(|v| v.storage_bytes)
-                    .sum::<usize>(),
-            );
-            buffer = Buffer {
-                designator: load.designator.clone(),
-                charset_size: load.charset_size,
-                variations: HashMap::new(),
-                serial: 0,
-            };
+        // An entirely rejected load must leave the old fonts and designation
+        // intact.
+        let mut accepted = Vec::new();
+        for (idx, glyph) in load.glyphs.into_iter().enumerate() {
+            let slot = load.start_index + idx;
+            let previous_size = previous_variation
+                .and_then(|variation| variation.glyphs[slot].as_ref())
+                .map_or(0, glyph_storage_bytes);
+            let new_size = glyph_storage_bytes(&glyph);
+            let total_after_replacement = total_storage_bytes - previous_size + new_size;
+            if total_after_replacement > limits.drcs_storage_bytes {
+                warn!("DRCS store is full, cannot load more glyphs");
+                continue;
+            }
+            total_storage_bytes = total_after_replacement;
+            variation_storage_bytes = variation_storage_bytes - previous_size + new_size;
+            accepted.push((slot, glyph));
+        }
+        if accepted.is_empty() {
+            return;
         }
 
-        apply_erase_control(
-            &mut buffer,
-            load.erase_control,
-            load.geometry,
-            &mut self.total_storage_bytes,
-        );
-
-        let variation = buffer
-            .variations
+        let mut variations = self.buffers[buffer_idx]
+            .take()
+            .map(|buffer| buffer.variations)
+            .unwrap_or_default();
+        variations.retain(|&geometry, _| retains_geometry(geometry));
+        let variation = variations
             .entry(load.geometry)
             .or_insert_with(|| Variation {
                 geometry: load.geometry,
                 glyphs: vec![None; charset_len(load.charset_size)],
                 storage_bytes: 0,
             });
-
-        for (idx, glyph) in load.glyphs.into_iter().enumerate() {
-            let slot = load.start_index + idx;
-            let previous_size = variation.glyphs[slot]
-                .as_ref()
-                .map_or(0, glyph_storage_bytes);
-            let new_size = glyph_storage_bytes(&glyph);
-            let total_after_replacement = self
-                .total_storage_bytes
-                .saturating_sub(previous_size)
-                .saturating_add(new_size);
-            if total_after_replacement > limits.drcs_storage_bytes {
-                warn!("DRCS store is full, cannot load more glyphs");
-                continue;
-            }
-            self.total_storage_bytes = total_after_replacement;
-            variation.storage_bytes =
-                variation.storage_bytes.saturating_sub(previous_size) + new_size;
+        for (slot, glyph) in accepted {
             variation.glyphs[slot] = Some(glyph);
         }
+        variation.storage_bytes = variation_storage_bytes;
 
-        buffer.serial = self.next_serial;
+        self.total_storage_bytes = total_storage_bytes;
+        self.buffers[buffer_idx] = Some(Buffer {
+            designator: load.designator,
+            charset_size: load.charset_size,
+            variations,
+            serial: self.next_serial,
+        });
         self.next_serial += 1;
-        self.buffers[buffer_idx] = Some(buffer);
         self.render_glyphs.take();
         // Snapshots from different tabs can reach the same renderer.
         self.render_generation = NEXT_GLYPH_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -307,31 +313,6 @@ fn glyph_id(
     table_index: u16,
 ) -> u16 {
     buffer_id as u16 * DRCS_GLYPHS_PER_SET + table_index
-}
-
-fn apply_erase_control(
-    buffer: &mut Buffer,
-    erase_control: u16,
-    geometry: DrcsGeometryClass,
-    total_storage_bytes: &mut usize,
-) {
-    match erase_control {
-        0 => {
-            if let Some(variation) = buffer.variations.remove(&geometry) {
-                *total_storage_bytes = total_storage_bytes.saturating_sub(variation.storage_bytes);
-            }
-        }
-        2 => {
-            let removed = buffer
-                .variations
-                .values()
-                .map(|v| v.storage_bytes)
-                .sum::<usize>();
-            *total_storage_bytes = total_storage_bytes.saturating_sub(removed);
-            buffer.variations.clear();
-        }
-        _ => {}
-    }
 }
 
 fn parse_load(
@@ -686,6 +667,23 @@ mod integration_tests {
 
         term.process(b"\x1bP1;1;1;6;0;2;16;0{ @?\x1b\\");
         assert_eq!(term.drcs_render_glyphs()[&key].pixels, vec![0; 6 * 16]);
+    }
+
+    #[test]
+    fn decdld_rejected_download_does_not_shadow_working_font() {
+        let mut term = TestTerm::new_80x24();
+        term.inner.protocol.limits.drcs_storage_bytes = 6 * 16;
+        term.process(b"\x1bP1;1;1;6;0;2;16;0{ @~\x1b\\");
+        let before = crate::snapshot::snapshot_terminal(&mut term.inner);
+
+        term.process(b"\x1bP2;1;0;6;0;2;16;0{ @?\x1b\\\x1b( @!");
+        let after = crate::snapshot::snapshot_terminal(&mut term.inner);
+        assert_eq!(
+            term.visible_row(0).cells()[0].chars().next(),
+            font41::encode_drcs_char(0)
+        );
+        assert_eq!(after.drcs_generation, before.drcs_generation);
+        assert!(Arc::ptr_eq(&after.drcs_glyphs, &before.drcs_glyphs));
     }
 
     #[test]
