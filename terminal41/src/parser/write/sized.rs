@@ -173,8 +173,8 @@ impl SizedWriter<'_> {
         };
         let extra = (screen.cursor.row + height).saturating_sub(bottom + 1);
         if extra > 0 {
-            if bottom == screen.scroll_bottom {
-                let region = scroll::full_width_scroll_region(screen, viewport);
+            if bottom == screen.scroll_bottom && screen::cursor_within_horizontal_margins(screen) {
+                let region = scroll::margin_scroll_region(screen, viewport);
                 scroll::scroll_up(screen, viewport, region, extra, self.preserve_scrollback);
             }
             screen.cursor.row -= extra;
@@ -279,22 +279,45 @@ pub(super) fn skip_lower_slices(
         if col + width > cols {
             return None;
         }
-        let Some(slice) = screen.grid.rows[row]
-            .sized_text
-            .iter()
-            .find(|slice| slice.row_offset != 0 && slice.intersects(&(col..col + width)))
-        else {
+        let next_col = skip_lower_slices_in_row(&screen.grid.rows[row], col, width, cols);
+        if next_col == col {
             return Some(width);
-        };
-        screen.cursor.col = slice.columns().end as u32;
+        }
+        screen.cursor.col = next_col as u32;
         screen.grid.sized_text_changed = true;
-        if screen.cursor.col as usize + width > cols {
-            if screen.cursor.row == viewport.rows - 1 && screen.cursor.row != screen.scroll_bottom {
+        if next_col + width > cols {
+            if !can_wrap_past_lower_slice(screen, viewport) {
                 return None;
             }
             soft_wrap(screen, viewport, preserve_scrollback, None);
+        } else {
+            return Some(width);
         }
     }
+}
+
+pub(super) fn can_wrap_past_lower_slice(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> bool {
+    screen.cursor.row < viewport.rows - 1 || screen.cursor.row == screen.scroll_bottom
+}
+
+pub(super) fn skip_lower_slices_in_row(
+    row: &Row,
+    mut col: usize,
+    width: usize,
+    cols: usize,
+) -> usize {
+    for slice in &row.sized_text {
+        if slice.row_offset != 0 && slice.intersects(&(col..col + width)) {
+            col = slice.columns().end;
+            if col + width > cols {
+                break;
+            }
+        }
+    }
+    col
 }
 
 #[cfg(test)]
@@ -375,6 +398,35 @@ mod tests {
         assert!(term.visible_row(1).sized_text().is_empty());
         assert_eq!(term.row_text(0), "          ");
         assert_eq!(term.row_text(1), "12    34  ");
+    }
+
+    #[test]
+    fn keycap_growth_skips_lower_slices() {
+        let mut term = TestTerm::new(10, 4, 10, 16, 8);
+        term.process(b"\x1b[?2027h\x1b[1;3H\x1b]66;s=2;A\x07\x1b[2;2H1");
+        term.process("\u{FE0F}\u{20E3}".as_bytes());
+
+        assert_eq!(term.visible_row(0).sized_text()[0].text, "A");
+        let row = term.visible_row(1);
+        assert_eq!(row.sized_text_at(2).unwrap().row_offset, 1);
+        assert_eq!(row.cells()[1], " ");
+        assert_eq!(row.cells()[4], "1\u{FE0F}\u{20E3}");
+        assert!(row.cells()[5].is_empty());
+        assert_eq!(term.cursor(), (1, 6));
+    }
+
+    #[test]
+    fn keycap_growth_stays_narrow_if_the_last_row_is_blocked() {
+        let mut term = TestTerm::new(4, 4, 10, 16, 8);
+        term.process(b"\x1b[?2027h\x1b[3;3H\x1b]66;s=2;A\x07");
+        term.process(b"\x1b[1;3r\x1b[4;2H1");
+        term.process("\u{FE0F}\u{20E3}".as_bytes());
+
+        assert_eq!(term.visible_row(2).sized_text_at(2).unwrap().text, "A");
+        let row = term.visible_row(3);
+        assert_eq!(row.sized_text_at(2).unwrap().row_offset, 1);
+        assert_eq!(row.cells()[1], "1\u{FE0F}\u{20E3}");
+        assert_eq!(term.cursor(), (3, 2));
     }
 
     #[test]
@@ -494,6 +546,38 @@ mod tests {
                 .iter()
                 .all(|row| row.sized_text().is_empty())
         );
+    }
+
+    #[test]
+    fn sized_text_scrolls_only_inside_the_margins() {
+        let mut term = TestTerm::new(6, 4, 10, 16, 8);
+        term.process(b"0aaaa0\r\n1bbbb1\r\n2cccc2\r\n3dddd3");
+        term.process(b"\x1b[2;4r\x1b[?69h\x1b[2;5s\x1b[4;2H\x1b]66;s=2;A\x07");
+
+        assert_eq!(term.row_text(0), "0aaaa0");
+        assert_eq!(term.row_text(1), "1cccc1");
+        assert_eq!(term.row_text(2), "2Add2");
+        assert_eq!(term.row_text(3), "3    3");
+        assert_eq!(term.visible_row(3).sized_text_at(1).unwrap().row_offset, 1);
+        assert_eq!(term.cursor(), (2, 3));
+    }
+
+    #[test]
+    fn sized_text_outside_either_horizontal_margin_does_not_scroll() {
+        for (col, expected) in [
+            (1, ["0aaaaaa0", "1bbbbbb1", "Accccc2", "  ddddd3"]),
+            (7, ["0aaaaaa0", "1bbbbbb1", "2cccccA", "3ddddd  "]),
+        ] {
+            let mut term = TestTerm::new(8, 4, 10, 16, 8);
+            term.process(b"0aaaaaa0\r\n1bbbbbb1\r\n2cccccc2\r\n3dddddd3");
+            term.process(b"\x1b[2;4r\x1b[?69h\x1b[3;6s");
+            term.process(format!("\x1b[4;{col}H\x1b]66;s=2;A\x07").as_bytes());
+
+            for (row, text) in expected.into_iter().enumerate() {
+                assert_eq!(term.row_text(row as u32), text, "row {}", row + 1);
+            }
+            assert_eq!(term.cursor(), (2, col + 1));
+        }
     }
 
     #[test]

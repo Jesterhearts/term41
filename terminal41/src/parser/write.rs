@@ -467,6 +467,7 @@ fn extend_grapheme(
     let end = target_cursor_col(screen, target).unwrap() as usize;
     let cols = target_cols(screen, viewport, target).unwrap() as usize;
     let can_wrap = matches!(target, WriteTarget::Main { .. }) && screen.autowrap;
+    let can_wrap_past_slice = sized::can_wrap_past_lower_slice(screen, viewport);
     let defaults = (
         screen.grid.default_fg,
         screen.grid.default_fg_source,
@@ -518,7 +519,17 @@ fn extend_grapheme(
             }
         }
     };
-    if width == old_width || (col + width > cols && (!can_wrap || width > cols)) {
+    let overhang = col + width > cols;
+    let next_col = if width > old_width && !overhang {
+        sized::skip_lower_slices_in_row(row, col, width, cols)
+    } else {
+        col
+    };
+    let skip_lower_slice = next_col != col;
+    if width == old_width
+        || (overhang && (!can_wrap || width > cols))
+        || (skip_lower_slice && next_col + width > cols && !can_wrap_past_slice)
+    {
         row.invalidate_kitty_placeholders();
         row.cells[col] = combined.clone();
         if is_vs16 && row.len() == 1 {
@@ -537,8 +548,12 @@ fn extend_grapheme(
             underline_index: row.underline_index[col],
             link: row.links[col],
         };
-        if col + width > cols {
+        if overhang || skip_lower_slice {
             row.clear_expanded_range(col..end, defaults.0, defaults.1, defaults.2, defaults.3);
+            if skip_lower_slice {
+                // Relocate the whole grapheme through the ordinary write path.
+                screen.cursor.col = col as u32;
+            }
             let Some(fitted_width) = fit_char_to_target(screen, viewport, target, width, Some(col))
             else {
                 return false;
@@ -826,14 +841,22 @@ fn put_ascii_run_fast(
         let remaining_cols = match target {
             WriteTarget::Main { .. } => {
                 let row = screen::active_row_index(screen, viewport);
+                // In insert mode the shift ends at the right margin only
+                // when the starting column is inside the margins.
+                let left = screen.left_margin as usize;
+                let limit = if insert_mode && col < left {
+                    cols.min(left)
+                } else {
+                    cols
+                };
                 screen.grid.rows[row]
                     .sized_text
                     .iter()
                     .filter(|slice| slice.row_offset != 0 && slice.col > col)
                     .map(|slice| slice.col)
                     .min()
-                    .unwrap_or(cols)
-                    .min(cols)
+                    .unwrap_or(limit)
+                    .min(limit)
                     - col
             }
             WriteTarget::Status => cols - col,
@@ -1625,6 +1648,19 @@ mod tests {
         assert_eq!(term.cursor_row(), 1);
         assert_eq!(&term.row_text(1)[..1], "k");
         assert_eq!(&term.row_text(0)[9..10], "j");
+    }
+
+    #[test]
+    fn ascii_insert_mode_batches_stop_at_the_left_margin() {
+        for chunks in [&[b"XY".as_slice()][..], &[b"X".as_slice(), b"Y"][..]] {
+            let mut term = setup_term();
+            term.process(b"abcdefghij\x1b[?69h\x1b[3;6s\x1b[1;2H\x1b[4h");
+            for chunk in chunks {
+                term.process(chunk);
+            }
+            assert_eq!(term.row_text(0), "aXYbcdfghi");
+            assert_eq!(term.cursor(), (0, 3));
+        }
     }
 
     #[test]
