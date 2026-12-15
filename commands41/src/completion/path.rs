@@ -1351,6 +1351,56 @@ mod tests {
     }
 
     #[test]
+    fn tab_cycles_paths_without_losing_the_history_draft_or_its_undo() {
+        let root = unique_test_dir("history-draft-cycle");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("food.txt"), "").unwrap();
+        fs::write(root.join("foot.txt"), "").unwrap();
+        let settings = EditorSettings {
+            history_entries: vec![HistoryEntry::external("cat foo")],
+            ..path_settings(root.clone())
+        };
+
+        for (tabs, expected_suffix) in [(1, "t.txt"), (2, "d.txt")] {
+            let mut editor = CommandEditor::new();
+            for input in [
+                EditorInput::Insert("draft".into()),
+                EditorInput::Insert(" text".into()),
+                EditorInput::HistoryPrevious,
+            ] {
+                assert_eq!(
+                    apply_input(&mut editor, input, &settings),
+                    EditOutcome::Updated
+                );
+            }
+            assert_eq!(editor.displayed_view(&settings).text, "cat foo");
+
+            for _ in 0..tabs {
+                assert_eq!(
+                    apply_input(&mut editor, EditorInput::Complete, &settings),
+                    EditOutcome::Updated
+                );
+            }
+            let view = editor.displayed_view(&settings);
+            assert_eq!(view.text, "cat foo");
+            assert_eq!(view.completion.as_deref(), Some(expected_suffix));
+
+            assert_eq!(
+                apply_input(&mut editor, EditorInput::HistoryNext, &settings),
+                EditOutcome::Updated
+            );
+            assert_eq!(editor.view(&settings).text, "draft text");
+            assert_eq!(
+                apply_input(&mut editor, EditorInput::Undo, &settings),
+                EditOutcome::Updated
+            );
+            assert_eq!(editor.view(&settings).text, "draft");
+        }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn tab_cycles_the_paths_that_were_displayed_before_directory_changes() {
         let root = unique_test_dir("displayed-cycle");
         fs::create_dir_all(&root).expect("create temp dir");

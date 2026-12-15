@@ -112,14 +112,21 @@ pub(super) fn next(
         .or_else(|| history.draft.take().map(HistoryNavigation::Draft))
 }
 
+pub(super) fn eligible_candidates(
+    candidates: &[Candidate],
+    allow_multiline: bool,
+) -> impl Iterator<Item = &Candidate> + Clone {
+    candidates
+        .iter()
+        .filter(move |entry| allow_multiline || !entry.command.contains(['\n', '\t']))
+}
+
 fn recall_commands(
     candidates: &[Candidate],
     limit: usize,
     allow_multiline: bool,
 ) -> Vec<&str> {
-    let eligible = candidates
-        .iter()
-        .filter(|entry| allow_multiline || !entry.command.contains(['\n', '\t']));
+    let eligible = eligible_candidates(candidates, allow_multiline);
     let shell = eligible.clone().filter(|entry| entry.shell_only);
     let shell_reservation = shell.clone().take(limit / 2).count();
     eligible

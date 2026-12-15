@@ -23,6 +23,36 @@ fn insertion_before_a_combining_mark_leaves_the_cursor_after_the_grapheme() {
 }
 
 #[test]
+fn external_insert_cancels_a_pending_vim_delete() {
+    let settings = EditorSettings::default();
+    for text in ["beta ", "\u{754c}"] {
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("alpha gamma".into()),
+            &settings,
+        );
+        set_cursor(&mut editor, "alpha ".len());
+
+        for input in [
+            EditorInput::Vim(VimKey::Text("d".into())),
+            EditorInput::Insert(text.into()),
+            EditorInput::Vim(VimKey::Text("b".into())),
+        ] {
+            assert_eq!(
+                apply_input(&mut editor, input, &settings),
+                EditOutcome::Updated
+            );
+        }
+
+        let view = editor.view(&settings);
+        assert_eq!(view.text, format!("alpha {text}gamma"));
+        assert_eq!(view.cursor, "alpha ".len());
+        assert!(!editor.is_vim_insert_mode());
+    }
+}
+
+#[test]
 fn imported_history_completes_commands_but_not_arguments() {
     let settings = EditorSettings {
         history_entries: vec![HistoryEntry::external("cargo test")],
@@ -145,6 +175,34 @@ fn history_completion_filters_unpasteable_entries_before_ranking() {
     assert_eq!(editor.view(&settings).completion.as_deref(), Some("safe"));
     apply_input(&mut editor, EditorInput::MoveRight, &settings);
     assert_eq!(editor.view(&settings).text, "echo safe");
+}
+
+#[test]
+fn command_word_completion_filters_unpasteable_history_entries() {
+    let mut settings = EditorSettings {
+        history_entries: ["uniline\nnext", "unitab\targ", "unicorn benign"]
+            .map(HistoryEntry::external)
+            .into(),
+        completion_words: vec!["unicycle".into()],
+        allow_multiline_history: false,
+        ..EditorSettings::default()
+    };
+    let mut editor = CommandEditor::new();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("echo ok | uni".into()),
+        &settings,
+    );
+
+    assert_eq!(
+        editor.displayed_view(&settings).candidates,
+        ["unicorn", "unicycle"]
+    );
+    settings.allow_multiline_history = true;
+    assert_eq!(
+        editor.displayed_view(&settings).candidates,
+        ["unicorn", "unitab", "uniline", "unicycle"]
+    );
 }
 
 #[test]

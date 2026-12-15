@@ -141,7 +141,6 @@ pub(crate) fn complete_current_prefix(
         && cycle.base == editor.buffer
         && cycle.advance()
     {
-        crate::editing::replace_history_edit_with_draft(editor);
         return EditOutcome::Updated;
     }
 
@@ -156,7 +155,6 @@ pub(crate) fn complete_current_prefix(
         CompletionOffer::Path(mut cycle) => {
             if cycle.advance() {
                 editor.path_cycle = Some(cycle);
-                crate::editing::replace_history_edit_with_draft(editor);
                 return EditOutcome::Updated;
             }
             CompletionOffer::Path(cycle)
@@ -327,11 +325,8 @@ fn command_history_completion_candidates(
     query: &str,
 ) -> Vec<CompletionCandidate> {
     let entries = history::commands(&editor.history, &settings.history_entries);
-    let candidates = entries
-        .iter()
-        .map(|entry| entry.command.as_str())
-        .filter(|command| settings.allow_multiline_history || !command.contains(['\n', '\t']))
-        .map(CommandWord::authored);
+    let candidates = history::eligible_candidates(&entries, settings.allow_multiline_history)
+        .map(|entry| CommandWord::authored(&entry.command));
     prefix_then_fuzzy_completion_candidates(
         query,
         candidates,
@@ -386,8 +381,7 @@ fn command_words<'a>(
     executables: &'a [String],
 ) -> Vec<CommandWord<'a>> {
     let mut seen = std::collections::HashSet::new();
-    entries
-        .iter()
+    history::eligible_candidates(entries, settings.allow_multiline_history)
         .filter_map(|entry| first_shell_word(&entry.command, settings.escape_character))
         .chain(settings.completion_words.iter().map(String::as_str))
         .chain(

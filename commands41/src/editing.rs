@@ -96,6 +96,7 @@ fn apply_editor_input(
             if text.is_empty() {
                 return EditOutcome::Ignored;
             }
+            editor.vim_pending = None;
             undo::begin_insert(editor, &text);
             completion::clear_completion_state(editor);
             replace_history_edit_with_draft(editor);
