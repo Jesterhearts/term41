@@ -1,10 +1,12 @@
 use config41::CursorShape;
 use font41::FontSystem;
+use font41::attrs::CellAttrs;
 use renderer41::frame_state::FrameCursor;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
 use renderer41::paint::TextCursor;
+use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::cell_background_spans;
 use renderer41::paint::gutter_fill_bg_for_col0;
 use renderer41::paint::resolve_painted_cell;
@@ -210,7 +212,7 @@ pub(super) fn paint_content(
             );
             continue;
         }
-        paint_decorations(buffer, paint, &drawable);
+        paint_decorations(buffer, paint, &drawable, blink_off, rapid_blink_off);
         let glyphs = collect_row_glyphs(
             font_system,
             snap,
@@ -276,6 +278,8 @@ fn paint_decorations(
     buffer: &mut [u32],
     paint: &RowPaint<'_>,
     drawable: &DrawableRow<'_>,
+    blink_off: bool,
+    rapid_blink_off: bool,
 ) {
     let RowPaint {
         snap,
@@ -292,6 +296,13 @@ fn paint_decorations(
         block_cursor,
     } = *drawable;
     for col in 0..visible_cols {
+        let attrs = row.attrs[col as usize];
+        if ((blink_off && attrs.contains(CellAttrs::BLINK))
+            || (rapid_blink_off && attrs.contains(CellAttrs::RAPID_BLINK)))
+            && blink_animation_enabled(snap, attrs)
+        {
+            continue;
+        }
         let cell_x = layout.gutter_px + col as f32 * cell_w;
         let painted = resolve_painted_cell(
             snap,
@@ -364,7 +375,6 @@ pub(super) fn paint_cursor_overlay(
 mod tests {
     use std::sync::Arc;
 
-    use font41::attrs::CellAttrs;
     use palette::Srgb;
     use terminal41::ColorSource;
     use terminal41::LineAttr;
@@ -393,6 +403,50 @@ mod tests {
     ) -> VisibleCursor {
         let (row, col) = snap.cursor.unwrap();
         VisibleCursor::new(snap, FrameCursor { row, col, shape })
+    }
+
+    #[test]
+    fn decoration_pixels_follow_the_text_blink_phase() {
+        let mut snap = test_snapshot(3, 1, &[0]);
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        let decorations =
+            CellAttrs::SINGLE_UNDERLINE | CellAttrs::OVERLINE | CellAttrs::STRIKETHROUGH;
+        row.attrs.copy_from_slice(&[
+            decorations | CellAttrs::BLINK,
+            decorations | CellAttrs::RAPID_BLINK,
+            decorations,
+        ]);
+        row.fg.fill(Srgb::new(255, 255, 255));
+        let layout = layout(8.0, 16.0);
+        let paint = RowPaint {
+            snap: &snap,
+            layout: &layout,
+            width: 24,
+            height: 16,
+            has_background_image: false,
+        };
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut glyph_cache = GlyphCache::new();
+        for (slow_off, rapid_off) in [(true, false), (false, true)] {
+            let mut pixels = [0; 24 * 16];
+            paint_content(
+                &mut pixels,
+                &paint,
+                None,
+                &mut fonts,
+                &mut glyph_cache,
+                slow_off,
+                rapid_off,
+                false,
+            );
+            for line in [0, 7, 15] {
+                for (col, off) in [slow_off, rapid_off, false].into_iter().enumerate() {
+                    let start = line * 24 + col * 8;
+                    let expected = if off { 0 } else { 0xffffff };
+                    assert_eq!(pixels[start..start + 8], [expected; 8]);
+                }
+            }
+        }
     }
 
     #[test]

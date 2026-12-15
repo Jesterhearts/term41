@@ -4,6 +4,7 @@ use std::time::Instant;
 use config41::CursorShape;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
+use palette::Srgba;
 use renderer41::TabId;
 use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
@@ -11,6 +12,7 @@ use renderer41::frame_state::blink_phase_off;
 use renderer41::frame_state::cursor_blink_phase;
 use renderer41::frame_state::next_text_blink_deadline;
 use renderer41::frame_state::terminal_cursor;
+use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::cell_background_spans;
 use renderer41::paint::row_blink_attrs;
 use renderer41::row_cache::RowChanges;
@@ -467,23 +469,14 @@ fn append_row_geometry(
             );
         }
 
-        renderer41::decorations::cell_decoration_spans(
+        append_cell_decorations(
             snap,
             snap_row,
             col as usize,
             (x, y, effective_cell_w, layout.cell_h),
-            painted.fg.color,
-            |(x, y, w, h), color| {
-                push_rect(
-                    x,
-                    y,
-                    w,
-                    h,
-                    pack_color(&color, painted.fg.alpha),
-                    &mut geometry.decorations.vertices,
-                    &mut geometry.decorations.indices,
-                )
-            },
+            painted.fg,
+            (blink_off, rapid_blink_off),
+            &mut geometry.decorations,
         );
     }
 
@@ -507,6 +500,42 @@ fn append_row_geometry(
         geometry,
     );
     cutouts
+}
+
+fn append_cell_decorations(
+    snap: &TermSnapshot,
+    row: &RowSnapshot,
+    col: usize,
+    rect: (f32, f32, f32, f32),
+    fg: Srgba<u8>,
+    (blink_off, rapid_blink_off): (bool, bool),
+    geometry: &mut super::geometry::BgGeometry,
+) {
+    let attrs = row.attrs[col];
+    if ((blink_off && attrs.contains(CellAttrs::BLINK))
+        || (rapid_blink_off && attrs.contains(CellAttrs::RAPID_BLINK)))
+        && blink_animation_enabled(snap, attrs)
+    {
+        return;
+    }
+    renderer41::decorations::cell_decoration_spans(
+        snap,
+        row,
+        col,
+        rect,
+        fg.color,
+        |(x, y, w, h), color| {
+            push_rect(
+                x,
+                y,
+                w,
+                h,
+                pack_color(&color, fg.alpha),
+                &mut geometry.vertices,
+                &mut geometry.indices,
+            );
+        },
+    );
 }
 
 fn append_block_separator_row(
@@ -691,6 +720,33 @@ mod tests {
 
     use super::super::tests::snapshot;
     use super::*;
+
+    #[test]
+    fn cell_decoration_geometry_follows_the_text_blink_phase() {
+        let mut snap = snapshot(1, 1);
+        let decorations =
+            CellAttrs::SINGLE_UNDERLINE | CellAttrs::OVERLINE | CellAttrs::STRIKETHROUGH;
+        for (attrs, slow_off, rapid_off, quads) in [
+            (CellAttrs::BLINK, false, true, 3),
+            (CellAttrs::BLINK, true, false, 0),
+            (CellAttrs::RAPID_BLINK, true, false, 3),
+            (CellAttrs::RAPID_BLINK, false, true, 0),
+            (CellAttrs::empty(), true, true, 3),
+        ] {
+            Arc::make_mut(&mut snap.rows[0]).attrs[0] = attrs | decorations;
+            let mut geometry = RowGeometry::default().decorations;
+            append_cell_decorations(
+                &snap,
+                &snap.rows[0],
+                0,
+                (0.0, 0.0, 8.0, 16.0),
+                Srgba::new(255, 255, 255, 255),
+                (slow_off, rapid_off),
+                &mut geometry,
+            );
+            assert_eq!(geometry.vertices.len(), quads * 4, "{attrs:?}");
+        }
+    }
 
     #[test]
     fn block_separator_leaves_the_surface_base_visible() {

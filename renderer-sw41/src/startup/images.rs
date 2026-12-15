@@ -77,6 +77,7 @@ pub(super) fn paint_cached_background(
     true
 }
 
+/// Return whether at least one image covered a pixel after clipping.
 pub(super) fn paint_visible_images(
     buffer: &mut [u32],
     width: usize,
@@ -84,7 +85,8 @@ pub(super) fn paint_visible_images(
     visible_images: &[VisibleImage],
     layout: &FrameLayout,
     content_clip: ClipRect,
-) {
+) -> bool {
+    let mut painted = false;
     for image in visible_images {
         let Some(frame) = image.image.frames.get(image.frame_index) else {
             continue;
@@ -99,7 +101,7 @@ pub(super) fn paint_visible_images(
 
         let (dst_x, dst_y, dst_w, dst_h) = layout.image_rect(image);
         let clip = content_clip.for_image(image, layout);
-        blit_scaled_rgba(
+        painted |= blit_scaled_rgba(
             buffer,
             width,
             height,
@@ -115,6 +117,7 @@ pub(super) fn paint_visible_images(
             1.0,
         );
     }
+    painted
 }
 
 fn blit_scaled_rgba(
@@ -131,9 +134,9 @@ fn blit_scaled_rgba(
     [source_x, source_y, src_w, src_h]: [usize; 4],
     pixels: &[u8],
     dim: f32,
-) {
+) -> bool {
     if dst_w <= 0.0 || dst_h <= 0.0 {
-        return;
+        return false;
     }
     let expected = stride.saturating_mul(rows).saturating_mul(4);
     if src_w == 0
@@ -142,7 +145,7 @@ fn blit_scaled_rgba(
         || source_x.saturating_add(src_w) > stride
         || source_y.saturating_add(src_h) > rows
     {
-        return;
+        return false;
     }
     let pixels = &pixels[(source_y * stride + source_x) * 4..];
 
@@ -153,7 +156,7 @@ fn blit_scaled_rgba(
     let max_x = first_pixel((dst_x + dst_w).min(clip_right)).min(width);
     let max_y = first_pixel((dst_y + dst_h).min(clip_bottom)).min(height);
     if min_x >= max_x || min_y >= max_y {
-        return;
+        return false;
     }
 
     let scale_x = src_w as f32 / dst_w;
@@ -198,6 +201,7 @@ fn blit_scaled_rgba(
             );
         }
     }
+    true
 }
 
 fn sample_area_rgba(

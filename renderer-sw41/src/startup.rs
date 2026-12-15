@@ -549,7 +549,6 @@ fn paint_frame(
     let (has_wallpaper, background_deadline) = background.map_or((false, None), |background| {
         background.paint(buffer, width, height)
     });
-    let has_background = has_wallpaper || !images.behind_background.is_empty();
     let tab_sampled_at = Instant::now();
     let tab_tooltip = paint_tab_bar(
         font_system,
@@ -566,7 +565,7 @@ fn paint_frame(
         maximized,
         tab_sampled_at.duration_since(app_started),
     );
-    paint_visible_images(
+    let has_deep_images = paint_visible_images(
         buffer,
         width,
         height,
@@ -581,7 +580,7 @@ fn paint_frame(
         layout: &layout,
         width,
         height,
-        has_background_image: has_background,
+        has_background_image: has_wallpaper || has_deep_images,
     };
     rows::paint_backgrounds(buffer, &row_paint, cursor.as_ref());
     paint_visible_images(
@@ -1593,6 +1592,55 @@ mod tests {
         assert_eq!(buffer[7], 0x0800f7);
         assert_eq!(buffer[8], 0);
         assert_eq!(buffer[16 * 16], 0);
+    }
+
+    #[test]
+    fn clipped_deep_kitty_images_do_not_change_cell_background_blending() {
+        let mut term = terminal41::test_support::TestTerm::new(1, 1, 0, 8, 8);
+        term.process(
+            b"\x1b]11;#ff0000\x07\
+              \x1b]21;transparent_background_color1=blue@0.5\x07\
+              \x1b_Ga=T,i=42,f=32,s=1,v=1,c=1,r=1,C=1,z=-1073741825;AP8A/w==\x1b\\\
+              \x1b[H\x1b[48;2;0;0;255m ",
+        );
+        let (_, snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let mut snap = snapshots.output_buffer().as_ref().clone();
+        snap.cursor = None;
+        let image = terminal41::view::visible_images(
+            term.active(),
+            term.viewport(),
+            term.cell_height(),
+            term.cell_width(),
+            term.kitty_images(),
+            term.palette(),
+            Instant::now(),
+        )
+        .next()
+        .expect("deep Kitty image");
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        fonts.cell_width = 8;
+        fonts.cell_height = 8;
+        for (screen_col, expected) in [(0, 0x007f80), (1, 0x000080)] {
+            let mut image = image.clone();
+            image.screen_col = screen_col;
+            let frame = build_startup_frame(snap.clone(), vec![image], 0, Duration::ZERO);
+            let mut pixels = [0; 8 * 8];
+            paint_frame(
+                &mut pixels,
+                winit::dpi::PhysicalSize::new(8, 8),
+                &mut fonts,
+                &mut GlyphCache::new(),
+                frame,
+                TerminalFrameMode::Live,
+                Instant::now(),
+                false,
+                None,
+                None,
+                &Overlays::default().resolve(),
+                StartupChrome::default(),
+            );
+            assert_eq!(pixels, [expected; 8 * 8], "image column {screen_col}");
+        }
     }
 
     #[test]
