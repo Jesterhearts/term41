@@ -6,6 +6,7 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
@@ -86,7 +87,7 @@ impl ClosingRecording {
         &self,
         result: &RecordingResult,
     ) -> bool {
-        Arc::ptr_eq(&self.activity.0, &result._activity.0)
+        Arc::ptr_eq(&self.activity.0, &result.pending.activity.0)
     }
 
     #[cfg(test)]
@@ -111,6 +112,7 @@ impl ClosingRecording {
 #[derive(Default)]
 struct RecorderState {
     active: Option<RecordingQueue>,
+    pending_results: Vec<RecordingActivity>,
     closed: bool,
 }
 
@@ -127,6 +129,7 @@ struct RecordingJob {
     end: Arc<Mutex<RecordingEnd>>,
     finished: Box<dyn FnOnce(RecordingResult) + Send>,
     activity: RecordingActivity,
+    recorder: Weak<Mutex<RecorderState>>,
 }
 
 pub(crate) struct PreparedRecording {
@@ -167,7 +170,23 @@ impl From<terminal41::TerminalOutputEnd> for RecordingEnd {
 pub(crate) struct RecordingResult {
     pub(crate) path: PathBuf,
     pub(crate) end: RecordingEnd,
-    _activity: RecordingActivity,
+    pending: PendingRecordingResult,
+}
+
+struct PendingRecordingResult {
+    recorder: Weak<Mutex<RecorderState>>,
+    activity: RecordingActivity,
+}
+
+impl Drop for PendingRecordingResult {
+    fn drop(&mut self) {
+        if let Some(recorder) = self.recorder.upgrade() {
+            recorder
+                .lock()
+                .pending_results
+                .retain(|activity| !Arc::ptr_eq(&activity.0, &self.activity.0));
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -263,12 +282,21 @@ impl PreparedRecording {
                         RecordingEnd::StartFailed(error)
                     }
                 };
+                if let Some(recorder) = job.recorder.upgrade() {
+                    let mut state = recorder.lock();
+                    // A close request can arrive before the completion event.
+                    state.pending_results.push(job.activity.clone());
+                    state.active.take();
+                }
                 (job.finished)(RecordingResult {
                     path: worker_path,
                     end,
                     // Keep the event loop alive until it receives the result,
                     // even when the window closed during the final flush.
-                    _activity: job.activity,
+                    pending: PendingRecordingResult {
+                        recorder: job.recorder,
+                        activity: job.activity,
+                    },
                 });
             });
         match worker {
@@ -362,18 +390,13 @@ impl RecorderControl {
         }
         let (sender, receiver) = mpsc::sync_channel(RECORDING_QUEUE_CHUNKS);
         let end = Arc::new(Mutex::new(RecordingEnd::TerminalWorkerFailed));
-        let control = Arc::downgrade(&self.state);
         let activity = RecordingActivity::new();
         let job = RecordingJob {
             receiver,
             end: end.clone(),
             activity: activity.clone(),
-            finished: Box::new(move |result| {
-                if let Some(control) = control.upgrade() {
-                    control.lock().active.take();
-                }
-                finished(result);
-            }),
+            finished: Box::new(finished),
+            recorder: Arc::downgrade(&self.state),
         };
         if prepared.activate.send(job).is_err() {
             return Err(io::Error::other(
@@ -413,6 +436,21 @@ impl RecorderControl {
             recorder: self.clone(),
             activity: active.activity.clone(),
         })
+    }
+
+    /// Snapshot active recordings and recordings with a pending completion
+    /// event.
+    pub(crate) fn recordings_to_close(&self) -> Vec<ClosingRecording> {
+        let state = self.state.lock();
+        state
+            .pending_results
+            .iter()
+            .chain(state.active.as_ref().map(|active| &active.activity))
+            .map(|activity| ClosingRecording {
+                recorder: self.clone(),
+                activity: activity.clone(),
+            })
+            .collect()
     }
 
     pub(crate) fn finish_session(

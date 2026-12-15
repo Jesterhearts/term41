@@ -316,10 +316,13 @@ fn finalize_recordings(
     let recordings: Vec<_> = tabs
         .iter()
         .filter_map(|id| host.input.endpoints.get(id))
-        .filter_map(|endpoint| {
-            let recording = endpoint.recorder.begin_finish()?;
-            recording.drain(endpoint.terminal_worker.upgrade().as_deref());
-            Some(recording)
+        .flat_map(|endpoint| {
+            let recordings = endpoint.recorder.recordings_to_close();
+            let worker = endpoint.terminal_worker.upgrade();
+            for recording in &recordings {
+                recording.drain(worker.as_deref());
+            }
+            recordings
         })
         .collect();
     if recordings.is_empty() {
@@ -521,6 +524,71 @@ fn recording_preparation_is_canceled_or_finalized_when_the_window_closes() {
         }
         assert!(host.modals.recording_popup.is_none());
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn close_waits_for_an_already_queued_flush_failure() {
+    use std::io;
+    use std::io::Write;
+    use std::time::Duration;
+
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+
+    struct FailingFlush;
+
+    impl Write for FailingFlush {
+        fn write(
+            &mut self,
+            bytes: &[u8],
+        ) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::other("test flush failure"))
+        }
+    }
+
+    let (mut host, events) = super::test_support::headless_host();
+    let (send, actions) = std::sync::mpsc::channel();
+    host.render.event_tx = send;
+    let id = TabId(1);
+    let (mut endpoint, _pty, _reader) =
+        super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+    endpoint.recording_start = RecordingStart::Preparing;
+    let recorder = endpoint.recorder.clone();
+    host.input.endpoints.insert(id, endpoint);
+    let dir = tempfile::tempdir().unwrap();
+    let prepared =
+        PreparedRecording::with_test_writer(dir.path().join("session.rec"), FailingFlush);
+    finish_recording_start(&mut host, id, prepared);
+    recorder.stop();
+
+    let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) =
+        events.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected the recording to finish");
+    };
+    assert!(matches!(result.end, RecordingEnd::Io(_)));
+    assert!(!recorder.is_busy());
+
+    finalize_recordings_before_close(&mut host, vec![id]);
+    assert!(actions.try_recv().is_err());
+    settle_close_recording(&mut host, &result);
+    assert!(matches!(
+        host.modals.recording_popup,
+        Some(RecordingPopupState::FinishingWindow {
+            ref recordings,
+            failed: true,
+            ..
+        }) if recordings.is_empty()
+    ));
+    assert!(actions.try_recv().is_err());
+    drop(result);
+    assert!(recorder.recordings_to_close().is_empty());
 }
 
 #[cfg(all(test, unix))]
