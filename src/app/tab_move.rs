@@ -96,8 +96,8 @@ impl AppHost {
         id: TabId,
         destination: MoveDestination,
     ) {
-        #[cfg(target_os = "macos")]
-        if self.quit.is_some() {
+        #[cfg(any(target_os = "macos", test))]
+        if !matches!(self.quit, super::quit::Quit::Idle) {
             return;
         }
         if let MoveDestination::Existing { window, .. } = destination
@@ -744,6 +744,21 @@ mod tests {
     const MOVED: TabId = TabId(1);
     const NEIGHBOR: TabId = TabId(2);
     const CLOSING: TabId = TabId(3);
+
+    #[test]
+    fn tab_moves_wait_until_quit_review_is_canceled() {
+        let (mut fixture, _target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        fixture.app.last_focused = Some(fixture.destination.id);
+        fixture.app.quit.request();
+        fixture.app.advance_quit();
+
+        fixture.begin_move_to_existing_window();
+        assert!(fixture.app.pending_moves.is_empty());
+
+        assert!(fixture.app.cancel_quit(fixture.destination));
+        fixture.begin_move_to_existing_window();
+        assert!(fixture.app.pending_moves.contains_key(&MOVED));
+    }
 
     struct TransferFixture {
         app: AppHost,
