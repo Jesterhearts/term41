@@ -2,6 +2,34 @@
 
 All notable changes to `term41` are documented here.
 
+## [0.3.1] - 2026-12-16
+
+Summarizes changes since `0.3.0`.
+
+### Added
+
+- Get a notification when a command finishes in an unfocused window.
+- Set the log level in `config.toml` or from the command palette. Logs rotate daily, and term41
+  keeps up to seven files.
+- Apps can use Kitty color controls to set background transparency by color and save and restore the
+  terminal palette.
+
+### Changed
+
+- At startup, term41 asks before deleting saved commands to meet a lower history limit.
+- Video wallpapers show a cached frame while the terminal starts.
+
+### Fixed
+
+- Preserved multiline Bash history entries with nested substitutions and here-documents. Zsh history
+  imports now respect custom filters.
+- Fixed misdirected clicks during tab switches and canceled pending editor pastes when another
+  program took control of the terminal.
+- Fixed text wrapping during DEC screen edits, placement of scaled Kitty text, and keypad reports
+  for apps using the Kitty keyboard protocol.
+- Restored config reloads on Linux after saves through hard links. On Windows, executable lookup now
+  prefers programs over extensionless wrappers earlier on `PATH`.
+
 ## [0.3.0] - 2026-12-12
 
 Summarizes changes since `0.2.2`.
@@ -294,3 +322,4 @@ Generated from the changes between tags `0.1.0` and `0.1.1`.
 [0.2.1]: https://gitlab.com/Jesterhearts/term41/compare/0.2.0...0.2.1
 [0.2.2]: https://gitlab.com/Jesterhearts/term41/compare/0.2.1...0.2.2
 [0.3.0]: https://gitlab.com/Jesterhearts/term41/compare/0.2.2...0.3.0
+[0.3.1]: https://gitlab.com/Jesterhearts/term41/compare/0.3.0...0.3.1

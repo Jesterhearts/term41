@@ -51,8 +51,9 @@ What I wanted out of this terminal was pretty straightforward:
   and user-defined keys
 - shell integration, tabs, scrollback search, hyperlinks, and background images
 
-In [0.3.0](CHANGELOG.md), you can move live tabs between windows, review incoming file downloads,
-and install a software-only build without GPU dependencies.
+In [0.3.1](CHANGELOG.md), you can get notified when a command finishes in an unfocused window and
+change the log level from the command palette. Apps can also use Kitty color controls to make
+individual cell backgrounds transparent.
 
 <details>
 <summary><strong>Protocol and Spec Compatibility</strong></summary>
@@ -206,7 +207,7 @@ cargo run --release
 Releases are source-only. To build and install from the GitLab tag into your Cargo binary directory:
 
 ```sh
-cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.3.0 --locked term41
+cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.3.1 --locked term41
 ```
 
 The default install enables OxideAV-backed GIF/video decoding, Vulkan rendering, and Wayland
@@ -214,7 +215,7 @@ data-control clipboard support. For software rendering without `renderer-hw41`, 
 default features, use:
 
 ```sh
-cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.3.0 --locked --no-default-features term41
+cargo install --git https://gitlab.com/Jesterhearts/term41.git --tag 0.3.1 --locked --no-default-features term41
 ```
 
 After upgrading, close all term41 windows before launching the new version. Otherwise, the running
