@@ -75,9 +75,9 @@ impl CapturedWindowEvent {
         // A pending window can replay these events after the native locks have
         // changed.
         let lock_keys = match &event {
-            WindowEvent::Focused(true)
-            | WindowEvent::KeyboardInput { .. }
-            | WindowEvent::Ime(_) => read_lock_keys(&event),
+            WindowEvent::Focused(_) | WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_) => {
+                read_lock_keys(&event)
+            }
             _ => None,
         };
         Self { event, lock_keys }
@@ -620,6 +620,13 @@ impl AppHost {
                 .get(&id)
                 .map(PendingWindow::window)
                 .or_else(|| self.windows.get(&id)?.window.as_deref())?;
+            if matches!(event, WindowEvent::Focused(false)) {
+                #[cfg(target_os = "linux")]
+                if self.wayland_lock_keys.is_none() {
+                    self.x11_lock_keys.read(window, event);
+                }
+                return None;
+            }
             #[cfg(target_os = "linux")]
             let keys = self.wayland_lock_keys.as_mut().map_or_else(
                 || self.x11_lock_keys.read(window, event),

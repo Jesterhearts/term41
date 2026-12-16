@@ -32,8 +32,11 @@ impl X11LockKeys {
             // Key selection is nonexclusive and only covers our own windows.
             let selected = indicators.connection.change_window_attributes(
                 window,
-                &xproto::ChangeWindowAttributesAux::new()
-                    .event_mask(xproto::EventMask::KEY_PRESS | xproto::EventMask::KEY_RELEASE),
+                &xproto::ChangeWindowAttributesAux::new().event_mask(
+                    xproto::EventMask::KEY_PRESS
+                        | xproto::EventMask::KEY_RELEASE
+                        | xproto::EventMask::FOCUS_CHANGE,
+                ),
             );
             if let Ok(cookie) = selected {
                 cookie.ignore_error();
@@ -76,36 +79,42 @@ struct Indicators {
 }
 
 #[derive(PartialEq, Eq)]
-struct Key {
-    window: xproto::Window,
-    code: u32,
-    state: ElementState,
+enum Input {
+    Key {
+        window: xproto::Window,
+        code: u32,
+        state: ElementState,
+    },
+    FocusOut(xproto::Window),
 }
 
 struct KeySnapshots {
     current: KittyKeys,
     delivered: KittyKeys,
-    // Either connection can receive a key ahead of the other.
-    pending: VecDeque<(Key, KittyKeys)>,
+    // Either connection can receive an event ahead of the other.
+    pending: VecDeque<(Input, KittyKeys)>,
 }
 
 impl KeySnapshots {
     fn record(
         &mut self,
-        key: Key,
+        input: Input,
     ) {
         const MAX_PENDING: usize = 512;
         if self.pending.len() == MAX_PENDING {
             self.pending.pop_front();
         }
-        self.pending.push_back((key, self.current));
+        self.pending.push_back((input, self.current));
     }
 
     fn take(
         &mut self,
-        key: &Key,
+        input: &Input,
     ) -> Option<KittyKeys> {
-        let index = self.pending.iter().position(|(native, _)| native == key)?;
+        let index = self
+            .pending
+            .iter()
+            .position(|(native, _)| native == input)?;
         // The input method can filter earlier keys from Winit's stream.
         let (_, locks) = self.pending.drain(..=index).next_back()?;
         self.delivered = locks;
@@ -187,6 +196,13 @@ impl Indicators {
         window: xproto::Window,
         event: &WindowEvent,
     ) -> KittyKeys {
+        if let WindowEvent::Focused(false) = event {
+            // Retire keys Winit filtered in the old focus period. Stop at the
+            // matching native event so later keys keep their own snapshots.
+            return self
+                .snapshot(&Input::FocusOut(window))
+                .unwrap_or(self.keys.delivered);
+        }
         if let WindowEvent::KeyboardInput {
             event,
             is_synthetic: false,
@@ -197,22 +213,15 @@ impl Indicators {
                 .to_scancode()
                 .and_then(|code| code.checked_add(8))
         {
-            let key = Key {
+            let input = Input::Key {
                 window,
                 code,
                 state: event.state,
             };
-            return self
-                .keys
-                .take(&key)
-                .or_else(|| {
-                    self.drain(Some(&key));
-                    self.keys.take(&key)
-                })
-                .unwrap_or(self.keys.delivered);
+            return self.snapshot(&input).unwrap_or(self.keys.delivered);
         }
-        // A focus or IME event has no physical key to match. Do not publish
-        // a newer lock state ahead of keys waiting to be delivered.
+        // Do not publish a newer lock state ahead of input waiting to be
+        // delivered.
         if self.keys.pending.is_empty() {
             self.drain(None);
         }
@@ -222,14 +231,24 @@ impl Indicators {
             .map_or(self.keys.current, |(_, locks)| *locks)
     }
 
+    fn snapshot(
+        &mut self,
+        input: &Input,
+    ) -> Option<KittyKeys> {
+        self.keys.take(input).or_else(|| {
+            self.drain(Some(input));
+            self.keys.take(input)
+        })
+    }
+
     fn drain(
         &mut self,
-        wanted: Option<&Key>,
+        wanted: Option<&Input>,
     ) {
         // Sample in server order on one connection, even if Winit's separate
         // connection still has keys waiting for dispatch.
         while let Ok(Some((event, sequence))) = self.connection.poll_for_event_with_sequence() {
-            let key = match event {
+            let input = match event {
                 Event::XkbIndicatorStateNotify(event) if sequence >= self.initial_sequence => {
                     self.keys.current = super::from_states(
                         event.state & self.caps_mask != 0,
@@ -237,21 +256,22 @@ impl Indicators {
                     );
                     None
                 }
-                Event::KeyPress(event) => Some(Key {
+                Event::KeyPress(event) => Some(Input::Key {
                     window: event.event,
                     code: event.detail.into(),
                     state: ElementState::Pressed,
                 }),
-                Event::KeyRelease(event) => Some(Key {
+                Event::KeyRelease(event) => Some(Input::Key {
                     window: event.event,
                     code: event.detail.into(),
                     state: ElementState::Released,
                 }),
+                Event::FocusOut(event) => Some(Input::FocusOut(event.event)),
                 _ => None,
             };
-            if let Some(key) = key {
-                let stop = wanted.is_none_or(|wanted| *wanted == key);
-                self.keys.record(key);
+            if let Some(input) = input {
+                let stop = wanted.is_none_or(|wanted| *wanted == input);
+                self.keys.record(input);
                 if stop {
                     break;
                 }
@@ -273,7 +293,7 @@ fn later_lock_changes_do_not_affect_buffered_keys() {
         delivered: KittyKeys::empty(),
         pending: VecDeque::new(),
     };
-    let keypad = |window| Key {
+    let keypad = |window| Input::Key {
         window,
         code: 87,
         state: ElementState::Pressed,
@@ -284,4 +304,28 @@ fn later_lock_changes_do_not_affect_buffered_keys() {
     keys.record(keypad(1));
     assert_eq!(keys.take(&keypad(1)), Some(KittyKeys::NUM_LOCK));
     assert_eq!(keys.take(&keypad(1)), Some(KittyKeys::empty()));
+}
+
+#[test]
+fn refocus_skips_filtered_key_and_preserves_new_key_snapshots() {
+    let mut keys = KeySnapshots {
+        current: KittyKeys::empty(),
+        delivered: KittyKeys::empty(),
+        pending: VecDeque::new(),
+    };
+    let key = || Input::Key {
+        window: 1,
+        code: 38,
+        state: ElementState::Pressed,
+    };
+    keys.record(key());
+    keys.record(Input::FocusOut(1));
+    keys.current = KittyKeys::CAPS_LOCK;
+    keys.record(key());
+    keys.current = KittyKeys::empty();
+    keys.record(key());
+
+    assert_eq!(keys.take(&Input::FocusOut(1)), Some(KittyKeys::empty()));
+    assert_eq!(keys.take(&key()), Some(KittyKeys::CAPS_LOCK));
+    assert_eq!(keys.take(&key()), Some(KittyKeys::empty()));
 }
