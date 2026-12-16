@@ -148,6 +148,28 @@ fn disabling_margins_preserves_saved_wrap_at_the_end_of_a_double_width_row() {
 }
 
 #[test]
+fn changing_right_margin_preserves_the_saved_visible_column() {
+    for (position, col) in [(b"".as_slice(), 4), (b"\x1b[6G", 5)] {
+        let mut term = TestTerm::new(10, 4, 0, 16, 8);
+        term.process(b"\x1b[?69h\x1b[3;5s\x1b[5GX");
+        term.process(position);
+        term.process(b"\x1b7\x1b[3;8s\x1b8y");
+
+        assert_eq!(term.visible_row(0).cells()[col], "y");
+        assert_eq!(term.cursor(), (0, col as u32 + 1));
+    }
+}
+
+#[test]
+fn changing_only_left_margin_preserves_saved_pending_wrap() {
+    let mut term = TestTerm::new(10, 4, 0, 16, 8);
+    term.process(b"\x1b[?69h\x1b[3;5s\x1b[5GX\x1b7\x1b[2;5s\x1b8y");
+
+    assert_eq!(term.visible_row(0).cells()[4], "X");
+    assert_eq!(term.visible_row(1).cells()[1], "y");
+}
+
+#[test]
 fn invalid_horizontal_margins_preserve_pending_wrap() {
     for invalid in [b"\x1b[3;3s", b"\x1b[2;5s"] {
         let mut term = TestTerm::new(4, 2, 0, 16, 8);

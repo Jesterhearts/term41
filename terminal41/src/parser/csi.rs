@@ -738,6 +738,9 @@ fn apply_main_csi(
             if left >= right || right >= viewport.cols {
                 return;
             }
+            if right != screen.right_margin {
+                screen::cancel_saved_interior_margin_wrap(screen, &viewport);
+            }
             screen.last_char = None;
             screen.left_margin = left;
             screen.right_margin = right;

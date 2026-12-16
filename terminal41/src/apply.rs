@@ -265,11 +265,19 @@ pub(crate) fn apply(
         ))
     .then(|| screen::reading_position(&terminal.active, &terminal.viewport))
     .flatten();
-    // OSC 66 can start with a combining mark just like a printable text run.
+    // OSC 66 can extend the previous grapheme. SGR leaves that grapheme in
+    // place and changes only the style of subsequent cells.
     if !matches!(
         action,
         dispatch::TerminalAction::Basic(_)
             | dispatch::TerminalAction::Osc(dispatch::OscAction::TextSizing(_))
+            | dispatch::TerminalAction::Csi(dispatch::CsiAction::Parsed(
+                crate::ParsedCsiAction::Main(
+                    crate::parser::MainCsiAction::SetGraphicsRendition { .. }
+                ) | crate::ParsedCsiAction::StatusLine(
+                    crate::parser::StatusLineCsiAction::SetGraphicsRendition { .. }
+                )
+            ))
     ) {
         terminal.active.grapheme_continuation = false;
     }
@@ -386,6 +394,35 @@ pub(crate) fn apply(
     }
     snapshot_dirty::mark_snapshot_dirty_after(terminal, dirty_before, dirty_scope, search_scope);
     pending
+}
+
+#[cfg(test)]
+#[test]
+fn grapheme_continuation_survives_sgr_until_cursor_movement() {
+    use crate::ColorSource;
+    use crate::test_support::TestTerm;
+
+    for (motion, expected) in [("", "e\u{0301}"), ("\x1b[2G", "e")] {
+        let mut term = TestTerm::new_80x24();
+        term.process(format!("\x1b[?2027he\x1b[31m{motion}\u{0301}X").as_bytes());
+
+        let row = term.visible_row(0);
+        assert_eq!(&row.cells()[..2], &[expected, "X"]);
+        assert_eq!(row.fg_sources()[0], ColorSource::Default);
+        assert_eq!(row.fg_sources()[1], ColorSource::Indexed(1));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn status_line_grapheme_continuation_survives_sgr() {
+    use crate::test_support::TestTerm;
+
+    let mut term = TestTerm::new_80x24();
+    term.process("\x1b[?2027h\x1b[2$~\x1b[1$}e\x1b[31m\u{0301}X".as_bytes());
+
+    let status = term.active.status_line.as_ref().unwrap();
+    assert_eq!(&status.row.cells()[..2], &["e\u{0301}", "X"]);
 }
 
 #[cfg(test)]

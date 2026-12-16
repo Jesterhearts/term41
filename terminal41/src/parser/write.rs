@@ -24,6 +24,7 @@ use crate::screen;
 use crate::screen::PrintedCell;
 use crate::screen::StatusLine;
 use crate::screen::grid;
+use crate::screen::row::CellSpace;
 use crate::screen::row::blank_cell;
 use crate::screen::row::continuation_cell;
 use crate::screen::scroll;
@@ -498,6 +499,7 @@ fn extend_grapheme(
     let col = cell_anchor(&row.cells, tail);
     let old_width = cell_width_at(&row.cells, col);
     if row.sized_text_at(tail).is_some()
+        || !can_extend_cell(row, col)
         || font41::drcs_cell_text(&row.cells[col]) != row.cells[col]
     {
         return false;
@@ -564,6 +566,7 @@ fn extend_grapheme(
         } else {
             width = old_width;
         }
+        set_target_last_char_after_in_place_extension(screen, viewport, target, combined, width);
     } else {
         if let Some((fit, fitted_width)) = relocation {
             let row = target_row_mut(screen, viewport, target).unwrap();
@@ -605,8 +608,8 @@ fn extend_grapheme(
             &combined,
         );
         advance_target_cursor(screen, target, width as u32);
+        set_target_last_char(screen, target, combined, width);
     }
-    set_target_last_char(screen, target, combined, width);
     true
 }
 
@@ -681,9 +684,14 @@ fn put_char_impl(
     insert_mode: bool,
     legacy_emoji_compatibility: bool,
 ) -> bool {
+    let cursor_col = target_cursor_col(screen, target);
     if let Some((text, width)) = extend_sized_predecessor(screen, viewport, target, &s, insert_mode)
     {
-        set_target_last_char(screen, target, text, width);
+        if target_cursor_col(screen, target) == cursor_col {
+            set_target_last_char_after_in_place_extension(screen, viewport, target, text, width);
+        } else {
+            set_target_last_char(screen, target, text, width);
+        }
         return true;
     }
     if legacy_emoji_compatibility && is_legacy_emoji_zero_width_control(&s) {
@@ -713,7 +721,7 @@ fn put_char_impl(
             try_extend_prev_cell(screen, viewport, target, &s, legacy_emoji_compatibility)
     {
         trace!("Combining with previous cell to form {:?}", combined);
-        set_target_last_char(screen, target, combined, width);
+        set_target_last_char_after_in_place_extension(screen, viewport, target, combined, width);
         return true;
     }
 
@@ -781,6 +789,7 @@ fn put_8bit_byte_impl(
     if charset::gr_byte_is_ignored(byte, charset, screen.upss) {
         return;
     }
+    screen.charset.single_shift = None;
     let ch = charset::translate_gr_byte(byte, charset, screen.nrc_mode, screen.upss)
         .unwrap_or_else(|| {
             let ch = char::from(byte);
@@ -1273,6 +1282,25 @@ fn set_target_last_char(
     }
 }
 
+fn set_target_last_char_after_in_place_extension(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    target: WriteTarget,
+    text: SmolStr,
+    width: usize,
+) {
+    // Cursor addressing clears last_char. At the first column outside the
+    // margin, restoring it would turn an in-place edit into pending wrap.
+    if matches!(target, WriteTarget::Main { .. })
+        && screen.cursor.col == screen.right_margin + 1
+        && screen.last_char.is_none()
+        && screen.cursor.col < current_row_display_cols(screen, viewport)
+    {
+        return;
+    }
+    set_target_last_char(screen, target, text, width);
+}
+
 fn target_last_char(
     screen: &Screen,
     target: WriteTarget,
@@ -1551,11 +1579,8 @@ fn try_extend_row_cell(
     if prev.len().saturating_add(s.len()) > MAX_CELL_TEXT_BYTES {
         return None;
     }
-    if prev.as_str() == " " || prev.is_empty() {
-        trace!(
-            "Previous cell is {}, cannot combine",
-            if prev.is_empty() { "empty" } else { "a space" }
-        );
+    if !can_extend_cell(row, col) {
+        trace!("Previous cell has no printed text, cannot combine");
         return None;
     }
     if font41::drcs_cell_text(prev) != prev.as_str() {
@@ -1583,6 +1608,14 @@ fn try_extend_row_cell(
     row.invalidate_kitty_placeholders();
     row.cells[col] = combined.clone();
     Some((combined, cell_width_at(&row.cells, col)))
+}
+
+fn can_extend_cell(
+    row: &Row,
+    col: usize,
+) -> bool {
+    let text = &row.cells[col];
+    !text.is_empty() && (text != " " || row.spaces[col] == CellSpace::Printed)
 }
 
 const MAX_CELL_TEXT_BYTES: usize = 128;
@@ -1832,6 +1865,55 @@ mod tests {
         let row = term.visible_row(term.cursor_row());
         assert_eq!(row.cells[0].as_str(), "e\u{0301}");
         assert_eq!(term.cursor_col(), 1);
+    }
+
+    #[test]
+    fn combining_mark_distinguishes_printed_and_erased_spaces() {
+        for (prefix, expected) in [
+            (" ", " \u{0301}"),
+            (" \x1b[1G\x1b[X\x1b[2G", " "),
+            ("\x1b[2G", " "),
+        ] {
+            let mut term = setup_term();
+            term.process(format!("{prefix}\u{0301}X").as_bytes());
+
+            assert_eq!(&term.visible_row(0).cells()[..2], &[expected, "X"]);
+            assert_eq!(term.cursor(), (0, 2));
+        }
+    }
+
+    #[test]
+    fn combining_mark_after_addressing_outside_the_margin_does_not_wrap() {
+        let mut term = setup_term();
+        term.process("\x1b[?69h\x1b[3;6s\x1b[6GA\x1b[7G\u{0301}\x1b[6nX".as_bytes());
+
+        assert_eq!(term.take_pending_output(), b"\x1b[1;7R");
+        assert_eq!(&term.visible_row(0).cells()[5..7], &["A\u{0301}", "X"]);
+        assert_eq!(term.cursor(), (0, 7));
+    }
+
+    #[test]
+    fn repeat_after_combining_at_a_pending_margin_wraps_the_complete_cell() {
+        for mode in ["", "\x1b[?2027h"] {
+            let mut term = setup_term();
+            term.process(format!("{mode}\x1b[?69h\x1b[3;6s\x1b[6GA\u{0301}\x1b[b").as_bytes());
+
+            assert_eq!(term.visible_row(0).cells()[5], "A\u{0301}");
+            assert_eq!(term.visible_row(1).cells()[2], "A\u{0301}");
+            assert_eq!(term.cursor(), (1, 3));
+        }
+    }
+
+    #[test]
+    fn raw_latin1_soft_hyphen_consumes_single_shift() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            let mut term = setup_term();
+            term.process(mode);
+            term.process(b"\x1b%@\x1b-A\x1b~\x1b*0\x1bN\xadq");
+
+            assert_eq!(&term.visible_row(0).cells()[..2], &["\u{00ad}", "q"]);
+            assert_eq!(term.cursor(), (0, 2));
+        }
     }
 
     #[test]
