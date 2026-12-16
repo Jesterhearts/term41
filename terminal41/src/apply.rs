@@ -87,7 +87,7 @@ pub(crate) fn define_udk(
     }
 }
 
-fn legacy_emoji_compatibility_active(terminal: &Terminal) -> bool {
+pub(crate) fn legacy_emoji_compatibility_active(terminal: &Terminal) -> bool {
     match terminal.emoji_compatibility_mode {
         EmojiCompatibilityMode::Off => false,
         EmojiCompatibilityMode::On => true,

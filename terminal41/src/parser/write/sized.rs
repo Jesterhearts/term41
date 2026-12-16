@@ -154,10 +154,7 @@ impl SizedWriter<'_> {
         let mut wrap_end = None;
         if fit.col + width > cols {
             if screen.autowrap {
-                let row = screen::active_row_index(screen, viewport);
-                let col = fit.col;
-                wrap_end = (col < cols && col >= screen.grid.rows[row].content_len() as usize)
-                    .then_some(col);
+                wrap_end = early_wrap_end(screen, viewport, cols);
                 fit.wrap(screen, viewport);
             } else if width <= cols.saturating_sub(screen.left_margin as usize) {
                 fit.col = cols - width;
@@ -505,10 +502,46 @@ pub(super) fn skip_lower_slices_in_row(
 #[cfg(test)]
 mod tests {
     use crate::selection::SelectionMode;
+    use crate::selection::extend_rendered_selection;
     use crate::selection::selection_text;
     use crate::selection::start_rendered_selection;
     use crate::snapshot::snapshot_terminal;
     use crate::test_support::TestTerm;
+    use crate::view::SearchAction;
+
+    #[test]
+    fn wrapping_sized_text_keeps_printed_cells_and_excludes_padding() {
+        for (input, expected) in [
+            (b"abcde".as_slice(), "abcdeX"),
+            (b"abc  ", "abc  X"),
+            (b"abc", "abcX"),
+        ] {
+            let mut term = TestTerm::new(6, 3, 10, 16, 8);
+            term.process(b"\x1b[?1049h");
+            term.process(input);
+            term.process(b"\x1b[1;4H\x1b]66;w=4;X\x07");
+
+            let start = start_rendered_selection(
+                term.active(),
+                term.viewport(),
+                true,
+                0,
+                0,
+                SelectionMode::Line,
+            )
+            .unwrap();
+            let selection =
+                extend_rendered_selection(&start, term.active(), term.viewport(), true, 0, 1);
+            assert_eq!(
+                selection_text(selection.as_ref(), term.active()).as_deref(),
+                Some(expected)
+            );
+            term.open_search();
+            term.update_search(SearchAction::Append(expected));
+            term.refresh_search_matches(None);
+            assert_eq!(term.search.matches.len(), 1);
+        }
+    }
 
     #[test]
     fn reports_explicit_width_and_integer_scale() {

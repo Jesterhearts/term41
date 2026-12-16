@@ -467,6 +467,7 @@ fn apply_main_csi(
         screens,
         colors,
         modes,
+        legacy_emoji_compatibility,
         metadata,
         protocol,
         ..
@@ -581,6 +582,7 @@ fn apply_main_csi(
                         insert,
                         preserve_top_origin_scrollback,
                         modes.grapheme_mode,
+                        legacy_emoji_compatibility,
                     );
                 }
             }

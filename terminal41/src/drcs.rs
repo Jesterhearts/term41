@@ -355,8 +355,7 @@ fn parse_load(
         .take(charset_len(charset_size) - start_index)
         .enumerate()
     {
-        if !pattern.is_empty() {
-            let glyph = parse_pattern(pattern, glyph_width, glyph_height, full_cell)?;
+        if let Some(glyph) = parse_pattern(pattern, glyph_width, glyph_height, full_cell) {
             glyphs.push((start_index + offset, glyph));
         }
     }
@@ -465,12 +464,21 @@ fn parse_pattern(
 ) -> Option<GlyphPattern> {
     let width = width.max(1);
     let height = height.max(1);
+    if pattern.is_empty() {
+        return None;
+    }
     let mut pixels = vec![0u8; width as usize * height as usize];
-    for (group, chunk) in pattern.split(|&b| b == b'/').enumerate() {
-        for (x, &sixel) in chunk.iter().enumerate() {
-            if x >= width as usize || !(b'?'..=b'~').contains(&sixel) {
+    let mut has_sixel = false;
+    for (group, chunk) in pattern
+        .split(|&b| b == b'/')
+        .take(usize::from(height).div_ceil(6))
+        .enumerate()
+    {
+        for (x, &sixel) in chunk.iter().take(usize::from(width)).enumerate() {
+            if !(b'?'..=b'~').contains(&sixel) {
                 continue;
             }
+            has_sixel = true;
             let bits = sixel - b'?';
             for bit in 0..6 {
                 let y = group * 6 + bit;
@@ -483,7 +491,7 @@ fn parse_pattern(
             }
         }
     }
-    Some(GlyphPattern {
+    has_sixel.then_some(GlyphPattern {
         width,
         height,
         full_cell,
@@ -603,6 +611,31 @@ mod integration_tests {
         assert_eq!(&glyphs[&(geometry, 0)].pixels[..7], &[1, 0, 0, 0, 0, 0, 1]);
         assert!(!glyphs.contains_key(&(geometry, 1)));
         assert_eq!(&glyphs[&(geometry, 2)].pixels[..7], &[1, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn decdld_rejects_patterns_without_sixels_and_accepts_blank_sixels() {
+        let mut term = TestTerm::new_80x24();
+        let slot = (DrcsGeometryClass::Col80Line24, 0);
+        term.process(b"\x1bP1;1;0;6;0;2;16;0{ @~~~\x1b\\");
+        let original = term.drcs_render_glyphs()[&slot].pixels.clone();
+        assert!(original.contains(&1));
+
+        term.process(b"\x1bP1;1;0;6;0;2;16;0{ @!!!\x1b\\");
+        assert_eq!(term.drcs_render_glyphs()[&slot].pixels, original);
+
+        term.process(b"\x1bP1;1;1;6;0;2;16;0{ @!!!;@\x1b\\");
+        let glyphs = term.drcs_render_glyphs();
+        assert_eq!(glyphs[&slot].pixels, original);
+        assert_eq!(glyphs[&(slot.0, 1)].pixels[0], 1);
+
+        term.process(b"\x1bP1;1;0;6;0;2;16;0{ @???\x1b\\");
+        assert!(
+            term.drcs_render_glyphs()[&slot]
+                .pixels
+                .iter()
+                .all(|&p| p == 0)
+        );
     }
 
     #[test]

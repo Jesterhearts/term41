@@ -38,6 +38,7 @@ pub(crate) struct ControlState<'a> {
     pub cursor: CursorStyles<'a>,
     pub colors: TerminalColors<'a>,
     pub modes: &'a mut TerminalModes,
+    pub legacy_emoji_compatibility: bool,
     pub view_hidden: bool,
     pub keyboard: &'a mut crate::KittyKeyboardState,
     pub metadata: &'a mut TerminalMetadata,
@@ -52,6 +53,7 @@ pub(crate) struct ControlState<'a> {
 
 impl<'a> ControlState<'a> {
     pub fn new(terminal: &'a mut Terminal) -> Self {
+        let legacy_emoji_compatibility = crate::apply::legacy_emoji_compatibility_active(terminal);
         Self {
             screens: ScreenBuffers {
                 active: &mut terminal.active,
@@ -75,6 +77,7 @@ impl<'a> ControlState<'a> {
                 overrides: &mut terminal.runtime_colors,
             },
             modes: &mut terminal.modes,
+            legacy_emoji_compatibility,
             view_hidden: terminal.view_hidden,
             keyboard: &mut terminal.kitty_keyboard,
             metadata: &mut terminal.metadata,

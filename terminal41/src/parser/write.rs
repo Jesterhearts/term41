@@ -161,11 +161,20 @@ pub(super) fn repeat_main_cell(
     insert_mode: bool,
     preserve_top_origin_scrollback: bool,
     grapheme_mode: bool,
+    legacy_emoji_compatibility: bool,
 ) {
     let target = WriteTarget::Main {
         preserve_top_origin_scrollback,
     };
-    repeat_char(screen, viewport, target, cell, insert_mode, grapheme_mode);
+    repeat_char(
+        screen,
+        viewport,
+        target,
+        cell,
+        insert_mode,
+        grapheme_mode,
+        legacy_emoji_compatibility,
+    );
 }
 
 pub(super) fn repeat_status_cell(
@@ -182,6 +191,7 @@ pub(super) fn repeat_status_cell(
         cell,
         insert_mode,
         grapheme_mode,
+        false,
     );
 }
 
@@ -192,6 +202,7 @@ fn repeat_char(
     cell: PrintedCell,
     insert_mode: bool,
     grapheme_mode: bool,
+    legacy_emoji_compatibility: bool,
 ) {
     if grapheme_mode {
         put_char_to_target(
@@ -203,7 +214,14 @@ fn repeat_char(
             Some(cell.width),
         );
     } else {
-        put_char_impl(screen, viewport, target, cell.text, insert_mode, false);
+        put_char_impl(
+            screen,
+            viewport,
+            target,
+            cell.text,
+            insert_mode,
+            legacy_emoji_compatibility,
+        );
     }
 }
 
@@ -1263,13 +1281,7 @@ fn fit_char_to_target(
             let width = width.min(cols as usize);
             if screen.cursor.col + width as u32 > cols {
                 if screen.autowrap {
-                    let wrap_end = (screen.cursor.col < cols).then(|| {
-                        let row = screen::active_row_index(screen, viewport);
-                        // Exclude the unused space before the wide glyph,
-                        // but keep written cells if the cursor was moved
-                        // back into this row.
-                        (screen.cursor.col as usize).max(screen.grid.rows[row].printed_len())
-                    });
+                    let wrap_end = early_wrap_end(screen, viewport, cols as usize);
                     soft_wrap(screen, viewport, preserve_top_origin_scrollback, wrap_end);
                     let width = width.min(
                         main_print_cols(screen, viewport).saturating_sub(screen.cursor.col)
@@ -1594,6 +1606,19 @@ fn is_emoji_presentation_scalar(ch: char) -> bool {
     EmojiPresentation::for_char(ch)
 }
 
+fn early_wrap_end(
+    screen: &Screen,
+    viewport: &Viewport,
+    cols: usize,
+) -> Option<usize> {
+    let col = screen.cursor.col as usize;
+    (col < cols).then(|| {
+        let row = screen::active_row_index(screen, viewport);
+        // Keep printed cells after the cursor and exclude unused padding.
+        col.max(screen.grid.rows[row].printed_len())
+    })
+}
+
 fn soft_wrap(
     screen: &mut Screen,
     viewport: &Viewport,
@@ -1731,6 +1756,19 @@ mod tests {
             &["A\u{0301}", "A\u{0301}", "\u{2500}"]
         );
         assert_eq!(term.cursor_col(), 3);
+    }
+
+    #[test]
+    fn repeat_keeps_legacy_regional_indicators_in_separate_cells() {
+        let mut term = setup_term();
+        term.emoji_compatibility_mode = config41::EmojiCompatibilityMode::On;
+        term.process("\u{1f1fa}\x1b[2bX".as_bytes());
+
+        assert_eq!(
+            &term.visible_row(0).cells()[..4],
+            &["\u{1f1fa}", "\u{1f1fa}", "\u{1f1fa}", "X"]
+        );
+        assert_eq!(term.cursor(), (0, 4));
     }
 
     #[test]
