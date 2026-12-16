@@ -110,40 +110,55 @@ pub(crate) fn put_sized_text(
         screen::ensure_cursor_row_exists(screen, viewport);
         for cluster in command.text.graphemes(true) {
             let width = crate::sized_grapheme_width(cluster);
-            if width == 0 {
-                if grapheme_mode && !screen.grapheme_continuation {
-                    continue;
-                }
-                let target = WriteTarget::Main {
-                    preserve_top_origin_scrollback: preserve_scrollback,
-                };
-                if let Some((text, width)) =
-                    extend_sized_predecessor(screen, viewport, target, cluster, insert_mode)
-                {
-                    set_target_last_char(screen, target, text, width);
-                    screen.grapheme_continuation = true;
-                } else if cluster.starts_with('\u{fe0f}')
-                    && extend_grapheme(
-                        screen,
-                        viewport,
-                        target,
-                        cluster,
-                        insert_mode,
-                        GraphemeExtension::EmojiPresentation,
-                    )
-                {
-                    screen.grapheme_continuation = true;
-                } else if let Some((text, width)) =
-                    try_extend_prev_main_cell(screen, viewport, cluster, false)
-                {
-                    set_target_last_char(screen, target, text, width);
-                    screen.grapheme_continuation = true;
-                }
-            } else {
+            if width != 0 {
                 writer.write(screen, cluster, width);
+            } else if (!grapheme_mode || screen.grapheme_continuation)
+                && extend_predecessor(&writer, screen, cluster, grapheme_mode)
+            {
+                screen.grapheme_continuation = true;
             }
         }
     }
+}
+
+fn extend_predecessor(
+    writer: &SizedWriter<'_>,
+    screen: &mut Screen,
+    cluster: &str,
+    grapheme_mode: bool,
+) -> bool {
+    let target = WriteTarget::Main {
+        preserve_top_origin_scrollback: writer.preserve_scrollback,
+    };
+    let viewport = writer.viewport;
+    let insert_mode = writer.insert_mode;
+    if let Some((text, width)) =
+        extend_sized_predecessor(screen, viewport, target, cluster, insert_mode)
+    {
+        set_target_last_char(screen, target, text, width);
+        return true;
+    }
+
+    let extension = if grapheme_mode {
+        Some(GraphemeExtension::Unicode(None))
+    } else if cluster.starts_with('\u{fe0f}') {
+        Some(GraphemeExtension::EmojiPresentation)
+    } else if cluster.starts_with(is_emoji_modifier) {
+        Some(GraphemeExtension::EmojiModifier)
+    } else {
+        None
+    };
+    if extension.is_some_and(|extension| {
+        extend_grapheme(screen, viewport, target, cluster, insert_mode, extension)
+    }) {
+        return true;
+    }
+
+    let Some((text, width)) = try_extend_prev_main_cell(screen, viewport, cluster, false) else {
+        return false;
+    };
+    set_target_last_char(screen, target, text, width);
+    true
 }
 
 struct SizedWriter<'a> {
@@ -963,9 +978,26 @@ mod tests {
     }
 
     #[test]
+    fn a_sized_skin_tone_modifier_widens_a_text_presentation_base() {
+        for mode in ["", "\x1b[?2027h"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(format!("{mode}\u{261d}\x1b]66;;\u{1f3fd}\x07X").as_bytes());
+
+            let row = term.visible_row(0);
+            assert_eq!(&row.cells()[..3], &["\u{261d}\u{1f3fd}", "", "X"]);
+            assert!(row.sized_text().is_empty());
+            assert_eq!(term.cursor(), (0, 3));
+        }
+    }
+
+    #[test]
     fn sized_accents_respect_cursor_motion_in_grapheme_mode() {
-        for base in ["A", "\x1b]66;w=1;A\x07"] {
-            for (motion, expected) in [("", "A\u{0301}"), ("\x1b[1;2H", "A")] {
+        for (base, bare, accented) in [
+            ("A", "A", "A\u{0301}"),
+            ("\x1b]66;w=1;A\x07", "A", "A\u{0301}"),
+            (" ", " ", " \u{0301}"),
+        ] {
+            for (motion, expected) in [("", accented), ("\x1b[1;2H", bare)] {
                 let mut term = TestTerm::new_80x24();
                 term.process(b"\x1b[?2027h");
                 term.process(format!("{base}{motion}\x1b]66;;\u{0301}\x07").as_bytes());
