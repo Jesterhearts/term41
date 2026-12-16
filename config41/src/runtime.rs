@@ -400,7 +400,6 @@ enum WatchMessage {
 struct ScriptPathScan {
     running: bool,
     requested: bool,
-    notify_when_ready: bool,
 }
 
 impl ScriptPathScan {
@@ -426,10 +425,6 @@ impl ScriptPathScan {
             Ok(_) => self.running = true,
             Err(error) => warn!("failed to start script path scan: {error}"),
         }
-    }
-
-    fn notify_ready(&mut self) -> bool {
-        !self.running && !self.requested && std::mem::take(&mut self.notify_when_ready)
     }
 }
 
@@ -513,6 +508,7 @@ fn spawn_config_watcher(
                 &CONFIG,
                 paths,
                 startup_retry,
+                ScriptWatchPaths::resolve,
                 on_change,
             );
         })
@@ -798,6 +794,7 @@ fn watch_config_events(
     current: &Mutex<Option<Config>>,
     mut paths: WatchPaths,
     startup_retry: bool,
+    resolve_script_paths: impl Fn(&Path) -> ScriptWatchPaths + Clone + Send + 'static,
     on_change: impl Fn(ConfigChange),
 ) {
     let scripts_dir = config_path.with_file_name("scripts");
@@ -818,10 +815,7 @@ fn watch_config_events(
         ..Default::default()
     };
     loop {
-        script_scan.start(&scripts_dir, &events, ScriptWatchPaths::resolve);
-        if script_scan.notify_ready() {
-            on_change(ConfigChange::default());
-        }
+        script_scan.start(&scripts_dir, &events, resolve_script_paths.clone());
         let (watches_updated, entries_updated) = loads.collect(&mut catalogs, &mut paths);
         if watches_updated {
             refresh_watches(&mut paths, &mut watcher, config_path, current);
@@ -866,8 +860,14 @@ fn watch_config_events(
             Ok(WatchMessage::ScriptPaths(resolved)) => {
                 script_scan.running = false;
                 if !script_scan.requested {
+                    let catch_up = resolved.adds_external_paths(&paths.scripts, &scripts_dir);
                     paths.scripts = resolved;
                     paths.refresh_external_dirs(&mut watcher, config_path);
+                    if catch_up {
+                        // A change at a newly resolved target may have arrived
+                        // before the watcher could recognize it.
+                        on_change(ConfigChange::default());
+                    }
                 }
                 continue;
             }
@@ -879,7 +879,7 @@ fn watch_config_events(
                             publish_config(current, config_path, &mut catalogs, replacement, status)
                         });
                 let config_changed = change.is_some();
-                script_scan.notify_when_ready |= script_events.flush(queued_at);
+                let scripts_changed = script_events.flush(queued_at);
                 if config_changed {
                     refresh_watches(&mut paths, &mut watcher, config_path, current);
                 }
@@ -892,7 +892,6 @@ fn watch_config_events(
                     queued_at,
                     config_changed,
                 );
-                let scripts_changed = script_scan.notify_ready();
                 if config_changed || scripts_changed {
                     on_change(change.unwrap_or_default());
                 }
@@ -967,7 +966,30 @@ struct ScriptWatchPaths {
     directories: BTreeSet<PathBuf>,
 }
 
+fn is_script_file_in(
+    path: &Path,
+    directory: &Path,
+) -> bool {
+    path.parent() == Some(directory) && path.extension().is_some_and(|ext| ext == "lua")
+}
+
 impl ScriptWatchPaths {
+    fn adds_external_paths(
+        &self,
+        previous: &Self,
+        scripts_dir: &Path,
+    ) -> bool {
+        self.files
+            .difference(&previous.files)
+            .chain(self.links.difference(&previous.links))
+            .chain(
+                self.directory
+                    .iter()
+                    .filter(|_| self.directory != previous.directory),
+            )
+            .any(|path| path != scripts_dir && !is_script_file_in(path, scripts_dir))
+    }
+
     fn resolve(scripts_dir: &Path) -> Self {
         let mut paths = Self::default();
         collect_link_paths(scripts_dir, &mut paths.links);
@@ -2103,6 +2125,18 @@ mod tests {
         where
             'a: 'scope,
         {
+            self.start_with_script_resolver(scope, current, ScriptWatchPaths::resolve)
+        }
+
+        fn start_with_script_resolver<'scope>(
+            self,
+            scope: &'scope std::thread::Scope<'scope, '_>,
+            current: &'scope Mutex<Option<Config>>,
+            resolve: impl Fn(&Path) -> ScriptWatchPaths + Clone + Send + 'static,
+        ) -> (SyntheticEvents<'a>, mpsc::Receiver<ConfigChange>)
+        where
+            'a: 'scope,
+        {
             let Self {
                 watcher,
                 events,
@@ -2118,6 +2152,7 @@ mod tests {
                     current,
                     WatchPaths::default(),
                     false,
+                    resolve,
                     |change| {
                         let _ = changed.send(change);
                     },
@@ -2125,6 +2160,47 @@ mod tests {
             });
             (input, changes)
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn script_edits_and_deletions_notify_while_watch_path_resolution_is_stalled() {
+        use notify::event::AccessKind;
+        use notify::event::AccessMode;
+        use notify::event::RemoveKind;
+
+        let base = tempfile::tempdir().unwrap();
+        let path = base.path().join("config.toml");
+        let script = base.path().join("scripts").join("script.lua");
+        let current = Mutex::new(Some(Config::default()));
+        std::thread::scope(|scope| {
+            let (release, wait) = mpsc::channel::<()>();
+            let wait = Arc::new(Mutex::new(wait));
+            let (started, start) = mpsc::channel();
+            let (input, changes) = SyntheticWatcher::new(&path).start_with_script_resolver(
+                scope,
+                &current,
+                move |_| {
+                    let _ = started.send(());
+                    let _ = wait.lock().recv();
+                    ScriptWatchPaths::default()
+                },
+            );
+            start.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            for kind in [
+                EventKind::Access(AccessKind::Close(AccessMode::Write)),
+                EventKind::Remove(RemoveKind::File),
+            ] {
+                input.report(kind, &script);
+                input.flush();
+                assert_eq!(
+                    changes.recv_timeout(Duration::from_secs(5)).unwrap(),
+                    ConfigChange::default()
+                );
+            }
+            drop(release);
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -2767,23 +2843,32 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn reloads_external_script_targets_after_each_atomic_save() {
-        with_watched_config("external-script", |path, _, changes| {
-            let dir = path.parent().unwrap();
-            let scripts = dir.join("scripts");
-            let external = dir.with_file_name("external");
-            std::fs::create_dir(&scripts).unwrap();
-            std::fs::create_dir(&external).unwrap();
-            let target = external.join("example.lua");
-            std::fs::write(&target, "return 'initial'").unwrap();
-            std::os::unix::fs::symlink(&target, scripts.join("example.lua")).unwrap();
-            changes.recv_timeout(Duration::from_secs(5)).unwrap();
-            for text in ["return 'first'", "return 'second'"] {
-                let replacement = external.join("replacement");
-                std::fs::write(&replacement, text).unwrap();
-                std::fs::rename(&replacement, &target).unwrap();
+        let external_dir = |path: &Path| path.parent().unwrap().with_file_name("external");
+        with_watched_config_setup(
+            "external-script",
+            |path| {
+                let scripts = path.with_file_name("scripts");
+                let external = external_dir(path);
+                std::fs::create_dir_all(&scripts).unwrap();
+                std::fs::create_dir(&external).unwrap();
+                let target = external.join("example.lua");
+                std::fs::write(&target, "return 'initial'").unwrap();
+                std::os::unix::fs::symlink(&target, scripts.join("example.lua")).unwrap();
+            },
+            |path, _, changes, _| {
+                // Watch installation requests discovery to catch up on any
+                // external changes it did not have a watch for at startup.
                 changes.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
-        });
+                let external = external_dir(path);
+                let target = external.join("example.lua");
+                for text in ["return 'first'", "return 'second'"] {
+                    let replacement = external.join("replacement");
+                    std::fs::write(&replacement, text).unwrap();
+                    std::fs::rename(&replacement, &target).unwrap();
+                    changes.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            },
+        );
     }
 
     fn with_watched_config(
@@ -2839,6 +2924,7 @@ mod tests {
                     shared_config,
                     WatchPaths::default(),
                     false,
+                    ScriptWatchPaths::resolve,
                     |_| {
                         let _ = changed.send(());
                     },
@@ -2979,9 +3065,18 @@ mod tests {
             refresh_watches(&mut paths, &mut watcher, &path, &current);
             let (changed, changes) = mpsc::channel();
             scope.spawn(|| {
-                watch_config_events(watcher, events, &path, &current, paths, false, move |_| {
-                    let _ = changed.send(());
-                })
+                watch_config_events(
+                    watcher,
+                    events,
+                    &path,
+                    &current,
+                    paths,
+                    false,
+                    ScriptWatchPaths::resolve,
+                    move |_| {
+                        let _ = changed.send(());
+                    },
+                )
             });
             let replacement = external.join("replacement");
             std::os::unix::fs::symlink("new", &replacement).unwrap();
@@ -3009,6 +3104,41 @@ mod tests {
     #[test]
     fn reloads_when_regular_config_is_replaced_with_a_dangling_link() {
         check_dangling_config_link(true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reloads_when_an_external_config_target_is_replaced_by_a_dangling_link() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        with_watched_config("external-target-replaced", |path, current, changes| {
+            let root = path.parent().unwrap().parent().unwrap();
+            let old_dir = root.join("old");
+            let new_dir = root.join("new");
+            fs::create_dir(&old_dir).unwrap();
+            fs::create_dir(&new_dir).unwrap();
+            let old_target = old_dir.join("config.toml");
+            let new_target = new_dir.join("config.toml");
+            fs::write(&old_target, "opacity = 0.7").unwrap();
+            symlink(&old_target, path).unwrap();
+            wait_for_config(current, changes, "the original external config", |config| {
+                config.opacity == 0.7
+            });
+
+            let replacement = old_dir.join("link");
+            symlink(&new_target, &replacement).unwrap();
+            fs::rename(replacement, old_target).unwrap();
+            assert_eq!(
+                changes.recv_timeout(Duration::from_millis(350)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+
+            fs::write(new_target, "opacity = 0.5").unwrap();
+            wait_for_config(current, changes, "the new external config", |config| {
+                config.opacity == 0.5
+            });
+        });
     }
 
     #[cfg(unix)]
@@ -3045,9 +3175,18 @@ mod tests {
             );
             let (changed, changes) = mpsc::channel();
             scope.spawn(|| {
-                watch_config_events(watcher, events, &path, &current, paths, false, move |_| {
-                    let _ = changed.send(());
-                });
+                watch_config_events(
+                    watcher,
+                    events,
+                    &path,
+                    &current,
+                    paths,
+                    false,
+                    ScriptWatchPaths::resolve,
+                    move |_| {
+                        let _ = changed.send(());
+                    },
+                );
             });
             if replace {
                 let replacement = base.join("replacement");
@@ -3107,6 +3246,7 @@ mod tests {
                     changed_config,
                     WatchPaths::default(),
                     false,
+                    ScriptWatchPaths::resolve,
                     |_| {
                         let _ = changed.send(());
                     },
@@ -3236,9 +3376,18 @@ mod tests {
             );
             let (changed, changes) = mpsc::channel();
             scope.spawn(|| {
-                watch_config_events(watcher, events, &path, &current, paths, false, move |_| {
-                    let _ = changed.send(());
-                });
+                watch_config_events(
+                    watcher,
+                    events,
+                    &path,
+                    &current,
+                    paths,
+                    false,
+                    ScriptWatchPaths::resolve,
+                    move |_| {
+                        let _ = changed.send(());
+                    },
+                );
             });
             std::fs::create_dir_all(completion.parent().unwrap()).unwrap();
             std::fs::write(

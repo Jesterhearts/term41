@@ -338,7 +338,8 @@ impl Keybinding {
                 if chars.next().is_some() {
                     return false;
                 }
-                first.eq_ignore_ascii_case(want)
+                first.to_lowercase().eq(want.to_lowercase())
+                    || first.to_uppercase().eq(want.to_uppercase())
             }
             _ => false,
         }
@@ -429,8 +430,7 @@ impl FromStr for KeySpec {
                 KeySpec::Named(f_named(n).ok_or_else(|| format!("unsupported function key {s:?}"))?)
             }
             other if other.chars().count() == 1 => {
-                // Use the original (un-lowercased) char so symbol keys
-                // round-trip; case is already normalized in matching.
+                // Retain the configured character. Case is handled at lookup.
                 KeySpec::Char(s.chars().next().expect("single char by guard"))
             }
             other => return Err(format!("unknown key {other:?}")),
@@ -574,6 +574,23 @@ mod tests {
         let mods = ModifiersState::CONTROL | ModifiersState::SHIFT;
         assert_eq!(bindings.lookup(&key_lower, mods), Some(Action::Paste));
         assert_eq!(bindings.lookup(&key_upper, mods), Some(Action::Paste));
+    }
+
+    #[test]
+    fn lookup_matches_shifted_unicode_letters() {
+        for (configured, shifted) in [
+            ('\u{e9}', "\u{c9}"),
+            ('\u{3c2}', "\u{3a3}"),
+            ('\u{df}', "\u{1e9e}"),
+        ] {
+            let bindings =
+                Keybindings::from_config(vec![cfg(&format!("Shift+{configured}"), Action::Paste)]);
+            let key = Key::Character(shifted.into());
+            assert_eq!(
+                bindings.lookup(&key, ModifiersState::SHIFT),
+                Some(Action::Paste)
+            );
+        }
     }
 
     #[test]

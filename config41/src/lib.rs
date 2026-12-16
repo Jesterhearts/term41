@@ -118,7 +118,8 @@ fn read_regular_file(
         return Err(too_large());
     }
     let mut contents = String::new();
-    file.take(max_bytes + 1).read_to_string(&mut contents)?;
+    file.take(max_bytes.saturating_add(1))
+        .read_to_string(&mut contents)?;
     if contents.len() as u64 > max_bytes {
         return Err(too_large());
     }
@@ -298,6 +299,19 @@ mod tests {
 
     use super::*;
     use crate::palette_crate::Srgb;
+
+    #[test]
+    fn completed_text_accepts_the_maximum_read_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.txt");
+        fs::write(&path, "text").unwrap();
+        assert_eq!(read_completed_text(&path, u64::MAX).unwrap(), "text");
+        assert_eq!(read_completed_text(&path, 4).unwrap(), "text");
+        assert_eq!(
+            read_completed_text(&path, 3).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     fn parse(s: &str) -> Config {
         crate::schema::parse_config(s, &"<test>")

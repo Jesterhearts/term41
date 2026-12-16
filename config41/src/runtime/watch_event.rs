@@ -9,6 +9,7 @@ use notify::event::ModifyKind;
 use notify::event::RenameMode;
 
 use super::WatchPaths;
+use super::is_script_file_in;
 use super::publication::ConfigGeneration;
 use super::publication::ConfigPublication;
 use super::publication::confirmed_save;
@@ -42,7 +43,6 @@ pub(super) fn classify_watch_event(
         EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
     );
     let base_changed = path_tree_changed && event.paths.iter().any(|path| path == base);
-    let touches_link = event.paths.iter().any(|path| path == config_path);
     let config_file = |path: &PathBuf| is_watched_config_file(path, config_path, previous_paths);
     let config_parent = |path: &PathBuf| {
         path != config_path
@@ -53,7 +53,8 @@ pub(super) fn classify_watch_event(
                     .is_some_and(|file| file != path && file.starts_with(path)))
     };
     let touches_target_parent = path_tree_changed && event.paths.iter().any(config_parent);
-    let touches_config = touches_target_parent || event.paths.iter().any(config_file);
+    let touches_config_file = event.paths.iter().any(config_file);
+    let touches_config = touches_target_parent || touches_config_file;
     let config_moved_away = matches!(
         event.kind,
         EventKind::Modify(ModifyKind::Name(RenameMode::Both))
@@ -67,13 +68,14 @@ pub(super) fn classify_watch_event(
     );
     let script_tree_changed =
         path_tree_changed && event.paths.iter().any(|path| path == scripts_dir);
-    let script_file = |path: &PathBuf| {
-        path.parent() == Some(scripts_dir) && path.extension().is_some_and(|ext| ext == "lua")
-    };
+    let script_file = |path: &PathBuf| is_script_file_in(path, scripts_dir);
     let script_target = |path: &PathBuf| {
         previous_paths.scripts.files.contains(path)
-            || (path.parent() == previous_paths.scripts.directory.as_deref()
-                && path.extension().is_some_and(|ext| ext == "lua"))
+            || previous_paths
+                .scripts
+                .directory
+                .as_deref()
+                .is_some_and(|directory| is_script_file_in(path, directory))
     };
     let touches_script = event.paths.iter().any(script_file);
     let script_target_changed = event.paths.iter().any(|path| {
@@ -100,9 +102,11 @@ pub(super) fn classify_watch_event(
         base_changed,
         activity: LinuxFileEvent::from_kind(event.kind),
         removed,
+        // Either the configured path or its current target can become a link
+        // into a directory that is not watched yet.
         refresh_config_paths: base_changed
             || touches_target_parent
-            || (path_tree_changed && touches_link),
+            || (path_tree_changed && touches_config_file),
         refresh_script_paths: base_changed
             || script_tree_changed
             || script_target_parent_changed
