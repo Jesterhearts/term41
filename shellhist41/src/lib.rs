@@ -120,7 +120,9 @@ pub struct ShellHistoryContext<'a> {
 
 impl ShellHistoryContext<'_> {
     pub fn has_atuin_session(self) -> bool {
-        self.var("ATUIN_SESSION").is_some() || self.var("ATUIN_HISTORY_ID").is_some()
+        ["ATUIN_SESSION", "ATUIN_HISTORY_ID"]
+            .into_iter()
+            .any(|name| self.var(name).is_some_and(|value| !value.is_empty()))
     }
 
     fn var(
@@ -1631,6 +1633,24 @@ mod tests {
         let program =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/atuin-provider.sh");
         std::os::unix::fs::symlink(program, root.join("atuin")).unwrap();
+        let options = ShellHistoryOptions {
+            max_entries: 20,
+            ..Default::default()
+        };
+        let empty_environment = [
+            ("ATUIN_SESSION".into(), "".into()),
+            ("ATUIN_HISTORY_ID".into(), "".into()),
+            ("PATH".into(), root.clone().into_os_string()),
+        ];
+        let empty_context = ShellHistoryContext {
+            environment: Some(&empty_environment),
+            cwd: Some(&root),
+        };
+        assert!(
+            load_reported_shell_history(empty_context, &options, None)
+                .unwrap()
+                .is_empty()
+        );
         let environment = [
             ("ATUIN_SESSION".into(), "example".into()),
             ("PATH".into(), root.clone().into_os_string()),
@@ -1638,10 +1658,6 @@ mod tests {
         let context = ShellHistoryContext {
             environment: Some(&environment),
             cwd: Some(&root),
-        };
-        let options = ShellHistoryOptions {
-            max_entries: 20,
-            ..Default::default()
         };
         let entries = load_reported_shell_history(context, &options, None).unwrap();
         let newest = entries.last().unwrap();

@@ -836,6 +836,8 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
              DROP INDEX IF EXISTS commands_by_cwd_recent;
              DROP INDEX IF EXISTS commands_global_recent;",
         )?;
+        // Rewriting the same version changes data_version on other connections.
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     // These indexes also apply to existing version 3 databases. Older builds
     // can still use the same tables and schema version.
@@ -845,7 +847,6 @@ fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
          CREATE INDEX IF NOT EXISTS commands_global_entry_key
              ON commands_global (cwd_key, command);",
     )?;
-    transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     transaction.commit()?;
     conn.execute_batch("PRAGMA journal_mode = WAL;")?;
     Ok(())
@@ -2066,6 +2067,23 @@ mod tests {
             99
         );
         drop(connection);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reopening_current_schema_does_not_change_another_stores_data_version() {
+        let root = temp_root("reopen_data_version");
+        let path = root.join("history.sqlite3");
+        let store = open(&path).unwrap();
+        let version = external_data_version(&store).unwrap();
+
+        let other = open(&path).unwrap();
+        assert_eq!(external_data_version(&store).unwrap(), version);
+
+        store_at(&other, "new command", root.clone(), 1);
+        assert_ne!(external_data_version(&store).unwrap(), version);
+        drop(other);
+        drop(store);
         fs::remove_dir_all(root).unwrap();
     }
 

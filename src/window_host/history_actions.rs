@@ -99,6 +99,47 @@ fn clearing_directory_history_requires_a_verified_local_report() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn clearing_directory_history_displays_invalid_path_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    use terminal41::test_support::TestTerm;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let (mut host, _) = super::test_support::headless_host();
+    for (id, name, uri_name, escaped) in [
+        (TabId(1), b"dir\xfe", "dir%FE", r"dir\xFE"),
+        (TabId(2), b"dir\xff", "dir%FF", r"dir\xFF"),
+    ] {
+        std::fs::create_dir(root.join(OsStr::from_bytes(name))).unwrap();
+        let uri = format!("file://localhost{}/{uri_name}", root.display());
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(
+            format!(
+                "\x1b]7;{uri}\x07\x1b]133;P;term41=test-token;{uri}\x07\x1b]133;A\x07\x1b]133;B;\
+                 term41=test-token\x07"
+            )
+            .as_bytes(),
+        );
+        let (endpoint, _pty, _reader) = super::test_support::test_pty(id, term.inner, "exec cat");
+        host.input.endpoints.insert(id, endpoint);
+        open_clear_directory_history_confirmation(&mut host, id);
+        let state = host.render.input_state.lock();
+        let confirmation = state.history_confirmation.as_ref().unwrap();
+        assert!(
+            confirmation
+                .message
+                .ends_with(&format!("/{escaped}\". Escape cancels.")),
+            "{}",
+            confirmation.message,
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn forwarded_sessions_offer_only_their_own_shell_history() {
     use crate::app::AppEvent;
     use crate::session;
@@ -735,19 +776,17 @@ pub(crate) fn open_clear_directory_history_confirmation(
     host.modals.confirmation = Some(Confirmation::History(HistoryConfirmation::ClearDirectory(
         history41::DirectoryKey::from_physical_path(&physical),
     )));
+    // Path debug formatting escapes invalid bytes without conflating them.
     let directory = if cwd == physical {
-        cwd.display().to_string()
+        format!("{cwd:?}")
     } else {
-        format!("{} ({})", cwd.display(), physical.display())
+        format!("{cwd:?} ({physical:?})")
     };
     update_history_confirmation_view(
         host,
         Some(HistoryConfirmationView::new(
             "Clear directory history?".to_owned(),
-            format!(
-                "Enter clears persistent history for {}. Escape cancels.",
-                directory.escape_debug()
-            ),
+            format!("Enter clears persistent history for {directory}. Escape cancels."),
         )),
     );
 }
