@@ -180,13 +180,69 @@ pub(crate) enum TabDestination {
 pub(crate) enum TabTransfer {
     Detach(TabId),
     Attach {
-        tab: Arc<Mutex<Option<Tab>>>,
+        tab: Arc<TabAttachment>,
         before: Option<TabId>,
         focus_generation: Option<u64>,
         recover_on_stop: bool,
     },
     FinishDetach,
     Close(TabId),
+}
+
+/// Serializes the app's commit with the renderer returning a tab on shutdown.
+pub(crate) struct TabAttachment(Mutex<AttachmentState>);
+
+enum AttachmentState {
+    Available(Box<Tab>),
+    Attached,
+    Finished,
+}
+
+impl TabAttachment {
+    pub(crate) fn new(tab: Tab) -> Self {
+        Self(Mutex::new(AttachmentState::Available(Box::new(tab))))
+    }
+
+    pub(crate) fn attach(&self) -> Option<Tab> {
+        self.take_available(AttachmentState::Attached)
+    }
+
+    pub(crate) fn recover(&self) -> Option<Tab> {
+        self.take_available(AttachmentState::Finished)
+    }
+
+    fn take_available(
+        &self,
+        next: AttachmentState,
+    ) -> Option<Tab> {
+        let mut state = self.0.lock();
+        if !matches!(*state, AttachmentState::Available(_)) {
+            return None;
+        }
+        let AttachmentState::Available(tab) = std::mem::replace(&mut *state, next) else {
+            unreachable!();
+        };
+        Some(*tab)
+    }
+
+    pub(crate) fn commit(&self) -> bool {
+        let mut state = self.0.lock();
+        if !matches!(*state, AttachmentState::Attached) {
+            return false;
+        }
+        *state = AttachmentState::Finished;
+        true
+    }
+
+    pub(crate) fn return_from_renderer(
+        &self,
+        tab: Tab,
+    ) {
+        let mut state = self.0.lock();
+        if matches!(*state, AttachmentState::Attached) {
+            *state = AttachmentState::Available(Box::new(tab));
+        }
+    }
 }
 
 pub(crate) struct DetachedTab {

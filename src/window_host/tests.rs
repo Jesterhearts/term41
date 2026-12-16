@@ -382,12 +382,12 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             host.render
                 .transfer_tx
                 .send(TabTransfer::Attach {
-                    tab: Arc::new(parking_lot::Mutex::new(Some(tab_from_pty(
+                    tab: Arc::new(TabAttachment::new(tab_from_pty(
                         late,
                         &attached,
                         late_pty,
                         Default::default(),
-                    )))),
+                    ))),
                     before: None,
                     focus_generation: None,
                     recover_on_stop: false,

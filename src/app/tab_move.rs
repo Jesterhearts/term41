@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use parking_lot::Mutex;
 use winit::event_loop::ActiveEventLoop;
 
 use super::AppHost;
@@ -13,7 +12,7 @@ use super::tab_drop::WindowPosition;
 use crate::session::SessionView;
 use crate::unpark_thread_if_started;
 use crate::window_host::DetachedTab;
-use crate::window_host::Tab;
+use crate::window_host::TabAttachment;
 use crate::window_host::TabDestination;
 use crate::window_host::TabId;
 use crate::window_host::TabTransfer;
@@ -206,7 +205,7 @@ impl AppHost {
             MoveDestination::Existing { window, before } => (window, before, pending.target_focus),
             MoveDestination::NewWindow(position) => (open_target(self, position), None, None),
         };
-        let tab = Arc::new(Mutex::new(Some(tab)));
+        let tab = Arc::new(TabAttachment::new(tab));
         if target == source {
             self.restore_tab(id, pending, tab);
             return;
@@ -231,7 +230,7 @@ impl AppHost {
         &mut self,
         id: TabId,
         mut pending: PendingMove,
-        tab: Arc<Mutex<Option<Tab>>>,
+        tab: Arc<TabAttachment>,
     ) {
         let restore = pending.restore.expect("detached tab has a source position");
         if self.send_transfer(
@@ -265,10 +264,10 @@ impl AppHost {
             let (_, slot) = pending.attachment.as_ref().unwrap();
             // Taking from the slot also prevents a closing renderer from
             // picking the tab up after we have decided to restore it.
-            let tab = slot.lock().take();
+            let tab = slot.recover();
             if let Some(tab) = tab {
                 pending.waiting_for_presentation = false;
-                self.restore_tab(id, pending, Arc::new(Mutex::new(Some(tab))));
+                self.restore_tab(id, pending, Arc::new(TabAttachment::new(tab)));
             } else if closed != pending.source && self.running_renderers.contains(&closed) {
                 // The renderer has the tab and will return it before
                 // RenderStopped.
@@ -328,18 +327,27 @@ impl AppHost {
         id: TabId,
         activated_at: Option<u64>,
     ) {
-        if self.pending_moves.get(&id).is_none_or(|pending| {
-            pending
-                .attachment
-                .as_ref()
-                .is_none_or(|(address, _)| *address != target)
-        }) {
-            return;
-        }
-        let Some(mut pending) = self.pending_moves.remove(&id) else {
+        let Some(pending) = self.pending_moves.get(&id) else {
             return;
         };
+        let Some((address, attachment)) = pending.attachment.as_ref() else {
+            return;
+        };
+        if *address != target {
+            return;
+        }
         let source = pending.source;
+        let Some(host) = self.live_window(target) else {
+            return;
+        };
+        let waiting_for_presentation = source != target && !host.startup.launch_presented;
+        // If the renderer returned the tab, leave the move for RenderStopped
+        // to recover. An already queued acknowledgment can outlive the
+        // renderer.
+        if !waiting_for_presentation && !attachment.commit() {
+            return;
+        }
+        let mut pending = self.pending_moves.remove(&id).unwrap();
         if source != target {
             if let Some(endpoint) = self.remove_moved_endpoint(source, id) {
                 let host = self.windows.get_mut(&target.id).unwrap();
@@ -363,7 +371,7 @@ impl AppHost {
             window.request_redraw();
             window.focus_window();
         }
-        if source != target && !host.startup.launch_presented {
+        if waiting_for_presentation {
             pending.waiting_for_presentation = true;
             self.pending_moves.insert(id, pending);
         } else {
@@ -456,6 +464,12 @@ impl AppHost {
             })
             .collect();
         for id in ready {
+            let (_, attachment) = self.pending_moves[&id].attachment.as_ref().unwrap();
+            if !attachment.commit() {
+                // Keep the pending entry so closing the window returns the
+                // endpoint.
+                continue;
+            }
             let pending = self.pending_moves.remove(&id).unwrap();
             let source = pending.source;
             drop(pending);
@@ -498,6 +512,7 @@ mod tests {
     use crate::renderer::RenderHost;
     use crate::renderer::test_support::connect_renderer;
     use crate::renderer::test_support::test_tab_pty;
+    use crate::window_host::Tab;
     use crate::window_host::TabRecordingClose;
     use crate::window_host::headless_host;
     use crate::window_host::input::run_local_action;
@@ -990,6 +1005,87 @@ mod tests {
         transfer.queue_existing_window_attachment();
         transfer.acknowledge_target_attachment(&mut target_renderer);
         transfer.assert_completed(transfer.destination, MOVED);
+    }
+
+    #[test]
+    fn renderer_stop_before_commit_restores_the_live_tab() {
+        for already_presented in [true, false] {
+            let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+            if already_presented {
+                transfer.present_target();
+            }
+            transfer.begin_move_to_existing_window();
+            transfer.queue_existing_window_attachment();
+            target_renderer.drain_transfers();
+            let activated_at = attachment_ack(&transfer.target_events, MOVED);
+            if !already_presented {
+                transfer
+                    .app
+                    .finish_tab_attach(transfer.destination, MOVED, activated_at);
+                transfer.assert_departure_pending();
+            }
+
+            // The renderer returns the tab before the app handles the queued
+            // attachment or presentation event, and before RenderStopped.
+            drop(target_renderer);
+            if already_presented {
+                transfer
+                    .app
+                    .finish_tab_attach(transfer.destination, MOVED, activated_at);
+            } else {
+                transfer.present_target();
+            }
+            transfer.assert_departure_pending();
+            transfer
+                .app
+                .renderer_stopped(transfer.destination, Err("test renderer stopped"));
+            transfer.finish_restoration(MOVED);
+        }
+    }
+
+    #[test]
+    fn renderer_stop_after_commit_does_not_return_the_tab() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        transfer.present_target();
+        transfer.begin_move_to_existing_window();
+        transfer.queue_existing_window_attachment();
+        let (_, slot) = transfer.app.pending_moves[&MOVED]
+            .attachment
+            .as_ref()
+            .unwrap();
+        let slot = slot.clone();
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        assert!(transfer.app.pending_moves.is_empty());
+
+        // Keep the slot reachable through the renderer's weak reference to
+        // check that a committed tab cannot be returned even in that case.
+        drop(target_renderer);
+        assert!(slot.recover().is_none());
+    }
+
+    #[test]
+    fn closing_the_source_before_commit_closes_the_moving_tab() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        transfer.present_target();
+        transfer.begin_move_to_existing_window();
+        transfer.queue_existing_window_attachment();
+        target_renderer.drain_transfers();
+        transfer.app.close_window(transfer.origin.id, Ok(()));
+
+        let activated_at = attachment_ack(&transfer.target_events, MOVED);
+        transfer
+            .app
+            .finish_tab_attach(transfer.destination, MOVED, activated_at);
+        target_renderer.drain_transfers();
+
+        assert!(transfer.app.pending_moves.is_empty());
+        assert!(target_renderer.active_tab_for_test().is_none());
+        assert!(
+            transfer.app.windows[&transfer.destination.id]
+                .input
+                .endpoints
+                .is_empty()
+        );
     }
 
     #[test]

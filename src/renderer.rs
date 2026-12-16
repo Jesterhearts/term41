@@ -87,6 +87,7 @@ use crate::session;
 use crate::window_host::ActionOwner;
 use crate::window_host::InputState;
 use crate::window_host::Tab;
+use crate::window_host::TabAttachment;
 use crate::window_host::TabId;
 use crate::window_host::TabTransfer;
 use crate::window_host::WindowMessage;
@@ -196,7 +197,7 @@ pub struct RenderHost {
     proxy: WindowProxy,
 
     tabs: Vec<Tab>,
-    uncommitted_attachments: HashMap<TabId, Weak<Mutex<Option<Tab>>>>,
+    uncommitted_attachments: HashMap<TabId, Weak<TabAttachment>>,
     pending_departures: usize,
     startup_complete: bool,
     active_tab_id: TabId,
@@ -1092,7 +1093,7 @@ impl RenderHost {
                     focus_generation,
                     recover_on_stop,
                 } => {
-                    let Some(mut attached) = tab.lock().take() else {
+                    let Some(mut attached) = tab.attach() else {
                         continue;
                     };
                     attached.window_sync_epoch = self.window_resize_epoch;
@@ -2191,12 +2192,12 @@ impl RenderHost {
 
 impl Drop for RenderHost {
     fn drop(&mut self) {
-        // The app owns each slot until it commits the transfer.
+        // The attachment decides whether the app still needs the tab back.
         for (id, slot) in self.uncommitted_attachments.drain() {
             if let Some(slot) = slot.upgrade()
                 && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
             {
-                *slot.lock() = Some(self.tabs.remove(index));
+                slot.return_from_renderer(self.tabs.remove(index));
             }
         }
     }
@@ -2827,7 +2828,7 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
         .render
         .transfer_tx
         .send(TabTransfer::Attach {
-            tab: Arc::new(Mutex::new(Some(tab))),
+            tab: Arc::new(TabAttachment::new(tab)),
             before: None,
             focus_generation: None,
             recover_on_stop: false,

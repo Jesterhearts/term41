@@ -16,7 +16,6 @@ use std::time::Duration;
 use std::time::Instant;
 
 use font41::FontSystem;
-use parking_lot::Mutex;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
@@ -36,7 +35,7 @@ use crate::renderer::RenderEvent;
 use crate::session;
 use crate::unpark_thread_if_started;
 use crate::window_host::DetachedTab;
-use crate::window_host::Tab;
+use crate::window_host::TabAttachment;
 use crate::window_host::TabDestination;
 use crate::window_host::TabId;
 use crate::window_host::TabMessage;
@@ -202,7 +201,7 @@ struct PendingMove {
     source_focus: Option<u64>,
     target_focus: Option<u64>,
     // The destination renderer returns the tab here if it stops before commit.
-    attachment: Option<(WindowAddress, Arc<Mutex<Option<Tab>>>)>,
+    attachment: Option<(WindowAddress, Arc<TabAttachment>)>,
     waiting_for_presentation: bool,
 }
 
