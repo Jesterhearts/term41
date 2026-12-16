@@ -225,32 +225,13 @@ pub(super) fn build_pipeline_for_format(
     drop(create_pipelines);
 
     #[cfg(feature = "vulkan")]
-    std::thread::spawn(move || {
-        if let Some((cache, path)) = pipeline_cache
-            && let Some(data) = cache.get_data()
-        {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-
-            let Ok(mut cache) = atomic_write_file::AtomicWriteFile::options().open(path) else {
-                warn!("failed to open pipeline cache for writing");
-                return;
-            };
-
-            use std::io::Write;
-            if let Err(e) = cache.write_all(&data) {
-                warn!("failed to write pipeline cache: {e}");
-                return;
-            }
-            if let Err(e) = cache.commit() {
-                warn!("failed to commit pipeline cache: {e}");
-                return;
-            }
-
-            info!("pipeline cache saved ({} bytes)", data.len());
-        }
-    });
+    if let Some((cache, path)) = pipeline_cache
+        && let Err(error) = std::thread::Builder::new()
+            .name("pipeline-cache".into())
+            .spawn(move || save_pipeline_cache(cache, path))
+    {
+        warn!("failed to start pipeline cache writer: {error}");
+    }
 
     (
         FgPipeline(fg_pipeline),
@@ -259,6 +240,36 @@ pub(super) fn build_pipeline_for_format(
         BgImagePipeline(bg_image_pipeline),
         LayerPipeline(layer_pipeline),
     )
+}
+
+#[cfg(feature = "vulkan")]
+fn save_pipeline_cache(
+    cache: wgpu::PipelineCache,
+    path: std::path::PathBuf,
+) {
+    use std::io::Write;
+
+    let Some(data) = cache.get_data() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let Ok(mut file) = atomic_write_file::AtomicWriteFile::options().open(path) else {
+        warn!("failed to open pipeline cache for writing");
+        return;
+    };
+    if let Err(error) = file.write_all(&data) {
+        warn!("failed to write pipeline cache: {error}");
+        return;
+    }
+    if let Err(error) = file.commit() {
+        warn!("failed to commit pipeline cache: {error}");
+        return;
+    }
+
+    info!("pipeline cache saved ({} bytes)", data.len());
 }
 
 struct PipelineSpec<'a> {

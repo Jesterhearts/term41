@@ -43,7 +43,6 @@ use super::push_fg_quad;
 use super::push_rect;
 use super::resolve_painted_cell;
 use super::row_hidden_by_sticky_prompt;
-use super::snapshot_row_y;
 use super::visible_row_cols;
 
 pub(super) fn apply_terminal_snapshot_rows(
@@ -252,9 +251,9 @@ fn push_terminal_dirty_rect(
     surface_width: u32,
     surface_height: u32,
 ) {
-    let y = snapshot_row_y(row, snap, layout);
-    let top = y.max(0.0);
-    let bottom = (y + layout.cell_h).min(surface_height as f32);
+    let (top, bottom) = snapshot_row_y_edges(row, snap, layout);
+    let top = top.max(0.0);
+    let bottom = bottom.min(surface_height as f32);
     let h = (bottom - top).max(0.0);
     if h <= 0.0 {
         return;
@@ -451,6 +450,7 @@ fn append_row_geometry(
             snap_row,
             col as usize,
             (x, y, effective_cell_w, layout.cell_h),
+            nominal_bottom,
             painted.fg,
             (blink_off, rapid_blink_off),
             &mut geometry.decorations,
@@ -516,7 +516,8 @@ fn append_cell_decorations(
     snap: &TermSnapshot,
     row: &RowSnapshot,
     col: usize,
-    rect: (f32, f32, f32, f32),
+    (x, row_top, w, cell_h): (f32, f32, f32, f32),
+    row_bottom: f32,
     fg: Srgba<u8>,
     (blink_off, rapid_blink_off): (bool, bool),
     geometry: &mut super::geometry::BgGeometry,
@@ -532,14 +533,20 @@ fn append_cell_decorations(
         snap,
         row,
         col,
-        rect,
+        (x, row_top, w, cell_h),
         fg.color,
         |(x, y, w, h), color| {
+            // Row updates only clear pixels inside this row's damage rect.
+            let top = y.max(row_top);
+            let bottom = (y + h).min(row_bottom);
+            if top >= bottom {
+                return;
+            }
             push_rect(
                 x,
-                y,
+                top,
                 w,
-                h,
+                bottom - top,
                 pack_color(&color, fg.alpha),
                 &mut geometry.vertices,
                 &mut geometry.indices,
@@ -753,11 +760,54 @@ mod tests {
                 &snap.rows[0],
                 0,
                 (0.0, 0.0, 8.0, 16.0),
+                16.0,
                 Srgba::new(255, 255, 255, 255),
                 (slow_off, rapid_off),
                 &mut geometry,
             );
             assert_eq!(geometry.vertices.len(), quads * 4, "{attrs:?}");
+        }
+    }
+
+    #[test]
+    fn double_underline_stays_inside_a_two_pixel_row() {
+        let mut snap = snapshot(1, 2);
+        Arc::make_mut(&mut snap.rows[1]).attrs[0] = CellAttrs::DOUBLE_UNDERLINE;
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 2.0,
+            baseline: 1.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
+        };
+        let mut geometry = RenderGeometry::default();
+        push_terminal_dirty_rect(&mut geometry, &snap, 1, &layout, 8, 4);
+        let clear = &geometry.terminal_dirty_rects[0];
+        let (top, bottom) = snapshot_row_y_edges(1, &snap, &layout);
+        let mut decorations = RowGeometry::default().decorations;
+
+        append_cell_decorations(
+            &snap,
+            &snap.rows[1],
+            0,
+            (0.0, top, layout.cell_w, layout.cell_h),
+            bottom,
+            Srgba::new(255, 255, 255, 255),
+            (false, false),
+            &mut decorations,
+        );
+
+        assert_eq!(decorations.vertices.len(), 4);
+        let bottom = clear.y + clear.h;
+        for (vertex, y) in
+            decorations
+                .vertices
+                .iter()
+                .zip([bottom - 1.0, bottom - 1.0, bottom, bottom])
+        {
+            assert_eq!(vertex.pos[1], y);
         }
     }
 
@@ -903,7 +953,7 @@ mod tests {
             sticky_prompt_at_top: false,
         };
         let mut geometry = RenderGeometry::default();
-        let row_top = snapshot_row_y(1, &snap, &layout);
+        let (row_top, _) = snapshot_row_y_edges(1, &snap, &layout);
         push_terminal_dirty_rect(&mut geometry, &snap, 1, &layout, 800, 1000);
         let clear = &geometry.terminal_dirty_rects[0];
 
