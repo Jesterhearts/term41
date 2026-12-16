@@ -141,6 +141,8 @@ pub enum Action<'d> {
     /// fallback for invalid or incomplete UTF-8. This can include bytes
     /// 0x80 through 0x9F when C1 controls are disabled or when those bytes
     /// were read as UTF-8 continuations before validation failed.
+    /// Also carries DEL (0x7F) in ground state so the caller can resolve it
+    /// against the active 94- or 96-character GL designation.
     Print8Bit(u8),
     /// A C0 or C1 control character.
     Execute(u8),
@@ -850,7 +852,7 @@ impl Parser {
                 Some(RawAction::Print(SmolStr::new_inline(s)))
             }
             0x80..=0xC1 | 0xF5..=0xFF => Some(RawAction::Print8Bit(byte)),
-            0x7F => None,
+            0x7F => Some(RawAction::Print8Bit(byte)),
             0xC2..=0xDF => {
                 if self.text_mode == TextMode::EightBit {
                     return Some(RawAction::Print8Bit(byte));
@@ -1584,6 +1586,23 @@ mod tests {
                 Owned::PrintAscii(b"world".to_vec()),
             ]
         );
+    }
+
+    #[test]
+    fn del_in_ground_is_available_for_gl_translation() {
+        for select_mode in [b"".as_slice(), b"\x1b%@"] {
+            let mut input = select_mode.to_vec();
+            input.extend_from_slice(b"A\x7fB");
+            let actions = collect(&input);
+            assert_eq!(
+                &actions[actions.len() - 3..],
+                &[
+                    Owned::PrintAscii(b"A".to_vec()),
+                    Owned::Print8Bit(0x7f),
+                    Owned::PrintAscii(b"B".to_vec()),
+                ]
+            );
+        }
     }
 
     #[test]

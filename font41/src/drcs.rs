@@ -11,10 +11,9 @@ pub const FONT_INDEX: usize = usize::MAX - 1;
 /// Number of glyph slots in one DEC DRCS character set.
 pub const GLYPHS_PER_SET: u16 = 128;
 const PUA_BASE: u32 = 0xF0000;
-// An isolated cancel tag is invisible and keeps the slot id in one grapheme.
-// The suffix distinguishes a downloaded slot from an ordinary private-use
-// scalar.
-const CELL_SUFFIX: char = '\u{e007f}';
+// NUL cannot enter a cell through terminal text or an OSC 66 payload, so
+// literal private-use text cannot be mistaken for a downloaded glyph.
+const CELL_SUFFIX: char = '\0';
 
 /// Terminal geometry class used when selecting a DRCS glyph variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -250,7 +249,8 @@ mod tests {
     fn decode_requires_a_tagged_private_use_scalar() {
         assert_eq!(decode_cell(&encode_cell(1).unwrap()), Some(1));
         assert_eq!(decode_cell("\u{f0001}"), None);
-        assert_eq!(decode_cell("X\u{e007f}"), None);
+        assert_eq!(decode_cell("\u{f0001}\u{e007f}"), None);
+        assert_eq!(decode_cell("X\0"), None);
     }
 
     #[test]

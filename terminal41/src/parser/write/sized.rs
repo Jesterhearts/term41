@@ -83,6 +83,7 @@ pub(crate) fn put_sized_text(
     payload: &[u8],
     insert_mode: bool,
     preserve_scrollback: bool,
+    grapheme_mode: bool,
 ) {
     if screen.active_display != screen::ActiveDisplay::Main {
         return;
@@ -109,6 +110,9 @@ pub(crate) fn put_sized_text(
         for cluster in command.text.graphemes(true) {
             let width = crate::sized_grapheme_width(cluster);
             if width == 0 {
+                if grapheme_mode && !screen.grapheme_continuation {
+                    continue;
+                }
                 let target = WriteTarget::Main {
                     preserve_top_origin_scrollback: preserve_scrollback,
                 };
@@ -651,6 +655,19 @@ mod tests {
                 &["A\u{0301}", "A\u{0301}"]
             );
             assert_eq!(term.cursor(), (0, 2));
+        }
+    }
+
+    #[test]
+    fn sized_accents_respect_cursor_motion_in_grapheme_mode() {
+        for base in ["A", "\x1b]66;w=1;A\x07"] {
+            for (motion, expected) in [("", "A\u{0301}"), ("\x1b[1;2H", "A")] {
+                let mut term = TestTerm::new_80x24();
+                term.process(b"\x1b[?2027h");
+                term.process(format!("{base}{motion}\x1b]66;;\u{0301}\x07").as_bytes());
+                assert_eq!(term.visible_row(0).cells()[0], expected);
+                assert_eq!(term.cursor(), (0, 1));
+            }
         }
     }
 

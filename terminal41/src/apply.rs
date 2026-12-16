@@ -261,7 +261,12 @@ pub(crate) fn apply(
         ))
     .then(|| screen::reading_position(&terminal.active, &terminal.viewport))
     .flatten();
-    if !matches!(action, dispatch::TerminalAction::Basic(_)) {
+    // OSC 66 can start with a combining mark just like a printable text run.
+    if !matches!(
+        action,
+        dispatch::TerminalAction::Basic(_)
+            | dispatch::TerminalAction::Osc(dispatch::OscAction::TextSizing(_))
+    ) {
         terminal.active.grapheme_continuation = false;
     }
     let pending = match action {

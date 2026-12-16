@@ -333,6 +333,22 @@ pub fn translate_ascii_byte(
     }
 }
 
+pub(crate) fn translate_gl_del(
+    state: &mut CharsetState,
+    nrc_mode: bool,
+    upss: UserPreferredSupplementalSet,
+) -> Option<SmolStr> {
+    let charset = state.designated(state.single_shift.unwrap_or(state.gl_slot()));
+    if !matches!(
+        charset,
+        CharacterSet::IsoLatin1Supplemental | CharacterSet::Drcs(_, CharsetSize::Cs96)
+    ) {
+        return None;
+    }
+    state.single_shift = None;
+    translate_ascii_byte(0x7f, charset, nrc_mode, upss)
+}
+
 pub fn translate_gr_byte(
     byte: u8,
     charset: CharacterSet,
@@ -693,6 +709,30 @@ mod tests {
             term.process(b"\x1b.A\x1bn \x0f ");
             assert_eq!(&term.visible_row(0).cells()[..2], &["\u{00a0}", " "]);
         }
+    }
+
+    #[test]
+    fn del_maps_only_in_a_96_character_gl_set() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(mode);
+            // ASCII, DEC Supplemental single shift, Latin-1 single shift,
+            // then Latin-1 locked into GL.
+            term.process(b"\x7f\x1bN\x7f\x0f\x1b.A\x1bN\x7fX\x1bn\x7f\x0f\x7f");
+            assert_eq!(
+                &term.visible_row(0).cells()[..3],
+                &["\u{ff}", "X", "\u{ff}"]
+            );
+            assert_eq!(term.cursor_col(), 3);
+        }
+    }
+
+    #[test]
+    fn ignored_del_does_not_end_a_grapheme() {
+        let mut term = TestTerm::new_80x24();
+        term.process("\x1b[?2027hA\x7f\u{0301}".as_bytes());
+        assert_eq!(term.visible_row(0).cells()[0], "A\u{0301}");
+        assert_eq!(term.cursor_col(), 1);
     }
 
     use crate::test_support::TestTerm;

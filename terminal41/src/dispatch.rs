@@ -245,7 +245,10 @@ pub(super) fn apply_basic_action(
             return;
         }
     }
-    active.grapheme_continuation = false;
+    // DEL only interrupts a grapheme if the GL set maps it to a character.
+    if !matches!(action, BasicAction::Print8Bit(0x7f)) {
+        active.grapheme_continuation = false;
+    }
     match action {
         BasicAction::PrintAscii(run) => apply_ascii_run(
             active,
@@ -347,6 +350,7 @@ pub(super) fn apply_osc_action(
                 &data,
                 terminal.modes.insert_mode,
                 preserve_scrollback,
+                terminal.modes.grapheme_mode,
             );
         }
         OscAction::Standard(data, terminator) => handle_osc(&data, terminator, terminal, effects),

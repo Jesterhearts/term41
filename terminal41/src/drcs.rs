@@ -534,6 +534,51 @@ mod integration_tests {
     }
 
     #[test]
+    fn del_reaches_the_last_96_character_downloaded_slot() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(mode);
+            term.process(b"\x1bP1;95;1;6;0;2;16;1{ @~\x1b\\\x1b- @\x0e\x7f");
+            let last_slot = font41::encode_drcs_cell(95).unwrap();
+            assert_eq!(term.visible_row(0).cells()[0], last_slot);
+            assert_eq!(term.cursor_col(), 1);
+            let glyphs = term.drcs_render_glyphs();
+            assert!(glyphs.contains_key(&(DrcsGeometryClass::Col80Line24, 95)));
+        }
+    }
+
+    #[test]
+    fn sized_literal_private_use_text_does_not_select_a_downloaded_slot() {
+        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        for (sizing, input, expected) in [
+            ("", "\u{f0001}\u{e007f}", "\u{f0001}\u{e007f}"),
+            ("w=1", "\u{f0001}\u{e007f}", "\u{f0001}\u{e007f}"),
+            ("w=1", "\u{f0001}\0", "\u{f0001}"),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1bP1;2{ @~\x1b\\\x1b( @\"\x1b(B");
+            term.process(format!("\x1b]66;{sizing};{input}\x07").as_bytes());
+            let glyphs = term.drcs_render_glyphs();
+            let context = Some(font41::DrcsContext {
+                geometry: DrcsGeometryClass::Col80Line24,
+                glyphs: &glyphs,
+            });
+            let row = term.visible_row(0);
+            assert_eq!(row.sized_text()[0].text, expected);
+            let shaped = fonts.shape_row_with_drcs(&row.cells()[..2], &row.attrs[..2], context);
+            assert!(shaped.iter().any(|glyph| glyph.col == 0
+                && glyph.font_index == font41::DRCS_FONT_INDEX
+                && glyph.glyph_id == 1));
+            assert!(shaped.iter().any(|glyph| glyph.col == 1));
+            assert!(
+                shaped
+                    .iter()
+                    .all(|glyph| glyph.col != 1 || glyph.font_index != font41::DRCS_FONT_INDEX)
+            );
+        }
+    }
+
+    #[test]
     fn undefined_soft_charset_slot_does_not_render_as_a_nerd_font_icon() {
         let mut term = TestTerm::new_80x24();
         term.process("\x1bP1;1{ @~\x1b\\\x1b( @!\"\x1b(B\u{f0001}".as_bytes());
@@ -596,7 +641,7 @@ mod integration_tests {
         assert_eq!((matched.start_col, matched.end_col), (0, 1));
 
         term.open_search();
-        term.update_search(SearchAction::Append("\u{e007f}"));
+        term.update_search(SearchAction::Append("\0"));
         term.refresh_search_matches(None);
         assert!(term.search.matches.is_empty());
     }

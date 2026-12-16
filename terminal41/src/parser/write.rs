@@ -592,11 +592,13 @@ fn extend_grapheme(
             );
             width = fitted_width;
             if insert_mode {
-                target_shift_chars(screen, viewport, target, width);
+                let col = target_cursor_col(screen, target).unwrap() as usize;
+                target_shift_chars(screen, viewport, target, col, width);
             }
         } else {
             if insert_mode {
-                target_shift_chars(screen, viewport, target, width - old_width);
+                // Shift the tail using the same margin as the original insert.
+                target_shift_chars(screen, viewport, target, col, width - old_width);
             }
             match target {
                 WriteTarget::Main { .. } => screen.cursor.col = col as u32,
@@ -751,6 +753,16 @@ fn put_8bit_byte_impl(
     byte: u8,
     insert_mode: bool,
 ) {
+    if byte == 0x7f {
+        if let Some(text) =
+            charset::translate_gl_del(&mut screen.charset, screen.nrc_mode, screen.upss)
+        {
+            screen.grapheme_continuation = false;
+            put_char_to_target(screen, viewport, target, text, insert_mode, Some(1));
+        }
+        return;
+    }
+
     let ch = charset::translate_gr_byte(
         byte,
         screen.charset.gr_charset(),
@@ -898,7 +910,7 @@ fn put_ascii_run_fast(
         let chunk_len = (run.len() - i).min(remaining_cols);
 
         if insert_mode {
-            target_shift_chars(screen, viewport, target, chunk_len);
+            target_shift_chars(screen, viewport, target, col, chunk_len);
         }
 
         target_clear_anchored_cells(screen, viewport, target, col, col + chunk_len);
@@ -923,7 +935,7 @@ fn put_char_to_target(
     insert_mode: bool,
     width_override: Option<usize>,
 ) {
-    let natural_width = width_override.unwrap_or_else(|| s.width());
+    let natural_width = width_override.unwrap_or_else(|| font41::drcs_cell_text(&s).width());
     if natural_width == 0 {
         screen.charset.single_shift = None;
         return;
@@ -933,11 +945,11 @@ fn put_char_to_target(
     };
 
     let style = target_style(screen, target).unwrap();
+    let col = target_cursor_col(screen, target).unwrap() as usize;
     if insert_mode {
-        target_shift_chars(screen, viewport, target, width);
+        target_shift_chars(screen, viewport, target, col, width);
     }
 
-    let col = target_cursor_col(screen, target).unwrap() as usize;
     target_clear_anchored_cells(screen, viewport, target, col, col + width);
     let row = target_row_mut(screen, viewport, target).unwrap();
     write_styled_glyph(row, col, width, style, &s);
@@ -1316,17 +1328,18 @@ fn target_shift_chars(
     screen: &mut Screen,
     viewport: &Viewport,
     target: WriteTarget,
+    anchor_col: usize,
     count: usize,
 ) {
     match target {
         WriteTarget::Main { .. } => {
             let viewport = screen::screen_viewport(screen, viewport);
-            let end_col = if (screen.left_margin..=screen.right_margin).contains(&screen.cursor.col)
-            {
-                screen.right_margin + 1
-            } else {
-                viewport.cols
-            };
+            let end_col =
+                if (screen.left_margin..=screen.right_margin).contains(&(anchor_col as u32)) {
+                    screen.right_margin + 1
+                } else {
+                    viewport.cols
+                };
             grid::shift_chars(
                 &mut screen.grid,
                 &mut screen.cursor,
@@ -1728,6 +1741,34 @@ mod tests {
                 term.process(chunk);
             }
             assert_eq!(term.row_text(0), "aXYbcdfghi");
+            assert_eq!(term.cursor(), (0, 3));
+        }
+    }
+
+    #[test]
+    fn insert_mode_grapheme_growth_uses_the_anchors_margin() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            let mut term = setup_term();
+            term.process(mode);
+            term.process(b"abcdefghij\x1b[?69h\x1b[3;6s\x1b[1;2H\x1b[4h");
+            term.process("\u{2764}".as_bytes());
+            term.process("\u{fe0f}".as_bytes());
+
+            assert_eq!(
+                term.visible_row(0).cells(),
+                &[
+                    "a",
+                    "\u{2764}\u{fe0f}",
+                    "",
+                    "b",
+                    "c",
+                    "d",
+                    "e",
+                    "f",
+                    "g",
+                    "h"
+                ]
+            );
             assert_eq!(term.cursor(), (0, 3));
         }
     }
