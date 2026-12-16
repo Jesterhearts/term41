@@ -889,6 +889,11 @@ fn csi_and_dcs_matchers_distinguish_utf8_from_standalone_c1() {
     assert_eq!(&bytes[reply.range(&bytes, utf8).unwrap()], dcs);
 }
 
+// Cap retained input across the whole probe, including pasted bytes.
+// The menu has its own, larger limit for pastes read outside a probe.
+#[cfg(unix)]
+const MAX_PROBE_BYTES: usize = 64 * 1024;
+
 #[cfg(unix)]
 fn read_terminal_reply_from_fd(
     fd: BorrowedFd<'_>,
@@ -897,12 +902,8 @@ fn read_terminal_reply_from_fd(
     unread: &mut VecDeque<u8>,
     reply_tail: &mut ReplyTail,
     stream_utf8: &mut Utf8Boundary,
-    discarded_paste: &mut Option<PasteDelimiter>,
+    discarded_paste: &mut Option<PendingPaste>,
 ) -> io::Result<Vec<u8>> {
-    // Cap retained input across the whole probe, including pasted bytes.
-    // The menu has its own, larger limit for pastes read outside a probe.
-    const MAX_PROBE_BYTES: usize = 64 * 1024;
-
     let mut bytes = Vec::new();
     let mut frame = None::<StringReplyFrame>;
     let mut utf8 = *stream_utf8;
@@ -955,7 +956,10 @@ fn read_terminal_reply_from_fd(
                     // even if this query returns before the paste finishes.
                     unread.truncate(paste_start.take().unwrap());
                     if paste.active {
-                        *discarded_paste = Some(std::mem::take(&mut paste.delimiter));
+                        *discarded_paste = Some(PendingPaste {
+                            end: std::mem::take(&mut paste.delimiter),
+                            idle_until: Instant::now() + PASTE_IDLE_TIMEOUT,
+                        });
                         paste.active = false;
                     }
                 }
@@ -1143,6 +1147,9 @@ fn an_oversize_clipboard_reply_is_drained_without_decoding_keys() {
     use std::os::unix::net::UnixStream;
 
     let (mut output, mut input) = UnixStream::pair().unwrap();
+    output
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
     let clipboard = Reply::for_request(b"\x1b]52;c;?\x07").unwrap();
     let mut pending = VecDeque::new();
     std::thread::scope(|scope| {
@@ -1757,15 +1764,24 @@ impl PasteDelimiter {
 
 #[cfg(unix)]
 fn discard_paste<'a>(
-    paste: &mut Option<PasteDelimiter>,
+    paste: &mut Option<PendingPaste>,
     bytes: &'a [u8],
 ) -> &'a [u8] {
-    let Some(end) = paste else {
+    let Some(pending) = paste else {
         return bytes;
     };
+    let now = Instant::now();
+    if now >= pending.idle_until {
+        // An unterminated paste must not swallow input after the user pauses.
+        *paste = None;
+        return bytes;
+    }
+    if !bytes.is_empty() {
+        pending.idle_until = now + PASTE_IDLE_TIMEOUT;
+    }
     if let Some(index) = bytes
         .iter()
-        .position(|&byte| end.push(byte, PASTE_END).is_some())
+        .position(|&byte| pending.end.push(byte, PASTE_END).is_some())
     {
         *paste = None;
         &bytes[index + 1..]
