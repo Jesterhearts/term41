@@ -32,6 +32,9 @@ const RECORDING_QUEUE_CHUNKS: usize = 16;
 const QUOTA_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 const PENDING_RECORDING_FILE: &str = ".preparing";
+const STAGED_EVICTIONS: &str = ".evicting";
+const LEGACY_EVICTIONS: &str = ".evicted";
+const COMMITTED_EVICTIONS: &str = ".evicted-published";
 
 #[derive(Clone)]
 pub(crate) struct RecorderControl {
@@ -473,6 +476,13 @@ impl RecorderControl {
             .collect()
     }
 
+    pub(crate) fn owns_result(
+        &self,
+        result: &RecordingResult,
+    ) -> bool {
+        result.pending.recorder.ptr_eq(&Arc::downgrade(&self.state))
+    }
+
     pub(crate) fn finish_session(
         &self,
         end: RecordingEnd,
@@ -587,9 +597,12 @@ fn prune_recordings(
     destination: &Path,
     pending: tempfile::TempPath,
 ) -> io::Result<()> {
-    let staging = directory.join(".evicting");
-    let committed = directory.join(".evicted");
+    let staging = directory.join(STAGED_EVICTIONS);
+    let committed = directory.join(COMMITTED_EVICTIONS);
     restore_recordings(&staging, directory)?;
+    // Older versions moved files here before publishing. There is no reliable
+    // way to tell whether the replacement was published, so keep these files.
+    restore_recordings(&directory.join(LEGACY_EVICTIONS), directory)?;
     require_unused_recording_path(destination)?;
     let cleanup = remove_evicted_recordings(&committed);
     let publish = || {
@@ -654,8 +667,7 @@ fn prune_recordings(
     }
     completed.sort_unstable();
     std::fs::create_dir(&staging)?;
-    let reservation = stage_evictions(completed, total, count, &staging)
-        .and_then(|()| std::fs::rename(&staging, &committed));
+    let reservation = stage_evictions(completed, total, count, &staging).and_then(|()| publish());
     if let Err(error) = reservation {
         restore_recordings(&staging, directory).map_err(|restore| {
             io::Error::other(format!(
@@ -666,23 +678,15 @@ fn prune_recordings(
         return Err(error);
     }
 
-    if let Err(error) = publish() {
-        std::fs::rename(&committed, &staging)
-            .and_then(|()| restore_recordings(&staging, directory))
-            .map_err(|restore| {
-                io::Error::other(format!(
-                    "{error}; rolling back recording evictions: {restore}"
-                ))
-            })?;
-        return Err(error);
-    }
-
-    // Retry failed cleanup under the quota lock before admitting another
-    // recording.
-    if let Err(error) = remove_evicted_recordings(&committed) {
+    // Only mark the staged files safe to delete once the replacement exists.
+    // If interrupted before the rename, the next start restores the old files
+    // and counts both them and the published recording towards the quota.
+    if let Err(error) =
+        std::fs::rename(&staging, &committed).and_then(|()| remove_evicted_recordings(&committed))
+    {
         warn!(
-            "could not clean up evicted recordings {}: {error}",
-            committed.display()
+            "could not commit or clean up evictions in {}: {error}",
+            directory.display()
         );
     }
     Ok(())
@@ -750,25 +754,28 @@ fn restore_recordings(
     };
     for entry in entries {
         let entry = entry?;
-        let original = recovery_path(directory.join(entry.file_name()))?;
-        std::fs::rename(entry.path(), original)?;
-    }
-    std::fs::remove_dir(staging)
-}
-
-fn recovery_path(original: PathBuf) -> io::Result<PathBuf> {
-    let mut candidate = original.clone();
-    loop {
-        match candidate.symlink_metadata() {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(candidate),
-            Err(error) => return Err(error),
-            Ok(_) => {
-                let id = NEXT_RECORDING.fetch_add(1, Ordering::Relaxed);
-                let pid = std::process::id();
-                candidate = original.with_file_name(format!("recovered-{pid}-{id}.rec"));
+        let original = directory.join(entry.file_name());
+        let mut saved = tempfile::TempPath::try_from_path(entry.path())?;
+        // If recovery fails, leave the original in staging for the next try.
+        saved.disable_cleanup(true);
+        let mut destination = original.clone();
+        loop {
+            match saved.persist_noclobber(&destination) {
+                Ok(()) => break,
+                Err(error)
+                    if error.error.kind() == io::ErrorKind::AlreadyExists
+                        || destination.symlink_metadata().is_ok() =>
+                {
+                    saved = error.path;
+                    let id = NEXT_RECORDING.fetch_add(1, Ordering::Relaxed);
+                    let pid = std::process::id();
+                    destination = original.with_file_name(format!("recovered-{pid}-{id}.rec"));
+                }
+                Err(error) => return Err(error.error),
             }
         }
     }
+    std::fs::remove_dir(staging)
 }
 
 fn completed_recording(path: &Path) -> io::Result<Option<(std::time::SystemTime, u64)>> {
@@ -870,11 +877,16 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let directory = temp.path().join("recordings");
         let prepared = RecorderControl::prepare(directory.join("new.rec")).unwrap();
-        let staging = directory.join(".evicting");
+        let staging = directory.join(STAGED_EVICTIONS);
         std::fs::create_dir(&staging).unwrap();
         std::fs::write(staging.join("old.rec"), b"saved").unwrap();
         std::fs::write(staging.join("conflict.rec"), b"original").unwrap();
         std::fs::write(directory.join("conflict.rec"), b"replacement").unwrap();
+        std::fs::write(
+            directory.join("published.rec"),
+            b"published before the crash",
+        )
+        .unwrap();
 
         let recorder = RecorderControl::new();
         let (finished, result) = mpsc::channel();
@@ -891,6 +903,10 @@ mod tests {
             std::fs::read(directory.join("conflict.rec")).unwrap(),
             b"replacement"
         );
+        assert_eq!(
+            std::fs::read(directory.join("published.rec")).unwrap(),
+            b"published before the crash"
+        );
         assert!(!staging.exists());
         let recovered = directory
             .read_dir()
@@ -904,6 +920,42 @@ mod tests {
             })
             .unwrap();
         assert_eq!(std::fs::read(recovered.path()).unwrap(), b"original");
+    }
+
+    #[test]
+    fn activation_recovers_legacy_evictions_and_cleans_up_published_evictions() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("recordings");
+        let prepared = RecorderControl::prepare(directory.join("new.rec")).unwrap();
+        let legacy = directory.join(LEGACY_EVICTIONS);
+        let committed = directory.join(COMMITTED_EVICTIONS);
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::create_dir(&committed).unwrap();
+        std::fs::write(legacy.join("legacy.rec"), b"possibly still needed").unwrap();
+        std::fs::write(committed.join("evicted.rec"), b"safe to remove").unwrap();
+        std::fs::write(directory.join("published.rec"), b"published").unwrap();
+
+        let recorder = RecorderControl::new();
+        let (finished, result) = mpsc::channel();
+        recorder
+            .start(prepared, move |result| finished.send(result).unwrap())
+            .unwrap();
+        recorder.stop();
+        assert!(matches!(
+            result.recv_timeout(TIMEOUT).unwrap().end,
+            RecordingEnd::Complete
+        ));
+        assert_eq!(
+            std::fs::read(directory.join("legacy.rec")).unwrap(),
+            b"possibly still needed"
+        );
+        assert_eq!(
+            std::fs::read(directory.join("published.rec")).unwrap(),
+            b"published"
+        );
+        assert!(!legacy.exists());
+        assert!(!committed.exists());
+        assert!(!directory.join("evicted.rec").exists());
     }
 
     fn recording_with_writer(
