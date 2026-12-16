@@ -25,6 +25,9 @@ pub use worker_process::configure_platform_worker;
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 pub use worker_process::run_platform_worker;
 
+#[cfg(target_os = "linux")]
+const RAW_CLIPBOARD_HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Release clipboard ownership and stop the platform helpers with a bounded
 /// wait.
 pub fn shutdown_platform_workers() {
@@ -381,24 +384,33 @@ impl Clipboard {
 /// neither format is on the clipboard or the platform tools aren't
 /// installed.
 ///
-/// On Linux this shells out to `wl-paste` (Wayland) or `xclip` (X11).
-/// Other platforms return `None` - the caller should fall back to
-/// `Clipboard::get_image()`.
+/// On Linux the clipboard worker runs `wl-paste` (Wayland) or `xclip` (X11).
+/// Returns `None` if the worker is busy or the platform is unsupported.
+/// The caller can fall back to [`Clipboard::get_image`].
 pub fn get_raw_image_bytes() -> Option<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {
-        let wayland = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
-            .into_iter()
-            .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-        let x11 = std::env::var_os("DISPLAY").is_some();
-        read_raw_image_bytes(wayland, x11, |helper, args| {
-            let mut command = std::process::Command::new(helper);
-            command.args(args);
-            command
-        })
+        let clipboard = Clipboard::new();
+        let Backend::Real(worker) = clipboard.backend.as_ref() else {
+            return None;
+        };
+        worker::get_raw_image(worker, read_system_raw_image_bytes)
     }
     #[cfg(not(target_os = "linux"))]
     None
+}
+
+#[cfg(target_os = "linux")]
+fn read_system_raw_image_bytes() -> Option<Vec<u8>> {
+    let wayland = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
+    let x11 = std::env::var_os("DISPLAY").is_some();
+    read_raw_image_bytes(wayland, x11, |helper, args| {
+        let mut command = std::process::Command::new(helper);
+        command.args(args);
+        command
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -475,7 +487,7 @@ fn bounded_clipboard_output(command: &mut std::process::Command) -> RawClipboard
 
     const MAX_BYTES: usize = 64 * 1024 * 1024;
     const MAX_STDERR: usize = 8 * 1024;
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + RAW_CLIPBOARD_HELPER_TIMEOUT;
     let Some((child, stdout, stderr)) = raw_children::spawn(command) else {
         return RawClipboardRead::Unavailable;
     };

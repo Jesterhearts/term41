@@ -45,6 +45,12 @@ enum Request {
     SetSelections(Vec<ClipboardKind>, String, WriteCallback, Instant),
     SetPrimarySelection(String, Instant),
     GetImage(Reply<ClipboardImage>, Instant),
+    #[cfg(target_os = "linux")]
+    GetRawImage(
+        fn() -> Option<Vec<u8>>,
+        SyncSender<Option<Vec<u8>>>,
+        Instant,
+    ),
 }
 
 impl Request {
@@ -326,11 +332,15 @@ impl WorkerBackend {
             None => Err(arboard::Error::ContentNotAvailable),
         };
         if result.is_ok() {
-            self.fallback[selection_index(ClipboardKind::Clipboard)] = FallbackText::System;
+            self.record_system_image();
         }
         self.release_failed_worker();
         check_read_deadline(deadline)?;
         result
+    }
+
+    fn record_system_image(&mut self) {
+        self.fallback[selection_index(ClipboardKind::Clipboard)] = FallbackText::System;
     }
 
     fn release_failed_worker(&mut self) {
@@ -402,6 +412,19 @@ fn run(
                 let result = backend.get_image(deadline);
                 next = finish_request(&idle, after_write);
                 let _ = reply.send(result);
+            }
+            #[cfg(target_os = "linux")]
+            Request::GetRawImage(read, reply, deadline) => {
+                let bytes = if Instant::now() < deadline {
+                    read()
+                } else {
+                    None
+                };
+                if bytes.is_some() {
+                    backend.record_system_image();
+                }
+                next = finish_request(&idle, after_write);
+                let _ = reply.send(bytes);
             }
         }
     }
@@ -691,11 +714,81 @@ pub(super) fn get_image(worker: &ClipboardWorker) -> Result<ClipboardImage, Stri
     receive(reply_rx, deadline.saturating_duration_since(Instant::now()))
 }
 
+#[cfg(target_os = "linux")]
+pub(super) fn get_raw_image(
+    worker: &ClipboardWorker,
+    read: fn() -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    check_blocking_request().ok()?;
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    // Each of the two backends can try both formats.
+    let deadline = Instant::now() + 4 * super::RAW_CLIPBOARD_HELPER_TIMEOUT + REQUEST_TIMEOUT;
+    send(worker, Request::GetRawImage(read, reply_tx, deadline)).ok()?;
+    reply_rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()?
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
     use super::super::worker_process::scripted_test_worker;
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_raw_image_read_cannot_overtake_an_accepted_copy() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let (completed, result) = mpsc::channel();
+        let clipboard = ClipboardKind::Clipboard;
+        begin_set_selections(
+            &worker,
+            vec![clipboard],
+            "copied text".into(),
+            Box::new(move |outcome| completed.send(outcome).unwrap()),
+        )
+        .unwrap();
+
+        assert!(get_raw_image(&worker, || panic!("raw read overtook a copy")).is_none());
+
+        let server = run_local_worker(&worker, requests, idle);
+        assert_eq!(
+            result.recv_timeout(REQUEST_TIMEOUT).unwrap(),
+            WriteOutcome::LocalOnly
+        );
+        assert_eq!(get_text(&worker, clipboard).unwrap(), "copied text");
+        drop(worker);
+        server.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn raw_images_invalidate_only_ordinary_clipboard_fallback_text() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let server = run_local_worker(&worker, requests, idle);
+        let clipboard = ClipboardKind::Clipboard;
+        let primary = ClipboardKind::Primary;
+        set_text(&worker, clipboard, "copied text").unwrap();
+        set_text(&worker, primary, "selected text").unwrap();
+
+        assert!(get_raw_image(&worker, || None).is_none());
+        assert_eq!(get_text(&worker, clipboard).unwrap(), "copied text");
+
+        let bytes = get_raw_image(&worker, || Some(b"GIF89a".to_vec())).unwrap();
+        assert_eq!(bytes, b"GIF89a");
+        assert_eq!(
+            get_text(&worker, clipboard).unwrap_err(),
+            arboard::Error::ContentNotAvailable.to_string()
+        );
+        assert_eq!(get_text(&worker, primary).unwrap(), "selected text");
+
+        set_text(&worker, clipboard, "new copy").unwrap();
+        assert_eq!(get_text(&worker, clipboard).unwrap(), "new copy");
+        drop(worker);
+        server.join().unwrap();
+    }
 
     #[test]
     fn a_system_write_is_reported_even_if_another_selection_is_local_only() {
