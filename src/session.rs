@@ -287,6 +287,37 @@ impl PendingPermissions {
     }
 }
 
+/// Return whether the window thread needs a notification for the queued
+/// requests.
+fn queue_permission_requests(
+    pending: &Mutex<PendingPermissions>,
+    terminal: &Mutex<Terminal>,
+    effects: &mut TerminalEffects,
+    process_group: Option<u32>,
+) -> bool {
+    let requests = TerminalEffects {
+        clipboard_requests: std::mem::take(&mut effects.clipboard_requests),
+        kitty_file_requests: std::mem::take(&mut effects.kitty_file_requests),
+        iterm_downloads: std::mem::take(&mut effects.iterm_downloads),
+        dropped_iterm_downloads: std::mem::take(&mut effects.dropped_iterm_downloads),
+        ..TerminalEffects::default()
+    };
+    if requests.is_empty() {
+        return false;
+    }
+    let mut pending = pending.lock();
+    let notify = pending.clipboard.is_empty() && pending.files.is_empty();
+    effects.bell |= pending.extend(requests, process_group);
+    let denied_file_replies = std::mem::take(&mut pending.files.host_bytes);
+    drop(pending);
+    if !denied_file_replies.is_empty() {
+        terminal
+            .lock()
+            .append_pty_replies(effects, denied_file_replies);
+    }
+    notify
+}
+
 pub(crate) struct SessionView {
     pub(crate) renderer: Arc<OnceLock<Thread>>,
     pub(crate) startup_redraw: Option<WindowProxy>,
@@ -522,25 +553,16 @@ pub(crate) fn spawn_session(
                         Err(error) => warn!("could not resize PTY for tab {}: {error}", id.0),
                     }
                 }
-                let requests = TerminalEffects {
-                    clipboard_requests: std::mem::take(&mut effects.clipboard_requests),
-                    kitty_file_requests: std::mem::take(&mut effects.kitty_file_requests),
-                    iterm_downloads: std::mem::take(&mut effects.iterm_downloads),
-                    dropped_iterm_downloads: std::mem::take(&mut effects.dropped_iterm_downloads),
-                    ..TerminalEffects::default()
-                };
-                if !requests.is_empty() {
-                    let mut pending = effects_route.pending_permissions.lock();
-                    let notify = pending.clipboard.is_empty() && pending.files.is_empty();
-                    let process_group = (!requests.clipboard_requests.is_empty())
-                        .then(|| worker_foreground.process_group())
-                        .flatten();
-                    effects.bell |= pending.extend(requests, process_group);
-                    effects.append_host_bytes(std::mem::take(&mut pending.files.host_bytes));
-                    drop(pending);
-                    if notify {
-                        events.send(AppEvent::Tab(id, TabMessage::PermissionRequestsReady));
-                    }
+                let process_group = (!effects.clipboard_requests.is_empty())
+                    .then(|| worker_foreground.process_group())
+                    .flatten();
+                if queue_permission_requests(
+                    &effects_route.pending_permissions,
+                    &resize_terminal,
+                    &mut effects,
+                    process_group,
+                ) {
+                    events.send(AppEvent::Tab(id, TabMessage::PermissionRequestsReady));
                 }
                 if !effects.is_empty() {
                     events.send(AppEvent::Tab(id, TabMessage::TerminalEffects(effects)));
@@ -669,6 +691,63 @@ mod tests {
                 .map(|(_, group)| *group)
                 .collect::<Vec<_>>(),
             [Some(3), Some(3), Some(9), Some(9)]
+        );
+    }
+
+    #[test]
+    fn session_kitty_file_overflow_waits_behind_clipboard_read() {
+        use terminal41::TerminalProcessor;
+        use terminal41::test_support::TestTerm;
+
+        let mut terminal = TestTerm::new_80x24().inner;
+        let mut config = Config::default();
+        config.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
+        terminal.apply_settings((&config).into());
+        let terminal = Mutex::new(terminal);
+        let pending = Mutex::new(PendingPermissions::default());
+        let mut processor = TerminalProcessor::new();
+
+        // These encode absolute paths on their respective platforms. The
+        // requests stay unapproved, so no file is opened.
+        let encoded = if cfg!(windows) {
+            "QzpcdG1wXGltYWdlLnJnYmE=" // C:\tmp\image.rgba
+        } else {
+            "L3RtcC9pbWFnZS5yZ2Jh" // /tmp/image.rgba
+        };
+        let file_query = |id| format!("\x1b_Ga=q,t=f,f=32,s=1,v=1,i={id};{encoded}\x1b\\");
+
+        let mut first_batch = b"\x1b[5n\x1b]52;c;?\x07\x1b[6n".to_vec();
+        for id in 1..=terminal41::MAX_PERMISSION_REQUESTS {
+            first_batch.extend_from_slice(file_query(id).as_bytes());
+        }
+        let mut first = processor.process_bytes(&mut terminal.lock(), &first_batch);
+        assert!(queue_permission_requests(
+            &pending,
+            &terminal,
+            &mut first,
+            Some(3)
+        ));
+        assert_eq!(first.host_bytes, b"\x1b[0n");
+
+        let mut second = processor.process_bytes(&mut terminal.lock(), file_query(5).as_bytes());
+        assert!(!queue_permission_requests(
+            &pending,
+            &terminal,
+            &mut second,
+            None
+        ));
+        assert!(second.is_empty());
+        assert_eq!(
+            pending.lock().files.kitty_file_requests.len(),
+            terminal41::MAX_PERMISSION_REQUESTS
+        );
+
+        // Drop the unapproved read as the permission UI would on denial.
+        pending.lock().clipboard.clear();
+        let released = processor.process_bytes(&mut terminal.lock(), b"\x1b[5n");
+        assert_eq!(
+            released.host_bytes,
+            b"\x1b[1;1R\x1b_Gi=5;EPERM\x1b\\\x1b[0n"
         );
     }
 }
