@@ -11,8 +11,10 @@ use winit::window::Window;
 use super::Confirmation;
 use super::HistoryConfirmation;
 use super::HistoryConfirmationView;
+use super::InputEndpoint;
 use super::InputRuntime;
 use super::RenderRuntime;
+use super::ShellHistoryProvider;
 use super::StartupState;
 use super::TabId;
 use super::TabMessage;
@@ -298,6 +300,94 @@ fn reported_history_refresh_drops_deleted_file_entries() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn atuin_history_tracks_the_verified_provider_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let program = root.join("atuin");
+    std::fs::write(
+        &program,
+        b"#!/bin/sh\nprintf 'echo %s\\000' \"${PWD##*/}\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (mut host, events) = super::test_support::headless_host();
+    let config = CommandEditorConfig {
+        deep_history_integration: true,
+        ..Default::default()
+    };
+    host.render.input_state.lock().command_editor_config = config.clone();
+    let id = TabId(1);
+    let mut term = TestTerm::new_80x24();
+    term.set_shell_prompt_token(Some("test"));
+    let (endpoint, _pty, _reader) = super::test_support::test_pty(id, term.inner, "exec cat");
+    let terminal = endpoint.terminal.clone();
+    host.input.endpoints.insert(id, endpoint);
+
+    let report_prompt = |name| {
+        let cwd = root.join(name);
+        std::fs::create_dir(&cwd).unwrap();
+        let uri = format!("file://localhost{}", cwd.display());
+        terminal41::TerminalProcessor::new().process_bytes(
+            &mut terminal.lock(),
+            format!(
+                "\x1b]7;{uri}\x07\x1b]133;P;term41=test;{uri}\x07\
+                 \x1b]133;H;term41=test;atuin;file://localhost{}\x07\
+                 \x1b]133;A\x07\x1b]133;B;term41=test\x07",
+                program.display(),
+            )
+            .as_bytes(),
+        );
+    };
+    let receive_reply = |command| {
+        let AppEvent::Tab(tab, reply) = events.recv_timeout(Duration::from_secs(5)).unwrap() else {
+            panic!("expected a tab event");
+        };
+        assert_eq!(tab, id);
+        let TabMessage::ShellHistoryLoaded { entries, .. } = &reply else {
+            panic!("expected the Atuin history reply");
+        };
+        assert_eq!(
+            entries.as_deref(),
+            Some(&[HistoryEntry::shell(command)][..])
+        );
+        reply
+    };
+
+    report_prompt("first");
+    assert!(shell_history_entries(&mut host, id, &config).is_empty());
+    let first = receive_reply("echo first");
+
+    // Reject the result even if no history lookup has seen the new prompt.
+    report_prompt("second");
+    host.handle_tab_message(id, first);
+    assert!(host.input.endpoints[&id].shell_history.loaded.is_none());
+    assert!(host.input.endpoints[&id].shell_history.next_load.is_none());
+    assert!(shell_history_entries(&mut host, id, &config).is_empty());
+    host.handle_tab_message(id, receive_reply("echo second"));
+    assert_eq!(
+        shell_history_entries(&mut host, id, &config),
+        [HistoryEntry::shell("echo second")]
+    );
+
+    // A directory change also invalidates a successful, unexpired cache.
+    report_prompt("third");
+    assert!(shell_history_entries(&mut host, id, &config).is_empty());
+    host.handle_tab_message(id, receive_reply("echo third"));
+    assert_eq!(
+        shell_history_entries(&mut host, id, &config),
+        [HistoryEntry::shell("echo third")]
+    );
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn bash_and_zsh_use_their_reported_history_files_and_formats() {
     use terminal41::test_support::TestTerm;
 
@@ -494,6 +584,34 @@ pub(crate) fn command_editor_history_entries(
     entries
 }
 
+pub(super) fn update_shell_history_provider(endpoint: &mut InputEndpoint) {
+    use terminal41::ShellHistoryFile;
+
+    let terminal = endpoint.terminal.lock();
+    let history = &mut endpoint.shell_history;
+    let reported = terminal.shell_prompt_history_file().cloned();
+    let directory = if matches!(
+        reported,
+        Some(ShellHistoryFile::Fish(_) | ShellHistoryFile::Atuin(_))
+    ) {
+        terminal
+            .shell_prompt_directory()
+            .map(|(_, physical)| physical.to_owned())
+    } else {
+        None
+    }
+    .or_else(|| history.directory.clone());
+    let provider = ShellHistoryProvider {
+        reported,
+        directory,
+    };
+    if history.provider != provider {
+        history.provider = provider;
+        history.loaded = None;
+        history.next_load = None;
+    }
+}
+
 fn shell_history_entries(
     host: &mut WindowHost,
     tab_id: TabId,
@@ -506,37 +624,19 @@ fn shell_history_entries(
     let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) else {
         return Vec::new();
     };
-    let history = &mut endpoint.shell_history;
     if !config.deep_history_integration {
-        history.loaded = None;
-        history.next_load = None;
+        endpoint.shell_history.loaded = None;
+        endpoint.shell_history.next_load = None;
         return Vec::new();
     }
 
-    let (reported, provider_directory) = {
-        let terminal = endpoint.terminal.lock();
-        let reported = terminal.shell_prompt_history_file().cloned();
-        let provider_directory = if matches!(
-            reported,
-            Some(ShellHistoryFile::Fish(_) | ShellHistoryFile::Atuin(_))
-        ) {
-            terminal
-                .shell_prompt_directory()
-                .map(|(_, physical)| physical.to_owned())
-        } else {
-            None
-        };
-        (reported, provider_directory)
-    };
-    if history.reported != reported {
-        history.reported = reported.clone();
-        history.loaded = None;
-        history.next_load = None;
-    }
+    update_shell_history_provider(endpoint);
+    let history = &mut endpoint.shell_history;
+    let reported = &history.provider.reported;
     let prefer_atuin = reported.is_none()
         || matches!(reported, Some(ShellHistoryFile::Atuin(_)))
         || endpoint.hooked_shell == Some(hooks41::Shell::PowerShell);
-    if reported == Some(ShellHistoryFile::Disabled)
+    if *reported == Some(ShellHistoryFile::Disabled)
         && (!prefer_atuin
             || !(shellhist41::ShellHistoryContext {
                 environment: history.environment.as_deref(),
@@ -554,20 +654,20 @@ fn shell_history_entries(
     {
         let proxy = host.render.event_proxy.clone();
         let environment = history.environment.clone();
-        let directory = provider_directory.or_else(|| history.directory.clone());
+        let provider = history.provider.clone();
         let worker = thread::Builder::new()
             .name("shell-history".into())
             .spawn(move || {
                 let context = shellhist41::ShellHistoryContext {
                     environment: environment.as_deref(),
-                    cwd: directory.as_deref(),
+                    cwd: provider.directory.as_deref(),
                 };
                 let mut options = shellhist41::ShellHistoryOptions {
                     max_entries: limit,
                     prefer_atuin,
                     ..shellhist41::ShellHistoryOptions::default()
                 };
-                match &reported {
+                match &provider.reported {
                     Some(ShellHistoryFile::Bash(_)) => {
                         options.bash_history_format = BashHistoryFormat::Timestamped;
                     }
@@ -594,7 +694,7 @@ fn shell_history_entries(
                     }
                     _ => {}
                 }
-                let entries = match &reported {
+                let entries = match &provider.reported {
                     Some(ShellHistoryFile::PowerShell(path)) => {
                         shellhist41::load_reported_shell_history(
                             context,
@@ -646,7 +746,7 @@ fn shell_history_entries(
                     tab_id,
                     TabMessage::ShellHistoryLoaded {
                         limit,
-                        reported,
+                        provider,
                         entries,
                     },
                 );

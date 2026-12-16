@@ -158,7 +158,7 @@ pub(crate) enum TabMessage {
     },
     ShellHistoryLoaded {
         limit: usize,
-        reported: Option<terminal41::ShellHistoryFile>,
+        provider: ShellHistoryProvider,
         entries: Option<Vec<HistoryEntry>>,
     },
     LocalPasteReady {
@@ -307,10 +307,16 @@ pub(crate) struct InputEndpoint {
 pub(crate) struct SessionShellHistory {
     pub(crate) environment: Option<LaunchEnvironment>,
     pub(crate) directory: Option<PathBuf>,
-    pub(crate) reported: Option<terminal41::ShellHistoryFile>,
+    pub(crate) provider: ShellHistoryProvider,
     pub(crate) loaded: Option<(usize, Vec<HistoryEntry>)>,
     pub(crate) loading: bool,
     pub(crate) next_load: Option<(usize, Instant)>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct ShellHistoryProvider {
+    pub(crate) reported: Option<terminal41::ShellHistoryFile>,
+    pub(crate) directory: Option<PathBuf>,
 }
 
 pub(crate) use renderer41::RecordingPopup as RecordingPopupView;

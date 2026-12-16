@@ -229,12 +229,13 @@ impl WindowHost {
             }
             TabMessage::ShellHistoryLoaded {
                 limit,
-                reported,
+                provider,
                 entries,
             } => {
                 if let Some(endpoint) = self.input.endpoints.get_mut(&id) {
                     endpoint.shell_history.loading = false;
-                    if reported != endpoint.shell_history.reported {
+                    super::history_actions::update_shell_history_provider(endpoint);
+                    if provider != endpoint.shell_history.provider {
                         if self.input.active_tab == Some(id) {
                             refresh_command_editor_view(self);
                         }
