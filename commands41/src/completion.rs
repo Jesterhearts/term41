@@ -163,16 +163,10 @@ pub(crate) fn complete_current_prefix(
     };
     if let CompletionOffer::Ranked(matches) = &offer
         && let Some(candidate) = matches.candidates.first()
-        && candidate.literal_executable
+        && (candidate.literal_executable || candidate.closing_quote == ClosingQuoteEdit::Replace)
         && !candidate.is_fuzzy()
     {
-        begin_text_edit(editor);
-        let text = candidate.insertion_text();
-        editor
-            .buffer
-            .replace_range(matches.replacement_start..editor.cursor, text);
-        editor.cursor = matches.replacement_start + text.len();
-        editor.selection = None;
+        replace_completion(editor, matches.replacement_start, candidate);
         return EditOutcome::Updated;
     }
     let Some(suffix) = offer.suffix() else {
@@ -320,17 +314,12 @@ fn word_matches(
     };
     if let Some(quote) = word.closing_quote {
         candidates.retain_mut(|candidate| {
-            // A matching syntactic closing quote is already after the cursor.
-            // Keep it in the candidate label, but omit it from the edit.
-            candidate.shares_closing_quote = candidate.text.ends_with(quote)
-                && current_completion_word(
-                    &candidate.text,
-                    candidate.text.len() - quote.len_utf8(),
-                    settings.escape_character,
-                    settings.path_completion_syntax,
-                )
-                .is_some_and(|word| word.closing_quote == Some(quote));
-            candidate.insertion_text() != prefix
+            if let Some(edit) = closing_quote_edit(&candidate.text, quote, settings) {
+                candidate.closing_quote = edit;
+                candidate.insertion_text() != prefix
+            } else {
+                false
+            }
         });
     }
     let matches = (!candidates.is_empty()).then_some(CompletionMatches {
@@ -340,6 +329,28 @@ fn word_matches(
         candidates,
     });
     (matches, structured)
+}
+
+fn closing_quote_edit(
+    text: &str,
+    quote: char,
+    settings: &EditorSettings,
+) -> Option<ClosingQuoteEdit> {
+    let escape = settings.escape_character;
+    let syntax = settings.path_completion_syntax;
+    if let Some(before_quote) = text.strip_suffix(quote)
+        && current_completion_word(text, before_quote.len(), escape, syntax)
+            .is_some_and(|word| word.closing_quote == Some(quote))
+    {
+        return Some(ClosingQuoteEdit::Reuse);
+    }
+    if first_shell_word(text, escape, syntax) == Some(text) {
+        // A complete word can have its closing quote before an unquoted tail.
+        return Some(ClosingQuoteEdit::Replace);
+    }
+    let with_quote = format!("{text}{quote}");
+    (first_shell_word(&with_quote, escape, syntax) == Some(with_quote.as_str()))
+        .then_some(ClosingQuoteEdit::Keep)
 }
 
 fn command_history_completion_candidates(
@@ -570,6 +581,7 @@ fn visible_completion_candidates(matches: CompletionMatches) -> Vec<CompletionCa
     let candidates = dedupe_completion_candidates(matches.candidates);
     if candidates.len() == 1
         && !candidates[0].is_fuzzy()
+        && candidates[0].closing_quote != ClosingQuoteEdit::Replace
         && candidates[0].text.starts_with(&matches.query)
     {
         return Vec::new();
@@ -670,7 +682,14 @@ struct CompletionCandidate {
     text: String,
     kind: CompletionCandidateKind,
     literal_executable: bool,
-    shares_closing_quote: bool,
+    closing_quote: ClosingQuoteEdit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClosingQuoteEdit {
+    Keep,
+    Reuse,
+    Replace,
 }
 
 impl CompletionCandidate {
@@ -679,12 +698,12 @@ impl CompletionCandidate {
             text,
             kind: CompletionCandidateKind::Prefix,
             literal_executable: false,
-            shares_closing_quote: false,
+            closing_quote: ClosingQuoteEdit::Keep,
         }
     }
 
     fn insertion_text(&self) -> &str {
-        &self.text[..self.text.len() - usize::from(self.shares_closing_quote)]
+        &self.text[..self.text.len() - usize::from(self.closing_quote == ClosingQuoteEdit::Reuse)]
     }
 
     fn is_fuzzy(&self) -> bool {
@@ -714,7 +733,7 @@ impl<'a> CommandWord<'a> {
             text: self.text.to_owned(),
             kind,
             literal_executable: self.literal_executable,
-            shares_closing_quote: false,
+            closing_quote: ClosingQuoteEdit::Keep,
         }
     }
 }
@@ -760,10 +779,8 @@ impl CompletionSelection {
             .map(str::to_owned)
     }
 
-    fn current_text(&self) -> Option<&str> {
-        self.candidates
-            .get(self.index)
-            .map(CompletionCandidate::insertion_text)
+    fn current_candidate(&self) -> Option<&CompletionCandidate> {
+        self.candidates.get(self.index)
     }
 }
 
@@ -870,12 +887,10 @@ pub(crate) fn accept_selected_completion(editor: &mut CommandEditor) -> bool {
     if selection.cursor != editor.cursor || selection.base != editor.buffer {
         return false;
     }
-    let Some(text) = selection.current_text() else {
+    let Some(candidate) = selection.current_candidate() else {
         return false;
     };
-    let text = text.to_owned();
-    begin_text_edit(editor);
-    replace_completion_selection(editor, &selection, &text);
+    replace_completion(editor, selection.replacement_start, candidate);
     true
 }
 
@@ -893,25 +908,24 @@ fn accept_selected_completion_step(editor: &mut CommandEditor) -> bool {
         insert_completion_suffix(editor, &suffix[..end]);
         return true;
     }
-    let Some(text) = selection.current_text() else {
+    let Some(candidate) = selection.current_candidate() else {
         return false;
     };
-    let text = text.to_owned();
-    begin_text_edit(editor);
-    replace_completion_selection(editor, &selection, &text);
+    replace_completion(editor, selection.replacement_start, candidate);
     true
 }
 
-fn replace_completion_selection(
+fn replace_completion(
     editor: &mut CommandEditor,
-    selection: &CompletionSelection,
-    text: &str,
+    start: usize,
+    candidate: &CompletionCandidate,
 ) {
+    begin_text_edit(editor);
+    let text = candidate.insertion_text();
+    let end = editor.cursor + usize::from(candidate.closing_quote == ClosingQuoteEdit::Replace);
     editor.selection = None;
-    editor
-        .buffer
-        .replace_range(selection.replacement_start..selection.cursor, text);
-    editor.cursor = selection.replacement_start + text.len();
+    editor.buffer.replace_range(start..end, text);
+    editor.cursor = start + text.len();
 }
 
 pub(crate) fn accept_path_cycle(editor: &mut CommandEditor) -> bool {
@@ -923,6 +937,14 @@ pub(crate) fn accept_displayed_completion(
     settings: &EditorSettings,
 ) -> bool {
     let offer = take_completion_offer(editor, settings);
+    if let Some(CompletionOffer::Ranked(matches)) = &offer
+        && let Some(candidate) = matches.candidates.first()
+        && candidate.closing_quote == ClosingQuoteEdit::Replace
+        && !candidate.is_fuzzy()
+    {
+        replace_completion(editor, matches.replacement_start, candidate);
+        return true;
+    }
     let Some(suffix) = offer.as_ref().and_then(CompletionOffer::suffix) else {
         return false;
     };
@@ -983,6 +1005,62 @@ mod tests {
                 assert_eq!(editor.view(&settings).text, "echo ok; 'custom command'");
                 assert_eq!(preview.completion.as_deref(), Some("om command"));
             }
+        }
+    }
+
+    #[test]
+    fn quoted_history_word_completion_replaces_a_quote_before_the_unquoted_tail() {
+        let settings = EditorSettings {
+            history_entries: vec![HistoryEntry::external(r#""$HOME"/bin/tool --help"#)],
+            ..EditorSettings::default()
+        };
+        for input in [EditorInput::Complete, EditorInput::MoveRight] {
+            for select_candidate in [false, true] {
+                let mut editor = CommandEditor::new();
+                apply_input(
+                    &mut editor,
+                    EditorInput::Insert(r#"echo ok; "$H" arg"#.into()),
+                    &settings,
+                );
+                set_cursor(&mut editor, r#"echo ok; "$H"#.len());
+                if select_candidate {
+                    apply_input(&mut editor, EditorInput::HistoryNext, &settings);
+                }
+                let view = editor.displayed_view(&settings);
+                assert_eq!(view.candidates, [r#""$HOME"/bin/tool"#]);
+                apply_input(&mut editor, input.clone(), &settings);
+                let view = editor.view(&settings);
+                assert_eq!(view.text, r#"echo ok; "$HOME"/bin/tool arg"#);
+                assert_eq!(view.cursor, r#"echo ok; "$HOME"/bin/tool"#.len());
+            }
+        }
+    }
+
+    #[test]
+    fn bash_comments_do_not_affect_completion_on_the_next_line() {
+        let settings = command_settings(&["cargo"]);
+        for comment in [
+            "# don't forget",
+            "echo x # don't forget",
+            "echo x;# don't forget",
+            "echo x \\\n# don't forget",
+            "# don't forget \\",
+        ] {
+            let mut editor = CommandEditor::new();
+            let text = format!("{comment}\ncar");
+            apply_input(&mut editor, EditorInput::Insert(text), &settings);
+            assert_eq!(
+                editor.displayed_view(&settings).completion.as_deref(),
+                Some("go")
+            );
+            apply_input(&mut editor, EditorInput::Complete, &settings);
+            assert_eq!(editor.view(&settings).text, format!("{comment}\ncargo"));
+        }
+
+        for text in ["# car", "echo x # car", "echo x \\\n# car"] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert(text.into()), &settings);
+            assert!(editor.displayed_view(&settings).completion.is_none());
         }
     }
 

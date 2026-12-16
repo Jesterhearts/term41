@@ -1,4 +1,5 @@
 use crate::PathCompletionSyntax;
+use crate::shell_words::fish_single_quoted_escape;
 use crate::shell_words::is_shell_assignment;
 use crate::shell_words::supports_shell_assignments;
 
@@ -89,7 +90,7 @@ pub(crate) fn highlight_shell_with_escape(
         let at_word_start = word_boundary;
         word_boundary = false;
         if ch == '\'' || ch == '"' {
-            let end = quoted_span_end(text, i, ch, escape_character);
+            let end = quoted_span_end(text, i, ch, escape_character, syntax);
             spans.push(span(i, end, HighlightKind::String));
             i = end;
             command_position &= redirect_target || assignment_word;
@@ -184,10 +185,18 @@ fn quoted_span_end(
     start: usize,
     quote: char,
     escape_character: char,
+    syntax: PathCompletionSyntax,
 ) -> usize {
     let mut escaped = false;
     let mut i = start + quote.len_utf8();
     while i < text.len() {
+        if quote == '\''
+            && syntax == PathCompletionSyntax::Fish
+            && fish_single_quoted_escape(&text[i..]).is_some()
+        {
+            i += 2;
+            continue;
+        }
         let ch = text[i..].chars().next().expect("valid char boundary");
         i += ch.len_utf8();
         if quote == '"' && ch == escape_character && !escaped {
@@ -387,6 +396,29 @@ mod tests {
                 span(21, 26, Plain),
             ]
         );
+    }
+
+    #[test]
+    fn fish_single_quoted_escapes_do_not_hide_the_pipeline() {
+        for quoted in [r"'it\'s fine'", r"'path\\'", r"'path\name'"] {
+            let text = format!("echo {quoted} | grep fine");
+            let tokens: Vec<_> =
+                highlight_shell_with_escape(&text, '\\', PathCompletionSyntax::Fish)
+                    .into_iter()
+                    .map(|span| (&text[span.start..span.end], span.kind))
+                    .filter(|(word, _)| *word != " ")
+                    .collect();
+            assert_eq!(
+                tokens,
+                [
+                    ("echo", Builtin),
+                    (quoted, String),
+                    ("|", Operator),
+                    ("grep", Command),
+                    ("fine", Plain),
+                ],
+            );
+        }
     }
 
     #[test]

@@ -361,6 +361,12 @@ fn decode_path_spelling(
                 return None;
             }
         }
+        // A suffix can turn a literal trailing dollar into a variable
+        // reference. The path preview cannot escape characters already in the
+        // buffer.
+        if ch == '$' && quote != Some('\'') && syntax != PathCompletionSyntax::Nushell {
+            return None;
+        }
         if escapes && ch == escape_character {
             let &(_, next) = chars.peek()?;
             let escapes_next =
@@ -1497,6 +1503,41 @@ mod tests {
             assert_eq!(editor.view(&settings).text, format!("{typed}.txt"));
         }
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn bash_path_completion_requires_a_literal_dollar_in_the_typed_prefix() {
+        let root = unique_test_dir("dollar-path");
+        fs::create_dir_all(root.join("dir$final")).unwrap();
+        fs::write(root.join("dir$final/file.txt"), []).unwrap();
+        fs::write(root.join("report$final.txt"), []).unwrap();
+        let settings = path_settings(root.clone());
+        for (typed, suffix) in [
+            ("cat ./report$", None),
+            ("cat \"./report$", None),
+            ("cat ./dir$final/f", None),
+            ("cat ./report", Some("\\$final.txt")),
+            ("cat ./report\\$", Some("final.txt")),
+            ("cat \"./report\\$", Some("final.txt")),
+            ("cat './report$", Some("final.txt")),
+            ("cat ./dir\\$final/f", Some("ile.txt")),
+        ] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+            assert_eq!(
+                editor.displayed_view(&settings).completion.as_deref(),
+                suffix,
+                "{typed}"
+            );
+            if suffix.is_none() {
+                assert_eq!(
+                    apply_input(&mut editor, EditorInput::Complete, &settings),
+                    EditOutcome::NoCompletion
+                );
+                assert_eq!(editor.view(&settings).text, typed);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
