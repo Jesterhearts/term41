@@ -36,6 +36,7 @@ pub use tab_bar::label_glyph_span;
 pub use tab_bar::shape_chrome_label;
 pub use tab_bar::tab_bar_rects;
 pub use tab_bar::tab_drop_slot_index;
+pub use tab_bar::tab_spark_animates;
 pub use tab_bar::tab_title_offset;
 pub use tab_bar::tab_tooltip_y;
 

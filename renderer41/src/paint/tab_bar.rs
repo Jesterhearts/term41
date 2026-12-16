@@ -210,12 +210,11 @@ fn push_tab_rects(
     height: f32,
     elapsed: Duration,
 ) {
-    let top = (height * 0.15).round();
+    let (top, bottom) = tab_vertical_bounds(height, tab.active);
     let left = tab.x.round();
     let right = (tab.x + tab.width).round();
     let gap = (height * 0.04).min((right - left) * 0.15);
     let flare = (right - left - 2.0 * gap).min(2.0 * cell_w) * 0.3;
-    let bottom = height - if tab.active { 0.0 } else { 1.0 };
     let side_length = (bottom - top).hypot(flare);
     let top_left = left + gap + flare;
     let top_width = right - gap - flare - top_left;
@@ -396,6 +395,35 @@ pub fn activity_animates(activity: Option<&TabActivity>) -> bool {
     activity.is_some_and(|activity| activity.state == ActivityState::Working)
 }
 
+pub fn tab_spark_animates(
+    entries: &[TabBarEntry<'_>],
+    (surface_w, surface_h): (f32, f32),
+    cell_w: f32,
+    tab_bar_h: f32,
+) -> bool {
+    let layout = build_tab_bar_layout(entries.len(), surface_w, cell_w);
+    entries.iter().zip(&layout.tabs).any(|(entry, region)| {
+        let TabBarEntry::Tab(tab) = entry else {
+            return false;
+        };
+        if !activity_animates(tab.activity) {
+            return false;
+        }
+        let x = tab_left(tab.drag_left, region, &layout);
+        let (top, bottom) = tab_vertical_bounds(tab_bar_h, tab.active);
+        (x + region.width).round() > x.round() && bottom.min(surface_h) > top
+    })
+}
+
+fn tab_vertical_bounds(
+    height: f32,
+    active: bool,
+) -> (f32, f32) {
+    let top = (height * 0.15).round();
+    let bottom = height - if active { 0.0 } else { 1.0 };
+    (top, bottom)
+}
+
 fn tab_activity_rects(
     tab: &TabVisual,
     cell_w: f32,
@@ -543,9 +571,7 @@ pub fn build_tab_bar_plan(
                 inactive_bg
             };
             let drag_left = tab.drag_left.filter(|_| region.width > 0.0);
-            let x = drag_left.map_or(region.x, |left| {
-                left.clamp(0.0, (layout.new_tab_button.x - region.width).max(0.0))
-            });
+            let x = tab_left(drag_left, &region, &layout);
             let visual = TabVisual {
                 x,
                 width: region.width,
@@ -629,6 +655,16 @@ pub fn build_tab_bar_plan(
         buttons,
         tooltip,
     }
+}
+
+fn tab_left(
+    drag_left: Option<f32>,
+    region: &TabBarRegion,
+    layout: &TabBarLayout,
+) -> f32 {
+    drag_left.map_or(region.x, |left| {
+        left.clamp(0.0, (layout.new_tab_button.x - region.width).max(0.0))
+    })
 }
 
 fn build_tab_tooltip(

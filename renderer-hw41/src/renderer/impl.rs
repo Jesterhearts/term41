@@ -116,6 +116,7 @@ pub struct WindowControls {
 /// A submitted frame whose device and surface were healthy at presentation.
 pub struct PresentedFrame {
     pub ime_anchor: Option<renderer41::overlay::ImeAnchor>,
+    pub surface_width: u32,
 }
 
 pub struct Renderer {
@@ -1193,7 +1194,10 @@ impl Renderer {
             self.glyph_atlas.notify_on_capacity();
         }
         self.glyph_atlas.end_frame();
-        presented.then_some(PresentedFrame { ime_anchor })
+        presented.then_some(PresentedFrame {
+            ime_anchor,
+            surface_width: self.surface_config.width,
+        })
     }
 
     /// Rebuild this window's layer. Raster keys already include DPI-dependent

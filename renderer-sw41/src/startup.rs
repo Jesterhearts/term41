@@ -42,7 +42,6 @@ use renderer41::TabBarHover;
 use renderer41::TabContextMenu;
 use renderer41::TabId;
 use renderer41::TabMenuLayout;
-use renderer41::activity_animates;
 use renderer41::card::CardPaint;
 use renderer41::card::CardStyle;
 use renderer41::card::card_item_paint;
@@ -72,6 +71,7 @@ use renderer41::paint::gutter_marker_rect;
 use renderer41::paint::gutter_marker_rgb;
 use renderer41::paint::row_blink_attrs;
 use renderer41::paint::status_line_label_row;
+use renderer41::paint::tab_spark_animates;
 use renderer41::row_cache::SnapshotRows;
 use renderer41::text::collect_row_glyphs;
 use renderer41::text::drcs_geometry_class;
@@ -839,16 +839,19 @@ fn paint_frame(
         surface: (width as f32, height as f32),
         tab_bar_h: chrome_layout.tab_bar_h,
     };
-    let spark_deadline = tabs
-        .iter()
-        .any(|entry| matches!(entry, TabBarEntry::Tab(tab) if activity_animates(tab.activity)))
-        .then(|| {
-            tab_sampled_at
-                + duration_until_next_phase(
-                    tab_sampled_at.duration_since(app_started),
-                    TAB_SPARK_INTERVAL,
-                )
-        });
+    let spark_deadline = tab_spark_animates(
+        tabs,
+        consent_geometry.surface,
+        cell_w as f32,
+        tab_bar_h as f32,
+    )
+    .then(|| {
+        tab_sampled_at
+            + duration_until_next_phase(
+                tab_sampled_at.duration_since(app_started),
+                TAB_SPARK_INTERVAL,
+            )
+    });
     PaintedFrame {
         ime_anchor: overlays.ime_anchor(dialog_anchor, terminal_anchor),
         consent_geometry,
@@ -1965,6 +1968,59 @@ mod tests {
         }
         assert!(middle_cell.contains(&0x00ff00));
         assert!(middle_cell.iter().any(|&pixel| pixel != 0x00ff00));
+    }
+
+    #[test]
+    fn hidden_working_tabs_do_not_schedule_spark_redraws() {
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        fonts.cell_width = 8;
+        fonts.cell_height = 16;
+        let mut snap = test_snapshot(12, 2, &[0, 1]);
+        snap.cursor = None;
+        let activity = terminal41::TabActivity {
+            state: terminal41::ActivityState::Working,
+            progress: None,
+            detail: None,
+        };
+        let tabs = [TabBarEntry::Tab(renderer41::TabInfo {
+            label: "Build",
+            active: true,
+            activity: Some(&activity),
+            drag_left: None,
+        })];
+        let mut glyph_cache = GlyphCache::new();
+        let app_started = Instant::now();
+        for (width, height, expect_redraw) in [
+            (96, 56, false),
+            (97, 56, true),
+            (97, 4, false),
+            (96, 56, false),
+        ] {
+            let size = winit::dpi::PhysicalSize::new(width, height);
+            let mut pixels = vec![0; (size.width * size.height) as usize];
+            let frame = paint_frame(
+                &mut pixels,
+                size,
+                &mut fonts,
+                &mut glyph_cache,
+                build_startup_frame(snap.clone(), Vec::new(), 0, Duration::ZERO),
+                TerminalFrameMode::Live,
+                app_started,
+                false,
+                None,
+                None,
+                &Overlays::default().resolve(),
+                StartupChrome {
+                    tabs: &tabs,
+                    ..StartupChrome::default()
+                },
+            );
+            assert_eq!(
+                frame.next_redraw.is_some(),
+                expect_redraw,
+                "{width}x{height}"
+            );
+        }
     }
 
     #[test]

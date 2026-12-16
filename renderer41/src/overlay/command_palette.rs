@@ -235,6 +235,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn osc_default_colors_cannot_hide_the_palette_controls() {
+        use palette::Srgb;
+        use palette::color_difference::Wcag21RelativeContrast;
+        use terminal41::test_support::TestTerm;
+
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]10;#646464\x07\x1b]11;#646464\x07");
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.output_buffer();
+        assert_eq!(snap.palette.fg, Srgb::new(100, 100, 100));
+        assert_eq!(snap.palette.fg, snap.palette.bg);
+
+        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        let layout = FrameLayout::new(&fonts, 0, true, 320);
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
+        let overlays = crate::Overlays {
+            dialog: Some(crate::Dialog::Palette(CommandPaletteView {
+                query: "Open".into(),
+                labels: vec!["Open tab".into(), "Open window".into()],
+                selected: 1,
+                show_cursor: true,
+            })),
+            ..Default::default()
+        };
+        let overlay = overlays
+            .resolve()
+            .dialog_overlay(&layout, &style, (900.0, 320.0), &mut fonts)
+            .unwrap();
+        let backgrounds = [style.control, style.surface, style.highlight];
+        assert_eq!(overlay.labels.len(), backgrounds.len());
+        for (label, bg) in overlay.labels.iter().zip(backgrounds) {
+            let text: Srgb<f32> = label.color.into_format();
+            assert!(text.has_min_contrast_text(bg.into_format()));
+        }
+        assert_ne!(style.highlight, style.surface);
+        let selected = &overlay.labels[2];
+        assert!(overlay.rects.iter().any(|paint| {
+            paint.color == style.highlight
+                && paint.rect.1 > selected.y
+                && paint.rect.1 < selected.y + layout.cell_h
+        }));
+    }
+
+    #[test]
     fn long_paths_show_their_distinct_endings_in_the_query() {
         let mut fonts = font41::FontSystem::new(None, 16.0, 1);
         let layout = FrameLayout::new(&fonts, 0, true, 320);

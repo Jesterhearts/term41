@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use config41::ColorPalette;
 use palette::Srgb;
+use palette::color_difference::Wcag21RelativeContrast;
 
 use crate::text::blend;
 
@@ -76,7 +77,7 @@ impl CardStyle {
         cell_h: f32,
     ) -> Self {
         let surface = blend(palette.bg, palette.fg, 0.055);
-        Self {
+        let style = Self {
             surface,
             border: blend(surface, palette.fg, 0.25),
             text: palette.fg,
@@ -84,6 +85,21 @@ impl CardStyle {
             control: blend(surface, palette.fg, 0.08),
             highlight: blend(surface, palette.fg, 0.18),
             radius: (cell_h * 0.28).round().clamp(3.0, 10.0),
+        };
+        let text: Srgb<f32> = style.text.into_format();
+        let muted: Srgb<f32> = style.muted.into_format();
+        // OSC 10 and OSC 11 can change both colors independently of the app
+        // theme.
+        if [style.surface, style.control, style.highlight]
+            .into_iter()
+            .all(|bg| {
+                let bg = bg.into_format();
+                text.has_min_contrast_text(bg) && muted.has_min_contrast_text(bg)
+            })
+        {
+            style
+        } else {
+            Self::consent(cell_h)
         }
     }
 }

@@ -97,9 +97,8 @@ use crate::window_host::report_unhandled_action;
 cfg_if::cfg_if! {
     if #[cfg(feature = "hardware-accelerated")] {
         use renderer_hw41::{Renderer, WindowControls};
-        use renderer41::{
-            TAB_SPARK_INTERVAL, activity_animates, should_suspend_terminal_area,
-        };
+        use renderer41::{TAB_SPARK_INTERVAL, should_suspend_terminal_area};
+        use renderer41::paint::tab_spark_animates;
         use terminal41::VisibleImage;
         use self::tab_presentation::TabBarPresentation;
     }
@@ -221,6 +220,8 @@ pub struct RenderHost {
     terminal_area_suspended: bool,
     #[cfg(feature = "hardware-accelerated")]
     painted_captured_selection: Option<Arc<terminal41::selection::CapturedSelection>>,
+    #[cfg(feature = "hardware-accelerated")]
+    tab_spark_visible: bool,
     #[cfg(feature = "hardware-accelerated")]
     last_visible_images: Arc<[VisibleImage]>,
 
@@ -716,6 +717,8 @@ impl RenderHost {
             terminal_area_suspended: false,
             #[cfg(feature = "hardware-accelerated")]
             painted_captured_selection: None,
+            #[cfg(feature = "hardware-accelerated")]
+            tab_spark_visible: false,
             #[cfg(feature = "hardware-accelerated")]
             last_visible_images: Arc::new([]),
             window_size: (0, 0),
@@ -1262,9 +1265,6 @@ impl RenderHost {
         let cursor_blinks = terminal_cursor_blinks(snap);
         let terminal_frozen = self.terminal_area_suspended || snap.synchronized_update_active;
         drop(output);
-        let spark = self.tabs.iter().any(|tab| {
-            activity_animates(tab.snapshot_output.lock().output_buffer().activity.as_ref())
-        });
         let image = self
             .last_visible_images
             .iter()
@@ -1280,7 +1280,7 @@ impl RenderHost {
         .chain(animation_frame_wait(
             last_frame_duration,
             bell,
-            spark,
+            self.tab_spark_visible,
             image,
         ))
         .chain(renderer.background_frame_wait())
@@ -1992,6 +1992,12 @@ impl RenderHost {
         );
         frame.commit_if_presented(&tab.route, presented.is_some());
         if let Some(presented) = presented {
+            self.tab_spark_visible = tab_spark_animates(
+                &tab_infos,
+                (presented.surface_width as f32, self.window_size.1 as f32),
+                self.font_system.cell_width as f32,
+                renderer41::layout::tab_bar_height(self.font_system.cell_height) as f32,
+            );
             self.terminal_area_suspended = frozen;
             self.last_rendered_tab_id = Some(active_tab_id);
             self.input_state.lock().last_presented_tab = Some(active_tab_id);
