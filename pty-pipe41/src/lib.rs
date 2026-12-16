@@ -452,6 +452,10 @@ pub struct Pty {
     child_watcher: Thread,
     #[cfg(target_os = "linux")]
     cancel_child_poll: Option<std::os::unix::net::UnixStream>,
+    #[cfg(unix)]
+    cancel_discard_poll: std::os::unix::net::UnixStream,
+    #[cfg(all(test, unix))]
+    pump: Option<thread::JoinHandle<()>>,
     _hooks: Option<hooks41::InstalledHooks>,
 }
 
@@ -707,6 +711,8 @@ impl Pty {
         }
         #[cfg(unix)]
         let (reader, writer, cancel_reader_poll) = unix_master_io(&master)?;
+        #[cfg(unix)]
+        let (discard_wake, cancel_discard_poll) = std::os::unix::net::UnixStream::pair()?;
         let output = Arc::new(parking_lot::Mutex::new(OutputBuffer::default()));
         #[cfg(unix)]
         let (child, pty_writer) = {
@@ -783,6 +789,20 @@ impl Pty {
                 if let Some(consumer) = data_thread.get() {
                     consumer.unpark();
                 }
+                #[cfg(unix)]
+                {
+                    let cut_off = matches!(
+                        pump_output.lock().state,
+                        PumpOutput::Ended(PtyOutputEnd::DrainTimeout)
+                            | PumpOutput::DrainingStaged(_)
+                    );
+                    if cut_off {
+                        // The retained tab still owns a master. Discard late
+                        // output so descendants can keep writing until the tab
+                        // closes.
+                        reader.discard(discard_wake);
+                    }
+                }
                 #[cfg(windows)]
                 if let Some(console) = legacy_pump_console {
                     console.close();
@@ -858,6 +878,10 @@ impl Pty {
                 child_watcher,
                 #[cfg(target_os = "linux")]
                 cancel_child_poll,
+                #[cfg(unix)]
+                cancel_discard_poll,
+                #[cfg(all(test, unix))]
+                pump: Some(pump),
                 _hooks: hooks,
             },
             pty_writer,
@@ -1083,6 +1107,8 @@ impl Drop for Pty {
         self.child_watcher.unpark();
         #[cfg(target_os = "linux")]
         cancel_poll(self.cancel_child_poll.as_ref());
+        #[cfg(unix)]
+        cancel_poll(Some(&self.cancel_discard_poll));
     }
 }
 
@@ -1286,14 +1312,44 @@ impl Read for PolledReader {
         &mut self,
         buf: &mut [u8],
     ) -> io::Result<usize> {
+        self.read_until_cancelled(buf)?
+            .ok_or_else(|| io::ErrorKind::Interrupted.into())
+    }
+}
+
+#[cfg(unix)]
+impl PolledReader {
+    fn read_until_cancelled(
+        &mut self,
+        buf: &mut [u8],
+    ) -> io::Result<Option<usize>> {
         if !poll_input(&self.reader, &self.wake)? {
-            return Err(io::ErrorKind::Interrupted.into());
+            return Ok(None);
         }
         match self.reader.read(buf) {
             // Unix PTY masters can indicate that the last slave closed with
             // EIO.
-            Err(error) if error.raw_os_error() == Some(libc::EIO) => Ok(0),
-            result => result,
+            Err(error) if error.raw_os_error() == Some(libc::EIO) => Ok(Some(0)),
+            result => result.map(Some),
+        }
+    }
+
+    fn discard(
+        mut self,
+        wake: std::os::unix::net::UnixStream,
+    ) {
+        self.wake = wake;
+        let mut buf = [0; MAX_READ_CHUNK];
+        loop {
+            match self.read_until_cancelled(&mut buf) {
+                Ok(Some(1..)) => {}
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                _ => break,
+            }
         }
     }
 }
@@ -2425,6 +2481,99 @@ mod tests {
             }
         }
         assert_eq!(reader.output_end(), Some(PtyOutputEnd::Eof));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cutoff_discards_large_descendant_output_with_tab_retained() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = [
+            "/bin/sh",
+            "-c",
+            r#"
+trap '' HUP
+(
+    while [ ! -f write-late ] && [ -d "$PWD" ]; do sleep 0.02; done
+    [ -f write-late ] || exit
+    dd if=/dev/zero bs=4096 count=256 2>/dev/null || exit
+    : > written
+    while [ -d "$PWD" ]; do sleep 0.02; done
+) &
+printf prefix
+"#,
+        ];
+        let started = Instant::now();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        let (mut pty, mut writer, mut reader) = Pty::spawn_with_options(
+            1_u64,
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                command: Some(LaunchCommand::Argv(command.map(OsString::from).into())),
+                cwd: Some(dir.path().to_owned()),
+                ..PtyLaunchOptions::default()
+            },
+            Arc::new(OnceLock::from(thread::current())),
+            move |_, status| {
+                let _ = exit_tx.send(status);
+            },
+        )
+        .unwrap();
+        assert!(
+            exit_rx
+                .recv_timeout(TEST_TIMEOUT)
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        let cutoff = loop {
+            if let Some(cutoff) = reader.next_exit_drain_deadline(started, started)
+                && reader.buffered_output_len() == b"prefix".len()
+            {
+                break cutoff;
+            }
+            assert!(Instant::now() < deadline, "PTY did not buffer the prefix");
+            thread::park_timeout(IO_RETRY_INTERVAL);
+        };
+        assert!(reader.advance_exit_drain(started, started, true, cutoff));
+        assert_eq!(reader.output_end(), Some(PtyOutputEnd::DrainTimeout));
+        assert_eq!(
+            writer.write(b"later").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        std::fs::File::create_new(dir.path().join("write-late")).unwrap();
+        let written = dir.path().join("written");
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !written.is_file() {
+            assert!(
+                Instant::now() < deadline,
+                "descendant could not write after cutoff"
+            );
+            thread::park_timeout(IO_RETRY_INTERVAL);
+        }
+        assert_eq!(
+            read_output_until(&mut reader, TEST_TIMEOUT, |_, _| false),
+            b"prefix"
+        );
+        assert_eq!(reader.output_end(), Some(PtyOutputEnd::DrainTimeout));
+
+        let pump = pty.pump.take().unwrap();
+        assert!(
+            !pump.is_finished(),
+            "descendant should still hold the slave open"
+        );
+        drop(pty);
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while !pump.is_finished() {
+            assert!(
+                Instant::now() < deadline,
+                "discard continued after tab close"
+            );
+            thread::park_timeout(IO_RETRY_INTERVAL);
+        }
+        pump.join().unwrap();
     }
 
     #[cfg(windows)]
