@@ -544,16 +544,28 @@ pub(crate) fn preedit_window(
         return (0, prefix);
     }
 
-    let boundary = state.cursor.map_or(0, |(start, _)| {
-        text.grapheme_indices(true)
-            .find(|(byte, _)| *byte >= start)
-            .map_or(text.len(), |(byte, _)| byte)
-    });
-    if !prefix.is_empty() && boundary <= prefix_end {
+    let (start, end) = state.cursor.unwrap_or((0, 0));
+    if !prefix.is_empty() && start.max(end) <= prefix_end {
         return (0, prefix);
     }
 
+    let boundary = text
+        .grapheme_indices(true)
+        .find(|(byte, _)| *byte >= start)
+        .map_or(text.len(), |(byte, _)| byte);
+
+    // Reserve space for the selection before filling in preceding context.
     let mut remaining = cols;
+    for (byte, grapheme) in text[boundary..].grapheme_indices(true) {
+        if boundary + byte >= end {
+            break;
+        }
+        let width = measure(grapheme);
+        if width > remaining {
+            break;
+        }
+        remaining -= width;
+    }
     let mut offset = boundary;
     for (byte, grapheme) in text[..boundary].grapheme_indices(true).rev() {
         let width = measure(grapheme);

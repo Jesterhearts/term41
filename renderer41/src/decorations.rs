@@ -115,11 +115,8 @@ fn underline_spans(
             CellAttrs::DASHED_UNDERLINE => {
                 // Three dashes per cell.
                 let dash_w = cell_w / 5.0;
-                let gap = dash_w;
-                let mut dx = x;
-                while dx + dash_w <= x + cell_w {
-                    emit((dx, uy, dash_w, thickness));
-                    dx += dash_w + gap;
+                for segment in [0.0, 2.0, 4.0] {
+                    emit((x + segment * dash_w, uy, dash_w, thickness));
                 }
             }
             _ => {
@@ -127,6 +124,28 @@ fn underline_spans(
             }
         }
     }
+}
+
+#[test]
+fn dashed_underline_keeps_all_three_dashes_at_a_nonzero_offset() {
+    let mut spans = Vec::new();
+    underline_spans(
+        CellAttrs::DASHED_UNDERLINE,
+        16.0,
+        15.0,
+        8.0,
+        1.0,
+        16.0,
+        |span| spans.push(span),
+    );
+    assert_eq!(
+        spans,
+        [
+            (16.0, 15.0, 1.6, 1.0),
+            (19.2, 15.0, 1.6, 1.0),
+            (22.4, 15.0, 1.6, 1.0)
+        ]
+    );
 }
 
 #[cfg(test)]

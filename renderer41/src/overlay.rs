@@ -926,6 +926,35 @@ mod tests {
     }
 
     #[test]
+    fn terminal_preedit_keeps_the_selection_at_the_right_edge_in_view() {
+        let mut term = terminal41::test_support::TestTerm::new(4, 4, 0, 16, 8);
+        let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 12.0,
+            gutter_px: 0.0,
+            tab_bar_h: 0.0,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
+        };
+        for (text, cells, x, width) in [
+            ("abcde", ["b", "c", "d", "e"], 24.0, 8.0),
+            ("abcd\u{754c}", ["c", "d", "\u{754c}", ""], 16.0, 16.0),
+        ] {
+            let state = crate::PreeditState {
+                text: text.into(),
+                cursor: Some((4, text.len())),
+                field: PreeditField::Terminal,
+            };
+            let overlay = preedit(snapshots.read(), &state, &layout, &mut test_fonts());
+            assert_eq!(overlay.labels[0].cells, cells);
+            assert_eq!(overlay.ime_anchor, Some((x, 0.0, 8.0, 16.0)));
+            assert_eq!(overlay.rects[2].rect, (x, 13.5, width, 2.5));
+        }
+    }
+
+    #[test]
     fn cards_fit_wide_paths_and_hints_in_a_narrow_surface() {
         let layout = FrameLayout {
             cell_w: 8.0,

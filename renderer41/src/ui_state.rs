@@ -311,6 +311,7 @@ impl ResolvedOverlays<'_> {
         }
     }
 
+    /// Use consent colors where the user needs to read a prompt before acting.
     pub fn dialog_overlay(
         &self,
         layout: &crate::layout::FrameLayout,
@@ -321,7 +322,10 @@ impl ResolvedOverlays<'_> {
         use crate::overlay;
         Some(match self.dialog? {
             Dialog::Permission(modal) => overlay::permission_modal(modal, layout, size, fonts),
-            Dialog::Recording(popup) => overlay::recording_popup(popup, layout, style, size, fonts),
+            Dialog::Recording(popup) => {
+                let consent = crate::card::CardStyle::consent(layout.cell_h);
+                overlay::recording_popup(popup, layout, &consent, size, fonts)
+            }
             Dialog::Confirmation(modal) => {
                 overlay::history_confirmation_modal(modal, layout, size, fonts)
             }
@@ -329,7 +333,8 @@ impl ResolvedOverlays<'_> {
                 overlay::command_palette(palette, layout, style, size, self.preedit, fonts)
             }
             Dialog::HistoryDeletion(history) => {
-                overlay::history_deletion(history, layout, style, size, self.preedit, fonts)
+                let consent = crate::card::CardStyle::consent(layout.cell_h);
+                overlay::history_deletion(history, layout, &consent, size, self.preedit, fonts)
             }
         })
     }
@@ -376,6 +381,65 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[test]
+    fn recording_and_history_review_use_readable_colors_with_a_monochrome_theme() {
+        let layout = crate::layout::FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 12.0,
+            gutter_px: 0.0,
+            tab_bar_h: 24.0,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
+        };
+        let gray = palette::Srgb::new(100, 100, 100);
+        let palette = config41::ColorPalette {
+            fg: gray,
+            bg: gray,
+            ..Default::default()
+        };
+        let style = crate::card::CardStyle::new(&palette, layout.cell_h);
+        let consent = crate::card::CardStyle::consent(layout.cell_h);
+        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        let dialogs = [
+            (
+                Dialog::Recording(RecordingPopup::new(vec!["Save recording?".into()])),
+                "Save recording?",
+                consent.text,
+            ),
+            (
+                Dialog::HistoryDeletion(HistoryDeletionView::new(
+                    "find".into(),
+                    [HistoryDeletionRow::new("find .", "/tmp").into()].into(),
+                )),
+                "/tmp",
+                consent.muted,
+            ),
+        ];
+        for (dialog, text, color) in dialogs {
+            let overlays = Overlays {
+                dialog: Some(dialog),
+                ..Overlays::default()
+            };
+            let overlay = overlays
+                .resolve()
+                .dialog_overlay(&layout, &style, (800.0, 600.0), &mut fonts)
+                .unwrap();
+            assert!(
+                overlay
+                    .rects
+                    .iter()
+                    .any(|paint| paint.color == consent.surface)
+            );
+            let label = overlay
+                .labels
+                .iter()
+                .find(|label| label.cells.concat() == text)
+                .unwrap();
+            assert_eq!(label.color, color);
+        }
+    }
 
     #[test]
     fn dialogs_and_menus_resolve_completion_and_tooltips_together() {
