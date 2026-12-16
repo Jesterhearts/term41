@@ -1,5 +1,6 @@
 use commands41::CommandLineView;
 use palette::Srgb;
+use palette::color_difference::Wcag21RelativeContrast;
 use terminal41::TermSnapshot;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -11,6 +12,9 @@ use crate::card::card_paint;
 use crate::layout::FrameLayout;
 use crate::layout::command_completion_layout;
 use crate::layout::command_completion_popup;
+use crate::paint::terminal_base_background;
+use crate::text::blend;
+use crate::text::has_text_contrast;
 
 pub enum CompletionPaint {
     Rects(Vec<CardPaint>),
@@ -36,16 +40,17 @@ pub fn command_completion(
     let mut paint = Vec::new();
     let preview = editor.completion.as_ref().filter(|text| !text.is_empty());
     if let Some(text) = preview.filter(|_| editor.cursor == editor.text.len()) {
+        let background = terminal_base_background(snap);
         let label = Label::new(
             super::truncated_cells(fonts, text, completion.cols),
             completion.x,
             completion.y,
-            Srgb::new(125, 136, 155),
+            inline_preview_color(background),
         );
         if !label.cells.is_empty() && inline_preview_is_clear(snap, label.cells.len()) {
             paint.push(CompletionPaint::Label {
                 label,
-                background: snap.palette.bg,
+                background,
                 ghost: true,
             });
         }
@@ -135,6 +140,30 @@ pub fn command_completion(
         });
     }
     paint
+}
+
+fn inline_preview_color(background: Srgb<u8>) -> Srgb<u8> {
+    let muted = Srgb::new(125, 136, 155);
+    if has_text_contrast(muted, background) {
+        return muted;
+    }
+
+    // Restore contrast without losing the muted tint if a midpoint works.
+    let black = Srgb::new(0, 0, 0);
+    let white = Srgb::new(255, 255, 255);
+    let bg = background.into_format::<f32>();
+    let endpoint =
+        if bg.relative_contrast(black.into_format()) >= bg.relative_contrast(white.into_format()) {
+            black
+        } else {
+            white
+        };
+    let tinted = blend(muted, endpoint, 0.5);
+    if has_text_contrast(tinted, background) {
+        tinted
+    } else {
+        endpoint
+    }
 }
 
 fn inline_preview_is_clear(
@@ -483,6 +512,34 @@ mod tests {
             assert_eq!(accepted.text, "cat report.txt tail");
             assert_eq!(accepted.cursor, "cat report.txt".len());
         }
+    }
+
+    #[test]
+    fn single_inline_completion_stays_visible_when_osc_background_matches_its_usual_color() {
+        let (_, layout, mut editor) = completion_fixture();
+        editor.completion = Some("ort".into());
+        editor.candidates.clear();
+        let mut term = TestTerm::new(16, 1, 0, 16, 8);
+        term.process(b"\x1b]11;#7D889B\x07$ cat rep");
+        let (_, mut snapshots) = terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        assert_eq!(snap.palette.bg, Srgb::new(125, 136, 155));
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
+
+        let paint = command_completion(snap, &editor, &layout, &style, &mut test_fonts());
+        let [
+            CompletionPaint::Label {
+                label,
+                background,
+                ghost: true,
+            },
+        ] = paint.as_slice()
+        else {
+            panic!("expected a single inline completion");
+        };
+        assert_eq!(label.cells.concat(), "ort");
+        assert_eq!(*background, snap.palette.bg);
+        assert!(has_text_contrast(label.color, *background));
     }
 
     #[test]

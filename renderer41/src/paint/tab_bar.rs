@@ -16,6 +16,7 @@ use crate::tab_ui::BUTTON_CELLS;
 use crate::tab_ui::BUTTONS_REGION_CELLS;
 use crate::tab_ui::MIN_TITLEBAR_DRAG_CELLS;
 use crate::text::blend;
+use crate::text::has_text_contrast;
 use crate::text::label_columns;
 use crate::text::measured_cells;
 use crate::text::truncate_label;
@@ -26,6 +27,7 @@ const NEW_TAB_BUTTON_CELLS: f32 = 4.0;
 pub struct TabBarPlan {
     base_bg: Srgb<u8>,
     divider: Srgb<u8>,
+    pub label_fg: Srgb<u8>,
     pub tabs: Vec<TabVisual>,
     pub dragged_tab: Option<TabVisual>,
     drop_slot: Option<(TabBarRegion, Srgb<u8>)>,
@@ -511,6 +513,27 @@ pub struct WindowButtonVisual {
     pub label: &'static str,
 }
 
+fn tab_bar_backgrounds(
+    bg: Srgb<u8>,
+    label_fg: Srgb<u8>,
+) -> [Srgb<u8>; 5] {
+    [0.0, 0.06, 0.13, 0.21, 0.24].map(|tint| blend(bg, label_fg, tint))
+}
+
+fn close_hover_background(
+    label_fg: Srgb<u8>,
+    base_bg: Srgb<u8>,
+    hover_bg: Srgb<u8>,
+) -> Srgb<u8> {
+    // Centered glyphs can overlap the rounded edge, so use the same readable
+    // foreground over the red fill and over the surrounding bar.
+    let red = Srgb::new(200, 50, 50);
+    [red, blend(base_bg, red, 0.5)]
+        .into_iter()
+        .find(|&bg| has_text_contrast(label_fg, bg))
+        .unwrap_or(hover_bg)
+}
+
 pub fn build_tab_bar_plan(
     entries: &[TabBarEntry<'_>],
     palette: &ColorPalette,
@@ -521,10 +544,18 @@ pub fn build_tab_bar_plan(
     fonts: &mut FontSystem,
 ) -> TabBarPlan {
     let cell_w = fonts.cell_width as f32;
-    let active_bg = palette.bg;
-    let base_bg = blend(palette.bg, palette.fg, 0.06);
-    let inactive_bg = blend(palette.bg, palette.fg, 0.13);
-    let hover_bg = blend(palette.bg, palette.fg, 0.21);
+    // OSC 10 and 11 can set both colors independently. Keep the bar readable
+    // even when a terminal command sets the two colors to the same value.
+    let backgrounds = tab_bar_backgrounds(palette.bg, palette.fg);
+    let (label_fg, [active_bg, base_bg, inactive_bg, hover_bg, divider]) = if backgrounds
+        .into_iter()
+        .all(|bg| has_text_contrast(palette.fg, bg))
+    {
+        (palette.fg, backgrounds)
+    } else {
+        let fg = config41::default_fg();
+        (fg, tab_bar_backgrounds(config41::default_bg(), fg))
+    };
     let layout = build_tab_bar_layout(entries.len(), surface_w, cell_w);
     let margin = cell_w;
     let mut tooltip = None;
@@ -581,7 +612,7 @@ pub fn build_tab_bar_plan(
                 label,
                 activity: tab.activity.map(|activity| {
                     let color = match activity.state {
-                        ActivityState::Working => palette.fg,
+                        ActivityState::Working => label_fg,
                         ActivityState::Paused | ActivityState::Blocked => palette.ansi[11],
                         ActivityState::Done => palette.ansi[10],
                         ActivityState::Error => palette.ansi[9],
@@ -637,7 +668,7 @@ pub fn build_tab_bar_plan(
             .filter(|&idx| idx == i)
             .map(|_| {
                 if i == 2 {
-                    Srgb::new(200, 50, 50)
+                    close_hover_background(label_fg, base_bg, hover_bg)
                 } else {
                     hover_bg
                 }
@@ -647,7 +678,8 @@ pub fn build_tab_bar_plan(
 
     TabBarPlan {
         base_bg,
-        divider: blend(palette.bg, palette.fg, 0.24),
+        divider,
+        label_fg,
         tabs,
         dragged_tab,
         drop_slot,
@@ -902,6 +934,69 @@ mod tests {
 
         assert_eq!(origin, 113.0);
         assert_eq!(origin + (3.0 + 11.0) * 0.5, 120.0);
+    }
+
+    #[test]
+    fn tab_bar_labels_contrast_with_tabs_and_controls() {
+        let gray = Srgb::new(125, 136, 155);
+        let dark = ColorPalette::default();
+        let light = ColorPalette {
+            fg: Srgb::new(35, 40, 45),
+            bg: Srgb::new(240, 238, 232),
+            ..dark.clone()
+        };
+        let matching = ColorPalette {
+            fg: gray,
+            bg: gray,
+            ..dark.clone()
+        };
+        let tabs = [
+            TabBarEntry::Tab(crate::TabInfo {
+                label: "Shell",
+                active: true,
+                activity: None,
+                drag_left: Some(20.0),
+            }),
+            TabBarEntry::Tab(crate::TabInfo {
+                label: "Build",
+                active: false,
+                activity: None,
+                drag_left: None,
+            }),
+        ];
+        for (palette, expected_fg) in [(&dark, dark.fg), (&light, light.fg), (&matching, dark.fg)] {
+            for hover in [
+                None,
+                Some(TabBarHover::Tab(1)),
+                Some(TabBarHover::NewTab),
+                Some(TabBarHover::Minimize),
+                Some(TabBarHover::Maximize),
+                Some(TabBarHover::Close),
+            ] {
+                let plan = build_tab_bar_plan(
+                    &tabs,
+                    palette,
+                    "+".into(),
+                    hover,
+                    false,
+                    460.0,
+                    &mut test_fonts(),
+                );
+                assert_eq!(plan.label_fg, expected_fg);
+                let backgrounds = [
+                    plan.base_bg,
+                    plan.divider,
+                    plan.tabs[0].bg,
+                    plan.dragged_tab.unwrap().bg,
+                    plan.new_tab_button.bg.unwrap(),
+                ]
+                .into_iter()
+                .chain(plan.buttons.into_iter().filter_map(|button| button.bg));
+                for bg in backgrounds {
+                    assert!(has_text_contrast(plan.label_fg, bg), "{hover:?}: {bg:?}");
+                }
+            }
+        }
     }
 
     #[test]

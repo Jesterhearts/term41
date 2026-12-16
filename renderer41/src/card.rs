@@ -7,9 +7,9 @@ use std::time::Instant;
 
 use config41::ColorPalette;
 use palette::Srgb;
-use palette::color_difference::Wcag21RelativeContrast;
 
 use crate::text::blend;
+use crate::text::has_text_contrast;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct ConsentGeometry {
@@ -86,16 +86,11 @@ impl CardStyle {
             highlight: blend(surface, palette.fg, 0.18),
             radius: (cell_h * 0.28).round().clamp(3.0, 10.0),
         };
-        let text: Srgb<f32> = style.text.into_format();
-        let muted: Srgb<f32> = style.muted.into_format();
         // OSC 10 and OSC 11 can change both colors independently of the app
         // theme.
         if [style.surface, style.control, style.highlight]
             .into_iter()
-            .all(|bg| {
-                let bg = bg.into_format();
-                text.has_min_contrast_text(bg) && muted.has_min_contrast_text(bg)
-            })
+            .all(|bg| has_text_contrast(style.text, bg) && has_text_contrast(style.muted, bg))
         {
             style
         } else {

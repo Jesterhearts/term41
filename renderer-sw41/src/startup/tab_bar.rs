@@ -52,7 +52,7 @@ pub(super) fn paint_tab_bar(
         width as f32,
         font_system,
     );
-    let fg = snap.palette.fg;
+    let fg = plan.label_fg;
     let cell_h = font_system.cell_height as f32;
     let label_y = ((tab_bar_h as f32 - cell_h) * 0.5).round();
     let title_y = label_y + tab_title_offset(cell_h);
@@ -246,6 +246,59 @@ mod tests {
 
     use super::*;
     use crate::startup::tests::test_snapshot;
+
+    #[test]
+    fn software_tab_bar_paints_labels_and_controls_with_matching_terminal_colors() {
+        let mut fonts = FontSystem::new(None, 18.0, 4);
+        let cell_w = fonts.cell_width as usize;
+        let bar_h = tab_bar_height(fonts.cell_height) as usize;
+        let width = 60 * cell_w;
+        let mut snap = test_snapshot(60, 1, &[0]);
+        snap.palette.bg = Srgb::new(0, 0, 0);
+        snap.palette.fg = snap.palette.bg;
+        let tabs = [TabBarEntry::Tab(renderer41::TabInfo {
+            label: "Shell",
+            active: true,
+            activity: None,
+            drag_left: None,
+        })];
+        let mut buffer = vec![0; width * bar_h];
+        paint_tab_bar(
+            &mut fonts,
+            &mut GlyphCache::new(),
+            &snap,
+            &mut buffer,
+            &tabs,
+            "+".into(),
+            cell_w as i32,
+            width,
+            bar_h,
+            bar_h as i32,
+            Some(TabBarHover::Close),
+            false,
+            Duration::ZERO,
+        );
+
+        let layout = build_tab_bar_layout(tabs.len(), width as f32, cell_w as f32);
+        for region in layout
+            .tabs
+            .iter()
+            .chain([&layout.new_tab_button])
+            .chain(&layout.buttons)
+        {
+            let left = region.x as usize;
+            let right = (region.x + region.width) as usize;
+            assert!(
+                buffer.chunks_exact(width).any(|row| {
+                    row[left..right]
+                        .iter()
+                        .any(|pixel| pixel & 0x808080 == 0x808080)
+                }),
+                "no light label pixels in {:?}",
+                region.button
+            );
+        }
+    }
 
     #[test]
     fn software_tab_bar_paints_progress_on_the_inactive_tab() {

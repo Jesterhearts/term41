@@ -44,7 +44,7 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
         font_system,
     );
 
-    let label_fg = pack_color(&palette.fg, 255);
+    let label_fg = pack_color(&plan.label_fg, 255);
     let elapsed = renderer.app_started.elapsed();
     let bar_rects = tab_bar_rects(&plan, surface_w, cell_w, bar_h, elapsed);
     let drag_rects = dragged_tab_rects(&plan, cell_w, bar_h, elapsed);

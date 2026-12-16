@@ -3,6 +3,7 @@ use std::ops::Range;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use palette::Srgb;
+use palette::color_difference::Wcag21RelativeContrast;
 use smol_str::SmolStr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
@@ -40,6 +41,15 @@ pub fn blend(
         lerp_u8(a.green, b.green, t),
         lerp_u8(a.blue, b.blue, t),
     )
+}
+
+pub(crate) fn has_text_contrast(
+    foreground: Srgb<u8>,
+    background: Srgb<u8>,
+) -> bool {
+    foreground
+        .into_format::<f32>()
+        .has_min_contrast_text(background.into_format())
 }
 
 /// Apply SGR reverse (swap fg/bg) and dim (halve fg brightness) to a cell's
