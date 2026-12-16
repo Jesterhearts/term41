@@ -2212,16 +2212,20 @@ mod tests {
         ));
         let deadline = Instant::now() + timeout;
         loop {
-            let event = events
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap();
-            if let AppEvent::Window(_, message @ WindowMessage::PathCompletionLoaded { .. }) = event
-            {
-                host.handle_message(message).unwrap();
-                if matches!(host.command.path_completions.source(tab), commands41::PathCompletionSource::Background(Some(result)) if result.is_empty())
-                {
-                    break;
+            // Mirror the window loop so a timer can start a deferred scan.
+            let wake = host.tick().unwrap_or(deadline).min(deadline);
+            let now = Instant::now();
+            assert!(now < deadline, "path scan did not report an empty result");
+            match events.recv_timeout(wake.saturating_duration_since(now)) {
+                Ok(AppEvent::Window(_, message @ WindowMessage::PathCompletionLoaded { .. })) => {
+                    host.handle_message(message).unwrap();
+                    if matches!(host.command.path_completions.source(tab), commands41::PathCompletionSource::Background(Some(result)) if result.is_empty())
+                    {
+                        break;
+                    }
                 }
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(error) => panic!("could not receive a path scan result: {error}"),
             }
         }
         press(&mut host, NamedKey::Tab, KeyCode::Tab);
