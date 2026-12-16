@@ -100,7 +100,7 @@ fn paint_terminal_thumbnail(
         (WINDOW_HEIGHT - TITLE_HEIGHT) as i32,
         pack_rgb(base),
     );
-    let source_cols = snap.viewport_cols.max(1) as usize;
+    let source_cols = u64::from(snap.viewport_cols.max(1));
     let source_rows = u64::from(snap.total_rows.max(1));
     let block_offset = renderer41::layout::terminal_block_y_offset_rows(&snap.rows, snap);
     let mut display_rows = BTreeMap::new();
@@ -118,36 +118,49 @@ fn paint_terminal_thumbnail(
         let start = (TOP + y) * WIDTH + LEFT;
         let mut marked = [false; COLS];
 
-        // Sample the background at the pixel's top edge, but let text from
-        // any intersecting row show through where there is no text mark yet.
+        // Sample the background at the pixel's top-left corner. Give priority
+        // to the first text mark intersecting the pixel, in row and column
+        // order.
         for (&display_row, row) in display_rows.range(first_row..=last_row) {
             let covers_text_mark = pixel_bottom > display_row * row_units + row_units / 3;
             if display_row != first_row && !covers_text_mark {
                 continue;
             }
             let visible_cols = visible_row_cols(snap, row) as usize;
-            let columns_per_cell = usize::from(row.line_attr.text_layout().0.columns_per_cell());
+            let columns_per_cell = u64::from(row.line_attr.text_layout().0.columns_per_cell());
+            let column_units = COLS as u64 * columns_per_cell;
             for (x, marked) in marked.iter_mut().enumerate() {
-                let col = x * source_cols / (COLS * columns_per_cell);
-                if col >= visible_cols {
+                let pixel_left = x as u64 * source_cols;
+                let first_col = (pixel_left / column_units) as usize;
+                if first_col >= visible_cols {
                     break;
                 }
-                let has_mark = covers_text_mark && !row.cells[col].trim().is_empty();
-                if *marked || (display_row != first_row && !has_mark) {
+                if *marked {
                     continue;
                 }
+                let pixel_right = pixel_left + source_cols;
+                let end_col = (pixel_right.div_ceil(column_units) as usize).min(visible_cols);
+                let mark_col = if covers_text_mark {
+                    (first_col..end_col).find(|&col| !row.cells[col].trim().is_empty())
+                } else {
+                    None
+                };
+                if display_row != first_row && mark_col.is_none() {
+                    continue;
+                }
+                let col = mark_col.unwrap_or(first_col);
                 let cell =
                     resolve_painted_cell(snap, row, row.screen_row, col as u32, snap.cursor, false);
                 let bg = cell
                     .fill_bg
                     .map_or(base, |fill| background_paint(fill, 255, false).color);
-                let color = if has_mark {
+                let color = if mark_col.is_some() {
                     blend_colors(bg, cell.fg.color, 0.72 * f32::from(cell.fg.alpha) / 255.)
                 } else {
                     bg
                 };
                 pixels[start + x] = pack_rgb(color);
-                *marked = has_mark;
+                *marked = mark_col.is_some();
             }
         }
     }
@@ -258,6 +271,39 @@ mod tests {
         let mark = pack_rgb(blend_colors(snap.palette.bg, snap.palette.fg, 0.72));
         assert_eq!(pixels[(bottom - 1) * WIDTH + 3], mark);
         assert_eq!(pixels[(bottom - 2) * WIDTH + 3], pack_rgb(snap.palette.bg));
+    }
+
+    #[test]
+    fn downsampling_keeps_text_in_the_last_column() {
+        let first_x = POINTER_INSET + 3;
+        let last_x = POINTER_INSET + WIDTH - 4;
+        let y = POINTER_INSET + WINDOW_HEIGHT - 4;
+        let columns = (last_x - first_x + 2) as u32;
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        for (attr, columns_per_cell) in [
+            (terminal41::LineAttr::Normal, 1),
+            (terminal41::LineAttr::DoubleWidth, 2),
+        ] {
+            let mut snap = test_snapshot(columns * columns_per_cell, 1, &[0]);
+            snap.cursor = None;
+            let row = Arc::make_mut(&mut snap.rows[0]);
+            row.line_attr = attr;
+            row.cells[columns as usize - 1] = "x".into();
+
+            let image = drag_preview(&mut fonts, &snap, false).window;
+            let pixel = |x| {
+                let offset = (y * usize::from(image.width) + x) * 4;
+                &image.rgba[offset..offset + 4]
+            };
+            let bg = snap.palette.bg;
+            let mark = blend_colors(bg, snap.palette.fg, 0.72);
+            assert_eq!(pixel(last_x - 1), &[bg.red, bg.green, bg.blue, 255]);
+            assert_eq!(
+                pixel(last_x),
+                &[mark.red, mark.green, mark.blue, 255],
+                "{attr:?}"
+            );
+        }
     }
 
     #[test]

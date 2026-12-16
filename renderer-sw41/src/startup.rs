@@ -1912,6 +1912,47 @@ mod tests {
     }
 
     #[test]
+    fn cell_graphics_keep_their_nominal_height_when_the_surface_clips_the_row() {
+        const WIDTH: usize = 16;
+        let mut term = terminal41::test_support::TestTerm::new(2, 1, 0, 16, 8);
+        term.process("\x1b[?25l\x1b[38;2;255;0;0;48;2;0;0;255m\u{2584}\u{2580}".as_bytes());
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.output_buffer();
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        fonts.cell_width = 8;
+        fonts.cell_height = 16;
+        let mut glyph_cache = GlyphCache::new();
+
+        for height in [16, 8] {
+            let mut pixels = vec![0; WIDTH * height];
+            paint_frame(
+                &mut pixels,
+                winit::dpi::PhysicalSize::new(WIDTH as u32, height as u32),
+                &mut fonts,
+                &mut glyph_cache,
+                build_startup_frame(snap.as_ref().clone(), Vec::new(), 0, Duration::ZERO),
+                TerminalFrameMode::Live,
+                Instant::now(),
+                false,
+                None,
+                None,
+                &Overlays::default().resolve(),
+                StartupChrome::default(),
+            );
+
+            for (y, scanline) in pixels.as_chunks::<WIDTH>().0.iter().enumerate() {
+                let (lower_block, upper_block) = if y < 8 {
+                    (0x0000ff, 0xff0000)
+                } else {
+                    (0xff0000, 0x0000ff)
+                };
+                assert_eq!(scanline[..8], [lower_block; 8], "height {height}, y {y}");
+                assert_eq!(scanline[8..], [upper_block; 8], "height {height}, y {y}");
+            }
+        }
+    }
+
+    #[test]
     fn fractional_row_backgrounds_cover_the_terminal_and_gutter() {
         const WIDTH: usize = 80;
         const HEIGHT: usize = 881;

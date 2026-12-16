@@ -27,6 +27,7 @@ use super::raster::fill_rect_rgba;
 #[cfg(test)]
 use super::raster::pack_rgb;
 use super::raster::pixel_edge;
+use super::raster::pixel_span;
 use super::raster::rect_from_edges;
 use super::raster::rect_i32;
 
@@ -58,6 +59,7 @@ impl VisibleCursor {
 struct DrawableRow<'a> {
     row: &'a RowSnapshot,
     top: f32,
+    nominal_bottom: f32,
     bottom: f32,
     cell_w: f32,
     visible_cols: u32,
@@ -107,11 +109,12 @@ fn drawable_rows<'a>(
         }
         // Adjacent rows on the same grid must round their shared edge the same
         // way.
-        let bottom = terminal_row_y(index + 1, row_layout).min(clip_bottom);
+        let nominal_bottom = terminal_row_y(index + 1, row_layout);
         Some(DrawableRow {
             row,
             top,
-            bottom,
+            nominal_bottom,
+            bottom: nominal_bottom.min(clip_bottom),
             cell_w: layout.cell_w * f32::from(row.line_attr.text_layout().0.columns_per_cell()),
             visible_cols: visible_row_cols(snap, row),
             block_cursor: block_cursor
@@ -142,6 +145,7 @@ pub(super) fn paint_backgrounds(
             cell_w,
             visible_cols,
             block_cursor,
+            ..
         } = drawable;
         let index = row.screen_row;
         for col in 0..visible_cols {
@@ -214,6 +218,7 @@ pub(super) fn paint_content(
         let DrawableRow {
             row,
             top,
+            nominal_bottom,
             bottom,
             cell_w,
             visible_cols,
@@ -242,11 +247,9 @@ pub(super) fn paint_content(
             blink_off,
             rapid_blink_off,
         );
-        // Match background coverage for cell graphics. Adding the nominal pitch
-        // to the row top can land on the other side of a pixel center from the
-        // next row's top.
-        let row_pixel_top = pixel_edge(top);
-        let row_pixel_height = pixel_edge(bottom) - row_pixel_top;
+        // Fit cell graphics to the rounded grid edges before clipping the blit.
+        let (row_pixel_top, row_pixel_height) = pixel_span(top, nominal_bottom);
+        let blit_height = height.min(pixel_edge(bottom).max(0) as usize);
         for glyph in glyphs {
             let request = glyph.raster_request(drcs);
             let raster_scale = request.raster_scale;
@@ -289,7 +292,7 @@ pub(super) fn paint_content(
             blit_tinted_glyph_region(
                 buffer,
                 width,
-                height,
+                blit_height,
                 x,
                 y,
                 &raster,
@@ -324,6 +327,7 @@ fn paint_decorations(
         cell_w,
         visible_cols,
         block_cursor,
+        ..
     } = *drawable;
     for col in 0..visible_cols {
         let attrs = row.attrs[col as usize];
