@@ -27,6 +27,7 @@ pub(crate) fn highlight_shell_with_escape(
 ) -> Vec<HighlightSpan> {
     let mut spans = Vec::new();
     let mut command_position = true;
+    let mut redirect_target = false;
     let mut word_boundary = true;
     let mut i = 0;
     while i < text.len() {
@@ -35,6 +36,9 @@ pub(crate) fn highlight_shell_with_escape(
             let end = text.len() - text[i..].trim_start_matches(char::is_whitespace).len();
             if text[i..end].contains('\n') {
                 command_position = true;
+                redirect_target = false;
+            } else if !word_boundary {
+                redirect_target = false;
             }
             word_boundary = true;
             spans.push(span(i, end, HighlightKind::Plain));
@@ -59,27 +63,27 @@ pub(crate) fn highlight_shell_with_escape(
         }
 
         if is_operator_char(ch) {
-            let start = i;
-            i += ch.len_utf8();
-            while i < text.len() {
-                let next = text[i..].chars().next().expect("valid char boundary");
-                if !is_operator_char(next) {
-                    break;
-                }
-                i += next.len_utf8();
+            let (operator, is_redirection) = shell_operator(&text[i..]);
+            let end = i + operator.len();
+            spans.push(span(i, end, HighlightKind::Operator));
+            i = end;
+            redirect_target = is_redirection;
+            if !is_redirection {
+                command_position = true;
             }
-            spans.push(span(start, i, HighlightKind::Operator));
-            command_position = true;
             word_boundary = true;
             continue;
         }
 
+        // A redirect target can contain multiple spans, such as "$dir"file.
+        // Keep the command position until a non-redirection word uses it.
+        let at_word_start = word_boundary;
         word_boundary = false;
         if ch == '\'' || ch == '"' {
             let end = quoted_span_end(text, i, ch, escape_character);
             spans.push(span(i, end, HighlightKind::String));
             i = end;
-            command_position = false;
+            command_position &= redirect_target;
             continue;
         }
 
@@ -87,13 +91,18 @@ pub(crate) fn highlight_shell_with_escape(
             let end = variable_span_end(text, i);
             spans.push(span(i, end, HighlightKind::Variable));
             i = end;
-            command_position = false;
+            command_position &= redirect_target;
             continue;
         }
 
         let end = unquoted_word_end(text, i, escape_character);
         let word = &text[i..end];
-        let kind = if is_shell_keyword(word) {
+        let redirect_fd = at_word_start
+            && word.bytes().all(|byte| byte.is_ascii_digit())
+            && text[end..].starts_with(['<', '>']);
+        let kind = if redirect_target || redirect_fd {
+            HighlightKind::Plain
+        } else if is_shell_keyword(word) {
             HighlightKind::Keyword
         } else if is_shell_builtin(word) {
             HighlightKind::Builtin
@@ -104,9 +113,25 @@ pub(crate) fn highlight_shell_with_escape(
         };
         spans.push(span(i, end, kind));
         i = end;
-        command_position = false;
+        command_position &= redirect_target || redirect_fd;
     }
     spans
+}
+
+fn shell_operator(text: &str) -> (&str, bool) {
+    for operator in [
+        "<<<", "<<-", "&>>", "<<", ">>", "<>", "<&", ">&", ">|", "&>", "<", ">",
+    ] {
+        if text.starts_with(operator) {
+            return (operator, true);
+        }
+    }
+    for operator in ["&&", "||", "|&", ";;", ";&"] {
+        if text.starts_with(operator) {
+            return (operator, false);
+        }
+    }
+    (&text[..1], false)
 }
 
 pub(crate) fn is_operator_char(ch: char) -> bool {
@@ -279,6 +304,43 @@ mod tests {
                 span(16, 17, Plain),
             ]
         );
+    }
+
+    #[test]
+    fn redirection_targets_do_not_consume_command_position() {
+        for (text, expected) in [
+            (
+                "echo hello > output.txt",
+                vec![
+                    ("echo", Builtin),
+                    ("hello", Plain),
+                    (">", Operator),
+                    ("output.txt", Plain),
+                ],
+            ),
+            (
+                "2>>\"$dir\"echo cargo | grep x &> test",
+                vec![
+                    ("2", Plain),
+                    (">>", Operator),
+                    ("\"$dir\"", String),
+                    ("echo", Plain),
+                    ("cargo", Command),
+                    ("|", Operator),
+                    ("grep", Command),
+                    ("x", Plain),
+                    ("&>", Operator),
+                    ("test", Plain),
+                ],
+            ),
+        ] {
+            let tokens: Vec<_> = highlight_shell(text)
+                .into_iter()
+                .map(|span| (&text[span.start..span.end], span.kind))
+                .filter(|(word, _)| *word != " ")
+                .collect();
+            assert_eq!(tokens, expected);
+        }
     }
 
     #[test]

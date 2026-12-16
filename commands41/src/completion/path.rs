@@ -13,7 +13,11 @@ use crate::shell_words::current_completion_word;
 use crate::shell_words::double_quoted_char_needs_escape;
 use crate::shell_words::double_quoted_escape_consumes;
 use crate::shell_words::is_path_separator;
+use crate::shell_words::powershell_single_quote;
 use crate::shell_words::shell_segment_words_before;
+
+const POSIX_SINGLE_QUOTED_APOSTROPHE: &str = "'\\''";
+const POSIX_DOUBLE_QUOTED_BANG: &str = "\"'!'\"";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathCompletionRequest {
@@ -273,11 +277,12 @@ fn current_path_completion_word(
     if let Some(quote) = raw.chars().next().filter(|ch| *ch == '\'' || *ch == '"') {
         let quote_len = quote.len_utf8();
         let inner = &raw[quote_len..];
-        let escape = (quote == '"').then_some(escape_character);
-        if has_unescaped_char(inner, escape, |ch| ch == quote) {
+        if quoted_literal_escape(&buffer[cursor..], quote, escape_character, syntax).is_some() {
+            // The cursor is before an escaped quote, inside the word.
             return None;
         }
-        let (decoded, raw_dir_end) = decode_path_spelling(inner, escape, Some(quote), syntax)?;
+        let (decoded, raw_dir_end) =
+            decode_path_spelling(inner, Some(quote), escape_character, syntax)?;
         return Some(PathCompletionWord {
             start: start + quote_len,
             raw: inner.to_owned(),
@@ -293,7 +298,7 @@ fn current_path_completion_word(
     if has_unescaped_char(raw, escape, |ch| matches!(ch, '\'' | '"')) {
         return None;
     }
-    let (decoded, raw_dir_end) = decode_path_spelling(raw, escape, None, syntax)?;
+    let (decoded, raw_dir_end) = decode_path_spelling(raw, None, escape_character, syntax)?;
     Some(PathCompletionWord {
         start,
         raw: raw.to_owned(),
@@ -323,15 +328,35 @@ fn has_unescaped_char(
 
 fn decode_path_spelling(
     raw: &str,
-    escape: Option<char>,
     quote: Option<char>,
+    escape_character: char,
     syntax: PathCompletionSyntax,
 ) -> Option<(String, usize)> {
+    let escapes = match quote {
+        Some(quote) => quote == '"',
+        None => syntax == PathCompletionSyntax::ShellEscapes,
+    };
+    let powershell = syntax == PathCompletionSyntax::ShellEscapes && escape_character == '`';
     let mut out = String::new();
     let mut raw_dir_end = 0;
     let mut chars = raw.char_indices().peekable();
     while let Some((mut offset, mut ch)) = chars.next() {
-        if Some(ch) == escape {
+        if let Some(quote) = quote {
+            if let Some((literal, len)) =
+                quoted_literal_escape(&raw[offset..], quote, escape_character, syntax)
+            {
+                let end = offset + len;
+                while chars.peek().is_some_and(|&(next, _)| next < end) {
+                    chars.next();
+                }
+                out.push(literal);
+                continue;
+            }
+            if ch == quote || (quote == '\'' && powershell && powershell_single_quote(ch)) {
+                return None;
+            }
+        }
+        if escapes && ch == escape_character {
             let &(_, next) = chars.peek()?;
             let escapes_next =
                 quote != Some('"') || double_quoted_escape_consumes(next, ch, syntax);
@@ -348,6 +373,32 @@ fn decode_path_spelling(
         out.push(ch);
     }
     Some((out, raw_dir_end))
+}
+
+fn quoted_literal_escape(
+    text: &str,
+    quote: char,
+    escape_character: char,
+    syntax: PathCompletionSyntax,
+) -> Option<(char, usize)> {
+    if syntax != PathCompletionSyntax::ShellEscapes {
+        return None;
+    }
+    match (quote, escape_character) {
+        ('\'', '\\') if text.starts_with(POSIX_SINGLE_QUOTED_APOSTROPHE) => {
+            Some(('\'', POSIX_SINGLE_QUOTED_APOSTROPHE.len()))
+        }
+        ('"', '\\') if text.starts_with(POSIX_DOUBLE_QUOTED_BANG) => {
+            Some(('!', POSIX_DOUBLE_QUOTED_BANG.len()))
+        }
+        ('\'', '`') => {
+            let mut chars = text.chars();
+            let ch = chars.next()?;
+            let next = chars.next()?;
+            (powershell_single_quote(ch) && next == ch).then_some((ch, 2 * ch.len_utf8()))
+        }
+        _ => None,
+    }
 }
 
 pub(super) fn accept_path_cycle(editor: &mut CommandEditor) -> bool {
@@ -557,7 +608,7 @@ fn encode_path_completion_text(
     Some(match request.quote {
         Some('"') => escape_double_quoted_path_text(text, escape_character),
         Some('\'') if escape_character == '`' => super::escape_powershell_single_quoted(text),
-        Some('\'') => text.replace('\'', "'\\''"),
+        Some('\'') => text.replace('\'', POSIX_SINGLE_QUOTED_APOSTROPHE),
         None if escape_character == '\\' => {
             let mut output = String::new();
             for ch in text.chars() {
@@ -643,7 +694,7 @@ fn escape_double_quoted_path_text(
     for ch in text.chars() {
         if ch == '!' && escape_character == '\\' {
             // Bash keeps the backslash in "\!". Quote the character separately.
-            out.push_str("\"'!'\"");
+            out.push_str(POSIX_DOUBLE_QUOTED_BANG);
             continue;
         }
         if double_quoted_char_needs_escape(ch, escape_character) {
@@ -1117,6 +1168,73 @@ mod tests {
         assert_eq!(editor.view(&settings).text, "cat 'foo bar.txt");
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn quoted_directory_completions_can_be_extended_after_literal_escapes() {
+        let root = unique_test_dir("quoted-directory-escape");
+        for name in ["O'Brien", "S\u{2019}Neill", "Wow!"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("file.txt"), []).unwrap();
+        }
+
+        for (settings, quote, prefix, encoded_dir) in [
+            (path_settings(root.clone()), '\'', "O", r"O'\''Brien"),
+            (
+                powershell_path_settings(root.clone()),
+                '\'',
+                "O",
+                "O''Brien",
+            ),
+            (
+                powershell_path_settings(root.clone()),
+                '\'',
+                "S",
+                "S\u{2019}\u{2019}Neill",
+            ),
+            (path_settings(root.clone()), '"', "Wow", r#"Wow"'!'""#),
+        ] {
+            let typed = format!("cat {quote}{prefix}");
+            let completed_dir = format!("cat {quote}{encoded_dir}/");
+            for tail in [String::new(), format!("{quote} other")] {
+                let mut editor = CommandEditor::new();
+                apply_input(
+                    &mut editor,
+                    EditorInput::Insert(format!("{typed}{tail}")),
+                    &settings,
+                );
+                set_cursor(&mut editor, typed.len());
+
+                assert_eq!(
+                    editor.displayed_view(&settings).completion.as_deref(),
+                    completed_dir.strip_prefix(&typed)
+                );
+                assert_eq!(
+                    apply_input(&mut editor, EditorInput::MoveRight, &settings),
+                    EditOutcome::Updated
+                );
+                assert_eq!(
+                    editor.view(&settings).text,
+                    format!("{completed_dir}{tail}")
+                );
+                set_cursor(&mut editor, typed.len());
+                assert!(editor.path_completion_request(&settings).is_none());
+                set_cursor(&mut editor, completed_dir.len());
+                assert_eq!(
+                    editor.view(&settings).completion.as_deref(),
+                    Some("file.txt")
+                );
+                assert_eq!(
+                    apply_input(&mut editor, EditorInput::MoveRight, &settings),
+                    EditOutcome::Updated
+                );
+                assert_eq!(
+                    editor.view(&settings).text,
+                    format!("{completed_dir}file.txt{tail}")
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

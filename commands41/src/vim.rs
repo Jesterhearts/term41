@@ -472,7 +472,7 @@ fn vim_paste(
     let cursor = match placement {
         PastePlacement::Before => editor.cursor,
         PastePlacement::After => {
-            next_grapheme_boundary(&editor.buffer, editor.cursor).unwrap_or(editor.buffer.len())
+            vim_motion_target(editor, VimMotion::Right).unwrap_or(editor.cursor)
         }
     };
     begin_text_edit(editor);
@@ -528,8 +528,8 @@ fn current_line_first_nonblank(
 ) -> usize {
     let (start, end) = current_line_range(text, cursor);
     text[start..end]
-        .char_indices()
-        .find(|(_, ch)| !ch.is_whitespace())
+        .grapheme_indices(true)
+        .find(|(_, grapheme)| !grapheme.starts_with(char::is_whitespace))
         .map(|(idx, _)| start + idx)
         .unwrap_or(start)
 }
@@ -999,6 +999,23 @@ mod tests {
     }
 
     #[test]
+    fn vim_first_nonblank_operator_preserves_a_whitespace_grapheme() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert(" \u{301}ab".into()),
+            &settings,
+        );
+        set_cursor(&mut editor, " \u{301}a".len());
+
+        assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
+        assert_eq!(vim_text(&mut editor, "^"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, " \u{301}b");
+        assert_eq!(editor.view(&settings).cursor, " \u{301}".len());
+    }
+
+    #[test]
     fn vim_paragraph_and_document_motions_move_by_blank_lines_and_edges() {
         let mut editor = CommandEditor::new();
         let settings = EditorSettings::default();
@@ -1045,6 +1062,21 @@ mod tests {
         assert_eq!(vim_text(&mut editor, "p"), EditOutcome::Updated);
         assert_eq!(editor.view(&settings).text, "ffoo oo bar");
         assert_eq!(editor.view(&settings).cursor, "ffoo".len());
+    }
+
+    #[test]
+    fn vim_paste_after_stays_on_an_empty_middle_line() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(&mut editor, EditorInput::Insert("a\n\nb".into()), &settings);
+        set_cursor(&mut editor, 0);
+
+        for key in ["y", "l", "j", "p"] {
+            assert_eq!(vim_text(&mut editor, key), EditOutcome::Updated);
+        }
+        let view = editor.view(&settings);
+        assert_eq!(view.text, "a\na\nb");
+        assert_eq!(view.cursor, "a\n".len());
     }
 
     #[test]
