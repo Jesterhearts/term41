@@ -1020,22 +1020,34 @@ mod tests {
 
     #[test]
     fn stalled_script_reads_do_not_hold_up_other_scripts_or_newer_scans() {
+        check_stalled_read_across_rescans(false);
+    }
+
+    #[test]
+    fn a_replacement_supersedes_a_stalled_read() {
+        check_stalled_read_across_rescans(true);
+    }
+
+    fn check_stalled_read_across_rescans(replace: bool) {
         let root = tempfile::tempdir().unwrap();
         let stalled = root.path().join("a-stalled.lua");
         let healthy = root.path().join("b-healthy.lua");
-        fs::write(&stalled, "return 'new'").unwrap();
+        fs::write(&stalled, "return 'first'").unwrap();
         fs::write(&healthy, "return 1").unwrap();
         let (release, blocked) = mpsc::channel();
         let blocked = Arc::new(Mutex::new(Some(blocked)));
         let reads = Arc::new(AtomicUsize::new(0));
         let started = reads.clone();
+        let (captured, first_source) = mpsc::channel();
         let read_source = move |path: &Path| {
             if path.file_name().unwrap() == "a-stalled.lua" {
                 started.fetch_add(1, Ordering::AcqRel);
                 let blocked = blocked.lock().take();
                 if let Some(blocked) = blocked {
+                    let source = discovery::read_source(path);
+                    captured.send(()).unwrap();
                     let _ = blocked.recv();
-                    return Ok(Some("return 'old'".into()));
+                    return source;
                 }
             }
             discovery::read_source(path)
@@ -1044,12 +1056,20 @@ mod tests {
         let mut runtime =
             ScriptRuntime::discover(Some(root.path().to_owned()), &permissions, Arc::default());
         poll_discovery_until(&mut runtime, read_source.clone(), |runtime| {
-            reads.load(Ordering::Acquire) == 1
-                && runtime
-                    .scripts
-                    .first()
-                    .is_some_and(|script| script.source.as_deref() == Some("return 1"))
+            runtime
+                .scripts
+                .first()
+                .is_some_and(|script| script.source.as_deref() == Some("return 1"))
         });
+        first_source.recv_timeout(Duration::from_secs(5)).unwrap();
+        let expected = if replace {
+            let replacement = root.path().join("replacement");
+            fs::write(&replacement, "return 'later'").unwrap();
+            fs::rename(replacement, &stalled).unwrap();
+            "return 'later'"
+        } else {
+            "return 'first'"
+        };
         for version in 2..=6 {
             let updated = format!("return {version}");
             fs::write(&healthy, &updated).unwrap();
@@ -1063,18 +1083,19 @@ mod tests {
 
         release.send(()).unwrap();
         poll_discovery_until(&mut runtime, read_source, |runtime| {
-            assert!(
-                runtime
-                    .scripts
-                    .iter()
-                    .all(|script| { script.source.as_deref() != Some("return 'old'") })
-            );
+            if let Some(script) = runtime
+                .scripts
+                .iter()
+                .find(|script| script.script.path == stalled)
+            {
+                assert_eq!(script.source.as_deref(), Some(expected));
+            }
             !runtime.discovery.is_pending()
         });
         assert_eq!(runtime.scripts[0].script.path, stalled);
-        assert_eq!(runtime.scripts[0].source.as_deref(), Some("return 'new'"));
+        assert_eq!(runtime.scripts[0].source.as_deref(), Some(expected));
         assert_eq!(runtime.scripts[1].script.path, healthy);
-        assert_eq!(reads.load(Ordering::Acquire), 2);
+        assert_eq!(reads.load(Ordering::Acquire), if replace { 2 } else { 1 });
     }
 
     #[test]

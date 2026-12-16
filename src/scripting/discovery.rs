@@ -10,6 +10,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::thread::Thread;
 use std::time::Duration;
+use std::time::SystemTime;
 
 use config41::ScriptPermissions;
 
@@ -34,6 +35,7 @@ pub(super) struct Discovery {
 struct Scan {
     id: u64,
     directory_to_list: Option<PathBuf>,
+    listed: bool,
     unread: VecDeque<ScriptFile>,
     busy: VecDeque<ScriptFile>,
     permissions: BTreeMap<String, ScriptPermissions>,
@@ -48,7 +50,22 @@ struct Listing {
 struct SourceRead {
     scan_id: u64,
     file: ScriptFile,
-    source: mpsc::Receiver<io::Result<Option<String>>>,
+    result: mpsc::Receiver<SourceResult>,
+}
+
+struct SourceResult {
+    generation: Option<SourceGeneration>,
+    source: io::Result<Option<String>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct SourceGeneration {
+    len: u64,
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    identity: (u32, u64),
 }
 
 #[derive(Default)]
@@ -75,6 +92,7 @@ impl Discovery {
         self.current = directory.map(|directory| Scan {
             id: self.next_id,
             directory_to_list: Some(directory),
+            listed: false,
             unread: VecDeque::new(),
             busy: VecDeque::new(),
             permissions: permissions.clone(),
@@ -121,6 +139,7 @@ impl Discovery {
                     {
                         match result {
                             Ok(files) => {
+                                scan.listed = true;
                                 scan.unread = files.iter().cloned().collect();
                                 update.files = Some(files);
                             }
@@ -133,26 +152,7 @@ impl Discovery {
                 }
                 Err(error) => error == mpsc::TryRecvError::Empty,
             });
-        self.reads.retain(|read| match read.source.try_recv() {
-            Ok(source) => {
-                if let Some(scan) = &mut self.current
-                    && scan.id == read.scan_id
-                {
-                    if source
-                        .as_ref()
-                        .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
-                    {
-                        scan.busy.push_back(read.file.clone());
-                    } else {
-                        update
-                            .sources
-                            .push(scan.source_result(read.file.clone(), source));
-                    }
-                }
-                false
-            }
-            Err(error) => error == mpsc::TryRecvError::Empty,
-        });
+        self.poll_reads(&mut update);
         self.retry_busy_reads();
         self.start_listing();
         self.start_reads(read_source, &mut update);
@@ -169,6 +169,57 @@ impl Discovery {
             self.current = None;
         }
         update
+    }
+
+    fn poll_reads(
+        &mut self,
+        update: &mut DiscoveryUpdate,
+    ) {
+        if self.current.as_ref().is_some_and(|scan| !scan.listed) {
+            // Wait for the newest listing before using a completed read.
+            return;
+        }
+        self.reads.retain_mut(|read| {
+            let result = match read.result.try_recv() {
+                Ok(result) => result,
+                Err(error) => return error == mpsc::TryRecvError::Empty,
+            };
+            let Some(scan) = &mut self.current else {
+                return false;
+            };
+            if read.scan_id == scan.id {
+                scan.finish_read(&read.file, result.source, update);
+                return false;
+            }
+            if result.generation.is_none() {
+                return false;
+            }
+            let Some(index) = scan
+                .unread
+                .iter()
+                .position(|file| file.path == read.file.path)
+            else {
+                return false;
+            };
+            scan.unread.remove(index);
+            // Check only metadata on rescans. Restarting the source read here
+            // could starve an unchanged file when reads are slower than
+            // rescans.
+            let path = read.file.path.clone();
+            match spawn_io("lua-source-check", scan.render_thread.clone(), move || {
+                result.check(&path)
+            }) {
+                Ok(result) => {
+                    read.scan_id = scan.id;
+                    read.result = result;
+                    true
+                }
+                Err(error) => {
+                    scan.finish_read(&read.file, Err(error), update);
+                    false
+                }
+            }
+        });
     }
 
     fn retry_busy_reads(&mut self) {
@@ -210,8 +261,7 @@ impl Discovery {
             let Some(file) = scan.unread.pop_front() else {
                 break;
             };
-            // Repeated reloads must not let the same stalled path take all
-            // slots. Retry it once the older read releases its slot.
+            // Keep one slot per path, even when a reload overtakes a read.
             if self.reads.iter().any(|read| read.file.path == file.path) {
                 scan.unread.push_back(file);
                 continue;
@@ -219,12 +269,14 @@ impl Discovery {
             let path = file.path.clone();
             let read_source = read_source.clone();
             match spawn_io("lua-source", scan.render_thread.clone(), move || {
-                read_source(&path)
+                let generation = source_generation(&path);
+                let source = read_source(&path);
+                SourceResult { generation, source }.check(&path)
             }) {
-                Ok(source) => self.reads.push(SourceRead {
+                Ok(result) => self.reads.push(SourceRead {
                     scan_id: scan.id,
                     file,
-                    source,
+                    result,
                 }),
                 Err(error) => update.sources.push(scan.source_result(file, Err(error))),
             }
@@ -233,6 +285,24 @@ impl Discovery {
 }
 
 impl Scan {
+    fn finish_read(
+        &mut self,
+        file: &ScriptFile,
+        source: io::Result<Option<String>>,
+        update: &mut DiscoveryUpdate,
+    ) {
+        if source
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+        {
+            self.busy.push_back(file.clone());
+        } else {
+            update
+                .sources
+                .push(self.source_result(file.clone(), source));
+        }
+    }
+
     fn source_result(
         &self,
         file: ScriptFile,
@@ -250,6 +320,73 @@ impl Scan {
             render_thread: self.render_thread.clone(),
         }
     }
+}
+
+impl SourceResult {
+    fn check(
+        self,
+        path: &Path,
+    ) -> Self {
+        if self.generation == source_generation(path) {
+            return self;
+        }
+        Self {
+            generation: None,
+            source: Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "script changed during discovery",
+            )),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn source_generation(path: &Path) -> Option<SourceGeneration> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let metadata = fs::metadata(path).ok()?;
+    Some(SourceGeneration {
+        len: metadata.len(),
+        modified: metadata.modified().ok()?,
+        identity: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ),
+    })
+}
+
+#[cfg(windows)]
+fn source_generation(path: &Path) -> Option<SourceGeneration> {
+    use std::mem::MaybeUninit;
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use std::os::windows::io::AsRawHandle as _;
+
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+
+    let file = fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .open(path)
+        .ok()?;
+    let mut info = MaybeUninit::uninit();
+    // The file handle remains open, and the function initializes info on
+    // success.
+    let info = unsafe {
+        if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
+            return None;
+        }
+        info.assume_init()
+    };
+    Some(SourceGeneration {
+        len: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+        modified: file.metadata().ok()?.modified().ok()?,
+        identity: (
+            info.dwVolumeSerialNumber,
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        ),
+    })
 }
 
 fn spawn_io<T: Send + 'static>(
@@ -307,5 +444,57 @@ pub(super) fn read_source(path: &Path) -> io::Result<Option<String>> {
             log::warn!("could not inspect Lua script {}: {error}", path.display());
             Ok(None)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Instant;
+
+    use super::*;
+
+    #[test]
+    fn a_completed_read_is_rechecked_after_a_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("script.lua");
+        fs::write(&path, "return 1").unwrap();
+        let (complete, result) = mpsc::channel();
+        complete
+            .send(SourceResult {
+                generation: Some(source_generation(&path).unwrap()),
+                source: read_source(&path),
+            })
+            .unwrap();
+        let mut discovery = Discovery {
+            reads: vec![SourceRead {
+                scan_id: 0,
+                file: ScriptFile {
+                    name: "script".into(),
+                    path: path.clone(),
+                },
+                result,
+            }],
+            ..Discovery::default()
+        };
+
+        let replacement = root.path().join("replacement");
+        fs::write(&replacement, "return 2").unwrap();
+        fs::rename(replacement, &path).unwrap();
+        discovery.request(
+            Some(root.path().to_owned()),
+            &BTreeMap::new(),
+            Arc::default(),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while discovery.is_pending() {
+            if let [update] = &discovery.poll(read_source).sources[..] {
+                assert_eq!(update.source.as_ref().unwrap().as_deref(), Some("return 2"));
+                return;
+            }
+            assert!(Instant::now() < deadline, "Lua discovery stalled");
+            thread::park_timeout(Duration::from_millis(1));
+        }
+        panic!("Lua discovery did not publish the replacement");
     }
 }
