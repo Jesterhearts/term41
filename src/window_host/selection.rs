@@ -5,6 +5,7 @@ use clip41::ClipboardKind;
 use commands41::EditOutcome;
 use commands41::clear_selection as clear_editor_selection;
 use commands41::selected_text;
+use terminal41::selection::CapturedSelection;
 use terminal41::selection::selection_text;
 
 use super::MouseRuntime;
@@ -212,6 +213,15 @@ pub(crate) fn finish_copy_selection(
     }
 }
 
+fn extend_presented_selection(
+    host: &WindowHost,
+    selection: &CapturedSelection,
+    snapshot: &Arc<terminal41::TermSnapshot>,
+) -> Option<CapturedSelection> {
+    let (col, _, row) = super::mouse::captured_selection_cell(host, snapshot)?;
+    selection.extend(snapshot.clone(), row, col, false)
+}
+
 pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
     if super::mouse::status_line_at_pointer(host, host.mouse.pos.1) {
         return false;
@@ -225,11 +235,8 @@ pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
             let Some(scene) = presented.as_ref() else {
                 return false;
             };
-            let Some((col, _, row)) = super::mouse::captured_selection_cell(host, &scene.snapshot)
+            let Some(extended) = extend_presented_selection(host, selection, &scene.snapshot)
             else {
-                return false;
-            };
-            let Some(extended) = selection.extend(scene.snapshot.clone(), row, col, false) else {
                 return false;
             };
             *captured = Some(Arc::new(extended));
@@ -237,7 +244,10 @@ pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
         }
     }
     let cell = cell_at(host, host.mouse.pos.0, host.mouse.pos.1);
-    let Some(target) = active_input_target(&mut host.input) else {
+    let Some(tab_id) = host.input.active_tab else {
+        return false;
+    };
+    let Some(target) = host.input.endpoints.get(&tab_id) else {
         return false;
     };
     let mut guard = target.terminal.lock();
@@ -248,11 +258,41 @@ pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
     let Some(new_sel) = extend_mouse_selection(target, terminal, cell, false) else {
         return false;
     };
+    let scene = target.route.presented.lock();
+    if let Some(scene) = scene.as_ref()
+        && !terminal.matches_render_snapshot(&scene.snapshot)
+    {
+        // Moving the live highlight also dirties the snapshot. Compare the
+        // proposed text so highlight-only lag can keep using the live
+        // selection.
+        let snapshot = &scene.snapshot;
+        let live_capture;
+        let selection = if terminal
+            .selection()
+            .is_some_and(|selection| selection.is_empty())
+        {
+            host.mouse.live_drag_anchor.as_ref()
+        } else {
+            live_capture = CapturedSelection::from_live(snapshot.clone(), terminal);
+            live_capture.as_ref()
+        };
+        let Some(selection) = selection else {
+            return false;
+        };
+        let Some(extended) = extend_presented_selection(host, selection, snapshot) else {
+            return false;
+        };
+        let live_text = selection_text(Some(&new_sel), terminal.active());
+        if extended.text() != live_text.as_deref() {
+            terminal.clear_selection();
+            *target.route.captured_selection.lock() = Some(Arc::new(extended));
+            return true;
+        }
+    }
+    drop(scene);
     terminal.set_selection(Some(new_sel));
     drop(guard);
-    if let Some(tab_id) = host.input.active_tab {
-        clear_command_editor_selection_for_tab(host, tab_id);
-    }
+    clear_command_editor_selection_for_tab(host, tab_id);
     true
 }
 
@@ -302,6 +342,7 @@ pub(crate) fn clear_selection_autoscroll(mouse: &mut MouseRuntime) {
 pub(crate) fn stop_selection_drag(mouse: &mut MouseRuntime) {
     mouse.left_drag_active = false;
     mouse.selection_drag_moved = false;
+    mouse.live_drag_anchor = None;
     clear_selection_autoscroll(mouse);
 }
 

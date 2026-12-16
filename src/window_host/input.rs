@@ -935,14 +935,15 @@ pub(super) fn handle_ime_commit_for_target(
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
-    let (flags, c1_mode) = {
+    let (reports_ime_text, c1_mode) = {
         let terminal = target.terminal.lock();
-        (terminal.kitty_keyboard.current(), terminal.modes.c1_mode)
+        let flags = terminal41::KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+            | terminal41::KittyFlags::REPORT_ASSOCIATED_TEXT;
+        (
+            !terminal.modes.vt52_mode && terminal.kitty_keyboard.current().contains(flags),
+            terminal.modes.c1_mode,
+        )
     };
-    let reports_ime_text = flags.contains(
-        terminal41::KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
-            | terminal41::KittyFlags::REPORT_ASSOCIATED_TEXT,
-    );
     let bytes = if reports_ime_text {
         kitty_encode_ime_commit(text, c1_mode)
     } else {
@@ -992,6 +993,32 @@ mod tests {
     use super::super::test_support::quote_shell_path;
     use super::*;
     use crate::renderer::RenderEvent;
+
+    #[cfg(unix)]
+    #[test]
+    fn vt52_ime_commits_send_plain_text_until_ansi_resumes() {
+        use super::super::test_support::capture_pty_input;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[>24u\x1b[?2l");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        handle_ime_commit(&mut host, "\u{754c}");
+        terminal41::TerminalProcessor::new()
+            .process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b<");
+        handle_ime_commit(&mut host, "\u{754c}");
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            "\u{754c}\x1b[0;1;30028u|".as_bytes()
+        );
+    }
 
     #[cfg(unix)]
     #[test]

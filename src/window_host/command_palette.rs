@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use config41::keybindings::Action;
 use nucleo_matcher::Config as NucleoConfig;
 use nucleo_matcher::Matcher;
@@ -24,6 +26,7 @@ pub(crate) struct CommandPaletteView {
     pub(crate) query: String,
     pub(crate) items: Vec<CommandPaletteItem>,
     pub(crate) selected: usize,
+    rows_version: Arc<()>,
 }
 
 impl CommandPaletteView {
@@ -35,6 +38,33 @@ impl CommandPaletteView {
             show_cursor: true,
         }
     }
+
+    pub(super) fn press_row(
+        &self,
+        row: usize,
+    ) -> CommandPalettePress {
+        CommandPalettePress {
+            row,
+            rows_version: self.rows_version.clone(),
+        }
+    }
+
+    pub(super) fn release_row(
+        &mut self,
+        row: usize,
+        press: CommandPalettePress,
+    ) -> bool {
+        if press.row != row || !Arc::ptr_eq(&press.rows_version, &self.rows_version) {
+            return false;
+        }
+        self.selected = row;
+        true
+    }
+}
+
+pub(crate) struct CommandPalettePress {
+    row: usize,
+    rows_version: Arc<()>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +100,7 @@ pub(crate) fn command_palette_view() -> CommandPaletteView {
         query: String::new(),
         items: command_palette_items(""),
         selected: 0,
+        rows_version: Arc::new(()),
     }
 }
 
@@ -207,8 +238,11 @@ pub(crate) fn set_command_palette_query(
     view: &mut CommandPaletteView,
     query: String,
 ) {
-    view.query = query;
-    view.items = command_palette_items(&view.query);
+    if view.query != query {
+        view.query = query;
+        view.items = command_palette_items(&view.query);
+        view.rows_version = Arc::new(());
+    }
     view.selected = 0;
 }
 

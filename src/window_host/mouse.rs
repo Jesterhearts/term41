@@ -496,33 +496,31 @@ fn handle_modal_mouse_input(
     } else if owner == ModalInput::WindowPicker {
         super::handle_window_picker_mouse(host, pressed, button);
     } else if owner == ModalInput::CommandPalette && button == MouseButton::Left {
-        let row = {
-            let state = host.render.input_state.lock();
+        let accepted = {
+            let mut state = host.render.input_state.lock();
             let cell = (state.cell_width as f32, state.cell_height as f32);
             let size = host.metrics.window_size;
             let bar_height = renderer41::layout::tab_bar_height(state.cell_height) as f32;
-            state.command_palette.as_ref().and_then(|palette| {
-                renderer41::overlay::command_palette_row_at(
+            let hit = state.command_palette.as_mut().and_then(|palette| {
+                let row = renderer41::overlay::command_palette_row_at(
                     &palette.render_view(),
                     cell,
                     (size.0 as f32, size.1 as f32),
                     bar_height,
                     (host.mouse.pos.0 as f32, host.mouse.pos.1 as f32),
-                )
-            })
-        };
-        if pressed {
-            host.mouse.palette_pressed_row = row;
-        } else if let Some(row) = host
-            .mouse
-            .palette_pressed_row
-            .take()
-            .filter(|&start| Some(start) == row)
-            && let Some(tab_id) = host.input.active_tab
-        {
-            if let Some(palette) = &mut host.render.input_state.lock().command_palette {
-                palette.selected = row;
+                )?;
+                Some((palette, row))
+            });
+            if pressed {
+                host.mouse.palette_pressed_row = hit.map(|(palette, row)| palette.press_row(row));
+                false
+            } else {
+                let press = host.mouse.palette_pressed_row.take();
+                hit.zip(press)
+                    .is_some_and(|((palette, row), press)| palette.release_row(row, press))
             }
+        };
+        if accepted && let Some(tab_id) = host.input.active_tab {
             super::handle_command_palette_key(
                 host,
                 tab_id,
@@ -1053,6 +1051,7 @@ pub(super) fn handle_terminal_mouse_input(
                 begin_selection_drag(host, tab_id, gesture, SelectionSurface::Captured);
                 return;
             }
+            let snapshot = presented.as_ref().map(|scene| scene.snapshot.clone());
             drop(presented);
             target.route.captured_selection.lock().take();
             let prompt = sticky_prompt_at_pointer(target, &terminal, viewport_row);
@@ -1109,6 +1108,16 @@ pub(super) fn handle_terminal_mouse_input(
                     mode,
                 )
             };
+            host.mouse.live_drag_anchor = snapshot
+                .filter(|_| {
+                    selection
+                        .as_ref()
+                        .is_some_and(|selection| selection.is_empty())
+                })
+                .and_then(|snapshot| {
+                    let (col, _, row) = captured_selection_cell(host, &snapshot)?;
+                    terminal41::selection::CapturedSelection::start(snapshot, row, col, mode)
+                });
             terminal.set_selection(selection);
             drop(terminal);
             begin_selection_drag(
@@ -2074,6 +2083,39 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[test]
+    fn palette_click_does_not_accept_a_replacement_at_the_same_row() {
+        let (mut host, _) = crate::window_host::test_support::headless_host();
+        let tab = TabId(1);
+        host.input.active_tab = Some(tab);
+        host.metrics.window_size = (640, 408);
+        host.mouse.pos = (
+            320.0,
+            81.0 + f64::from(renderer41::layout::tab_bar_height(16)),
+        );
+        host.mouse.position_known = true;
+        let query = |host: &mut WindowHost, text: &str| {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            let palette = state
+                .command_palette
+                .get_or_insert_with(crate::window_host::command_palette_view);
+            crate::window_host::set_command_palette_query(palette, text.to_owned());
+            palette.items[0].action
+        };
+        assert_eq!(query(&mut host, "close"), Action::CloseActiveTab);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        assert!(host.mouse.palette_pressed_row.is_some());
+        assert_eq!(query(&mut host, "copy"), Action::Copy);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert!(host.render.input_state.lock().command_palette.is_some());
+
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert!(host.render.input_state.lock().command_palette.is_none());
+    }
 
     #[cfg(unix)]
     #[test]
@@ -3082,6 +3124,70 @@ mod displayed_selection_tests {
                     Some("visible text\nupdated")
                 );
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drag_started_live_copies_the_displayed_row_after_output_changes() {
+        for drag_before_update in [false, true] {
+            let (mut host, _) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new_80x24();
+            term.clipboard = clip41::Clipboard::in_memory();
+            term.process(b"visible text\r\nsecond row");
+            let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+            let scene = crate::session::PresentedTerminalScene {
+                snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
+                images: Default::default(),
+                blink_sampled_at: Instant::now(),
+            };
+            assert!(
+                endpoint
+                    .terminal
+                    .lock()
+                    .matches_render_snapshot(&scene.snapshot)
+            );
+            let offset = renderer41::layout::terminal_block_y_offset_rows(
+                &scene.snapshot.rows,
+                &scene.snapshot,
+            );
+            endpoint.route.commit_presentation(scene);
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            {
+                let mut layout = host.render.input_state.lock();
+                layout.cell_width = 8;
+                layout.cell_height = 16;
+                layout.gutter_width = 0;
+                layout.tab_count = 1;
+                layout.last_presented_tab = Some(tab);
+            }
+            host.metrics.window_size = (640, 408);
+            let first_row_y = 25.0 + 16.0 * f64::from(offset);
+            handle_cursor_moved(&mut host, 1.0, first_row_y, false);
+            handle_mouse_input(&mut host, true, MouseButton::Left, false);
+            assert!(host.mouse.left_drag_active);
+            if drag_before_update {
+                handle_cursor_moved(&mut host, 25.0, first_row_y, false);
+                assert!(host.mouse.selection_drag_moved);
+            }
+            let endpoint = &host.input.endpoints[&tab];
+            assert!(endpoint.route.captured_selection.lock().is_none());
+            terminal41::TerminalProcessor::new()
+                .process_bytes(&mut endpoint.terminal.lock(), b"\x1b[2;1Hsecret");
+
+            handle_cursor_moved(&mut host, 41.0, first_row_y + 16.0, false);
+            handle_mouse_input(&mut host, false, MouseButton::Left, false);
+            assert_eq!(
+                host.input.endpoints[&tab]
+                    .terminal
+                    .lock()
+                    .clipboard
+                    .get(ClipboardKind::Primary)
+                    .as_deref(),
+                Some("visible text\nsecond")
+            );
         }
     }
 }
