@@ -1245,14 +1245,18 @@ impl RenderHost {
         &self,
         last_frame_duration: Duration,
     ) -> Option<Duration> {
+        // A GPU retry cannot make progress without a tab to draw. A transfer
+        // or tab launch can wake us, and wait_for_work handles launch
+        // deadlines.
+        let tab = self.active_tab()?;
         let Some(renderer) = self.renderer.as_ref() else {
             return Some(Duration::ZERO);
         };
-        if renderer.surface_occluded() || renderer.frame_retry_wait().is_some() {
-            return renderer.frame_retry_wait();
+        let retry = renderer.frame_retry_wait();
+        if renderer.surface_occluded() || retry.is_some() {
+            return retry;
         }
         let bell = renderer.visual_bell_needs_frame();
-        let tab = self.active_tab()?;
         let output = tab.snapshot_output.lock();
         let snap = output.output_buffer();
         let cursor_blinks = terminal_cursor_blinks(snap);
@@ -3217,6 +3221,50 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
         message,
         AppEvent::Window(_, WindowMessage::ShowCloseWindowConfirmation(_))
     )));
+}
+
+#[cfg(all(test, unix, feature = "hardware-accelerated"))]
+#[test]
+fn frame_wait_pauses_until_a_replacement_tab_arrives() {
+    use crate::window_host::headless_host;
+
+    let (mut window, _messages) = headless_host();
+    let id = TabId(1);
+    let mut renderer = test_support::connect_renderer(&mut window, id);
+    let (tab, _endpoint, _reader) = test_support::test_tab_pty(id, "exec cat");
+    renderer.accept_startup_tabs(vec![tab]);
+    assert_eq!(
+        renderer.next_render_wait(Duration::ZERO),
+        Some(Duration::ZERO)
+    );
+
+    window
+        .render
+        .transfer_tx
+        .send(TabTransfer::Detach(id))
+        .unwrap();
+    assert!(renderer.session_tick());
+    assert_eq!(renderer.pending_departures, 1);
+    assert_eq!(renderer.next_render_wait(Duration::ZERO), None);
+
+    let replacement = TabId(2);
+    let (tab, _endpoint, _reader) = test_support::test_tab_pty(replacement, "exec cat");
+    window
+        .render
+        .transfer_tx
+        .send(TabTransfer::Attach {
+            tab: Arc::new(TabAttachment::new(tab)),
+            before: None,
+            focus_generation: None,
+            recover_on_stop: false,
+        })
+        .unwrap();
+    assert!(renderer.session_tick());
+    assert_eq!(renderer.active_tab_for_test(), Some(replacement));
+    assert_eq!(
+        renderer.next_render_wait(Duration::ZERO),
+        Some(Duration::ZERO)
+    );
 }
 
 #[cfg(all(test, unix))]

@@ -41,6 +41,36 @@ pub fn recording_popup_fits(
     })
 }
 
+fn resize_hint(
+    layout: &FrameLayout,
+    style: &CardStyle,
+    (surface_w, surface_h): (f32, f32),
+    fonts: &mut font41::FontSystem,
+) -> Overlay {
+    let mut overlay = Overlay::default();
+    let available_h = surface_h - layout.tab_bar_h;
+    if layout.cell_w <= 0.0 || layout.cell_h <= 0.0 || available_h < layout.cell_h {
+        return overlay;
+    }
+    let available_w = surface_w - layout.gutter_px;
+    let columns = (available_w / layout.cell_w) as usize;
+    let Some(text) = ["Resize to see recording prompt", "Resize"]
+        .into_iter()
+        .find(|hint| hint.len() <= columns)
+    else {
+        return overlay;
+    };
+    let line = super::cells(fonts, text, columns);
+    let width = (line.len() + 2).min(columns) as f32 * layout.cell_w;
+    let x = layout.gutter_px + (available_w - width) * 0.5;
+    let y = layout.tab_bar_h + (available_h - layout.cell_h) * 0.5;
+    let panel = (x, y, width, layout.cell_h);
+    overlay.card(panel, style);
+    overlay.centered_label(line, panel, y, layout, style.text);
+    overlay.text_band = Some((y, y + layout.cell_h));
+    overlay
+}
+
 pub fn recording_popup(
     popup: &RecordingPopup,
     layout: &FrameLayout,
@@ -57,7 +87,7 @@ pub fn recording_popup(
         tab_bar_h: layout.tab_bar_h,
     };
     let Some((columns, rows)) = text_area(geometry, layout.gutter_px) else {
-        return overlay;
+        return resize_hint(layout, style, (surface_w, surface_h), fonts);
     };
     let mut lines: Vec<_> = required_lines(popup, columns)
         .take(rows.saturating_add(1))
@@ -67,12 +97,9 @@ pub fn recording_popup(
         return overlay;
     }
     if lines.len() > rows {
-        lines = permission_lines("Resize to see recording prompt", columns)
-            .into_iter()
-            .take(rows)
-            .map(|line| super::cells(fonts, &line, columns))
-            .collect();
-    } else if let Some(detail) = &popup.detail
+        return resize_hint(layout, style, (surface_w, surface_h), fonts);
+    }
+    if let Some(detail) = &popup.detail
         && let detail_rows = rows - lines.len()
         && detail_rows > 0
     {
@@ -120,6 +147,55 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+
+    #[test]
+    fn compact_recording_hint_does_not_unlock_confirmation() {
+        let popup = RecordingPopup::new(vec![
+            "Recording incomplete".into(),
+            "Enter: close with partial files".into(),
+        ]);
+        let layout = FrameLayout {
+            cell_w: 8.0,
+            cell_h: 16.0,
+            baseline: 12.0,
+            gutter_px: 12.0,
+            tab_bar_h: 24.0,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
+        };
+        let style = CardStyle::consent(layout.cell_h);
+        let mut fonts = crate::overlay::test_fonts();
+        let overlays = crate::Overlays {
+            dialog: Some(crate::Dialog::Recording(popup.clone())),
+            ..Default::default()
+        };
+        let overlays = overlays.resolve();
+        for (surface, hint) in [
+            ((284.0, 40.0), "Resize to see recording prompt"),
+            ((92.0, 56.0), "Resize"),
+            ((60.0, 40.0), "Resize"),
+            ((60.0, 160.0), "Resize"),
+        ] {
+            let geometry = ConsentGeometry {
+                cell: (layout.cell_w, layout.cell_h),
+                surface,
+                tab_bar_h: layout.tab_bar_h,
+            };
+            let overlay = overlays
+                .dialog_overlay(&layout, &style, surface, &mut fonts)
+                .unwrap();
+            let [label] = overlay.labels.as_slice() else {
+                panic!("expected a one-line recording hint");
+            };
+            assert_eq!(label.cells.concat(), hint);
+            assert!(label.x >= layout.gutter_px);
+            assert!(label.x + label.cells.len() as f32 * layout.cell_w <= surface.0);
+            assert!(label.y >= layout.tab_bar_h);
+            assert!(label.y + layout.cell_h <= surface.1);
+            overlays.acknowledge_presentation(true, geometry, layout.gutter_px, Instant::now());
+            assert!(!popup.was_presented_at(geometry, layout.gutter_px));
+        }
+    }
 
     #[test]
     fn required_prompt_precedes_elided_details() {
