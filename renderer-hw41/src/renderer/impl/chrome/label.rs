@@ -22,7 +22,7 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
     let [red, green, blue, _] = color.to_be_bytes();
 
     for sg in &shaped {
-        let slot = match renderer.glyph_atlas.ensure_cached(
+        let Ok(slot) = renderer.glyph_atlas.ensure_cached(
             &renderer.device,
             &renderer.queue,
             font_system,
@@ -31,9 +31,8 @@ pub(in crate::renderer::r#impl) fn shape_and_render_label(
                     && !font_system.font_is_bold(sg.font_index),
                 ..font41::GlyphRasterRequest::unscaled(sg, [red, green, blue])
             },
-        ) {
-            Some(e) => e,
-            None => continue,
+        ) else {
+            continue;
         };
         if slot.is_empty() {
             continue;

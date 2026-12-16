@@ -107,7 +107,7 @@ pub(super) struct RowGeometry {
     pub(super) decorations: BgGeometry,
     pub(super) cursor: BgGeometry,
     pub(super) fg: FgGeometry,
-    pub(super) incomplete_glyphs: bool,
+    pub(super) retry_glyphs: bool,
 }
 
 #[derive(Clone, Copy)]

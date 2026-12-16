@@ -58,14 +58,13 @@ pub(in crate::renderer::r#impl) fn render_status_line_chrome(
     let [red, green, blue, _] = border.to_be_bytes();
 
     for sg in &shaped {
-        let slot = match renderer.glyph_atlas.ensure_cached(
+        let Ok(slot) = renderer.glyph_atlas.ensure_cached(
             &renderer.device,
             &renderer.queue,
             font_system,
             font41::GlyphRasterRequest::unscaled(sg, [red, green, blue]),
-        ) {
-            Some(e) => e,
-            None => continue,
+        ) else {
+            continue;
         };
         if slot.is_empty() {
             continue;

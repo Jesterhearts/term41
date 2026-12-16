@@ -22,6 +22,7 @@ use renderer41::text::terminal_ink_rows;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
+use super::AtlasMiss;
 use super::CursorRenderState;
 use super::FrameLayout;
 use super::RenderGeometry;
@@ -128,7 +129,7 @@ pub(super) fn render_terminal_rows(
             .get(row as usize)
             .and_then(Option::as_ref);
         let frozen = suspend_terminal_area && snap.status_line_row != Some(row);
-        let frozen_retry = cached.filter(|cached| cached.incomplete_glyphs && frozen);
+        let frozen_retry = cached.filter(|cached| cached.retry_glyphs && frozen);
         if frozen && frozen_retry.is_none() {
             continue;
         }
@@ -187,7 +188,7 @@ pub(super) fn render_terminal_rows(
             layout,
         );
         if let Some(cached) = cached
-            && !cached.incomplete_glyphs
+            && !cached.retry_glyphs
             && cached.key == cache_key
             && cached.fallback.is_current(font_system)
         {
@@ -226,7 +227,7 @@ pub(super) fn render_terminal_rows(
         renderer.row_geometry_cache[row as usize] = Some(CachedRowKey {
             key: cache_key,
             fallback: font_system.fallback_since(misses),
-            incomplete_glyphs: row_geometry.incomplete_glyphs,
+            retry_glyphs: row_geometry.retry_glyphs,
         });
     }
     renderer.text_blink_deadline =
@@ -296,7 +297,7 @@ fn row_render_key(
 pub(super) struct CachedRowKey {
     key: RowRenderKey,
     fallback: font41::FallbackDependency,
-    incomplete_glyphs: bool,
+    retry_glyphs: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -627,9 +628,10 @@ fn append_row_glyphs(
             font_system,
             request,
         ) {
-            Some(e) => e,
-            None => {
-                geometry.incomplete_glyphs = true;
+            Ok(slot) => slot,
+            Err(AtlasMiss::TooLarge) => continue,
+            Err(AtlasMiss::Pinned) => {
+                geometry.retry_glyphs = true;
                 continue;
             }
         };

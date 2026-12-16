@@ -124,15 +124,21 @@ fn render_label_cells(
     let mut text_complete = true;
     for sg in &shaped {
         let request = font41::GlyphRasterRequest::unscaled(sg, [red, green, blue]);
-        let Some(slot) = glyph_atlas.ensure_cached(device, queue, font_system, request) else {
-            // A full cache can reject even a space before it is rasterized.
-            // An empty raster needs no quad, so it does not make text
-            // incomplete.
-            text_complete = text_complete && {
-                let glyph = request.rasterize(font_system);
-                glyph.width == 0 || glyph.height == 0
-            };
-            continue;
+        let slot = match glyph_atlas.ensure_cached(device, queue, font_system, request) {
+            Ok(slot) => slot,
+            Err(AtlasMiss::TooLarge) => {
+                text_complete = false;
+                continue;
+            }
+            Err(AtlasMiss::Pinned) => {
+                // A full cache can reject even a space before it is rasterized.
+                // An empty raster needs no quad.
+                text_complete = text_complete && {
+                    let glyph = request.rasterize(font_system);
+                    glyph.width == 0 || glyph.height == 0
+                };
+                continue;
+            }
         };
         if slot.is_empty() {
             continue;

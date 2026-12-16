@@ -51,6 +51,7 @@ fn wayland_frames() {
     geometry_tests::visible_blinking_text_schedules_its_next_phase(&event_loop);
     permission_approval_waits_for_dialog_glyphs(&event_loop);
     frozen_terminal_retries_incomplete_rows(&event_loop);
+    terminal_rows_reuse_pixels_after_an_oversized_glyph(&event_loop);
 }
 
 #[cfg(target_os = "linux")]
@@ -388,7 +389,7 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
                     &fonts,
                     font41::GlyphRasterRequest::unscaled(&glyph, [0; 3]),
                 )
-                .is_some()
+                .is_ok()
         );
     }
     let mut term = TestTerm::new(48, 14, 0, fonts.cell_height, fonts.cell_width);
@@ -478,7 +479,7 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
                     &fonts,
                     font41::GlyphRasterRequest::unscaled(&glyph, [0; 3]),
                 )
-                .is_some()
+                .is_ok()
         );
     }
 
@@ -537,6 +538,57 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
     render(&mut renderer, snap, true);
     assert!(!renderer.uploads.terminal_clear.has_indices);
     assert!(!renderer.uploads.terminal_fg.is_drawable());
+}
+
+#[cfg(target_os = "linux")]
+fn terminal_rows_reuse_pixels_after_an_oversized_glyph(
+    event_loop: &winit::event_loop::EventLoop<()>
+) {
+    use terminal41::test_support::TestTerm;
+
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    fonts.cell_width = 64;
+    let size = PhysicalSize::new(4 * fonts.cell_width, 2 * fonts.cell_height);
+    let started = Instant::now();
+    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
+    renderer.glyph_atlas = GlyphAtlas::with_texture_limit(&renderer.device, 32);
+    renderer.set_gutter_enabled(false);
+
+    let mut term = TestTerm::new(4, 2, 0, fonts.cell_height, fonts.cell_width);
+    // The regular H fits. The full-cell downloaded glyph exceeds the limit.
+    term.process(b"\x1b[?25lH\x1bP1;0;1;6;0;2;16;0{ @~~~~~~\x1b\\\x1b( @!");
+    let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+    let snap = snapshots.read();
+    assert_eq!(snap.rows[0].cells[1], font41::encode_drcs_cell(0).unwrap());
+    for repaints_rows in [true, false] {
+        let frame = renderer.acquire_frame().expect("acquire glyph frame");
+        assert!(
+            renderer
+                .render(
+                    frame,
+                    &mut fonts,
+                    TabId(1),
+                    &[],
+                    snap,
+                    &[],
+                    SmolStr::default(),
+                    &WindowControls {
+                        hovered: None,
+                        maximized: false,
+                        tab_menu: None,
+                    },
+                    None,
+                    &Overlays::default(),
+                    None,
+                    false,
+                    started,
+                )
+                .is_some()
+        );
+        assert_eq!(renderer.uploads.terminal_clear.has_indices, repaints_rows);
+        assert_eq!(renderer.uploads.terminal_fg.is_drawable(), repaints_rows);
+        assert!(renderer.frame_retry_at.is_none());
+    }
 }
 
 pub(super) fn snapshot(

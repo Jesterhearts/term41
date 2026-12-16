@@ -50,6 +50,7 @@ use winit::window::Window;
 
 use crate::renderer::background;
 use crate::renderer::background::Background;
+use crate::renderer::glyph_atlas::AtlasMiss;
 use crate::renderer::glyph_atlas::GlyphAtlas;
 use crate::renderer::glyph_atlas::GlyphAtlasResources;
 use crate::renderer::image_atlas::ImageAtlas;
