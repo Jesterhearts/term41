@@ -24,6 +24,9 @@ use crate::conformance;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(10);
+// Consent can take arbitrarily long. Keep earlier complete reports if the
+// host generates more replies than we can hold while waiting.
+const MAX_DEFERRED_REPLY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug)]
 struct PendingClipboardRead {
@@ -39,6 +42,7 @@ struct QueuedClipboardRead {
     c1_mode: C1Mode,
     origin: ClipboardReadOrigin,
     deadline: Option<Instant>,
+    following_replies: Vec<u8>,
 }
 
 type WriteCompleted = Box<dyn FnOnce(WriteOutcome) + Send>;
@@ -71,6 +75,8 @@ enum QueuedClipboardRequest {
 struct PendingClipboardApproval {
     request: Weak<ClipboardRequest>,
     decision: mpsc::Receiver<QueuedClipboardRequest>,
+    // Only read approvals can hold up PTY replies.
+    following_replies: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Default)]
@@ -78,6 +84,7 @@ pub(crate) struct ClipboardReads {
     active: Option<PendingClipboardRead>,
     waiting: VecDeque<QueuedClipboardRequest>,
     retry_at: Option<Instant>,
+    deferred_reply_bytes: usize,
 }
 
 impl ClipboardReads {
@@ -110,6 +117,63 @@ impl ClipboardReads {
             .as_ref()
             .map(|read| read.text.deadline().min(read.deadline))
             .or(self.retry_at)
+    }
+
+    pub(crate) fn defer_host_replies(
+        &mut self,
+        output: &mut crate::TerminalEffects,
+        reply_start: usize,
+    ) {
+        if self.hold_host_replies(&output.host_bytes[reply_start..], &mut output.bell) {
+            output.host_bytes.truncate(reply_start);
+        }
+    }
+
+    pub(crate) fn hold_host_replies(
+        &mut self,
+        bytes: &[u8],
+        bell: &mut bool,
+    ) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
+
+        // A write cannot delay ordinary replies unless an earlier read still
+        // needs to reply. Attach bytes to the last read, not the last
+        // operation.
+        let following_replies = self
+            .waiting
+            .iter_mut()
+            .rev()
+            .find_map(|entry| match entry {
+                QueuedClipboardRequest::Read(read) => Some(&mut read.following_replies),
+                QueuedClipboardRequest::Approval(approval) => approval.following_replies.as_mut(),
+                QueuedClipboardRequest::Write(_) => None,
+            })
+            .or_else(|| {
+                self.active
+                    .as_mut()
+                    .map(|active| &mut active.request.following_replies)
+            });
+        let Some(following_replies) = following_replies else {
+            return false;
+        };
+        if bytes.len() <= MAX_DEFERRED_REPLY_BYTES - self.deferred_reply_bytes {
+            following_replies.extend_from_slice(bytes);
+            self.deferred_reply_bytes += bytes.len();
+        } else {
+            *bell = true;
+        }
+        true
+    }
+
+    fn release_host_replies(
+        &mut self,
+        replies: Vec<u8>,
+        output: &mut crate::TerminalEffects,
+    ) {
+        self.deferred_reply_bytes -= replies.len();
+        output.append_host_bytes(replies);
     }
 }
 
@@ -168,6 +232,7 @@ pub(crate) fn begin_clipboard_read(
         c1_mode,
         origin: ClipboardReadOrigin::Automatic,
         deadline: reads.operation_deadline(),
+        following_replies: Vec::new(),
     };
     if reads.is_busy() {
         return reads.enqueue(QueuedClipboardRequest::Read(request));
@@ -190,6 +255,7 @@ fn start_clipboard_read(
         }
         ClipboardReadOrigin::Approved(wake, foreground, group) => {
             if foreground.process_group() != Some(*group) {
+                reads.release_host_replies(request.following_replies, output);
                 return;
             }
             clipboard.begin_read_waking(request.kind, Some(wake.clone()))
@@ -203,7 +269,7 @@ fn start_clipboard_read(
                 deadline,
             });
         }
-        Some(ClipboardRead::Ready(text)) => respond_to_read(&request, &text, output),
+        Some(ClipboardRead::Ready(text)) => finish_clipboard_read(reads, request, &text, output),
         None => {
             reads.retry_at = Some((now + BUSY_RETRY_INTERVAL).min(deadline));
             reads
@@ -288,15 +354,21 @@ pub(crate) fn drain_clipboard_read(
     };
     loop {
         let now = Instant::now();
-        if let Some(read) = &reads.active {
-            if !permitted(&read.request) || now >= read.deadline {
-                respond_to_read(&read.request, "", output);
+        if let Some(read) = reads.active.take() {
+            let text = if !permitted(&read.request) || now >= read.deadline {
+                None
             } else if let Poll::Ready(text) = read.text.poll() {
-                respond_to_read(&read.request, text.as_deref().unwrap_or_default(), output);
+                text
             } else {
+                reads.active = Some(read);
                 return;
-            }
-            reads.active = None;
+            };
+            finish_clipboard_read(
+                reads,
+                read.request,
+                text.as_deref().unwrap_or_default(),
+                output,
+            );
         }
         if reads.retry_at.is_some_and(|retry_at| now < retry_at) {
             return;
@@ -305,11 +377,26 @@ pub(crate) fn drain_clipboard_read(
         let Some(mut request) = reads.waiting.pop_front() else {
             return;
         };
-        if let QueuedClipboardRequest::Approval(approval) = request {
+        if let QueuedClipboardRequest::Approval(mut approval) = request {
             request = match approval.decision.try_recv() {
+                Ok(QueuedClipboardRequest::Read(mut read)) => {
+                    read.following_replies = approval.following_replies.unwrap_or_default();
+                    QueuedClipboardRequest::Read(read)
+                }
                 Ok(operation) => operation,
-                Err(mpsc::TryRecvError::Disconnected) => continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    if let Some(replies) = approval.following_replies {
+                        reads.release_host_replies(replies, output);
+                    }
+                    continue;
+                }
                 Err(mpsc::TryRecvError::Empty) => {
+                    if permissions.read == PermissionPolicy::Deny
+                        && let Some(replies) = approval.following_replies.take()
+                    {
+                        reads.release_host_replies(replies, output);
+                        continue;
+                    }
                     reads
                         .waiting
                         .push_front(QueuedClipboardRequest::Approval(approval));
@@ -324,7 +411,9 @@ pub(crate) fn drain_clipboard_read(
             {
                 start_clipboard_read(clipboard, reads, request, output);
             }
-            QueuedClipboardRequest::Read(request) => respond_to_read(&request, "", output),
+            QueuedClipboardRequest::Read(request) => {
+                finish_clipboard_read(reads, request, "", output);
+            }
             QueuedClipboardRequest::Write(request) => {
                 finish_queued_write(clipboard, request, permissions.write, now, output);
             }
@@ -333,8 +422,9 @@ pub(crate) fn drain_clipboard_read(
     }
 }
 
-fn respond_to_read(
-    request: &QueuedClipboardRead,
+fn finish_clipboard_read(
+    reads: &mut ClipboardReads,
+    request: QueuedClipboardRead,
     text: &str,
     output: &mut crate::TerminalEffects,
 ) {
@@ -351,6 +441,7 @@ fn respond_to_read(
         }
         ClipboardReadOrigin::Approved(..) => {}
     }
+    reads.release_host_replies(request.following_replies, output);
 }
 
 pub(crate) fn queue_clipboard_approval(
@@ -374,6 +465,7 @@ pub(crate) fn queue_clipboard_approval(
     let pending = PendingClipboardApproval {
         request: Arc::downgrade(&request),
         decision,
+        following_replies: matches!(*request, ClipboardRequest::Read { .. }).then(Vec::new),
     };
     if !reads.enqueue(QueuedClipboardRequest::Approval(pending)) {
         output.bell = true;
@@ -434,6 +526,7 @@ impl ClipboardApproval {
                     c1_mode,
                     origin: ClipboardReadOrigin::Approved(self.wake.0.clone(), foreground, group),
                     deadline: None,
+                    following_replies: Vec::new(),
                 })
             }
             ClipboardRequest::Write { kinds, text } => {
@@ -580,6 +673,7 @@ mod tests {
             c1_mode: C1Mode::SevenBit,
             origin: ClipboardReadOrigin::Automatic,
             deadline: Some(Instant::now() + Duration::from_secs(60)),
+            following_replies: Vec::new(),
         })
     }
 
@@ -606,6 +700,7 @@ mod tests {
             ]
             .into(),
             retry_at: None,
+            deferred_reply_bytes: 0,
         };
         let mut responses = crate::TerminalEffects::default();
         drain_clipboard_read(
@@ -653,6 +748,91 @@ mod tests {
         );
     }
 
+    #[test]
+    fn pending_osc52_reads_hold_later_replies_across_parser_batches() {
+        for split in [false, true] {
+            let mut term = clipboard_test_term(PermissionPolicy::Allow);
+            term.clipboard.set(ClipboardKind::Clipboard, "first");
+            term.clipboard.set(ClipboardKind::Primary, "next");
+            term.process(b"\x1b[5n");
+            assert_eq!(term.take_pending_output(), b"\x1b[0n");
+
+            // Model the platform backend being busy when the first read
+            // starts. The read stays at the front during a later PTY batch.
+            term.pending_clipboard_read
+                .waiting
+                .push_back(queued_read(ClipboardKind::Clipboard, b"c"));
+            term.pending_clipboard_read.retry_at = Some(Instant::now() + REQUEST_TIMEOUT);
+            let queries = b"\x1b[5n\x1b]52;p;?\x07\x1b[6n";
+            if split {
+                for byte in queries {
+                    term.process(std::slice::from_ref(byte));
+                    assert!(term.take_pending_output().is_empty());
+                }
+            } else {
+                term.process(queries);
+                assert!(term.take_pending_output().is_empty());
+            }
+            assert!(!term.effects.bell);
+
+            term.pending_clipboard_read.retry_at = None;
+            term.process(b"\x1b[5n");
+            assert_eq!(
+                term.take_pending_output(),
+                b"\x1b]52;c;Zmlyc3Q=\x1b\\\x1b[0n\x1b]52;p;bmV4dA==\x1b\\\x1b[1;1R\x1b[0n"
+            );
+        }
+    }
+
+    #[test]
+    fn expired_osc52_read_releases_later_replies_after_an_empty_response() {
+        let mut term = clipboard_test_term(PermissionPolicy::Allow);
+        term.clipboard.set(ClipboardKind::Clipboard, "too late");
+        term.pending_clipboard_read
+            .waiting
+            .push_back(queued_read(ClipboardKind::Clipboard, b"c"));
+        term.pending_clipboard_read.retry_at = Some(Instant::now() + REQUEST_TIMEOUT);
+        term.process(b"\x1b[5n");
+        assert!(term.take_pending_output().is_empty());
+
+        let Some(QueuedClipboardRequest::Read(read)) =
+            term.pending_clipboard_read.waiting.front_mut()
+        else {
+            panic!("expected a pending clipboard read");
+        };
+        read.deadline = Some(Instant::now());
+        term.pending_clipboard_read.retry_at = None;
+        term.process(b"");
+        assert_eq!(term.take_pending_output(), b"\x1b]52;c;\x1b\\\x1b[0n");
+        term.process(b"");
+        assert!(term.take_pending_output().is_empty());
+    }
+
+    #[test]
+    fn clipboard_read_approval_bounds_pending_reports_without_stopping_the_parser() {
+        let mut term = clipboard_test_term(PermissionPolicy::Ask);
+        term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Ask;
+        term.process(b"\x1b[5n\x1b]52;c;?\x07\x1b]52;c;bmV3\x07");
+        assert_eq!(term.take_pending_output(), b"\x1b[0n");
+        let [read, _write] = std::mem::take(&mut term.effects.clipboard_requests)
+            .try_into()
+            .expect("both operations need approval");
+
+        let reply_count = MAX_DEFERRED_REPLY_BYTES / b"\x1b[0n".len();
+        term.process(&b"\x1b[5n".repeat(reply_count));
+        assert!(!term.effects.bell);
+        term.process(b"\x1b[6nX");
+        assert!(term.effects.bell);
+        assert!(term.take_pending_output().is_empty());
+        assert_eq!(term.cell_char(0, 0), 'X');
+
+        drop(read);
+        term.process(b"\x1b[6n");
+        let mut expected = b"\x1b[0n".repeat(reply_count);
+        expected.extend_from_slice(b"\x1b[1;2R");
+        assert_eq!(term.take_pending_output(), expected);
+    }
+
     #[cfg(unix)]
     #[test]
     fn approved_osc52_replies_preserve_clipboard_operations_and_pty_reply_order() {
@@ -682,7 +862,7 @@ mod tests {
         term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Ask;
         term.clipboard.set(ClipboardKind::Clipboard, "old");
 
-        term.process(b"\x1b]52;c;?\x07\x1b]52;c;bmV3\x07\x1b]52;c;?\x07");
+        term.process(b"\x1b]52;c;?\x07\x1b]52;c;bmV3\x07\x1b]52;c;?\x07\x1b[5n");
         let [first, second] = std::mem::take(&mut term.effects.clipboard_requests)
             .try_into()
             .expect("both reads need approval");
@@ -711,20 +891,22 @@ mod tests {
         assert!(term.effects.host_bytes.is_empty());
         second.approve(Some((foreground, group)), |_| {}).unwrap();
         term.process(b"\x1b[5n\x1b]52;c;?\x07\x1b[6n");
-        assert_eq!(term.effects.clipboard_replies.len(), 4);
+        assert_eq!(term.effects.clipboard_replies.len(), 5);
         assert_eq!(
             term.effects.clipboard_replies[1].bytes,
             b"\x1b]52;c;bmV3\x1b\\"
         );
-        assert_eq!(term.effects.clipboard_replies[2].bytes, b"\x1b]52;p;\x1b\\");
+        assert_eq!(term.effects.clipboard_replies[2].bytes, b"\x1b[0n");
+        assert_eq!(term.effects.clipboard_replies[3].bytes, b"\x1b]52;p;\x1b\\");
         assert!(term.effects.clipboard_replies[0].foreground.is_some());
         assert!(term.effects.clipboard_replies[1].foreground.is_some());
         assert!(term.effects.clipboard_replies[2].foreground.is_none());
+        assert!(term.effects.clipboard_replies[3].foreground.is_none());
         assert_eq!(
-            term.effects.clipboard_replies[3].bytes,
+            term.effects.clipboard_replies[4].bytes,
             b"\x1b[0n\x1b]52;c;bmV3\x1b\\\x1b[1;1R"
         );
-        assert!(term.effects.clipboard_replies[3].foreground.is_none());
+        assert!(term.effects.clipboard_replies[4].foreground.is_none());
         assert!(term.effects.host_bytes.is_empty());
     }
 

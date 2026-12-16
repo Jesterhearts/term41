@@ -1,5 +1,6 @@
 use crate::graphics::KittyFileRequest;
 use crate::io::clipboard::ClipboardApproval;
+use crate::io::clipboard::ClipboardReads;
 use crate::io::clipboard::ClipboardReply;
 
 /// Maximum queued requests of each permission kind in a terminal batch.
@@ -101,6 +102,27 @@ impl TerminalEffects {
         &mut self,
         other: Self,
     ) {
+        let denied_file_replies = self.merge(other);
+        self.append_host_bytes(denied_file_replies);
+    }
+
+    pub(crate) fn extend_in_pty_order(
+        &mut self,
+        other: Self,
+        clipboard_reads: &mut ClipboardReads,
+    ) {
+        // The merge can reject permission requests that did not overflow
+        // during parsing. Those new replies also follow any pending read.
+        let denied_file_replies = self.merge(other);
+        if !clipboard_reads.hold_host_replies(&denied_file_replies, &mut self.bell) {
+            self.append_host_bytes(denied_file_replies);
+        }
+    }
+
+    fn merge(
+        &mut self,
+        other: Self,
+    ) -> Vec<u8> {
         self.append_host_bytes(other.host_bytes);
         self.clipboard_replies.extend(other.clipboard_replies);
         self.input_context_changed |= other.input_context_changed;
@@ -128,7 +150,6 @@ impl TerminalEffects {
                 crate::graphics::deny_kitty_file_request(request, &mut denied_file_replies);
             }
         }
-        self.append_host_bytes(denied_file_replies);
         let available = MAX_PERMISSION_REQUESTS.saturating_sub(self.iterm_downloads.len());
         self.dropped_iterm_downloads = self
             .dropped_iterm_downloads
@@ -136,6 +157,7 @@ impl TerminalEffects {
             .saturating_add(other.iterm_downloads.len().saturating_sub(available));
         self.iterm_downloads
             .extend(other.iterm_downloads.into_iter().take(available));
+        denied_file_replies
     }
 }
 

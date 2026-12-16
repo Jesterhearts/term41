@@ -150,16 +150,17 @@ pub(crate) fn run_terminal_thread(
                 finish_output_prefix(prefix, end);
             }
 
-            let (consumed, effects) = {
+            let consumed = {
                 let mut terminal = terminal.lock();
-                processor.process(
+                let (consumed, effects) = processor.process(
                     TerminalAccess::Shared(&mut terminal),
                     &buf[offset..read],
                     Some(&mut budget),
-                )
+                );
+                batch_effects.extend_in_pty_order(effects, &mut terminal.pending_clipboard_read);
+                consumed
             };
             offset += consumed;
-            batch_effects.extend(effects);
             if budget.exhausted() {
                 hit_budget = true;
                 break;
@@ -171,9 +172,9 @@ pub(crate) fn run_terminal_thread(
         }
 
         if drained.is_some() {
-            batch_effects.extend(
-                processor.finish_input_with_access(TerminalAccess::Shared(&mut terminal.lock())),
-            );
+            let mut terminal = terminal.lock();
+            let effects = processor.finish_input_with_access(TerminalAccess::Shared(&mut terminal));
+            batch_effects.extend_in_pty_order(effects, &mut terminal.pending_clipboard_read);
         }
         if !batch_effects.is_empty() {
             deliver_effects(batch_effects);
@@ -283,6 +284,62 @@ mod tests {
             |_, _| {},
         )
         .unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_delivers_approval_before_the_reply_waiting_behind_it() {
+        use std::sync::Arc;
+        use std::sync::OnceLock;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+        use std::thread;
+
+        let (_pty, _writer, mut reader) = spawn_shell(
+            TEST_GEOMETRY,
+            "printf '\\033[5n\\033]52;c;?\\007\\033[6n'",
+            Arc::new(OnceLock::from(thread::current())),
+        );
+        let timeout = Instant::now() + Duration::from_secs(5);
+        while reader.buffered_output_len() < b"\x1b[5n\x1b]52;c;?\x07\x1b[6n".len() {
+            assert!(
+                Instant::now() < timeout,
+                "PTY did not buffer the test input"
+            );
+            thread::park_timeout(Duration::from_millis(1));
+        }
+
+        let mut terminal = TestTerm::new_80x24().inner;
+        terminal.protocol.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
+        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+        let stop = Arc::new(AtomicBool::new(false));
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let delivered = replies.clone();
+        let batch_start = Instant::now();
+        super::run_terminal_thread(
+            Arc::new(Mutex::new(terminal)),
+            reader,
+            stop.clone(),
+            publisher,
+            &|| stop.store(true, Ordering::Release),
+            Box::new(|_| {}),
+            Box::new(move |effects| {
+                delivered
+                    .lock()
+                    .push((effects.host_bytes, effects.clipboard_requests.len()));
+                // Drop the approval to deny it. The host-report drain must
+                // then deliver the cursor report without another PTY read.
+                drop(effects.clipboard_requests);
+            }),
+            &Mutex::default(),
+            &mut None,
+            &mut None,
+            || batch_start,
+        );
+        assert_eq!(
+            *replies.lock(),
+            [(b"\x1b[0n".to_vec(), 1), (b"\x1b[1;1R".to_vec(), 0)]
+        );
     }
 
     #[test]

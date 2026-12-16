@@ -18,6 +18,7 @@ pub(crate) fn drain_host_reports(
     terminal: &mut Terminal,
     effects: &mut TerminalEffects,
 ) {
+    let reply_start = effects.host_bytes.len();
     effects
         .host_bytes
         .append(&mut terminal.pending_resize_report);
@@ -27,6 +28,9 @@ pub(crate) fn drain_host_reports(
     effects
         .host_bytes
         .append(&mut terminal.pending_visibility_reports);
+    terminal
+        .pending_clipboard_read
+        .defer_host_replies(effects, reply_start);
     crate::io::clipboard::drain_clipboard_read(
         &mut terminal.clipboard,
         &mut terminal.pending_clipboard_read,
@@ -373,6 +377,7 @@ impl TerminalProcessor {
                     break;
                 };
                 actions += 1;
+                let reply_start = effects.host_bytes.len();
                 match frame.dcs.consume(action) {
                     dcs::HookAccumulation::Pending => {}
                     dcs::HookAccumulation::Complete(hook) => {
@@ -416,16 +421,23 @@ impl TerminalProcessor {
                             viewport_changed_during_batch =
                                 viewport_before != (viewport.cols, viewport.rows);
                         }
-                        match pending {
-                            dispatch::PendingApplication::ResetTextEncoding => {
-                                parser.reset_text_encoding();
-                                frame.reset_caller_encoding = true;
-                                pending = dispatch::PendingApplication::None;
-                            }
-                            dispatch::PendingApplication::None => {}
-                            _ => break,
+                        if matches!(pending, dispatch::PendingApplication::ResetTextEncoding) {
+                            parser.reset_text_encoding();
+                            frame.reset_caller_encoding = true;
+                            pending = dispatch::PendingApplication::None;
                         }
                     }
+                }
+                // Keep bytes from earlier actions in this batch eligible for
+                // delivery when the current action starts a clipboard read.
+                if effects.host_bytes.len() != reply_start {
+                    access
+                        .terminal()
+                        .pending_clipboard_read
+                        .defer_host_replies(&mut effects, reply_start);
+                }
+                if !matches!(pending, dispatch::PendingApplication::None) {
+                    break;
                 }
             }
             *offset += parser.tell();
@@ -494,11 +506,15 @@ impl TerminalProcessor {
             // A live session publishes mode 2048 only after the PTY confirms
             // the new size. Standalone parser users have no PTY to synchronize.
             if standalone && let Some(size) = terminal.record_text_area_resize() {
+                let reply_start = effects.host_bytes.len();
                 size.write_resize_report(terminal.modes.c1_mode, &mut effects.host_bytes);
+                terminal
+                    .pending_clipboard_read
+                    .defer_host_replies(&mut effects, reply_start);
             }
         }
         if !host_effects.is_empty() {
-            host_effects.extend(effects);
+            host_effects.extend_in_pty_order(effects, &mut terminal.pending_clipboard_read);
             effects = host_effects;
         }
         (root_offset, effects)
