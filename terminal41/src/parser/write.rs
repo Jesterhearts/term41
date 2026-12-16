@@ -657,9 +657,9 @@ fn put_charset_char(
     text: SmolStr,
     insert_mode: bool,
     legacy_emoji_compatibility: bool,
-) {
+) -> bool {
     if let Some(width) = charset::graphic_width_override(&text) {
-        put_char_to_target(screen, viewport, target, text, insert_mode, Some(width));
+        put_char_to_target(screen, viewport, target, text, insert_mode, Some(width))
     } else {
         put_char_impl(
             screen,
@@ -668,7 +668,7 @@ fn put_charset_char(
             text,
             insert_mode,
             legacy_emoji_compatibility,
-        );
+        )
     }
 }
 
@@ -680,15 +680,15 @@ fn put_char_impl(
     s: SmolStr,
     insert_mode: bool,
     legacy_emoji_compatibility: bool,
-) {
+) -> bool {
     if let Some((text, width)) = extend_sized_predecessor(screen, viewport, target, &s, insert_mode)
     {
         set_target_last_char(screen, target, text, width);
-        return;
+        return true;
     }
     if legacy_emoji_compatibility && is_legacy_emoji_zero_width_control(&s) {
         screen.charset.single_shift = None;
-        return;
+        return false;
     }
 
     if !legacy_emoji_compatibility {
@@ -704,7 +704,7 @@ fn put_char_impl(
         if let Some(extension) = extension
             && extend_grapheme(screen, viewport, target, &s, insert_mode, extension)
         {
-            return;
+            return true;
         }
     }
 
@@ -714,14 +714,14 @@ fn put_char_impl(
     {
         trace!("Combining with previous cell to form {:?}", combined);
         set_target_last_char(screen, target, combined, width);
-        return;
+        return true;
     }
 
     trace!("Not combining with previous cell");
     screen.charset.single_shift = None;
 
     let width_override = legacy_emoji_scalar_width_override(&s);
-    put_char_to_target(screen, viewport, target, s, insert_mode, width_override);
+    put_char_to_target(screen, viewport, target, s, insert_mode, width_override)
 }
 
 #[inline(always)]
@@ -771,8 +771,8 @@ fn put_8bit_byte_impl(
         if let Some(text) =
             charset::translate_gl_del(&mut screen.charset, screen.nrc_mode, screen.upss)
         {
-            screen.grapheme_continuation = false;
-            put_char_to_target(screen, viewport, target, text, insert_mode, Some(1));
+            screen.grapheme_continuation =
+                put_char_to_target(screen, viewport, target, text, insert_mode, Some(1));
         }
         return;
     }
@@ -781,13 +781,13 @@ fn put_8bit_byte_impl(
     if charset::gr_byte_is_ignored(byte, charset, screen.upss) {
         return;
     }
-    screen.grapheme_continuation = false;
     let ch = charset::translate_gr_byte(byte, charset, screen.nrc_mode, screen.upss)
         .unwrap_or_else(|| {
             let ch = char::from(byte);
             SmolStr::new_inline(ch.encode_utf8(&mut [0u8; 4]))
         });
-    put_charset_char(screen, viewport, target, ch, insert_mode, false);
+    screen.grapheme_continuation =
+        put_charset_char(screen, viewport, target, ch, insert_mode, false);
 }
 
 #[inline(always)]
@@ -948,14 +948,14 @@ fn put_char_to_target(
     s: SmolStr,
     insert_mode: bool,
     width_override: Option<usize>,
-) {
+) -> bool {
     let natural_width = width_override.unwrap_or_else(|| font41::drcs_cell_text(&s).width());
     if natural_width == 0 {
         screen.charset.single_shift = None;
-        return;
+        return false;
     }
     let Some(width) = fit_char_to_target(screen, viewport, target, natural_width) else {
-        return;
+        return false;
     };
 
     let style = target_style(screen, target).unwrap();
@@ -976,6 +976,7 @@ fn put_char_to_target(
         if clipped_wide { natural_width } else { width },
     );
     advance_target_cursor(screen, target, width as u32);
+    true
 }
 
 #[inline(always)]
@@ -1226,12 +1227,21 @@ fn print_cols_at(
     cols: u32,
     col: u32,
 ) -> u32 {
-    let margin = screen.right_margin.saturating_add(1);
-    if col < margin || (col == margin && screen.last_char.is_some()) {
-        cols.min(margin)
+    if uses_right_print_margin(screen, col) {
+        cols.min(screen.right_margin.saturating_add(1))
     } else {
         cols
     }
+}
+
+fn uses_right_print_margin(
+    screen: &Screen,
+    col: u32,
+) -> bool {
+    // A print at the margin leaves the cursor one column past it.
+    // Cursor addressing can reach the same column, but clears the last print.
+    col <= screen.right_margin
+        || (col == screen.right_margin.saturating_add(1) && screen.last_char.is_some())
 }
 
 #[inline(always)]
@@ -1665,7 +1675,7 @@ fn soft_wrap_destination(
     viewport: &Viewport,
     col: u32,
 ) -> (u32, ScrollRegion) {
-    if col <= screen.right_margin.saturating_add(1) {
+    if uses_right_print_margin(screen, col) {
         (
             screen.left_margin,
             scroll::margin_scroll_region(screen, viewport),
@@ -1715,6 +1725,31 @@ mod tests {
         assert_eq!(term.cursor_col(), 1);
         assert!(term.visible_row(0).wrapped);
         assert_eq!(&term.row_text(1)[..1], "k");
+    }
+
+    #[test]
+    fn a_wide_write_right_of_the_margin_wraps_at_full_width() {
+        for row in [2, 3] {
+            let mut term = TestTerm::new(8, 3, 10, 16, 8);
+            term.process(b"0aaaaaa0\r\n1bbbbbb1\r\n2cccccc2\x1b[?69h\x1b[3;7s");
+            term.process(format!("\x1b[{row};8H\u{754c}").as_bytes());
+
+            assert_eq!(term.cursor(), (2, 2));
+            assert_eq!(&term.visible_row(2).cells()[..2], &["\u{754c}", ""]);
+            if row == 2 {
+                assert_eq!(term.row_text(0), "0aaaaaa0");
+                assert_eq!(term.row_text(1), "1bbbbbb1");
+                assert_eq!(
+                    &term.visible_row(2).cells()[2..],
+                    &["c", "c", "c", "c", "c", "2"]
+                );
+            } else {
+                assert_eq!(term.row_text(0), "1bbbbbb1");
+                assert_eq!(term.row_text(1), "2cccccc2");
+                assert_eq!(&term.visible_row(2).cells()[2..], &[" "; 6]);
+            }
+            assert!(term.visible_row(1).wrapped);
+        }
     }
 
     #[test]
@@ -1811,6 +1846,20 @@ mod tests {
             &["A\u{0301}", "A\u{0301}", "\u{2500}"]
         );
         assert_eq!(term.cursor_col(), 3);
+    }
+
+    #[test]
+    fn grapheme_mode_combines_after_raw_graphics() {
+        for input in [b"\x1b.A\x1bN\x7f".as_slice(), b"\x1b-A\x1b~\xff"] {
+            let mut term = setup_term();
+            term.process(b"\x1b[?2027h");
+            term.process(input);
+            term.process("\u{0301}".as_bytes());
+            term.process(b"\x1b[b");
+
+            assert_eq!(&term.visible_row(0).cells()[..2], &["\u{ff}\u{0301}"; 2]);
+            assert_eq!(term.cursor_col(), 2);
+        }
     }
 
     #[test]

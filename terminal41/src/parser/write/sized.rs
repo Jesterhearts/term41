@@ -219,6 +219,20 @@ impl SizedWriter<'_> {
         }) {
             return;
         }
+        // When the block moves up without scrolling, its top lands on a
+        // different row whose lower slices are still in place.
+        if extra > 0
+            && scroll_region.is_none()
+            && let Some(row) = fit.source_row(screen, viewport, target_row)
+        {
+            let cols = print_cols_at(screen, viewport.cols, fit.col as u32) as usize;
+            let next = skip_lower_slices_in_row(row, fit.col, width, cols);
+            if next + width > cols {
+                return;
+            }
+            fit.skipped_slice |= next != fit.col;
+            fit.col = next;
+        }
 
         fit.apply(screen, viewport, self.preserve_scrollback, wrap_end);
         if let Some(region) = scroll_region {
@@ -1292,6 +1306,31 @@ mod tests {
             }
             assert_eq!(term.cursor(), (2, col + 1));
         }
+    }
+
+    #[test]
+    fn sized_text_shifted_up_to_fit_skips_lower_slices_at_its_destination() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"\x1b[2;1H\x1b]66;s=2;A\x07");
+        term.process(b"\x1b[?69h\x1b[3;6s\x1b[4;1H\x1b]66;s=2;B\x07");
+
+        assert_eq!(term.cursor(), (2, 4));
+        assert_eq!(term.visible_row(1).cells()[0], "A");
+        assert_eq!(term.visible_row(2).sized_text_at(0).unwrap().row_offset, 1);
+        assert_eq!(term.visible_row(2).cells()[2], "B");
+        assert_eq!(term.visible_row(3).sized_text_at(2).unwrap().row_offset, 1);
+    }
+
+    #[test]
+    fn sized_text_shifted_up_to_fit_is_rejected_if_its_destination_is_blocked() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"\x1b[2;1H\x1b]66;s=2:w=3;A\x07");
+        term.process(b"\x1b[?69h\x1b[3;6s\x1b[4;1H\x1b]66;s=2;B\x07");
+
+        assert_eq!(term.cursor(), (3, 0));
+        assert_eq!(term.visible_row(1).cells()[0], "A");
+        assert_eq!(term.visible_row(2).sized_text_at(0).unwrap().row_offset, 1);
+        assert!(term.visible_row(3).sized_text().is_empty());
     }
 
     #[test]
