@@ -166,11 +166,15 @@ impl ConfigGeneration {
         else {
             return PublicationLoad::Superseded;
         };
-        let contents_changed = !self.same_content_stamp(&snapshot);
         // On creation, a write through another name may change the size and
         // timestamps without causing a new event at the config path.
-        let metadata_changed =
-            self.mode != snapshot.mode || (!contents_changed && *self != snapshot);
+        let contents_changed = !self.same_content_stamp(&snapshot);
+        // A publisher may remove the staging name after linking the config.
+        // Its link count and ctime change even if the contents are untouched.
+        let staging_link_removed =
+            !matches!(source, PublicationSource::Save) && snapshot.links < self.links;
+        let metadata_changed = self.mode != snapshot.mode
+            || (!contents_changed && *self != snapshot && !staging_link_removed);
         let read_error = |source| ConfigLoadError::Read {
             path: path.to_owned(),
             source,
@@ -762,6 +766,8 @@ mod tests {
         )
         .unwrap();
         let current = Mutex::new(Some(Config::default()));
+        let mut confirmed_history_limit =
+            crate::CommandEditorConfig::default().max_persistent_history_per_dir;
         let generation = ConfigGeneration::read(&path).unwrap();
         let deny_lease = |_: &std::fs::File| Err(io::Error::from_raw_os_error(libc::EACCES));
         let PublicationLoad::Ready((Ok(text), status)) =
@@ -771,7 +777,13 @@ mod tests {
         };
         assert_eq!(status.confidence(), ConfigReload::Unconfirmed);
         let replacement = parse_loaded_config(&path, &text).unwrap();
-        let deferred = install_config(&current, replacement, status.confidence()).deferred;
+        let deferred = install_config(
+            &current,
+            &mut confirmed_history_limit,
+            replacement,
+            status.confidence(),
+        )
+        .deferred;
         assert_eq!(
             deferred,
             [
@@ -811,9 +823,14 @@ mod tests {
         assert_eq!(status.confidence(), ConfigReload::Confirmed);
         let replacement = parse_loaded_config(&path, &text).unwrap();
         assert!(
-            install_config(&current, replacement, status.confidence())
-                .deferred
-                .is_empty()
+            install_config(
+                &current,
+                &mut confirmed_history_limit,
+                replacement,
+                status.confidence(),
+            )
+            .deferred
+            .is_empty()
         );
         assert_eq!(current.lock().as_ref().unwrap().scrollback_lines, 1000);
     }
@@ -857,6 +874,54 @@ mod tests {
             });
             assert!(matches!(result, PublicationLoad::Retry));
         });
+    }
+
+    #[test]
+    fn hard_link_publication_can_confirm_after_the_staging_name_is_removed() {
+        use std::io::ErrorKind;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        for mode_changed in [false, true] {
+            with_config_path("unlinked-staging-config", |path| {
+                let staging = path.with_file_name("staging.toml");
+                std::fs::write(&staging, "font_size = 25").unwrap();
+                std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600)).unwrap();
+                std::fs::hard_link(&staging, path).unwrap();
+                let generation = ConfigGeneration::read(path).unwrap();
+                let mut publication = ConfigPublication::default();
+                let flush_at = Instant::now();
+                publication.created(Some(generation), flush_at);
+                std::fs::remove_file(staging).unwrap();
+                if mode_changed {
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
+                }
+
+                assert!(
+                    publication
+                        .flush_with_loader(path, flush_at, |generation, path, source| {
+                            generation.load_with_lease(path, source, |_| {
+                                Err(ErrorKind::WouldBlock.into())
+                            })
+                        })
+                        .is_none()
+                );
+                let (replacement, status) = publication
+                    .flush_with_loader(
+                        path,
+                        publication.deadline().unwrap(),
+                        |generation, path, source| {
+                            generation.load_with_lease(path, source, |_| Ok(()))
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(replacement.unwrap().config.font_size, 25.0);
+                if mode_changed {
+                    assert!(matches!(status, ReloadStatus::MetadataChanged));
+                } else {
+                    assert_eq!(status.confidence(), ConfigReload::Confirmed);
+                }
+            });
+        }
     }
 
     #[test]

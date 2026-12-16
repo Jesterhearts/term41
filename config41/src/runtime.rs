@@ -123,11 +123,13 @@ struct InstalledConfig {
 
 fn install_config(
     current: &Mutex<Option<Config>>,
+    confirmed_history_limit: &mut usize,
     replacement: ParsedConfig,
     reload: ConfigReload,
 ) -> InstalledConfig {
     let mut current = current.lock();
     let has_configured_history_limit = replacement.configured_persistent_history_limit.is_some();
+    let valid_history_limit = replacement.valid_persistent_history_limit();
     let mut replacement = replacement.resolve(current.as_ref());
     let mut deferred = Vec::new();
     let mut change = ConfigChange::default();
@@ -159,26 +161,28 @@ fn install_config(
         defer!(!=; font_supersampling);
         defer!(!=; gutter);
         defer!(!=; status_line);
-    } else if let Some(previous) = current.as_ref() {
+    } else if reload == ConfigReload::Debounced
+        && let Some(previous) = current.as_ref()
+    {
         let previous_limit = previous.command_editor.max_persistent_history_per_dir;
-        let limit = replacement.command_editor.max_persistent_history_per_dir;
-        if limit < previous_limit {
-            match reload {
-                ConfigReload::Confirmed => {
-                    // Restoring the default after tentative startup does not
-                    // authorize pruning every directory's existing history.
-                    if previous_limit != KEEP_ALL_PERSISTENT_HISTORY || has_configured_history_limit
-                    {
-                        change.persistent_history_trim = Some(limit);
-                    }
-                }
-                ConfigReload::Debounced => {
-                    replacement.command_editor.max_persistent_history_per_dir = previous_limit;
-                    deferred.push("command_editor.max_persistent_history_per_dir");
-                }
-                ConfigReload::Unconfirmed => {}
-            }
+        if replacement.command_editor.max_persistent_history_per_dir < previous_limit {
+            replacement.command_editor.max_persistent_history_per_dir = previous_limit;
+            deferred.push("command_editor.max_persistent_history_per_dir");
         }
+    }
+    if reload == ConfigReload::Confirmed
+        && let Some(limit) = valid_history_limit
+    {
+        // Tentative increases can change the live limit. Only a confirmed
+        // reduction authorizes pruning every directory's existing history.
+        // Restoring the default after tentative startup does not authorize it.
+        if limit < *confirmed_history_limit
+            && (*confirmed_history_limit != KEEP_ALL_PERSISTENT_HISTORY
+                || has_configured_history_limit)
+        {
+            change.persistent_history_trim = Some(limit);
+        }
+        *confirmed_history_limit = limit;
     }
     replacement.reload = reload;
     *current = Some(replacement);
@@ -745,6 +749,7 @@ fn restore_config_dir_watch(
 
 fn publish_config(
     current: &Mutex<Option<Config>>,
+    confirmed_history_limit: &mut usize,
     _config_path: &Path,
     catalogs: &mut CompletionCatalogs,
     replacement: Result<ParsedConfig, ConfigLoadError>,
@@ -766,7 +771,12 @@ fn publish_config(
     };
 
     catalogs.update_editor(&mut replacement.config.command_editor);
-    let installed = install_config(current, replacement, status.confidence());
+    let installed = install_config(
+        current,
+        confirmed_history_limit,
+        replacement,
+        status.confidence(),
+    );
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     if let Some(warning) = status.deferred_settings_warning(_config_path, &installed.deferred) {
         warn!("{warning}");
@@ -830,8 +840,10 @@ fn watch_config_events(
         .parent()
         .expect("configuration file has a parent");
     let mut loads = CatalogLoads::new();
+    let mut confirmed_history_limit = KEEP_ALL_PERSISTENT_HISTORY;
     if let Some(config) = current.lock().as_ref() {
         loads.request(&config.command_editor.completion_files, |_| false);
+        confirmed_history_limit = config.command_editor.max_persistent_history_per_dir;
     }
     refresh_watches(&mut paths, &mut watcher, config_path, current);
     let mut publication = ConfigPublication::new(startup_retry);
@@ -904,7 +916,14 @@ fn watch_config_events(
                     publication
                         .flush(config_path, queued_at)
                         .and_then(|(replacement, status)| {
-                            publish_config(current, config_path, &mut catalogs, replacement, status)
+                            publish_config(
+                                current,
+                                &mut confirmed_history_limit,
+                                config_path,
+                                &mut catalogs,
+                                replacement,
+                                status,
+                            )
                         });
                 let config_changed = change.is_some();
                 let scripts_changed = script_events.flush(queued_at);
@@ -1212,7 +1231,14 @@ mod tests {
         let replacement =
             || parse_loaded_config(Path::new("config.toml"), "scrollback_lines = 5").unwrap();
         let data = EventKind::Modify(ModifyKind::Data(DataChange::Content));
-        install_config(&current, replacement(), save_confidence(data));
+        let mut confirmed_history_limit =
+            crate::CommandEditorConfig::default().max_persistent_history_per_dir;
+        install_config(
+            &current,
+            &mut confirmed_history_limit,
+            replacement(),
+            save_confidence(data),
+        );
         {
             let current = current.lock();
             let config = current.as_ref().unwrap();
@@ -1226,7 +1252,12 @@ mod tests {
         }
 
         let rename = EventKind::Modify(ModifyKind::Name(RenameMode::To));
-        install_config(&current, replacement(), save_confidence(rename));
+        install_config(
+            &current,
+            &mut confirmed_history_limit,
+            replacement(),
+            save_confidence(rename),
+        );
         let current = current.lock();
         let config = current.as_ref().unwrap();
         assert_eq!(config.reload, save_confidence(rename));
@@ -1339,7 +1370,13 @@ mod tests {
         let (replacement, status) = publication
             .flush(&path, publication.deadline().unwrap())
             .unwrap();
-        let installed = install_config(&current, replacement.unwrap(), status.confidence());
+        let mut confirmed_history_limit = KEEP_ALL_PERSISTENT_HISTORY;
+        let installed = install_config(
+            &current,
+            &mut confirmed_history_limit,
+            replacement.unwrap(),
+            status.confidence(),
+        );
         assert_eq!(installed.change.persistent_history_trim, Some(1000));
         assert_eq!(
             current
@@ -1381,7 +1418,13 @@ mod tests {
             std::thread::sleep(WATCH_DEBOUNCE);
         };
         assert_eq!(status.confidence(), ConfigReload::Confirmed);
-        let installed = install_config(&current, replacement.unwrap(), status.confidence());
+        let mut confirmed_history_limit = KEEP_ALL_PERSISTENT_HISTORY;
+        let installed = install_config(
+            &current,
+            &mut confirmed_history_limit,
+            replacement.unwrap(),
+            status.confidence(),
+        );
         assert_eq!(installed.change.persistent_history_trim, None);
         let config = current.lock();
         let config = config.as_ref().unwrap();
@@ -1462,11 +1505,18 @@ mod tests {
     #[test]
     fn log_level_reload_reports_edits_and_removal_only() {
         let current = Mutex::new(Some(Config::default()));
-        let reload = |text| {
+        let mut confirmed_history_limit =
+            crate::CommandEditorConfig::default().max_persistent_history_per_dir;
+        let mut reload = |text| {
             let parsed = parse_loaded_config(Path::new("config.toml"), text).unwrap();
-            install_config(&current, parsed, ConfigReload::Confirmed)
-                .change
-                .log_level
+            install_config(
+                &current,
+                &mut confirmed_history_limit,
+                parsed,
+                ConfigReload::Confirmed,
+            )
+            .change
+            .log_level
         };
         assert_eq!(reload("log_level = 'debug'"), Some(log::LevelFilter::Debug));
         assert_eq!(reload("log_level = 'debug'\ngutter = false"), None);
@@ -1479,10 +1529,11 @@ mod tests {
             .command_editor
             .max_persistent_history_per_dir;
         let current = Mutex::new(Some(Config::default()));
-        let reload = |value, confidence| {
+        let mut confirmed_history_limit = previous_limit;
+        let mut reload = |value, confidence| {
             let text = format!("[command_editor]\nmax_persistent_history_per_dir = {value}");
             let parsed = parse_loaded_config(Path::new("config.toml"), &text).unwrap();
-            install_config(&current, parsed, confidence)
+            install_config(&current, &mut confirmed_history_limit, parsed, confidence)
         };
         let limit = || {
             current
@@ -1508,7 +1559,7 @@ mod tests {
             );
             assert_eq!(limit(), previous_limit);
         }
-        let trim = |value| {
+        let mut trim = |value| {
             reload(value, ConfigReload::Confirmed)
                 .change
                 .persistent_history_trim
@@ -1522,6 +1573,54 @@ mod tests {
         assert_eq!(trim("5"), None);
         assert_eq!(trim("10"), None);
         assert_eq!(limit(), 10);
+    }
+
+    #[test]
+    fn tentative_history_increases_do_not_raise_the_baseline_for_pruning() {
+        for tentative in [ConfigReload::Unconfirmed, ConfigReload::Debounced] {
+            let initial = Config::default();
+            let default_limit = initial.command_editor.max_persistent_history_per_dir;
+            let mut confirmed_history_limit = default_limit;
+            let current = Mutex::new(Some(initial));
+            let mut expect_reload = |setting: &str, confidence, live_limit, trim| {
+                let parsed = parse_loaded_config(Path::new("config.toml"), setting).unwrap();
+                let installed =
+                    install_config(&current, &mut confirmed_history_limit, parsed, confidence);
+                assert_eq!(installed.change.persistent_history_trim, trim);
+                assert_eq!(
+                    current
+                        .lock()
+                        .as_ref()
+                        .unwrap()
+                        .command_editor
+                        .max_persistent_history_per_dir,
+                    live_limit
+                );
+            };
+            let raised = "[command_editor]\nmax_persistent_history_per_dir = 1000";
+            expect_reload(raised, tentative, 1000, None);
+            expect_reload(
+                "[command_editor]\nmax_persistent_history_per_dir = -1",
+                ConfigReload::Confirmed,
+                1000,
+                None,
+            );
+            expect_reload(
+                &format!("[command_editor]\nmax_persistent_history_per_dir = {default_limit}"),
+                ConfigReload::Confirmed,
+                default_limit,
+                None,
+            );
+            expect_reload(raised, tentative, 1000, None);
+            expect_reload("", ConfigReload::Confirmed, default_limit, None);
+            expect_reload(raised, ConfigReload::Confirmed, 1000, None);
+            expect_reload(
+                "",
+                ConfigReload::Confirmed,
+                default_limit,
+                Some(default_limit),
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]
@@ -1551,7 +1650,13 @@ mod tests {
                     "opacity = 0.7\n[command_editor]\nmax_persistent_history_per_dir = {value}"
                 );
                 let parsed = parse_loaded_config(path, &text).unwrap();
-                let installed = install_config(&current, parsed, status.confidence());
+                let mut confirmed_history_limit = previous_limit;
+                let installed = install_config(
+                    &current,
+                    &mut confirmed_history_limit,
+                    parsed,
+                    status.confidence(),
+                );
                 assert_eq!(installed.change.persistent_history_trim, None);
                 let warning = status.deferred_settings_warning(path, &installed.deferred);
                 let config = current.lock().clone().unwrap();
@@ -1587,9 +1692,15 @@ mod tests {
         }
 
         let current = Mutex::new(Some(previous));
+        let mut confirmed_history_limit = previous_limit;
         for value in ["", "[command_editor]\nenabled = true"] {
             let parsed = parse_loaded_config(path, value).unwrap();
-            let installed = install_config(&current, parsed, ConfigReload::Debounced);
+            let installed = install_config(
+                &current,
+                &mut confirmed_history_limit,
+                parsed,
+                ConfigReload::Debounced,
+            );
             assert!(installed.deferred.is_empty());
             assert_eq!(installed.change.persistent_history_trim, None);
         }
@@ -1614,7 +1725,12 @@ mod tests {
         let parsed =
             parse_loaded_config(path, "[command_editor]\nmax_persistent_history_per_dir = 5")
                 .unwrap();
-        let installed = install_config(&current, parsed, status.confidence());
+        let installed = install_config(
+            &current,
+            &mut confirmed_history_limit,
+            parsed,
+            status.confidence(),
+        );
         assert_eq!(installed.change.persistent_history_trim, Some(5));
         assert!(installed.deferred.is_empty());
     }
@@ -1626,10 +1742,12 @@ mod tests {
         use notify::event::ModifyKind;
         use notify::event::RenameMode;
 
-        let current = Mutex::new(Some(Config::default()));
-        let install = |contents, confidence| {
+        let initial = Config::default();
+        let mut confirmed_history_limit = initial.command_editor.max_persistent_history_per_dir;
+        let current = Mutex::new(Some(initial));
+        let mut install = |contents, confidence| {
             let parsed = parse_loaded_config(path, contents).unwrap();
-            install_config(&current, parsed, confidence)
+            install_config(&current, &mut confirmed_history_limit, parsed, confidence)
         };
         for mode in [RenameMode::Any, RenameMode::To, RenameMode::Both] {
             let kind = EventKind::Modify(ModifyKind::Name(mode));
@@ -1687,12 +1805,18 @@ mod tests {
         )
         .unwrap();
         let current = Mutex::new(Some(original.resolve(None)));
-        let reload = |contents| {
+        let mut confirmed_history_limit = 4000;
+        let mut reload = |contents| {
             let parsed = parse_loaded_config(path, contents).unwrap();
             assert!(
-                install_config(&current, parsed, ConfigReload::Confirmed)
-                    .deferred
-                    .is_empty()
+                install_config(
+                    &current,
+                    &mut confirmed_history_limit,
+                    parsed,
+                    ConfigReload::Confirmed,
+                )
+                .deferred
+                .is_empty()
             );
             current.lock().as_ref().unwrap().clone()
         };
@@ -3228,9 +3352,12 @@ mod tests {
             r#"keybindings = [{ keys = "Ctrl+Shift+W", action = "typo" }]"#,
         )
         .unwrap();
+        let mut confirmed_history_limit =
+            crate::CommandEditorConfig::default().max_persistent_history_per_dir;
         assert_eq!(
             publish_config(
                 &current,
+                &mut confirmed_history_limit,
                 &path,
                 &mut CompletionCatalogs::default(),
                 load_from(&path),
@@ -3665,9 +3792,11 @@ mod tests {
             command_editor: previous_editor.clone(),
             ..Config::default()
         }));
+        let mut confirmed_history_limit = previous_editor.max_persistent_history_per_dir;
         let mut publish = |replacement| {
             publish_config(
                 &current,
+                &mut confirmed_history_limit,
                 &path,
                 &mut catalogs,
                 replacement,
