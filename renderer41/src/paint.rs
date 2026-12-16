@@ -13,6 +13,7 @@ use terminal41::TermSnapshot;
 use crate::layout::ClipRect;
 use crate::layout::FrameLayout;
 use crate::layout::snapshot_row_y;
+use crate::layout::status_border_thickness;
 use crate::text::blend;
 use crate::text::resolve_cell_colors;
 
@@ -90,6 +91,48 @@ pub fn status_line_label_row(
     palette: &ColorPalette,
 ) -> RowSnapshot {
     status_row(crate::text::chrome_cells(text, usize::MAX), 0, 0, palette)
+}
+
+pub fn status_line_chrome_color(snap: &TermSnapshot) -> Srgb<u8> {
+    if snap.screen_reverse {
+        snap.palette.status_line_bg()
+    } else {
+        snap.palette.status_line_fg()
+    }
+}
+
+pub fn status_line_marker_glyph(fonts: &mut font41::FontSystem) -> Option<font41::ShapedGlyph> {
+    shape_chrome_label(fonts, "\u{27eb}", CellAttrs::empty())
+        .into_iter()
+        .next()
+}
+
+/// Fit the marker's ink inside the gutter, clear of the status line border.
+pub fn status_line_marker_rect(
+    layout: &FrameLayout,
+    row_top: f32,
+    ink_width: u32,
+    ink_height: u32,
+) -> Option<ClipRect> {
+    let inset = status_border_thickness(layout.cell_h) + 1.0;
+    let available_width = layout.gutter_px - inset - 1.0;
+    let available_height = layout.cell_h - 2.0 * inset;
+    if available_width <= 0.0 || available_height <= 0.0 || ink_width == 0 || ink_height == 0 {
+        return None;
+    }
+    let scale = (available_width / ink_width as f32)
+        .min(available_height / ink_height as f32)
+        .min(1.0);
+    let width = ink_width as f32 * scale;
+    let height = ink_height as f32 * scale;
+    let left = inset + (available_width - width) * 0.5;
+    let top = row_top + (layout.cell_h - height) * 0.5;
+    Some(ClipRect {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    })
 }
 
 pub fn local_status_line_row(

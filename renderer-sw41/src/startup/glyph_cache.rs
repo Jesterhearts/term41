@@ -92,11 +92,11 @@ fn glyph_cache_cost(glyph: &CachedGlyph) -> usize {
 mod tests {
     use font41::attrs::CellAttrs;
     use palette::Srgb;
+    use renderer41::layout::FrameLayout;
     use renderer41::text::collect_row_glyphs;
     use terminal41::LineAttr;
 
-    use super::super::label_row;
-    use super::super::paint_shaped_label;
+    use super::super::paint_status_line_chrome;
     use super::super::tab_bar::paint_tab_label;
     use super::super::tests::test_snapshot;
     use super::*;
@@ -233,36 +233,21 @@ mod tests {
     }
 
     #[test]
-    fn painting_the_same_label_reuses_cached_rasters() {
-        let snap = test_snapshot(4, 1, &[0]);
-        let row = label_row("AAAA", snap.palette.fg, snap.palette.bg);
+    fn painting_the_status_line_reuses_the_marker_raster() {
+        let mut snap = test_snapshot(4, 1, &[0, 1]);
+        snap.total_rows = 2;
+        snap.status_line_row = Some(1);
         let mut fonts = FontSystem::new(None, 18.0, 1);
         let mut cache = GlyphCache::new();
-        let mut pixels = [0; 64 * 24];
-        paint_shaped_label(
-            &mut fonts,
-            &mut cache,
-            &snap,
-            &mut pixels,
-            64,
-            24,
-            &row,
-            0.0,
-            0.0,
-        );
+        let layout = FrameLayout::for_snapshot(&fonts, 12, false, 48, &snap);
+        let mut pixels = [0; 64 * 48];
+        let mut paint = |cache: &mut GlyphCache| {
+            paint_status_line_chrome(&mut fonts, cache, &snap, &mut pixels, 64, 48, &layout);
+        };
+        paint(&mut cache);
         assert_eq!(cache.rasters.len(), 1);
         let first = cache.rasters.peek_lru().unwrap().1.clone();
-        paint_shaped_label(
-            &mut fonts,
-            &mut cache,
-            &snap,
-            &mut pixels,
-            64,
-            24,
-            &row,
-            0.0,
-            0.0,
-        );
+        paint(&mut cache);
         assert_eq!(cache.rasters.len(), 1);
         assert!(Arc::ptr_eq(&first, cache.rasters.peek_lru().unwrap().1));
     }

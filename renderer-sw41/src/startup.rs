@@ -26,7 +26,7 @@ use image41::background::BackgroundPlayback;
 use images::paint_scaled_wallpaper;
 use images::paint_visible_images;
 use palette::Srgb;
-use raster::blit_glyph;
+use raster::blit_glyph_region;
 use raster::fill_rect;
 use raster::fill_rect_rgba;
 use raster::pack_rgb;
@@ -66,23 +66,20 @@ use renderer41::layout::terminal_block_y_offset_rows;
 use renderer41::layout::window_grid_dimensions;
 use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::command_completion;
-#[cfg(test)]
-use renderer41::paint::direct_color_row;
 use renderer41::paint::gutter_marker_rect;
 use renderer41::paint::gutter_marker_rgb;
 use renderer41::paint::row_blink_attrs;
-use renderer41::paint::status_line_label_row;
+use renderer41::paint::status_line_chrome_color;
+use renderer41::paint::status_line_marker_glyph;
+use renderer41::paint::status_line_marker_rect;
 use renderer41::paint::tab_spark_animates;
 use renderer41::row_cache::SnapshotRows;
-use renderer41::text::collect_row_glyphs;
-use renderer41::text::drcs_geometry_class;
 use rows::RowPaint;
 use smol_str::SmolStr;
 use softbuffer::Context;
 use softbuffer::Surface;
 use tab_bar::paint_tab_bar;
 use tab_bar::paint_tab_tooltip;
-use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
 use winit::window::Window;
@@ -1063,75 +1060,6 @@ fn paint_context_menu_label(
     );
 }
 
-#[cfg(test)]
-fn label_row(
-    text: &str,
-    fg: Srgb<u8>,
-    bg: Srgb<u8>,
-) -> RowSnapshot {
-    let cells = renderer41::text::chrome_cells(text, usize::MAX);
-    direct_color_row(cells, fg, bg)
-}
-
-fn paint_shaped_label(
-    font_system: &mut FontSystem,
-    glyph_cache: &mut GlyphCache,
-    snap: &TermSnapshot,
-    buffer: &mut [u32],
-    width: usize,
-    height: usize,
-    row: &RowSnapshot,
-    x: f32,
-    y: f32,
-) {
-    let glyphs = collect_row_glyphs(
-        font_system,
-        snap,
-        row,
-        u32::MAX,
-        row.cells.len() as u32,
-        None,
-        false,
-        false,
-    );
-
-    let baseline = font_system.baseline_offset();
-    let drcs = drcs_geometry_class(snap).map(|geometry| font41::DrcsContext {
-        geometry,
-        glyphs: &snap.drcs_glyphs,
-    });
-    for glyph in glyphs {
-        let color = row.fg[usize::from(glyph.col)];
-        let raster = glyph_cache.get_or_rasterize(
-            font_system,
-            GlyphRasterRequest {
-                synthetic_bold: false,
-                foreground: [color.red, color.green, color.blue],
-                raster_scale: [1.0; 2],
-                ..glyph.raster_request(drcs)
-            },
-        );
-        if raster.width == 0 || raster.height == 0 {
-            continue;
-        }
-
-        let gx = x
-            + glyph.col as f32 * font_system.cell_width as f32
-            + raster.bearing_x as f32
-            + glyph.x_offset;
-        let gy = y + baseline - raster.bearing_y as f32 - glyph.y_offset;
-        blit_glyph(
-            buffer,
-            width,
-            height,
-            gx.round() as i32,
-            gy.round() as i32,
-            &raster,
-            color,
-        );
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn paint_command_editor(
     font_system: &mut FontSystem,
@@ -1175,11 +1103,11 @@ fn paint_status_line_chrome(
     };
     let top = snapshot_row_y(row, snap, layout);
     let (y, cell_h) = pixel_span(top, top + layout.cell_h);
-    let color = pack_rgb(snap.palette.status_line_fg());
-    let gutter_w = layout.gutter_px.round() as i32;
+    let color = status_line_chrome_color(snap);
+    let border_color = pack_rgb(color);
     let total_w = width as i32;
     let border = renderer41::layout::status_border_thickness(layout.cell_h) as i32;
-    fill_rect(buffer, width, height, 0, y, total_w, border, color);
+    fill_rect(buffer, width, height, 0, y, total_w, border, border_color);
     fill_rect(
         buffer,
         width,
@@ -1188,9 +1116,9 @@ fn paint_status_line_chrome(
         y + cell_h - border,
         total_w,
         border,
-        color,
+        border_color,
     );
-    fill_rect(buffer, width, height, 0, y, border, cell_h, color);
+    fill_rect(buffer, width, height, 0, y, border, cell_h, border_color);
     fill_rect(
         buffer,
         width,
@@ -1199,24 +1127,31 @@ fn paint_status_line_chrome(
         y,
         border,
         cell_h,
-        color,
+        border_color,
     );
 
-    if gutter_w <= 0 {
+    if layout.gutter_px <= 0.0 {
         return;
     }
-    let row = status_line_label_row("⟫", &snap.palette);
-    let x = ((gutter_w - font_system.cell_width as i32) / 2).max(0) as f32;
-    paint_shaped_label(
+    let Some(glyph) = status_line_marker_glyph(font_system) else {
+        return;
+    };
+    let raster = glyph_cache.get_or_rasterize(
         font_system,
-        glyph_cache,
-        snap,
+        GlyphRasterRequest::unscaled(&glyph, [color.red, color.green, color.blue]),
+    );
+    let Some(rect) = status_line_marker_rect(layout, top, raster.width, raster.height) else {
+        return;
+    };
+    blit_glyph_region(
         buffer,
         width,
         height,
-        &row,
-        x,
-        y as f32,
+        (rect.left..rect.right, 0.0..raster.width as f32),
+        (rect.top..rect.bottom, 0.0..raster.height as f32),
+        &raster,
+        color,
+        (0.0, 0.0),
     );
 }
 
@@ -1266,6 +1201,8 @@ fn paint_card_spans(
 
 #[cfg(test)]
 mod tests {
+    use terminal41::RowSnapshot;
+
     use super::*;
 
     #[test]
@@ -2340,6 +2277,63 @@ mod tests {
             pixels[49 * width + 7 * 8..49 * width + 9 * 8]
                 .contains(&pack_rgb(Srgb::new(180, 180, 220)))
         );
+    }
+
+    #[test]
+    fn large_status_line_marker_stays_in_its_gutter_and_reverses_with_the_border() {
+        let mut fonts = FontSystem::new(None, 48.0, 1);
+        let gutter = compute_gutter_width(fonts.cell_width) as usize;
+        assert_eq!(gutter, 12);
+        let glyph = status_line_marker_glyph(&mut fonts).unwrap();
+        let raster = GlyphRasterRequest::unscaled(&glyph, [255; 3]).rasterize(&fonts);
+        assert!(raster.width as usize > gutter);
+
+        let width = gutter + 4 * fonts.cell_width as usize;
+        let cell_h = fonts.cell_height as usize;
+        let height = 2 * cell_h;
+        let mut snap = test_snapshot(4, 1, &[0]);
+        snap.total_rows = 2;
+        snap.status_line_row = Some(1);
+        snap.cursor = None;
+        let fg = Srgb::new(240, 240, 240);
+        let bg = Srgb::new(32, 32, 32);
+        snap.palette.status_line_fg_override = Some(fg);
+        snap.palette.status_line_bg_override = Some(bg);
+        snap.rows
+            .push(renderer41::paint::local_status_line_row("", 4, 1, 2, &snap.palette).into());
+
+        for (reverse, border, backing) in [(false, fg, bg), (true, bg, fg)] {
+            snap.screen_reverse = reverse;
+            let mut pixels = vec![0; width * height];
+            paint_frame(
+                &mut pixels,
+                winit::dpi::PhysicalSize::new(width as u32, height as u32),
+                &mut fonts,
+                &mut GlyphCache::new(),
+                build_startup_frame(snap.clone(), Vec::new(), 0, Duration::ZERO),
+                TerminalFrameMode::Live,
+                Instant::now(),
+                true,
+                None,
+                None,
+                &Overlays::default().resolve(),
+                StartupChrome::default(),
+            );
+
+            let border_px = renderer41::layout::status_border_thickness(cell_h as f32) as usize;
+            assert_eq!(pixels[cell_h * width + gutter], pack_rgb(border));
+            let inside = &pixels[(cell_h + border_px) * width..(height - border_px) * width];
+            assert!(inside.chunks_exact(width).any(|row| {
+                row[border_px..gutter]
+                    .iter()
+                    .any(|&pixel| pixel != pack_rgb(backing))
+            }));
+            assert!(inside.chunks_exact(width).all(|row| {
+                row[gutter..width - border_px]
+                    .iter()
+                    .all(|&pixel| pixel == pack_rgb(backing))
+            }));
+        }
     }
 
     #[test]
