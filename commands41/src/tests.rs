@@ -111,10 +111,19 @@ fn a_configured_executable_completes_to_its_quoted_path() {
     let mut settings = command_settings(&["outside"]);
     settings.command_paths =
         std::sync::Arc::new([("outside".into(), "/opt/tools and utilities/outside".into())].into());
-    let mut editor = CommandEditor::new();
-    apply_input(&mut editor, EditorInput::Insert("out".into()), &settings);
-    apply_input(&mut editor, EditorInput::Complete, &settings);
-    assert_eq!(editor.buffer, "\\/opt\\/tools\\ and\\ utilities\\/outside");
+    for input in [EditorInput::Complete, EditorInput::MoveRight] {
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert("out".into()), &settings);
+        assert_eq!(
+            editor.displayed_view(&settings).candidates,
+            ["\\/opt\\/tools\\ and\\ utilities\\/outside"]
+        );
+        assert_eq!(
+            apply_input(&mut editor, input, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.buffer, "\\/opt\\/tools\\ and\\ utilities\\/outside");
+    }
 }
 
 #[test]

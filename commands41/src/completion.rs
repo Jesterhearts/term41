@@ -28,6 +28,17 @@ pub(crate) enum CompletionOffer {
 }
 
 impl CompletionOffer {
+    fn replacement(&self) -> Option<(usize, &CompletionCandidate)> {
+        let Self::Ranked(matches) = self else {
+            return None;
+        };
+        let candidate = matches.candidates.first()?;
+        (!candidate.is_fuzzy()
+            && (candidate.literal_executable
+                || candidate.closing_quote == ClosingQuoteEdit::Replace))
+            .then_some((matches.replacement_start, candidate))
+    }
+
     fn suffix(&self) -> Option<&str> {
         match self {
             Self::Ranked(matches) => matches
@@ -162,12 +173,8 @@ pub(crate) fn complete_current_prefix(
         }
         offer => offer,
     };
-    if let CompletionOffer::Ranked(matches) = &offer
-        && let Some(candidate) = matches.candidates.first()
-        && (candidate.literal_executable || candidate.closing_quote == ClosingQuoteEdit::Replace)
-        && !candidate.is_fuzzy()
-    {
-        replace_completion(editor, matches.replacement_start, candidate);
+    if let Some((start, candidate)) = offer.replacement() {
+        replace_completion(editor, start, candidate);
         return EditOutcome::Updated;
     }
     let Some(suffix) = offer.suffix() else {
@@ -937,16 +944,14 @@ pub(crate) fn accept_displayed_completion(
     editor: &mut CommandEditor,
     settings: &EditorSettings,
 ) -> bool {
-    let offer = take_completion_offer(editor, settings);
-    if let Some(CompletionOffer::Ranked(matches)) = &offer
-        && let Some(candidate) = matches.candidates.first()
-        && candidate.closing_quote == ClosingQuoteEdit::Replace
-        && !candidate.is_fuzzy()
-    {
-        replace_completion(editor, matches.replacement_start, candidate);
+    let Some(offer) = take_completion_offer(editor, settings) else {
+        return false;
+    };
+    if let Some((start, candidate)) = offer.replacement() {
+        replace_completion(editor, start, candidate);
         return true;
     }
-    let Some(suffix) = offer.as_ref().and_then(CompletionOffer::suffix) else {
+    let Some(suffix) = offer.suffix() else {
         return false;
     };
     insert_completion_suffix(editor, suffix);

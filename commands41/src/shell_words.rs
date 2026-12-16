@@ -410,6 +410,10 @@ pub(crate) fn is_shell_assignment(raw_word: &str) -> bool {
     let Some((name, _)) = raw_word.split_once('=') else {
         return false;
     };
+    is_shell_assignment_name(name)
+}
+
+pub(crate) fn is_shell_assignment_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()

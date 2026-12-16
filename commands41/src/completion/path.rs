@@ -14,6 +14,7 @@ use crate::shell_words::double_quoted_char_needs_escape;
 use crate::shell_words::double_quoted_escape_consumes;
 use crate::shell_words::fish_single_quoted_escape;
 use crate::shell_words::is_path_separator;
+use crate::shell_words::is_shell_assignment_name;
 use crate::shell_words::powershell_single_quote;
 use crate::shell_words::shell_segment_words_before;
 
@@ -297,7 +298,17 @@ fn current_path_completion_word(
     }
 
     let escape = (syntax != PathCompletionSyntax::Nushell).then_some(escape_character);
-    if has_unescaped_char(raw, escape, |ch| matches!(ch, '\'' | '"')) {
+    if has_unescaped_char(raw, escape, |_, ch| {
+        matches!(ch, '\'' | '"') || (escape == Some('`') && ch == ',')
+    }) {
+        // PowerShell treats a bare comma as a list separator. A suffix cannot
+        // escape a separator already in the word.
+        return None;
+    }
+    if syntax == PathCompletionSyntax::ShellEscapes
+        && escape == Some('\\')
+        && bash_assignment_has_active_tilde(raw)
+    {
         return None;
     }
     let (decoded, raw_dir_end) = decode_path_spelling(raw, None, escape_character, syntax)?;
@@ -315,17 +326,31 @@ fn current_path_completion_word(
 fn has_unescaped_char(
     text: &str,
     escape: Option<char>,
-    mut matches: impl FnMut(char) -> bool,
+    mut matches: impl FnMut(usize, char) -> bool,
 ) -> bool {
-    let mut chars = text.chars();
-    while let Some(ch) = chars.next() {
+    let mut chars = text.char_indices();
+    while let Some((index, ch)) = chars.next() {
         if Some(ch) == escape {
             chars.next();
-        } else if matches(ch) {
+        } else if matches(index, ch) {
             return true;
         }
     }
     false
+}
+
+fn bash_assignment_has_active_tilde(raw: &str) -> bool {
+    let Some((name, value)) = raw.split_once('=') else {
+        return false;
+    };
+    let name = name.strip_suffix('+').unwrap_or(name);
+    // Bash expands a tilde after the equals sign or a colon in an
+    // assignment-like argument, even after the command name.
+    is_shell_assignment_name(name)
+        && (value.starts_with('~')
+            || has_unescaped_char(value, Some('\\'), |index, ch| {
+                ch == ':' && value[index + 1..].starts_with('~')
+            }))
 }
 
 fn decode_path_spelling(
@@ -522,7 +547,7 @@ fn path_has_active_glob(word: &PathCompletionWord) -> bool {
         return false;
     }
     let escape = (word.syntax != PathCompletionSyntax::Nushell).then_some(word.escape_character);
-    has_unescaped_char(&word.raw, escape, is_glob_char)
+    has_unescaped_char(&word.raw, escape, |_, ch| is_glob_char(ch))
 }
 
 fn split_path_completion_word(word: &str) -> (&str, &str) {
@@ -657,7 +682,9 @@ fn encode_path_completion_text(
                 if ch == '\n' {
                     output.push_str("'\n'");
                 } else {
-                    if unquoted_path_char_needs_escape(ch, escape_character) {
+                    if unquoted_path_char_needs_escape(ch, escape_character)
+                        || (ch == '~' && request.syntax == PathCompletionSyntax::ShellEscapes)
+                    {
                         output.push(escape_character);
                     }
                     output.push(ch);
@@ -850,6 +877,49 @@ mod tests {
             );
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bash_path_completion_keeps_tildes_in_assignment_like_arguments_literal() {
+        let root = unique_test_dir("assignment-tilde");
+        fs::create_dir_all(root.join("foo=~")).unwrap();
+        fs::write(root.join("foo=~/file"), []).unwrap();
+        fs::create_dir_all(root.join("bar=x:~")).unwrap();
+        let settings = path_settings(root.clone());
+        for (typed, suffix) in [
+            ("cat foo", Some("=\\~/")),
+            ("cat foo=~", None),
+            ("cat foo=~/f", None),
+            ("cat foo=\\~/f", Some("ile")),
+            ("cat ./foo=~/f", Some("ile")),
+            ("cat 'foo=~/f", Some("ile")),
+            ("cat bar=x:", Some("\\~/")),
+            ("cat bar=x:~", None),
+            ("cat bar=x\\:~", Some("/")),
+        ] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+            assert_eq!(
+                editor.displayed_view(&settings).completion.as_deref(),
+                suffix,
+                "{typed}"
+            );
+            assert_eq!(
+                apply_input(&mut editor, EditorInput::MoveRight, &settings),
+                if suffix.is_some() {
+                    EditOutcome::Updated
+                } else {
+                    EditOutcome::Ignored
+                },
+                "{typed}"
+            );
+            assert_eq!(
+                editor.view(&settings).text,
+                format!("{typed}{}", suffix.unwrap_or_default())
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1654,17 +1724,41 @@ mod tests {
     #[test]
     fn powershell_completion_escapes_commas_only_outside_quotes() {
         let root = unique_test_dir("powershell-comma-path");
-        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(root.join("dir,sub")).unwrap();
         fs::write(root.join("report,final.csv"), "").unwrap();
+        fs::write(root.join("dir,sub/file"), "").unwrap();
         let settings = powershell_path_settings(root.clone());
         for (prefix, suffix) in [
-            ("Get-Item rep", "ort`,final.csv"),
-            ("Get-Item 'rep", "ort,final.csv"),
-            ("Get-Item \"rep", "ort,final.csv"),
+            ("Get-Item rep", Some("ort`,final.csv")),
+            ("Get-Item 'rep", Some("ort,final.csv")),
+            ("Get-Item \"rep", Some("ort,final.csv")),
+            ("Get-Item report,f", None),
+            ("Get-Item report`,f", Some("inal.csv")),
+            ("Get-Item 'report,f", Some("inal.csv")),
+            ("Get-Item \"report,f", Some("inal.csv")),
+            ("Get-Item dir,sub/f", None),
+            ("Get-Item dir`,sub/f", Some("ile")),
         ] {
             let mut editor = CommandEditor::new();
             apply_input(&mut editor, EditorInput::Insert(prefix.into()), &settings);
-            assert_eq!(editor.view(&settings).completion.as_deref(), Some(suffix));
+            assert_eq!(
+                editor.displayed_view(&settings).completion.as_deref(),
+                suffix,
+                "{prefix}"
+            );
+            assert_eq!(
+                apply_input(&mut editor, EditorInput::Complete, &settings),
+                if suffix.is_some() {
+                    EditOutcome::Updated
+                } else {
+                    EditOutcome::NoCompletion
+                },
+                "{prefix}"
+            );
+            assert_eq!(
+                editor.view(&settings).text,
+                format!("{prefix}{}", suffix.unwrap_or_default())
+            );
         }
         fs::remove_dir_all(root).unwrap();
     }
