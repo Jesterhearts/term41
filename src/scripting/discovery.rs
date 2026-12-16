@@ -38,7 +38,6 @@ struct Scan {
     directory: PathBuf,
     revision: u64,
     listed_revision: Option<u64>,
-    listed_generations: BTreeMap<PathBuf, SourceGeneration>,
     listing_requested: bool,
     unread: VecDeque<ScriptFile>,
     busy: VecDeque<ScriptFile>,
@@ -49,18 +48,14 @@ struct Scan {
 struct Listing {
     scan_id: u64,
     revision: u64,
-    entries: mpsc::Receiver<io::Result<ListedScripts>>,
-}
-
-struct ListedScripts {
-    files: Vec<ScriptFile>,
-    generations: BTreeMap<PathBuf, SourceGeneration>,
+    entries: mpsc::Receiver<io::Result<Vec<ScriptFile>>>,
 }
 
 struct SourceRead {
     scan_id: Option<u64>,
     revision: u64,
     first_check_revision: Option<u64>,
+    checked_after_newer_listing: bool,
     file: ScriptFile,
     result: mpsc::Receiver<SourceResult>,
 }
@@ -118,7 +113,6 @@ impl Discovery {
                 directory,
                 revision: 0,
                 listed_revision: None,
-                listed_generations: BTreeMap::new(),
                 listing_requested: true,
                 unread: VecDeque::new(),
                 busy: VecDeque::new(),
@@ -145,23 +139,10 @@ impl Discovery {
         }
         scan.listing_requested = false;
         let directory = scan.directory.clone();
-        let checking_paths: BTreeSet<_> = self
-            .reads
-            .iter()
-            .filter(|read| read.scan_id == Some(scan.id))
-            .map(|read| read.file.path.clone())
-            .collect();
+        // Listing only needs names. Following even one symlink here could
+        // prevent subsequent listings from reaching any other script.
         match spawn_io("lua-discovery", scan.render_thread.clone(), move || {
-            let files = list_script_files(&directory)?;
-            // Only in-flight reads need independent evidence from the listing.
-            let generations = files
-                .iter()
-                .filter(|file| checking_paths.contains(&file.path))
-                .filter_map(|file| {
-                    source_generation(&file.path).map(|generation| (file.path.clone(), generation))
-                })
-                .collect();
-            Ok(ListedScripts { files, generations })
+            list_script_files(&directory)
         }) {
             Ok(entries) => self.listings.push(Listing {
                 scan_id: scan.id,
@@ -230,11 +211,10 @@ impl Discovery {
         // Pending reloads do not invalidate a listing. Once a newer listing
         // has been applied, an older one cannot restore its directory view.
         if let Some(scan) = scan
-            && let Some((revision, listed)) = newest
+            && let Some((revision, files)) = newest
         {
-            scan.accept_listing(&listed.files, revision, &mut self.reads);
-            scan.listed_generations = listed.generations;
-            update.files = Some(listed.files);
+            scan.accept_listing(&files, revision, &mut self.reads);
+            update.files = Some(files);
         }
     }
 
@@ -258,8 +238,18 @@ impl Discovery {
                 scan.finish_read(&read.file, result.source, update);
                 return false;
             }
-            if read.revision == scan.revision || scan.listing_confirms(read, &result) {
-                scan.unread.retain(|file| file.path != read.file.path);
+            if read.revision == scan.revision
+                || (read.checked_after_newer_listing && result.generation.is_some())
+            {
+                // A name-only listing cannot contradict the generation
+                // observed by the check. Keep its queued read if it was
+                // requested later, so any subsequent replacement is seen.
+                if scan
+                    .listed_revision
+                    .is_none_or(|listed| listed <= read.revision)
+                {
+                    scan.unread.retain(|file| file.path != read.file.path);
+                }
                 scan.finish_read(&read.file, result.source, update);
                 return false;
             }
@@ -278,7 +268,13 @@ impl Discovery {
             }) {
                 Ok(result) => {
                     read.revision = scan.revision;
-                    read.first_check_revision.get_or_insert(scan.revision);
+                    let first_check = *read.first_check_revision.get_or_insert(scan.revision);
+                    // Once a later listing still includes this path, a check
+                    // started after that listing can make progress even when
+                    // further reloads keep overtaking it.
+                    read.checked_after_newer_listing = scan
+                        .listed_revision
+                        .is_some_and(|listed| listed > first_check);
                     read.result = result;
                     true
                 }
@@ -343,6 +339,7 @@ impl Discovery {
                     scan_id: Some(scan.id),
                     revision: scan.revision,
                     first_check_revision: None,
+                    checked_after_newer_listing: false,
                     file,
                     result,
                 }),
@@ -353,21 +350,6 @@ impl Discovery {
 }
 
 impl Scan {
-    fn listing_confirms(
-        &self,
-        read: &SourceRead,
-        result: &SourceResult,
-    ) -> bool {
-        // A newer listing can confirm the bytes even when requests keep
-        // overtaking checks. Pending requests carry no file identities, so
-        // changes after that snapshot are handled by a later observation.
-        self.listed_revision
-            .zip(read.first_check_revision)
-            .is_some_and(|(listed, first_check)| listed > first_check)
-            && result.generation.is_some()
-            && self.listed_generations.get(&read.file.path) == result.generation.as_ref()
-    }
-
     fn needs_listing(
         &self,
         listing: &Listing,
@@ -485,6 +467,8 @@ fn read_script_source(
 fn source_generation(path: &Path) -> Option<SourceGeneration> {
     use std::os::unix::fs::MetadataExt as _;
 
+    #[cfg(test)]
+    tests::wait_for_metadata_gate(path);
     let metadata = fs::metadata(path).ok()?;
     Some(SourceGeneration {
         len: metadata.len(),
@@ -594,9 +578,29 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    struct MetadataGate {
+        path: PathBuf,
+        started: mpsc::Sender<()>,
+        blocked: parking_lot::Mutex<mpsc::Receiver<()>>,
+    }
+
+    #[cfg(unix)]
+    static METADATA_GATE: OnceLock<MetadataGate> = OnceLock::new();
+
+    #[cfg(unix)]
+    pub(super) fn wait_for_metadata_gate(path: &Path) {
+        if let Some(gate) = METADATA_GATE.get()
+            && path == gate.path
+        {
+            let _ = gate.started.send(());
+            let _ = gate.blocked.lock().recv();
+        }
+    }
+
     fn hold_listing(
         discovery: &mut Discovery
-    ) -> (mpsc::Sender<io::Result<ListedScripts>>, ListedScripts) {
+    ) -> (mpsc::Sender<io::Result<Vec<ScriptFile>>>, Vec<ScriptFile>) {
         let listing = discovery.listings.last_mut().unwrap();
         let listed = listing
             .entries
@@ -663,19 +667,104 @@ mod tests {
             assert!(update.sources.is_empty());
             (complete, result) = hold_read(&mut discovery);
         }
-        // The newer listing confirms the cached source although a further
-        // request has overtaken every check. The oldest view cannot undo it.
-        discovery.request(directory, &permissions, Arc::default());
+        // A check started after the newer listing confirms the cached source.
+        // Another request can overtake that check without starving it.
+        discovery.request(directory.clone(), &permissions, Arc::default());
         older.send(Ok(stale_files)).unwrap();
         newest.send(Ok(files)).unwrap();
         complete.send(result).unwrap();
         let update = discovery.poll(unexpected_read);
         assert_eq!(update.files.unwrap()[0].path, path);
+        assert!(update.sources.is_empty());
+        let (_later, _) = hold_listing(&mut discovery);
+        let (complete, checked) = hold_read(&mut discovery);
+        discovery.request(directory, &permissions, Arc::default());
+        let (_latest, _) = hold_listing(&mut discovery);
+        complete.send(checked).unwrap();
+        let update = discovery.poll(unexpected_read);
         let [script] = &update.sources[..] else {
             panic!("the completed recheck must not wait for the next listing");
         };
         assert_eq!(script.source.as_ref().unwrap().as_deref(), Some("return 1"));
         assert_eq!(script.permissions, latest_permissions);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listings_keep_progressing_with_a_symlink_generation_check_pending() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let scripts = root.path().join("scripts");
+        fs::create_dir(&scripts).unwrap();
+        let target = root.path().join("target");
+        fs::write(&target, "return 1").unwrap();
+        let stalled = scripts.join("a-stalled.lua");
+        symlink(&target, &stalled).unwrap();
+        let directory = Some(scripts.clone());
+        let mut discovery = Discovery::default();
+        let permissions = BTreeMap::new();
+        discovery.request(directory.clone(), &permissions, Arc::default());
+        let (listed, files) = hold_listing(&mut discovery);
+        listed.send(Ok(files)).unwrap();
+        assert!(discovery.poll(read_source).files.is_some());
+        let (complete, source) = hold_read(&mut discovery);
+
+        let (started, checking) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        assert!(
+            METADATA_GATE
+                .set(MetadataGate {
+                    path: stalled.clone(),
+                    started,
+                    blocked: parking_lot::Mutex::new(blocked),
+                })
+                .is_ok()
+        );
+        discovery.request(directory.clone(), &permissions, Arc::default());
+        let (listed, files) = hold_listing(&mut discovery);
+        listed.send(Ok(files)).unwrap();
+        complete.send(source).unwrap();
+        assert!(discovery.poll(read_source).sources.is_empty());
+        checking.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let healthy = scripts.join("b-healthy.lua");
+        fs::write(&healthy, "return 2").unwrap();
+        discovery.request(directory.clone(), &permissions, Arc::default());
+        fs::write(scripts.join("c-healthy.lua"), "return 3").unwrap();
+        discovery.request(directory, &permissions, Arc::default());
+        assert_eq!(discovery.listings.len(), MAX_LISTINGS);
+        let older_files = discovery.listings[0]
+            .entries
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert!(older_files.iter().any(|file| file.path == healthy));
+        let (newest, files) = hold_listing(&mut discovery);
+        newest.send(Ok(files)).unwrap();
+        assert_eq!(discovery.poll(read_source).files.unwrap().len(), 3);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let update = discovery.poll(read_source);
+            assert!(
+                update
+                    .sources
+                    .iter()
+                    .all(|source| source.file.path != stalled)
+            );
+            if let Some(script) = update
+                .sources
+                .iter()
+                .find(|source| source.file.path == healthy)
+            {
+                assert_eq!(script.source.as_ref().unwrap().as_deref(), Some("return 2"));
+                break;
+            }
+            assert!(Instant::now() < deadline, "Lua discovery stalled");
+            thread::park_timeout(Duration::from_millis(1));
+        }
+        drop(release);
     }
 
     #[test]
