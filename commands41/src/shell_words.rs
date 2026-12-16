@@ -110,7 +110,7 @@ pub(crate) fn first_shell_word(
     syntax: PathCompletionSyntax,
 ) -> Option<&str> {
     let command = command.trim_start_matches(|ch| shell_whitespace(ch, escape_character));
-    if is_posix_shell(escape_character, syntax) && command.starts_with('#') {
+    if supports_word_comments(escape_character, syntax) && command.starts_with('#') {
         return None;
     }
     let mut scan = CompletionWordScan::default();
@@ -121,6 +121,61 @@ pub(crate) fn first_shell_word(
     (end > 0 && scan.quote.is_none() && !scan.escaping_next).then(|| &command[..end])
 }
 
+/// Find the command in the first shell segment, keeping its original spelling.
+pub(crate) fn first_command_word(
+    command: &str,
+    escape_character: char,
+    syntax: PathCompletionSyntax,
+) -> Option<&str> {
+    if !supports_shell_assignments(escape_character, syntax) {
+        return first_shell_word(command, escape_character, syntax);
+    }
+
+    let mut remaining = command.trim_start_matches([' ', '\t', '\n']);
+    loop {
+        remaining = trim_shell_prefix_gap(remaining);
+        if remaining.starts_with('\n') {
+            return None;
+        }
+        if is_posix_shell(escape_character, syntax)
+            && let Some(target) = leading_redirection_target(remaining)
+        {
+            let target = trim_shell_prefix_gap(target);
+            if target.starts_with('\n') {
+                return None;
+            }
+            let word = first_shell_word(target, escape_character, syntax)?;
+            remaining = &target[word.len()..];
+        } else {
+            let word = first_shell_word(remaining, escape_character, syntax)?;
+            if !is_shell_assignment(word) {
+                return Some(word);
+            }
+            remaining = &remaining[word.len()..];
+        }
+    }
+}
+
+fn leading_redirection_target(command: &str) -> Option<&str> {
+    let after_fd = command.trim_start_matches(|ch: char| ch.is_ascii_digit());
+    if after_fd.starts_with(['<', '>']) || (after_fd == command && after_fd.starts_with("&>")) {
+        let (operator, _) = shell_operator(after_fd);
+        Some(&after_fd[operator.len()..])
+    } else {
+        None
+    }
+}
+
+fn trim_shell_prefix_gap(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start_matches([' ', '\t']);
+        let Some(rest) = text.strip_prefix("\\\n") else {
+            return text;
+        };
+        text = rest;
+    }
+}
+
 fn scan_completion_word(
     buffer: &str,
     cursor: usize,
@@ -128,7 +183,7 @@ fn scan_completion_word(
     syntax: PathCompletionSyntax,
 ) -> CompletionWordScan {
     let mut scan = CompletionWordScan::default();
-    let posix = is_posix_shell(escape_character, syntax);
+    let supports_comments = supports_word_comments(escape_character, syntax);
     for (idx, ch) in buffer[..cursor].char_indices() {
         if scan.in_comment {
             if ch == '\n' {
@@ -137,11 +192,11 @@ fn scan_completion_word(
             }
             continue;
         }
-        if posix && idx == scan.start && ch == '#' {
+        if supports_comments && idx == scan.start && ch == '#' {
             scan.in_comment = true;
             continue;
         }
-        if posix && ch == '\n' && scan.escaping_next && idx == scan.start + 1 {
+        if supports_comments && ch == '\n' && scan.escaping_next && idx == scan.start + 1 {
             // A line continuation at a word boundary does not start a word.
             scan.start = idx + 1;
         }
@@ -196,6 +251,7 @@ pub(crate) fn shell_segment_words_before(
     let mut escaped = false;
 
     let posix = is_posix_shell(escape_character, syntax);
+    let supports_comments = supports_word_comments(escape_character, syntax);
     let skip_assignments = supports_shell_assignments(escape_character, syntax);
     let mut raw_start = 0;
     let mut chars = prefix.char_indices().peekable();
@@ -203,7 +259,7 @@ pub(crate) fn shell_segment_words_before(
         if escaped {
             if ch != '\n' {
                 word.push(ch);
-            } else if posix && offset == raw_start + 1 {
+            } else if supports_comments && offset == raw_start + 1 {
                 raw_start = offset + 1;
             }
             escaped = false;
@@ -246,7 +302,7 @@ pub(crate) fn shell_segment_words_before(
             }
             Some(_) => {}
             None => {
-                if posix && ch == '#' && offset == raw_start {
+                if supports_comments && ch == '#' && offset == raw_start {
                     while chars.peek().is_some_and(|&(_, next)| next != '\n') {
                         chars.next();
                     }
@@ -312,6 +368,17 @@ fn is_posix_shell(
     syntax: PathCompletionSyntax,
 ) -> bool {
     escape_character == '\\' && syntax == PathCompletionSyntax::ShellEscapes
+}
+
+fn supports_word_comments(
+    escape_character: char,
+    syntax: PathCompletionSyntax,
+) -> bool {
+    escape_character == '\\'
+        && matches!(
+            syntax,
+            PathCompletionSyntax::ShellEscapes | PathCompletionSyntax::Fish
+        )
 }
 
 fn push_shell_word(

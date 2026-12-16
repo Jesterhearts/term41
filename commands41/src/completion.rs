@@ -14,6 +14,7 @@ use crate::EditorSettings;
 use crate::editing::begin_text_edit;
 use crate::history;
 use crate::shell_words::current_completion_word;
+use crate::shell_words::first_command_word;
 use crate::shell_words::first_shell_word;
 use crate::shell_words::is_path_separator;
 use crate::shell_words::shell_segment_words_before;
@@ -416,7 +417,7 @@ fn command_words<'a>(
     let mut seen = std::collections::HashSet::new();
     history::eligible_candidates(entries, settings.allow_multiline_history)
         .filter_map(|entry| {
-            first_shell_word(
+            first_command_word(
                 &entry.command,
                 settings.escape_character,
                 settings.path_completion_syntax,
@@ -1037,30 +1038,70 @@ mod tests {
     }
 
     #[test]
-    fn bash_comments_do_not_affect_completion_on_the_next_line() {
-        let settings = command_settings(&["cargo"]);
-        for comment in [
-            "# don't forget",
-            "echo x # don't forget",
-            "echo x;# don't forget",
-            "echo x \\\n# don't forget",
-            "# don't forget \\",
+    fn shell_comments_do_not_affect_completion_on_the_next_line() {
+        let mut settings = command_settings(&["cargo"]);
+        for syntax in [
+            PathCompletionSyntax::ShellEscapes,
+            PathCompletionSyntax::Fish,
         ] {
+            settings.path_completion_syntax = syntax;
+            for comment in [
+                "# don't forget",
+                "echo x # don't forget",
+                "echo x;# don't forget",
+                "echo x \\\n# don't forget",
+                "# don't forget \\",
+            ] {
+                let mut editor = CommandEditor::new();
+                let text = format!("{comment}\ncar");
+                apply_input(&mut editor, EditorInput::Insert(text), &settings);
+                assert_eq!(
+                    editor.displayed_view(&settings).completion.as_deref(),
+                    Some("go"),
+                    "{syntax:?}: {comment}"
+                );
+                apply_input(&mut editor, EditorInput::Complete, &settings);
+                assert_eq!(editor.view(&settings).text, format!("{comment}\ncargo"));
+            }
+
+            for text in ["# car", "echo x # car", "echo x \\\n# car"] {
+                let mut editor = CommandEditor::new();
+                apply_input(&mut editor, EditorInput::Insert(text.into()), &settings);
+                assert!(editor.displayed_view(&settings).completion.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn history_completes_command_words_after_leading_assignments_and_redirections() {
+        for (command, prefix, expected) in [
+            ("RUST_LOG=debug mytool test", "myt", "mytool"),
+            (
+                r#"2>>"my logs" RUST_LOG=debug <input mytool test"#,
+                "myt",
+                "mytool",
+            ),
+            (
+                r#"RUST_LOG="debug trace" &>log 2>&1 'my tool' test"#,
+                "'my",
+                "'my tool'",
+            ),
+            (r#">"my logs" my\ tool test"#, "my", r"my\ tool"),
+        ] {
+            let settings = EditorSettings {
+                history_entries: vec![HistoryEntry::external(command)],
+                ..EditorSettings::default()
+            };
+            let input = format!("echo ok; {prefix}");
             let mut editor = CommandEditor::new();
-            let text = format!("{comment}\ncar");
-            apply_input(&mut editor, EditorInput::Insert(text), &settings);
+            apply_input(&mut editor, EditorInput::Insert(input), &settings);
             assert_eq!(
                 editor.displayed_view(&settings).completion.as_deref(),
-                Some("go")
+                expected.strip_prefix(prefix),
+                "{command}"
             );
             apply_input(&mut editor, EditorInput::Complete, &settings);
-            assert_eq!(editor.view(&settings).text, format!("{comment}\ncargo"));
-        }
-
-        for text in ["# car", "echo x # car", "echo x \\\n# car"] {
-            let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::Insert(text.into()), &settings);
-            assert!(editor.displayed_view(&settings).completion.is_none());
+            assert_eq!(editor.view(&settings).text, format!("echo ok; {expected}"));
         }
     }
 

@@ -339,6 +339,9 @@ fn decode_path_spelling(
         None => syntax != PathCompletionSyntax::Nushell,
     };
     let powershell = syntax == PathCompletionSyntax::ShellEscapes && escape_character == '`';
+    let history_expansion = syntax == PathCompletionSyntax::ShellEscapes
+        && escape_character == '\\'
+        && quote != Some('\'');
     let mut out = String::new();
     let mut raw_dir_end = 0;
     let mut chars = raw.char_indices().peekable();
@@ -361,17 +364,23 @@ fn decode_path_spelling(
                 return None;
             }
         }
-        // A suffix can turn a literal trailing dollar into a variable
-        // reference. The path preview cannot escape characters already in the
-        // buffer.
-        if ch == '$' && quote != Some('\'') && syntax != PathCompletionSyntax::Nushell {
+        // A suffix can activate a trailing dollar or bang. The path preview
+        // cannot escape characters already in the buffer.
+        if (ch == '$' && quote != Some('\'') && syntax != PathCompletionSyntax::Nushell)
+            || (ch == '!' && history_expansion)
+        {
             return None;
         }
         if escapes && ch == escape_character {
             let &(_, next) = chars.peek()?;
             let escapes_next =
                 quote != Some('"') || double_quoted_escape_consumes(next, ch, syntax);
-            if escapes_next {
+            if quote == Some('"') && history_expansion && next == '!' {
+                // Bash suppresses history expansion here but keeps the
+                // backslash.
+                out.push(ch);
+                (offset, ch) = chars.next()?;
+            } else if escapes_next {
                 (offset, ch) = chars.next()?;
                 if ch == '\n' {
                     continue;
@@ -1536,6 +1545,90 @@ mod tests {
                 );
                 assert_eq!(editor.view(&settings).text, typed);
             }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bash_path_completion_requires_literal_bangs_in_the_typed_prefix() {
+        let root = unique_test_dir("bang-path");
+        fs::create_dir_all(root.join("dir!42")).unwrap();
+        fs::write(root.join("dir!42/file.txt"), []).unwrap();
+        fs::write(root.join("report!42.txt"), []).unwrap();
+        let mut settings = path_settings(root.clone());
+        for (syntax, typed, suffix) in [
+            (PathCompletionSyntax::ShellEscapes, "cat ./report!", None),
+            (PathCompletionSyntax::ShellEscapes, "cat \"./report!", None),
+            (PathCompletionSyntax::ShellEscapes, "cat ./dir!42/f", None),
+            (
+                PathCompletionSyntax::ShellEscapes,
+                "cat ./report",
+                Some("\\!42.txt"),
+            ),
+            (
+                PathCompletionSyntax::ShellEscapes,
+                "cat ./report\\!",
+                Some("42.txt"),
+            ),
+            (
+                PathCompletionSyntax::ShellEscapes,
+                "cat './report!",
+                Some("42.txt"),
+            ),
+            (PathCompletionSyntax::Fish, "cat ./report!", Some("42.txt")),
+            (
+                PathCompletionSyntax::Fish,
+                "cat \"./report!",
+                Some("42.txt"),
+            ),
+            (
+                PathCompletionSyntax::Nushell,
+                "cat ./report!",
+                Some("42.txt"),
+            ),
+        ] {
+            settings.path_completion_syntax = syntax;
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+            assert_eq!(
+                editor.displayed_view(&settings).completion.as_deref(),
+                suffix,
+                "{syntax:?}: {typed}"
+            );
+            let outcome = apply_input(&mut editor, EditorInput::Complete, &settings);
+            assert_eq!(
+                outcome,
+                if suffix.is_some() {
+                    EditOutcome::Updated
+                } else {
+                    EditOutcome::NoCompletion
+                }
+            );
+            assert_eq!(
+                editor.view(&settings).text,
+                format!("{typed}{}", suffix.unwrap_or_default())
+            );
+        }
+        if cfg!(unix) {
+            fs::write(root.join(r"report\!42.txt"), []).unwrap();
+            settings.path_completion_syntax = PathCompletionSyntax::ShellEscapes;
+            let mut editor = CommandEditor::new();
+            let prefix = r#"cat "./report\!"#;
+            apply_input(
+                &mut editor,
+                EditorInput::Insert(format!("{prefix}\" tail")),
+                &settings,
+            );
+            set_cursor(&mut editor, prefix.len());
+            assert_eq!(
+                editor.displayed_view(&settings).completion.as_deref(),
+                Some("42.txt")
+            );
+            apply_input(&mut editor, EditorInput::MoveRight, &settings);
+            assert_eq!(
+                editor.view(&settings).text,
+                format!("{prefix}42.txt\" tail")
+            );
         }
         fs::remove_dir_all(root).unwrap();
     }
