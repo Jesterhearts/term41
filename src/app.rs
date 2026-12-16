@@ -520,8 +520,7 @@ impl AppHost {
             drop(host);
             unpark_thread_if_started(&thread_handle);
             self.recover_transfers_to(address);
-            self.pending_moves
-                .retain(|_, pending| pending.source != address || pending.attachment.is_some());
+            self.cancel_moves_from(address);
         }
         if self.last_focused == Some(id) {
             self.last_focused = None;

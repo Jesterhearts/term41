@@ -11,6 +11,9 @@ use image41::background::BackgroundFrame;
 use image41::background::BackgroundPlayback;
 use renderer_sw41::StartupPresenter;
 
+use crate::app::AppEvent;
+use crate::app::WindowEventSender;
+
 // One raw RGBA frame avoids image decompression on the window thread.
 const MAX_SIDE: u32 = 1280;
 
@@ -25,30 +28,34 @@ pub(crate) struct StartupWallpaper {
     opacity: f32,
     pending: mpsc::Receiver<StartupBackground>,
     background: Option<StartupBackground>,
+    events: WindowEventSender,
 }
 
 impl StartupWallpaper {
-    pub(crate) fn new(config: &config41::Config) -> Self {
+    pub(crate) fn new(
+        config: &config41::Config,
+        events: WindowEventSender,
+    ) -> Self {
         let path = enabled_path(config).map(Path::to_path_buf);
         Self {
-            pending: prepare(path.as_deref(), || {}),
+            pending: prepare(path.as_deref(), events.clone()),
             path,
             opacity: config.background_opacity,
             background: None,
+            events,
         }
     }
 
     pub(crate) fn reconcile(
         &mut self,
         config: &config41::Config,
-        ready: impl FnOnce() + Send + 'static,
     ) -> bool {
         let path = enabled_path(config);
         let changed = if self.path.as_deref() != path {
             self.path = path.map(Path::to_path_buf);
             // A worker from an earlier configuration cannot publish to the new
             // receiver.
-            self.pending = prepare(path, ready);
+            self.pending = prepare(path, self.events.clone());
             self.background.take().is_some()
         } else {
             self.background.is_some() && self.opacity != config.background_opacity
@@ -62,7 +69,7 @@ impl StartupWallpaper {
         presenter: Option<&mut StartupPresenter>,
         settings_changed: bool,
     ) -> bool {
-        let prepared = self.pending.try_recv().ok();
+        let prepared = self.pending.try_iter().last();
         let changed = settings_changed || prepared.is_some();
         if let Some(prepared) = prepared {
             self.background = Some(prepared);
@@ -92,7 +99,7 @@ fn enabled_path(config: &config41::Config) -> Option<&Path> {
 
 fn prepare(
     path: Option<&Path>,
-    ready: impl FnOnce() + Send + 'static,
+    events: WindowEventSender,
 ) -> mpsc::Receiver<StartupBackground> {
     let (sender, result) = mpsc::channel();
     if cfg!(feature = "oxideav")
@@ -106,12 +113,8 @@ fn prepare(
                     return;
                 }
                 let cache = dirs::cache_dir().map(|dir| dir.join("term41/startup-v1.rgba"));
-                if let Err(error) = prepare_preview(path, cache.as_deref(), move |preview| {
-                    if sender.send(preview).is_err() {
-                        return false;
-                    }
-                    ready();
-                    true
+                if let Err(error) = prepare_preview(path, cache.as_deref(), |background| {
+                    publish_preview(&sender, &events, background)
                 }) {
                     tracing::debug!("Could not prepare startup wallpaper: {error}");
                 }
@@ -120,6 +123,21 @@ fn prepare(
         tracing::warn!("Could not start wallpaper preview worker: {error}");
     }
     result
+}
+
+fn publish_preview(
+    pending: &mpsc::Sender<StartupBackground>,
+    events: &WindowEventSender,
+    background: StartupBackground,
+) -> bool {
+    let ready = background.preview.is_some();
+    if pending.send(background).is_err() {
+        return false;
+    }
+    if ready {
+        events.send(AppEvent::StartupWallpaperReady);
+    }
+    true
 }
 
 impl StartupBackground {
@@ -147,24 +165,41 @@ impl StartupBackground {
 fn prepare_preview(
     path: PathBuf,
     cache: Option<&Path>,
-    publish: impl FnOnce(StartupBackground) -> bool,
+    mut publish: impl FnMut(StartupBackground) -> bool,
 ) -> io::Result<()> {
     let (capture, first) = mpsc::channel();
     let (playback, key) = BackgroundPlayback::open_for_startup(&path, capture)?;
     let preview = cache.and_then(|file| read_preview(file, key)).map(Arc::new);
-    let missing = preview.is_none();
+    if preview.is_some() {
+        publish(StartupBackground {
+            path,
+            playback,
+            preview,
+        });
+        return Ok(());
+    }
+    // Let the renderer take over playback even if decoding has not finished.
     if !publish(StartupBackground {
-        path,
-        playback,
-        preview,
+        path: path.clone(),
+        playback: playback.clone(),
+        preview: None,
     }) {
         return Ok(());
     }
-    if missing
-        && let Some(cache) = cache
-        && let Ok(frame) = first.recv()
-        && let Some(preview) = frame.preview(MAX_SIDE)
-    {
+    let captured = first.recv().ok();
+    let decoded = captured.clone().or_else(|| playback.clone().first_frame());
+    let Some(preview) = decoded.and_then(|frame| frame.preview(MAX_SIDE)) else {
+        return Ok(());
+    };
+    let preview = Arc::new(preview);
+    publish(StartupBackground {
+        path,
+        playback,
+        preview: Some(preview.clone()),
+    });
+    // A shared decoder may already have advanced. Cache only a captured first
+    // frame.
+    if let Some(cache) = cache.filter(|_| captured.is_some()) {
         save_preview(cache, key, &preview)?;
     }
     Ok(())
@@ -217,6 +252,46 @@ fn save_preview(
 
 #[cfg(all(test, feature = "oxideav"))]
 #[test]
+fn cold_wallpaper_preview_wakes_the_window_once_it_can_paint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("video.webm");
+    std::fs::write(
+        &path,
+        include_bytes!("../../image41/tests/fixtures/vp8-25fps.webm"),
+    )
+    .unwrap();
+    let (sender, pending) = mpsc::channel();
+    let (events, replies) = mpsc::channel();
+    let events = WindowEventSender::Headless(events);
+    let mut wallpaper = StartupWallpaper {
+        path: Some(path.clone()),
+        opacity: 0.5,
+        pending,
+        background: None,
+        events: events.clone(),
+    };
+
+    prepare_preview(path, None, |background| {
+        let ready = background.preview.is_some();
+        assert!(publish_preview(&sender, &events, background));
+        if !ready {
+            assert!(replies.try_recv().is_err());
+            wallpaper.update(None, false);
+            assert!(wallpaper.background.as_ref().unwrap().preview.is_none());
+        }
+        true
+    })
+    .unwrap();
+    assert!(matches!(
+        replies.try_recv(),
+        Ok(AppEvent::StartupWallpaperReady)
+    ));
+    wallpaper.update(None, false);
+    assert!(wallpaper.into_background().unwrap().preview.is_some());
+}
+
+#[cfg(all(test, feature = "oxideav"))]
+#[test]
 fn pending_window_updates_opacity_and_discards_stale_wallpaper() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("old.webm");
@@ -236,6 +311,7 @@ fn pending_window_updates_opacity_and_discards_stale_wallpaper() {
         opacity: config.background_opacity,
         pending,
         background: None,
+        events: WindowEventSender::Headless(mpsc::channel().0),
     };
     let load = || {
         let (sender, receiver) = mpsc::channel();
@@ -246,20 +322,20 @@ fn pending_window_updates_opacity_and_discards_stale_wallpaper() {
     wallpaper.update(None, false);
 
     config.background_opacity = 0.3;
-    assert!(wallpaper.reconcile(&config, || panic!("opacity must reuse the preview")));
+    assert!(wallpaper.reconcile(&config));
     assert_eq!(wallpaper.opacity, 0.3);
     assert!(wallpaper.background.as_ref().unwrap().matches(Some(&path)));
 
     let stale = load();
     config.background_image = Some(dir.path().join("new.webp"));
-    assert!(wallpaper.reconcile(&config, || {}));
+    assert!(wallpaper.reconcile(&config));
     assert!(sender.send(stale).is_err());
     wallpaper.update(None, true);
     assert!(wallpaper.background.is_none());
 
     wallpaper.background = Some(load());
     config.background_opacity = 0.0;
-    assert!(wallpaper.reconcile(&config, || {}));
+    assert!(wallpaper.reconcile(&config));
     assert!(wallpaper.into_background().is_none());
 }
 

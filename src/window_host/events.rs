@@ -761,6 +761,8 @@ impl WindowHost {
         super::input::release_tab_keys(self, tab_id);
         super::mouse::release_tab_mouse_buttons(self, tab_id);
         super::paste::cancel_raw_paste_on_detach(self, tab_id);
+        // Denial can send a Kitty reply to the child before the endpoint moves.
+        discard_tab_permissions(self, tab_id);
         let mut endpoint = self.input.endpoints.remove(&tab_id);
         self.input.closing_tabs.remove(&tab_id);
         if self.input.window_focused
@@ -769,7 +771,6 @@ impl WindowHost {
         {
             report_terminal_focus(endpoint, false);
         }
-        discard_tab_permissions(self, tab_id);
         let dismissed_overlay = {
             let mut state = self.render.input_state.lock();
             state.command_editor_views.remove(&tab_id);

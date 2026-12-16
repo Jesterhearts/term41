@@ -313,6 +313,31 @@ impl AppHost {
         }
     }
 
+    pub(super) fn cancel_moves_from(
+        &mut self,
+        source: WindowAddress,
+    ) {
+        let mut canceled = Vec::new();
+        self.pending_moves.retain(|&id, pending| {
+            if pending.source != source {
+                return true;
+            }
+            let Some((target, _)) = &pending.attachment else {
+                return false;
+            };
+            // Before the attachment acknowledgment, its handler still owns
+            // closing the tab when it finds the source has gone away.
+            if !pending.waiting_for_presentation {
+                return true;
+            }
+            canceled.push((id, *target));
+            false
+        });
+        for (id, target) in canceled {
+            self.send_transfer(target, TabTransfer::Close(id));
+        }
+    }
+
     fn remove_moved_endpoint(
         &mut self,
         source: WindowAddress,
@@ -538,6 +563,7 @@ mod tests {
     use crate::renderer::test_support::fail_terminal_worker;
     use crate::renderer::test_support::test_tab_pty;
     use crate::window_host::Tab;
+    use crate::window_host::TabMessage;
     use crate::window_host::TabRecordingClose;
     use crate::window_host::headless_host;
     use crate::window_host::input::run_local_action;
@@ -1133,6 +1159,32 @@ mod tests {
     }
 
     #[test]
+    fn closing_the_source_after_attachment_cancels_the_unpresented_move() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        transfer.move_to_new_window();
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.assert_departure_pending();
+
+        transfer.app.close_window(transfer.origin.id, Ok(()));
+        transfer.present_target();
+        target_renderer.drain_transfers();
+
+        assert!(transfer.app.pending_moves.is_empty());
+        assert!(target_renderer.active_tab_for_test().is_none());
+        let target = transfer
+            .app
+            .windows
+            .get_mut(&transfer.destination.id)
+            .unwrap();
+        for event in transfer.target_events.try_iter() {
+            if let AppEvent::Window(_, message) = event {
+                target.handle_message(message).unwrap();
+            }
+        }
+        assert!(target.input.endpoints.is_empty());
+    }
+
+    #[test]
     fn closing_the_target_before_attachment_restores_the_tab_around_pending_closes() {
         let (mut transfer, mut target_renderer) =
             TransferFixture::new(&[NEIGHBOR, MOVED, CLOSING], NEIGHBOR);
@@ -1397,6 +1449,44 @@ mod tests {
 
         transfer.stop_target_renderer(target_renderer);
         transfer.finish_restoration(MOVED);
+    }
+
+    #[test]
+    fn restoring_an_unpresented_tab_denies_the_targets_kitty_file_prompts() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        transfer.move_to_new_window();
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=q,t=f,f=32,s=1,v=1,i=7;L3RtcC9pbWFnZS5yZ2Jh\x1b\\");
+        term.process(b"\x1b_Ga=q,t=f,f=32,s=1,v=1,i=8;L3RtcC9pbWFnZS5yZ2Jh\x1b\\");
+        assert_eq!(term.effects.kitty_file_requests.len(), 2);
+        transfer.route.pending_permissions.lock().files = term.effects;
+        let target = transfer
+            .app
+            .windows
+            .get_mut(&transfer.destination.id)
+            .unwrap();
+        target.handle_tab_message(MOVED, TabMessage::PermissionRequestsReady);
+        assert!(target.modals.permission_modal.is_some());
+        assert_eq!(target.modals.queued_permission_requests.len(), 1);
+
+        let mut reader = transfer.reader.take().unwrap();
+        transfer.stop_target_renderer(target_renderer);
+        transfer.finish_restoration(MOVED);
+        let source = transfer.app.windows.get_mut(&transfer.origin.id).unwrap();
+        source
+            .input
+            .endpoints
+            .get_mut(&MOVED)
+            .unwrap()
+            .writer
+            .write_reply(b"|")
+            .unwrap();
+        assert_eq!(
+            read_pty_until(&mut reader, b"|", Duration::from_secs(5)),
+            b"\x1b_Gi=7;EPERM\x1b\\\x1b_Gi=8;EPERM\x1b\\|",
+        );
     }
 
     #[test]

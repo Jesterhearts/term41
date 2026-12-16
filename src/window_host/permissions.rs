@@ -453,6 +453,10 @@ pub(crate) fn settle_permission_modal(
     if let Some(modal) = host.modals.permission_modal.take() {
         resolve_permission_request(host, modal.tab_id, modal.request, decision);
     }
+    finish_permission_modal(host);
+}
+
+fn finish_permission_modal(host: &mut WindowHost) {
     update_permission_modal_view(host, None);
     super::show_pending_close_confirmation(host);
     show_next_permission(host);
@@ -503,6 +507,14 @@ pub(crate) fn discard_tab_permissions(
     tab_id: TabId,
 ) {
     super::downloads::cancel_for_tab(&mut host.modals.pending_download, tab_id);
+    let modal = host
+        .modals
+        .permission_modal
+        .take_if(|modal| modal.tab_id == tab_id);
+    let dismissed = modal.is_some();
+    if let Some(modal) = modal {
+        resolve_permission_request(host, tab_id, modal.request, PermissionDecision::Deny);
+    }
     let mut queued = std::mem::take(&mut host.modals.queued_permission_requests);
     while let Some((tab, request)) = queued.pop_front() {
         if tab == tab_id {
@@ -513,13 +525,8 @@ pub(crate) fn discard_tab_permissions(
                 .push_back((tab, request));
         }
     }
-    if host
-        .modals
-        .permission_modal
-        .as_ref()
-        .is_some_and(|modal| modal.tab_id == tab_id)
-    {
-        settle_permission_modal(host, PermissionDecision::Deny);
+    if dismissed {
+        finish_permission_modal(host);
     } else {
         show_next_permission(host);
     }

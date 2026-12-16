@@ -218,12 +218,8 @@ impl PendingSurface {
     fn refresh_wallpaper(
         &mut self,
         config: &config41::Config,
-        events: &WindowEventSender,
     ) {
-        let events = events.clone();
-        let changed = self.wallpaper.reconcile(config, move || {
-            events.send(AppEvent::StartupWallpaperReady);
-        });
+        let changed = self.wallpaper.reconcile(config);
         if self.wallpaper.update(self.presenter.as_mut(), changed) {
             self.repaint();
         }
@@ -586,9 +582,10 @@ fn prepare_window(
     start: WindowStart,
     environment: Option<LaunchEnvironment>,
     umask: Option<u16>,
+    events: WindowEventSender,
 ) -> PreparedWindow {
     let config = config41::config();
-    let wallpaper = StartupWallpaper::new(&config);
+    let wallpaper = StartupWallpaper::new(&config, events);
     let font_system = tracing::debug_span!("init_font_system").in_scope(|| {
         FontSystem::new(
             config.fonts.clone(),
@@ -617,7 +614,10 @@ fn prepare_window(
     }
 }
 
-fn prepare_forwarded_window(launch: Launch) -> PreparedWindow {
+fn prepare_forwarded_window(
+    launch: Launch,
+    events: WindowEventSender,
+) -> PreparedWindow {
     #[cfg(target_os = "linux")]
     let mut launch = launch;
     #[cfg(target_os = "linux")]
@@ -643,6 +643,7 @@ fn prepare_forwarded_window(launch: Launch) -> PreparedWindow {
         WindowStart::Session(launch.command.map(LaunchCommand::Argv)),
         Some(launch.environment.into()),
         launch.umask,
+        events,
     );
     #[cfg(target_os = "linux")]
     let prepared = PreparedWindow {
@@ -655,6 +656,7 @@ fn prepare_forwarded_window(launch: Launch) -> PreparedWindow {
 fn prepare_local_window(
     launch: session::SessionLaunch,
     stopped: &dyn Fn() -> bool,
+    events: WindowEventSender,
 ) -> io::Result<PreparedWindow> {
     let launch = launch.prepare()?;
     if stopped() {
@@ -665,6 +667,7 @@ fn prepare_local_window(
         WindowStart::Session(None),
         launch.environment,
         launch.umask,
+        events,
     ))
 }
 
@@ -768,7 +771,7 @@ fn create_pending_surface(
         app_started,
     );
     let mut wallpaper = prepared.wallpaper.take().expect("initial wallpaper setup");
-    let changed = wallpaper.reconcile(config, || {});
+    let changed = wallpaper.reconcile(config);
     wallpaper.update(presenter.as_mut(), changed);
     let ready = match &mut presenter {
         None => Err("software: cannot create a drawing surface".into()),
@@ -1069,7 +1072,7 @@ impl AppHost {
         if !self.pending_windows.is_empty() {
             let config = config41::config();
             for pending in self.pending_windows.values_mut() {
-                pending.surface.refresh_wallpaper(&config, &self.proxy);
+                pending.surface.refresh_wallpaper(&config);
             }
         }
     }
@@ -1080,7 +1083,7 @@ impl AppHost {
     ) {
         if let Some(launch) = self.initial_launch.take() {
             #[cfg(any(windows, target_os = "linux"))]
-            let prepared = prepare_forwarded_window(launch);
+            let prepared = prepare_forwarded_window(launch, self.proxy.clone());
             #[cfg(windows)]
             let prepared = if let Some(command) = self.initial_cmd.take() {
                 PreparedWindow {
@@ -1096,6 +1099,7 @@ impl AppHost {
                 WindowStart::Session(launch.command.map(LaunchCommand::Argv)),
                 None,
                 launch.umask,
+                self.proxy.clone(),
             );
             self.begin_window_launch(event_loop, prepared, None, self.start_time);
         }
@@ -1119,13 +1123,14 @@ impl AppHost {
             LaunchStage::Queued,
             LaunchStage::Preparing,
         ) {
+            let events = self.proxy.clone();
             match start_window_preparation(
                 WindowPreparation::Broker(id),
                 Instant::now(),
                 id.deadline,
                 || false,
                 self.proxy.clone(),
-                move |_| Ok(prepare_forwarded_window(launch)),
+                move |_| Ok(prepare_forwarded_window(launch, events)),
             ) {
                 Ok(()) => {
                     self.preparing_launches.insert(id);
@@ -1286,8 +1291,9 @@ impl AppHost {
         requester: WindowProxy,
         launch: session::SessionLaunch,
     ) {
+        let events = self.proxy.clone();
         self.prepare_local_window_async(requester, move |stopped| {
-            prepare_local_window(launch, stopped)
+            prepare_local_window(launch, stopped, events)
         });
     }
 
@@ -1315,7 +1321,7 @@ impl AppHost {
         umask: Option<u16>,
         start_time: Instant,
     ) -> Result<WindowAddress, Box<dyn std::error::Error>> {
-        let prepared = prepare_window(cwd, start, environment, umask);
+        let prepared = prepare_window(cwd, start, environment, umask, self.proxy.clone());
         create_pending_surface(
             event_loop,
             prepared,
@@ -1377,7 +1383,7 @@ impl AppHost {
         let fonts_changed =
             prepared.reconcile_window_config(config41::config(), window.scale_factor());
         size.can_fit_fonts &= !fonts_changed;
-        let changed = wallpaper.reconcile(&prepared.config, || {});
+        let changed = wallpaper.reconcile(&prepared.config);
         wallpaper.update(presenter.as_mut(), changed);
         let background = wallpaper.into_background();
         if let Some(session) = &session {
@@ -2526,8 +2532,13 @@ mod tests {
             },
             None,
             None,
+            wallpaper_test_events(),
         );
         WindowConfiguration::new(prepared, InitialSizing::Complete, 1.0, now)
+    }
+
+    fn wallpaper_test_events() -> WindowEventSender {
+        WindowEventSender::Headless(mpsc::channel().0)
     }
 
     #[test]
@@ -2884,16 +2895,19 @@ mod tests {
     fn preparing_a_forwarded_window_does_not_start_its_command() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("started");
-        let prepared = prepare_forwarded_window(Launch {
-            cwd: Some(dir.path().as_os_str().to_owned()),
-            command: Some(vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                "printf started > started".into(),
-            ]),
-            environment: Vec::new(),
-            umask: Some(0o077),
-        });
+        let prepared = prepare_forwarded_window(
+            Launch {
+                cwd: Some(dir.path().as_os_str().to_owned()),
+                command: Some(vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf started > started".into(),
+                ]),
+                environment: Vec::new(),
+                umask: Some(0o077),
+            },
+            wallpaper_test_events(),
+        );
         assert_eq!(prepared.umask, Some(0o077));
         assert!(prepared.command.flatten().is_some());
         assert!(!marker.exists());
@@ -2902,15 +2916,18 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn child_environment_keeps_the_wayland_display_but_not_the_inherited_socket() {
-        let prepared = prepare_forwarded_window(Launch {
-            cwd: None,
-            command: None,
-            environment: vec![
-                ("WAYLAND_SOCKET".into(), "42".into()),
-                ("WAYLAND_DISPLAY".into(), "wayland-2".into()),
-            ],
-            umask: None,
-        });
+        let prepared = prepare_forwarded_window(
+            Launch {
+                cwd: None,
+                command: None,
+                environment: vec![
+                    ("WAYLAND_SOCKET".into(), "42".into()),
+                    ("WAYLAND_DISPLAY".into(), "wayland-2".into()),
+                ],
+                umask: None,
+            },
+            wallpaper_test_events(),
+        );
         assert_eq!(
             prepared.environment.unwrap().as_ref(),
             &[(
@@ -2933,12 +2950,15 @@ mod tests {
         let script = dir.path().join("test-shell");
         std::fs::write(&script, "#!/bin/sh\n: > ready\nexec /bin/cat\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let prepared = prepare_forwarded_window(Launch {
-            cwd: Some(dir.path().as_os_str().to_owned()),
-            command: None,
-            environment: vec![("SHELL".into(), script.into_os_string())],
-            umask: None,
-        });
+        let prepared = prepare_forwarded_window(
+            Launch {
+                cwd: Some(dir.path().as_os_str().to_owned()),
+                command: None,
+                environment: vec![("SHELL".into(), script.into_os_string())],
+                umask: None,
+            },
+            wallpaper_test_events(),
+        );
         let (events, replies) = mpsc::channel();
         let deadline = Instant::now() + Duration::from_secs(5);
         let shell = start_shell(
@@ -3047,6 +3067,7 @@ mod tests {
             ]))),
             None,
             None,
+            wallpaper_test_events(),
         );
         prepared
             .render_thread_handle
@@ -3122,12 +3143,15 @@ mod tests {
                 ]
             };
             let forwarded_path = dir.path().join(format!("forwarded-{umask:o}"));
-            let mut prepared = prepare_forwarded_window(Launch {
-                cwd: Some(dir.path().as_os_str().to_owned()),
-                command: Some(command(&forwarded_path)),
-                environment: Vec::new(),
-                umask: Some(umask),
-            });
+            let mut prepared = prepare_forwarded_window(
+                Launch {
+                    cwd: Some(dir.path().as_os_str().to_owned()),
+                    command: Some(command(&forwarded_path)),
+                    environment: Vec::new(),
+                    umask: Some(umask),
+                },
+                wallpaper_test_events(),
+            );
             prepared
                 .render_thread_handle
                 .set(thread::current())
@@ -3152,7 +3176,8 @@ mod tests {
             else {
                 panic!("expected follow-up window launch");
             };
-            let mut follow_up = prepare_local_window(launch, &|| false).unwrap();
+            let mut follow_up =
+                prepare_local_window(launch, &|| false, wallpaper_test_events()).unwrap();
             follow_up
                 .render_thread_handle
                 .set(thread::current())
@@ -3182,6 +3207,7 @@ mod tests {
             WindowStart::Session(Some(LaunchCommand::Argv(vec!["/bin/cat".into()]))),
             None,
             None,
+            wallpaper_test_events(),
         );
         let mut permitted = config41::Config::default();
         permitted.feature_permissions.macros = config41::ProgramAllowlist::AllowAll;
