@@ -18,6 +18,11 @@ use crate::screen::scroll::ScrollRegion;
 
 pub const KITTY_UNICODE_PLACEHOLDER: char = '\u{10EEEE}';
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PendingKittyRoot {
+    pub(crate) placement_id: Option<u32>,
+}
+
 pub fn is_kitty_unicode_placeholder_cell(cell: &str) -> bool {
     cell.starts_with(KITTY_UNICODE_PLACEHOLDER)
 }
@@ -35,12 +40,34 @@ pub(crate) struct ImageLayout {
     pub rows: u32,
 }
 
+#[derive(Clone, Copy)]
+enum ImageFit {
+    Stretch,
+    PreserveAspect,
+    Kitty,
+}
+
 pub(crate) fn image_layout(
-    (width, height): (u32, u32),
+    source: (u32, u32),
     bounds: (Option<u32>, Option<u32>),
     preserve_aspect: bool,
+    cell_size: (u32, u32),
+    offsets: (u32, u32),
+) -> Option<ImageLayout> {
+    let fit = if preserve_aspect {
+        ImageFit::PreserveAspect
+    } else {
+        ImageFit::Stretch
+    };
+    fit_image_layout(source, bounds, cell_size, offsets, fit)
+}
+
+fn fit_image_layout(
+    (width, height): (u32, u32),
+    bounds: (Option<u32>, Option<u32>),
     (cell_width, cell_height): (u32, u32),
     (x, y): (u32, u32),
+    fit: ImageFit,
 ) -> Option<ImageLayout> {
     if width == 0 || height == 0 || x >= cell_width || y >= cell_height {
         return None;
@@ -56,7 +83,10 @@ pub(crate) fn image_layout(
     }
     let (mut fitted_width, mut fitted_height) =
         (available.0.unwrap_or(width), available.1.unwrap_or(height));
-    if preserve_aspect {
+    if !matches!(fit, ImageFit::Stretch) {
+        // Kitty's renderer keeps fractional dimensions. Include any partial
+        // pixel on an unbounded axis when counting cells occupied by the image.
+        let cover_unbounded_axis = matches!(fit, ImageFit::Kitty);
         let match_width = match available {
             (Some(w), Some(h)) => {
                 Some(u64::from(w) * u64::from(height) <= u64::from(h) * u64::from(width))
@@ -66,8 +96,22 @@ pub(crate) fn image_layout(
             (None, None) => None,
         };
         match match_width {
-            Some(true) => fitted_height = scaled_dimension(height, fitted_width, width)?,
-            Some(false) => fitted_width = scaled_dimension(width, fitted_height, height)?,
+            Some(true) => {
+                fitted_height = scaled_dimension(
+                    height,
+                    fitted_width,
+                    width,
+                    cover_unbounded_axis && box_height.is_none(),
+                )?;
+            }
+            Some(false) => {
+                fitted_width = scaled_dimension(
+                    width,
+                    fitted_height,
+                    height,
+                    cover_unbounded_axis && box_width.is_none(),
+                )?;
+            }
             None => {}
         }
     }
@@ -102,8 +146,16 @@ fn scaled_dimension(
     source: u32,
     target: u32,
     other_source: u32,
+    round_up: bool,
 ) -> Option<u32> {
-    u32::try_from((u64::from(source) * u64::from(target) / u64::from(other_source)).max(1)).ok()
+    let numerator = u64::from(source) * u64::from(target);
+    let denominator = u64::from(other_source);
+    let pixels = if round_up {
+        numerator.div_ceil(denominator)
+    } else {
+        numerator / denominator
+    };
+    u32::try_from(pixels.max(1)).ok()
 }
 
 pub(crate) fn kitty_image_layout(
@@ -114,15 +166,15 @@ pub(crate) fn kitty_image_layout(
 ) -> Option<ImageLayout> {
     let width = columns.checked_mul(cell_width)?;
     let height = rows.checked_mul(cell_height)?;
-    image_layout(
+    fit_image_layout(
         source,
         (
             (columns != 0).then_some(width),
             (rows != 0).then_some(height),
         ),
-        true,
         (cell_width, cell_height),
         offsets,
+        ImageFit::Kitty,
     )
 }
 

@@ -22,6 +22,7 @@ use crate::Screen;
 use crate::Terminal;
 use crate::TerminalLimits;
 use crate::Viewport;
+use crate::image::PendingKittyRoot;
 use crate::image::PlacementParent;
 use crate::screen;
 
@@ -38,7 +39,7 @@ pub struct KittyFileRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct KittyRootRevision {
-    ticket: Arc<()>,
+    ticket: Arc<PendingKittyRoot>,
     image: Option<(u32, u64)>,
 }
 
@@ -134,7 +135,9 @@ pub(super) fn record_file_requests(
     for request in requests {
         if let Some(key) = root {
             pending.retain(|_, ticket| ticket.strong_count() > 0);
-            let ticket = Arc::new(());
+            let placement_id =
+                (cmd.action == b'T' && cmd.placement_id != 0).then_some(cmd.placement_id);
+            let ticket = Arc::new(PendingKittyRoot { placement_id });
             pending.insert(key, Arc::downgrade(&ticket));
             request.root = Some(KittyRootRevision {
                 ticket,
@@ -153,13 +156,24 @@ pub(super) fn invalidate_deleted_roots(
     terminal: &mut Terminal,
     cmd: &KittyCommand,
 ) {
+    let store = &terminal.images.kitty_images;
     let pending = &mut terminal.images.pending_kitty_roots;
     match cmd.delete.to_ascii_lowercase() {
-        b'i' if cmd.placement_id == 0 && cmd.image_id != 0 => {
-            pending.remove(&cmd.image_id);
-        }
-        b'n' if cmd.placement_id == 0 && cmd.image_number != 0 => {
-            if let Some(id) = terminal.images.kitty_images.resolve_existing_id(cmd) {
+        b'i' | b'n' => {
+            let id = if cmd.delete.eq_ignore_ascii_case(&b'i') {
+                (cmd.image_id != 0).then_some(cmd.image_id)
+            } else if cmd.image_number != 0 {
+                store.resolve_existing_id(cmd)
+            } else {
+                None
+            };
+            if let Some(id) = id
+                && (cmd.placement_id == 0
+                    || pending
+                        .get(&id)
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|ticket| ticket.placement_id == Some(cmd.placement_id)))
+            {
                 pending.remove(&id);
             }
         }
@@ -729,6 +743,30 @@ pub(super) mod tests {
                 term.kitty_images().get(47).unwrap().frames[0].pixels,
                 [255, 0, 0, 255]
             );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_pending_named_kitty_placement_prevents_it_from_appearing() {
+        let path = write_temp_payload("deleted-pending-slot", &[255, 0, 0, 255]);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        for (selector, placement, canceled) in [('I', 9, true), ('i', 9, true), ('I', 8, false)] {
+            let mut term = TestTerm::new_80x24();
+            term.process(
+                format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=47,p=9,C=1;{encoded}\x1b\\").as_bytes(),
+            );
+            let request = term.effects.kitty_file_requests.pop().unwrap();
+            term.process(format!("\x1b_Ga=d,d={selector},i=47,p={placement}\x1b\\").as_bytes());
+
+            let response = term.inner.apply_prepared_kitty_file(request.prepare());
+            let status = if canceled { "ENOENT" } else { "OK" };
+            assert_eq!(
+                response.host_bytes,
+                format!("\x1b_Gi=47,p=9;{status}\x1b\\").as_bytes()
+            );
+            assert_eq!(term.kitty_images().get(47).is_none(), canceled);
+            assert_eq!(visible_images(&term).is_empty(), canceled);
         }
         std::fs::remove_file(path).unwrap();
     }

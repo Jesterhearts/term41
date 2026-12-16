@@ -169,6 +169,27 @@ fn finite_playback_only_schedules_redraws_until_the_last_visible_frame() {
 }
 
 #[test]
+fn loading_playback_only_schedules_redraws_for_timed_frames() {
+    let now = Instant::now();
+    let mut store = store();
+    append(&mut store, [255, 255, 255, 255], "z=-1", now);
+    append(&mut store, [0, 255, 0, 255], "z=20", now);
+    append(&mut store, [0, 0, 255, 255], "z=-1", now);
+    control(&mut store, "r=1,z=10,s=2", now);
+
+    for (ms, next) in [(0, Some(10)), (10, None), (30, None)] {
+        let frame = store
+            .presentation(7, now + Duration::from_millis(ms))
+            .unwrap();
+        assert_eq!(frame.next_frame_in, next.map(Duration::from_millis));
+    }
+    assert_eq!(
+        pixels(&store, now + Duration::from_millis(30)),
+        [0, 255, 0, 255]
+    );
+}
+
+#[test]
 fn root_gap_and_stop_resume_use_one_shared_clock() {
     let now = Instant::now();
     let mut store = store();

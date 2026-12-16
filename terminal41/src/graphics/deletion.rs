@@ -251,7 +251,7 @@ fn remove_positioned_kitty(
                 rendered_base,
             )?;
             // All rows of the image use the anchor row's horizontal scale.
-            let col = image_screen_column(&screen.grid.rows, row, col);
+            let col = lifecycle_ops::active_image_screen_column(screen, rendered_base, row, col);
             (image.is_kitty && matches(image, (row, col))).then_some(image.id)
         })
         .collect();
@@ -342,10 +342,34 @@ fn placement_intersects_col(
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
     use crate::graphics::tests::kitty_placeholder;
     use crate::graphics::tests::kitty_virtual_rgba;
     use crate::graphics::tests::visible_images;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn kitty_cursor_and_deletion_include_fractionally_covered_rows() {
+        let mut term = TestTerm::new(5, 5, 50, 16, 8);
+        let pixels = BASE64.encode([255, 0, 0, 255].repeat(10 * 21));
+        term.process(format!("\x1b_Ga=T,f=32,s=10,v=21,i=7,c=1;{pixels}\x1b\\").as_bytes());
+
+        let images = visible_images(&term);
+        let (_, _, _, height) = images[0]
+            .cell_fit
+            .unwrap()
+            .kitty_rect((10, 21), (8.0, 16.0))
+            .unwrap();
+        assert!(height > 16.0 && height < 17.0);
+        let cursor_after_image = term.cursor();
+        term.process(b"\x1b_Ga=d,d=y,y=2\x1b\\");
+        assert_eq!(
+            (cursor_after_image, visible_images(&term).len()),
+            ((2, 1), 0)
+        );
+    }
 
     #[test]
     fn kitty_cursor_movement_and_deletion_agree_at_the_right_margin() {

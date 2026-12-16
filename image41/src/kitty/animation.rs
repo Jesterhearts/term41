@@ -199,19 +199,20 @@ fn playback_position(
         let last = position.index + 1 == image.frames.len();
         if elapsed < gap {
             position.elapsed = elapsed;
+            let has_later_timed_frame = || {
+                image.frames[position.index + 1..]
+                    .iter()
+                    .any(|frame| !frame.gap.is_zero())
+            };
             let changes_frame = match image.mode {
-                PlaybackMode::Loading => !last,
+                PlaybackMode::Loading => has_later_timed_frame(),
                 PlaybackMode::Running => {
                     // Ending the last loop holds its last timed frame, even if
                     // gapless frames follow it.
                     let final_loop = image
                         .loop_limit
                         .is_some_and(|limit| limit.saturating_sub(position.completed_loops) <= 1);
-                    timed_frames > 1
-                        && (!final_loop
-                            || image.frames[position.index + 1..]
-                                .iter()
-                                .any(|frame| !frame.gap.is_zero()))
+                    timed_frames > 1 && (!final_loop || has_later_timed_frame())
                 }
                 PlaybackMode::Stopped => false,
             };

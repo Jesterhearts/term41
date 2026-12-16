@@ -382,7 +382,7 @@ fn visible_physical_images<'a>(
         append_visible_physical_images(
             &mut visible,
             &screen.images,
-            &screen.grid.rows,
+            |row, col| image_screen_column(&screen.grid.rows, row, col),
             0,
             None,
             cell_size,
@@ -403,7 +403,7 @@ fn visible_physical_images<'a>(
         append_visible_physical_images(
             &mut visible,
             &block.images,
-            &block.grid.rows,
+            |row, col| image_screen_column(&block.grid.rows, row, col),
             rendered_base,
             Some(block_bottom),
             cell_size,
@@ -420,7 +420,7 @@ fn visible_physical_images<'a>(
     append_visible_physical_images(
         &mut visible,
         &screen.images,
-        &screen.grid.rows,
+        |row, col| active_image_screen_column(screen, rendered_base, row, col),
         rendered_base,
         None,
         cell_size,
@@ -435,11 +435,37 @@ fn visible_physical_images<'a>(
     visible
 }
 
+pub(super) fn active_image_screen_column(
+    screen: &Screen,
+    rendered_base: usize,
+    row: i64,
+    col: i64,
+) -> i64 {
+    if row >= 0 {
+        return image_screen_column(&screen.grid.rows, row, col);
+    }
+    let rendered_row = rendered_base as i64 + row;
+    if rendered_row < 0 {
+        return col;
+    }
+    // Virtual descendants stay in the active image map even if the text
+    // that anchors them has moved into a completed command block.
+    let mut end = rendered_base as i64;
+    for block in screen.archive.blocks().iter().rev() {
+        let start = end - screen::command_block_rendered_rows_len(block) as i64 - 1;
+        if rendered_row >= start {
+            return image_screen_column(&block.grid.rows, rendered_row - start, col);
+        }
+        end = start;
+    }
+    col
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_visible_physical_images<'a>(
     visible: &mut Vec<VisibleImage>,
     images: &BTreeMap<u64, PlacedImage>,
-    rows: &std::collections::VecDeque<crate::Row>,
+    screen_column: impl Fn(i64, i64) -> i64,
     rendered_base: usize,
     block_bottom: Option<usize>,
     cell_size: (u32, u32),
@@ -476,7 +502,7 @@ fn append_visible_physical_images<'a>(
             continue;
         }
         let screen_row = rendered_row - viewport_top as i64;
-        let col = image_screen_column(rows, row, col);
+        let col = screen_column(row, col);
         let reaches_viewport = if img.is_kitty {
             kitty_image_reaches_viewport(
                 img,
@@ -1837,6 +1863,32 @@ mod tests {
         assert_eq!(images[0].kitty_image_id, Some(42));
         assert_eq!(images[0].screen_row, 0);
         assert_eq!(images[0].screen_col, 0);
+    }
+
+    #[test]
+    fn a_virtual_kitty_child_keeps_its_column_on_an_archived_double_width_row() {
+        let mut term = TestTerm::new(15, 6, 100, 16, 8);
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,U=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=42,H=2,q=2;AP8A/w==\x1b\\");
+        term.process("\x1b#6\x1b[38;5;42m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
+        let child_col = |term: &TestTerm| {
+            term_visible_images(term)
+                .into_iter()
+                .find(|image| image.kitty_image_id == Some(8))
+                .unwrap()
+                .screen_col
+        };
+        assert_eq!(child_col(&term), 4);
+        term.process(b"\x1b]133;A\x07new");
+        assert_eq!(term.active.archive.blocks().len(), 1);
+        assert_eq!(child_col(&term), 4);
+
+        term.process(b"\x1b_Ga=d,d=x,x=5,q=2\x1b\\");
+        assert!(
+            term_visible_images(&term)
+                .iter()
+                .all(|image| image.kitty_image_id != Some(8))
+        );
     }
 
     #[test]
