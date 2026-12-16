@@ -43,6 +43,29 @@ fn startup_displayed_tab(
         .or_else(|| retained().next())
 }
 
+fn prepare_software_terminal_frame(
+    snapshot: &Arc<terminal41::TermSnapshot>,
+    startup_grid: Option<(u32, u32)>,
+    tab: &super::InputEndpoint,
+    row_pitch: impl FnOnce(&terminal41::TermSnapshot) -> f32,
+    script_status: Option<(&crate::scripting::StatusText, u64)>,
+) -> renderer::PreparedTerminalFrame {
+    if !snapshot.synchronized_update_active
+        && startup_grid.is_some_and(|grid| grid != (snapshot.viewport_cols, snapshot.total_rows))
+    {
+        // No resized grid has been published yet. Pending frames can paint
+        // controls even if the terminal worker has stopped publishing.
+        return renderer::prepare_pending_terminal_frame(snapshot, &tab.route);
+    }
+    renderer::prepare_terminal_frame(
+        snapshot,
+        &tab.route,
+        &tab.terminal,
+        row_pitch,
+        script_status,
+    )
+}
+
 pub(crate) fn present_startup_frame(
     host: &mut WindowHost,
     window: &Arc<Window>,
@@ -111,17 +134,10 @@ pub(crate) fn present_startup_frame(
         .find(|tab| tab.id == tab_id)
         .map(|tab| fit_startup_tab(tab, presenter, size));
     let snapshot = tab.snapshot_output.lock().read().clone();
-    let frozen = snapshot.synchronized_update_active;
-    if !frozen
-        && startup_grid.is_some_and(|grid| grid != (snapshot.viewport_cols, snapshot.total_rows))
-    {
-        // The PTY thread requests a redraw when it publishes the resized grid.
-        return false;
-    }
-    let Some(frame) = renderer::prepare_terminal_frame(
+    let frame = prepare_software_terminal_frame(
         &snapshot,
-        &tab.route,
-        &tab.terminal,
+        startup_grid,
+        tab,
         |snap| {
             renderer41::layout::FrameLayout::snapshot_row_pitch(
                 presenter.font_system().cell_height,
@@ -136,12 +152,11 @@ pub(crate) fn present_startup_frame(
                 .as_ref()
                 .map(|status| (status, script.generation))
         }),
-    ) else {
-        return false;
-    };
+    );
     let editing_tab = host.input.active_tab.filter(|active| *active == tab_id);
-    let interaction =
+    let mut interaction =
         InteractionPresentation::capture(&host.render.input_state.lock(), editing_tab);
+    frame.filter_interaction(&mut interaction);
     let maximized = window.is_maximized();
 
     let delay = presenter.present(
@@ -165,8 +180,7 @@ pub(crate) fn present_startup_frame(
     frame.commit_if_presented(&tab.route, success);
     if success {
         host.render.input_state.lock().last_presented_tab = Some(tab_id);
-        if !host.startup.launch_presented {
-            host.startup.launch_presented = true;
+        if frame.acknowledge_launch(&mut host.startup.launch_presented) {
             host.render
                 .event_proxy
                 .send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
@@ -224,6 +238,55 @@ fn established_surfaces_keep_retrying_after_the_startup_failure_limit() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn software_can_paint_controls_while_the_resized_grid_is_unpublished() {
+    let (tab, _pty, _reader) = super::test_pty(
+        TabId(1),
+        terminal41::test_support::TestTerm::new_80x24().inner,
+        "exec cat",
+    );
+    let publish = || {
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut tab.terminal.lock());
+        output.read().clone()
+    };
+    let prepare =
+        |snapshot, grid| prepare_software_terminal_frame(snapshot, grid, &tab, |_| 16.0, None);
+    let stale = publish();
+    tab.terminal.lock().resize(40, 10);
+    let mut launch_presented = false;
+    for grid in [Some((40, 10)), None] {
+        let pending = prepare(&stale, grid);
+        assert!(!pending.acknowledge_launch(&mut launch_presented));
+        assert!(!launch_presented);
+        assert!(pending.mode().is_frozen());
+        assert!(pending.scene.snapshot.rows.is_empty());
+        assert!(pending.scene.snapshot.input_caret.is_none());
+        pending.commit_if_presented(&tab.route, true);
+        assert!(tab.route.presented.lock().is_none());
+    }
+
+    let resized = publish();
+    let first = prepare(&resized, Some((40, 10)));
+    assert!(first.acknowledge_launch(&mut launch_presented));
+    assert!(launch_presented);
+    assert!(!first.acknowledge_launch(&mut launch_presented));
+    assert!(!first.mode().is_frozen());
+    assert_eq!(first.scene.snapshot.viewport_cols, 40);
+    first.commit_if_presented(&tab.route, true);
+
+    // No worker is running. A later resize can keep painting controls over
+    // the previous scene indefinitely without sampling the live terminal.
+    tab.terminal.lock().resize(30, 8);
+    for grid in [Some((30, 8)), None] {
+        let pending = prepare(&resized, grid);
+        assert!(pending.mode().is_frozen());
+        assert!(Arc::ptr_eq(&pending.scene.snapshot, &first.scene.snapshot));
+        assert!(Arc::ptr_eq(&pending.scene.images, &first.scene.images));
+        assert_eq!(pending.scene.blink_sampled_at, first.scene.blink_sampled_at);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn synchronized_scene_survives_failed_presentation_handoff_and_resume() {
     use renderer41::frame_state::TerminalFrameMode;
 
@@ -240,7 +303,7 @@ fn synchronized_scene_survives_failed_presentation_handoff_and_resume() {
         output.read().clone()
     };
     let prepare = |snap: &Arc<terminal41::TermSnapshot>| {
-        renderer::prepare_terminal_frame(snap, &tab.route, &tab.terminal, |_| 16.0, None).unwrap()
+        prepare_software_terminal_frame(snap, None, &tab, |_| 16.0, None)
     };
     let text =
         |frame: &renderer::PreparedTerminalFrame| frame.scene.snapshot.rows[0].cells.concat();
@@ -251,7 +314,9 @@ fn synchronized_scene_survives_failed_presentation_handoff_and_resume() {
     live.commit_if_presented(&tab.route, true);
 
     let incoming = publish(b" ready\x1b[?2026h partial");
-    let capture = prepare(&incoming);
+    let capture = prepare_software_terminal_frame(&incoming, Some((40, 10)), &tab, |_| 16.0, None);
+    let mut launch_presented = false;
+    assert!(capture.acknowledge_launch(&mut launch_presented));
     assert!(matches!(
         capture.mode(),
         TerminalFrameMode::Frozen { refresh_rows: true }

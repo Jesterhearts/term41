@@ -51,6 +51,7 @@ use winit::window::Window;
 
 #[cfg(any(feature = "hardware-accelerated", test))]
 use self::sticky_prompt::apply_to_snapshot as apply_sticky_prompt;
+use self::tab_presentation::InteractionPresentation;
 use crate::app::WindowLifecycleEvent;
 use crate::app::WindowProxy;
 use crate::renderer::command_editor_config::CommandEditorConfigSync;
@@ -99,7 +100,7 @@ cfg_if::cfg_if! {
             TAB_SPARK_INTERVAL, activity_animates, should_suspend_terminal_area,
         };
         use terminal41::VisibleImage;
-        use self::tab_presentation::{InteractionPresentation, TabBarPresentation};
+        use self::tab_presentation::TabBarPresentation;
     }
 }
 
@@ -293,6 +294,7 @@ enum TerminalFrameSource {
     NewCapture,
     PreviousPresentation,
     ChromeOnly,
+    PendingSnapshot { reuse_rows: bool },
 }
 
 pub(crate) struct PreparedTerminalFrame {
@@ -302,6 +304,19 @@ pub(crate) struct PreparedTerminalFrame {
 }
 
 impl PreparedTerminalFrame {
+    fn new(
+        route: &session::SessionRoute,
+        scene: session::PresentedTerminalScene,
+        source: TerminalFrameSource,
+    ) -> Self {
+        let captured_selection = session::captured_selection_for_scene(route, &scene);
+        Self {
+            scene,
+            source,
+            captured_selection,
+        }
+    }
+
     pub(crate) fn mode(&self) -> TerminalFrameMode {
         match self.source {
             TerminalFrameSource::Live => TerminalFrameMode::Live,
@@ -310,6 +325,51 @@ impl PreparedTerminalFrame {
             },
             TerminalFrameSource::NewCapture | TerminalFrameSource::ChromeOnly => {
                 TerminalFrameMode::Frozen { refresh_rows: true }
+            }
+            TerminalFrameSource::PendingSnapshot { reuse_rows } => TerminalFrameMode::Frozen {
+                refresh_rows: !reuse_rows,
+            },
+        }
+    }
+
+    fn is_pending_snapshot(&self) -> bool {
+        matches!(self.source, TerminalFrameSource::PendingSnapshot { .. })
+    }
+
+    /// After a successful paint, mark the launch complete unless the terminal
+    /// snapshot is still pending.
+    pub(crate) fn acknowledge_launch(
+        &self,
+        launch_presented: &mut bool,
+    ) -> bool {
+        if *launch_presented || self.is_pending_snapshot() {
+            return false;
+        }
+        *launch_presented = true;
+        true
+    }
+
+    pub(crate) fn filter_interaction(
+        &self,
+        interaction: &mut InteractionPresentation,
+    ) {
+        if self.is_pending_snapshot() {
+            // Terminal-local input belongs to the new rows and cursor. Window
+            // controls and their dialogs can still update over the old scene.
+            interaction.command_editor = None;
+            interaction.overlays.image_hover_pointer = None;
+            if interaction
+                .overlays
+                .preedit
+                .as_ref()
+                .is_some_and(|preedit| {
+                    matches!(
+                        preedit.field,
+                        renderer41::PreeditField::Terminal | renderer41::PreeditField::Find
+                    )
+                })
+            {
+                interaction.overlays.preedit = None;
             }
         }
     }
@@ -330,13 +390,47 @@ impl PreparedTerminalFrame {
     }
 }
 
+fn chrome_only_scene(incoming: &terminal41::TermSnapshot) -> session::PresentedTerminalScene {
+    session::PresentedTerminalScene {
+        snapshot: Arc::new(renderer41::frame_state::initial_synchronized_snapshot(
+            incoming,
+        )),
+        images: Arc::new([]),
+        blink_sampled_at: Instant::now(),
+    }
+}
+
+pub(crate) fn prepare_pending_terminal_frame(
+    incoming: &terminal41::TermSnapshot,
+    route: &session::SessionRoute,
+) -> PreparedTerminalFrame {
+    let previous = route.presented.lock().clone();
+    let reuse_rows = previous.is_some();
+    let scene = previous.unwrap_or_else(|| {
+        let mut scene = chrome_only_scene(incoming);
+        let snapshot = Arc::make_mut(&mut scene.snapshot);
+        snapshot.rows.clear();
+        snapshot.status_line_row = None;
+        snapshot.status_display = terminal41::StatusDisplayKind::None;
+        snapshot.total_rows = snapshot.viewport_rows;
+        snapshot.search_active = false;
+        snapshot.search = None;
+        scene
+    });
+    PreparedTerminalFrame::new(
+        route,
+        scene,
+        TerminalFrameSource::PendingSnapshot { reuse_rows },
+    )
+}
+
 pub(crate) fn prepare_terminal_frame(
     incoming: &Arc<terminal41::TermSnapshot>,
     route: &session::SessionRoute,
     terminal: &Mutex<terminal41::Terminal>,
     row_pitch: impl FnOnce(&terminal41::TermSnapshot) -> f32,
     script_status: Option<(&StatusText, u64)>,
-) -> Option<PreparedTerminalFrame> {
+) -> PreparedTerminalFrame {
     let (mut scene, source) = if incoming.synchronized_update_active {
         let (scene, is_new) =
             session::scene_for_synchronized_update(incoming, route.presented.lock().clone());
@@ -352,21 +446,15 @@ pub(crate) fn prepare_terminal_frame(
             };
             (scene, source)
         } else {
-            (
-                session::PresentedTerminalScene {
-                    snapshot: Arc::new(renderer41::frame_state::initial_synchronized_snapshot(
-                        incoming,
-                    )),
-                    images: Arc::new([]),
-                    blink_sampled_at: Instant::now(),
-                },
-                TerminalFrameSource::ChromeOnly,
-            )
+            (chrome_only_scene(incoming), TerminalFrameSource::ChromeOnly)
         }
     } else {
         let terminal = terminal.lock();
         if !terminal.matches_render_snapshot(incoming) {
-            return None;
+            drop(terminal);
+            // The producer can change the terminal before it publishes again.
+            // Keep the last complete scene so the chrome can still repaint.
+            return prepare_pending_terminal_frame(incoming, route);
         }
         let sampled_at = Instant::now();
         let images = terminal41::view::visible_image_sources_at_pitch(
@@ -402,12 +490,7 @@ pub(crate) fn prepare_terminal_frame(
             generation,
         );
     }
-    let captured_selection = session::captured_selection_for_scene(route, &scene);
-    Some(PreparedTerminalFrame {
-        scene,
-        source,
-        captured_selection,
-    })
+    PreparedTerminalFrame::new(route, scene, source)
 }
 
 #[cfg(all(test, unix))]
@@ -434,7 +517,6 @@ fn synchronized_status_refresh_preserves_host_text_and_does_not_repeat_script_te
             |_| 16.0,
             Some((&script, 1)),
         )
-        .unwrap()
     };
     let status_text = |frame: &PreparedTerminalFrame| {
         let snapshot = &frame.scene.snapshot;
@@ -462,6 +544,82 @@ fn synchronized_status_refresh_preserves_host_text_and_does_not_repeat_script_te
         StatusDisplayKind::HostWritable
     );
     assert_eq!(status_text(&host_writable).trim_end(), "host status");
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn unpublished_terminal_output_keeps_the_last_painted_scene_available() {
+    let (tab, _endpoint, _reader) = test_support::test_tab_pty(TabId(1), "exec cat");
+    let mut processor = terminal41::TerminalProcessor::new();
+    let mut publish = |bytes: &[u8]| {
+        let mut terminal = tab.terminal.lock();
+        processor.process_bytes(&mut terminal, bytes);
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
+        output.read().clone()
+    };
+    let prepare =
+        |snapshot| prepare_terminal_frame(snapshot, &tab.route, &tab.terminal, |_| 16.0, None);
+    let initial = publish(b"first\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
+    let painted = prepare(&initial);
+    assert_eq!(painted.scene.images.len(), 1);
+    painted.commit_if_presented(&tab.route, true);
+
+    let next = publish(b" second");
+    publish(b"\x1b[2Jthird");
+    for outdated in [&initial, &next] {
+        let frame = prepare_terminal_frame(
+            outdated,
+            &tab.route,
+            &tab.terminal,
+            |_| panic!("outdated rows must not sample live images"),
+            None,
+        );
+        assert!(frame.mode().is_frozen());
+        assert!(frame.is_pending_snapshot());
+        assert!(Arc::ptr_eq(&frame.scene.snapshot, &painted.scene.snapshot));
+        assert!(Arc::ptr_eq(&frame.scene.images, &painted.scene.images));
+        assert_eq!(frame.scene.blink_sampled_at, painted.scene.blink_sampled_at);
+        frame.commit_if_presented(&tab.route, true);
+    }
+
+    let latest = publish(b"");
+    let resumed = prepare(&latest);
+    assert!(!resumed.mode().is_frozen());
+    resumed.commit_if_presented(&tab.route, true);
+    assert!(Arc::ptr_eq(
+        &tab.route.presented.lock().as_ref().unwrap().snapshot,
+        &latest,
+    ));
+}
+
+#[cfg(all(test, unix, feature = "hardware-accelerated"))]
+#[test]
+fn resizing_without_a_live_publisher_stops_terminal_frame_wakeups() {
+    let (tab, _endpoint, _reader) = test_support::test_tab_pty(TabId(1), "exec cat");
+    let incoming = {
+        let mut terminal = tab.terminal.lock();
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
+        output.read().clone()
+    };
+    let prepare = || prepare_terminal_frame(&incoming, &tab.route, &tab.terminal, |_| 16.0, None);
+    let painted = prepare();
+    painted.commit_if_presented(&tab.route, true);
+
+    tab.terminal.lock().resize(40, 10);
+    let resized = prepare();
+    assert!(Arc::ptr_eq(
+        &resized.scene.snapshot,
+        &painted.scene.snapshot
+    ));
+    let expired_deadline = Some(Duration::ZERO);
+    assert_eq!(
+        terminal_blink_wait(
+            resized.mode().is_frozen(),
+            expired_deadline,
+            expired_deadline
+        ),
+        None,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1049,7 +1207,7 @@ impl RenderHost {
         let output = tab.snapshot_output.lock();
         let snap = output.output_buffer();
         let cursor_blinks = terminal_cursor_blinks(snap);
-        let synchronized = self.terminal_area_suspended || snap.synchronized_update_active;
+        let terminal_frozen = self.terminal_area_suspended || snap.synchronized_update_active;
         drop(output);
         let spark = self.tabs.iter().any(|tab| {
             activity_animates(tab.snapshot_output.lock().output_buffer().activity.as_ref())
@@ -1061,7 +1219,7 @@ impl RenderHost {
             .filter_map(|image| image.next_frame_in)
             .min();
         terminal_blink_wait(
-            synchronized,
+            terminal_frozen,
             cursor_blinks.then(|| renderer.cursor_blink_wait()),
             renderer.text_blink_wait(),
         )
@@ -1650,7 +1808,7 @@ impl RenderHost {
             script_output.title.as_deref(),
         );
 
-        let interaction =
+        let mut interaction =
             InteractionPresentation::capture(&self.input_state.lock(), Some(active_tab_id));
         let controls = WindowControls {
             hovered: interaction.hovered_button,
@@ -1661,8 +1819,15 @@ impl RenderHost {
                 .map(|m| (m.x, m.hovered_item)),
         };
 
-        let Some(mut frame) = prepare_terminal_frame(
-            &snapshots[active_idx],
+        // Check for a newer publication after preparing chrome, without
+        // waiting for another snapshot reader.
+        let newest = tab
+            .snapshot_output
+            .try_lock()
+            .map(|mut output| output.read().clone());
+        let incoming = newest.as_ref().unwrap_or(&snapshots[active_idx]);
+        let mut frame = prepare_terminal_frame(
+            incoming,
             &tab.route,
             &tab.terminal,
             |snap| renderer.terminal_row_pitch(&self.font_system, !tab_infos.is_empty(), snap),
@@ -1670,10 +1835,10 @@ impl RenderHost {
                 .status_text
                 .as_ref()
                 .map(|status| (status, self.script_status_generation)),
-        ) else {
-            return;
-        };
-        let frozen = frame.mode().is_frozen();
+        );
+        frame.filter_interaction(&mut interaction);
+        let mode = frame.mode();
+        let frozen = mode.is_frozen();
         let selection_changed = captured_selection_changed(
             self.painted_captured_selection.as_ref(),
             frame.captured_selection.as_ref(),
@@ -1681,13 +1846,18 @@ impl RenderHost {
         let suspend_terminal_area = should_suspend_terminal_area(
             active_tab_id,
             self.last_rendered_tab_id,
-            frame.source == TerminalFrameSource::PreviousPresentation && !selection_changed,
+            matches!(
+                mode,
+                TerminalFrameMode::Frozen {
+                    refresh_rows: false
+                }
+            ) && !selection_changed,
             renderer.terminal_layer_needs_repaint(),
         );
 
-        // Reject stale snapshots before acquiring a swapchain image. Vulkan
-        // can retain an acquired image if we drop it without presenting it.
-        // Acquire without holding any locks because vsync can block here.
+        // Select a complete scene before acquiring the swapchain image. Vulkan
+        // can retain an acquired image if we drop it without presenting it,
+        // and acquiring can block on vsync.
         let Some(acquired) = renderer.acquire_frame() else {
             return;
         };
@@ -1721,15 +1891,14 @@ impl RenderHost {
         if let Some(presented) = presented {
             self.terminal_area_suspended = frozen;
             self.last_rendered_tab_id = Some(active_tab_id);
-            self.last_visible_images = frame.scene.images;
-            self.painted_captured_selection = frame.captured_selection;
             self.input_state.lock().last_presented_tab = Some(active_tab_id);
-            if !self.launch_presented {
+            if frame.acknowledge_launch(&mut self.launch_presented) {
                 tracing::debug!("Presented first GPU frame");
-                self.launch_presented = true;
                 self.proxy
                     .send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
             }
+            self.last_visible_images = frame.scene.images;
+            self.painted_captured_selection = frame.captured_selection;
             self.update_ime_cursor_area(presented.ime_anchor);
         }
     }
@@ -2003,11 +2172,11 @@ impl Drop for RenderHost {
 
 #[cfg(feature = "hardware-accelerated")]
 fn terminal_blink_wait(
-    synchronized: bool,
+    terminal_frozen: bool,
     cursor: Option<Duration>,
     text: Option<Duration>,
 ) -> Option<Duration> {
-    if synchronized {
+    if terminal_frozen {
         return None;
     }
     cursor.into_iter().chain(text).min()
