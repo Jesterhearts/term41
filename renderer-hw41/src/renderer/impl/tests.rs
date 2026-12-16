@@ -495,3 +495,22 @@ mod geometry_tests {
         }
     }
 }
+
+#[test]
+fn glyph_atlas_retries_are_delayed_and_bounded() {
+    let now = Instant::now();
+    let mut retries = 0;
+    let deadline = Some(now + Duration::from_millis(16));
+    assert_eq!(glyph_retry_deadline(&mut retries, false, now), None);
+    assert_eq!(glyph_retry_deadline(&mut retries, true, now), deadline);
+    assert_eq!(glyph_retry_deadline(&mut retries, true, now), deadline);
+    assert_eq!(glyph_retry_deadline(&mut retries, true, now), deadline);
+    assert_eq!(glyph_retry_deadline(&mut retries, true, now), None);
+
+    assert_eq!(glyph_retry_deadline(&mut retries, true, now), deadline);
+    assert_eq!(glyph_retry_deadline(&mut retries, false, now), None);
+    assert_eq!(glyph_retry_deadline(&mut retries, true, now), deadline);
+    assert_eq!(glyph_retry_deadline(&mut retries, true, now), deadline);
+    assert_eq!(glyph_retry_deadline(&mut retries, true, now), deadline);
+    assert_eq!(glyph_retry_deadline(&mut retries, true, now), None);
+}

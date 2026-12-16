@@ -32,9 +32,7 @@ fn vs_main(in: VsInput) -> VsOutput {
     var out: VsOutput;
     let ndc = (2.0 * in.pos / screen_size.xy - 1.0) * vec2<f32>(1.0, -1.0);
     out.position = vec4<f32>(ndc, 0.0, 1.0);
-    // Keep UVs in atlas pixel coordinates. Glyph quads are already emitted in
-    // physical pixels, so loading by integer texel avoids normalized sampler
-    // boundary decisions that can shimmer on fractional-DPI compositors.
+    // Convert atlas pixel coordinates to normalized UVs for nearest sampling.
     out.uv = in.uv / atlas_size;
     out.color = in.color;
     out.flags = in.flags;

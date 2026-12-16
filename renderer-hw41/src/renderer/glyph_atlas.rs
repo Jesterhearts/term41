@@ -81,7 +81,7 @@ pub struct GlyphAtlas {
     frame_pins: HashMap<AtlasKey, Arc<Entry>>,
     bindings: [Option<wgpu::BindGroup>; MAX_ATLAS_PAGES],
     drcs_id: u64,
-    overflow_reported: bool,
+    capacity_missed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -93,8 +93,14 @@ struct AtlasKey {
 
 #[derive(Default)]
 struct Entry {
-    resident: OnceLock<Option<Resident>>,
+    resident: OnceLock<Result<Resident, AtlasMiss>>,
     referenced: AtomicBool,
+}
+
+#[derive(Debug)]
+enum AtlasMiss {
+    TooLarge,
+    Pinned,
 }
 
 struct Resident {
@@ -257,7 +263,7 @@ impl GlyphAtlas {
             frame_pins: HashMap::new(),
             bindings: Default::default(),
             drcs_id: 0,
-            overflow_reported: false,
+            capacity_missed: false,
         }
     }
 
@@ -271,7 +277,11 @@ impl GlyphAtlas {
             "previous glyph frame was not submitted"
         );
         self.drcs_id = drcs_generation;
-        self.overflow_reported = false;
+        self.capacity_missed = false;
+    }
+
+    pub(super) fn capacity_missed(&self) -> bool {
+        self.capacity_missed
     }
 
     /// Release pins only after commands using this frame's slots are submitted.
@@ -312,26 +322,35 @@ impl GlyphAtlas {
             drcs_id: if glyph.is_drcs() { self.drcs_id } else { 0 },
         };
         if let Some(entry) = self.frame_pins.get(&key) {
-            return entry.resident.get()?.as_ref().map(|resident| resident.slot);
+            return entry
+                .resident
+                .get()?
+                .as_ref()
+                .ok()
+                .map(|resident| resident.slot);
         }
 
         let shared = &self.shared;
         let entry = shared.pin(key);
         let resident = entry.resident.get_or_init(|| {
             let result = shared.populate(device, queue, font_system, request, key);
-            if result.is_none() {
+            if result.is_err() {
                 // A later frame can retry once another window releases its
                 // pins.
                 shared.shard(&key).write().unwrap().remove(&key);
             }
             result
         });
-        let Some(resident) = resident else {
-            if !self.overflow_reported {
-                warn!("glyph atlas could not fit all visible glyphs");
-                self.overflow_reported = true;
+        let resident = match resident {
+            Ok(resident) => resident,
+            Err(AtlasMiss::TooLarge) => return None,
+            Err(AtlasMiss::Pinned) => {
+                if !self.capacity_missed {
+                    warn!("glyph atlas could not fit all visible glyphs");
+                    self.capacity_missed = true;
+                }
+                return None;
             }
-            return None;
         };
         let slot = resident.slot;
         if let Some(binding) = &resident.binding {
@@ -350,11 +369,11 @@ impl GlyphAtlasResources {
         font_system: &FontSystem,
         request: GlyphRasterRequest<'_>,
         key: AtlasKey,
-    ) -> Option<Resident> {
+    ) -> Result<Resident, AtlasMiss> {
         // Only the entry limit precludes every miss. When texture space runs
         // out, a smaller glyph may still fit without eviction.
         if self.full_at.load(Ordering::Acquire) == self.releases.load(Ordering::Acquire) {
-            return None;
+            return Err(AtlasMiss::Pinned);
         }
         let glyph = request.rasterize(font_system);
 
@@ -368,7 +387,7 @@ impl GlyphAtlasResources {
                     "glyph {} too large for atlas page ({}x{})",
                     request.glyph_id, glyph.width, glyph.height
                 );
-                return None;
+                return Err(AtlasMiss::TooLarge);
             };
             Some(dimensions)
         };
@@ -383,7 +402,7 @@ impl GlyphAtlasResources {
         };
         let mut atlas = self.allocator.lock().unwrap();
         if atlas.clock.len() == atlas.capacity && !atlas.evict_unused(self) {
-            return None;
+            return Err(AtlasMiss::Pinned);
         }
         let upload = if let Some(dimensions) = dimensions {
             let tile = loop {
@@ -391,7 +410,7 @@ impl GlyphAtlasResources {
                     break tile;
                 }
                 if !atlas.evict_unused(self) {
-                    return None;
+                    return Err(AtlasMiss::Pinned);
                 }
             };
             slot.page_index = tile.page_index;
@@ -417,7 +436,7 @@ impl GlyphAtlasResources {
             }
             binding
         });
-        Some(Resident { slot, binding })
+        Ok(Resident { slot, binding })
     }
 }
 
@@ -946,6 +965,7 @@ mod tests {
         atlas.begin_frame(1);
         let first = cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 0).unwrap();
         assert!(cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 1).is_none());
+        assert!(atlas.capacity_missed());
         let hit = cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 0).unwrap();
         assert_eq!(
             (hit.page_index, hit.x(), hit.y()),
@@ -955,6 +975,7 @@ mod tests {
         atlas.end_frame();
 
         atlas.begin_frame(1);
+        assert!(!atlas.capacity_missed());
         let next = cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 1).unwrap();
         assert_eq!(
             (next.page_index, next.x(), next.y()),
@@ -962,6 +983,22 @@ mod tests {
         );
         queue.submit([]);
         atlas.end_frame();
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn glyphs_larger_than_the_device_limit_do_not_request_a_retry() {
+        let (device, queue) = graphics_device();
+        let mut resources = GlyphAtlasResources::new(&device);
+        resources.device_texture_limit = 32;
+        let mut atlas = GlyphAtlas::from_resources(Arc::new(resources));
+        let mut fonts = FontSystem::new(None, 18.0, 1);
+        fonts.cell_width = 64;
+        fonts.cell_height = 64;
+        let glyphs = downloadable_glyphs(255);
+        atlas.begin_frame(1);
+        assert!(cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 0).is_none());
+        assert!(!atlas.capacity_missed());
     }
 
     #[test]

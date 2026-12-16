@@ -161,6 +161,7 @@ pub struct Renderer {
     /// `notify_bell` re-arms it.
     bell_started: Option<Instant>,
     frame_retry_at: Option<Instant>,
+    glyph_retries: u8,
     surface_occluded: bool,
 
     /// Show the OSC 133 shell-integration gutter on the left edge. When
@@ -675,6 +676,7 @@ impl Renderer {
             bg_alpha: (effective_opacity * 255.0) as u8,
             bell_started: None,
             frame_retry_at: None,
+            glyph_retries: 0,
             surface_occluded: false,
             gutter_enabled,
             terminal_rows: SnapshotRows::default(),
@@ -1181,6 +1183,11 @@ impl Renderer {
         );
         self.image_atlas.end_frame();
         self.glyph_atlas.end_frame();
+        self.frame_retry_at = glyph_retry_deadline(
+            &mut self.glyph_retries,
+            presented && self.glyph_atlas.capacity_missed(),
+            Instant::now(),
+        );
         presented.then_some(PresentedFrame { ime_anchor })
     }
 
@@ -1201,6 +1208,22 @@ impl Renderer {
     pub fn notify_bell(&mut self) {
         self.bell_started = Some(Instant::now());
     }
+}
+
+fn glyph_retry_deadline(
+    retries: &mut u8,
+    capacity_missed: bool,
+    now: Instant,
+) -> Option<Instant> {
+    // Releasing the frame pins can make room on a subsequent frame. Limit
+    // automatic redraws if the visible working set still cannot fit.
+    const MAX_GLYPH_RETRIES: u8 = 3;
+    if !capacity_missed || *retries >= MAX_GLYPH_RETRIES {
+        *retries = 0;
+        return None;
+    }
+    *retries += 1;
+    Some(now + Duration::from_millis(16))
 }
 
 fn surface_alpha_config(

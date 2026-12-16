@@ -737,6 +737,7 @@ mod tests {
     ) {
         use image41::background::BackgroundFrame;
         use image41::background::BackgroundPlayback;
+        use renderer41::layout::ClipRect;
         use renderer41::layout::FrameLayout;
         use renderer41::layout::order_image_layers;
         use renderer41::paint::cell_background_spans;
@@ -858,6 +859,29 @@ mod tests {
         ];
         let mut ordered_images = images.each_ref();
         let layers = order_image_layers(&mut ordered_images, &layout);
+        for (subpixel_clip, visible) in [
+            (ClipRect { right: 1.5, ..clip }, false),
+            (
+                ClipRect {
+                    right: 1.75,
+                    ..clip
+                },
+                true,
+            ),
+            (ClipRect { top: 0.75, ..clip }, false),
+            (ClipRect { top: 0.5, ..clip }, true),
+        ] {
+            let geometry = build_image_geometry(
+                &device,
+                &queue,
+                &mut image_atlas,
+                renderer41::TabId(1),
+                layers.behind_background,
+                &layout,
+                subpixel_clip,
+            );
+            assert_eq!(!geometry.batches.is_empty(), visible);
+        }
         let mut image_geometry = |images| {
             build_image_geometry(
                 &device,

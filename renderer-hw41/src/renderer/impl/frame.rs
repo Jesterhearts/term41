@@ -78,9 +78,13 @@ pub(super) fn build_image_geometry(
         let z = image_vertex_z(draw_index, draw_count);
         let clip = content_clip.for_image(vis, layout);
         let (base_x, base_y, display_width, display_height) = layout.image_rect(vis);
-        if base_x.max(clip.left) >= (base_x + display_width).min(clip.right)
-            || base_y.max(clip.top) >= (base_y + display_height).min(clip.bottom)
-        {
+        let clip = ClipRect {
+            left: clip.left.max(base_x),
+            top: clip.top.max(base_y),
+            right: clip.right.min(base_x + display_width),
+            bottom: clip.bottom.min(base_y + display_height),
+        };
+        if !covers_pixel_centers(clip) {
             continue;
         }
         let Some(pixels) = ImagePixels::new(
@@ -104,7 +108,7 @@ pub(super) fn build_image_geometry(
                 right: clip.right.min(target_x(region.src_x + region.width)),
                 bottom: clip.bottom.min(target_y(region.src_y + region.height)),
             };
-            if tile_clip.left >= tile_clip.right || tile_clip.top >= tile_clip.bottom {
+            if !covers_pixel_centers(tile_clip) {
                 continue;
             }
             let tile =
@@ -135,6 +139,16 @@ pub(super) fn build_image_geometry(
         }
     }
     geometry
+}
+
+fn covers_pixel_centers(clip: ClipRect) -> bool {
+    // An image batch changes terminal compositing, so emit one only if it can
+    // draw a pixel.
+    // The rasterizer includes centers on the top and left edges and excludes
+    // those on the bottom and right edges.
+    let pixel_start = |edge: f32| (edge - 0.5).ceil();
+    pixel_start(clip.left) < pixel_start(clip.right)
+        && pixel_start(clip.top) < pixel_start(clip.bottom)
 }
 
 pub(super) fn surface_clear_color(
