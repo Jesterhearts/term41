@@ -34,6 +34,7 @@ const START_WORKER: u8 = b'\n';
 
 const WORKER_ARG: &str = "--internal-lua-worker";
 const WORKER_DEADLINE: Duration = Duration::from_secs(3);
+const IDLE_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_MESSAGE_BYTES: u64 = 128 * 1024;
 
@@ -126,6 +127,8 @@ fn supervise_channels(
     mut now: impl FnMut() -> Instant,
 ) -> io::Result<()> {
     let mut next = None;
+    let mut last_input: Option<ScriptInput> = None;
+    let mut next_periodic_update = None;
     let mut deadline = None;
     loop {
         let mut received = false;
@@ -142,18 +145,34 @@ fn supervise_channels(
         if received {
             input_consumed();
         }
-        if let Some(input) = next.take() {
-            match input_tx.try_send(input) {
-                Ok(()) => {
-                    deadline.get_or_insert_with(|| now() + WORKER_DEADLINE);
+        let now = now();
+        // Send only one request at a time. The worker waits for the next
+        // snapshot between calls, so idle time never uses its execution budget.
+        if deadline.is_none() {
+            if next.is_none() && next_periodic_update.is_some_and(|at| at <= now) {
+                next.clone_from(&last_input);
+            }
+            if let Some(input) = next.take() {
+                match input_tx.try_send(input.clone()) {
+                    Ok(()) => {
+                        // The first request loads the script. Run its first
+                        // update immediately after it finishes loading.
+                        next_periodic_update = Some(if last_input.is_none() {
+                            now
+                        } else {
+                            now + IDLE_UPDATE_INTERVAL
+                        });
+                        last_input = Some(input);
+                        deadline = Some(now + WORKER_DEADLINE);
+                    }
+                    Err(mpsc::TrySendError::Full(_)) => next = Some(input),
+                    Err(mpsc::TrySendError::Disconnected(_)) => {}
                 }
-                Err(mpsc::TrySendError::Full(input)) => next = Some(input),
-                Err(mpsc::TrySendError::Disconnected(_)) => {}
             }
         }
-        match receive_worker_output(output_rx, deadline, now())? {
+        match receive_worker_output(output_rx, deadline, now)? {
             WorkerReply::Update(output) => {
-                deadline = Some(now() + WORKER_DEADLINE);
+                deadline = None;
                 report(output);
             }
             WorkerReply::Finished => return Ok(()),
@@ -234,6 +253,88 @@ fn lua_execution_budget_starts_with_the_first_forwarded_snapshot() {
             result.unwrap();
         } else {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn periodic_lua_calls_get_a_full_budget_after_idle() {
+    let started = Instant::now();
+    let first_update = started + Duration::from_millis(20);
+    let periodic_update = first_update + IDLE_UPDATE_INTERVAL;
+    for duration in [
+        WORKER_DEADLINE - Duration::from_millis(500),
+        WORKER_DEADLINE + Duration::from_nanos(1),
+    ] {
+        let (send_update, updates) = mpsc::channel();
+        let (input_tx, worker_inputs) = mpsc::sync_channel(1);
+        let (send_reply, replies) = mpsc::sync_channel(1);
+        let initial = ScriptInput::default();
+        let changed = ScriptInput {
+            tab_id: 1,
+            ..ScriptInput::default()
+        };
+        send_update.send(initial.clone()).unwrap();
+        let report_count = std::cell::Cell::new(0);
+        let mut poll = 0;
+        let result = supervise_channels(
+            &updates,
+            &input_tx,
+            &replies,
+            &|_| report_count.set(report_count.get() + 1),
+            &|| {},
+            || {
+                poll += 1;
+                let reply = |at| {
+                    send_reply
+                        .send((at, Some(ScriptOutput::default())))
+                        .unwrap();
+                    at
+                };
+                match poll {
+                    1 => started,
+                    2 => {
+                        assert_eq!(worker_inputs.try_recv().unwrap(), initial);
+                        reply(started + Duration::from_millis(10))
+                    }
+                    3 => first_update,
+                    4 => {
+                        assert_eq!(worker_inputs.try_recv().unwrap(), initial);
+                        reply(first_update + Duration::from_millis(10))
+                    }
+                    5 => periodic_update - Duration::from_millis(1),
+                    6 => {
+                        assert_eq!(worker_inputs.try_recv(), Err(mpsc::TryRecvError::Empty));
+                        periodic_update
+                    }
+                    7 => {
+                        assert_eq!(worker_inputs.try_recv().unwrap(), initial);
+                        send_update.send(changed.clone()).unwrap();
+                        periodic_update + Duration::from_millis(10)
+                    }
+                    8 => periodic_update + Duration::from_millis(20),
+                    9 => {
+                        assert_eq!(worker_inputs.try_recv(), Err(mpsc::TryRecvError::Empty));
+                        reply(periodic_update + duration)
+                    }
+                    10 => periodic_update + duration,
+                    11 => {
+                        assert_eq!(worker_inputs.try_recv().unwrap(), changed);
+                        let finished = periodic_update + duration + Duration::from_millis(10);
+                        send_reply.send((finished, None)).unwrap();
+                        finished
+                    }
+                    _ => panic!("worker should have finished"),
+                }
+            },
+        );
+        if duration <= WORKER_DEADLINE {
+            result.unwrap();
+            assert_eq!(report_count.get(), 3);
+        } else {
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert_eq!(report_count.get(), 2);
         }
     }
 }

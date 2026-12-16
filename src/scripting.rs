@@ -9,11 +9,8 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::sync::mpsc::RecvTimeoutError;
 use std::thread;
 use std::thread::Thread;
-use std::time::Duration;
-use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use config41::ScriptPermissions;
@@ -46,7 +43,6 @@ const MAX_SCRIPT_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_LUA_BYTES: usize = 16 * 1024 * 1024;
 const INSTRUCTION_CHECK_INTERVAL: u32 = 1000;
 const INSTRUCTION_CHECKS_PER_CALL: u32 = 1000;
-const SCRIPT_IDLE_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
 static LIVE_SUPERVISORS: AtomicUsize = AtomicUsize::new(0);
 
@@ -473,17 +469,8 @@ fn run_script(
     if !publish(context_output(&context, None)) {
         return;
     }
-    let mut next_update = Instant::now();
-    loop {
-        match rx.recv_timeout(next_update.saturating_duration_since(Instant::now())) {
-            Ok(input) => {
-                set_latest_script_input(&context, input);
-                drain_pending_script_input(&context, &rx);
-            }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-        let update_started = Instant::now();
+    while let Ok(input) = rx.recv() {
+        set_latest_script_input(&context, input);
         budget.set(INSTRUCTION_CHECKS_PER_CALL);
         let result = call_update(&lua);
         let exhausted = budget.get() == 0;
@@ -491,7 +478,6 @@ fn run_script(
         if !publish(context_output(&context, error)) || exhausted {
             break;
         }
-        next_update = next_script_update_deadline(update_started, Instant::now());
     }
 }
 
@@ -546,25 +532,6 @@ fn set_latest_script_input(
         context.output = ScriptOutput::default();
     }
     context.input = input;
-}
-
-fn drain_pending_script_input(
-    context: &Arc<Mutex<ScriptContext>>,
-    rx: &mpsc::Receiver<ScriptInput>,
-) {
-    while let Ok(input) = rx.try_recv() {
-        set_latest_script_input(context, input);
-    }
-}
-
-fn next_script_update_deadline(
-    update_started: Instant,
-    update_finished: Instant,
-) -> Instant {
-    update_started
-        .checked_add(SCRIPT_IDLE_UPDATE_INTERVAL)
-        .filter(|deadline| *deadline > update_finished)
-        .unwrap_or(update_finished)
 }
 
 fn sandboxed_lua(permissions: ScriptPermissions) -> mlua::Result<Lua> {
@@ -881,6 +848,8 @@ fn publish_script_output_if_changed(
 mod tests {
     use std::fs;
     use std::path::Path;
+    use std::time::Duration;
+    use std::time::Instant;
 
     use super::*;
 
@@ -1337,25 +1306,6 @@ terminal.set_status_text(terminal.current_cwd())
             output.load().status_text,
             Some(StatusText::Append("ok".to_owned()))
         );
-    }
-
-    #[test]
-    fn next_script_update_deadline_throttles_fast_updates() {
-        let started = Instant::now();
-        let finished = started + Duration::from_millis(10);
-
-        assert_eq!(
-            next_script_update_deadline(started, finished),
-            started + SCRIPT_IDLE_UPDATE_INTERVAL
-        );
-    }
-
-    #[test]
-    fn next_script_update_deadline_keeps_slow_updates_continuous() {
-        let started = Instant::now();
-        let finished = started + SCRIPT_IDLE_UPDATE_INTERVAL + Duration::from_millis(10);
-
-        assert_eq!(next_script_update_deadline(started, finished), finished);
     }
 
     #[test]
