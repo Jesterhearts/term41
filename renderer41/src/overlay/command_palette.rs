@@ -1,3 +1,4 @@
+use smol_str::SmolStr;
 use unicode_segmentation::UnicodeSegmentation;
 
 use super::Label;
@@ -104,6 +105,30 @@ fn palette_layout(
     })
 }
 
+fn action_label_cells(
+    fonts: &mut font41::FontSystem,
+    label: &str,
+    cols: usize,
+) -> Vec<SmolStr> {
+    let whole = super::cells(fonts, label, cols);
+    if whole.iter().map(|cell| cell.len()).sum::<usize>() == label.len() {
+        return whole;
+    }
+
+    // Keep both the action and its qualifier visible, such as "Set log ...
+    // error".
+    let ellipsis = "\u{2026}";
+    let width = super::columns(fonts, ellipsis);
+    let Some(budget) = cols.checked_sub(width).filter(|&budget| budget > 0) else {
+        return whole;
+    };
+    let mut prefix = super::cells(fonts, label, budget / 2);
+    let (suffix, suffix_cols) = super::trailing_columns(fonts, label, budget - prefix.len());
+    prefix.extend(super::cells(fonts, ellipsis, width));
+    prefix.extend(super::cells(fonts, suffix, suffix_cols));
+    prefix
+}
+
 pub fn command_palette(
     palette_view: &CommandPaletteView,
     layout: &FrameLayout,
@@ -195,7 +220,7 @@ pub fn command_palette(
         }
 
         overlay.labels.push(Label {
-            cells: super::cells(fonts, label, text_cells),
+            cells: action_label_cells(fonts, label, text_cells),
             x: text_x,
             y: row_y,
             color: text_fg,
@@ -251,7 +276,47 @@ mod tests {
         assert!(overlay.rects.iter().any(|paint| {
             paint.rect.0 == caret_x && paint.rect.1 == query.y + 2.0 && paint.rect.2 == 1.0
         }));
-        assert_eq!(overlay.labels[1].cells.len(), 4);
+        let label = &overlay.labels[1].cells;
+        assert!(label.len() <= 5);
+        assert!(label.concat().contains('\u{2026}'));
+    }
+
+    #[test]
+    fn narrow_palette_shows_each_log_level() {
+        use config41::keybindings::Action;
+
+        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        let layout = FrameLayout::new(&fonts, 0, true, 320);
+        let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
+        let labels = Action::command_palette_actions()
+            .into_iter()
+            .filter(|action| matches!(action, Action::SetLogLevel(_)))
+            .map(|action| action.palette_label().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(labels.len(), 6);
+        let view = CommandPaletteView {
+            query: "Set log level".into(),
+            labels,
+            selected: 5,
+            show_cursor: true,
+        };
+        let overlay = command_palette(
+            &view,
+            &layout,
+            &style,
+            (18.0 * layout.cell_w, 320.0),
+            None,
+            &mut fonts,
+        );
+        assert_eq!(overlay.labels.len(), 7);
+        for (row, full_label) in overlay.labels[1..].iter().zip(&view.labels) {
+            assert!(row.cells.len() <= 16);
+            assert!(
+                row.cells
+                    .concat()
+                    .ends_with(full_label.split(' ').next_back().unwrap())
+            );
+        }
     }
 
     #[test]

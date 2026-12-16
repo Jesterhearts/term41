@@ -582,19 +582,21 @@ fn preedit_grapheme_range(
     start: usize,
     end: usize,
 ) -> (usize, usize) {
-    let grapheme_at = |byte| {
+    let grapheme_at = |byte, include_intersected| {
         let mut offset = 0;
         for (col, cell) in cells.iter().enumerate() {
             // Empty continuation cells belong to the preceding grapheme.
-            if !cell.is_empty() && offset >= byte {
+            if !cell.is_empty()
+                && (offset >= byte || (include_intersected && byte < offset + cell.len()))
+            {
                 return col;
             }
             offset += cell.len();
         }
         cells.len()
     };
-    let start = grapheme_at(start);
-    (start, grapheme_at(end).max(start))
+    let start = grapheme_at(start, start < end);
+    (start, grapheme_at(end, false).max(start))
 }
 
 #[cfg(test)]
@@ -845,7 +847,7 @@ mod tests {
             sticky_prompt_at_top: false,
         };
         let text = "\u{754c}z";
-        let draw = |cursor| {
+        let draw = |text: &str, cursor| {
             preedit(
                 snap,
                 &crate::PreeditState {
@@ -858,14 +860,17 @@ mod tests {
             )
         };
         let after_wide = "\u{754c}".len();
-        let before = draw(Some((0, 0)));
-        let after = draw(Some((after_wide, after_wide)));
-        let selected = draw(Some((0, after_wide)));
-        assert_eq!(draw(None).rects.len(), 2);
+        let before = draw(text, Some((0, 0)));
+        let after = draw(text, Some((after_wide, after_wide)));
+        let selected = draw(text, Some((0, after_wide)));
+        assert_eq!(draw(text, None).rects.len(), 2);
         assert_eq!(before.rects[2].rect.0, 12.0);
         assert_eq!(after.rects[2].rect.0, 28.0);
         assert_eq!(after.rects[2].rect.2, 1.0);
         assert_eq!(selected.rects[2].rect.2, 16.0);
+        let selected_accent = draw("e\u{301}x", Some((1, 3)));
+        assert_eq!(selected_accent.rects[2].rect.0, 12.0);
+        assert_eq!(selected_accent.rects[2].rect.2, 8.0);
     }
 
     #[test]
@@ -1081,6 +1086,8 @@ mod tests {
         assert_eq!(range("hi", 0, 2, 2), (0, 2));
         assert_eq!(range("abcde", 0, 5, 3), (0, 3));
         assert_eq!(range("あいう", 3, 6, 4), (2, 4));
+        assert_eq!(range("e\u{301}x", 0, 1, 2), (0, 1));
+        assert_eq!(range("e\u{301}x", 1, 1, 2), (1, 1));
         assert_eq!(range("e\u{301}x", 3, 4, 2), (1, 2));
     }
 }

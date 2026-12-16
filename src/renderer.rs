@@ -1377,7 +1377,7 @@ impl RenderHost {
             Action::CloseWindow if !self.close.quit_pending() => self.request_close_window(None),
             Action::CloseWindow => {}
             Action::PasteAsBackground => {
-                self.handle_paste_as_background();
+                self.handle_paste_as_background(std::thread::Builder::spawn);
             }
             Action::ClearPastedBackground => {
                 self.finish_clear_pasted_background(clear_pasted_backgrounds());
@@ -1389,7 +1389,13 @@ impl RenderHost {
 
     // -- Background-image actions ------------------------------------------
 
-    fn handle_paste_as_background(&mut self) {
+    fn handle_paste_as_background(
+        &mut self,
+        spawn: impl FnOnce(
+            std::thread::Builder,
+            Box<dyn FnOnce() + Send>,
+        ) -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) {
         if self.wallpaper_paste.is_some() {
             return;
         }
@@ -1399,9 +1405,9 @@ impl RenderHost {
         let generation = begin_wallpaper_paste();
         let canceled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_canceled = canceled.clone();
-        let worker = std::thread::Builder::new()
-            .name("wallpaper-paste".into())
-            .spawn(move || {
+        let worker = spawn(
+            std::thread::Builder::new().name("wallpaper-paste".into()),
+            Box::new(move || {
                 let result = read_wallpaper_paste(generation, &worker_canceled);
                 let staging = result
                     .as_ref()
@@ -1413,13 +1419,20 @@ impl RenderHost {
                     let _ = staging_released.recv();
                     drop(staging);
                 }
-            });
-        if worker.is_ok() {
-            self.wallpaper_paste = Some(WallpaperPasteWorker {
-                result: Some(receiver),
-                canceled,
-                _release_staging: release_staging,
-            });
+            }),
+        );
+        match worker {
+            Ok(_) => {
+                self.wallpaper_paste = Some(WallpaperPasteWorker {
+                    result: Some(receiver),
+                    canceled,
+                    _release_staging: release_staging,
+                });
+            }
+            Err(error) => {
+                warn!("paste-as-background: could not start wallpaper worker: {error}");
+                self.fire_ui_bell();
+            }
         }
     }
 
@@ -2657,6 +2670,24 @@ pub(crate) mod test_support {
         let tab = tab_from_pty(id, &endpoint, pty, Default::default());
         (tab, endpoint, reader)
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn wallpaper_paste_reports_worker_spawn_failure() {
+    use crate::app::AppEvent;
+
+    let (mut window, messages) = crate::window_host::headless_host();
+    let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
+
+    renderer.handle_paste_as_background(|_, _| Err(std::io::Error::other("spawn failed")));
+
+    assert!(renderer.wallpaper_paste.is_none());
+    assert!(
+        messages
+            .try_iter()
+            .any(|event| matches!(event, AppEvent::Window(_, WindowMessage::SoftwareBell)))
+    );
 }
 
 #[cfg(all(test, unix))]

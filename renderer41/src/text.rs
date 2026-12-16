@@ -552,7 +552,7 @@ pub(crate) fn preedit_window(
 
     let boundary = text
         .grapheme_indices(true)
-        .find(|(byte, _)| *byte >= start)
+        .find(|(byte, grapheme)| *byte >= start || (start < end && *byte + grapheme.len() > start))
         .map_or(text.len(), |(byte, _)| byte);
 
     // Reserve space for the selection before filling in preceding context.
@@ -680,6 +680,14 @@ fn truncate_measured_label(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipped_preedit_keeps_the_grapheme_intersecting_the_start_of_selection() {
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let (offset, cells) = preedit_window("ae\u{301}x", (2, 4), 1, &mut fonts);
+        assert_eq!(offset, 1);
+        assert_eq!(cells.concat(), "e\u{301}");
+    }
 
     #[test]
     fn drcs_geometry_class_buckets_to_nearest_compatible_size() {
