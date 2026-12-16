@@ -30,6 +30,7 @@ use crate::screen::scroll;
 use crate::screen::scroll::ScrollRegion;
 
 mod sized;
+use sized::extend_sized_predecessor;
 pub(crate) use sized::put_sized_text;
 
 #[derive(Clone, Copy)]
@@ -204,25 +205,20 @@ fn repeat_char(
     grapheme_mode: bool,
     legacy_emoji_compatibility: bool,
 ) {
-    if grapheme_mode {
-        put_char_to_target(
-            screen,
-            viewport,
-            target,
-            cell.text,
-            insert_mode,
-            Some(cell.width),
-        );
-    } else {
-        put_char_impl(
-            screen,
-            viewport,
-            target,
-            cell.text,
-            insert_mode,
-            legacy_emoji_compatibility,
-        );
+    if !grapheme_mode
+        && legacy_emoji_compatibility
+        && is_legacy_emoji_zero_width_control(&cell.text)
+    {
+        screen.charset.single_shift = None;
+        return;
     }
+    let width = if grapheme_mode {
+        Some(cell.width)
+    } else {
+        screen.charset.single_shift = None;
+        legacy_emoji_scalar_width_override(&cell.text)
+    };
+    put_char_to_target(screen, viewport, target, cell.text, insert_mode, width);
 }
 
 pub(crate) fn translated_codepoint(
@@ -424,7 +420,8 @@ pub(crate) fn put_grapheme_text(
             put_char_to_target(screen, viewport, target, mapped, insert_mode, Some(1));
             screen.grapheme_continuation = false;
         } else if screen.grapheme_continuation
-            && let Some((text, width)) = extend_sized_predecessor(screen, viewport, target, scalar)
+            && let Some((text, width)) =
+                extend_sized_predecessor(screen, viewport, target, scalar, insert_mode)
         {
             set_target_last_char(screen, target, text, width);
             screen.grapheme_continuation = true;
@@ -549,16 +546,7 @@ fn extend_grapheme(
         col
     };
     let skip_lower_slice = next_col != col;
-    let style = CellStyle {
-        fg: row.fg[col],
-        fg_index: row.fg_index[col],
-        bg: row.bg[col],
-        bg_index: row.bg_index[col],
-        attrs: row.attrs[col],
-        underline_color: row.underline_color[col],
-        underline_index: row.underline_index[col],
-        link: row.links[col],
-    };
+    let style = cell_style(row, col);
     let needs_relocation = overhang || skip_lower_slice;
     let relocation = if needs_relocation && (!overhang || (can_wrap && width <= cols)) {
         sized::WriteFit::relocate_grapheme(screen, viewport, col, width, overhang)
@@ -668,7 +656,8 @@ fn put_char_impl(
     insert_mode: bool,
     legacy_emoji_compatibility: bool,
 ) {
-    if let Some((text, width)) = extend_sized_predecessor(screen, viewport, target, &s) {
+    if let Some((text, width)) = extend_sized_predecessor(screen, viewport, target, &s, insert_mode)
+    {
         set_target_last_char(screen, target, text, width);
         return;
     }
@@ -1122,6 +1111,22 @@ fn fill_row_style(
     row.links[col..col + width].fill(style.link);
 }
 
+fn cell_style(
+    row: &Row,
+    col: usize,
+) -> CellStyle {
+    CellStyle {
+        fg: row.fg[col],
+        fg_index: row.fg_index[col],
+        bg: row.bg[col],
+        bg_index: row.bg_index[col],
+        attrs: row.attrs[col],
+        underline_color: row.underline_color[col],
+        underline_index: row.underline_index[col],
+        link: row.links[col],
+    }
+}
+
 #[inline(always)]
 fn screen_style(screen: &Screen) -> CellStyle {
     CellStyle {
@@ -1334,12 +1339,7 @@ fn target_shift_chars(
     match target {
         WriteTarget::Main { .. } => {
             let viewport = screen::screen_viewport(screen, viewport);
-            let end_col =
-                if (screen.left_margin..=screen.right_margin).contains(&(anchor_col as u32)) {
-                    screen.right_margin + 1
-                } else {
-                    viewport.cols
-                };
+            let end_col = insert_end_col(screen, &viewport, anchor_col as u32);
             grid::shift_chars(
                 &mut screen.grid,
                 &mut screen.cursor,
@@ -1354,6 +1354,18 @@ fn target_shift_chars(
                 status_shift_chars(status, count);
             }
         }
+    }
+}
+
+fn insert_end_col(
+    screen: &Screen,
+    viewport: &Viewport,
+    anchor_col: u32,
+) -> u32 {
+    if (screen.left_margin..=screen.right_margin).contains(&anchor_col) {
+        screen.right_margin + 1
+    } else {
+        viewport.cols
     }
 }
 
@@ -1481,43 +1493,6 @@ fn wrapped_predecessor(
     Some((prev_row, right.checked_sub(1)?))
 }
 
-fn extend_sized_predecessor(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    target: WriteTarget,
-    suffix: &str,
-) -> Option<(SmolStr, usize)> {
-    if !matches!(target, WriteTarget::Main { .. }) || suffix.is_ascii() {
-        return None;
-    }
-    let active_row = screen::active_row_index(screen, viewport);
-    let (row, col) = if let Some(col) = screen.cursor.col.checked_sub(1) {
-        (active_row, col as usize)
-    } else {
-        wrapped_predecessor(screen, active_row)?
-    };
-    let slice = screen.grid.rows.get(row)?.sized_text_at(col)?;
-    if slice.row_offset != 0
-        || slice.columns().end != col + 1
-        || slice.text.len().saturating_add(suffix.len()) > crate::text_size::MAX_TEXT_BYTES
-    {
-        return None;
-    }
-    if crate::sized_grapheme_width(suffix) != 0 {
-        let previous = slice.text.graphemes(true).next_back()?;
-        let extended = format!("{previous}{suffix}");
-        if extended.graphemes(true).nth(1).is_some() {
-            return None;
-        }
-    }
-    let text = SmolStr::from(format!("{}{suffix}", slice.text));
-    let last = text.graphemes(true).next_back()?;
-    let repeat = (SmolStr::new(last), crate::sized_grapheme_width(last));
-    let col = slice.col;
-    grid::sized::replace_text(&mut screen.grid, row, col, text);
-    Some(repeat)
-}
-
 fn try_extend_prev_status_cell(
     screen: &mut Screen,
     s: &str,
@@ -1641,27 +1616,23 @@ fn soft_wrap(
     let viewport = &screen::screen_viewport(screen, viewport);
     let (col, region) = soft_wrap_destination(screen, viewport, screen.cursor.col);
     screen.cursor.col = col;
-    if matches!(region, ScrollRegion::Rectangle { .. }) {
-        if screen.cursor.row == screen.scroll_bottom {
-            scroll::scroll_up(screen, viewport, region, 1, preserve_top_origin_scrollback);
-        } else if screen.cursor.row < viewport.rows - 1 {
-            screen.cursor.row += 1;
-        }
-        return;
+    if !matches!(region, ScrollRegion::Rectangle { .. }) {
+        let r = screen::active_row_index(screen, viewport);
+        screen.grid.track_selection_row(r);
+        let row = &mut screen.grid.rows[r];
+        row.wrapped = true;
+        row.wrap_end = wrap_end.or_else(|| {
+            (row.line_attr != crate::screen::row::LineAttr::Normal)
+                .then(|| row.line_attr.display_cols(viewport.cols) as usize)
+        });
     }
-    let r = screen::active_row_index(screen, viewport);
-    screen.grid.track_selection_row(r);
-    let row = &mut screen.grid.rows[r];
-    row.wrapped = true;
-    row.wrap_end = wrap_end.or_else(|| {
-        (row.line_attr != crate::screen::row::LineAttr::Normal)
-            .then(|| row.line_attr.display_cols(viewport.cols) as usize)
-    });
     if screen.cursor.row == screen.scroll_bottom {
         scroll::scroll_up(screen, viewport, region, 1, preserve_top_origin_scrollback);
     } else if screen.cursor.row < viewport.rows - 1 {
         screen.cursor.row += 1;
     }
+    // A double-width destination can end before the left margin.
+    super::clamp_cursor_to_row_width(screen, viewport);
 }
 
 fn soft_wrap_destination(
@@ -1719,6 +1690,24 @@ mod tests {
         assert_eq!(term.cursor_col(), 1);
         assert!(term.visible_row(0).wrapped);
         assert_eq!(&term.row_text(1)[..1], "k");
+    }
+
+    #[test]
+    fn wrapping_to_a_double_width_row_clamps_the_left_margin() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            for split in 0..=3 {
+                let mut term = setup_term();
+                term.process(mode);
+                term.process(b"\x1b[2;1H\x1b#6\x1b[?69h\x1b[6;10s\x1b[1;10H");
+                term.process(&b"ABC"[..split]);
+                term.process(&b"ABC"[split..]);
+
+                assert_eq!(term.visible_row(0).cells()[9], "A");
+                assert_eq!(term.visible_row(1).cells()[4], "B");
+                assert_eq!(term.visible_row(2).cells()[5], "C");
+                assert_eq!(term.cursor(), (2, 6));
+            }
+        }
     }
 
     #[test]

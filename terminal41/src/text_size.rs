@@ -110,6 +110,8 @@ pub struct TextSlice {
     pub row_offset: u8,
     pub size: TextSize,
     pub text: SmolStr,
+    // Only an OSC 66 block written without an explicit width can grow.
+    pub(crate) natural_width: bool,
 }
 
 impl TextSlice {

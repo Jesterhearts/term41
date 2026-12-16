@@ -100,6 +100,7 @@ pub(crate) fn put_sized_text(
     let writer = SizedWriter {
         viewport,
         size: command.size,
+        natural_width: command.width == 0,
         insert_mode,
         preserve_scrollback,
     };
@@ -116,8 +117,9 @@ pub(crate) fn put_sized_text(
                 let target = WriteTarget::Main {
                     preserve_top_origin_scrollback: preserve_scrollback,
                 };
-                let extended = extend_sized_predecessor(screen, viewport, target, cluster)
-                    .or_else(|| try_extend_prev_main_cell(screen, viewport, cluster, false));
+                let extended =
+                    extend_sized_predecessor(screen, viewport, target, cluster, insert_mode)
+                        .or_else(|| try_extend_prev_main_cell(screen, viewport, cluster, false));
                 if let Some((text, width)) = extended {
                     set_target_last_char(screen, target, text, width);
                     screen.grapheme_continuation = true;
@@ -132,6 +134,7 @@ pub(crate) fn put_sized_text(
 struct SizedWriter<'a> {
     viewport: &'a Viewport,
     size: TextSize,
+    natural_width: bool,
     insert_mode: bool,
     preserve_scrollback: bool,
 }
@@ -214,12 +217,7 @@ impl SizedWriter<'_> {
         let col = screen.cursor.col as usize;
         let columns = col..col + width;
         if self.insert_mode {
-            let end_col = if (screen.left_margin..=screen.right_margin).contains(&screen.cursor.col)
-            {
-                screen.right_margin + 1
-            } else {
-                view.cols
-            };
+            let end_col = insert_end_col(screen, &view, screen.cursor.col);
             for offset in 0..height {
                 let mut cursor = screen.cursor;
                 cursor.row += offset;
@@ -264,6 +262,7 @@ impl SizedWriter<'_> {
                 width,
                 row_offset,
                 size: self.size,
+                natural_width: self.natural_width,
                 text: text.clone(),
             });
         }
@@ -280,6 +279,134 @@ impl SizedWriter<'_> {
         }
         screen.grapheme_continuation = true;
     }
+}
+
+pub(super) fn extend_sized_predecessor(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    target: WriteTarget,
+    suffix: &str,
+    insert_mode: bool,
+) -> Option<(SmolStr, usize)> {
+    if !matches!(target, WriteTarget::Main { .. }) || suffix.is_ascii() {
+        return None;
+    }
+    let active_row = screen::active_row_index(screen, viewport);
+    let (row, col) = if let Some(col) = screen.cursor.col.checked_sub(1) {
+        (active_row, col as usize)
+    } else {
+        wrapped_predecessor(screen, active_row)?
+    };
+    let slice = screen.grid.rows.get(row)?.sized_text_at(col)?;
+    if slice.row_offset != 0
+        || slice.columns().end != col + 1
+        || slice.text.len().saturating_add(suffix.len()) > MAX_TEXT_BYTES
+    {
+        return None;
+    }
+    let previous = slice.text.graphemes(true).next_back()?;
+    let extended = SmolStr::from_iter([previous, suffix]);
+    // A standalone prepend mark also has zero width, but belongs with the next
+    // base.
+    if extended.graphemes(true).nth(1).is_some() {
+        return None;
+    }
+    let text = if previous.len() == slice.text.len() {
+        extended.clone()
+    } else {
+        SmolStr::from_iter([slice.text.as_str(), suffix])
+    };
+    let width = crate::sized_grapheme_width(&extended);
+    let natural_width = width * usize::from(slice.size.columns_per_cell());
+    let col = slice.col;
+    let occupied_width = if slice.natural_width && natural_width > slice.width && row == active_row
+    {
+        grow_predecessor(
+            screen,
+            viewport,
+            row,
+            &slice.clone(),
+            natural_width,
+            insert_mode,
+        )
+    } else {
+        slice.width
+    };
+    grid::sized::replace_text(&mut screen.grid, row, col, occupied_width, text);
+    Some((extended, width))
+}
+
+/// Grow the block in place if its trailing cells fit. Otherwise keep its
+/// occupied width so the suffix can still be rendered on the existing block.
+fn grow_predecessor(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    top: usize,
+    slice: &TextSlice,
+    width: usize,
+    insert_mode: bool,
+) -> usize {
+    let viewport = &screen::screen_viewport(screen, viewport);
+    let extra = slice.columns().end..slice.col + width;
+    let display_cols = current_row_display_cols(screen, viewport);
+    let cols = if slice.col <= screen.right_margin as usize {
+        display_cols.min(screen.right_margin + 1)
+    } else {
+        display_cols
+    };
+    if extra.end > cols as usize
+        || screen.grid.rows[top]
+            .sized_text
+            .iter()
+            .any(|slice| slice.row_offset != 0 && slice.intersects(&extra))
+    {
+        return slice.width;
+    }
+
+    let end_col = insert_end_col(screen, viewport, slice.col as u32);
+    for offset in 0..slice.size.rows() {
+        let row = top + usize::from(offset);
+        if insert_mode {
+            let mut cursor = screen.cursor;
+            cursor.row += u32::from(offset);
+            cursor.col = extra.start as u32;
+            grid::shift_chars(
+                &mut screen.grid,
+                &mut cursor,
+                viewport,
+                &mut screen.images,
+                extra.len() as u16,
+                end_col,
+            );
+        }
+        grid::sized::erase_intersecting(&mut screen.grid, row, extra.clone(), false);
+        crate::image::clear_anchored_cells(
+            &mut screen.images,
+            row,
+            row + 1,
+            extra.start,
+            extra.end,
+        );
+        screen.grid.track_selection_row(row);
+        let row = &mut screen.grid.rows[row];
+        let style = cell_style(row, slice.col);
+        if row.has_wide_cells {
+            clear_overlapping_cells(row, extra.start, extra.end, style);
+        }
+        if offset == 0 {
+            if row.wrap_end.is_some_and(|end| extra.end > end) {
+                row.wrap_end = None;
+            }
+            row.cells[extra.clone()].fill(continuation_cell());
+            row.has_wide_cells = true;
+        } else {
+            row.cells[extra.clone()].fill_with(blank_cell);
+        }
+        row.spaces[extra.clone()].fill(crate::screen::row::CellSpace::Ordinary);
+        fill_row_style(row, extra.start, extra.len(), style);
+    }
+    screen.cursor.col = extra.end as u32;
+    width
 }
 
 /// Locate a write before changing cells, wrap markers, or scrollback.
@@ -383,6 +510,7 @@ impl WriteFit {
         } else if self.row < viewport.rows - 1 {
             self.row += 1;
         }
+        self.col = self.col.min(self.print_cols(screen, viewport) - 1);
     }
 
     fn skip_lower_slices(
@@ -606,6 +734,81 @@ mod tests {
         assert_eq!(slices[0].text, "\u{0600}1");
         assert_eq!(slices[0].columns(), 0..2);
         assert_eq!(term.cursor_col(), 2);
+    }
+
+    #[test]
+    fn a_prepend_mark_after_sized_text_joins_the_next_base() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?2027h\x1b]66;s=2;A\x07");
+        term.process("\u{0600}".as_bytes());
+        term.process(b"1");
+
+        let row = term.visible_row(0);
+        assert_eq!(row.sized_text()[0].text, "A");
+        assert_eq!(&row.cells()[2..4], &["\u{0600}1", ""]);
+        assert_eq!(term.cursor(), (0, 4));
+    }
+
+    #[test]
+    fn variation_selector_grows_natural_width_but_preserves_explicit_width() {
+        for mode in ["", "\x1b[?2027h"] {
+            for (width_arg, expected_width) in [("", 4), (":w=1", 2)] {
+                let mut term = TestTerm::new_80x24();
+                term.process(format!("{mode}\x1b]66;s=2{width_arg};\u{2764}\x07").as_bytes());
+                term.process("\u{fe0f}".as_bytes());
+
+                assert_eq!(term.cursor(), (0, expected_width as u32));
+                for row in 0..2 {
+                    let slice = &term.visible_row(row).sized_text()[0];
+                    assert_eq!(slice.text, "\u{2764}\u{fe0f}");
+                    assert_eq!(slice.columns(), 0..expected_width);
+                }
+                assert_eq!(term.visible_row(0).cells()[0], "\u{2764}\u{fe0f}");
+                assert!(
+                    term.visible_row(0).cells()[1..expected_width]
+                        .iter()
+                        .all(|cell| cell.is_empty())
+                );
+                term.process(b"\x1b[2;1HX");
+                assert_eq!(term.visible_row(1).cells()[expected_width], "X");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_repeat_after_a_sized_regional_indicator_writes_new_cells() {
+        let mut term = TestTerm::new_80x24();
+        term.emoji_compatibility_mode = config41::EmojiCompatibilityMode::On;
+        term.process("\x1b]66;s=2;\u{1f1fa}\x07\x1b[2bX".as_bytes());
+
+        let row = term.visible_row(0);
+        assert_eq!(row.sized_text()[0].text, "\u{1f1fa}");
+        assert_eq!(&row.cells()[4..7], &["\u{1f1fa}", "\u{1f1fa}", "X"]);
+        assert_eq!(term.cursor(), (0, 7));
+    }
+
+    #[test]
+    fn sized_text_growth_in_insert_mode_shifts_both_rows() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"AB\x1b[2;1HCD\x1b[1;1H\x1b[4h");
+        term.process("\x1b]66;s=2;\u{2764}\x07\u{fe0f}".as_bytes());
+
+        assert_eq!(term.cursor(), (0, 4));
+        assert_eq!(&term.visible_row(0).cells()[4..6], &["A", "B"]);
+        assert_eq!(&term.visible_row(1).cells()[4..6], &["C", "D"]);
+    }
+
+    #[test]
+    fn a_sized_variation_selector_preserves_the_span_when_growth_does_not_fit() {
+        let mut term = TestTerm::new(5, 4, 10, 16, 8);
+        term.process("\x1b[1;4H\x1b]66;s=2;\u{2764}\x07\u{fe0f}".as_bytes());
+
+        assert_eq!(term.cursor(), (0, 5));
+        for row in 0..2 {
+            let slice = &term.visible_row(row).sized_text()[0];
+            assert_eq!(slice.text, "\u{2764}\u{fe0f}");
+            assert_eq!(slice.columns(), 3..5);
+        }
     }
 
     #[test]

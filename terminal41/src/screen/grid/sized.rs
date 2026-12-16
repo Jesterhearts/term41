@@ -113,11 +113,13 @@ pub(crate) fn prepare_column_shift(
     }
 }
 
-/// Replace the text of the block anchored at `top` and `col`.
+/// Update the slices of the block anchored at `top` and `col` after painting
+/// any newly occupied cells.
 pub(crate) fn replace_text(
     grid: &mut Grid,
     top: usize,
     col: usize,
+    width: usize,
     text: SmolStr,
 ) {
     let slice = grid.rows[top].sized_text_at(col).unwrap();
@@ -132,6 +134,7 @@ pub(crate) fn replace_text(
             .find(|slice| slice.col == col)
             .unwrap();
         slice.text = text.clone();
+        slice.width = width;
     }
     grid.sized_text_changed = true;
 }
