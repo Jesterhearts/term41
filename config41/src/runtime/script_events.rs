@@ -1,10 +1,8 @@
-#[cfg(target_os = "linux")]
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::io;
 #[cfg(target_os = "linux")]
 use std::path::Path;
-#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -18,24 +16,18 @@ use super::watch_event::WatchEventImpact;
 
 #[derive(Default)]
 pub(super) struct ScriptEvents {
-    deadline: Option<Instant>,
+    rescan: Option<Instant>,
+    saves: BTreeMap<PathBuf, Instant>,
     #[cfg(target_os = "linux")]
-    creations: BTreeSet<PathBuf>,
-    #[cfg(target_os = "linux")]
-    creation_deadline: Option<Instant>,
+    creations: BTreeMap<PathBuf, Instant>,
 }
 
 impl ScriptEvents {
     pub(super) fn deadline(&self) -> Option<Instant> {
+        let deadlines = self.rescan.into_iter().chain(self.saves.values().copied());
         #[cfg(target_os = "linux")]
-        {
-            self.deadline
-                .into_iter()
-                .chain(self.creation_deadline)
-                .min()
-        }
-        #[cfg(not(target_os = "linux"))]
-        self.deadline
+        let deadlines = deadlines.chain(self.creations.values().copied());
+        deadlines.min()
     }
 
     pub(super) fn rescan(
@@ -43,7 +35,7 @@ impl ScriptEvents {
         deadline: Instant,
     ) {
         *self = Self {
-            deadline: Some(deadline),
+            rescan: Some(deadline),
             ..Self::default()
         };
     }
@@ -54,25 +46,29 @@ impl ScriptEvents {
         impact: &WatchEventImpact,
         deadline: Instant,
     ) {
-        #[cfg(not(target_os = "linux"))]
-        let _ = event;
         if impact.scripts_changed {
-            self.deadline = Some(deadline);
+            if impact.base_changed {
+                // Moving the config directory away and back can report several
+                // paths for one replacement. Debounce them as one rescan.
+                self.rescan = Some(deadline);
+            } else {
+                self.saves
+                    .extend(event.paths.iter().cloned().map(|path| (path, deadline)));
+            }
         }
         #[cfg(target_os = "linux")]
         {
             if impact.scripts_changed || impact.path_tree_changed {
                 self.creations
-                    .retain(|pending| !event.paths.iter().any(|path| pending.starts_with(path)));
+                    .retain(|pending, _| !event.paths.iter().any(|path| pending.starts_with(path)));
             }
-            if !impact.created_scripts.is_empty() {
-                self.creations
-                    .extend(impact.created_scripts.iter().cloned());
-                self.creation_deadline = Some(deadline);
-            }
-            if self.creations.is_empty() {
-                self.creation_deadline = None;
-            }
+            self.creations.extend(
+                impact
+                    .created_scripts
+                    .iter()
+                    .cloned()
+                    .map(|path| (path, deadline)),
+            );
         }
     }
 
@@ -80,14 +76,13 @@ impl ScriptEvents {
         &mut self,
         queued_at: Instant,
     ) -> bool {
-        let saved = self.deadline.take_if(|at| *at <= queued_at).is_some();
+        let rescan = self.rescan.take_if(|at| *at <= queued_at).is_some();
+        let pending = self.saves.len();
+        self.saves.retain(|_, at| *at > queued_at);
+        let changed = rescan || self.saves.len() < pending;
         #[cfg(target_os = "linux")]
-        {
-            let created = self.flush_creations(queued_at);
-            saved || created
-        }
-        #[cfg(not(target_os = "linux"))]
-        saved
+        let changed = self.flush_creations(queued_at) || changed;
+        changed
     }
 
     #[cfg(target_os = "linux")]
@@ -95,28 +90,27 @@ impl ScriptEvents {
         &mut self,
         queued_at: Instant,
     ) -> bool {
-        if self
-            .creation_deadline
-            .take_if(|at| *at <= queued_at)
-            .is_none()
-        {
-            return false;
-        }
         // Linux reports hard-link publication as creation, even if the source
         // name is already gone. A lease distinguishes it from an open writer.
         let mut completed = false;
-        self.creations.retain(|path| match confirm_creation(path) {
-            Ok(()) => {
-                completed = true;
-                false
+        self.creations.retain(|path, at| {
+            if *at > queued_at {
+                return true;
             }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => true,
-            // Without a lease, wait for the normal close-write or rename event.
-            Err(_) => false,
+            match confirm_creation(path) {
+                Ok(()) => {
+                    completed = true;
+                    false
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    *at = Instant::now() + WATCH_DEBOUNCE;
+                    true
+                }
+                // Without a lease, wait for the normal close-write or rename
+                // event.
+                Err(_) => false,
+            }
         });
-        if !self.creations.is_empty() {
-            self.creation_deadline = Some(Instant::now() + WATCH_DEBOUNCE);
-        }
         completed
     }
 }

@@ -2303,6 +2303,70 @@ mod tests {
         });
     }
 
+    #[test]
+    fn script_edits_and_deletions_settle_independently_of_continuous_saves() {
+        use notify::event::ModifyKind;
+        use notify::event::RemoveKind;
+        use notify::event::RenameMode;
+
+        let base = Path::new("config");
+        let config = base.join("config.toml");
+        let scripts = base.join("scripts");
+        let saved = EventKind::Modify(ModifyKind::Name(RenameMode::To));
+        let paths = WatchPaths::default();
+        for kind in [saved, EventKind::Remove(RemoveKind::File)] {
+            let mut events = ScriptEvents::default();
+            let deadline = Instant::now() + WATCH_DEBOUNCE;
+            for (kind, name, at) in [
+                (kind, "quiet.lua", deadline),
+                (saved, "busy.lua", deadline + WATCH_DEBOUNCE / 2),
+                (saved, "busy.lua", deadline + WATCH_DEBOUNCE),
+            ] {
+                let event = Event::new(kind).add_path(scripts.join(name));
+                let impact = classify_watch_event(&event, &paths, &config, base, &scripts);
+                events.record(&event, &impact, at);
+            }
+
+            assert_eq!(events.deadline(), Some(deadline));
+            assert!(events.flush(deadline));
+            assert!(!events.flush(deadline));
+            assert_eq!(events.deadline(), Some(deadline + WATCH_DEBOUNCE));
+            assert!(events.flush(deadline + WATCH_DEBOUNCE));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_hard_link_publication_settles_despite_continuous_creations() {
+        use notify::event::CreateKind;
+
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path();
+        let config = base.join("config.toml");
+        let scripts = base.join("scripts");
+        std::fs::create_dir(&scripts).unwrap();
+        let source = base.join("source");
+        let published = scripts.join("ready.lua");
+        std::fs::write(&source, "return 'ready'").unwrap();
+        std::fs::hard_link(&source, &published).unwrap();
+        let mut events = ScriptEvents::default();
+        let paths = WatchPaths::default();
+        let deadline = Instant::now() + WATCH_DEBOUNCE;
+        for (path, at) in [
+            (published, deadline),
+            (scripts.join("busy.lua"), deadline + WATCH_DEBOUNCE / 2),
+            (scripts.join("busy.lua"), deadline + WATCH_DEBOUNCE),
+        ] {
+            let event = Event::new(EventKind::Create(CreateKind::File)).add_path(path);
+            let impact = classify_watch_event(&event, &paths, &config, base, &scripts);
+            events.record(&event, &impact, at);
+        }
+
+        assert_eq!(events.deadline(), Some(deadline));
+        assert!(events.flush(deadline));
+        assert_eq!(events.deadline(), Some(deadline + WATCH_DEBOUNCE));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn config_publishes_before_continuous_script_changes_settle() {
