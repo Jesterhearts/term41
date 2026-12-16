@@ -4,25 +4,38 @@
 mod windows {
     use std::ffi::OsStr;
     use std::io;
-    use std::io::PipeReader;
     use std::io::Read;
     use std::io::Write;
     use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::FromRawHandle;
+    use std::os::windows::io::OwnedHandle;
     use std::os::windows::process::CommandExt;
+    use std::process::Child;
+    use std::process::ChildStderr;
     use std::process::Command;
     use std::process::ExitStatus;
+    use std::process::Stdio;
     use std::ptr;
-    use std::time::Duration;
 
+    use windows_sys::Win32::Foundation::ERROR_IO_PENDING;
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Foundation::WAIT_FAILED;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_UNKNOWN;
     use windows_sys::Win32::Storage::FileSystem::GetFileType;
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
     use windows_sys::Win32::System::Console::GetConsoleCP;
     use windows_sys::Win32::System::Console::GetStdHandle;
     use windows_sys::Win32::System::Console::STD_ERROR_HANDLE;
+    use windows_sys::Win32::System::IO::CancelIo;
+    use windows_sys::Win32::System::IO::GetOverlappedResult;
+    use windows_sys::Win32::System::IO::OVERLAPPED;
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    use windows_sys::Win32::System::Threading::CreateEventW;
     use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+    use windows_sys::Win32::System::Threading::INFINITE;
+    use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
     use windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONERROR;
     use windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW;
 
@@ -64,7 +77,7 @@ mod windows {
         }
     }
 
-    fn available_bytes(pipe: &PipeReader) -> usize {
+    fn available_bytes(pipe: &impl AsRawHandle) -> usize {
         let mut available = 0;
         let ok = unsafe {
             PeekNamedPipe(
@@ -79,8 +92,17 @@ mod windows {
         if ok == 0 { 0 } else { available as usize }
     }
 
+    fn append_diagnostic(
+        tail: &mut Vec<u8>,
+        bytes: &[u8],
+    ) {
+        let discard = (tail.len() + bytes.len()).saturating_sub(MAX_DIAGNOSTIC_BYTES);
+        tail.drain(..discard);
+        tail.extend_from_slice(bytes);
+    }
+
     fn read_diagnostic(
-        pipe: &mut PipeReader,
+        pipe: &mut impl Read,
         tail: &mut Vec<u8>,
         mut available: usize,
     ) {
@@ -93,29 +115,93 @@ mod windows {
             if read == 0 {
                 break;
             }
-            let discard = (tail.len() + read).saturating_sub(MAX_DIAGNOSTIC_BYTES);
-            tail.drain(..discard);
-            tail.extend_from_slice(&buffer[..read]);
+            append_diagnostic(tail, &buffer[..read]);
             available -= read;
         }
     }
 
-    fn run_desktop(mut command: Command) -> io::Result<(ExitStatus, Vec<u8>)> {
-        let (mut reader, writer) = io::pipe()?;
-        let mut child = command.stderr(writer).spawn()?;
-        drop(command);
-        let mut tail = Vec::new();
+    fn capture_diagnostic(
+        child: &mut Child,
+        reader: &mut ChildStderr,
+        ready: &OwnedHandle,
+    ) -> io::Result<Vec<u8>> {
+        let pipe = reader.as_raw_handle();
+        // Wait on the child first so a descendant writing continuously cannot
+        // keep the launcher alive after term41 exits.
+        let handles = [child.as_raw_handle(), ready.as_raw_handle()];
+        let mut tail = Vec::with_capacity(MAX_DIAGNOSTIC_BYTES);
+        let mut buffer = [0; MAX_DIAGNOSTIC_BYTES];
         loop {
-            let status = child.try_wait()?;
-            let available = available_bytes(&reader);
-            read_diagnostic(&mut reader, &mut tail, available);
-            if let Some(status) = status {
-                return Ok((status, tail));
+            let mut overlapped = OVERLAPPED {
+                hEvent: ready.as_raw_handle(),
+                ..OVERLAPPED::default()
+            };
+            // The Windows Stdio::piped() reader is opened for overlapped I/O.
+            // The pipe, event, buffer and OVERLAPPED stay live until
+            // completion.
+            let started = unsafe {
+                ReadFile(
+                    pipe,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u32,
+                    ptr::null_mut(),
+                    &raw mut overlapped,
+                )
+            };
+            let signaled = if started == 0 {
+                if io::Error::last_os_error().raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                    break;
+                }
+                // An idle pipe and running child need no wakeups.
+                unsafe {
+                    WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, INFINITE)
+                }
+            } else {
+                WAIT_OBJECT_0 + 1
+            };
+            let wait_error = (signaled == WAIT_FAILED).then(io::Error::last_os_error);
+            let read_ready = signaled == WAIT_OBJECT_0 + 1;
+            if !read_ready {
+                // A descendant may still have stderr open. Cancel this thread's
+                // read and reap it before the kernel loses access to its
+                // buffer.
+                unsafe { CancelIo(pipe) };
             }
-            if available == 0 {
-                std::thread::sleep(Duration::from_millis(20));
+            let mut read = 0;
+            let completed =
+                unsafe { GetOverlappedResult(pipe, &raw const overlapped, &mut read, 1) };
+            if completed != 0 {
+                append_diagnostic(&mut tail, &buffer[..read as usize]);
+            }
+            if let Some(error) = wait_error {
+                return Err(error);
+            }
+            if !read_ready
+                || completed == 0
+                || read == 0
+                || (started != 0 && child.try_wait()?.is_some())
+            {
+                break;
             }
         }
+        // Drain one snapshot of the remaining data, without waiting for EOF.
+        let available = available_bytes(reader);
+        read_diagnostic(reader, &mut tail, available);
+        Ok(tail)
+    }
+
+    fn run_desktop(mut command: Command) -> io::Result<(ExitStatus, Vec<u8>)> {
+        let ready = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if ready.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // CreateEventW returned a new, owned handle.
+        let ready = unsafe { OwnedHandle::from_raw_handle(ready) };
+        let mut child = command.stderr(Stdio::piped()).spawn()?;
+        let mut reader = child.stderr.take().expect("stderr was piped");
+        let tail = capture_diagnostic(&mut child, &mut reader, &ready)?;
+        drop(reader);
+        Ok((child.wait()?, tail))
     }
 
     fn child_failure_message(
@@ -197,6 +283,10 @@ mod windows {
     #[cfg(test)]
     mod tests {
         use std::os::windows::process::ExitStatusExt;
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::Duration;
+        use std::time::Instant;
 
         use super::*;
 
@@ -288,6 +378,59 @@ mod windows {
                 io::stderr().write_all(&vec![b'x'; 1024 * 1024]).unwrap();
                 io::stderr().write_all(b"Could not open PTY\n").unwrap();
                 std::process::exit(37);
+            }
+        }
+
+        #[test]
+        fn child_exit_finishes_capture_while_a_descendant_keeps_stderr_open() {
+            let dir = tempfile::tempdir().unwrap();
+            let release = dir.path().join("release");
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "windows::tests::child_with_descendant",
+                    "--nocapture",
+                ])
+                .env("TERM41_TEST_LAUNCHER_RELEASE", &release)
+                .stdout(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW);
+            let (sender, result) = mpsc::channel();
+            thread::spawn(move || {
+                let _ = sender.send(run_desktop(command));
+            });
+
+            let captured = result.recv_timeout(Duration::from_secs(10));
+            std::fs::write(release, []).unwrap();
+            let (status, tail) = captured.unwrap().unwrap();
+            assert_eq!(status.code(), Some(37));
+            assert!(tail.ends_with(b"Could not open PTY\n"));
+        }
+
+        #[test]
+        fn child_with_descendant() {
+            if std::env::var_os("TERM41_TEST_LAUNCHER_RELEASE").is_some() {
+                let descendant = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "windows::tests::hold_stderr_open", "--nocapture"])
+                    .stderr(Stdio::inherit())
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .unwrap();
+                io::stderr().write_all(b"Could not open PTY\n").unwrap();
+                drop(descendant);
+                std::process::exit(37);
+            }
+        }
+
+        #[test]
+        fn hold_stderr_open() {
+            if let Some(release) = std::env::var_os("TERM41_TEST_LAUNCHER_RELEASE") {
+                let release = std::path::PathBuf::from(release);
+                let dir = release.parent().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while dir.is_dir() && !release.exists() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
             }
         }
 
