@@ -179,14 +179,17 @@ impl WindowHost {
                             },
                     ));
                     let config = super::command_editor_config(&self.render);
-                    if let Some(entries) = entries
-                        && config.deep_history_integration
-                        && config.max_history == limit
-                    {
-                        endpoint.shell_history.loaded = Some((limit, entries));
-                        if self.input.active_tab == Some(id) {
-                            refresh_command_editor_view(self);
+                    match entries {
+                        Some(entries)
+                            if config.deep_history_integration && config.max_history == limit =>
+                        {
+                            endpoint.shell_history.loaded = Some((limit, entries));
                         }
+                        None => endpoint.shell_history.loaded = None,
+                        Some(_) => return,
+                    }
+                    if self.input.active_tab == Some(id) {
+                        refresh_command_editor_view(self);
                     }
                 }
             }

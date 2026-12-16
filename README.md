@@ -742,12 +742,14 @@ Notes:
 
   When Bash has a nonempty `HISTIGNORE`, term41 skips all new editor history entries, both in memory
   and on disk, even if Bash saves some of those commands. Term41 also skips recording when Bash
-  cannot report this setting at execution time (for example, with `promptvars` disabled). For Zsh,
-  term41 likewise skips all new editor history entries if `HISTORY_IGNORE` is nonempty at the prompt
-  or just before the command executes, or if the Zsh hook cannot confirm the setting at execution.
-  Term41 does not evaluate the pattern or check custom `zshaddhistory` hooks. Zsh applies
-  `HISTORY_IGNORE` when it writes its history file; changing it later does not retroactively filter
-  term41's history.
+  cannot report this setting at execution time (for example, with `promptvars` disabled).
+
+  For Zsh, term41 skips all new editor history entries if it detects a nonempty `HISTORY_IGNORE`, a
+  `zshaddhistory` function, or a nonempty `zshaddhistory_functions` list at the prompt or before the
+  command executes. It also skips recording if the Zsh integration cannot confirm that recording is
+  allowed. Zsh applies the pattern and runs its history hooks as usual. Term41 cannot tell which
+  commands a custom hook rejected or kept only in memory, so it skips all commands while the hook is
+  configured.
 
   For PowerShell, term41 does not record new editor history entries, even for ordinary commands.
   PSReadLine does not report a per-command history decision to the integration hook, so term41
@@ -757,6 +759,10 @@ Notes:
 
   These restrictions do not change the shell's history, optional read-only history discovery, or
   previously recorded term41 entries.
+
+  When Bash or Zsh sets `HISTFILE` to `/dev/null`, a symlink to it, or another path that resolves to
+  the same file, term41 disables editor history recording and discovery for that shell, even if an
+  Atuin session is active.
 
   It keeps keyboard handling unchanged while disabled, uses Up/Down for its own command history
   while active, and completes prefixes from recent history, configured words, executable commands

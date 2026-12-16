@@ -176,7 +176,7 @@ fn forwarded_sessions_offer_only_their_own_shell_history() {
 
 #[cfg(all(test, unix))]
 #[test]
-fn reported_history_path_takes_priority_over_launch_defaults() {
+fn reported_history_refresh_drops_deleted_file_entries() {
     use terminal41::test_support::TestTerm;
 
     use crate::app::AppEvent;
@@ -222,6 +222,22 @@ fn reported_history_path_takes_priority_over_launch_defaults() {
     host.handle_tab_message(tab, reply);
     let offers = command_editor_history_entries(&mut host, id, &config, None);
     assert_eq!(offers, [HistoryEntry::shell("echo effective")]);
+
+    std::fs::remove_file(&effective).unwrap();
+    host.input
+        .endpoints
+        .get_mut(&id)
+        .unwrap()
+        .shell_history
+        .next_load = None;
+    command_editor_history_entries(&mut host, id, &config, None);
+    let AppEvent::Tab(tab, reply @ TabMessage::ShellHistoryLoaded { entries: None, .. }) =
+        events.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected the shell history refresh to fail after deletion");
+    };
+    host.handle_tab_message(tab, reply);
+    assert!(command_editor_history_entries(&mut host, id, &config, None).is_empty());
 }
 
 #[cfg(all(test, unix))]

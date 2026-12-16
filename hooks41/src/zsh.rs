@@ -78,6 +78,13 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     printf '\e]133;H;zsh;file://localhost%s\a' "$(__term41_percent_encode_path "$__term41_history")"
   }
 
+  __term41_has_history_filter() {
+    # Zsh does not expose the history hook's decision to preexec. Leave
+    # custom hooks to Zsh, since they may reject a line or keep it only in memory.
+    [[ -n ${HISTORY_IGNORE:-} || -n ${zshaddhistory_functions[*]:-} ]] ||
+      'builtin' 'functions' zshaddhistory >/dev/null
+  }
+
   __term41_precmd() {
     local __term41_status=$?
     if (( __term41_prompt_seen && __term41_command_running )); then
@@ -108,13 +115,16 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
       fi
     fi
     __term41_emit_cwd
-    __term41_zsh_history_filtered=${HISTORY_IGNORE:+1}
+    __term41_zsh_history_filtered=
+    if __term41_has_history_filter; then
+      __term41_zsh_history_filtered=1
+    fi
     printf '%s' "$__term41_start"
     return "$__term41_status"
   }
 
   __term41_preexec() {
-    if [[ -n ${__term41_zsh_history_filtered}${HISTORY_IGNORE:+1} ]]; then
+    if [[ -n $__term41_zsh_history_filtered ]] || __term41_has_history_filter; then
       printf '\e]133;C;term41=;zsh-history-filtered\a'
     else
       printf '\e]133;C;term41=;zsh-history\a'
@@ -437,6 +447,108 @@ exit 0
                 "C;term41=;zsh-history",
             ]
         );
+    }
+
+    #[test]
+    #[ignore = "requires Zsh on PATH; run the shell integration tests explicitly"]
+    fn zsh_history_hooks_keep_private_commands_out_of_term41_history() {
+        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
+        let installed = install_shell_hooks_with_environment(
+            ShellDetection::Supported {
+                shell: Shell::Zsh,
+                path: program.clone(),
+            },
+            HookEnvironment::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let fixtures = installed.temp_dir.as_ref().unwrap();
+        let input = fixtures.join("commands");
+        fs::write(
+            &input,
+            "print -r -- private-command\nprint -r -- ordinary-command\nexit 0\n",
+        )
+        .unwrap();
+        let token = installed.prompt_token().unwrap();
+
+        for (kind, registration, remove_hook, status) in [
+            (
+                "direct",
+                "functions -c history_filter zshaddhistory",
+                "unfunction zshaddhistory",
+                1,
+            ),
+            (
+                "array",
+                "zshaddhistory_functions=(history_filter)",
+                "zshaddhistory_functions=()",
+                2,
+            ),
+        ] {
+            for hooked in [false, true] {
+                let home = fixtures.join(format!("{kind}-{hooked}"));
+                fs::create_dir(&home).unwrap();
+                fs::write(
+                    home.join(".zshrc"),
+                    format!(
+                        r#"HISTFILE=$HOME/history
+HISTSIZE=100
+SAVEHIST=100
+setopt inc_append_history
+unset HISTORY_IGNORE
+history_filter() {{
+    [[ $1 == 'print -r -- private-command'$'\n' ]] || return 0
+    print -r -- history-hook-ran
+    {remove_hook}
+    return {status}
+}}
+{registration}
+"#
+                    ),
+                )
+                .unwrap();
+                let mut command = std::process::Command::new(&program);
+                command
+                    .arg("-di")
+                    .stdin(fs::File::open(&input).unwrap())
+                    .current_dir(&home)
+                    .env("TERM", "dumb")
+                    .env("HOME", &home)
+                    .env_remove("ZDOTDIR")
+                    .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED");
+                if hooked {
+                    command.envs(installed.command().env.iter().cloned());
+                }
+                let output = command.output().unwrap();
+                assert!(output.status.success(), "{output:?}");
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                assert_eq!(
+                    stdout.matches("history-hook-ran\n").count(),
+                    1,
+                    "{stdout:?}"
+                );
+                assert_eq!(
+                    fs::read_to_string(home.join("history")).unwrap(),
+                    "print -r -- ordinary-command\nexit 0\n",
+                    "{kind}, hooked={hooked}"
+                );
+                if hooked {
+                    let markers: Vec<_> = osc133_markers(&stdout)
+                        .into_iter()
+                        .filter(|marker| marker.starts_with("C;"))
+                        .collect();
+                    assert_eq!(
+                        markers,
+                        [
+                            format!("C;term41={token};zsh-history-filtered"),
+                            format!("C;term41={token};zsh-history"),
+                            format!("C;term41={token};zsh-history"),
+                        ],
+                        "{kind}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
