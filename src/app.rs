@@ -70,14 +70,14 @@ struct CapturedWindowEvent {
 impl CapturedWindowEvent {
     fn capture(
         event: WindowEvent,
-        read_lock_keys: impl FnOnce() -> Option<KittyKeys>,
+        read_lock_keys: impl FnOnce(&WindowEvent) -> Option<KittyKeys>,
     ) -> Self {
         // A pending window can replay these events after the native locks have
         // changed.
-        let lock_keys = match event {
+        let lock_keys = match &event {
             WindowEvent::Focused(true)
             | WindowEvent::KeyboardInput { .. }
-            | WindowEvent::Ime(_) => read_lock_keys(),
+            | WindowEvent::Ime(_) => read_lock_keys(&event),
             _ => None,
         };
         Self { event, lock_keys }
@@ -610,7 +610,7 @@ impl AppHost {
         id: WindowId,
         event: WindowEvent,
     ) -> CapturedWindowEvent {
-        CapturedWindowEvent::capture(event, || {
+        CapturedWindowEvent::capture(event, |event| {
             let window = self
                 .pending_windows
                 .get(&id)
@@ -621,7 +621,9 @@ impl AppHost {
             let keys = self
                 .wayland_lock_keys
                 .as_mut()
-                .map_or(keys, |keyboard| keyboard.read(window));
+                .map_or(keys, |keyboard| keyboard.read(window, event));
+            #[cfg(not(target_os = "linux"))]
+            let _ = event;
             Some(keys)
         })
     }
@@ -823,7 +825,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
         self.dispatch_wayland_tab_drag();
         #[cfg(target_os = "linux")]
         if let Some(keyboard) = &mut self.wayland_lock_keys {
-            keyboard.dispatch();
+            keyboard.finish_batch();
         }
         #[cfg(target_os = "macos")]
         self.advance_quit();

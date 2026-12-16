@@ -215,37 +215,16 @@ impl StartupSize {
 }
 
 impl PendingSurface {
-    fn resize(
-        &mut self,
-        size: PhysicalSize<u32>,
-        font_resize_target: Option<PhysicalSize<u32>>,
-    ) -> bool {
-        if !self.size.resize(size, font_resize_target) {
-            return false;
-        }
-        self.repaint();
-        true
-    }
-
     fn repaint(&mut self) {
         let Some(presenter) = &mut self.presenter else {
             return;
         };
-        #[cfg(target_os = "linux")]
+        // With both startup buffers submitted, the first content frame
+        // would block until Wayland releases the original buffer.
+        if uses_whole_logical_pixels(&self.window)
+            && let Err(error) = presenter.recreate_surface(self.window.clone())
         {
-            use winit::raw_window_handle::HasWindowHandle;
-            use winit::raw_window_handle::RawWindowHandle;
-
-            // With both startup buffers submitted, the first content frame
-            // would block until Wayland releases the original buffer.
-            if self
-                .window
-                .window_handle()
-                .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
-                && let Err(error) = presenter.recreate_surface(self.window.clone())
-            {
-                tracing::warn!("Could not replace the startup buffers: {error}");
-            }
+            tracing::warn!("Could not replace the startup buffers: {error}");
         }
         if let Err(error) = presenter.present_initial_surface(&self.window) {
             tracing::warn!("Could not repaint the resized startup surface: {error}");
@@ -257,13 +236,14 @@ struct WindowConfiguration {
     prepared: PreparedWindow,
     shell: Option<StartingShell>,
     sizing: InitialSizing,
-    scale_factor: Option<f64>,
+    scale_factor: f64,
+    scale_resize: Option<PhysicalSize<u32>>,
     settle_at: Instant,
     settle_by: Instant,
 }
 
 enum InitialSizing {
-    WaitingForFonts(Size),
+    WaitingForFonts,
     WaitingForResize(PhysicalSize<u32>),
     Complete,
 }
@@ -272,6 +252,7 @@ impl WindowConfiguration {
     fn new(
         prepared: PreparedWindow,
         sizing: InitialSizing,
+        scale_factor: f64,
         now: Instant,
     ) -> Self {
         // Wayland can send the tiled size after the first buffer is mapped.
@@ -280,7 +261,8 @@ impl WindowConfiguration {
             prepared,
             shell: None,
             sizing,
-            scale_factor: None,
+            scale_factor,
+            scale_resize: None,
             settle_at: now + CONFIGURE_SETTLE_TIME,
             settle_by: now + Duration::from_millis(250),
         }
@@ -301,12 +283,13 @@ impl WindowConfiguration {
         size: PhysicalSize<u32>,
         now: Instant,
     ) {
+        let confirmed_scale_resize = self.scale_resize.take() == Some(size);
         // X11 confirms our own resize asynchronously. The window already
         // settled before we requested it, so only other changes need a delay.
         if self.font_resize_target() == Some(size) {
             self.sizing = InitialSizing::Complete;
             self.settle_at = now;
-        } else {
+        } else if !confirmed_scale_resize {
             self.extend_settle_time(now);
         }
     }
@@ -318,6 +301,41 @@ impl WindowConfiguration {
         }
     }
 
+    fn scale_changed(
+        &mut self,
+        surface: &PendingSurface,
+        scale_factor: f64,
+        mut writer: winit::event::InnerSizeWriter,
+        now: Instant,
+    ) {
+        let current = surface.size.current;
+        let scaled = if uses_whole_logical_pixels(&surface.window) {
+            current
+                .to_logical::<u32>(self.scale_factor)
+                .to_physical::<u32>(scale_factor)
+        } else {
+            current
+                .to_logical::<f64>(self.scale_factor)
+                .to_physical::<u32>(scale_factor)
+        };
+        self.scale_factor = scale_factor;
+        self.extend_settle_time(now);
+        self.scale_resize = None;
+        let window = &surface.window;
+        if !surface.size.can_fit_fonts || window.is_maximized() || window.fullscreen().is_some() {
+            return;
+        }
+        // On Wayland the new scale can already be in use when we get the
+        // callback. Preserve a different size chosen by the compositor.
+        let size = window.inner_size();
+        if size == current || size == scaled {
+            let target = fitted_window_size(&self.prepared, window, scale_factor);
+            if writer.request_inner_size(target).is_ok() {
+                self.scale_resize = Some(target);
+            }
+        }
+    }
+
     fn ready(
         &mut self,
         surface: &mut PendingSurface,
@@ -326,7 +344,7 @@ impl WindowConfiguration {
         if now < self.settle_at {
             return false;
         }
-        let InitialSizing::WaitingForFonts(original) = self.sizing else {
+        let InitialSizing::WaitingForFonts = self.sizing else {
             return true;
         };
         // Only slow scans need another wakeup. Keep processing window events
@@ -337,22 +355,20 @@ impl WindowConfiguration {
         }
         self.sizing = InitialSizing::Complete;
         let window = &surface.window;
-        let target = requested_window_size(&self.prepared);
-        if target != original
+        let target = fitted_window_size(&self.prepared, window, self.scale_factor);
+        if target != surface.size.current
             && surface.size.can_fit_fonts
             && window.inner_size() == surface.size.current
-            && surface.size.current == original.to_physical(window.scale_factor())
             && !window.is_maximized()
             && window.fullscreen().is_none()
         {
             // Preserve the default grid only if the compositor or user has
             // not already chosen a different window size.
-            let physical_target = target.to_physical(window.scale_factor());
             if let Some(size) = window.request_inner_size(target) {
-                surface.resize(size, Some(physical_target));
+                surface.size.resize(size, Some(target));
             } else {
                 self.extend_settle_time(now);
-                self.sizing = InitialSizing::WaitingForResize(physical_target);
+                self.sizing = InitialSizing::WaitingForResize(target);
                 return now >= self.settle_at;
             }
         }
@@ -368,10 +384,8 @@ impl WindowConfiguration {
         let scale = prepared
             .config
             .dpi_scale
-            .map(f64::from)
-            .or(self.scale_factor)
-            .unwrap_or_else(|| surface.window.scale_factor());
-        prepared.font_system.set_scale_factor(scale as f32);
+            .unwrap_or(self.scale_factor as f32);
+        prepared.font_system.set_scale_factor(scale);
         prepared.font_system.sync_loaded_fonts();
         let grid = renderer_sw41::startup_grid_dimensions(
             &prepared.font_system,
@@ -425,10 +439,12 @@ impl PendingWindow {
             // Replay pointer movement along with input so each click and wheel
             // event uses the pointer position it had when it arrived.
             _ if is_startup_input(&event.event) => self.surface.input_events.push(event),
-            WindowEvent::ScaleFactorChanged { scale_factor, .. } => match &mut self.phase {
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                inner_size_writer: ref writer,
+            } => match &mut self.phase {
                 WindowLaunchPhase::Configuring(config) => {
-                    config.scale_factor = Some(scale_factor);
-                    config.extend_settle_time(now);
+                    config.scale_changed(&self.surface, scale_factor, writer.clone(), now);
                 }
                 WindowLaunchPhase::StartingSession(_) => self.surface.input_events.push(event),
             },
@@ -438,7 +454,13 @@ impl PendingWindow {
                         config
                             .prepared
                             .install_ready_background(self.surface.presenter.as_mut());
-                        if self.surface.resize(size, config.font_resize_target()) {
+                        let target = config.font_resize_target().or(config.scale_resize);
+                        if self.surface.size.resize(size, target) {
+                            // Keep the existing startup buffer until there is
+                            // content to paint at our requested size.
+                            if target != Some(size) {
+                                self.surface.repaint();
+                            }
                             config.resized(size, now);
                         }
                     }
@@ -629,10 +651,14 @@ const MAX_LOCAL_PREPARATION_WORKERS: usize = 8;
 const MAX_LOCAL_SESSION_WORKERS: usize = 8;
 const CONFIGURE_SETTLE_TIME: Duration = Duration::from_millis(50);
 
-fn requested_window_size(prepared: &PreparedWindow) -> Size {
+fn requested_window_size(
+    prepared: &PreparedWindow,
+    native_scale: Option<f64>,
+) -> Size {
     let config = &prepared.config;
     let fonts = &prepared.font_system;
-    let fixed_metrics = config.dpi_scale.map(|scale| {
+    let pixel_scale = config.dpi_scale.or(native_scale.map(|scale| scale as f32));
+    let fixed_metrics = pixel_scale.map(|scale| {
         let mut fonts = fonts.fork();
         fonts.set_scale_factor(scale);
         (fonts.cell_width, fonts.cell_height)
@@ -644,6 +670,54 @@ fn requested_window_size(prepared: &PreparedWindow) -> Size {
         config.gutter,
         fixed_metrics.is_some(),
     )
+}
+
+fn uses_whole_logical_pixels(window: &Window) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use winit::raw_window_handle::HasWindowHandle;
+        use winit::raw_window_handle::RawWindowHandle;
+
+        window
+            .window_handle()
+            .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = window;
+        false
+    }
+}
+
+fn whole_logical_extent(
+    pixels: u32,
+    scale: f64,
+) -> u32 {
+    // Wayland uses integer logical dimensions. Round up if the nearest
+    // representable extent would lose a row or column.
+    let logical = (f64::from(pixels) / scale).round();
+    let to_pixels = |logical: f64| (logical * scale).round() as u32;
+    if to_pixels(logical) < pixels {
+        to_pixels(logical + 1.0)
+    } else {
+        to_pixels(logical)
+    }
+}
+
+fn fitted_window_size(
+    prepared: &PreparedWindow,
+    window: &Window,
+    scale: f64,
+) -> PhysicalSize<u32> {
+    let target = requested_window_size(prepared, Some(scale)).to_physical(scale);
+    if uses_whole_logical_pixels(window) {
+        PhysicalSize::new(
+            whole_logical_extent(target.width, scale),
+            whole_logical_extent(target.height, scale),
+        )
+    } else {
+        target
+    }
 }
 
 fn create_pending_surface(
@@ -658,9 +732,9 @@ fn create_pending_surface(
     let config = &prepared.config;
     let render_settings = RenderRestartSettings::from_config(config);
     let fonts_ready = prepared.font_system.sync_loaded_fonts();
-    let requested = requested_window_size(&prepared);
+    let requested = requested_window_size(&prepared, None);
     let sizing = if !fonts_ready && prepared.command.is_some() {
-        InitialSizing::WaitingForFonts(requested)
+        InitialSizing::WaitingForFonts
     } else {
         InitialSizing::Complete
     };
@@ -680,13 +754,28 @@ fn create_pending_surface(
     if let Some(WindowPosition::Physical(point)) = prepared.position {
         tab_drop::position_windows_window(&window, point);
     }
-    let size = StartupSize::new(
-        window.inner_size(),
-        requested.to_physical(window.scale_factor()),
-    );
-    let scale = config
-        .dpi_scale
-        .map_or_else(|| window.scale_factor(), f64::from);
+    let native_scale = window.scale_factor();
+    let mut initial_pixels = requested.to_physical(native_scale);
+    if matches!(requested, Size::Physical(_)) && uses_whole_logical_pixels(&window) {
+        initial_pixels = initial_pixels
+            .to_logical::<u32>(native_scale)
+            .to_physical(native_scale);
+    }
+    let mut size = StartupSize::new(window.inner_size(), initial_pixels);
+    let mut scale_resize = None;
+    if prepared.command.is_some() && size.can_fit_fonts {
+        // Round each scaled cell before calculating the window extent, and
+        // do it before the first startup buffer when the DPI is already known.
+        let target = fitted_window_size(&prepared, &window, native_scale);
+        if target != size.current && !window.is_maximized() && window.fullscreen().is_none() {
+            if let Some(actual) = window.request_inner_size(target) {
+                size.resize(actual, Some(target));
+            } else {
+                scale_resize = Some(target);
+            }
+        }
+    }
+    let scale = config.dpi_scale.map_or(native_scale, f64::from);
     let mut presenter = StartupPresenter::new(
         window.clone(),
         prepared.font_system.fork(),
@@ -716,8 +805,10 @@ fn create_pending_surface(
         focus_serial,
         input_events: Vec::new(),
     };
-    let mut configuration = WindowConfiguration::new(prepared, sizing, Instant::now());
+    let mut configuration =
+        WindowConfiguration::new(prepared, sizing, native_scale, Instant::now());
     configuration.shell = shell;
+    configuration.scale_resize = scale_resize;
     Ok((surface, configuration))
 }
 
@@ -2039,8 +2130,8 @@ mod tests {
         app.focus_serial = 2;
         app.last_focused = Some(active);
         let buffered = [
-            CapturedWindowEvent::capture(WindowEvent::Focused(true), || None),
-            CapturedWindowEvent::capture(WindowEvent::Focused(false), || None),
+            CapturedWindowEvent::capture(WindowEvent::Focused(true), |_| None),
+            CapturedWindowEvent::capture(WindowEvent::Focused(false), |_| None),
         ];
 
         assert!(!app.reconcile_startup_focus(pending, 1, false, &buffered));
@@ -2057,14 +2148,16 @@ mod tests {
 
         let (mut host, _) = crate::window_host::headless_host();
         let buffered = [
-            CapturedWindowEvent::capture(WindowEvent::Focused(true), || Some(KittyKeys::CAPS_LOCK)),
-            CapturedWindowEvent::capture(WindowEvent::Ime(Ime::Enabled), || {
+            CapturedWindowEvent::capture(WindowEvent::Focused(true), |_| {
+                Some(KittyKeys::CAPS_LOCK)
+            }),
+            CapturedWindowEvent::capture(WindowEvent::Ime(Ime::Enabled), |_| {
                 Some(KittyKeys::NUM_LOCK)
             }),
-            CapturedWindowEvent::capture(WindowEvent::ModifiersChanged(Default::default()), || {
+            CapturedWindowEvent::capture(WindowEvent::ModifiersChanged(Default::default()), |_| {
                 panic!("modifier events do not sample native locks")
             }),
-            CapturedWindowEvent::capture(WindowEvent::Ime(Ime::Disabled), || {
+            CapturedWindowEvent::capture(WindowEvent::Ime(Ime::Disabled), |_| {
                 Some(KittyKeys::empty())
             }),
         ];
@@ -2149,7 +2242,7 @@ mod tests {
         .into_iter()
         .filter(is_startup_input)
         {
-            CapturedWindowEvent::capture(event, || None).deliver(&mut host, false);
+            CapturedWindowEvent::capture(event, |_| None).deliver(&mut host, false);
         }
         assert!(!host.mouse.position_known);
         assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
@@ -2414,7 +2507,45 @@ mod tests {
             None,
             None,
         );
-        WindowConfiguration::new(prepared, InitialSizing::Complete, now)
+        WindowConfiguration::new(prepared, InitialSizing::Complete, 1.0, now)
+    }
+
+    #[test]
+    fn fractional_dpi_rounds_cells_before_sizing_the_default_grid() {
+        let mut prepared = test_configuration(Instant::now()).prepared;
+        prepared.config.dpi_scale = None;
+        prepared.config.gutter = true;
+        prepared.font_system = FontSystem::new(None, 20.0, 1);
+        let scale = 1.25;
+        let mut fonts = prepared.font_system.fork();
+        fonts.set_scale_factor(scale as f32);
+        let logical = requested_window_size(&prepared, None).to_physical(scale);
+        let fitted = requested_window_size(&prepared, Some(scale)).to_physical(scale);
+        let grid = |size| renderer_sw41::startup_grid_dimensions(&fonts, true, size);
+        let expected = (crate::INITIAL_COLS, crate::INITIAL_ROWS);
+
+        assert_ne!(grid(logical), expected);
+        assert_eq!(grid(fitted), expected);
+        assert_eq!(
+            grid(PhysicalSize::new(
+                whole_logical_extent(fitted.width, scale),
+                whole_logical_extent(fitted.height, scale),
+            )),
+            expected
+        );
+
+        prepared.config.dpi_scale = Some(1.25);
+        assert_eq!(
+            requested_window_size(&prepared, Some(2.0)).to_physical::<u32>(2.0),
+            fitted
+        );
+    }
+
+    #[test]
+    fn wayland_rounding_does_not_shrink_the_requested_grid_extent() {
+        assert_eq!(whole_logical_extent(1040, 1.25), 1040);
+        assert_eq!(whole_logical_extent(1042, 1.25), 1043);
+        assert_eq!(whole_logical_extent(1045, 2.25), 1046);
     }
 
     #[test]
@@ -2462,6 +2593,17 @@ mod tests {
         let later = now + Duration::from_millis(10);
         config.resized(target, later);
         assert_eq!(config.settle_at, later + CONFIGURE_SETTLE_TIME);
+    }
+
+    #[test]
+    fn confirming_a_dpi_fit_does_not_extend_the_configure_deadline() {
+        let now = Instant::now();
+        let mut config = test_configuration(now);
+        let target = PhysicalSize::new(1040, 651);
+        config.scale_resize = Some(target);
+        config.resized(target, now + Duration::from_millis(25));
+        assert_eq!(config.settle_at, now + CONFIGURE_SETTLE_TIME);
+        assert_eq!(config.scale_resize, None);
     }
 
     #[test]
@@ -2734,7 +2876,7 @@ mod tests {
     fn closing_a_configuring_window_releases_the_shell_without_publishing_it() {
         let (_dir, prepared, shell, replies) = running_test_shell();
         let now = Instant::now();
-        let mut config = WindowConfiguration::new(prepared, InitialSizing::Complete, now);
+        let mut config = WindowConfiguration::new(prepared, InitialSizing::Complete, 1.0, now);
         config.shell = Some(shell);
         let phase = WindowLaunchPhase::Configuring(Box::new(config));
         let (events, _) = mpsc::channel();

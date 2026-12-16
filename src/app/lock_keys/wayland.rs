@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::ffi::c_void;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::FileExt;
 use std::ptr::NonNull;
@@ -17,8 +19,12 @@ use wayland_client::protocol::wl_keyboard;
 use wayland_client::protocol::wl_registry;
 use wayland_client::protocol::wl_seat;
 use wayland_client::protocol::wl_surface;
+use winit::event::ElementState;
+use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::event_loop::OwnedDisplayHandle;
+use winit::keyboard::PhysicalKey;
+use winit::platform::scancode::PhysicalKeyExtScancode;
 use winit::raw_window_handle::HasDisplayHandle;
 use winit::raw_window_handle::HasWindowHandle;
 use winit::raw_window_handle::RawDisplayHandle;
@@ -33,7 +39,28 @@ pub(crate) struct WaylandLockKeys {
 }
 
 #[derive(Default)]
-struct Seats(HashMap<u32, Seat>);
+struct Seats {
+    seats: HashMap<u32, Seat>,
+    key_inputs: HashMap<*mut c_void, VecDeque<KeyInput>>,
+}
+
+struct KeyInput {
+    key: PhysicalKey,
+    state: ElementState,
+    locks: KittyKeys,
+}
+
+fn queued_locks(
+    inputs: &mut VecDeque<KeyInput>,
+    key_event: Option<(PhysicalKey, ElementState)>,
+) -> Option<KittyKeys> {
+    let input = inputs.front()?;
+    let locks = input.locks;
+    if key_event == Some((input.key, input.state)) {
+        inputs.pop_front();
+    }
+    Some(locks)
+}
 
 struct Seat {
     seat: wl_seat::WlSeat,
@@ -74,14 +101,22 @@ impl WaylandLockKeys {
         })
     }
 
-    pub(crate) fn dispatch(&mut self) {
+    fn dispatch(&mut self) {
         let _ = self.queue.dispatch_pending(&mut self.seats);
         let _ = self.queue.flush();
+    }
+
+    pub(crate) fn finish_batch(&mut self) {
+        self.dispatch();
+        // Winit has delivered its buffered window events. Any unpaired native
+        // keys must not match a key delivered in the next batch.
+        self.seats.key_inputs.clear();
     }
 
     pub(crate) fn read(
         &mut self,
         window: &Window,
+        event: &WindowEvent,
     ) -> KittyKeys {
         self.dispatch();
         let Ok(handle) = window.window_handle() else {
@@ -90,13 +125,30 @@ impl WaylandLockKeys {
         let RawWindowHandle::Wayland(handle) = handle.as_raw() else {
             return KittyKeys::empty();
         };
+        let surface = handle.surface.as_ptr();
+        // Winit and the auxiliary keyboard have separate queues on the same
+        // connection. Snapshot each key before later modifiers or focus changes
+        // can be dispatched from the auxiliary queue.
+        let key_event = match event {
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } if !event.repeat => Some((event.physical_key, event.state)),
+            _ => None,
+        };
+        if let Some(inputs) = self.seats.key_inputs.get_mut(&surface)
+            && let Some(locks) = queued_locks(inputs, key_event)
+        {
+            return locks;
+        }
         self.seats
-            .0
+            .seats
             .values()
             .filter(|seat| {
                 seat.surface
                     .as_ref()
-                    .is_some_and(|surface| surface.id().as_ptr().cast() == handle.surface.as_ptr())
+                    .is_some_and(|focused| focused.id().as_ptr().cast() == surface)
             })
             .reduce(|a, b| {
                 if (b.serial.wrapping_sub(a.serial) as i32) > 0 {
@@ -120,7 +172,7 @@ impl Seats {
         if version < 5 {
             return;
         }
-        self.0.insert(
+        self.seats.insert(
             name,
             Seat {
                 seat: registry.bind(name, 5, qh, name),
@@ -152,7 +204,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for Seats {
                 state.add(registry, qh, name, version);
             }
             wl_registry::Event::GlobalRemove { name } => {
-                if let Some(seat) = state.0.remove(&name) {
+                if let Some(seat) = state.seats.remove(&name) {
                     if let Some(keyboard) = seat.keyboard {
                         keyboard.release();
                     }
@@ -173,7 +225,7 @@ impl Dispatch<wl_seat::WlSeat, u32> for Seats {
         _: &Connection,
         qh: &QueueHandle<Self>,
     ) {
-        let Some(current) = state.0.get_mut(name) else {
+        let Some(current) = state.seats.get_mut(name) else {
             return;
         };
         let wl_seat::Event::Capabilities {
@@ -209,7 +261,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, u32> for Seats {
         _: &QueueHandle<Self>,
     ) {
         let Some(seat) = state
-            .0
+            .seats
             .get_mut(name)
             .filter(|seat| seat.keyboard.as_ref() == Some(keyboard))
         else {
@@ -233,7 +285,30 @@ impl Dispatch<wl_keyboard::WlKeyboard, u32> for Seats {
             wl_keyboard::Event::Leave { .. } => {
                 seat.surface = None;
             }
-            wl_keyboard::Event::Key { serial, .. } => seat.serial = serial,
+            wl_keyboard::Event::Key {
+                serial,
+                key,
+                state: WEnum::Value(key_state),
+                ..
+            } => {
+                seat.serial = serial;
+                let key_state = match key_state {
+                    wl_keyboard::KeyState::Pressed => ElementState::Pressed,
+                    wl_keyboard::KeyState::Released => ElementState::Released,
+                    _ => return,
+                };
+                if let Some(surface) = &seat.surface {
+                    state
+                        .key_inputs
+                        .entry(surface.id().as_ptr().cast())
+                        .or_default()
+                        .push_back(KeyInput {
+                            key: PhysicalKey::from_scancode(key),
+                            state: key_state,
+                            locks: seat.locks,
+                        });
+                }
+            }
             wl_keyboard::Event::Modifiers {
                 mods_depressed,
                 mods_latched,
@@ -333,6 +408,46 @@ impl Drop for KeymapState {
 mod tests {
     use std::io::Seek;
     use std::io::Write;
+
+    use winit::keyboard::KeyCode;
+
+    use super::*;
+
+    #[test]
+    fn keys_queued_on_both_sides_of_a_lock_toggle_keep_their_own_state() {
+        let letter = PhysicalKey::Code(KeyCode::KeyA);
+        let toggle = PhysicalKey::Code(KeyCode::CapsLock);
+        let off = KittyKeys::empty();
+        let on = KittyKeys::CAPS_LOCK;
+        let mut inputs = VecDeque::from([
+            KeyInput {
+                key: letter,
+                state: ElementState::Pressed,
+                locks: off,
+            },
+            KeyInput {
+                key: toggle,
+                state: ElementState::Pressed,
+                locks: off,
+            },
+            KeyInput {
+                key: letter,
+                state: ElementState::Released,
+                locks: on,
+            },
+        ]);
+
+        // A repeat does not consume an entry from the native key stream.
+        assert_eq!(queued_locks(&mut inputs, None), Some(off));
+        for (key, state, locks) in [
+            (letter, ElementState::Pressed, off),
+            (toggle, ElementState::Pressed, off),
+            (letter, ElementState::Released, on),
+        ] {
+            assert_eq!(queued_locks(&mut inputs, Some((key, state))), Some(locks));
+        }
+        assert_eq!(queued_locks(&mut inputs, None), None);
+    }
 
     #[test]
     fn reads_duplicated_keymaps_without_moving_the_shared_offset() {
