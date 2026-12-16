@@ -175,8 +175,10 @@ backup_asset() {
     if [ -d "$backup_from" ]; then
         die "expected a file at $backup_from"
     fi
-    if [ -e "$backup_from" ] || [ -L "$backup_from" ]; then
+    if [ -L "$backup_from" ] || [ -f "$backup_from" ]; then
         cp -pP -- "$backup_from" "$backup_to"
+    elif [ -e "$backup_from" ]; then
+        die "expected a regular file or symbolic link at $backup_from"
     fi
 }
 

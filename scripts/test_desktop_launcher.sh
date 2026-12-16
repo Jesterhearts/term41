@@ -166,6 +166,20 @@ lock_name=.term41-desktop-assets.lock
 )
 printf 'previous SVG\n' > "$XDG_DATA_HOME/$svg"
 printf 'previous PNG\n' > "$XDG_DATA_HOME/$png"
+(
+    fifo_data="$scratch/fifo-asset"
+    fifo="$fifo_data/$png"
+    mkdir -p "$(dirname "$fifo")"
+    mkfifo "$fifo"
+    status=0
+    timeout --kill-after=1 5 sh "$installer" --data-home "$fifo_data" --exec '/bin/true' \
+        > "$scratch/fifo-output" 2>&1 || status=$?
+    test "$status" -eq 1
+    grep -F "expected a regular file or symbolic link at $fifo" "$scratch/fifo-output"
+    test -p "$fifo"
+    test ! -e "$fifo_data/$svg"
+    flock -n "$fifo_data/$lock_name" true
+)
 for file in "applications/com.jesterhearts.term41.desktop" "applications/term41.desktop" "$svg" "$png"; do
     cp "$XDG_DATA_HOME/$file" "$XDG_DATA_HOME/$file.previous"
 done

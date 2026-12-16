@@ -1113,11 +1113,12 @@ fn run_page_demo(
         out,
         "Creating page memory, writing to page 2, then copying back to page 1.",
     )?;
-    write!(out, "\x1b[2 P\x1b[72t\x1b[6;1HThis text is on page 2.")?;
+    let page_text = "This text is on page 2.";
+    write!(out, "\x1b[2 P\x1b[72t\x1b[6;1H{page_text}")?;
     present_step(out)?;
     write!(out, "\x1b[1 P\x1b[8;1HBack on page 1.")?;
     present_step(out)?;
-    write!(out, "\x1b[6;1;6;18;2;10;1;1$v")?;
+    write!(out, "\x1b[6;1;6;{};2;10;1;1$v", page_text.len())?;
     blank(out)?;
     query_and_print(
         out,
@@ -1127,6 +1128,15 @@ fn run_page_demo(
         Duration::from_millis(200),
     )?;
     Ok(())
+}
+
+#[test]
+fn page_memory_demo_copies_the_full_message() {
+    let mut out = Vec::new();
+    run_page_demo(&mut out, &mut |_, _| Ok(Vec::new())).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("\x1b[6;1HThis text is on page 2."));
+    assert!(out.contains("\x1b[6;1;6;23;2;10;1;1$v"));
 }
 
 fn run_vt52_demo(out: &mut impl Write) -> io::Result<()> {

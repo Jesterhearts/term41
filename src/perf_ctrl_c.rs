@@ -44,7 +44,7 @@ mod enabled {
     #[derive(Default)]
     struct TabCtrlCPerf {
         pending_hits: VecDeque<Instant>,
-        previous_byte_was_caret: bool,
+        caret_at: Option<Instant>,
     }
 
     impl TabCtrlCPerf {
@@ -55,16 +55,20 @@ mod enabled {
             self.pending_hits
                 .retain(|start| now.saturating_duration_since(*start) < ECHO_TIMEOUT);
             if self.pending_hits.is_empty() {
-                self.previous_byte_was_caret = false;
+                self.caret_at = None;
             }
         }
 
         fn take_observation(
             &mut self,
             now: Instant,
-            markers: usize,
+            bytes: &[u8],
         ) -> Option<Duration> {
             self.expire_hits(now);
+            if self.pending_hits.is_empty() {
+                return None;
+            }
+            let markers = ctrl_c_markers_in_output(self, now, bytes);
             if markers == 0 {
                 return None;
             }
@@ -114,13 +118,7 @@ mod enabled {
         };
         let tab = tab_entry.get_mut();
         let now = Instant::now();
-        tab.expire_hits(now);
-        if tab.pending_hits.is_empty() {
-            tab_entry.remove();
-            return;
-        }
-        let ctrl_c_count = ctrl_c_markers_in_output(tab, bytes);
-        let observation = tab.take_observation(now, ctrl_c_count);
+        let observation = tab.take_observation(now, bytes);
         if tab.pending_hits.is_empty() {
             tab_entry.remove();
         }
@@ -141,23 +139,20 @@ mod enabled {
 
     fn ctrl_c_markers_in_output(
         tab: &mut TabCtrlCPerf,
+        now: Instant,
         bytes: &[u8],
     ) -> usize {
         let mut count = 0;
         for &byte in bytes {
-            if byte == CTRL_C {
+            // A split cooked echo cannot come from a press after its caret.
+            let cooked_echo = byte == b'C'
+                && tab.caret_at.is_some_and(|caret_at| {
+                    tab.pending_hits.iter().any(|&start| start <= caret_at)
+                });
+            if byte == CTRL_C || cooked_echo {
                 count += 1;
-                tab.previous_byte_was_caret = false;
-                continue;
             }
-
-            if tab.previous_byte_was_caret && byte == b'C' {
-                count += 1;
-                tab.previous_byte_was_caret = false;
-                continue;
-            }
-
-            tab.previous_byte_was_caret = byte == b'^';
+            tab.caret_at = (byte == b'^').then_some(now);
         }
         count
     }
@@ -199,22 +194,44 @@ mod enabled {
 
         #[test]
         fn matches_raw_etx() {
+            let now = Instant::now();
             let mut tab = TabCtrlCPerf::default();
-            assert_eq!(ctrl_c_markers_in_output(&mut tab, b"\x03"), 1);
+            tab.pending_hits.push_back(now);
+            assert_eq!(tab.take_observation(now, b"\x03"), Some(Duration::ZERO));
         }
 
         #[test]
         fn matches_cooked_echo_split_across_chunks() {
+            let now = Instant::now();
             let mut tab = TabCtrlCPerf::default();
-            assert_eq!(ctrl_c_markers_in_output(&mut tab, b"before ^"), 0);
-            assert_eq!(ctrl_c_markers_in_output(&mut tab, b"C after"), 1);
+            tab.pending_hits.push_back(now);
+            assert_eq!(tab.take_observation(now, b"before ^"), None);
+            assert_eq!(tab.take_observation(now, b"C after"), Some(Duration::ZERO));
         }
 
         #[test]
         fn ignores_other_caret_sequences() {
+            let now = Instant::now();
             let mut tab = TabCtrlCPerf::default();
-            assert_eq!(ctrl_c_markers_in_output(&mut tab, b"^X"), 0);
-            assert_eq!(ctrl_c_markers_in_output(&mut tab, b"C"), 0);
+            tab.pending_hits.push_back(now);
+            assert_eq!(tab.take_observation(now, b"^X"), None);
+            assert_eq!(tab.take_observation(now, b"C"), None);
+        }
+
+        #[test]
+        fn a_split_echo_cannot_match_a_press_after_the_caret() {
+            let first = Instant::now();
+            let second = first + Duration::from_millis(200);
+            let now = first + ECHO_TIMEOUT;
+            let mut tab = TabCtrlCPerf::default();
+            tab.pending_hits.push_back(first);
+            assert_eq!(
+                tab.take_observation(first + Duration::from_millis(100), b"^"),
+                None
+            );
+            tab.pending_hits.push_back(second);
+            assert_eq!(tab.take_observation(now, b"C"), None);
+            assert_eq!(tab.take_observation(now, b"^C"), Some(now - second));
         }
 
         #[test]
@@ -223,13 +240,14 @@ mod enabled {
             let fresh = now - Duration::from_millis(2);
             let mut tab = TabCtrlCPerf::default();
             tab.pending_hits.extend([now - ECHO_TIMEOUT, fresh]);
-            let markers = ctrl_c_markers_in_output(&mut tab, b"press-2:\x03");
-            assert_eq!(tab.take_observation(now, markers), Some(now - fresh));
+            assert_eq!(
+                tab.take_observation(now, b"press-2:\x03"),
+                Some(now - fresh)
+            );
 
             tab.pending_hits
                 .extend([now - Duration::from_millis(4), fresh]);
-            let markers = ctrl_c_markers_in_output(&mut tab, b"press-4:\x03");
-            assert_eq!(tab.take_observation(now, markers), None);
+            assert_eq!(tab.take_observation(now, b"press-4:\x03"), None);
         }
 
         #[cfg(unix)]
