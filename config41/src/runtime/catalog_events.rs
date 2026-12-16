@@ -57,9 +57,7 @@ impl CatalogEvents {
                 });
             paths_changed |= touches_parent || (touches_file && path_tree_changed);
             if (touches_file
-                && (write_complete(event.kind, false)
-                    || removed
-                    || activity == LinuxFileEvent::Create))
+                && (write_complete(event.kind) || removed || activity == LinuxFileEvent::Create))
                 || (touches_parent && !touches_file)
             {
                 self.pending.insert(catalog.clone(), deadline);

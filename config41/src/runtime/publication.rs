@@ -166,8 +166,8 @@ impl ConfigGeneration {
         else {
             return PublicationLoad::Superseded;
         };
-        // On creation, a write through another name may change the size and
-        // timestamps without causing a new event at the config path.
+        // An alias writer can change the size and timestamps without causing
+        // a new event at the config path.
         let contents_changed = !self.same_content_stamp(&snapshot);
         // A publisher may remove the staging name after linking the config.
         // Its link count and ctime change even if the contents are untouched.
@@ -241,6 +241,8 @@ impl ConfigGeneration {
 #[derive(Clone, Copy)]
 enum PublicationSource {
     Save,
+    #[cfg(target_os = "linux")]
+    RenamedHardLink,
     Create,
     CreateAfterTentativeRead,
 }
@@ -421,7 +423,7 @@ enum PublicationLoad {
 }
 
 enum PendingConfig {
-    Confirmed(Option<ConfigGeneration>),
+    Confirmed(Option<ConfigGeneration>, PublicationSource),
     Reload(ConfigReload),
     Create(PendingConfigCreate),
 }
@@ -552,14 +554,27 @@ impl ConfigPublication {
 
     pub(super) fn saved(
         &mut self,
-        reload: ConfigReload,
+        kind: EventKind,
         generation: Option<ConfigGeneration>,
         deadline: Instant,
     ) {
+        let reload = save_confidence(kind);
         self.deadline = Some(deadline);
         self.pending = Some(
             if cfg!(target_os = "linux") && reload == ConfigReload::Confirmed {
-                PendingConfig::Confirmed(generation)
+                let source = PublicationSource::Save;
+                #[cfg(target_os = "linux")]
+                let source = if renamed_into_place(kind)
+                    && generation.as_ref().is_some_and(|file| file.links > 1)
+                {
+                    // A write through another name may have no corresponding
+                    // event here. Keep checking this inode until it can be
+                    // leased.
+                    PublicationSource::RenamedHardLink
+                } else {
+                    source
+                };
+                PendingConfig::Confirmed(generation, source)
             } else {
                 PendingConfig::Reload(reload)
             },
@@ -658,7 +673,7 @@ impl ConfigPublication {
         let pending =
             pending.or(from_rescan.then_some(PendingConfig::Reload(ConfigReload::Unconfirmed)))?;
         let (generation, source) = match &pending {
-            PendingConfig::Confirmed(generation) => (generation.as_ref()?, PublicationSource::Save),
+            PendingConfig::Confirmed(generation, source) => (generation.as_ref()?, *source),
             PendingConfig::Create(PendingConfigCreate {
                 generation: Some(generation),
                 read_tentatively,
@@ -730,18 +745,25 @@ pub(super) fn save_confidence(kind: EventKind) -> ConfigReload {
 pub(super) fn confirmed_save(kind: EventKind) -> bool {
     use notify::event::AccessKind;
     use notify::event::AccessMode;
-    use notify::event::ModifyKind;
-    use notify::event::RenameMode;
 
     // Even a rename or one writer closing cannot prove that every writer
     // is done. Linux and Windows validate these events by excluding writers
     // before reading; macOS has no equivalent available to term41.
     cfg!(any(target_os = "linux", target_os = "windows"))
-        && matches!(
+        && (matches!(
             kind,
             EventKind::Access(AccessKind::Close(AccessMode::Write))
-                | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
-        )
+        ) || renamed_into_place(kind))
+}
+
+pub(super) fn renamed_into_place(kind: EventKind) -> bool {
+    use notify::event::ModifyKind;
+    use notify::event::RenameMode;
+
+    matches!(
+        kind,
+        EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
+    )
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -852,7 +874,11 @@ mod tests {
             let replacement = target.with_file_name("replacement");
             std::fs::write(&replacement, "font_size = 24\ngutter = false").unwrap();
             std::fs::rename(replacement, &target).unwrap();
-            for source in [PublicationSource::Save, PublicationSource::Create] {
+            for source in [
+                PublicationSource::Save,
+                PublicationSource::RenamedHardLink,
+                PublicationSource::Create,
+            ] {
                 assert!(matches!(
                     original.load(path, source),
                     PublicationLoad::Superseded
@@ -929,21 +955,17 @@ mod tests {
         use std::io::ErrorKind;
         use std::time::Duration;
 
+        use notify::event::AccessKind;
+        use notify::event::AccessMode;
+
         with_config_path("save-retry-deadline", |path| {
             std::fs::write(path, "opacity = 0.5").unwrap();
             let mut publication = ConfigPublication::default();
             let later_save_at = Instant::now();
             let first_save_at = later_save_at - WATCH_DEBOUNCE / 2;
-            publication.saved(
-                ConfigReload::Confirmed,
-                ConfigGeneration::read(path),
-                first_save_at,
-            );
-            publication.saved(
-                ConfigReload::Confirmed,
-                ConfigGeneration::read(path),
-                later_save_at,
-            );
+            let save = EventKind::Access(AccessKind::Close(AccessMode::Write));
+            publication.saved(save, ConfigGeneration::read(path), first_save_at);
+            publication.saved(save, ConfigGeneration::read(path), later_save_at);
             let early_load = |_: &ConfigGeneration, _: &Path, _: PublicationSource| {
                 panic!("must not load before the deadline")
             };

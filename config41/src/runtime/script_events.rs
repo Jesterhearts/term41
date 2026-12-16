@@ -11,6 +11,10 @@ use notify::Event;
 #[cfg(target_os = "linux")]
 use super::WATCH_DEBOUNCE;
 #[cfg(target_os = "linux")]
+use super::WatchEvents;
+#[cfg(target_os = "linux")]
+use super::WatchMessage;
+#[cfg(target_os = "linux")]
 use super::publication::read_lease;
 use super::watch_event::WatchEventImpact;
 
@@ -20,24 +24,47 @@ pub(super) struct ScriptEvents {
     saves: BTreeMap<PathBuf, Instant>,
     #[cfg(target_os = "linux")]
     creations: BTreeMap<PathBuf, Instant>,
+    #[cfg(target_os = "linux")]
+    checking: BTreeMap<PathBuf, bool>,
 }
 
 impl ScriptEvents {
+    #[cfg(target_os = "linux")]
+    const MAX_CHECKS: usize = 8;
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         let deadlines = self.rescan.into_iter().chain(self.saves.values().copied());
         #[cfg(target_os = "linux")]
-        let deadlines = deadlines.chain(self.creations.values().copied());
+        let deadlines = deadlines.chain(self.next_creation_deadline());
         deadlines.min()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn next_creation_deadline(&self) -> Option<Instant> {
+        if self.checking.len() >= Self::MAX_CHECKS {
+            return None;
+        }
+        self.creations
+            .iter()
+            .filter(|(path, _)| !self.checking.contains_key(*path))
+            .map(|(_, deadline)| *deadline)
+            .min()
     }
 
     pub(super) fn rescan(
         &mut self,
         deadline: Instant,
     ) {
-        *self = Self {
-            rescan: Some(deadline),
-            ..Self::default()
-        };
+        self.rescan = Some(deadline);
+        self.saves.clear();
+        #[cfg(target_os = "linux")]
+        {
+            self.creations.clear();
+            // Invalidated checks still occupy a slot until they return.
+            self.checking
+                .values_mut()
+                .for_each(|current| *current = false);
+        }
     }
 
     pub(super) fn record(
@@ -59,8 +86,12 @@ impl ScriptEvents {
         #[cfg(target_os = "linux")]
         {
             if impact.scripts_changed || impact.path_tree_changed {
-                self.creations
-                    .retain(|pending, _| !event.paths.iter().any(|path| pending.starts_with(path)));
+                let affected =
+                    |entry: &Path| event.paths.iter().any(|path| entry.starts_with(path));
+                self.creations.retain(|pending, _| !affected(pending));
+                for (path, current) in &mut self.checking {
+                    *current &= !affected(path);
+                }
             }
             self.creations.extend(
                 impact
@@ -79,46 +110,80 @@ impl ScriptEvents {
         let rescan = self.rescan.take_if(|at| *at <= queued_at).is_some();
         let pending = self.saves.len();
         self.saves.retain(|_, at| *at > queued_at);
-        let changed = rescan || self.saves.len() < pending;
-        #[cfg(target_os = "linux")]
-        let changed = self.flush_creations(queued_at) || changed;
-        changed
+        rescan || self.saves.len() < pending
     }
 
     #[cfg(target_os = "linux")]
-    fn flush_creations(
+    pub(super) fn start_creation_checks(
         &mut self,
         queued_at: Instant,
-    ) -> bool {
+        events: &WatchEvents,
+        confirm: impl Fn(&Path) -> io::Result<()> + Clone + Send + 'static,
+    ) {
         // Linux reports hard-link publication as creation, even if the source
-        // name is already gone. A lease distinguishes it from an open writer.
-        let mut completed = false;
-        self.creations.retain(|path, at| {
-            if *at > queued_at {
-                return true;
-            }
-            match confirm_creation(path) {
-                Ok(()) => {
-                    completed = true;
-                    false
+        // name is already gone. Check for writers without blocking the watcher
+        // or letting stalled paths accumulate unbounded workers.
+        let slots = Self::MAX_CHECKS - self.checking.len();
+        let ready = self
+            .creations
+            .extract_if(.., |path, at| {
+                *at <= queued_at && !self.checking.contains_key(path)
+            })
+            .take(slots)
+            .collect::<Vec<_>>();
+        for (path, _) in ready {
+            let sender = events.sender.clone();
+            let worker_path = path.clone();
+            let confirm = confirm.clone();
+            match std::thread::Builder::new()
+                .name("script-creation-check".into())
+                .spawn(move || {
+                    let result = confirm(&worker_path);
+                    if let Some(sender) = sender.upgrade() {
+                        let _ =
+                            sender.send(WatchMessage::ScriptCreationChecked(worker_path, result));
+                    }
+                }) {
+                Ok(_) => {
+                    self.checking.insert(path, true);
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    *at = Instant::now() + WATCH_DEBOUNCE;
-                    true
+                Err(error) => {
+                    warn!("failed to start script creation check: {error}");
+                    self.creations.insert(path, Instant::now() + WATCH_DEBOUNCE);
                 }
-                // Without a lease, wait for the normal close-write or rename
-                // event.
-                Err(_) => false,
             }
-        });
-        completed
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn finish_creation_check(
+        &mut self,
+        path: PathBuf,
+        result: io::Result<()>,
+    ) -> bool {
+        if self.checking.remove(&path) != Some(true) {
+            return false;
+        }
+        match result {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                self.creations.insert(path, Instant::now() + WATCH_DEBOUNCE);
+                false
+            }
+            // Without a lease, wait for the normal close-write or rename event.
+            Err(_) => false,
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn confirm_creation(path: &Path) -> io::Result<()> {
+pub(super) fn confirm_creation(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
 
+    // Creating a symlink publishes its name; the target has its own watches.
+    if path.symlink_metadata()?.is_symlink() {
+        return Ok(());
+    }
     let file = crate::open_regular_file(path)?;
     read_lease::acquire(&file)?;
     let opened = file.metadata()?;

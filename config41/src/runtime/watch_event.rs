@@ -13,7 +13,7 @@ use super::is_script_file_in;
 use super::publication::ConfigGeneration;
 use super::publication::ConfigPublication;
 use super::publication::confirmed_save;
-use super::publication::save_confidence;
+use super::publication::renamed_into_place;
 
 pub(super) struct WatchEventImpact {
     pub(super) path_tree_changed: bool,
@@ -98,9 +98,7 @@ pub(super) fn classify_watch_event(
                     .as_ref()
                     .is_some_and(|dir| dir.starts_with(path))
         });
-    let link = (touches_config || touches_script || script_target_changed)
-        && event.paths.iter().any(|path| is_symlink(path));
-    let write_complete = write_complete(event.kind, link);
+    let write_complete = write_complete(event.kind);
     WatchEventImpact {
         path_tree_changed,
         base_changed,
@@ -125,11 +123,15 @@ pub(super) fn classify_watch_event(
             || ((touches_script || script_target_changed || base_changed)
                 && (write_complete || removed)),
         #[cfg(target_os = "linux")]
-        created_scripts: if matches!(event.kind, EventKind::Create(CreateKind::File)) {
+        created_scripts: if matches!(event.kind, EventKind::Create(_)) {
             event
                 .paths
                 .iter()
-                .filter(|path| (script_file(path) || script_target(path)) && !is_symlink(path))
+                .filter(|path| {
+                    script_file(path)
+                        || script_target(path)
+                        || previous_paths.scripts.links.contains(path.as_path())
+                })
                 .cloned()
                 .collect()
         } else {
@@ -171,10 +173,7 @@ pub(super) fn record_config_publication(
         (is_config_file(path) || refreshed_paths.config_links.contains(path)) && is_symlink(path)
     };
     let renamed_link = cfg!(target_os = "linux")
-        && matches!(
-            event.kind,
-            EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
-        )
+        && renamed_into_place(event.kind)
         && event.paths.last().is_some_and(is_config_link);
     if impact.removed || impact.activity == LinuxFileEvent::Write || impact.config_moved_away {
         publication.cancel();
@@ -196,7 +195,7 @@ pub(super) fn record_config_publication(
     } else if impact.write_complete || impact.config_directory_created {
         // A new directory may already contain a saved config. Create and write
         // events on the refreshed watch can still postpone reload until close.
-        publication.saved(save_confidence(event.kind), event_generation, deadline);
+        publication.saved(event.kind, event_generation, deadline);
     } else if impact.activity == LinuxFileEvent::Open && event.paths.iter().any(is_config_file) {
         publication.opened(|| {
             event
@@ -245,21 +244,14 @@ pub(super) fn file_is_empty(path: &Path) -> bool {
     !path.metadata().is_ok_and(|metadata| metadata.len() != 0)
 }
 
-pub(super) fn write_complete(
-    kind: EventKind,
-    linked_file: bool,
-) -> bool {
+pub(super) fn write_complete(kind: EventKind) -> bool {
     confirmed_save(kind)
-        || match kind {
-            EventKind::Create(_) if linked_file => true,
-            EventKind::Modify(_) | EventKind::Create(_) => !cfg!(target_os = "linux"),
-            _ => false,
-        }
+        || (!cfg!(target_os = "linux")
+            && matches!(kind, EventKind::Modify(_) | EventKind::Create(_)))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::ConfigReload;
     use super::*;
 
     #[test]
@@ -289,7 +281,7 @@ mod tests {
         };
         let mut publication = ConfigPublication::default();
         let deadline = Instant::now();
-        publication.saved(ConfigReload::Unconfirmed, None, deadline);
+        publication.saved(EventKind::Any, None, deadline);
         record_config_publication(
             &mut publication,
             deadline,
@@ -310,6 +302,7 @@ mod tests {
 
         use super::super::collect_link_paths;
         use super::super::watched_file_target;
+        use crate::ConfigReload;
 
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();

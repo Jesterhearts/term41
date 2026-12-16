@@ -33,6 +33,8 @@ use publication::ReloadStatus;
 use publication::confirmed_save;
 use publication::read_config_excluding_writers;
 use script_events::ScriptEvents;
+#[cfg(target_os = "linux")]
+use script_events::confirm_creation;
 use watch_event::classify_watch_event;
 use watch_event::record_config_publication;
 
@@ -426,6 +428,8 @@ enum WatchMessage {
     Event(notify::Result<Event>, Option<ConfigGeneration>),
     Flush(Instant),
     ScriptPaths(ScriptWatchPaths),
+    #[cfg(target_os = "linux")]
+    ScriptCreationChecked(PathBuf, std::io::Result<()>),
 }
 
 #[derive(Default)]
@@ -941,6 +945,13 @@ fn watch_config_events(
                 }
                 continue;
             }
+            #[cfg(target_os = "linux")]
+            Ok(WatchMessage::ScriptCreationChecked(path, result)) => {
+                if script_events.finish_creation_check(path, result) {
+                    on_change(ConfigChange::default());
+                }
+                continue;
+            }
             Ok(WatchMessage::Flush(queued_at)) => {
                 let change =
                     publication
@@ -957,6 +968,8 @@ fn watch_config_events(
                         });
                 let config_changed = change.is_some();
                 let scripts_changed = script_events.flush(queued_at);
+                #[cfg(target_os = "linux")]
+                script_events.start_creation_checks(queued_at, &events, confirm_creation);
                 if config_changed {
                     refresh_watches(&mut paths, &mut watcher, config_path, current);
                 }
@@ -1512,6 +1525,9 @@ mod tests {
     fn windows_rename_does_not_confirm_a_config_with_an_open_writer() {
         use std::io::Write as _;
 
+        use notify::event::ModifyKind;
+        use notify::event::RenameMode;
+
         let dir = tempfile::tempdir().unwrap();
         let staging = dir.path().join("staging.toml");
         let path = dir.path().join("config.toml");
@@ -1525,7 +1541,11 @@ mod tests {
 
         let mut publication = ConfigPublication::default();
         let now = Instant::now();
-        publication.saved(ConfigReload::Confirmed, None, now);
+        publication.saved(
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+            None,
+            now,
+        );
         assert!(publication.flush(&path, now).is_none());
 
         write!(writer, "00").unwrap();
@@ -1678,7 +1698,7 @@ mod tests {
             EventKind::Create(CreateKind::File),
             EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
         ] {
-            assert!(write_complete(kind, false));
+            assert!(write_complete(kind));
             assert!(!confirmed_save(kind));
             let status = ReloadStatus::Confidence(save_confidence(kind));
             assert_eq!(status.confidence(), ConfigReload::Debounced);
@@ -2315,6 +2335,45 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn native_watcher_retries_a_renamed_config_while_its_alias_writer_is_open() {
+        use std::io::Write as _;
+
+        with_watched_config("renamed-config-alias-writer", |path, current, changes| {
+            std::fs::write(path, "font_size = 31").unwrap();
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let unwatched = path.parent().unwrap().with_file_name("unwatched");
+            std::fs::create_dir(&unwatched).unwrap();
+            let alias = unwatched.join("draft.toml");
+            let mut writer = std::fs::File::create(&alias).unwrap();
+            writeln!(writer, "opacity = 0.7").unwrap();
+            let staging = path.with_file_name("staging.toml");
+            std::fs::hard_link(&alias, &staging).unwrap();
+            std::fs::rename(staging, path).unwrap();
+            assert_eq!(
+                changes.recv_timeout(Duration::from_millis(350)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+
+            writeln!(writer, "font_size = 25").unwrap();
+            assert_eq!(
+                changes.recv_timeout(Duration::from_millis(350)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            );
+            assert_eq!(current.lock().as_ref().unwrap().font_size, 31.0);
+            drop(writer);
+
+            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            let config = current.lock();
+            let config = config.as_ref().unwrap();
+            assert_eq!(config.opacity, 0.7);
+            assert_eq!(config.font_size, 25.0);
+            assert_eq!(config.reload, ConfigReload::Confirmed);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn native_watcher_applies_deferred_fields_on_direct_symlink_publication() {
         with_watched_config("published-symlink", |path, current, changes| {
             std::fs::write(path, "scrollback_lines = 50000\nfont_size = 31").unwrap();
@@ -2617,8 +2676,79 @@ mod tests {
         }
 
         assert_eq!(events.deadline(), Some(deadline));
-        assert!(events.flush(deadline));
+        let (_sender, channel) = watch_event_channel();
+        events.start_creation_checks(deadline, &channel, confirm_creation);
+        let WatchMessage::ScriptCreationChecked(path, result) = channel
+            .receiver
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+        else {
+            panic!("expected script creation result");
+        };
+        assert!(events.finish_creation_check(path, result));
         assert_eq!(events.deadline(), Some(deadline + WATCH_DEBOUNCE));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stalled_script_creation_check_leaves_other_checks_and_saves_ready() {
+        use notify::event::CreateKind;
+        use notify::event::RemoveKind;
+
+        let base = Path::new("config");
+        let config = base.join("config.toml");
+        let scripts = base.join("scripts");
+        let blocked = scripts.join("blocked.lua");
+        let ready = scripts.join("ready.lua");
+        let paths = WatchPaths::default();
+        let mut events = ScriptEvents::default();
+        let deadline = Instant::now() + WATCH_DEBOUNCE;
+        let record = |events: &mut ScriptEvents, path: &Path, kind| {
+            let event = Event::new(kind).add_path(path.to_owned());
+            let impact = classify_watch_event(&event, &paths, &config, base, &scripts);
+            events.record(&event, &impact, deadline);
+        };
+        for path in [&blocked, &ready] {
+            record(&mut events, path, EventKind::Create(CreateKind::File));
+        }
+        let (_sender, channel) = watch_event_channel();
+        let (release, wait) = mpsc::channel::<()>();
+        let wait = Arc::new(Mutex::new(wait));
+        let blocked_path = blocked.clone();
+        events.start_creation_checks(deadline, &channel, move |path| {
+            if path == blocked_path {
+                let _ = wait.lock().recv();
+            }
+            Ok(())
+        });
+
+        let next_result = || {
+            let WatchMessage::ScriptCreationChecked(path, result) = channel
+                .receiver
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected script creation result");
+            };
+            (path, result)
+        };
+        let (path, result) = next_result();
+        assert_eq!(path, ready);
+        assert!(events.finish_creation_check(path, result));
+        record(&mut events, &blocked, EventKind::Remove(RemoveKind::File));
+        assert!(events.flush(deadline));
+        record(&mut events, &blocked, EventKind::Create(CreateKind::File));
+        assert!(events.deadline().is_none());
+
+        drop(release);
+        let (path, result) = next_result();
+        assert_eq!(path, blocked);
+        assert!(!events.finish_creation_check(path, result));
+        assert_eq!(events.deadline(), Some(deadline));
+        events.start_creation_checks(deadline, &channel, |_| Ok(()));
+        let (path, result) = next_result();
+        assert_eq!(path, blocked);
+        assert!(events.finish_creation_check(path, result));
     }
 
     #[cfg(target_os = "linux")]
