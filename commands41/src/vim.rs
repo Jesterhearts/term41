@@ -369,8 +369,10 @@ fn vim_motion_target(
     motion: VimMotion,
 ) -> Option<usize> {
     match motion {
-        VimMotion::Left => previous_grapheme_boundary(&editor.buffer, editor.cursor),
-        VimMotion::Right => next_grapheme_boundary(&editor.buffer, editor.cursor),
+        VimMotion::Left => previous_grapheme_boundary(&editor.buffer, editor.cursor)
+            .filter(|&target| !editor.buffer[target..editor.cursor].contains('\n')),
+        VimMotion::Right => next_grapheme_boundary(&editor.buffer, editor.cursor)
+            .filter(|&target| !editor.buffer[editor.cursor..target].contains('\n')),
         VimMotion::LineUp => {
             adjacent_line_target(&editor.buffer, editor.cursor, LineDirection::Previous)
         }
@@ -403,7 +405,7 @@ fn vim_delete_current_line(editor: &mut CommandEditor) -> EditOutcome {
 }
 
 fn vim_delete_under_cursor(editor: &mut CommandEditor) -> EditOutcome {
-    let Some(end) = next_grapheme_boundary(&editor.buffer, editor.cursor) else {
+    let Some(end) = vim_motion_target(editor, VimMotion::Right) else {
         return EditOutcome::Ignored;
     };
     vim_delete_range(editor, editor.cursor, end)
@@ -1351,6 +1353,47 @@ mod tests {
         let mut editor = CommandEditor::new();
 
         assert_eq!(vim_text(&mut editor, "x"), EditOutcome::Ignored);
+    }
+
+    #[test]
+    fn vim_horizontal_motions_and_deletes_respect_line_boundaries() {
+        let settings = EditorSettings::default();
+        let text = "one\ntwo\n\n👍";
+        for (cursor, delete, key) in [
+            ("one\n".len(), false, "h"),
+            ("one\n".len(), true, "h"),
+            ("one\ntwo\n".len(), false, "l"),
+            ("one\ntwo\n".len(), true, "l"),
+            ("one\ntwo\n".len(), false, "x"),
+        ] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert(text.into()), &settings);
+            set_cursor(&mut editor, cursor);
+
+            if delete {
+                assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
+            }
+            assert_eq!(vim_text(&mut editor, key), EditOutcome::Ignored);
+            let view = editor.view(&settings);
+            assert_eq!(view.text, text);
+            assert_eq!(view.cursor, cursor);
+        }
+    }
+
+    #[test]
+    fn vim_dl_at_the_last_grapheme_leaves_the_line_break() {
+        let mut editor = CommandEditor::new();
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("one👍\ntwo".into()),
+            &settings,
+        );
+        set_cursor(&mut editor, "one".len());
+
+        assert_eq!(vim_text(&mut editor, "d"), EditOutcome::Updated);
+        assert_eq!(vim_text(&mut editor, "l"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "one\ntwo");
     }
 
     #[test]

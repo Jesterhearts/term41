@@ -276,7 +276,6 @@ pub(crate) fn command_palette_selected_invocation(
             let Some(argument) = input.argument else {
                 return Some(CommandPaletteAccept::NeedsArgument);
             };
-            let argument = argument.trim();
             if argument.is_empty() {
                 return Some(CommandPaletteAccept::NeedsArgument);
             }
@@ -456,5 +455,69 @@ mod tests {
                 )),
             }))
         );
+    }
+
+    #[test]
+    fn command_palette_directory_argument_keeps_trailing_spaces() {
+        let mut view = command_palette_view();
+        set_command_palette_query(&mut view, "open new tab in dir: Documents  ".to_owned());
+        assert!(complete_command_palette_selection(&mut view));
+        assert_eq!(view.query, "Open new tab in dir: Documents  ");
+        assert_eq!(
+            command_palette_selected_invocation(&view),
+            Some(CommandPaletteAccept::Ready(CommandPaletteInvocation {
+                action: Action::NewTab,
+                argument: Some(CommandPaletteArgument::WorkingDirectory(
+                    "Documents  ".to_owned()
+                )),
+            }))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn command_palette_launch_directory_keeps_trailing_spaces() {
+        use std::time::Duration;
+
+        use terminal41::test_support::TestTerm;
+
+        use super::super::TabId;
+        use super::super::actions::dispatch_action;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::test_pty;
+        use crate::app::AppEvent;
+        use crate::app::WindowLifecycleEvent;
+
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join("work")).unwrap();
+        let work = home.path().join("work  ");
+        std::fs::create_dir(&work).unwrap();
+        let (mut host, events) = headless_host();
+        let tab = TabId(1);
+        let (mut endpoint, _pty, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
+        endpoint.shell_history.environment =
+            Some(vec![("HOME".into(), home.path().as_os_str().to_owned())].into());
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        let mut view = command_palette_view();
+        for argument in [work.to_str().unwrap(), "~/work  "] {
+            set_command_palette_query(&mut view, format!("Open new window in dir: {argument}"));
+            let Some(CommandPaletteAccept::Ready(invocation)) =
+                command_palette_selected_invocation(&view)
+            else {
+                panic!("expected a directory launch for {argument:?}");
+            };
+            dispatch_action(&mut host, invocation, tab);
+            let AppEvent::WindowLifecycle(_, WindowLifecycleEvent::OpenWindow(launch)) =
+                events.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected a window launch");
+            };
+            assert_eq!(
+                launch.prepare().unwrap().cwd.as_deref(),
+                Some(work.as_path())
+            );
+        }
     }
 }

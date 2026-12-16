@@ -232,6 +232,11 @@ impl CommandEditor {
         self.vim_mode == VimMode::Insert
     }
 
+    /// Cancel an unfinished Vim command without changing the draft or mode.
+    pub fn cancel_pending_vim_command(&mut self) {
+        self.vim_pending = None;
+    }
+
     pub fn selection(&self) -> Option<EditorSelection> {
         self.selection
     }

@@ -531,7 +531,6 @@ fn resolve_command_palette_working_directory(
     home: Option<&std::path::Path>,
     argument: &str,
 ) -> Option<PathBuf> {
-    let argument = argument.trim();
     if argument.is_empty() {
         return None;
     }
@@ -576,6 +575,14 @@ mod tests {
         assert_eq!(
             resolve_command_palette_working_directory(Some(home), "~///"),
             Some(home.to_owned())
+        );
+        assert_eq!(
+            resolve_command_palette_working_directory(Some(home), "~/tmp  "),
+            Some(home.join("tmp  "))
+        );
+        assert_eq!(
+            resolve_command_palette_working_directory(Some(home), "~ "),
+            Some(PathBuf::from("~ "))
         );
         #[cfg(windows)]
         {

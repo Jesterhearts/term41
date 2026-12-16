@@ -907,26 +907,27 @@ pub(crate) fn toggle_command_editor(host: &mut WindowHost) {
         }
         state.command_editor_config.enabled
     };
-    for target in host.input.endpoints.values_mut() {
-        if !enabled {
+    if !enabled {
+        for target in host.input.endpoints.values_mut() {
             super::suspend_shell_editing(target);
         }
     }
     refresh_command_editor_view(host);
-    let message = if !enabled {
-        "Command editor: off"
-    } else if host
+    let active_target = host
         .input
         .active_tab
-        .and_then(|id| host.input.endpoints.get(&id))
-        .is_some_and(|target| {
-            target
-                .hooked_shell
-                .is_none_or(|shell| shell == hooks41::Shell::Nushell)
-                && !target.terminal.lock().has_seen_authenticated_shell_prompt()
-        })
-    {
+        .and_then(|id| host.input.endpoints.get(&id));
+    let message = if !enabled {
+        "Command editor: off"
+    } else if active_target.is_some_and(|target| {
+        target
+            .hooked_shell
+            .is_none_or(|shell| shell == hooks41::Shell::Nushell)
+            && !target.terminal.lock().has_seen_authenticated_shell_prompt()
+    }) {
         "Command editor needs a new tab with shell hooks"
+    } else if active_target.is_some_and(super::shell_editing_suspended_at_current_prompt) {
+        "Command editor: on, resumes at the next empty shell prompt"
     } else {
         "Command editor: on"
     };
@@ -999,6 +1000,44 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reenabling_editor_explains_when_editing_resumes() {
+        use terminal41::test_support::TestTerm;
+
+        use super::super::test_support::headless_host;
+        use super::super::test_support::test_pty;
+
+        let id = TabId(1);
+        let (mut host, _events) = headless_host();
+        let mut terminal = TestTerm::new_80x24();
+        terminal.set_shell_prompt_token(Some("test"));
+        terminal.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test\x07");
+        let (endpoint, _pty, _reader) = test_pty(id, terminal.inner, "exec cat");
+        host.input.active_tab = Some(id);
+        host.input.endpoints.insert(id, endpoint);
+        host.render.input_state.lock().command_editor_config.enabled = true;
+        refresh_command_editor_view(&mut host);
+        assert!(command_editor_is_open_for_tab(&host.render, id));
+
+        toggle_command_editor(&mut host);
+        toggle_command_editor(&mut host);
+
+        assert!(command_editor_config(&host.render).enabled);
+        assert!(!command_editor_is_open_for_tab(&host.render, id));
+        assert_eq!(
+            host.render.input_state.lock().toast.as_ref().unwrap().text,
+            "Command editor: on, resumes at the next empty shell prompt"
+        );
+
+        terminal41::TerminalProcessor::new().process_bytes(
+            &mut host.input.endpoints[&id].terminal.lock(),
+            b"\r\n\x1b]133;A\x07$ \x1b]133;B;term41=test\x07",
+        );
+        refresh_command_editor_view(&mut host);
+        assert!(command_editor_is_open_for_tab(&host.render, id));
     }
 
     fn editor_key(

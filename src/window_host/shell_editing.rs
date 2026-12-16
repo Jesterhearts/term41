@@ -237,6 +237,12 @@ pub(crate) fn shell_editing_active(target: &InputEndpoint) -> bool {
         && target.shell_editing.sent.is_some()
 }
 
+pub(super) fn shell_editing_suspended_at_current_prompt(target: &InputEndpoint) -> bool {
+    target.shell_editing.suspended
+        && target.shell_editing.prompt.is_some()
+        && target.terminal.lock().shell_prompt_id() == target.shell_editing.prompt
+}
+
 pub(super) fn has_multiline_draft(target: &InputEndpoint) -> bool {
     target
         .shell_editing
@@ -588,7 +594,10 @@ pub(in crate::window_host) fn cancel_fish_abbreviation_handoff(
 }
 
 pub(crate) fn restore_shell_editor(target: &mut InputEndpoint) {
-    if let Some(editor) = &target.shell_editing.confirmed {
+    if let Some(editor) = &mut target.shell_editing.confirmed {
+        // An edit that failed still consumed the key that completed the Vim
+        // command.
+        editor.cancel_pending_vim_command();
         target.command_editor = editor.clone();
     }
 }
@@ -874,6 +883,75 @@ pub(super) mod tests {
         assert_eq!(terminal41::view::shell_prompt_document_row(&term), old_row);
         prepare_shell_input(&term, &mut editor, &mut editing);
         assert!(!editing.suspended);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_vim_delete_preserves_the_draft_and_consumes_the_operator() {
+        use commands41::EditOutcome;
+        use commands41::VimKey;
+
+        use super::super::TabId;
+        use super::super::test_support::ready_echo_pty;
+
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+        let (mut endpoint, _pty, _reader) = ready_echo_pty(TabId(1), term.inner);
+        adopt_shell_input(&mut endpoint);
+        let settings = EditorSettings {
+            vim_mode: true,
+            ..EditorSettings::default()
+        };
+        let draft = "echo caf\u{e9}";
+        for (key, policy) in [
+            (VimKey::Text("i".into()), ShellEditPolicy::Local),
+            (VimKey::Text(draft.into()), ShellEditPolicy::Local),
+            (VimKey::Escape, ShellEditPolicy::KeepVimMode),
+            (VimKey::Text("d".into()), ShellEditPolicy::Local),
+        ] {
+            assert_eq!(
+                apply_input(
+                    &mut endpoint.command_editor,
+                    EditorInput::Vim(key),
+                    &settings
+                ),
+                EditOutcome::Updated
+            );
+            let mut view = endpoint.command_editor.view(&settings);
+            assert_eq!(sync_shell_input(&mut endpoint, &mut view, policy), Ok(true));
+        }
+        let confirmed = endpoint.command_editor.view(&settings);
+        assert_eq!(confirmed.text, draft);
+
+        assert_eq!(
+            apply_input(
+                &mut endpoint.command_editor,
+                EditorInput::Vim(VimKey::Text("d".into())),
+                &settings,
+            ),
+            EditOutcome::Updated
+        );
+        let mut view = endpoint.command_editor.view(&settings);
+        assert!(view.text.is_empty());
+        assert_eq!(
+            sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Local),
+            Err("This edit requires the shell's own editing keys")
+        );
+
+        let view = endpoint.command_editor.view(&settings);
+        assert_eq!(view.text, confirmed.text);
+        assert_eq!(view.cursor, confirmed.cursor);
+        assert!(!endpoint.command_editor.is_vim_insert_mode());
+        assert_eq!(
+            apply_input(
+                &mut endpoint.command_editor,
+                EditorInput::Vim(VimKey::Text("i".into())),
+                &settings,
+            ),
+            EditOutcome::Updated
+        );
+        assert!(endpoint.command_editor.is_vim_insert_mode());
     }
 
     #[test]
