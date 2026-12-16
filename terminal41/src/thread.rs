@@ -202,7 +202,7 @@ impl TerminalThread {
         )
     }
 
-    /// Report PTY output completion, explicit closure, or worker failure.
+    /// Report PTY output completion, explicit closure, or worker failure once.
     /// Startup errors are returned to the caller rather than reported here.
     pub fn spawn_with_shutdown(
         &self,
@@ -231,8 +231,8 @@ impl TerminalThread {
                 handle_
                     .set(thread::current())
                     .expect("set terminal thread handle");
+                // Recovery can still finish the output and any active prefix request.
                 let mut output_drained = Some(output_drained);
-                // Keep the active request available if the output consumer panics.
                 let mut prefix = None;
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     runtime::run_terminal_thread(

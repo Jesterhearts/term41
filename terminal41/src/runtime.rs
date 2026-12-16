@@ -232,10 +232,13 @@ pub(crate) fn run_terminal_thread(
             std::thread::park();
         }
     }
-    if let Some(notify) = output_drained.take() {
+    if output_drained.is_some() {
         // Stop accepting new PTY reads. Save buffered bytes without parsing
         // more terminal actions for a tab that is already gone.
+        // Keep the callback available for recovery if the consumer panics.
         pty_reader.drain_buffered(tee_read);
+    }
+    if let Some(notify) = output_drained.take() {
         notify(TerminalOutputEnd::Closed);
     }
 }
@@ -529,6 +532,78 @@ mod tests {
             std::io::ErrorKind::BrokenPipe
         );
         drop(pty);
+    }
+
+    fn close_with_buffered_output(panic_on_tail: bool) -> (crate::TerminalOutputEnd, bool) {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc;
+
+        use pty_pipe41::PtyOutputEnd;
+        use pty_pipe41::test_support::reader_with_ended_output;
+
+        let worker = crate::TerminalThread::new();
+        let mut bytes = vec![0; super::MAX_READ_CHUNK];
+        bytes.push(b'Z');
+        let reader = reader_with_ended_output(&bytes, PtyOutputEnd::Eof);
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+        let (first_read, started) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let paused = Mutex::new(paused);
+        let (done, drained) = mpsc::channel();
+        let tail_received = Arc::new(AtomicBool::new(false));
+        let received = tail_received.clone();
+        worker
+            .spawn_with_shutdown(
+                "terminal-buffered-close-test".into(),
+                Arc::new(Mutex::new(terminal)),
+                reader,
+                publisher,
+                Box::new(|| {}),
+                Box::new(move |chunk| {
+                    if chunk.len() == super::MAX_READ_CHUNK {
+                        first_read.send(()).unwrap();
+                        paused.lock().recv_timeout(Duration::from_secs(5)).unwrap();
+                    } else {
+                        assert_eq!(chunk, b"Z");
+                        received.store(true, Ordering::Release);
+                        assert!(!panic_on_tail, "shutdown output consumer failed");
+                    }
+                }),
+                Box::new(|_| {}),
+                Box::new(move |end| {
+                    done.send((end, tail_received.load(Ordering::Acquire)))
+                        .unwrap();
+                }),
+            )
+            .unwrap();
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(worker);
+        resume.send(()).unwrap();
+        let completion = drained.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            drained.recv_timeout(Duration::from_secs(5)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+        completion
+    }
+
+    #[test]
+    fn worker_reports_closure_after_saving_buffered_output() {
+        assert_eq!(
+            close_with_buffered_output(false),
+            (crate::TerminalOutputEnd::Closed, true)
+        );
+    }
+
+    #[test]
+    fn worker_reports_failure_when_saving_buffered_output_panics_on_close() {
+        assert_eq!(
+            close_with_buffered_output(true),
+            (crate::TerminalOutputEnd::WorkerFailed, true)
+        );
     }
 
     #[test]
