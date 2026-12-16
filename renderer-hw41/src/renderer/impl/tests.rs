@@ -46,12 +46,64 @@ fn wayland_frames() {
         .with_wayland()
         .build()
         .expect("connect to a running Wayland compositor");
+    initial_screen_uniform_matches_the_configured_surface(&event_loop);
     consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes(&event_loop);
     open_menus_emit_no_completion_foreground_or_background_geometry(&event_loop);
     geometry_tests::visible_blinking_text_schedules_its_next_phase(&event_loop);
     permission_approval_waits_for_dialog_glyphs(&event_loop);
     frozen_terminal_retries_incomplete_rows(&event_loop);
     terminal_rows_reuse_pixels_after_an_oversized_glyph(&event_loop);
+}
+
+#[cfg(target_os = "linux")]
+fn initial_screen_uniform_matches_the_configured_surface(
+    event_loop: &winit::event_loop::EventLoop<()>
+) {
+    #[allow(deprecated)]
+    let window = Arc::new(
+        event_loop
+            .create_window(Window::default_attributes())
+            .unwrap(),
+    );
+    let prepared = Renderer::prepare(
+        event_loop.owned_display_handle(),
+        PowerPreference::default(),
+        None,
+        1.0,
+    )
+    .unwrap();
+    let surface = prepared.surface_factory().create(window).unwrap();
+    let renderer = Renderer::from_prepared(
+        prepared,
+        surface,
+        PhysicalSize::new(0, 2),
+        1.0,
+        false,
+        VSync::Off,
+        Instant::now(),
+    )
+    .unwrap();
+    assert_eq!(renderer.surface_config.width, 1);
+    assert_eq!(renderer.surface_config.height, 2);
+
+    let output = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: renderer.screen_size_buffer.size(),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut encoder = renderer.device.create_command_encoder(&Default::default());
+    encoder.copy_buffer_to_buffer(&renderer.screen_size_buffer, 0, &output, 0, output.size());
+    renderer.queue.submit([encoder.finish()]);
+    output.slice(..).map_async(wgpu::MapMode::Read, |result| {
+        result.expect("map screen size")
+    });
+    renderer
+        .device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .expect("read screen size uniform");
+    let bytes = output.slice(..).get_mapped_range().unwrap();
+    assert_eq!(bytemuck::cast_slice::<_, f32>(&bytes), [1.0, 2.0, 0.0, 0.0]);
 }
 
 #[cfg(target_os = "linux")]
@@ -527,6 +579,10 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
     assert!(!renderer.uploads.terminal_fg.is_drawable());
     assert_eq!(renderer.uploads.terminal_clear.index_count, 12);
 
+    renderer.resize(PhysicalSize::new(
+        renderer.surface_config.width,
+        renderer.surface_config.height,
+    ));
     competing_atlas.end_frame();
     render(&mut renderer, snap, true);
     assert!(renderer.uploads.terminal_fg.is_drawable());

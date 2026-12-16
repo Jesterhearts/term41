@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use config41::CursorShape;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
 use renderer41::paint::background_paint;
@@ -102,6 +103,9 @@ fn paint_terminal_thumbnail(
     );
     let source_cols = u64::from(snap.viewport_cols.max(1));
     let source_rows = u64::from(snap.total_rows.max(1));
+    let block_cursor = snap
+        .cursor
+        .filter(|_| snap.cursor_style.shape == CursorShape::Block);
     let block_offset = renderer41::layout::terminal_block_y_offset_rows(&snap.rows, snap);
     let mut display_rows = BTreeMap::new();
     for row in &snap.rows {
@@ -149,8 +153,14 @@ fn paint_terminal_thumbnail(
                     continue;
                 }
                 let col = mark_col.unwrap_or(first_col);
-                let cell =
-                    resolve_painted_cell(snap, row, row.screen_row, col as u32, snap.cursor, false);
+                let cell = resolve_painted_cell(
+                    snap,
+                    row,
+                    row.screen_row,
+                    col as u32,
+                    block_cursor,
+                    false,
+                );
                 let bg = cell
                     .fill_bg
                     .map_or(base, |fill| background_paint(fill, 255, false).color);
@@ -235,6 +245,25 @@ mod tests {
 
     use super::super::tests::test_snapshot;
     use super::*;
+
+    #[test]
+    fn only_block_cursors_invert_the_thumbnail_cell() {
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut term = terminal41::test_support::TestTerm::new(2, 1, 0, 16, 8);
+        term.process(b"X\r");
+        let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let mut render = |sequence: &[u8]| {
+            term.process(sequence);
+            terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+            drag_preview(&mut fonts, output.read(), false).window.rgba
+        };
+
+        let hidden = render(b"\x1b[?25l");
+        let block = render(b"\x1b[?25h\x1b[2 q");
+        assert_ne!(block, hidden);
+        assert_eq!(render(b"\x1b[4 q"), hidden, "underline");
+        assert_eq!(render(b"\x1b[6 q"), hidden, "beam");
+    }
 
     #[test]
     fn reverse_video_thumbnail_paints_resolved_base_in_empty_space() {

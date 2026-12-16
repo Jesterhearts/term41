@@ -95,21 +95,23 @@ impl TerminalLayer {
         self.needs_full_repaint = true;
     }
 
+    /// Returns whether the terminal textures were replaced.
     pub(super) fn resize(
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         width: u32,
         height: u32,
-    ) {
+    ) -> bool {
         if self.width == width && self.height == height {
-            return;
+            return false;
         }
         let has_separate_ink = self.ink.is_some();
         *self = Self::new(device, layout, self.format, width, height);
         if has_separate_ink {
             self.separate_ink(device, layout);
         }
+        true
     }
 }
 

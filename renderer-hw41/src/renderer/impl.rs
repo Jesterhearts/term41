@@ -374,10 +374,13 @@ impl Renderer {
             failed: device_lost,
         } = shared_gpu(display, power_preference)?;
 
+        let screen_size_usage = wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST;
+        #[cfg(test)]
+        let screen_size_usage = screen_size_usage | wgpu::BufferUsages::COPY_SRC;
         let screen_size_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("screen_size"),
             size: 16,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            usage: screen_size_usage,
             mapped_at_creation: false,
         });
         let screen_size_layout =
@@ -644,7 +647,7 @@ impl Renderer {
             surface_config.width,
             surface_config.height,
         );
-        let mut renderer = Self {
+        let renderer = Self {
             app_started,
             device_lost,
             surface_failed: false,
@@ -682,10 +685,7 @@ impl Renderer {
             terminal_layer,
             uploads: RendererUploads::default(),
         };
-        renderer.update_screen_size(size);
-        if let Some(background) = renderer.background.as_mut() {
-            background.resize(&renderer.queue, (size.width, size.height));
-        }
+        renderer.update_screen_size();
 
         Some(renderer)
     }
@@ -704,14 +704,17 @@ impl Renderer {
         self.surface_config.width = size.width;
         self.surface_config.height = size.height;
         self.surface.configure(&self.device, &self.surface_config);
-        self.update_screen_size(size);
-        self.terminal_layer.resize(
+        self.update_screen_size();
+        if self.terminal_layer.resize(
             &self.device,
             self.image_atlas.bind_group_layout(),
             size.width,
             size.height,
-        );
-        self.row_geometry_cache.clear();
+        ) {
+            // A fresh texture needs fresh row geometry. When the texture stays,
+            // frozen rows still need their cached glyph retries.
+            self.row_geometry_cache.clear();
+        }
         if let Some(background) = self.background.as_mut() {
             background.resize(&self.queue, (size.width, size.height));
         }
@@ -996,14 +999,16 @@ impl Renderer {
         compute_gutter_width(cell_width)
     }
 
-    fn update_screen_size(
-        &self,
-        size: PhysicalSize<u32>,
-    ) {
+    fn update_screen_size(&self) {
         self.queue.write_buffer(
             &self.screen_size_buffer,
             0,
-            bytemuck::cast_slice(&[size.width as f32, size.height as f32, 0.0f32, 0.0f32]),
+            bytemuck::cast_slice(&[
+                self.surface_config.width as f32,
+                self.surface_config.height as f32,
+                0.0,
+                0.0,
+            ]),
         );
     }
 
