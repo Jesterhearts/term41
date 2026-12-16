@@ -1,5 +1,5 @@
 use winit::dpi::PhysicalPosition;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 use winit::dpi::PhysicalSize;
 use winit::window::WindowId;
 
@@ -241,7 +241,7 @@ pub(super) fn position_windows_window(
     let top_left = PhysicalPosition::new(work.left, work.top);
     let bottom_right = PhysicalPosition::new(work.right, work.bottom);
     let place = |size| {
-        window.set_outer_position(windows_window_top_left(point, top_left, bottom_right, size))
+        window.set_outer_position(clamp_window_top_left(point, top_left, bottom_right, size))
     };
     let scale = window.scale_factor();
     place(window.outer_size());
@@ -251,8 +251,54 @@ pub(super) fn position_windows_window(
     }
 }
 
-#[cfg(any(windows, test))]
-fn windows_window_top_left(
+#[cfg(target_os = "linux")]
+pub(super) fn position_x11_window(
+    window: &winit::window::Window,
+    point: PhysicalPosition<i32>,
+) {
+    use winit::raw_window_handle::HasWindowHandle;
+    use winit::raw_window_handle::RawWindowHandle;
+
+    if let Ok(handle) = window.window_handle()
+        && matches!(
+            handle.as_raw(),
+            RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_)
+        )
+    {
+        let monitors = window
+            .available_monitors()
+            .map(|monitor| (monitor.position(), monitor.size()));
+        window.set_outer_position(x11_window_top_left(point, window.outer_size(), monitors));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn x11_window_top_left(
+    point: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    monitors: impl Iterator<Item = (PhysicalPosition<i32>, PhysicalSize<u32>)>,
+) -> PhysicalPosition<i32> {
+    monitors
+        .filter(|(_, size)| size.width != 0 && size.height != 0)
+        .map(|(origin, size)| {
+            let end = PhysicalPosition::new(
+                origin.x.saturating_add_unsigned(size.width),
+                origin.y.saturating_add_unsigned(size.height),
+            );
+            let last_x = end.x.saturating_sub(1).max(origin.x);
+            let last_y = end.y.saturating_sub(1).max(origin.y);
+            let dx = point.x.abs_diff(point.x.clamp(origin.x, last_x));
+            let dy = point.y.abs_diff(point.y.clamp(origin.y, last_y));
+            (u64::from(dx) + u64::from(dy), origin, end)
+        })
+        .min_by_key(|(distance, _, _)| *distance)
+        .map_or(point, |(_, origin, end)| {
+            clamp_window_top_left(point, origin, end, size)
+        })
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn clamp_window_top_left(
     point: PhysicalPosition<i32>,
     top_left: PhysicalPosition<i32>,
     bottom_right: PhysicalPosition<i32>,
@@ -278,7 +324,7 @@ fn windows_tab_detachment_keeps_the_window_in_the_drop_monitors_work_area() {
     let top_left = PhysicalPosition::new(-1600, -40);
     let bottom_right = PhysicalPosition::new(0, 820);
     let place = |x, y, width, height| {
-        windows_window_top_left(
+        clamp_window_top_left(
             PhysicalPosition::new(x, y),
             top_left,
             bottom_right,
@@ -288,6 +334,33 @@ fn windows_tab_detachment_keeps_the_window_in_the_drop_monitors_work_area() {
     assert_eq!(place(-100, 810, 600, 400), PhysicalPosition::new(-600, 420));
     assert_eq!(place(-1200, 60, 600, 400), PhysicalPosition::new(-1200, 60));
     assert_eq!(place(-1300, 20, 1700, 1000), top_left);
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn x11_tab_detachment_uses_the_drop_monitor_before_clamping() {
+    let monitors = [
+        (PhysicalPosition::new(0, 0), PhysicalSize::new(1920, 1080)),
+        (
+            PhysicalPosition::new(-1600, -120),
+            PhysicalSize::new(1600, 900),
+        ),
+    ];
+    let place = |x, y, width, height| {
+        x11_window_top_left(
+            PhysicalPosition::new(x, y),
+            PhysicalSize::new(width, height),
+            monitors.into_iter(),
+        )
+    };
+    assert_eq!(place(-10, 770, 800, 480), PhysicalPosition::new(-800, 300));
+    assert_eq!(place(0, 770, 800, 480), PhysicalPosition::new(0, 600));
+    assert_eq!(
+        place(1900, 1070, 800, 480),
+        PhysicalPosition::new(1120, 600)
+    );
+    assert_eq!(place(-400, 810, 800, 480), PhysicalPosition::new(-800, 300));
+    assert_eq!(place(-300, 760, 1800, 960), monitors[1].0);
 }
 
 #[cfg(all(test, target_os = "macos"))]

@@ -34,7 +34,7 @@ use super::WindowAddress;
 use super::WindowEventSender;
 use super::WindowLifecycleEvent;
 use super::WindowProxy;
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use super::tab_drop;
 use super::tab_drop::WindowPosition;
 use crate::instance::Launch;
@@ -377,17 +377,31 @@ impl WindowConfiguration {
 
     fn settle(
         mut self,
-        surface: &PendingSurface,
+        surface: &mut PendingSurface,
     ) -> (PreparedWindow, (u32, u32)) {
-        let prepared = &mut self.prepared;
-        prepared.reconcile_window_config(config41::config(), self.scale_factor);
-        prepared.font_system.sync_loaded_fonts();
+        self.settle_fonts(&mut surface.size, config41::config());
         let grid = renderer_sw41::startup_grid_dimensions(
-            &prepared.font_system,
-            prepared.config.gutter,
+            &self.prepared.font_system,
+            self.prepared.config.gutter,
             surface.size.current,
         );
         (self.prepared, grid)
+    }
+
+    fn settle_fonts(
+        &mut self,
+        size: &mut StartupSize,
+        config: config41::Config,
+    ) {
+        let prepared = &mut self.prepared;
+        let fonts_changed = prepared.reconcile_window_config(config, self.scale_factor);
+        size.can_fit_fonts &=
+            matches!(self.sizing, InitialSizing::WaitingForFonts) && !fonts_changed;
+        // If discovery can still fit the window, leave the result for the
+        // renderer to install so it can observe the pitch change.
+        if !size.can_fit_fonts {
+            prepared.font_system.sync_loaded_fonts();
+        }
     }
 }
 
@@ -537,11 +551,11 @@ impl PreparedWindow {
     fn reconcile_config(
         &mut self,
         current: config41::Config,
-    ) {
-        if current.fonts != self.config.fonts
+    ) -> bool {
+        let fonts_changed = current.fonts != self.config.fonts
             || current.font_size != self.config.font_size
-            || current.font_supersampling != self.config.font_supersampling
-        {
+            || current.font_supersampling != self.config.font_supersampling;
+        if fonts_changed {
             self.font_system.reload(
                 current.fonts.clone(),
                 current.font_size,
@@ -549,16 +563,18 @@ impl PreparedWindow {
             );
         }
         self.config = current;
+        fonts_changed
     }
 
     fn reconcile_window_config(
         &mut self,
         current: config41::Config,
         native_scale: f64,
-    ) {
-        self.reconcile_config(current);
+    ) -> bool {
+        let fonts_changed = self.reconcile_config(current);
         let scale = self.config.dpi_scale.unwrap_or(native_scale as f32);
         self.font_system.set_scale_factor(scale);
+        fonts_changed
     }
 }
 
@@ -653,7 +669,7 @@ fn prepare_local_window(
 const LOCAL_PREPARATION_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCAL_SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LOCAL_PREPARATION_WORKERS: usize = 8;
-const MAX_LOCAL_SESSION_WORKERS: usize = 8;
+const MAX_SESSION_WORKERS_PER_ORIGIN: usize = 8;
 const CONFIGURE_SETTLE_TIME: Duration = Duration::from_millis(50);
 
 fn requested_window_size(
@@ -864,11 +880,9 @@ fn pty_launch_error(error: io::Error) -> LaunchReply {
 }
 
 fn run_session_worker(
-    workers: &Arc<AtomicUsize>,
+    lifetime: WindowWorkerLifetime,
     work: impl FnOnce() + Send + 'static,
 ) -> io::Result<()> {
-    workers.fetch_add(1, Ordering::AcqRel);
-    let lifetime = WindowWorkerLifetime(workers.clone());
     thread::Builder::new()
         .name("window-session".into())
         .spawn(move || {
@@ -889,10 +903,10 @@ fn session_result<T>(spawn: impl FnOnce() -> Result<T, LaunchReply>) -> Result<T
 fn start_session_worker(
     setup: SessionSetup,
     events: WindowEventSender,
-    workers: &Arc<AtomicUsize>,
+    lifetime: WindowWorkerLifetime,
     spawn: impl FnOnce() -> Result<Box<SpawnedSession>, LaunchReply> + Send + 'static,
 ) -> io::Result<()> {
-    run_session_worker(workers, move || {
+    run_session_worker(lifetime, move || {
         if setup.stopped() {
             return;
         }
@@ -920,14 +934,14 @@ fn start_shell(
     prepared: &PreparedWindow,
     deadline: Instant,
     events: WindowEventSender,
-    workers: &Arc<AtomicUsize>,
+    lifetime: WindowWorkerLifetime,
 ) -> io::Result<StartingShell> {
     let request = session_request(prepared, (crate::INITIAL_COLS, crate::INITIAL_ROWS), None);
     let config = prepared.config.clone();
     let fonts = prepared.font_system.fork();
     let renderer = prepared.render_thread_handle.clone();
     let (settled, window) = mpsc::channel::<SettledWindow>();
-    run_session_worker(workers, move || {
+    run_session_worker(lifetime, move || {
         let spawn = || {
             session::spawn_session(request, &config, &fonts, renderer, events.clone())
                 .map_err(pty_launch_error)
@@ -978,6 +992,17 @@ fn start_shell(
 }
 
 struct WindowWorkerLifetime(Arc<AtomicUsize>);
+
+impl WindowWorkerLifetime {
+    fn reserve_session(workers: &Arc<AtomicUsize>) -> Option<Self> {
+        workers
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                (count < MAX_SESSION_WORKERS_PER_ORIGIN).then_some(count + 1)
+            })
+            .ok()?;
+        Some(Self(workers.clone()))
+    }
+}
 
 impl Drop for WindowWorkerLifetime {
     fn drop(&mut self) {
@@ -1285,8 +1310,8 @@ impl AppHost {
             self.start_time,
             self.focus_serial,
         )
-        .and_then(|(surface, config)| {
-            let (prepared, _) = config.settle(&surface);
+        .and_then(|(mut surface, config)| {
+            let (prepared, _) = config.settle(&mut surface);
             debug_assert!(
                 prepared.command.is_none(),
                 "tab transfers already have a PTY"
@@ -1321,7 +1346,7 @@ impl AppHost {
             window,
             mut presenter,
             render_settings,
-            size,
+            mut size,
             focus_serial,
             input_events,
             start_time,
@@ -1332,7 +1357,9 @@ impl AppHost {
         } = spawned;
         // Configuration can change while the worker is opening the PTY.
         // Apply it before the terminal starts interpreting child output.
-        prepared.reconcile_window_config(config41::config(), window.scale_factor());
+        let fonts_changed =
+            prepared.reconcile_window_config(config41::config(), window.scale_factor());
+        size.can_fit_fonts &= !fonts_changed;
         prepared.install_ready_background(presenter.as_mut());
         if let Some(session) = &session {
             crate::renderer::grid::apply_tab_settings(&session.tab, &prepared.config);
@@ -1353,7 +1380,11 @@ impl AppHost {
         if let Some(presenter) = &mut presenter {
             presenter.set_layout(font_system.fork(), config.gutter);
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        if let Some(WindowPosition::Physical(position)) = prepared.position {
+            tab_drop::position_x11_window(&window, position);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         if let Some(WindowPosition::Physical(position)) = prepared.position {
             window.set_outer_position(position);
         }
@@ -1486,6 +1517,7 @@ impl AppHost {
                         start_time,
                         app_started,
                         background,
+                        initial_size.is_some(),
                     )
                 }))
                 .unwrap_or(Err("render thread panicked"));
@@ -1534,7 +1566,7 @@ impl AppHost {
     ) {
         let address = self.allocate_window_address(id);
         let PendingWindow {
-            surface,
+            mut surface,
             requester,
             phase,
         } = self.pending_windows.remove(&id).expect("settled window");
@@ -1543,7 +1575,7 @@ impl AppHost {
         };
         let launch = requester.as_ref().and_then(WindowRequester::broker);
         let shell = config.shell.take();
-        let (mut prepared, grid) = config.settle(&surface);
+        let (mut prepared, grid) = config.settle(&mut surface);
         let mut setup = SessionSetup::new(address, launch, Instant::now());
         let spawned = if let Some(shell) = shell {
             // The worker's setup budget started before window creation.
@@ -1557,11 +1589,11 @@ impl AppHost {
                 })
                 .map_err(|_| LaunchReply::PossiblyStarted("Shell setup worker stopped".into()))
         } else {
-            let Some(workers) = self.begin_session_setup(requester.as_ref()) else {
+            let Some(lifetime) = self.begin_session_setup(requester.as_ref()) else {
                 return;
             };
             let proxy = self.proxy.clone();
-            start_session_worker(setup.clone(), self.proxy.clone(), &workers, move || {
+            start_session_worker(setup.clone(), self.proxy.clone(), lifetime, move || {
                 let session =
                     spawn_prepared_session(&mut prepared, grid, proxy).map_err(pty_launch_error)?;
                 Ok(Box::new(SpawnedSession { prepared, session }))
@@ -1586,26 +1618,27 @@ impl AppHost {
     fn begin_session_setup(
         &mut self,
         requester: Option<&WindowRequester>,
-    ) -> Option<Arc<AtomicUsize>> {
-        if requester.and_then(WindowRequester::broker).is_some() {
-            // The broker must stop promising a safe retry before the child can
-            // run.
-            return self
-                .advance_window_launch(
-                    requester,
-                    LaunchStage::Configuring,
-                    LaunchStage::StartingSession,
-                )
-                .then(|| self.forwarded_session_workers.clone());
-        }
-        if self.local_session_workers.load(Ordering::Acquire) >= MAX_LOCAL_SESSION_WORKERS {
+    ) -> Option<WindowWorkerLifetime> {
+        let workers = if requester.and_then(WindowRequester::broker).is_some() {
+            &self.forwarded_session_workers
+        } else {
+            &self.local_session_workers
+        };
+        let Some(lifetime) = WindowWorkerLifetime::reserve_session(workers) else {
             self.finish_window_launch(
                 requester,
                 LaunchReply::Failed("Too many window session setups are still running".into()),
             );
             return None;
-        }
-        Some(self.local_session_workers.clone())
+        };
+        // Mark the launch as possibly started only after reserving capacity,
+        // but before any worker can run the child.
+        self.advance_window_launch(
+            requester,
+            LaunchStage::Configuring,
+            LaunchStage::StartingSession,
+        )
+        .then_some(lifetime)
     }
 
     fn begin_window_launch(
@@ -1618,7 +1651,7 @@ impl AppHost {
         // Explicit commands can inspect the PTY size once and exit. Only the
         // interactive shell can start with a provisional grid.
         let shell = if matches!(prepared.command, Some(None)) {
-            let Some(workers) = self.begin_session_setup(requester.as_ref()) else {
+            let Some(lifetime) = self.begin_session_setup(requester.as_ref()) else {
                 return;
             };
             let deadline = requester
@@ -1628,7 +1661,7 @@ impl AppHost {
                     || Instant::now() + LOCAL_SESSION_SETUP_TIMEOUT,
                     |id| id.deadline,
                 );
-            match start_shell(&prepared, deadline, self.proxy.clone(), &workers) {
+            match start_shell(&prepared, deadline, self.proxy.clone(), lifetime) {
                 Ok(shell) => Some(shell),
                 Err(error) => {
                     self.finish_window_launch(
@@ -2548,7 +2581,7 @@ mod tests {
     }
 
     #[test]
-    fn an_applied_font_fit_allows_later_font_metrics_to_fit_again() {
+    fn expected_startup_resize_preserves_font_fit_eligibility() {
         let requested = PhysicalSize::new(800, 600);
         let target = PhysicalSize::new(820, 620);
         let mut startup = StartupSize::new(requested, requested);
@@ -2559,6 +2592,30 @@ mod tests {
         let clamped = PhysicalSize::new(825, 625);
         assert!(startup.resize(clamped, Some(requested)));
         assert!(!startup.can_fit_fonts);
+    }
+
+    #[test]
+    fn only_pending_initial_discovery_can_fit_the_open_window() {
+        let mut configuration = test_configuration(Instant::now());
+        let config = configuration.prepared.config.clone();
+        let dimensions = PhysicalSize::new(800, 480);
+        let mut size = StartupSize::new(dimensions, dimensions);
+        configuration.settle_fonts(&mut size, config.clone());
+        assert!(!size.can_fit_fonts);
+
+        configuration.sizing = InitialSizing::WaitingForFonts;
+        let mut size = StartupSize::new(dimensions, dimensions);
+        configuration.settle_fonts(&mut size, config.clone());
+        assert!(size.can_fit_fonts);
+
+        configuration.settle_fonts(
+            &mut size,
+            config41::Config {
+                font_size: config.font_size + 1.0,
+                ..config
+            },
+        );
+        assert!(!size.can_fit_fonts);
     }
 
     #[test]
@@ -2667,7 +2724,7 @@ mod tests {
                 deadline: Instant::now(),
             },
             WindowEventSender::Headless(events),
-            &Arc::default(),
+            WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
             move || {
                 spawned.send(()).unwrap();
                 Err(LaunchReply::Failed("test worker".into()))
@@ -2685,23 +2742,30 @@ mod tests {
     }
 
     #[test]
-    fn a_canceled_session_worker_discards_its_late_result() {
+    fn an_expired_forwarded_session_keeps_its_worker_slot_until_exit() {
         let (events, replies) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
         let (started, running) = mpsc::channel();
         let timeout = Duration::from_secs(5);
+        let now = Instant::now();
+        let launch = LaunchId::with_deadline(now + timeout);
+        let mut app = AppHost::new(WindowEventSender::Headless(events.clone()), None, None, now);
+        let workers = app.forwarded_session_workers.clone();
+        let other_slots: Vec<_> = (1..MAX_SESSION_WORKERS_PER_ORIGIN)
+            .map(|_| WindowWorkerLifetime::reserve_session(&workers).unwrap())
+            .collect();
         let setup = SessionSetup::new(
             WindowAddress {
                 id: WindowId::dummy(),
                 generation: 0,
             },
-            None,
-            Instant::now(),
+            Some(launch),
+            now,
         );
         start_session_worker(
             setup.clone(),
             WindowEventSender::Headless(events),
-            &Arc::default(),
+            WindowWorkerLifetime::reserve_session(&workers).unwrap(),
             move || {
                 started.send(()).unwrap();
                 blocked.recv_timeout(timeout).unwrap();
@@ -2710,12 +2774,29 @@ mod tests {
         )
         .unwrap();
         running.recv_timeout(timeout).unwrap();
-        setup.cancel();
+        app.finish_expired_session(
+            &setup,
+            Some(&WindowRequester::Broker(launch)),
+            launch.deadline,
+        );
+        assert!(setup.stopped());
+        assert!(WindowWorkerLifetime::reserve_session(&workers).is_none());
+        assert!(app.begin_session_setup(None).is_some());
         release.send(()).unwrap();
+        drop(app);
         assert!(matches!(
             replies.recv_timeout(timeout),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
+        let deadline = Instant::now() + timeout;
+        while workers.load(Ordering::Acquire) != other_slots.len() {
+            assert!(
+                Instant::now() < deadline,
+                "expired worker did not release its slot"
+            );
+            thread::yield_now();
+        }
+        assert!(WindowWorkerLifetime::reserve_session(&workers).is_some());
     }
 
     #[cfg(unix)]
@@ -2746,7 +2827,7 @@ mod tests {
         start_session_worker(
             SessionSetup::new(address, None, Instant::now()),
             WindowEventSender::Headless(events),
-            &Arc::default(),
+            WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
             move || {
                 started.send(()).unwrap();
                 blocked.recv_timeout(timeout).unwrap();
@@ -2843,7 +2924,7 @@ mod tests {
             &prepared,
             deadline,
             WindowEventSender::Headless(events),
-            &Arc::default(),
+            WindowWorkerLifetime::reserve_session(&Arc::default()).unwrap(),
         )
         .unwrap();
         while !dir.path().join("ready").exists() {

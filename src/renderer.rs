@@ -720,7 +720,7 @@ impl RenderHost {
             last_visible_images: Arc::new([]),
             window_size: (0, 0),
             window_resize_epoch: 0,
-            initial_font_sync: true,
+            initial_font_sync: false,
             window: None,
             render_thread_handle,
             #[cfg(feature = "hardware-accelerated")]
@@ -746,8 +746,10 @@ impl RenderHost {
         start_time: Instant,
         app_started: Instant,
         background: Option<startup_background::StartupBackground>,
+        fit_initial_fonts: bool,
     ) -> Result<(), &'static str> {
         self.window = Some(window.clone());
+        self.initial_font_sync = fit_initial_fonts;
 
         // Apply DPI scale factor: honour the config override if set,
         // otherwise use the monitor's native scale.
@@ -1805,6 +1807,7 @@ impl RenderHost {
         // Resize once with both changes: a narrower intermediate grid can
         // reflow and evict scrollback even if the final grid is wider.
         if font_layout_changed {
+            self.initial_font_sync = false;
             self.font_system
                 .reload(cfg.fonts.clone(), cfg.font_size, cfg.font_supersampling);
             self.reset_glyph_atlas();
@@ -2862,6 +2865,26 @@ fn reloading_after_script_removal_restores_the_default_window_title() {
     renderer.apply_config(Config::default());
     renderer.sync_window_title(&ScriptOutput::default());
     assert_eq!(titles(), ["term41"]);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn font_reload_cancels_a_pending_initial_fit() {
+    use self::test_support::connect_renderer;
+    use crate::window_host::headless_host;
+
+    let (mut window, _) = headless_host();
+    let mut renderer = connect_renderer(&mut window, TabId(1));
+    renderer.initial_font_sync = true;
+    let config = renderer.config.clone();
+    let width = renderer.font_system.cell_width;
+    renderer.apply_config(Config {
+        font_size: 8.0,
+        ..config
+    });
+
+    assert!(renderer.font_system.cell_width < width);
+    assert!(!renderer.initial_font_sync);
 }
 
 #[cfg(all(test, unix))]
