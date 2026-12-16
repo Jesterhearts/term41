@@ -312,7 +312,10 @@ fn apply_vim_operator_motion(
     let Some(target) = target else {
         return EditOutcome::Ignored;
     };
-    if matches!(motion, VimMotion::LineUp | VimMotion::LineDown) {
+    if matches!(
+        motion,
+        VimMotion::LineUp | VimMotion::LineDown | VimMotion::Start | VimMotion::End
+    ) {
         let (first, last) = ordered_range(editor.cursor, target);
         let (mut start, _) = current_line_range(&editor.buffer, first);
         let (_, mut end) = current_line_range(&editor.buffer, last);
@@ -1125,6 +1128,37 @@ mod tests {
         set_cursor(&mut editor, 0);
         assert_eq!(vim_text(&mut editor, "P"), EditOutcome::Updated);
         assert_eq!(editor.view(&settings).text, "twoone\ntwo\nthree");
+    }
+
+    #[test]
+    fn vim_operators_to_buffer_edges_include_whole_lines() {
+        let settings = EditorSettings::default();
+        for (keys, text, cursor, remaining, yanked) in [
+            (&["g", "g"][..], "abc", 2, "", "abc"),
+            (&["G"][..], "abc", 2, "", "abc"),
+            (&["g", "g"][..], "one\ntwo\nthree", 5, "three", "one\ntwo\n"),
+            (&["G"][..], "one\ntwo\nthree", 5, "one", "\ntwo\nthree"),
+        ] {
+            for operator in ["d", "y"] {
+                let mut editor = CommandEditor::new();
+                vim_text(&mut editor, "i");
+                vim_text(&mut editor, text);
+                vim_escape(&mut editor);
+                set_cursor(&mut editor, cursor);
+
+                assert_eq!(vim_text(&mut editor, operator), EditOutcome::Updated);
+                for key in keys {
+                    assert_eq!(vim_text(&mut editor, key), EditOutcome::Updated);
+                }
+                let view = editor.view(&settings);
+                assert_eq!(editor.kill_buffer, yanked, "{operator}{keys:?}");
+                if operator == "d" {
+                    assert_eq!(view.text, remaining);
+                } else {
+                    assert_eq!((view.text.as_str(), view.cursor), (text, cursor));
+                }
+            }
+        }
     }
 
     #[test]

@@ -320,18 +320,23 @@ mod tests {
 
     #[test]
     fn bash_replay_marks_cursor_restore_as_one_key() {
-        let (edit, suffix) = bash_replace_buffer("a\nb", 1).unwrap();
-        assert_eq!(&edit.bytes[..edit.insertion.start], b"\x01\x0b");
-        assert_eq!(&edit.bytes[edit.insertion], b"\x1b[200~a\x1b[201~");
-        assert_eq!(&edit.bytes[suffix.clone()], b"\x1b[200~\nb\x1b[201~");
-        assert_eq!(&edit.bytes[suffix.end..], b"\x18\x18");
-        assert_eq!(
-            edit.key_runs,
-            [EditKeyRun {
-                range: suffix.end..edit.bytes.len(),
-                key_len: 2
-            }]
-        );
+        for (text, cursor, prefix) in [
+            ("a\nb", 1, &b"\x1b[200~a\x1b[201~"[..]),
+            ("\nb", 0, &b""[..]),
+        ] {
+            let (edit, suffix) = bash_replace_buffer(text, cursor).unwrap();
+            assert_eq!(&edit.bytes[..edit.insertion.start], b"\x01\x0b");
+            assert_eq!(&edit.bytes[edit.insertion], prefix);
+            assert_eq!(&edit.bytes[suffix.clone()], b"\x1b[200~\nb\x1b[201~");
+            assert_eq!(&edit.bytes[suffix.end..], b"\x18\x18");
+            assert_eq!(
+                edit.key_runs,
+                [EditKeyRun {
+                    range: suffix.end..edit.bytes.len(),
+                    key_len: 2
+                }]
+            );
+        }
     }
 
     #[test]

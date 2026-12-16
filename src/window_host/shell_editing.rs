@@ -389,40 +389,46 @@ pub(crate) fn sync_shell_input(
     let app_cursor = terminal41::view::app_cursor_keys(terminal.active());
     drop(terminal);
     let (text, cursor) = target.shell_editing.sent.as_ref().unwrap();
-    let history_arrow = matches!(policy, ShellEditPolicy::HistoryArrow { .. });
-    let multiline_arrow =
-        history_arrow && (text.contains(['\n', '\t']) || view.text.contains(['\n', '\t']));
-    let replace = bash_replay && multiline_arrow && (text != &view.text || *cursor != view.cursor);
+    let multiline = text.contains(['\n', '\t']) || view.text.contains(['\n', '\t']);
+    let multiline_arrow = multiline && matches!(policy, ShellEditPolicy::HistoryArrow { .. });
+    let key_edit = super::shell_edit::shell_edit_bytes(
+        text,
+        *cursor,
+        &view.text,
+        view.cursor,
+        insertion_mode,
+        app_cursor,
+    );
+    // Use Readline's verified buffer replacement when ordinary keys cannot
+    // represent the edit, including Vim motions across newlines.
+    let replace = bash_replay
+        && multiline
+        && !matches!(policy, ShellEditPolicy::ClearDraft)
+        && (matches!(key_edit, Err(ShellEditError::RequiresShell))
+            || (multiline_arrow && (text != &view.text || *cursor != view.cursor)));
     let edit = if replace {
         super::shell_edit::bash_replace_buffer(&view.text, view.cursor)
             .map(|(edit, suffix)| (edit, suffix, view.cursor))
     } else {
-        super::shell_edit::shell_edit_bytes(
-            text,
-            *cursor,
-            &view.text,
-            view.cursor,
-            insertion_mode,
-            app_cursor,
-        )
-        .map(|edit| (edit, view.cursor))
-        .or_else(|error| {
-            if error != ShellEditError::RequiresShell
-                || !matches!(policy, ShellEditPolicy::Paste)
-                || view.cursor_style != CommandEditorCursorStyle::Block
-            {
-                return Err(error);
-            }
-            super::shell_edit::paste_with_unmoved_shell_cursor(
-                text,
-                *cursor,
-                &view.text,
-                view.cursor,
-                insertion_mode,
-                app_cursor,
-            )
-        })
-        .map(|(edit, cursor)| (edit, 0..0, cursor))
+        key_edit
+            .map(|edit| (edit, view.cursor))
+            .or_else(|error| {
+                if error != ShellEditError::RequiresShell
+                    || !matches!(policy, ShellEditPolicy::Paste)
+                    || view.cursor_style != CommandEditorCursorStyle::Block
+                {
+                    return Err(error);
+                }
+                super::shell_edit::paste_with_unmoved_shell_cursor(
+                    text,
+                    *cursor,
+                    &view.text,
+                    view.cursor,
+                    insertion_mode,
+                    app_cursor,
+                )
+            })
+            .map(|(edit, cursor)| (edit, 0..0, cursor))
     };
     match edit {
         Ok((mut edit, suffix, cursor_after_edit)) => {
@@ -596,6 +602,105 @@ pub(super) mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bash_vim_open_above_keeps_the_live_multiline_buffer_and_cursor() {
+        use commands41::VimKey;
+
+        use super::super::TabId;
+        use super::super::test_support::HookedBashPty;
+        use super::super::test_support::hooked_bash_pty;
+        use super::super::test_support::read_pty_until;
+
+        let timeout = std::time::Duration::from_secs(5);
+        let home = tempfile::tempdir().unwrap();
+        let HookedBashPty {
+            hooks,
+            mut endpoint,
+            pty: _pty,
+            mut reader,
+        } = hooked_bash_pty(
+            TabId(1),
+            home.path(),
+            "PS1='test-prompt> '\nbind 'set enable-bracketed-paste on'\nbind -x '\"\\e[99~\": \
+             printf \"\\\\nPOINT:%s:LINE:%q:END\\\\n\" \"$READLINE_POINT\" \"$READLINE_LINE\"'",
+        );
+        let ready = format!(
+            "test-prompt> \x1b]133;B;term41={}\x07",
+            hooks.prompt_token().unwrap()
+        );
+        let output = read_pty_until(&mut reader, ready.as_bytes(), timeout);
+        assert!(output.ends_with(ready.as_bytes()), "{output:?}");
+        terminal41::TerminalProcessor::new().process_bytes(&mut endpoint.terminal.lock(), &output);
+        if !endpoint.terminal.lock().bash_multiline_replay() {
+            assert!(
+                std::process::Command::new("bash")
+                    .args([
+                        "--noprofile",
+                        "--norc",
+                        "-c",
+                        "(( BASH_VERSINFO[0] < 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] < \
+                         2) ))"
+                    ])
+                    .status()
+                    .unwrap()
+                    .success(),
+                "{output:?}"
+            );
+            return;
+        }
+        endpoint.hooked_shell = Some(hooks41::Shell::Bash);
+        adopt_shell_input(&mut endpoint);
+        let settings = EditorSettings {
+            vim_mode: true,
+            ..EditorSettings::default()
+        };
+        for (key, text, cursor, probe) in [
+            (VimKey::Text("i".into()), "", 0, None),
+            (VimKey::Text("abc".into()), "abc", 3, None),
+            (VimKey::Escape, "abc", 2, None),
+            (
+                VimKey::Text("O".into()),
+                "\nabc",
+                0,
+                Some("POINT:0:LINE:$'\\nabc':END"),
+            ),
+            (VimKey::Text(":".into()), ":\nabc", 1, None),
+            (VimKey::Escape, ":\nabc", 0, None),
+            (VimKey::Text("j".into()), ":\nabc", 2, None),
+            (VimKey::Text("A".into()), ":\nabc", 5, None),
+            (
+                VimKey::Text("d".into()),
+                ":\nabcd",
+                6,
+                Some("POINT:6:LINE:$':\\nabcd':END"),
+            ),
+            (VimKey::Escape, ":\nabcd", 5, None),
+            (VimKey::Text("d".into()), ":\nabcd", 5, None),
+            (VimKey::Text("g".into()), ":\nabcd", 5, None),
+            (VimKey::Text("g".into()), "", 0, Some("POINT:0:LINE:'':END")),
+        ] {
+            let policy = if key == VimKey::Escape {
+                ShellEditPolicy::KeepVimMode
+            } else {
+                ShellEditPolicy::Local
+            };
+            apply_input(
+                &mut endpoint.command_editor,
+                EditorInput::Vim(key),
+                &settings,
+            );
+            let mut view = endpoint.command_editor.view(&settings);
+            assert_eq!(sync_shell_input(&mut endpoint, &mut view, policy), Ok(true));
+            assert_eq!((view.text.as_str(), view.cursor), (text, cursor));
+            if let Some(probe) = probe {
+                endpoint.writer.write(b"\x1b[99~").unwrap();
+                let output = read_pty_until(&mut reader, probe.as_bytes(), timeout);
+                assert!(output.ends_with(probe.as_bytes()), "{output:?}");
+            }
+        }
+    }
 
     #[cfg(unix)]
     pub(in crate::window_host) fn endpoint_with_pending_submission(
@@ -1265,10 +1370,18 @@ pub(super) mod tests {
             (
                 "",
                 ";term41=test-token;zsh=3",
-                ";zsh-history",
+                ";zsh-history=echo%20zsh%20allowed",
                 "D;0",
                 "echo zsh allowed",
                 true,
+            ),
+            (
+                "",
+                ";term41=test-token;zsh=4",
+                ";zsh-history=echo%20zsh%20allowed",
+                "D;0",
+                "!!",
+                false,
             ),
             (
                 "",

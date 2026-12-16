@@ -751,7 +751,9 @@ pub(crate) fn cycle_completion_selection(
     settings: &EditorSettings,
     direction: CompletionDirection,
 ) -> Option<EditOutcome> {
-    if let Some(cycle) = editor.path_cycle.as_mut()
+    let browsing_history = history::is_navigating(&editor.history);
+    if !browsing_history
+        && let Some(cycle) = editor.path_cycle.as_mut()
         && cycle.cursor == editor.cursor
         && cycle.base == editor.buffer
     {
@@ -761,10 +763,24 @@ pub(crate) fn cycle_completion_selection(
         && selection.cursor == editor.cursor
         && selection.base == editor.buffer
     {
+        if browsing_history {
+            // Keep both history directions reachable from a recalled line.
+            let next = match direction {
+                CompletionDirection::Previous => selection.index.checked_sub(1),
+                CompletionDirection::Next => Some(selection.index + 1),
+            };
+            if let Some(next) = next.filter(|next| *next < selection.candidates.len()) {
+                selection.index = next;
+                return Some(EditOutcome::Updated);
+            }
+            editor.completion_selection = None;
+            return None;
+        }
         selection
     } else {
         let offer = take_completion_offer(editor, settings)?;
         let matches = match offer {
+            CompletionOffer::Path(_) if browsing_history => return None,
             CompletionOffer::Path(mut cycle) => {
                 return cycle.step(direction).then(|| {
                     editor.path_cycle = Some(cycle);
@@ -774,9 +790,18 @@ pub(crate) fn cycle_completion_selection(
             CompletionOffer::Ranked(matches) => matches,
         };
         let candidates = visible_completion_candidates(matches.clone());
-        if candidates.is_empty() {
+        // Keep history navigation over offers that can already be accepted
+        // without first selecting a candidate.
+        if candidates.is_empty()
+            || (browsing_history && !candidates.iter().any(CompletionCandidate::is_fuzzy))
+        {
             return None;
         }
+        let index = if browsing_history && matches!(direction, CompletionDirection::Previous) {
+            candidates.len() - 1
+        } else {
+            0
+        };
         editor.path_cycle = None;
         editor.completion_selection = Some(CompletionSelection {
             base: editor.buffer.clone(),
@@ -785,8 +810,11 @@ pub(crate) fn cycle_completion_selection(
             query: matches.query,
             history: matches.history,
             candidates,
-            index: 0,
+            index,
         });
+        if browsing_history {
+            return Some(EditOutcome::Updated);
+        }
         editor.completion_selection.as_mut().expect("selection set")
     };
 

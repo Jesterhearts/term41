@@ -266,19 +266,29 @@ fn apply_editor_input(
         EditorInput::Undo => undo::undo_text_edit(editor, settings.vim_mode),
         EditorInput::Redo => undo::redo_text_edit(editor, settings.vim_mode),
         EditorInput::HistoryPrevious => {
+            if let Some(outcome) = completion::cycle_completion_selection(
+                editor,
+                settings,
+                CompletionDirection::Previous,
+            ) {
+                return outcome;
+            }
             if history::is_navigating(&editor.history) {
                 return history_previous(editor, settings);
             }
-            completion::cycle_completion_selection(editor, settings, CompletionDirection::Previous)
-                .or_else(|| move_cursor_line(editor, LineDirection::Previous))
+            move_cursor_line(editor, LineDirection::Previous)
                 .unwrap_or_else(|| history_previous(editor, settings))
         }
         EditorInput::HistoryNext => {
+            if let Some(outcome) =
+                completion::cycle_completion_selection(editor, settings, CompletionDirection::Next)
+            {
+                return outcome;
+            }
             if history::is_navigating(&editor.history) {
                 return history_next(editor, settings);
             }
-            completion::cycle_completion_selection(editor, settings, CompletionDirection::Next)
-                .or_else(|| move_cursor_line(editor, LineDirection::Next))
+            move_cursor_line(editor, LineDirection::Next)
                 .unwrap_or_else(|| history_next(editor, settings))
         }
         EditorInput::Complete => completion::complete_current_prefix(editor, settings),
@@ -670,6 +680,46 @@ mod tests {
             EditOutcome::Updated
         );
         assert_eq!(editor.view(&settings).text, "cargo");
+    }
+
+    #[test]
+    fn recalled_line_can_select_a_fuzzy_completion_or_continue_through_history() {
+        let settings = EditorSettings {
+            history_entries: vec![
+                HistoryEntry::external("cargo build"),
+                HistoryEntry::external("cgb"),
+            ],
+            ..EditorSettings::default()
+        };
+        for (arrow, accept, next_history) in [
+            (
+                EditorInput::HistoryPrevious,
+                EditorInput::Complete,
+                "cargo build",
+            ),
+            (EditorInput::HistoryNext, EditorInput::MoveRight, ""),
+        ] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
+            let recalled = editor.displayed_view(&settings);
+            assert_eq!(recalled.text, "cgb");
+            assert_eq!(recalled.candidates, ["cargo build"]);
+            assert_eq!(recalled.completion, None);
+            assert_eq!(
+                apply_input(&mut editor, EditorInput::Complete, &settings),
+                EditOutcome::Ignored
+            );
+            assert_eq!(editor.displayed_view(&settings).text, "cgb");
+
+            apply_input(&mut editor, arrow.clone(), &settings);
+            assert_eq!(editor.displayed_view(&settings).text, "cgb");
+            let mut continuing = editor.clone();
+            apply_input(&mut continuing, arrow, &settings);
+            assert_eq!(continuing.displayed_view(&settings).text, next_history);
+
+            apply_input(&mut editor, accept, &settings);
+            assert_eq!(editor.displayed_view(&settings).text, "cargo build");
+        }
     }
 
     #[test]
