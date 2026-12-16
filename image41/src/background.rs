@@ -178,17 +178,29 @@ impl BackgroundPlayback {
         self.source.is_usable()
     }
 
-    /// Save a staged source while keeping its decoder available at the new
-    /// path.
+    /// Save the current staged generation and keep its decoder available at
+    /// the new path. Reject a staging path that no longer names this source.
     pub fn rename_source(
         &self,
         staging: &Path,
         destination: &Path,
     ) -> io::Result<()> {
-        let (_, file) = open_source_file(staging)?;
+        let (staged_key, file) = open_source_file(staging)?;
         let mut sources = SOURCES.lock().unwrap();
+        if !sources
+            .get(&staged_key)
+            .is_some_and(|source| source.as_ptr() == Arc::as_ptr(&self.source))
+        {
+            return Err(io::Error::other("staged wallpaper source changed"));
+        }
         std::fs::rename(staging, destination)?;
-        let key = source_key(destination.canonicalize()?, &file)?;
+        // A rename can change the file's metadata, and the staging path could
+        // have been replaced after we opened it. Check the destination against
+        // the verified open file before sharing the decoder.
+        let (key, _) = open_source_file(destination)?;
+        if key != source_key(key.path.clone(), &file)? {
+            return Err(io::Error::other("saved wallpaper source changed"));
+        }
         sources.insert(key, Arc::downgrade(&self.source));
         Ok(())
     }
@@ -238,10 +250,7 @@ impl BackgroundPlayback {
                 state.frame.is_none() && !state.finished
             })
             .unwrap();
-        shared
-            .read_frame(&state, &mut self.seen)
-            .as_deref()
-            .cloned()
+        shared.current_frame(&state, &mut self.seen)
     }
 
     /// Wait for the first frame while letting a superseded loader release its
@@ -254,10 +263,7 @@ impl BackgroundPlayback {
         let mut state = shared.state.lock().unwrap();
         while !canceled.load(Ordering::Acquire) {
             if state.frame.is_some() || state.finished {
-                return shared
-                    .read_frame(&state, &mut self.seen)
-                    .as_deref()
-                    .cloned();
+                return shared.current_frame(&state, &mut self.seen);
             }
             (state, _) = shared
                 .changed
@@ -439,6 +445,17 @@ impl SharedFrames {
                 return schedule.clone();
             }
         }
+    }
+
+    fn current_frame(
+        &self,
+        state: &FrameState,
+        seen: &mut u64,
+    ) -> Option<Arc<BackgroundFrame>> {
+        let mut sequence = 0;
+        let frame = self.read_frame(state, &mut sequence)?;
+        *seen = sequence;
+        Some(frame.clone())
     }
 
     fn read_frame<'a>(
@@ -988,6 +1005,46 @@ mod tests {
     }
 
     #[test]
+    fn replacing_the_staged_file_does_not_save_it_with_the_old_decoder() {
+        let dir = std::env::temp_dir().join(format!(
+            "term41-replaced-staged-wallpaper-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let staging = dir.join("staged.image");
+        let replacement = dir.join("replacement.image");
+        let saved = dir.join("saved.image");
+        let write_png = |path: &Path, pixels: [u8; 4]| {
+            let mut encoder = png::Encoder::new(std::fs::File::create(path).unwrap(), 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(&pixels)
+                .unwrap();
+        };
+        let red = [255, 0, 0, 255];
+        let green = [0, 255, 0, 255];
+        write_png(&staging, red);
+        let mut old_playback = BackgroundPlayback::open(&staging).unwrap();
+        assert_eq!(old_playback.first_frame().unwrap().pixels, red);
+        write_png(&replacement, green);
+        std::fs::rename(replacement, &staging).unwrap();
+
+        assert!(old_playback.rename_source(&staging, &saved).is_err());
+        assert!(!saved.exists());
+
+        let mut playback = BackgroundPlayback::open(&staging).unwrap();
+        assert_eq!(playback.first_frame().unwrap().pixels, green);
+        playback.rename_source(&staging, &saved).unwrap();
+        let mut reopened = BackgroundPlayback::open(&saved).unwrap();
+        assert!(reopened.shares_source(&playback.source()));
+        assert_eq!(reopened.first_frame().unwrap().pixels, green);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn concurrent_static_opens_share_pixels_and_reload_starts_a_new_generation() {
         let path = Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -1033,6 +1090,36 @@ mod tests {
             &after_reload.first_frame().unwrap()
         ));
         assert!(original.advance().is_none());
+    }
+
+    #[test]
+    fn first_frame_keeps_returning_the_current_static_frame() {
+        let shared = Arc::new(SharedFrames::default());
+        let worker = PlaybackLease(shared.clone());
+        let mut playback = BackgroundPlayback::new(Arc::new(PlaybackLease(shared)), true);
+        assert!(publish_frame(
+            &worker.0,
+            BackgroundFrame {
+                delay: None,
+                ..test_frame(42, Duration::ZERO)
+            }
+        ));
+        drop(worker);
+
+        let first = playback.first_frame().unwrap();
+        assert!(Arc::ptr_eq(&first, &playback.first_frame().unwrap()));
+        let next = playback
+            .first_frame_until_canceled(&AtomicBool::new(false))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &next));
+        assert!(
+            playback
+                .first_frame_until_canceled(&AtomicBool::new(true))
+                .is_none()
+        );
+        assert_eq!(playback.last_sequence(), 1);
+        assert!(playback.advance().is_none());
+        assert!(playback.next_frame_in().is_none());
     }
 
     #[test]
