@@ -211,6 +211,7 @@ impl KittyPlacementGeometry {
             y_offset,
             trimmed_rows: self.clipped_rows,
             crop: self.crop,
+            column_scale: 1,
         })
     }
 
@@ -946,8 +947,8 @@ pub struct VisibleImage {
     pub screen_row: i32,
     /// Column position.
     pub screen_col: i32,
-    /// Only draw the portion of this image inside this Unicode placeholder
-    /// cell, given as (screen row, screen column).
+    /// Only draw the portion of this image inside this physical Unicode
+    /// placeholder cell, given as (screen row, screen column).
     pub clip_cell: Option<(u32, u32)>,
     pub clip_bottom_row: Option<u32>,
     /// Cell bounds and offsets to fit again at the renderer's actual row pitch.
@@ -982,6 +983,8 @@ pub enum ImageCellFit {
         y_offset: u32,
         trimmed_rows: u32,
         crop: f64,
+        /// Horizontal display scale of a Unicode placeholder's text row.
+        column_scale: u32,
     },
     Iterm(ItermCellFit),
 }
@@ -999,6 +1002,7 @@ impl ImageCellFit {
             y_offset,
             trimmed_rows,
             crop,
+            column_scale,
         } = self
         else {
             return None;
@@ -1036,10 +1040,11 @@ impl ImageCellFit {
                 (y - trimmed_px).clamp(0.0, (remaining - height).max(0.0))
             };
         }
+        let column_scale = column_scale as f32;
         Some((
-            x_offset as f32 + (box_width.unwrap_or(width) - width) * 0.5,
+            (x_offset as f32 + (box_width.unwrap_or(width) - width) * 0.5) * column_scale,
             y,
-            width,
+            width * column_scale,
             height,
         ))
     }

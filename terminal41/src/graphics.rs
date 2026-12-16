@@ -1862,6 +1862,34 @@ mod tests {
     }
 
     #[test]
+    fn kitty_unicode_placeholder_uses_both_physical_columns_of_a_double_width_cell() {
+        let mut term = TestTerm::new(10, 4, 20, 16, 8);
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,U=1,c=2,r=1,q=2;/wAA/w==\x1b\\");
+        term.process("\x1b#6\x1b[1;3H\x1b[38;5;42m\u{10EEEE}\u{0305}\u{030D}".as_bytes());
+
+        let images = visible_images(&term);
+        assert_eq!(
+            images
+                .iter()
+                .map(|image| image.clip_cell.unwrap())
+                .collect::<Vec<_>>(),
+            [(0, 4), (0, 5)],
+        );
+        for image in images {
+            assert_eq!(image.screen_col, 2);
+            assert_eq!(image.display_width, 32);
+            let [_, _, width, height] = image.source_bounds();
+            assert_eq!(
+                image
+                    .cell_fit
+                    .unwrap()
+                    .kitty_rect((width, height), (8.0, 16.0)),
+                Some((0.0, 0.0, 32.0, 16.0)),
+            );
+        }
+    }
+
+    #[test]
     fn kitty_unicode_placeholder_inherits_columns_left_to_right() {
         let mut term = TestTerm::new_80x24();
 

@@ -59,23 +59,7 @@ pub(super) fn prepare_kitty_placement(
 
     // A second placement command for the same image generation moves the
     // placement. A new transmission with the same image ID has a new identity.
-    let previous_slot = if kitty_image_id != 0 && cmd.placement_id != 0 {
-        let archived = screen
-            .archive
-            .blocks()
-            .iter()
-            .rev()
-            .map(|block| &block.images);
-        std::iter::once(&screen.images)
-            .chain(archived)
-            .find_map(|images| {
-                let image =
-                    find_physical_placement(images, store, kitty_image_id, cmd.placement_id)?;
-                Some((image, images))
-            })
-    } else {
-        None
-    };
+    let previous_slot = named_physical_placement(screen, store, kitty_image_id, cmd.placement_id);
     let replace_root = replacement_stash.is_some();
     let moved_slot = previous_slot.filter(|_| !replace_root);
     let existing = moved_slot.map(|(image, _)| image.id);
@@ -387,6 +371,29 @@ pub(super) fn relative_placement(
         row_offset: cmd.relative_row_offset,
         col_offset: cmd.relative_col_offset,
     }))
+}
+
+pub(super) fn named_physical_placement<'a>(
+    screen: &'a Screen,
+    store: &image41::kitty::KittyImageStore,
+    image_id: u32,
+    placement_id: u32,
+) -> Option<(&'a PlacedImage, &'a BTreeMap<u64, PlacedImage>)> {
+    if image_id == 0 || placement_id == 0 {
+        return None;
+    }
+    let archived = screen
+        .archive
+        .blocks()
+        .iter()
+        .rev()
+        .map(|block| &block.images);
+    std::iter::once(&screen.images)
+        .chain(archived)
+        .find_map(|images| {
+            let image = find_physical_placement(images, store, image_id, placement_id)?;
+            Some((image, images))
+        })
 }
 
 fn find_physical_placement<'a>(

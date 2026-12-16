@@ -13,6 +13,7 @@ use super::animation;
 use super::finish_kitty_transmission;
 use super::kitty_decode_limit;
 use super::placement::KittyPlacementAnchor;
+use super::placement::named_physical_placement;
 use super::placement::placement_anchor;
 use super::placement::relative_placement;
 use super::response_image_id;
@@ -197,6 +198,7 @@ pub(super) struct KittyDisplayTarget {
     grid_size: (u32, u32),
     pub(super) anchor: Option<KittyPlacementAnchor>,
     parent: Option<PlacementParent>,
+    replaced_placement: Option<PlacementParent>,
 }
 
 pub(super) fn display_target(
@@ -206,6 +208,21 @@ pub(super) fn display_target(
     viewport: &Viewport,
     store: &KittyImageStore,
 ) -> Result<KittyDisplayTarget, &'static str> {
+    // A placement-only delete leaves the image revision used by the root
+    // ticket intact. Track the named slot separately so it stays deleted.
+    let replaced_placement = if let Some(id) = replacement_id(cmd).filter(|_| cmd.placement_id != 0)
+    {
+        named_physical_placement(screen, store, id, cmd.placement_id)
+            .map(|(image, _)| PlacementParent::Physical(image.id))
+            .or_else(|| {
+                store
+                    .placement_index()
+                    .virtual_placement(id, cmd.placement_id)
+                    .map(|placement| PlacementParent::Virtual(placement.into()))
+            })
+    } else {
+        None
+    };
     Ok(KittyDisplayTarget {
         screen_epoch,
         document_base: screen::active_block_document_base(screen),
@@ -214,6 +231,7 @@ pub(super) fn display_target(
             .then(|| placement_anchor(cmd, screen, viewport, store))
             .transpose()?,
         parent: relative_placement(cmd, screen, store)?.map(|placement| placement.parent),
+        replaced_placement,
     })
 }
 
@@ -686,6 +704,32 @@ pub(super) mod tests {
             [0, 255, 0, 255]
         );
         assert_eq!(visible_images(&term).len(), 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn deferred_named_replacement_cannot_restore_a_deleted_placement() {
+        let path = write_temp_payload("deleted-placement", &[0, 255, 0, 255]);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        for (virtual_placement, delete) in
+            [(0, "d=i,i=47,p=9"), (0, "d=p,x=1,y=1"), (1, "d=i,i=47,p=9")]
+        {
+            let mut term = TestTerm::new_80x24();
+            let options = format!("a=T,f=32,s=1,v=1,i=47,p=9,C=1,U={virtual_placement},c=1,r=1");
+            term.process(format!("\x1b_G{options};/wAA/w==\x1b\\").as_bytes());
+            term.process(format!("\x1b_G{options},t=f;{encoded}\x1b\\").as_bytes());
+            let file = term.effects.kitty_file_requests.pop().unwrap().prepare();
+
+            term.process(format!("\x1b_Ga=d,{delete}\x1b\\").as_bytes());
+            let response = term.inner.apply_prepared_kitty_file(file);
+            assert_eq!(response.host_bytes, b"\x1b_Gi=47,p=9;ENOENT\x1b\\");
+            assert!(visible_images(&term).is_empty());
+            assert!(term.kitty_images().virtual_placement(47, 9).is_none());
+            assert_eq!(
+                term.kitty_images().get(47).unwrap().frames[0].pixels,
+                [255, 0, 0, 255]
+            );
+        }
         std::fs::remove_file(path).unwrap();
     }
 

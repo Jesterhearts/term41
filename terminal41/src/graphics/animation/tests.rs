@@ -154,6 +154,44 @@ fn animation_control_reaches_unicode_placeholders_and_stops_scheduling_at_loop_e
 }
 
 #[test]
+fn animated_relative_placement_stops_scheduling_when_moved_past_either_edge() {
+    for (offset, offscreen_col, visible_col) in [(2, 10, 8), (-2, 2, 3)] {
+        let mut term = TestTerm::new(10, 4, 20, 16, 8);
+        term.process(format!("\x1b[1;{visible_col}H").as_bytes());
+        send(&mut term, "a=T,i=6,p=1,s=1,v=1,C=1", &[0, 0, 0, 255]);
+        send(
+            &mut term,
+            &format!("a=T,i=7,P=6,Q=1,H={offset},p=2,s=1,v=1,c=1,r=1"),
+            &[255, 0, 0, 255],
+        );
+        send(&mut term, "a=f,i=7,s=1,v=1,z=100", &[0, 0, 255, 255]);
+        let before_start = Instant::now();
+        term.process(b"\x1b_Ga=a,i=7,r=1,z=100,s=3\x1b\\");
+
+        let move_parent = |term: &mut TestTerm, col| {
+            term.process(format!("\x1b[1;{col}H\x1b_Ga=p,i=6,p=1,C=1\x1b\\").as_bytes());
+        };
+        assert!(
+            visible(&term, before_start)
+                .iter()
+                .any(|image| image.next_frame_in.is_some())
+        );
+        move_parent(&mut term, offscreen_col);
+        assert!(
+            visible(&term, before_start)
+                .iter()
+                .all(|image| image.kitty_image_id != Some(7))
+        );
+        move_parent(&mut term, visible_col);
+        assert!(
+            visible(&term, before_start)
+                .iter()
+                .any(|image| image.next_frame_in.is_some())
+        );
+    }
+}
+
+#[test]
 fn png_frames_and_composition_work_through_the_protocol() {
     let mut term = TestTerm::new_80x24();
     seed(&mut term);
