@@ -20,11 +20,83 @@ pub(crate) struct StartupBackground {
     pub(super) preview: Option<Arc<BackgroundFrame>>,
 }
 
-pub(crate) fn prepare(config: &config41::Config) -> mpsc::Receiver<StartupBackground> {
+pub(crate) struct StartupWallpaper {
+    path: Option<PathBuf>,
+    opacity: f32,
+    pending: mpsc::Receiver<StartupBackground>,
+    background: Option<StartupBackground>,
+}
+
+impl StartupWallpaper {
+    pub(crate) fn new(config: &config41::Config) -> Self {
+        let path = enabled_path(config).map(Path::to_path_buf);
+        Self {
+            pending: prepare(path.as_deref(), || {}),
+            path,
+            opacity: config.background_opacity,
+            background: None,
+        }
+    }
+
+    pub(crate) fn reconcile(
+        &mut self,
+        config: &config41::Config,
+        ready: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        let path = enabled_path(config);
+        let changed = if self.path.as_deref() != path {
+            self.path = path.map(Path::to_path_buf);
+            // A worker from an earlier configuration cannot publish to the new
+            // receiver.
+            self.pending = prepare(path, ready);
+            self.background.take().is_some()
+        } else {
+            self.background.is_some() && self.opacity != config.background_opacity
+        };
+        self.opacity = config.background_opacity;
+        changed
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        presenter: Option<&mut StartupPresenter>,
+        settings_changed: bool,
+    ) -> bool {
+        let prepared = self.pending.try_recv().ok();
+        let changed = settings_changed || prepared.is_some();
+        if let Some(prepared) = prepared {
+            self.background = Some(prepared);
+        }
+        if let Some(presenter) = presenter.filter(|_| changed) {
+            if let Some(background) = &self.background {
+                background.install(presenter, self.opacity);
+            } else {
+                presenter.set_background(None, 0.0, false);
+            }
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn into_background(self) -> Option<StartupBackground> {
+        self.background
+    }
+}
+
+fn enabled_path(config: &config41::Config) -> Option<&Path> {
+    config
+        .background_image
+        .as_deref()
+        .filter(|_| config.background_opacity != 0.0)
+}
+
+fn prepare(
+    path: Option<&Path>,
+    ready: impl FnOnce() + Send + 'static,
+) -> mpsc::Receiver<StartupBackground> {
     let (sender, result) = mpsc::channel();
     if cfg!(feature = "oxideav")
-        && let Some(path) = config.background_image.clone()
-        && config.background_opacity != 0.0
+        && let Some(path) = path.map(Path::to_path_buf)
         && let Err(error) = std::thread::Builder::new()
             .name("wallpaper-preview".into())
             .spawn(move || {
@@ -34,7 +106,13 @@ pub(crate) fn prepare(config: &config41::Config) -> mpsc::Receiver<StartupBackgr
                     return;
                 }
                 let cache = dirs::cache_dir().map(|dir| dir.join("term41/startup-v1.rgba"));
-                if let Err(error) = prepare_preview(path, cache.as_deref(), sender) {
+                if let Err(error) = prepare_preview(path, cache.as_deref(), move |preview| {
+                    if sender.send(preview).is_err() {
+                        return false;
+                    }
+                    ready();
+                    true
+                }) {
                     tracing::debug!("Could not prepare startup wallpaper: {error}");
                 }
             })
@@ -69,20 +147,17 @@ impl StartupBackground {
 fn prepare_preview(
     path: PathBuf,
     cache: Option<&Path>,
-    sender: mpsc::Sender<StartupBackground>,
+    publish: impl FnOnce(StartupBackground) -> bool,
 ) -> io::Result<()> {
     let (capture, first) = mpsc::channel();
     let (playback, key) = BackgroundPlayback::open_for_startup(&path, capture)?;
     let preview = cache.and_then(|file| read_preview(file, key)).map(Arc::new);
     let missing = preview.is_none();
-    if sender
-        .send(StartupBackground {
-            path,
-            playback,
-            preview,
-        })
-        .is_err()
-    {
+    if !publish(StartupBackground {
+        path,
+        playback,
+        preview,
+    }) {
         return Ok(());
     }
     if missing
@@ -142,6 +217,54 @@ fn save_preview(
 
 #[cfg(all(test, feature = "oxideav"))]
 #[test]
+fn pending_window_updates_opacity_and_discards_stale_wallpaper() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.webm");
+    std::fs::write(
+        &path,
+        include_bytes!("../../image41/tests/fixtures/vp8-25fps.webm"),
+    )
+    .unwrap();
+    let (sender, pending) = mpsc::channel();
+    let mut config = config41::Config {
+        background_image: Some(path.clone()),
+        background_opacity: 0.6,
+        ..Default::default()
+    };
+    let mut wallpaper = StartupWallpaper {
+        path: Some(path.clone()),
+        opacity: config.background_opacity,
+        pending,
+        background: None,
+    };
+    let load = || {
+        let (sender, receiver) = mpsc::channel();
+        prepare_preview(path.clone(), None, |preview| sender.send(preview).is_ok()).unwrap();
+        receiver.recv().unwrap()
+    };
+    assert!(sender.send(load()).is_ok());
+    wallpaper.update(None, false);
+
+    config.background_opacity = 0.3;
+    assert!(wallpaper.reconcile(&config, || panic!("opacity must reuse the preview")));
+    assert_eq!(wallpaper.opacity, 0.3);
+    assert!(wallpaper.background.as_ref().unwrap().matches(Some(&path)));
+
+    let stale = load();
+    config.background_image = Some(dir.path().join("new.webp"));
+    assert!(wallpaper.reconcile(&config, || {}));
+    assert!(sender.send(stale).is_err());
+    wallpaper.update(None, true);
+    assert!(wallpaper.background.is_none());
+
+    wallpaper.background = Some(load());
+    config.background_opacity = 0.0;
+    assert!(wallpaper.reconcile(&config, || {}));
+    assert!(wallpaper.into_background().is_none());
+}
+
+#[cfg(all(test, feature = "oxideav"))]
+#[test]
 fn preview_survives_restart_but_not_truncation_or_source_replacement() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("video.webm");
@@ -153,7 +276,10 @@ fn preview_survives_restart_but_not_truncation_or_source_replacement() {
     .unwrap();
     let launch = || {
         let (sender, result) = mpsc::channel();
-        prepare_preview(source.clone(), Some(&cache), sender).unwrap();
+        prepare_preview(source.clone(), Some(&cache), |preview| {
+            sender.send(preview).is_ok()
+        })
+        .unwrap();
         result.recv().unwrap()
     };
     let mut cold = launch();

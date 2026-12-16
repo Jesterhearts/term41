@@ -109,6 +109,7 @@ pub(crate) enum AppEvent {
     WindowLifecycle(WindowAddress, WindowLifecycleEvent),
     Tab(TabId, TabMessage),
     ConfigChanged(config41::ConfigChange),
+    StartupWallpaperReady,
     HistoryChanged,
     PastedBackgroundCleared(u64),
     LogToast,
@@ -260,6 +261,8 @@ struct AppHost {
     wayland_tab_drag: Option<wayland_tab_drag::WaylandTabDrag>,
     #[cfg(target_os = "linux")]
     wayland_lock_keys: Option<lock_keys::WaylandLockKeys>,
+    #[cfg(target_os = "linux")]
+    x11_lock_keys: lock_keys::X11LockKeys,
     next_window_generation: u64,
     last_focused: Option<WindowId>,
     focus_serial: u64,
@@ -358,6 +361,8 @@ impl AppHost {
             wayland_tab_drag: None,
             #[cfg(target_os = "linux")]
             wayland_lock_keys: None,
+            #[cfg(target_os = "linux")]
+            x11_lock_keys: lock_keys::X11LockKeys::default(),
             next_window_generation: 0,
             last_focused: None,
             focus_serial: 0,
@@ -616,14 +621,16 @@ impl AppHost {
                 .get(&id)
                 .map(PendingWindow::window)
                 .or_else(|| self.windows.get(&id)?.window.as_deref())?;
-            let keys = lock_keys::native(window);
             #[cfg(target_os = "linux")]
-            let keys = self
-                .wayland_lock_keys
-                .as_mut()
-                .map_or(keys, |keyboard| keyboard.read(window, event));
+            let keys = self.wayland_lock_keys.as_mut().map_or_else(
+                || self.x11_lock_keys.read(window, event),
+                |keyboard| keyboard.read(window, event),
+            );
             #[cfg(not(target_os = "linux"))]
-            let _ = event;
+            let keys = {
+                let _ = event;
+                lock_keys::native(window)
+            };
             Some(keys)
         })
     }
@@ -793,11 +800,13 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     crate::logging::apply_config(level);
                 }
                 self.apply_history_config(change);
+                self.refresh_pending_wallpapers();
                 for host in self.windows.values() {
                     host.render.config_reload.store(true, Ordering::Release);
                     unpark_thread_if_started(&host.render.thread_handle);
                 }
             }
+            AppEvent::StartupWallpaperReady => self.refresh_pending_wallpapers(),
             AppEvent::HistoryChanged => {
                 for host in self.windows.values_mut() {
                     host.invalidate_persistent_history();

@@ -45,7 +45,7 @@ use crate::renderer::RenderEvent;
 use crate::renderer::RenderHost;
 use crate::renderer::RenderRestartSettings;
 use crate::renderer::compute_gutter_width;
-use crate::renderer::startup_background::StartupBackground;
+use crate::renderer::startup_background::StartupWallpaper;
 use crate::session;
 use crate::session::LaunchEnvironment;
 use crate::window_host::CommandRuntime;
@@ -106,8 +106,7 @@ pub(super) enum WindowStart {
 }
 
 pub(crate) struct PreparedWindow {
-    pending_background: mpsc::Receiver<StartupBackground>,
-    background: Option<StartupBackground>,
+    wallpaper: Option<StartupWallpaper>,
     cwd: Option<PathBuf>,
     environment: Option<LaunchEnvironment>,
     umask: Option<u16>,
@@ -175,6 +174,7 @@ enum WindowLaunchPhase {
 struct PendingSurface {
     window: Arc<Window>,
     presenter: Option<StartupPresenter>,
+    wallpaper: StartupWallpaper,
     render_settings: RenderRestartSettings,
     start_time: Instant,
     size: StartupSize,
@@ -215,6 +215,20 @@ impl StartupSize {
 }
 
 impl PendingSurface {
+    fn refresh_wallpaper(
+        &mut self,
+        config: &config41::Config,
+        events: &WindowEventSender,
+    ) {
+        let events = events.clone();
+        let changed = self.wallpaper.reconcile(config, move || {
+            events.send(AppEvent::StartupWallpaperReady);
+        });
+        if self.wallpaper.update(self.presenter.as_mut(), changed) {
+            self.repaint();
+        }
+    }
+
     fn repaint(&mut self) {
         let Some(presenter) = &mut self.presenter else {
             return;
@@ -227,7 +241,7 @@ impl PendingSurface {
             tracing::warn!("Could not replace the startup buffers: {error}");
         }
         if let Err(error) = presenter.present_initial_surface(&self.window) {
-            tracing::warn!("Could not repaint the resized startup surface: {error}");
+            tracing::warn!("Could not repaint the startup surface: {error}");
         }
     }
 }
@@ -460,20 +474,23 @@ impl PendingWindow {
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 match &mut self.phase {
                     WindowLaunchPhase::Configuring(config) => {
-                        config
-                            .prepared
-                            .install_ready_background(self.surface.presenter.as_mut());
                         let target = config.font_resize_target().or(config.scale_resize);
                         if self.surface.size.resize(size, target) {
                             // Keep the existing startup buffer until there is
                             // content to paint at our requested size.
                             if target != Some(size) {
+                                self.surface
+                                    .wallpaper
+                                    .update(self.surface.presenter.as_mut(), false);
                                 self.surface.repaint();
                             }
                             config.resized(size, now);
                         }
                     }
                     WindowLaunchPhase::StartingSession(_) => {
+                        self.surface
+                            .wallpaper
+                            .update(self.surface.presenter.as_mut(), false);
                         self.surface.size.resize(size, None);
                         self.surface.repaint();
                         self.surface.input_events.push(event);
@@ -534,20 +551,6 @@ pub(super) fn presentation_failure(startup: &StartupState) -> Option<&'static st
 }
 
 impl PreparedWindow {
-    fn install_ready_background(
-        &mut self,
-        presenter: Option<&mut StartupPresenter>,
-    ) {
-        if let Ok(background) = self.pending_background.try_recv()
-            && background.matches(self.config.background_image.as_deref())
-        {
-            if let Some(presenter) = presenter {
-                background.install(presenter, self.config.background_opacity);
-            }
-            self.background = Some(background);
-        }
-    }
-
     fn reconcile_config(
         &mut self,
         current: config41::Config,
@@ -585,7 +588,7 @@ fn prepare_window(
     umask: Option<u16>,
 ) -> PreparedWindow {
     let config = config41::config();
-    let pending_background = crate::renderer::startup_background::prepare(&config);
+    let wallpaper = StartupWallpaper::new(&config);
     let font_system = tracing::debug_span!("init_font_system").in_scope(|| {
         FontSystem::new(
             config.fonts.clone(),
@@ -599,8 +602,7 @@ fn prepare_window(
         WindowStart::Session(command) => (session::next_tab_id(), None, Some(command)),
     };
     PreparedWindow {
-        pending_background,
-        background: None,
+        wallpaper: Some(wallpaper),
         cwd,
         environment,
         umask,
@@ -765,7 +767,9 @@ fn create_pending_surface(
         config.gutter,
         app_started,
     );
-    prepared.install_ready_background(presenter.as_mut());
+    let mut wallpaper = prepared.wallpaper.take().expect("initial wallpaper setup");
+    let changed = wallpaper.reconcile(config, || {});
+    wallpaper.update(presenter.as_mut(), changed);
     let ready = match &mut presenter {
         None => Err("software: cannot create a drawing surface".into()),
         Some(presenter) if prepared.command.is_some() => presenter
@@ -781,6 +785,7 @@ fn create_pending_surface(
     let surface = PendingSurface {
         window,
         presenter,
+        wallpaper,
         render_settings,
         start_time,
         size,
@@ -1060,6 +1065,15 @@ fn expired_launch(
 }
 
 impl AppHost {
+    pub(super) fn refresh_pending_wallpapers(&mut self) {
+        if !self.pending_windows.is_empty() {
+            let config = config41::config();
+            for pending in self.pending_windows.values_mut() {
+                pending.surface.refresh_wallpaper(&config, &self.proxy);
+            }
+        }
+    }
+
     pub(super) fn start_initial_window(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -1311,6 +1325,8 @@ impl AppHost {
             self.focus_serial,
         )
         .and_then(|(mut surface, config)| {
+            #[cfg(target_os = "linux")]
+            self.x11_lock_keys.watch(surface.window.as_ref());
             let (prepared, _) = config.settle(&mut surface);
             debug_assert!(
                 prepared.command.is_none(),
@@ -1345,6 +1361,7 @@ impl AppHost {
         let PendingSurface {
             window,
             mut presenter,
+            mut wallpaper,
             render_settings,
             mut size,
             focus_serial,
@@ -1360,13 +1377,14 @@ impl AppHost {
         let fonts_changed =
             prepared.reconcile_window_config(config41::config(), window.scale_factor());
         size.can_fit_fonts &= !fonts_changed;
-        prepared.install_ready_background(presenter.as_mut());
+        let changed = wallpaper.reconcile(&prepared.config, || {});
+        wallpaper.update(presenter.as_mut(), changed);
+        let background = wallpaper.into_background();
         if let Some(session) = &session {
             crate::renderer::grid::apply_tab_settings(&session.tab, &prepared.config);
         }
         let initial_size = (session.is_some() && size.can_fit_fonts).then_some(size.current.into());
         let PreparedWindow {
-            background,
             cwd,
             environment,
             umask,
@@ -1683,6 +1701,9 @@ impl AppHost {
             self.focus_serial,
         ) {
             Ok((surface, config)) => {
+                // The initial software buffer is already submitted.
+                #[cfg(target_os = "linux")]
+                self.x11_lock_keys.watch(surface.window.as_ref());
                 self.pending_windows.insert(
                     surface.window.id(),
                     PendingWindow {
