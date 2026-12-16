@@ -482,7 +482,16 @@ impl ConfigPublication {
         path: &Path,
         queued_at: Instant,
     ) -> Option<ConfigReplacement> {
-        if let Some(replacement) = self.flush_save(path, queued_at) {
+        self.flush_with_loader(path, queued_at, ConfigGeneration::load)
+    }
+
+    fn flush_with_loader(
+        &mut self,
+        path: &Path,
+        queued_at: Instant,
+        load: impl FnOnce(&ConfigGeneration, &Path, PublicationSource) -> PublicationLoad,
+    ) -> Option<ConfigReplacement> {
+        if let Some(replacement) = self.flush_save(path, queued_at, load) {
             if replacement.1.confidence() == ConfigReload::Confirmed {
                 self.confirmation_retry = None;
             }
@@ -519,6 +528,7 @@ impl ConfigPublication {
         &mut self,
         path: &Path,
         queued_at: Instant,
+        load: impl FnOnce(&ConfigGeneration, &Path, PublicationSource) -> PublicationLoad,
     ) -> Option<ConfigReplacement> {
         // Events ahead of the flush marker may have postponed publication.
         self.deadline.take_if(|at| *at <= queued_at)?;
@@ -559,7 +569,7 @@ impl ConfigPublication {
                 return Some((load_from(path), ReloadStatus::Confidence(*reload)));
             }
         };
-        match generation.load(path, source) {
+        match load(generation, path, source) {
             #[cfg(target_os = "linux")]
             PublicationLoad::Ready((text, status)) => Some((
                 text.and_then(|text| parse_loaded_config(path, &text)),
@@ -737,9 +747,11 @@ mod tests {
 
     #[test]
     fn flush_waits_for_the_save_and_retry_deadlines() {
+        use std::io::ErrorKind;
+        use std::time::Duration;
+
         with_config_path("save-retry-deadline", |path| {
             std::fs::write(path, "opacity = 0.5").unwrap();
-            let writer = std::fs::OpenOptions::new().write(true).open(path).unwrap();
             let mut publication = ConfigPublication::default();
             let later_save_at = Instant::now();
             let first_save_at = later_save_at - WATCH_DEBOUNCE / 2;
@@ -753,14 +765,40 @@ mod tests {
                 ConfigGeneration::read(path),
                 later_save_at,
             );
-            assert!(publication.flush(path, first_save_at).is_none());
+            let early_load = |_: &ConfigGeneration, _: &Path, _: PublicationSource| {
+                panic!("must not load before the deadline")
+            };
+            assert!(
+                publication
+                    .flush_with_loader(path, first_save_at, early_load)
+                    .is_none()
+            );
             assert_eq!(publication.deadline(), Some(later_save_at));
-            assert!(publication.flush(path, later_save_at).is_none());
+            // A parallel test can fork and briefly inherit a real writer,
+            // making the lease outcome depend on when that child execs.
+            assert!(
+                publication
+                    .flush_with_loader(path, later_save_at, |generation, path, source| {
+                        generation
+                            .load_with_lease(path, source, |_| Err(ErrorKind::WouldBlock.into()))
+                    })
+                    .is_none()
+            );
             let retry_at = publication.deadline().unwrap();
 
-            drop(writer);
-            assert!(publication.flush(path, later_save_at).is_none());
-            let (replacement, status) = publication.flush(path, retry_at).unwrap();
+            for before_retry in [later_save_at, retry_at - Duration::from_nanos(1)] {
+                assert!(
+                    publication
+                        .flush_with_loader(path, before_retry, early_load)
+                        .is_none()
+                );
+                assert_eq!(publication.deadline(), Some(retry_at));
+            }
+            let (replacement, status) = publication
+                .flush_with_loader(path, retry_at, |generation, path, source| {
+                    generation.load_with_lease(path, source, |_| Ok(()))
+                })
+                .unwrap();
             assert_eq!(replacement.unwrap().config.opacity, 0.5);
             assert_eq!(status.confidence(), ConfigReload::Confirmed);
             assert!(publication.deadline().is_none());
