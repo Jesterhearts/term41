@@ -135,8 +135,7 @@ pub(super) fn record_file_requests(
     for request in requests {
         if let Some(key) = root {
             pending.retain(|_, ticket| ticket.strong_count() > 0);
-            let placement_id =
-                (cmd.action == b'T' && cmd.placement_id != 0).then_some(cmd.placement_id);
+            let placement_id = (cmd.action == b'T').then_some(cmd.placement_id);
             let ticket = Arc::new(PendingKittyRoot { placement_id });
             pending.insert(key, Arc::downgrade(&ticket));
             request.root = Some(KittyRootRevision {
@@ -177,8 +176,18 @@ pub(super) fn invalidate_deleted_roots(
                 pending.remove(&id);
             }
         }
-        b'r' if cmd.delete == b'R' => {
-            pending.retain(|id, _| !(cmd.src_x..=cmd.src_y).contains(id));
+        b'r' => {
+            let ids = cmd.src_x..=cmd.src_y;
+            let delete_pixels = cmd.delete == b'R';
+            // A placement-only delete leaves transmissions that only store
+            // pixels intact.
+            pending.retain(|id, ticket| {
+                !ids.contains(id)
+                    || (!delete_pixels
+                        && ticket
+                            .upgrade()
+                            .is_some_and(|root| root.placement_id.is_none()))
+            });
         }
         _ => {}
     }
@@ -840,6 +849,49 @@ pub(super) mod tests {
         assert!(term.kitty_images().get(4).is_none());
         assert!(term.kitty_images().get(6).is_some());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn lowercase_kitty_range_delete_cancels_pending_placements_in_that_range() {
+        let path = write_temp_payload("lowercase-range-delete", &[255, 0, 0, 255]);
+        let payload = BASE64.encode(path.to_string_lossy().as_bytes());
+        let mut term = TestTerm::new_80x24();
+        for (action, options) in [
+            ('T', "i=40"),
+            ('T', "i=47,p=9"),
+            ('t', "i=50"),
+            ('T', "i=51,p=9"),
+        ] {
+            term.process(
+                format!("\x1b_Ga={action},t=f,f=32,s=1,v=1,{options},C=1;{payload}\x1b\\")
+                    .as_bytes(),
+            );
+        }
+        let requests = std::mem::take(&mut term.effects.kitty_file_requests);
+        assert_eq!(requests.len(), 4);
+        term.process(b"\x1b_Ga=d,d=r,x=40,y=50\x1b\\");
+        let replies: Vec<_> = requests
+            .into_iter()
+            .map(|request| {
+                term.inner
+                    .apply_prepared_kitty_file(request.prepare())
+                    .host_bytes
+            })
+            .collect();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            replies,
+            [
+                b"\x1b_Gi=40;ENOENT\x1b\\".as_slice(),
+                b"\x1b_Gi=47,p=9;ENOENT\x1b\\",
+                b"\x1b_Gi=50;OK\x1b\\",
+                b"\x1b_Gi=51,p=9;OK\x1b\\",
+            ]
+        );
+        assert!(term.kitty_images().get(50).is_some());
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].kitty_image_id, Some(51));
     }
 
     #[test]

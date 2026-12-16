@@ -1344,6 +1344,18 @@ mod tests {
     }
 
     #[test]
+    fn sixel_hard_reset_removes_placements_that_cross_into_the_visible_screen() {
+        let mut term = TestTerm::new(10, 3, 1, 16, 8);
+        term.process(b"\x1bPq\"1;1;4;48#1;2;100;0;0!4~-!4~-!4~-!4~-!4~-!4~-!4~-!4~\x1b\\");
+        let original = visible_images(&term).pop().unwrap();
+        assert_eq!((original.screen_row, original.display_height), (-1, 48));
+
+        term.process(b"\x1bc");
+        assert!(visible_images(&term).is_empty());
+        assert!(!term.active.images.contains_key(&original.id));
+    }
+
+    #[test]
     fn sixel_anchors_scroll_once_when_scrollback_is_full() {
         let show_images = |history| {
             let mut term = TestTerm::new(10, 3, history, 16, 8);

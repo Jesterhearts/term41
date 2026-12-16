@@ -36,7 +36,6 @@ pub(super) fn handle_kitty_delete(
     if !kitty_delete_selector_supported(cmd.delete) {
         return;
     }
-    let cell_height = cell_size.height;
     let uppercase = cmd.delete.is_ascii_uppercase();
     let selector = cmd.delete.to_ascii_lowercase();
     let mut affected = HashSet::new();
@@ -65,7 +64,7 @@ pub(super) fn handle_kitty_delete(
                 screen,
                 viewport,
                 store,
-                cell_height,
+                cell_size,
                 &virtual_anchors,
                 rendered_base,
             );
@@ -261,7 +260,7 @@ fn delete_visible_kitty_placements(
     screen: &mut Screen,
     viewport: &Viewport,
     store: &mut image41::kitty::KittyImageStore,
-    cell_height: u32,
+    cell_size: CellDimensions,
     virtual_anchors: &VirtualAnchors,
     rendered_base: usize,
 ) {
@@ -273,11 +272,12 @@ fn delete_visible_kitty_placements(
         store,
         virtual_anchors,
         rendered_base,
-        |image, (row, _)| row < bottom && top < row + image.rows_from_anchor(cell_height) as i64,
+        |image, (row, _)| placement_intersects_rows(image, row, top..bottom, cell_size),
     );
 }
 
 pub(crate) fn erase_visible_kitty_placements(terminal: &mut crate::Terminal) {
+    let cell_size = CellDimensions::from_terminal(terminal);
     let screen = &mut terminal.active;
     if !screen.images.values().any(|image| image.is_kitty) {
         return;
@@ -293,7 +293,7 @@ pub(crate) fn erase_visible_kitty_placements(terminal: &mut crate::Terminal) {
         screen,
         &terminal.viewport,
         store,
-        terminal.cell_height,
+        cell_size,
         &virtual_anchors,
         rendered_base,
     );
@@ -306,6 +306,16 @@ fn placement_intersects_row(
     row: usize,
     cell_size: CellDimensions,
 ) -> bool {
+    let row = row as i64;
+    placement_intersects_rows(img, anchor_row, row..row + 1, cell_size)
+}
+
+fn placement_intersects_rows(
+    img: &PlacedImage,
+    anchor_row: i64,
+    rows: Range<i64>,
+    cell_size: CellDimensions,
+) -> bool {
     let (top, height) = img
         .kitty_rect(cell_size.width, cell_size.height as f32)
         .map_or(
@@ -313,10 +323,11 @@ fn placement_intersects_row(
             |(_, y, _, height)| (y, height),
         );
     // A trimmed image can extend above its anchor, where it is cropped.
-    let cell_top = ((row as i128 - i128::from(anchor_row)) * i128::from(cell_size.height)) as f64;
-    let cell_bottom = cell_top + f64::from(cell_size.height);
+    let row_edge = |row: i64| {
+        ((i128::from(row) - i128::from(anchor_row)) * i128::from(cell_size.height)) as f64
+    };
     let bottom = f64::from(top + height);
-    f64::from(top.max(0.0)).max(cell_top) < bottom.min(cell_bottom)
+    f64::from(top.max(0.0)).max(row_edge(rows.start)) < bottom.min(row_edge(rows.end))
 }
 
 fn cell_screen_columns(
@@ -400,6 +411,25 @@ mod tests {
             assert_eq!(visible_images(&term).len(), 1);
             term.process(format!("\x1b_Ga=d,{hit}\x1b\\").as_bytes());
             assert!(visible_images(&term).is_empty(), "{hit}");
+        }
+    }
+
+    #[test]
+    fn kitty_bulk_delete_and_screen_clears_include_visible_fractional_rows() {
+        let pixels = BASE64.encode([255, 0, 0, 255].repeat(8 * 17));
+        for erase in [b"\x1b_Ga=d,d=a\x1b\\".as_slice(), b"\x1b[2J", b"\x1bc"] {
+            let mut term = TestTerm::new(5, 5, 50, 16, 8);
+            term.process(
+                format!("\x1b_Ga=T,f=32,s=8,v=17,i=7,c=1,r=3,C=1;{pixels}\x1b\\").as_bytes(),
+            );
+            term.process(b"\x1b[5;1H\n\n");
+            let images = visible_images(&term);
+            assert_eq!(images.len(), 1);
+            assert_eq!(images[0].screen_row, -2);
+
+            term.process(erase);
+            assert!(visible_images(&term).is_empty(), "{erase:?}");
+            assert!(term.kitty_images().get(7).is_some());
         }
     }
 

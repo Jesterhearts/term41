@@ -37,7 +37,7 @@ use crate::charset::CharsetState;
 use crate::charset::UserPreferredSupplementalSet;
 use crate::color::ColorSource;
 use crate::image::PlacedImage;
-use crate::image::clear_in_range;
+use crate::image::clear_images_for_screen_reset;
 use crate::metadata::CommandMeta;
 use crate::screen::grid::AttrChangeExtent;
 use crate::screen::grid::Cursor;
@@ -1005,10 +1005,8 @@ pub(super) fn restore_cursor_slot(
     }
 }
 
-/// Clear every cell of the visible area and break any soft wrap into it.
-/// Also drops images anchored to visible rows - an alt-screen transition
-/// that left sixel images behind would render them on top of the fresh
-/// screen the app is about to draw.
+/// Clear the visible cells and image roots that touch those rows, and break
+/// any soft wrap into the cleared area.
 pub(super) fn clear_visible(
     screen: &mut Screen,
     viewport: &Viewport,
@@ -1037,7 +1035,7 @@ pub(super) fn clear_visible(
         row.wrapped = false;
         row.line_attr = LineAttr::Normal;
     }
-    clear_in_range(&mut screen.images, first_visible, end);
+    clear_images_for_screen_reset(&mut screen.images, first_visible..end);
     if let Some(status) = screen.status_line.as_mut() {
         status.row.clear_styled(fg, fg_source, bg, bg_source);
         status.row.wrapped = false;

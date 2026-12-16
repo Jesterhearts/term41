@@ -20,6 +20,7 @@ pub const KITTY_UNICODE_PLACEHOLDER: char = '\u{10EEEE}';
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PendingKittyRoot {
+    /// `Some(0)` means the transmission displays an unnamed placement.
     pub(crate) placement_id: Option<u32>,
 }
 
@@ -842,6 +843,12 @@ impl PlacedImage {
         &self,
         cell_height: u32,
     ) -> usize {
+        if let Some(geometry) = self.kitty_geometry
+            && let Some((_, y, _, height)) =
+                self.kitty_rect(geometry.cell_size.0, cell_height as f32)
+        {
+            return (f64::from(y + height) / f64::from(cell_height)).ceil() as usize;
+        }
         let rows = (u64::from(self.cell_y_offset) + u64::from(self.display_height))
             .div_ceil(u64::from(cell_height))
             .max(1) as usize;
@@ -1444,14 +1451,39 @@ pub(super) fn shift_in_region(
     });
 }
 
-/// Remove any image whose top row lies within `[start, end)`. Used by ED 2
-/// and alt-screen clear to drop images that sit on cleared cells.
+/// Remove image roots whose anchor row lies within `[start, end)`.
 pub(super) fn clear_in_range(
     images: &mut BTreeMap<u64, PlacedImage>,
     start: usize,
     end: usize,
 ) {
     retain_image_roots(images, |img| img.row < start || img.row >= end);
+}
+
+pub(super) fn clear_images_for_screen_reset(
+    images: &mut BTreeMap<u64, PlacedImage>,
+    rows: Range<usize>,
+) {
+    retain_image_roots(images, |image| {
+        if image.row >= rows.end {
+            return true;
+        }
+        if image.row >= rows.start {
+            return false;
+        }
+        let cell_height = if let Some(geometry) = image.kitty_geometry {
+            geometry.cell_size.1
+        } else if let Some(geometry) = image.sixel_geometry {
+            geometry.cell_height
+        } else if let PlacedImageData::Iterm { cell_height, .. } = image.image {
+            cell_height
+        } else {
+            return true;
+        };
+        // Once the reset compacts trailing blank rows, even a fragment
+        // clipped to scrollback could become visible again.
+        image.rows_from_anchor(cell_height) <= rows.start - image.row
+    });
 }
 
 /// Remove images whose anchor cell lies inside a cleared cell range.
