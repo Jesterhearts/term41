@@ -200,10 +200,13 @@ impl crate::Terminal {
         self.active
             .grid
             .watch_selection(self.selection.clone(), origin);
+        self.active.archive.watch_selection(self.selection.as_ref());
     }
 
     pub(crate) fn invalidate_edited_selection(&mut self) {
-        if self.active.grid.selection_text_changed() {
+        let grid_changed = self.active.grid.selection_text_changed();
+        let archive_changed = self.active.archive.selection_text_changed();
+        if grid_changed || archive_changed {
             self.clear_selection();
         }
     }

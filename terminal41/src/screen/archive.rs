@@ -13,6 +13,8 @@ use crate::image::PlacedImage;
 use crate::image::VirtualAnchors;
 use crate::image::VirtualParent;
 use crate::lifecycle_ops::PlaceholderScan;
+use crate::selection::Selection;
+use crate::selection::SelectionMode;
 
 #[derive(Debug)]
 pub(crate) struct CommandBlock {
@@ -39,6 +41,9 @@ pub(crate) struct CommandArchive {
     /// surviving rows keep the identities used by selections and search.
     row_base: u64,
     kitty_anchors: Mutex<Option<ArchivedKittyAnchors>>,
+    /// Resizing can erase text without changing archived row identities.
+    watched_selection: Option<Selection>,
+    selection_text_changed: bool,
 }
 
 #[derive(Debug)]
@@ -117,13 +122,33 @@ impl CommandArchive {
         *self.kitty_anchors.get_mut() = None;
     }
 
+    pub(crate) fn watch_selection(
+        &mut self,
+        selection: Option<&Selection>,
+    ) {
+        self.watched_selection = selection
+            .filter(|selection| selection.rendered && !selection.is_empty())
+            .cloned();
+        self.selection_text_changed = false;
+    }
+
+    pub(crate) fn selection_text_changed(&mut self) -> bool {
+        std::mem::take(&mut self.selection_text_changed)
+    }
+
     pub(super) fn erase_unfit_sized_text(
         &mut self,
         new_rows: u32,
     ) {
         *self.kitty_anchors.get_mut() = None;
+        let mut base = self.row_base;
         for block in &mut self.blocks {
+            self.selection_text_changed |= self
+                .watched_selection
+                .as_ref()
+                .is_some_and(|selection| selects_unfit_text(block, base, selection, new_rows));
             grid::sized::erase_outside_size(&mut block.grid, usize::MAX, new_rows);
+            base += command_block_rendered_rows_len(block) as u64 + 1;
         }
     }
 
@@ -208,6 +233,41 @@ impl CommandArchive {
             .filter_map(|parent| cached.anchors.get(parent).map(|&anchor| (*parent, anchor)))
             .collect()
     }
+}
+
+fn selects_unfit_text(
+    block: &CommandBlock,
+    base: u64,
+    selection: &Selection,
+    new_rows: u32,
+) -> bool {
+    let (start, end) = selection.ordered();
+    let first = start.row.saturating_sub(base);
+    let stop = end
+        .row
+        .saturating_add(1)
+        .saturating_sub(base)
+        .min(command_block_rendered_rows_len(block) as u64);
+    (first..stop).any(|local| {
+        let row = base + local;
+        let mut columns = 0..usize::MAX;
+        if selection.mode != SelectionMode::Line {
+            if row == start.row {
+                columns.start = start.col as usize;
+            }
+            if row == end.row {
+                columns.end = (end.col as usize).saturating_add(1);
+            }
+        }
+        block.grid.rows[local as usize]
+            .sized_text
+            .iter()
+            .any(|slice| {
+                slice.row_offset == 0
+                    && u32::from(slice.size.rows()) > new_rows
+                    && slice.intersects(&columns)
+            })
+    })
 }
 
 fn command_block_prompt_markers(grid: &Grid) -> Vec<(usize, Option<i32>)> {

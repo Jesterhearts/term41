@@ -308,7 +308,8 @@ fn selection_cells(
         } else {
             cells.len()
         };
-        cells.get(from..to)
+        let selected = cells.get(from..to)?;
+        (!(from..to).any(|col| is_reserved_cell(row, col))).then_some(selected)
     };
     if last >= rows.len() || !(local..=last).all(|i| row_cells(i).is_some()) {
         return None;
@@ -493,8 +494,8 @@ fn searchable_position(
     } else {
         super::rendered::rendered_row_ref(screen, id)?
     };
-    searchable_cells(row, viewport.cols).get(col as usize)?;
-    Some(id)
+    let col = col as usize;
+    (col < searchable_cells(row, viewport.cols).len() && !is_reserved_cell(row, col)).then_some(id)
 }
 
 fn search_row(
@@ -564,6 +565,14 @@ pub(crate) fn searchable_cells(
 ) -> &[SmolStr] {
     let cols = row.line_attr.display_cols(cols) as usize;
     &row.cells[..row.printed_len().min(cols).min(row.cells.len())]
+}
+
+fn is_reserved_cell(
+    row: &Row,
+    col: usize,
+) -> bool {
+    row.sized_text_at(col)
+        .is_some_and(|slice| slice.row_offset != 0)
 }
 
 fn recompute_matches(
@@ -744,12 +753,8 @@ impl SearchScan {
                     return Some((start..self.next, matches));
                 }
                 let row = &rows[local.start + (id - base) as usize];
-                self.matcher.scan_row(
-                    query.as_bytes(),
-                    id,
-                    searchable_cells(row, viewport.cols),
-                    &mut matches,
-                );
+                self.matcher
+                    .scan_row(query.as_bytes(), id, row, viewport.cols, &mut matches);
                 self.next = id + 1;
                 if !row.wrapped || self.next == last {
                     self.matcher.clear();
@@ -797,11 +802,18 @@ impl QueryMatcher {
     fn scan_row(
         &mut self,
         query: &[u8],
-        row: u64,
-        cells: &[SmolStr],
+        id: u64,
+        row: &Row,
+        cols: u32,
         matches: &mut Vec<MatchSpan>,
     ) {
+        let cells = searchable_cells(row, cols);
         for (col, cell) in cells.iter().enumerate() {
+            // A match must cover a contiguous selection of visible text.
+            if is_reserved_cell(row, col) {
+                self.clear();
+                continue;
+            }
             for &byte in font41::drcs_cell_text(cell).as_bytes() {
                 while !self.matched.is_empty() && byte != query[self.matched.len()] {
                     let remaining = self.prefixes[self.matched.len() - 1];
@@ -811,7 +823,7 @@ impl QueryMatcher {
                     continue;
                 }
                 self.matched.push_back(SelectionPoint {
-                    row,
+                    row: id,
                     col: col as u32,
                 });
                 if self.matched.len() == query.len() {
@@ -824,7 +836,7 @@ impl QueryMatcher {
                         row: start.row,
                         start_col: start.col,
                         end_col: end_col as u32,
-                        end_row: row,
+                        end_row: id,
                     });
                     self.clear();
                 }
@@ -945,6 +957,35 @@ mod tests {
         term.inner.update_search(SearchAction::Append(" "));
         term.inner.refresh_search_matches(None);
         assert!(term.search.matches.is_empty());
+    }
+
+    #[test]
+    fn find_skips_reserved_cells_below_sized_text() {
+        let mut term = TestTerm::new(8, 4, 100, 16, 8);
+        term.process(b"\x1b]66;s=2;A\x07\x1b[2;3H  B");
+        term.update_search(SearchAction::Open);
+        term.update_search(SearchAction::Append("  "));
+        term.refresh_search_matches(None);
+        assert_eq!(
+            term.search.matches,
+            [MatchSpan {
+                row: 1,
+                start_col: 2,
+                end_row: 1,
+                end_col: 3,
+            }]
+        );
+
+        term.update_search(SearchAction::Open);
+        term.update_search(SearchAction::Append("A"));
+        term.refresh_search_matches(None);
+        let (mut publisher, mut output) = crate::terminal_snapshot_buffer(&mut term.inner);
+        crate::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+        output.update();
+        let snapshot = output.read();
+        for row in &snapshot.rows[..2] {
+            assert_eq!(&row.active_match[..3], &[true, true, false]);
+        }
     }
 
     #[test]

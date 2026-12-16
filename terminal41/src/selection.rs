@@ -71,6 +71,30 @@ mod integration_tests {
     }
 
     #[test]
+    fn shrinking_height_clears_only_selections_on_removed_archived_sized_text() {
+        for (col, selected, retained) in [(0, "A", None), (3, "B", Some("B"))] {
+            let mut term = TestTerm::new(8, 4, 100, 16, 8);
+            term.process(b"\x1b]66;s=2;A\x07 B\r\n\r\n\x1b]133;A\x07prompt");
+            assert_eq!(term.active.archive.blocks().len(), 1);
+            let selection =
+                start_document_selection(term.active(), 0, col, SelectionMode::Word).unwrap();
+            term.set_selection(Some(selection));
+            assert_eq!(
+                selection_text(term.selection(), term.active()).as_deref(),
+                Some(selected)
+            );
+
+            term.resize(8, 1);
+
+            assert_eq!(term.has_selection(), retained.is_some());
+            assert_eq!(
+                selection_text(term.selection(), term.active()).as_deref(),
+                retained
+            );
+        }
+    }
+
+    #[test]
     fn copy_excludes_inaccessible_backing_cells_on_double_width_rows() {
         let mut term = TestTerm::new(9, 3, 100, 16, 8);
         term.process(b"\x1b#6ABCD\r\nE\x1b[88;1;5;1;5$x");

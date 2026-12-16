@@ -221,7 +221,10 @@ pub(super) fn resize_page_grid(
     screen.cursor.row = screen.cursor.row.min(new_rows.saturating_sub(1));
     if let Some(saved) = &mut screen.saved_cursor {
         saved.cursor.row = saved.cursor.row.min(new_rows.saturating_sub(1));
-        saved.cursor.col = saved.cursor.col.min(new_cols.saturating_sub(1));
+        // One column past the right edge represents a saved pending wrap.
+        if new_cols != old_cols {
+            saved.cursor.col = saved.cursor.col.min(new_cols.saturating_sub(1));
+        }
     }
     screen.offset = 0;
 }
@@ -307,6 +310,19 @@ mod tests {
             assert_eq!(term.cursor(), (1, 2));
             term.process(b"\x1b[1V");
             assert_eq!(term.row_text(0).trim_end(), &"12345"[..retained_cols]);
+        }
+    }
+
+    #[test]
+    fn height_only_resize_preserves_saved_pending_wrap() {
+        for rows in [3, 5] {
+            let mut term = TestTerm::new(4, 4, 100, 16, 8);
+            term.process(b"\x1b[Vabcd\x1b7\x1b[H");
+            term.resize(4, rows);
+            term.process(b"\x1b8X");
+
+            assert_eq!(term.row_text(0), "abcd");
+            assert_eq!(term.row_text(1), "X   ");
         }
     }
 
