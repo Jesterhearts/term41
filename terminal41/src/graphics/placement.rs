@@ -87,6 +87,7 @@ pub(super) fn prepare_kitty_placement(
             &store.placement_index(),
             relative,
             existing,
+            None,
         )?;
         if let Some((image, images)) = moved_slot {
             validate_descendant_depth(images, image.id, depth)?;
@@ -102,7 +103,8 @@ pub(super) fn prepare_kitty_placement(
         {
             return Err("ECYCLE");
         }
-        if virtual_descendants_after_placement(screen, store, existing)
+        let replaced_image = replace_root.then_some(kitty_image_id);
+        if virtual_descendants_after_placement(screen, store, existing, replaced_image)
             >= crate::image::MAX_VIRTUAL_DESCENDANTS_PER_SCREEN
         {
             return Err("ENOSPC");
@@ -256,6 +258,7 @@ fn virtual_descendants_after_placement(
     screen: &Screen,
     store: &image41::kitty::KittyImageStore,
     replaced: Option<u64>,
+    replaced_image: Option<u32>,
 ) -> usize {
     let index = store.placement_index();
     let from_block = replaced.and_then(|id| {
@@ -271,14 +274,23 @@ fn virtual_descendants_after_placement(
         .chain(from_block)
         .flat_map(|images| {
             images.values().filter(|image| {
+                // A retransmission invalidates every old placement of this
+                // image, along with any placement that depends on one.
                 Some(image.id) != replaced
+                    && replaced_image.is_none_or(|id| image.kitty_image_id != Some(id))
                     && image.relative_to.is_some_and(|relative| {
                         // In another placement's parent chain, reaching the
                         // replaced placement means it will inherit the
                         // replacement's anchor.
                         matches!(
-                            resolve_placement_anchor(images, &index, relative, replaced),
-                            Ok(PlacementAnchor::Virtual(..)) | Err("ECYCLE")
+                            resolve_placement_anchor_with_depth(
+                                images,
+                                &index,
+                                relative,
+                                replaced,
+                                replaced_image,
+                            ),
+                            Ok((PlacementAnchor::Virtual(..), _)) | Err("ECYCLE")
                         )
                     })
             })
@@ -414,6 +426,7 @@ fn find_physical_placement<'a>(
 mod tests {
     use crate::graphics::file::tests::submit_kitty_transmission;
     use crate::graphics::file::tests::write_temp_payload;
+    use crate::graphics::tests::kitty_virtual_rgba;
     use crate::graphics::tests::visible_images;
     use crate::test_support::TestTerm;
 
@@ -456,6 +469,49 @@ mod tests {
 
         term.process(b"\x1b_Ga=p,i=8,p=12,P=7,Q=11,V=3\x1b\\");
         assert_eq!(term.take_pending_output(), b"\x1b_Gi=8,p=12;EINVAL\x1b\\");
+    }
+
+    #[test]
+    fn kitty_retransmission_counts_only_surviving_virtual_descendants() {
+        let pixels = [0, 0, 255, 255];
+        let path = write_temp_payload("replace-virtual-descendant", &pixels);
+        let limit = crate::image::MAX_VIRTUAL_DESCENDANTS_PER_SCREEN;
+        for file in [None, Some(path.as_path())] {
+            let mut term = TestTerm::new_80x24();
+            term.process(&kitty_virtual_rgba(7, &[255; 8]));
+            term.process(b"\x1b_Ga=T,i=8,p=1,P=7,f=32,s=1,v=1,q=2;AP8A/w==\x1b\\");
+            term.process(b"\x1b_Ga=T,i=9,P=8,Q=1,f=32,s=1,v=1,q=2;AP8A/w==\x1b\\");
+            term.process(b"\x1b_Ga=p,i=8,p=3,U=1,c=1,r=1,q=2\x1b\\");
+            term.process(b"\x1b_Ga=T,i=11,P=8,Q=3,f=32,s=1,v=1,q=2;AP8A/w==\x1b\\");
+            term.process(b"\x1b_Ga=t,i=10,f=32,s=1,v=1,q=2;AP8A/w==\x1b\\");
+            for placement in 1..=limit - 3 {
+                term.process(format!("\x1b_Ga=p,i=10,p={placement},P=7,q=2\x1b\\").as_bytes());
+            }
+            assert_eq!(term.active.images.len(), limit);
+            term.take_pending_output();
+
+            term.process(b"\x1b_Ga=T,i=12,P=7,f=32,s=1,v=1;AP8A/w==\x1b\\");
+            assert_eq!(term.take_pending_output(), b"\x1b_Gi=12;ENOSPC\x1b\\");
+
+            let response =
+                submit_kitty_transmission(&mut term, "a=T,i=8,p=2,P=7,f=32,s=1,v=1", &pixels, file);
+            assert_eq!(response, b"\x1b_Gi=8,p=2;OK\x1b\\");
+            assert_eq!(term.active.images.len(), limit - 2);
+            let replacement = term
+                .active
+                .images
+                .values()
+                .find(|image| image.kitty_image_id == Some(8))
+                .unwrap();
+            assert_eq!(replacement.kitty_placement_id, Some(2));
+            assert!(
+                term.active
+                    .images
+                    .values()
+                    .all(|image| { matches!(image.kitty_image_id, Some(8 | 10)) })
+            );
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

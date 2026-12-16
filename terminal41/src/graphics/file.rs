@@ -157,6 +157,7 @@ pub(super) fn invalidate_deleted_roots(
 ) {
     let store = &terminal.images.kitty_images;
     let pending = &mut terminal.images.pending_kitty_roots;
+    let delete_pixels = cmd.delete.is_ascii_uppercase();
     match cmd.delete.to_ascii_lowercase() {
         b'i' | b'n' => {
             let id = if cmd.delete.eq_ignore_ascii_case(&b'i') {
@@ -167,18 +168,20 @@ pub(super) fn invalidate_deleted_roots(
                 None
             };
             if let Some(id) = id
-                && (cmd.placement_id == 0
+                && ((delete_pixels && cmd.placement_id == 0)
                     || pending
                         .get(&id)
                         .and_then(Weak::upgrade)
-                        .is_some_and(|ticket| ticket.placement_id == Some(cmd.placement_id)))
+                        .and_then(|ticket| ticket.placement_id)
+                        .is_some_and(|placement| {
+                            cmd.placement_id == 0 || cmd.placement_id == placement
+                        }))
             {
                 pending.remove(&id);
             }
         }
         b'r' => {
             let ids = cmd.src_x..=cmd.src_y;
-            let delete_pixels = cmd.delete == b'R';
             // A placement-only delete leaves transmissions that only store
             // pixels intact.
             pending.retain(|id, ticket| {
@@ -776,6 +779,44 @@ pub(super) mod tests {
             );
             assert_eq!(term.kitty_images().get(47).is_none(), canceled);
             assert_eq!(visible_images(&term).is_empty(), canceled);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn lowercase_kitty_id_delete_preserves_pending_pixel_uploads() {
+        let pixels = [255, 0, 0, 255];
+        let path = write_temp_payload("deleted-pixel-upload", &pixels);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        for (setup, selector, id, identity, status) in [
+            ("", 'i', 47, "i=47", "OK"),
+            ("", 'I', 47, "i=47", "ENOENT"),
+            ("a=T,i=47", 'i', 47, "i=47", "OK"),
+            ("a=T,I=99", 'n', 1, "I=99", "OK"),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            if !setup.is_empty() {
+                term.process(
+                    format!("\x1b_G{setup},f=32,s=1,v=1,C=1,q=2;AAAA/w==\x1b\\").as_bytes(),
+                );
+                assert_eq!(visible_images(&term).len(), 1);
+            }
+            term.process(format!("\x1b_Ga=t,t=f,f=32,s=1,v=1,i={id};{encoded}\x1b\\").as_bytes());
+            let request = term.effects.kitty_file_requests.pop().unwrap();
+            term.process(format!("\x1b_Ga=d,d={selector},{identity}\x1b\\").as_bytes());
+            assert!(visible_images(&term).is_empty());
+
+            let response = term.inner.apply_prepared_kitty_file(request.prepare());
+            assert_eq!(
+                response.host_bytes,
+                format!("\x1b_Gi={id};{status}\x1b\\").as_bytes()
+            );
+            let stored = term.kitty_images().get(id);
+            assert_eq!(
+                stored.map(|image| image.frames[0].pixels.as_slice()),
+                (status == "OK").then_some(pixels.as_slice())
+            );
+            assert!(visible_images(&term).is_empty());
         }
         std::fs::remove_file(path).unwrap();
     }

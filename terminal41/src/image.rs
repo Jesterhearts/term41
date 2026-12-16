@@ -412,7 +412,7 @@ pub(crate) fn resolve_placement_anchor(
     relative: RelativePlacement,
     replacing: Option<u64>,
 ) -> Result<PlacementAnchor, &'static str> {
-    resolve_placement_anchor_with_depth(images, index, relative, replacing)
+    resolve_placement_anchor_with_depth(images, index, relative, replacing, None)
         .map(|(anchor, _)| anchor)
 }
 
@@ -421,14 +421,17 @@ pub(crate) fn resolve_placement_anchor_with_depth(
     index: &KittyPlacementIndex,
     relative: RelativePlacement,
     replacing: Option<u64>,
+    excluded_image: Option<u32>,
 ) -> Result<(PlacementAnchor, usize), &'static str> {
     let (anchor, depth) = walk_parent_anchors(images, relative, replacing, |parent| {
-        kitty_placement_is_current(parent, index)
+        excluded_image.is_none_or(|id| parent.kitty_image_id != Some(id))
+            && kitty_placement_is_current(parent, index)
     })?;
     if let PlacementAnchor::Virtual(parent, ..) = anchor
-        && index
-            .virtual_placement(parent.image_id, parent.placement_id)
-            .is_none_or(|placement| VirtualParent::from(placement) != parent)
+        && (excluded_image == Some(parent.image_id)
+            || index
+                .virtual_placement(parent.image_id, parent.placement_id)
+                .is_none_or(|placement| VirtualParent::from(placement) != parent))
     {
         return Err("ENOPARENT");
     }
