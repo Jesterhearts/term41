@@ -325,6 +325,9 @@ impl WorkerBackend {
             Some(PlatformClipboard::Process(clipboard)) => clipboard.get_image(deadline),
             None => Err(arboard::Error::ContentNotAvailable),
         };
+        if result.is_ok() {
+            self.fallback[selection_index(ClipboardKind::Clipboard)] = FallbackText::System;
+        }
         self.release_failed_worker();
         check_read_deadline(deadline)?;
         result
@@ -1057,6 +1060,40 @@ mod tests {
         backend.set(primary, "primary", deadline).unwrap();
         backend.set(clipboard, "older", deadline).unwrap();
         assert_eq!(backend.get(clipboard, false).unwrap(), "external");
+        assert!(backend.get(clipboard, false).is_err());
+        assert!(backend.clipboard.is_none());
+        assert!(matches!(
+            backend.get(clipboard, false),
+            Err(arboard::Error::ContentNotAvailable)
+        ));
+        assert_eq!(backend.get(primary, false).unwrap(), "primary");
+        peer.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_system_image_read_supersedes_local_clipboard_text_but_preserves_primary() {
+        let (clipboard, peer) = scripted_test_worker(&[
+            (b"\x02\x01primary", b"\x06"),
+            (b"\x02\x00older", b"\x06"),
+            (
+                b"\x03",
+                b"\x00\x01\x00\x00\x00\x01\x00\x00\x00\xff\x00\x00\xff",
+            ),
+            (b"\x01\x00", b"\x02lost"),
+        ]);
+        let mut backend = WorkerBackend {
+            clipboard: Some(PlatformClipboard::Process(clipboard)),
+            ..Default::default()
+        };
+        let primary = ClipboardKind::Primary;
+        let clipboard = ClipboardKind::Clipboard;
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        backend.set(primary, "primary", deadline).unwrap();
+        backend.set(clipboard, "older", deadline).unwrap();
+        let image = backend.get_image(deadline).unwrap();
+        assert_eq!((image.width, image.height), (1, 1));
+        assert_eq!(image.rgba, [255, 0, 0, 255]);
         assert!(backend.get(clipboard, false).is_err());
         assert!(backend.clipboard.is_none());
         assert!(matches!(
