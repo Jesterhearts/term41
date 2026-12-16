@@ -39,6 +39,8 @@ enum WheelDestination {
     CommandPalette,
     HistoryDeletion,
     Terminal(TabId),
+    MouseTracking(TabId),
+    AlternateScroll(TabId),
 }
 
 #[derive(Default)]
@@ -155,6 +157,10 @@ pub(crate) fn handle_mouse_wheel(
         return;
     };
     let layout = layout_snapshot(&host.render);
+    if let WheelDestination::Terminal(tab) = destination {
+        scroll_terminal(host, tab, layout, (raw_x, raw_y), pixels);
+        return;
+    }
     let (cell_w, cell_h, _, _) = layout;
     let lines = host
         .mouse
@@ -173,14 +179,6 @@ pub(crate) fn handle_mouse_wheel(
         WheelDestination::HistoryDeletion if lines.1 != 0 => {
             scroll_host_history_deletion(host, HistoryDeletionScroll::Lines(lines.1 as isize));
         }
-        WheelDestination::Terminal(tab) => {
-            trace!(
-                "wheel delta ({raw_x}, {raw_y}) pixels={pixels} cell=({cell_w}, {cell_h}) -> \
-                 lines {lines:?} carry {:?}",
-                host.mouse.wheel.carry
-            );
-            scroll_terminal(host, tab, layout, lines);
-        }
         _ => {}
     }
 }
@@ -189,7 +187,8 @@ fn scroll_terminal(
     host: &mut WindowHost,
     tab: TabId,
     layout: (u32, u32, u32, usize),
-    (x_lines, y_lines): (i32, i32),
+    (raw_x, raw_y): (f64, f64),
+    pixels: bool,
 ) {
     let mods = mouse_modifiers(&host.keyboard);
     let Some(target) = host.input.endpoints.get_mut(&tab) else {
@@ -211,6 +210,21 @@ fn scroll_terminal(
         } else {
             None
         };
+        let destination = match (pos.is_some(), tracking) {
+            (true, true) => WheelDestination::MouseTracking(tab),
+            (true, false) => WheelDestination::AlternateScroll(tab),
+            (false, _) => WheelDestination::Terminal(tab),
+        };
+        let (cell_w, cell_h, _, _) = layout;
+        let (x_lines, y_lines) =
+            host.mouse
+                .wheel
+                .lines(destination, (raw_x, raw_y), (cell_w, cell_h), pixels);
+        trace!(
+            "wheel delta ({raw_x}, {raw_y}) pixels={pixels} cell=({cell_w}, {cell_h}) -> lines \
+             ({x_lines}, {y_lines}) carry {:?}",
+            host.mouse.wheel.carry
+        );
         if let Some(pos) = pos {
             if tracking {
                 let mut effects = HostInputEffects::default();
@@ -509,6 +523,44 @@ mod destination_tests {
                 expected,
                 "displayed {shown_modes:?}, hidden {pending_modes:?}"
             );
+        }
+    }
+
+    #[test]
+    fn partial_local_wheel_input_does_not_leak_to_the_application_after_shift_release() {
+        use std::time::Duration;
+
+        use crate::window_host::test_support::capture_pty_input;
+        use crate::window_host::test_support::ready_echo_pty;
+
+        for (modes, expected) in [
+            (b"\x1b[?1000;1006h".as_slice(), b"\x1b[<64;2;1M|".as_slice()),
+            (b"\x1b[?1049;1007h", b"\x1b[A|"),
+        ] {
+            let mut host = wheel_host();
+            let tab = TabId(1);
+            let mut term = scrollback();
+            term.process(modes);
+            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            let tab_bar = renderer41::layout::tab_bar_height(16);
+            host.metrics.window_size = (80, tab_bar + 48);
+            host.mouse.pos.1 = f64::from(tab_bar + 8);
+            let half_line_up = |host: &mut WindowHost| handle_mouse_wheel(host, 0.0, 8.0, true);
+
+            host.keyboard.physical_modifiers.shift_left = true;
+            half_line_up(&mut host);
+            assert_eq!(viewport_offset(&host, tab), 0);
+            host.keyboard.physical_modifiers.shift_left = false;
+            half_line_up(&mut host);
+            let timeout = Duration::from_secs(5);
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
+
+            half_line_up(&mut host);
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
         }
     }
 

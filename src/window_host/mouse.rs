@@ -712,16 +712,11 @@ fn handle_popup_mouse_input(
             state.gutter_popup.is_some(),
         )
     };
-    if left_press && gutter_open {
+    let in_gutter = left_press && matches!(hit, PointerHit::Gutter);
+    let opened = in_gutter && open_gutter_popup(host);
+    if left_press && gutter_open && !opened {
         close_gutter_popup(&host.render, &mut host.input);
     }
-    let in_gutter = left_press && matches!(hit, PointerHit::Gutter);
-    let opened = if in_gutter {
-        let (_, screen_row) = cell_at(host, host.mouse.pos.0, host.mouse.pos.1);
-        open_gutter_popup(host, screen_row)
-    } else {
-        false
-    };
     if tab_open || (left_press && gutter_open) || opened {
         host.notify_interaction_changed();
     }
@@ -1259,11 +1254,7 @@ fn sticky_prompt_at_pointer<'a>(
     }
     let snapshot = target.snapshot_output.lock();
     let snapshot = snapshot.output_buffer();
-    if snapshot
-        .rows
-        .iter()
-        .any(|row| row.screen_row == 0 && row.matched.iter().any(|matched| *matched))
-    {
+    if !renderer41::frame_state::sticky_prompt_can_cover_top_row(snapshot) {
         return None;
     }
     view::sticky_prompt_above_view(
@@ -1339,13 +1330,11 @@ pub(crate) fn close_gutter_popup(
     }
 }
 
-fn open_gutter_popup(
-    host: &mut WindowHost,
-    screen_row: u32,
-) -> bool {
+fn open_gutter_popup(host: &mut WindowHost) -> bool {
     let Some(tab_id) = host.input.active_tab else {
         return false;
     };
+    let layout = layout_snapshot(&host.render);
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return false;
     };
@@ -1354,6 +1343,25 @@ fn open_gutter_popup(
     if terminal_scene_is_frozen(target, terminal) {
         return false;
     }
+    // Command text is read from the live terminal, so only use a row that
+    // belongs to the frame the user clicked.
+    let presented = target.route.presented.lock();
+    let state = host.render.input_state.lock();
+    let frame_missing =
+        host.window.is_some() && (state.last_presented_tab != Some(tab_id) || presented.is_none());
+    let previous_popup_tab = state.gutter_popup.as_ref().map(|popup| popup.tab_id);
+    drop(state);
+    let frame_stale = presented
+        .as_ref()
+        .is_some_and(|scene| !terminal.matches_render_snapshot(&scene.snapshot));
+    if frame_missing || frame_stale {
+        if let Some(window) = &host.window {
+            window.request_redraw();
+        }
+        return false;
+    }
+    let screen_row =
+        terminal_mouse_position(terminal, layout, host.metrics.window_size.1, host.mouse.pos).row;
     let Some(block) = command_block_view_for_screen_row(
         terminal.active(),
         terminal.viewport(),
@@ -1362,10 +1370,17 @@ fn open_gutter_popup(
     ) else {
         return false;
     };
+    drop(presented);
     target.route.captured_selection.lock().take();
+    if previous_popup_tab == Some(tab_id) {
+        terminal.clear_selection();
+    }
     terminal.select_command_for_prompt(block.prompt);
     let duration_text = block.duration.map(format_duration);
     drop(guard);
+    if previous_popup_tab.is_some_and(|previous| previous != tab_id) {
+        close_gutter_popup(&host.render, &mut host.input);
+    }
     clear_command_editor_selection_for_tab(host, tab_id);
     update_gutter_popup(
         &host.render,
@@ -1552,9 +1567,7 @@ pub(crate) fn mouse_report_position_at(
     x: f64,
     y: f64,
 ) -> MouseReportPosition {
-    let (cell_w, cell_h, gutter_w, _) = layout_snapshot(&host.render);
-    let raw_x = x.max(0.0) as u32;
-    let raw_y = y.max(0.0) as u32;
+    let layout = layout_snapshot(&host.render);
     let Some(target) = active_input_target(&mut host.input) else {
         return MouseReportPosition {
             col: 0,
@@ -1564,18 +1577,25 @@ pub(crate) fn mouse_report_position_at(
         };
     };
     let terminal = target.terminal.lock();
-    let cols = terminal.viewport().cols.max(1);
-    let rows = terminal.viewport().rows.max(1);
+    terminal_mouse_position(&terminal, layout, host.metrics.window_size.1, (x, y))
+}
+
+fn terminal_mouse_position(
+    terminal: &terminal41::Terminal,
+    (cell_w, cell_h, gutter_w, _): (u32, u32, u32, usize),
+    window_height: u32,
+    (x, y): (f64, f64),
+) -> MouseReportPosition {
     mouse_report_position_from_pixels(
-        raw_x,
-        raw_y,
+        x.max(0.0) as u32,
+        y.max(0.0) as u32,
         cell_w,
         cell_h,
         gutter_w,
-        cols,
-        rows,
+        terminal.viewport().cols.max(1),
+        terminal.viewport().rows.max(1),
         0,
-        terminal_cell_pitch(&terminal, cell_h, host.metrics.window_size.1),
+        terminal_cell_pitch(terminal, cell_h, window_height),
     )
 }
 
@@ -2351,8 +2371,12 @@ mod tests {
             let terminal = endpoint.terminal.clone();
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
+            let tab_bar = renderer41::layout::tab_bar_height(16);
+            host.metrics.window_size = (48, tab_bar + 8 * 16);
+            host.render.input_state.lock().cell_height = 16;
+            host.mouse.pos = (0.0, f64::from(tab_bar + 4 * 16 + 8));
 
-            assert!(open_gutter_popup(&mut host, 4));
+            assert!(open_gutter_popup(&mut host));
             {
                 let mut terminal = terminal.lock();
                 terminal.resize(20, 8);
@@ -2372,6 +2396,65 @@ mod tests {
                 Some(expected),
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gutter_click_waits_for_the_displayed_frame_to_match_the_live_rows() {
+        use crate::session::PresentedTerminalScene;
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(20, 3, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07a\x1b]133;C\x07\x1b]133;D;0\x07\r\n");
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07b\x1b]133;C\x07\x1b]133;D;0\x07\r\n");
+        term.process(b"\x1b]133;A\x07$ next");
+        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let displayed = PresentedTerminalScene {
+            snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
+            images: Default::default(),
+            blink_sampled_at: Instant::now(),
+        };
+        endpoint.route.commit_presentation(displayed.clone());
+        let next_snapshot = {
+            let mut terminal = endpoint.terminal.lock();
+            terminal41::TerminalProcessor::new().process_bytes(&mut terminal, b"\r\n");
+            let (_, snapshot) = terminal41::terminal_snapshot_buffer(&mut terminal);
+            snapshot.output_buffer().clone()
+        };
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut layout = host.render.input_state.lock();
+            layout.cell_width = 8;
+            layout.cell_height = 16;
+            layout.gutter_width = 12;
+            layout.tab_count = 1;
+            layout.last_presented_tab = Some(tab);
+        }
+        let tab_bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (172, tab_bar + 3 * 16);
+        handle_cursor_moved(&mut host, 8.0, f64::from(tab_bar + 8), false);
+        let click = |host: &mut WindowHost| {
+            handle_mouse_input(host, true, MouseButton::Left, false);
+            handle_mouse_input(host, false, MouseButton::Left, false);
+        };
+
+        click(&mut host);
+        assert!(host.render.input_state.lock().gutter_popup.is_none());
+
+        host.input.endpoints[&tab]
+            .route
+            .commit_presentation(PresentedTerminalScene {
+                snapshot: next_snapshot,
+                ..displayed
+            });
+        click(&mut host);
+        let state = host.render.input_state.lock();
+        let popup = state.gutter_popup.as_ref().unwrap();
+        assert_eq!(popup.text.command.as_ref().unwrap().text, "b");
     }
 
     #[cfg(unix)]
@@ -2517,6 +2600,52 @@ mod tests {
                 .get(ClipboardKind::Primary)
                 .as_deref(),
             Some("output")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mouse_selection_hits_live_row_when_a_command_homes_the_cursor() {
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(8, 3, 100, 16, 8);
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.process(
+            b"\x1b]133;A\x07$ long\x1b]133;B\x07\r\n\x1b]133;C\x07out1\r\nout2\r\nout3\r\nout4\x1b[H",
+        );
+        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let terminal = endpoint.terminal.clone();
+        assert_eq!(
+            endpoint.snapshot_output.lock().output_buffer().input_caret,
+            Some((0, 0))
+        );
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut layout = host.render.input_state.lock();
+            layout.tab_count = 1;
+            layout.cell_width = 8;
+            layout.cell_height = 16;
+        }
+        let tab_bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (64, tab_bar + 3 * 16);
+        let text_y = f64::from(tab_bar + 8);
+
+        handle_cursor_moved(&mut host, 4.0, text_y, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_cursor_moved(&mut host, 28.0, text_y, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+
+        assert_eq!(
+            terminal
+                .lock()
+                .clipboard
+                .get(ClipboardKind::Primary)
+                .as_deref(),
+            Some("out2")
         );
     }
 
