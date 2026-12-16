@@ -446,11 +446,19 @@ fn handle_key_press_with_preedit(
     if fresh_non_modifier && (submit || command_tab.is_none() || binding.is_some()) {
         note_input_after_paste(host);
     }
+    // Find takes priority for query editing and navigation. Check the same
+    // shortcut for press and repeat so a local press cannot become a shortcut.
+    let shortcut = binding.filter(|&action| {
+        !matches!(owner, Some(LocalKeyOwner::Modal(_)))
+            && (!matches!(owner, Some(LocalKeyOwner::Find(_)))
+                || action == Action::Paste
+                || search_query_key(local_key, modifiers).is_none())
+    });
     if repeat {
         if !handle_key_repeat(
             host,
             owner,
-            binding,
+            shortcut,
             physical,
             &key,
             local_key,
@@ -463,14 +471,7 @@ fn handle_key_press_with_preedit(
     } else {
         host.keyboard.local_keys.remove(&physical);
     }
-    // Find owns query editing and navigation keys. Other configured
-    // shortcuts belong to the app, and unbound keys never reach the PTY.
-    let active_tab_id = if binding.is_some()
-        && !matches!(owner, Some(LocalKeyOwner::Modal(_)))
-        && (!matches!(owner, Some(LocalKeyOwner::Find(_)))
-            || binding == Some(Action::Paste)
-            || search_query_key(local_key, modifiers).is_none())
-    {
+    let active_tab_id = if shortcut.is_some() {
         host.input.active_tab
     } else {
         route_input(
@@ -489,15 +490,12 @@ fn handle_key_press_with_preedit(
     let Some(active_tab_id) = active_tab_id else {
         return;
     };
-    if let Some(action) = binding {
+    if let Some(action) = shortcut {
         // A dispatched shortcut never gives the current field ownership of
         // its repeats, even if changing modifiers removes the binding.
         if let Some(shortcut_owner) = shortcut_repeat_owner(action, active_tab_id) {
             host.keyboard.local_keys.insert(physical, shortcut_owner);
         } else {
-            if repeat {
-                return;
-            }
             host.keyboard.local_keys.remove(&physical);
         }
         dispatch_action(
@@ -554,7 +552,7 @@ fn shortcut_repeat_owner(
 fn handle_key_repeat(
     host: &mut WindowHost,
     owner: Option<LocalKeyOwner>,
-    binding: Option<Action>,
+    shortcut: Option<Action>,
     physical: PhysicalKey,
     key: &Key,
     local_key: &Key,
@@ -567,13 +565,14 @@ fn handle_key_repeat(
         return false;
     }
     let Some(owner) = owner else { return false };
-    let press_owner = host.keyboard.local_keys.get(&physical).copied();
-    let owns_shortcut = !matches!(owner, LocalKeyOwner::Modal(_))
-        && binding
-            .zip(host.input.active_tab)
-            .and_then(|(action, tab)| shortcut_repeat_owner(action, tab))
-            .is_some_and(|shortcut| press_owner == Some(shortcut));
-    if press_owner != Some(owner) && !owns_shortcut {
+    let repeat_owner = if let Some(action) = shortcut {
+        host.input
+            .active_tab
+            .and_then(|tab| shortcut_repeat_owner(action, tab))
+    } else {
+        Some(owner)
+    };
+    if repeat_owner.is_none() || host.keyboard.local_keys.get(&physical).copied() != repeat_owner {
         return false;
     }
     match owner {
@@ -1263,6 +1262,54 @@ mod tests {
         release(&mut host, KeyCode::KeyY);
         allow(&mut host, false);
         assert!(host.modals.permission_modal.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pressing_control_while_holding_page_down_in_find_does_not_switch_tabs() {
+        use super::super::test_support::headless_host;
+        use super::super::test_support::test_pty;
+
+        let (mut host, _) = headless_host();
+        let (sender, actions) = mpsc::channel();
+        host.render.event_tx = sender;
+        let first = TabId(1);
+        let second = TabId(2);
+        let mut term = TestTerm::new_80x24();
+        term.update_search(SearchAction::Open);
+        let (first_endpoint, _first_pty, _first_reader) = test_pty(first, term.inner, "exec cat");
+        let (second_endpoint, _second_pty, _second_reader) =
+            test_pty(second, TestTerm::new_80x24().inner, "exec cat");
+        host.input.endpoints.insert(first, first_endpoint);
+        host.input.endpoints.insert(second, second_endpoint);
+        host.input.active_tab = Some(first);
+        {
+            let mut state = host.render.input_state.lock();
+            state.tab_order = vec![first, second];
+            state.keybindings = config41::keybindings::Keybindings::defaults();
+        }
+        let press = |host: &mut WindowHost, repeat| {
+            press_test_key(
+                host,
+                Key::Named(NamedKey::PageDown),
+                KeyCode::PageDown,
+                repeat,
+            );
+        };
+
+        press(&mut host, false);
+        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+        press(&mut host, true);
+        assert_eq!(host.input.active_tab, Some(first));
+        assert!(actions.try_recv().is_err());
+
+        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::PageDown));
+        press(&mut host, false);
+        assert_eq!(host.input.active_tab, Some(second));
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(RenderEvent::SetActiveTab(id, _)) if id == second
+        ));
     }
 
     #[cfg(unix)]

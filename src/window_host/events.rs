@@ -477,11 +477,10 @@ impl WindowHost {
                 let input = self.finish_tab_focus(focus_request, Some(tab_id));
                 sync_tab_visibility(&self.input, tab_id);
                 if let Err(error) = start_terminal() {
-                    if input.is_some() && self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-                        self.keyboard.ime_owner = Some(ImeOwner::Canceled);
-                    }
-                    send(&mut self.render, RenderEvent::CloseTab(tab_id));
-                    show_tab_open_error(self, "Could not start terminal", error, input);
+                    self.handle_tab_launch_failure("Could not start terminal", error, input);
+                    // The renderer must see replacement requests before the
+                    // failed tab is removed, which can leave the window empty.
+                    send(&mut self.render, RenderEvent::DiscardFailedTab(tab_id));
                     return Ok(());
                 }
                 self.replay_pending_tab_input(tab_id, input);
@@ -565,10 +564,11 @@ impl WindowHost {
                 error,
             } => {
                 let input = self.finish_tab_focus(focus_request, tab_id);
-                if input.is_some() && self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-                    self.keyboard.ime_owner = Some(ImeOwner::Canceled);
-                }
-                self.handle_tab_launch_failure(error, input);
+                self.handle_tab_launch_failure("Could not open tab", error, input);
+                send(
+                    &mut self.render,
+                    RenderEvent::TabLaunchFailureHandled(focus_request),
+                );
             }
             WindowMessage::ShowToast(message) => {
                 show_toast(self, message);
@@ -658,11 +658,15 @@ impl WindowHost {
 
     fn handle_tab_launch_failure(
         &mut self,
+        message: &str,
         error: std::io::Error,
         mut input: Option<super::NewTabInput>,
     ) {
-        let mut message = format!("Could not open tab: {error}");
+        let mut message = format!("{message}: {error}");
         if let Some(input) = &mut input {
+            if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
+                self.keyboard.ime_owner = Some(ImeOwner::Canceled);
+            }
             let before = input.events.len();
             input.events.retain(NewTabEvent::opens_tab);
             if input.overflowed || input.events.len() < before {
@@ -1674,6 +1678,59 @@ mod ime_tests {
     }
 
     #[test]
+    fn a_failed_terminal_worker_retries_queued_opens_but_not_terminal_input() {
+        let (mut host, _) = headless_host();
+        let (sender, actions) = std::sync::mpsc::channel();
+        host.render.event_tx = sender;
+        let failed = TabId(1);
+        let (endpoint, _pty, mut reader) = ready_echo_pty(failed, TestTerm::new_80x24().inner);
+
+        open_input_tab(&mut host);
+        let RenderEvent::SpawnNewTab(_, focus_request) = actions.try_recv().unwrap() else {
+            panic!("expected the initial launch");
+        };
+        host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
+        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
+        queue_input_tab(
+            &mut host,
+            crate::session::SessionLaunch {
+                umask: Some(0o077),
+                ..Default::default()
+            },
+        );
+
+        host.handle_message(WindowMessage::OpenInputTab {
+            focus_request,
+            tab_id: failed,
+            endpoint: Box::new(endpoint),
+            start_terminal: Box::new(|| Err(std::io::Error::other("worker unavailable"))),
+        })
+        .unwrap();
+
+        let RenderEvent::SpawnNewTab(launch, next) = actions.try_recv().unwrap() else {
+            panic!("expected the queued tab launch");
+        };
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(RenderEvent::DiscardFailedTab(id)) if id == failed
+        ));
+        assert_eq!(launch.umask, Some(0o077));
+        assert_ne!(focus_request, next);
+        assert_eq!(host.input.pending_tab_focus, Some(next));
+        assert!(host.input.new_tab_input.as_ref().unwrap().events.is_empty());
+        assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::Canceled));
+        assert_eq!(
+            host.render.input_state.lock().toast.as_ref().unwrap().text,
+            "Could not start terminal: worker unavailable. Queued actions canceled."
+        );
+        let writer = &mut host.input.endpoints.get_mut(&failed).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            b"|"
+        );
+    }
+
+    #[test]
     fn focus_loss_cancels_composition_while_a_tab_is_opening() {
         let (mut host, _) = headless_host();
         let tab_id = TabId(1);
@@ -2005,6 +2062,10 @@ fn a_timed_out_tab_launch_retries_queued_opens_but_not_terminal_input() {
     };
     assert_eq!(first.umask, None);
     assert_ne!(stalled, next);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(RenderEvent::TabLaunchFailureHandled(id)) if id == stalled
+    ));
     let buffered = &host.input.new_tab_input.as_ref().unwrap().events;
     assert!(
         matches!(buffered.as_slice(), [NewTabEvent::Open(launch)] if launch.umask == Some(0o077))
@@ -2021,11 +2082,19 @@ fn a_timed_out_tab_launch_retries_queued_opens_but_not_terminal_input() {
     );
     fail(&mut host, stalled);
     assert_eq!(host.input.pending_tab_focus, Some(next));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(RenderEvent::TabLaunchFailureHandled(id)) if id == stalled
+    ));
     fail(&mut host, next);
     let RenderEvent::SpawnNewTab(second, last) = events.try_recv().unwrap() else {
         panic!("expected the second follow-up launch");
     };
     assert_eq!(second.umask, Some(0o077));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(RenderEvent::TabLaunchFailureHandled(id)) if id == next
+    ));
     fail(&mut host, last);
     assert!(host.input.pending_tab_focus.is_none());
     assert!(host.input.new_tab_input.is_none());
@@ -2195,22 +2264,6 @@ pub(crate) fn request_close_other_tabs(
         &mut host.render,
         RenderEvent::CloseOtherTabs { keep, closing },
     );
-}
-
-fn show_tab_open_error(
-    host: &mut WindowHost,
-    message: &str,
-    error: std::io::Error,
-    input: Option<super::NewTabInput>,
-) {
-    let mut message = format!("{message}: {error}");
-    if input
-        .as_ref()
-        .is_some_and(super::NewTabInput::has_queued_events)
-    {
-        message.push_str(". Queued actions canceled.");
-    }
-    show_toast(host, message);
 }
 
 pub(crate) fn open_input_tab(host: &mut WindowHost) {

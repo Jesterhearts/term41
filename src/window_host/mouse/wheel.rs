@@ -35,6 +35,9 @@ use crate::window_host::move_host_command_palette_selection;
 use crate::window_host::scroll_host_history_deletion;
 use crate::window_host::write_host_bytes;
 
+// Limit PTY output per axis without reducing how far local scrolling can move.
+const MAX_WHEEL_REPORTS_PER_AXIS: u32 = 64;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WheelDestination {
     CommandPalette,
@@ -243,7 +246,7 @@ fn scroll_terminal(
                     ),
                 ] {
                     let button = if lines < 0 { negative } else { positive };
-                    for _ in 0..lines.unsigned_abs() {
+                    for _ in 0..lines.unsigned_abs().min(MAX_WHEEL_REPORTS_PER_AXIS) {
                         effects.extend(apply_host_input(
                             &mut terminal,
                             HostInput::Mouse(HostMouse {
@@ -292,6 +295,7 @@ fn alternate_scroll_bytes(
     let vt52_mode = terminal.modes.vt52_mode;
     let modifiers = ModifiersState::empty();
     let lock_keys = terminal41::KittyKeys::empty();
+    let count = lines.unsigned_abs().min(MAX_WHEEL_REPORTS_PER_AXIS) as usize;
     if !vt52_mode
         && let Some((mut bytes, release)) = kitty_encode_press(
             KittyInput {
@@ -311,7 +315,7 @@ fn alternate_scroll_bytes(
         if let Some(release) = release {
             bytes.extend(release.release(modifiers, lock_keys, c1_mode));
         }
-        return bytes.repeat(lines.unsigned_abs() as usize);
+        return bytes.repeat(count);
     }
     legacy_encode_named(
         named,
@@ -320,9 +324,7 @@ fn alternate_scroll_bytes(
         c1_mode,
         vt52_mode,
     )
-    .map_or_else(Vec::new, |bytes| {
-        bytes.repeat(lines.unsigned_abs() as usize)
-    })
+    .map_or_else(Vec::new, |bytes| bytes.repeat(count))
 }
 
 #[cfg(test)]
@@ -525,6 +527,43 @@ mod destination_tests {
                 expected,
                 "displayed {shown_modes:?}, hidden {pending_modes:?}"
             );
+        }
+    }
+
+    #[test]
+    fn huge_wheel_events_emit_bounded_mouse_reports_or_alternate_arrows() {
+        use std::time::Duration;
+
+        use crate::window_host::test_support::capture_pty_input;
+        use crate::window_host::test_support::ready_echo_pty;
+
+        let count = MAX_WHEEL_REPORTS_PER_AXIS as usize;
+        let mut tracking_reports = b"\x1b[<64;2;1M".repeat(count);
+        tracking_reports.extend(b"\x1b[<67;2;1M".repeat(count));
+        let alternate_arrows = b"\x1b[A".repeat(count);
+        for (modes, expected) in [
+            (b"\x1b[?1000;1006h".as_slice(), tracking_reports),
+            (b"\x1b[?1049;1007h", alternate_arrows),
+        ] {
+            let mut host = wheel_host();
+            let tab = TabId(1);
+            let mut term = scrollback();
+            term.process(modes);
+            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            let tab_bar = renderer41::layout::tab_bar_height(16);
+            host.metrics.window_size = (80, tab_bar + 48);
+            host.mouse.pos.1 = f64::from(tab_bar + 8);
+
+            handle_mouse_wheel(&mut host, -1_000_000.0, 1_000_000.0, false);
+            handle_mouse_wheel(&mut host, 0.0, 0.5, false);
+
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            let actual = capture_pty_input(writer, &mut reader, Duration::from_secs(5));
+            assert_eq!(actual.last(), Some(&b'|'));
+            assert_eq!(actual.len(), expected.len() + 1);
+            assert_eq!(&actual[..expected.len()], expected.as_slice());
         }
     }
 

@@ -23,11 +23,12 @@ use crate::window_host::WindowMessage;
 pub(super) struct TabLaunches {
     queued: VecDeque<(session::SessionLaunch, u64)>,
     pending: Option<PendingTabLaunch>,
+    last_unhandled_failure: Option<u64>,
 }
 
 impl TabLaunches {
     pub(super) fn has_pending(&self) -> bool {
-        self.pending.is_some() || !self.queued.is_empty()
+        self.pending.is_some() || !self.queued.is_empty() || self.last_unhandled_failure.is_some()
     }
 }
 
@@ -173,15 +174,31 @@ impl RenderHost {
     }
 
     fn report_tab_launch_failure(
-        &self,
+        &mut self,
         focus_request: u64,
         error: std::io::Error,
     ) {
+        let tab_id = self.active_tab().map(|tab| tab.id);
+        // The window thread replays queued opens before acknowledging each
+        // failure. Acknowledging the latest report also covers earlier ones.
+        self.tab_launches.last_unhandled_failure = Some(focus_request);
         self.proxy.send_event(WindowMessage::NewInputTabFailed {
             focus_request,
-            tab_id: self.active_tab().map(|tab| tab.id),
+            tab_id,
             error,
         });
+    }
+
+    pub(super) fn finish_tab_launch_failure(
+        &mut self,
+        focus_request: u64,
+    ) {
+        if self.tab_launches.last_unhandled_failure == Some(focus_request) {
+            self.tab_launches.last_unhandled_failure = None;
+            if self.startup_complete {
+                self.exit_if_no_tabs_or_launches();
+            }
+        }
     }
 
     fn start_tab_launch(
@@ -462,9 +479,9 @@ mod tests {
                     .unwrap();
                 renderer.drain_render_events();
                 renderer.drain_child_exit_notifications();
-                assert!(route.reported_exit.load(Ordering::Acquire));
                 assert!(!renderer.should_exit);
                 if succeeded && !late {
+                    assert!(route.reported_exit.load(Ordering::Acquire));
                     assert_eq!(renderer.tabs.len(), 1);
                     assert_eq!(renderer.active_tab_id, replacement);
                     assert!(messages.try_iter().all(|message| !matches!(
@@ -473,11 +490,21 @@ mod tests {
                     )));
                     continue;
                 }
+                assert!(!route.reported_exit.load(Ordering::Acquire));
+                let AppEvent::Window(_, failure @ WindowMessage::NewInputTabFailed { .. }) =
+                    messages.try_recv().unwrap()
+                else {
+                    panic!("expected a tab launch failure");
+                };
                 assert!(matches!(
-                    messages.try_recv(),
-                    Ok(AppEvent::Window(_, WindowMessage::NewInputTabFailed { error, .. }))
+                    &failure,
+                    WindowMessage::NewInputTabFailed { error, .. }
                         if (error.kind() == std::io::ErrorKind::TimedOut) == late
                 ));
+                window.handle_message(failure).unwrap();
+                renderer.drain_render_events();
+                renderer.drain_child_exit_notifications();
+                assert!(route.reported_exit.load(Ordering::Acquire));
             } else {
                 window
                     .render
@@ -508,6 +535,7 @@ mod tests {
     fn detaching_the_last_tab_waits_for_the_replacement_launch() {
         use crate::app::AppEvent;
         use crate::renderer::test_support::connect_renderer;
+        use crate::renderer::test_support::deliver_window_messages;
         use crate::renderer::test_support::test_tab_pty;
         use crate::window_host::TabTransfer;
         use crate::window_host::headless_host;
@@ -544,16 +572,114 @@ mod tests {
                 Err(std::io::Error::other("test launch failure"))
             };
             finish.send((Instant::now(), result)).unwrap();
-            assert_eq!(renderer.session_tick(), succeeds);
+            assert!(renderer.session_tick());
             if succeeds {
                 assert_eq!(renderer.active_tab_id, replacement);
+                assert!(messages.try_iter().any(|message| matches!(
+                    message,
+                    AppEvent::Window(_, WindowMessage::OpenInputTab { tab_id, .. })
+                        if tab_id == replacement
+                )));
+            } else {
+                deliver_window_messages(&mut window, &messages);
+                assert!(!renderer.session_tick());
             }
-            assert!(messages.try_iter().any(|message| match message {
-                AppEvent::Window(_, WindowMessage::OpenInputTab { tab_id, .. }) =>
-                    succeeds && tab_id == replacement,
-                AppEvent::Window(_, WindowMessage::NewInputTabFailed { .. }) => !succeeds,
-                _ => false,
-            }));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_last_worker_keeps_the_window_open_until_queued_replacements_finish() {
+        use crate::renderer::test_support::connect_renderer;
+        use crate::renderer::test_support::deliver_window_messages;
+        use crate::renderer::test_support::test_tab_pty;
+        use crate::window_host::headless_host;
+        use crate::window_host::input::run_local_action;
+
+        let queue_launch = |renderer: &mut RenderHost| {
+            let event @ RenderEvent::SpawnNewTab(..) = renderer.event_rx.try_recv().unwrap() else {
+                panic!("expected a replacement launch");
+            };
+            renderer.handle_render_event(&event);
+            let (_, focus_request) = renderer.tab_launches.queued.pop_front().unwrap();
+            let (finish, result) = mpsc::channel();
+            renderer.tab_launches.pending = Some(PendingTabLaunch {
+                focus_request,
+                deadline: Instant::now() + TAB_LAUNCH_TIMEOUT,
+                canceled: Default::default(),
+                result,
+            });
+            finish
+        };
+        for succeeds in [true, false] {
+            let (mut window, messages) = headless_host();
+            let [failed, replacement] = [TabId(1), TabId(2)];
+            let mut renderer = connect_renderer(&mut window, failed);
+            renderer.accept_startup_tabs(Vec::new());
+            assert!(run_local_action(&mut window, Action::NewTab, failed));
+            let finish = queue_launch(&mut renderer);
+            assert!(run_local_action(&mut window, Action::NewTab, failed));
+            if succeeds {
+                assert!(run_local_action(&mut window, Action::NewTab, failed));
+            }
+            let (tab, endpoint, _reader) = test_tab_pty(failed, "exec cat");
+            finish
+                .send((
+                    Instant::now(),
+                    Ok(session::Session {
+                        tab,
+                        endpoint,
+                        start_terminal: Box::new(|| {
+                            Err(std::io::Error::other("worker unavailable"))
+                        }),
+                    }),
+                ))
+                .unwrap();
+            assert!(renderer.session_tick());
+            deliver_window_messages(&mut window, &messages);
+
+            let finish = queue_launch(&mut renderer);
+            let fail_replacement = || {
+                finish
+                    .send((Instant::now(), Err(std::io::Error::other("setup failed"))))
+                    .unwrap();
+            };
+            if succeeds {
+                // The renderer can finish a quick replacement before it
+                // receives the separate event that removes the failed tab.
+                fail_replacement();
+                renderer.advance_tab_launches();
+            }
+            assert!(renderer.session_tick());
+            deliver_window_messages(&mut window, &messages);
+            assert!(renderer.tabs.is_empty());
+            assert!(!window.input.endpoints.contains_key(&failed));
+
+            if succeeds {
+                let finish = queue_launch(&mut renderer);
+                let (tab, endpoint, _reader) = test_tab_pty(replacement, "exec cat");
+                finish
+                    .send((
+                        Instant::now(),
+                        Ok(session::Session {
+                            tab,
+                            endpoint,
+                            start_terminal: Box::new(|| Ok(())),
+                        }),
+                    ))
+                    .unwrap();
+                assert!(renderer.session_tick());
+                deliver_window_messages(&mut window, &messages);
+                assert_eq!(renderer.active_tab_id, replacement);
+                assert_eq!(window.input.active_tab, Some(replacement));
+            } else {
+                fail_replacement();
+                assert!(renderer.session_tick());
+                deliver_window_messages(&mut window, &messages);
+                assert!(!renderer.session_tick());
+                assert!(window.input.active_tab.is_none());
+            }
+            assert!(window.input.new_tab_input.is_none());
         }
     }
 

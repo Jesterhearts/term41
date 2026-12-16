@@ -124,6 +124,8 @@ pub(crate) enum RenderEvent {
         to_idx: usize,
     },
     CloseTab(TabId),
+    DiscardFailedTab(TabId),
+    TabLaunchFailureHandled(u64),
     CloseOtherTabs {
         keep: TabId,
         closing: Vec<TabId>,
@@ -1069,7 +1071,10 @@ impl RenderHost {
                             && (tab.route.retain_on_exit || !launch_pending)))
                     && tab.route.exited.load(Ordering::Acquire)
                     && (tab.route.output_drained.load(Ordering::Acquire)
-                        || tab.terminal_thread.has_failed())
+                        // A worker that never started is removed by the window
+                        // after it has replayed any queued tab opens.
+                        || (tab.terminal_thread.thread_handle.get().is_some()
+                            && tab.terminal_thread.has_failed()))
                     && !tab.route.reported_exit.swap(true, Ordering::AcqRel)
             })
         {
@@ -1329,6 +1334,14 @@ impl RenderHost {
                 self.restore_configured_background(*generation);
             }
             RenderEvent::CloseTab(tab_id) => self.request_close_tab(*tab_id),
+            RenderEvent::DiscardFailedTab(tab_id) => {
+                if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
+                    self.close_tab(idx);
+                }
+            }
+            RenderEvent::TabLaunchFailureHandled(focus_request) => {
+                self.finish_tab_launch_failure(*focus_request);
+            }
             RenderEvent::ScaleFactorChanged { scale_factor } => {
                 self.handle_scale_factor_changed(*scale_factor);
             }
@@ -1677,7 +1690,7 @@ impl RenderHost {
         if self.tabs.is_empty() {
             self.sync_input_state();
             self.sync_active_input_tab();
-            self.should_exit = self.pending_departures == 0;
+            self.exit_if_no_tabs_or_launches();
             return;
         }
         if !self.tabs.iter().any(|tab| tab.id == self.active_tab_id) {
