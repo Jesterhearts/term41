@@ -27,7 +27,7 @@ use pty_pipe41::PtyLaunchOptions;
 use terminal41::Terminal;
 use terminal41::TerminalEffects;
 use terminal41::TerminalThread;
-use terminal41::io::clipboard::ClipboardRequest;
+use terminal41::io::clipboard::ClipboardApproval;
 use terminal41::settings;
 
 use crate::app::AppEvent;
@@ -251,25 +251,28 @@ fn a_different_synchronized_capture_is_presented_even_if_rows_are_unchanged() {
 
 #[derive(Default)]
 pub(crate) struct PendingPermissions {
-    pub(crate) clipboard: Vec<(ClipboardRequest, Option<u32>)>,
+    pub(crate) clipboard: Vec<(ClipboardApproval, Option<u32>)>,
     pub(crate) files: TerminalEffects,
 }
 
 impl PendingPermissions {
+    /// Returns whether the session dropped a clipboard approval because its
+    /// queue was full.
     fn extend(
         &mut self,
         mut requests: TerminalEffects,
         group: Option<u32>,
-    ) {
+    ) -> bool {
+        let mut dropped_clipboard_request = false;
         for request in std::mem::take(&mut requests.clipboard_requests) {
-            let request = (request, group);
-            if self.clipboard.len() < terminal41::MAX_PERMISSION_REQUESTS
-                && self.clipboard.last() != Some(&request)
-            {
-                self.clipboard.push(request);
+            if self.clipboard.len() < terminal41::MAX_PERMISSION_REQUESTS {
+                self.clipboard.push((request, group));
+            } else {
+                dropped_clipboard_request = true;
             }
         }
         self.files.extend(requests);
+        dropped_clipboard_request
     }
 }
 
@@ -521,7 +524,7 @@ pub(crate) fn spawn_session(
                     let process_group = (!requests.clipboard_requests.is_empty())
                         .then(|| worker_foreground.process_group())
                         .flatten();
-                    pending.extend(requests, process_group);
+                    effects.bell |= pending.extend(requests, process_group);
                     effects.host_bytes.append(&mut pending.files.host_bytes);
                     drop(pending);
                     if notify {
@@ -632,29 +635,29 @@ mod tests {
     }
 
     #[test]
-    fn identical_reads_coalesce_only_within_each_foreground_group() {
-        let request = ClipboardRequest::Read {
-            kind: clip41::ClipboardKind::Clipboard,
-            response_selector: b"c".to_vec(),
-            c1_mode: terminal41::C1Mode::SevenBit,
-        };
+    fn identical_clipboard_reads_stay_separate_in_the_bounded_session_queue() {
+        use config41::PermissionPolicy;
+        use terminal41::test_support::TestTerm;
+
         let mut pending = PendingPermissions::default();
-        for group in [3, 3, 9, 9, 3] {
-            pending.extend(
-                TerminalEffects {
-                    clipboard_requests: vec![request.clone()],
-                    ..Default::default()
-                },
-                Some(group),
+        for (index, group) in [3, 3, 9, 9, 3].into_iter().enumerate() {
+            let mut term = TestTerm::new_80x24();
+            let mut config = config41::Config::default();
+            config.feature_permissions.clipboard.read = PermissionPolicy::Ask;
+            term.apply_settings((&config).into());
+            term.process(b"\x1b]52;c;?\x07");
+            assert_eq!(
+                pending.extend(term.effects, Some(group)),
+                index >= terminal41::MAX_PERMISSION_REQUESTS
             );
         }
         assert_eq!(
-            pending.clipboard,
-            [
-                (request.clone(), Some(3)),
-                (request.clone(), Some(9)),
-                (request, Some(3)),
-            ]
+            pending
+                .clipboard
+                .iter()
+                .map(|(_, group)| *group)
+                .collect::<Vec<_>>(),
+            [Some(3), Some(3), Some(9), Some(9)]
         );
     }
 }

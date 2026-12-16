@@ -22,12 +22,12 @@ use pty_pipe41::PtyWriter;
 use renderer_sw41::StartupPresenter;
 pub(crate) use renderer41::TabId;
 use smol_str::SmolStr;
-use terminal41::ClipboardRequest;
 use terminal41::KittyFileRequest;
 use terminal41::TermSnapshotOutput;
 use terminal41::Terminal;
 use terminal41::TerminalEffects;
 use terminal41::TerminalThread;
+use terminal41::io::clipboard::ClipboardApproval;
 use winit::event::MouseButton;
 use winit::keyboard::Key;
 use winit::keyboard::KeyLocation;
@@ -340,7 +340,7 @@ pub(crate) enum PermissionDecision {
 }
 
 pub(crate) enum PermissionRequest {
-    Clipboard(ClipboardRequest, Option<u32>),
+    Clipboard(ClipboardApproval, Option<u32>),
     KittyFile(Box<KittyFileRequest>),
     ItermDownload(terminal41::ItermDownload),
     SaveDownloadCopy {
@@ -361,9 +361,6 @@ impl PermissionRequest {
         other: &Self,
     ) -> bool {
         match (self, other) {
-            (Self::Clipboard(a, group_a), Self::Clipboard(b, group_b)) => {
-                a == b && group_a == group_b
-            }
             (Self::KittyFile(a), Self::KittyFile(b)) => a.coalesces_with(b),
             (Self::OpenLink(a), Self::OpenLink(b)) => a == b,
             _ => false,

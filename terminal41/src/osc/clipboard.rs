@@ -8,6 +8,7 @@ use config41::PermissionPolicy;
 use crate::C1Mode;
 use crate::io::clipboard::ClipboardReads;
 use crate::io::clipboard::ClipboardRequest;
+use crate::io::clipboard::queue_clipboard_approval;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ClipboardAction {
@@ -83,29 +84,27 @@ pub(super) fn apply(
             response_selector,
         } => match clipboard_permissions.read {
             PermissionPolicy::Allow => {
-                crate::io::clipboard::begin_clipboard_read(
+                if !crate::io::clipboard::begin_clipboard_read(
                     clipboard,
                     kind,
                     response_selector,
                     c1_mode,
-                    crate::io::clipboard::ClipboardReadOrigin::Automatic,
                     pending_read,
                     effects,
-                );
+                ) {
+                    effects.bell = true;
+                }
             }
             PermissionPolicy::Ask => {
-                if effects.clipboard_requests.len() >= crate::effects::MAX_PERMISSION_REQUESTS {
-                    debug!("Clipboard read approval queue is full");
-                } else {
-                    crate::effects::push_permission(
-                        &mut effects.clipboard_requests,
-                        ClipboardRequest::Read {
-                            kind,
-                            response_selector,
-                            c1_mode,
-                        },
-                    );
-                }
+                queue_clipboard_approval(
+                    pending_read,
+                    effects,
+                    ClipboardRequest::Read {
+                        kind,
+                        response_selector,
+                        c1_mode,
+                    },
+                );
             }
             PermissionPolicy::Deny => {}
         },
@@ -116,14 +115,14 @@ pub(super) fn apply(
                     pending_read,
                     kinds,
                     text,
-                    None,
                 ) {
                     effects.bell = true;
                 }
             }
             PermissionPolicy::Ask => {
-                crate::effects::push_permission(
-                    &mut effects.clipboard_requests,
+                queue_clipboard_approval(
+                    pending_read,
+                    effects,
                     ClipboardRequest::Write { kinds, text },
                 );
             }

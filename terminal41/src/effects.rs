@@ -1,5 +1,6 @@
 use crate::graphics::KittyFileRequest;
-use crate::io::clipboard::ClipboardRequest;
+use crate::io::clipboard::ClipboardApproval;
+use crate::io::clipboard::ClipboardReply;
 
 /// Maximum queued requests of each permission kind in a terminal batch.
 pub const MAX_PERMISSION_REQUESTS: usize = 4;
@@ -10,22 +11,13 @@ pub struct ItermDownload {
     pub bytes: Vec<u8>,
 }
 
-pub(crate) fn push_permission<T: PartialEq>(
-    pending: &mut Vec<T>,
-    request: T,
-) {
-    if pending.len() < MAX_PERMISSION_REQUESTS && pending.last() != Some(&request) {
-        pending.push(request);
-    }
-}
-
 /// Host-facing side effects produced while applying terminal input.
 #[derive(Debug, Default)]
 pub struct TerminalEffects {
     /// Bytes that must be written back to the PTY, such as query replies.
     pub host_bytes: Vec<u8>,
-    /// Sensitive replies that must stay bound to the approved foreground job.
-    pub clipboard_replies: Vec<crate::io::clipboard::ClipboardReply>,
+    /// Ordered clipboard replies, with foreground checks for approved reads.
+    pub clipboard_replies: Vec<ClipboardReply>,
     /// True when terminal state changed in a way that can affect host-side
     /// input routing or cached editor UI.
     pub input_context_changed: bool,
@@ -34,12 +26,12 @@ pub struct TerminalEffects {
     pub resize_request: Option<(u32, u32)>,
     /// The emulator changed its text area without a host window resize.
     pub text_area_changed: bool,
-    /// True if at least one BEL was seen while producing this batch.
+    /// Ring the bell for a BEL or a failed terminal operation.
     pub bell: bool,
     /// Last exit status reported by a term41 shell hook in this batch.
     pub command_finished: Option<i32>,
     /// Host-driven OSC 52 clipboard requests that need app-level approval.
-    pub clipboard_requests: Vec<ClipboardRequest>,
+    pub clipboard_requests: Vec<ClipboardApproval>,
     /// Host-driven kitty graphics file reads that need app-level approval.
     pub kitty_file_requests: Vec<KittyFileRequest>,
     /// Host-driven downloads that need app-level approval.
@@ -49,6 +41,17 @@ pub struct TerminalEffects {
 }
 
 impl TerminalEffects {
+    pub(crate) fn offer_clipboard_approval(
+        &mut self,
+        approval: ClipboardApproval,
+    ) {
+        if self.clipboard_requests.len() < MAX_PERMISSION_REQUESTS {
+            self.clipboard_requests.push(approval);
+        } else {
+            self.bell = true;
+        }
+    }
+
     pub(crate) fn offer_download(
         &mut self,
         download: ItermDownload,
@@ -76,13 +79,19 @@ impl TerminalEffects {
             && self.dropped_iterm_downloads == 0
     }
 
-    /// Merge another batch into this one, preserving the latest resize
-    /// request and OR-ing bell state.
+    /// Merge another batch while preserving reply order and the latest resize
+    /// request. Ring the bell if either batch requests it or the merge drops
+    /// a clipboard approval.
     pub fn extend(
         &mut self,
         other: Self,
     ) {
-        self.host_bytes.extend(other.host_bytes);
+        if self.clipboard_replies.is_empty() {
+            self.host_bytes.extend(other.host_bytes);
+        } else if !other.host_bytes.is_empty() {
+            self.clipboard_replies
+                .push(ClipboardReply::unguarded(other.host_bytes));
+        }
         self.clipboard_replies.extend(other.clipboard_replies);
         self.input_context_changed |= other.input_context_changed;
         self.text_area_changed |= other.text_area_changed;
@@ -92,7 +101,7 @@ impl TerminalEffects {
         self.bell |= other.bell;
         self.command_finished = other.command_finished.or(self.command_finished);
         for request in other.clipboard_requests {
-            push_permission(&mut self.clipboard_requests, request);
+            self.offer_clipboard_approval(request);
         }
         for request in other.kitty_file_requests {
             if self
@@ -122,6 +131,7 @@ impl TerminalEffects {
 fn clipboard_writes_coalesce_only_without_an_intervening_operation() {
     use config41::PermissionPolicy;
 
+    use crate::io::clipboard::ClipboardRequest;
     use crate::test_support::TestTerm;
 
     let mut term = TestTerm::new_80x24();
@@ -132,7 +142,7 @@ fn clipboard_writes_coalesce_only_without_an_intervening_operation() {
         .effects
         .clipboard_requests
         .iter()
-        .map(|request| match request {
+        .map(|approval| match approval.request() {
             ClipboardRequest::Write { text, .. } => text.as_str(),
             _ => panic!("expected a clipboard write"),
         })

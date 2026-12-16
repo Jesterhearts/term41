@@ -746,12 +746,15 @@ mod tests {
             term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("")
         );
+        let [approval] = term.effects.clipboard_requests.as_slice() else {
+            panic!("expected one clipboard write approval");
+        };
         assert_eq!(
-            term.effects.clipboard_requests,
-            vec![ClipboardRequest::Write {
+            approval.request(),
+            &ClipboardRequest::Write {
                 kinds: vec![ClipboardKind::Clipboard],
                 text: "hello".to_string(),
-            }]
+            }
         );
     }
 
@@ -769,13 +772,16 @@ mod tests {
         dispatch_osc(&mut term, b"52;;?");
 
         assert!(term.effects.host_bytes.is_empty());
+        let [approval] = term.effects.clipboard_requests.as_slice() else {
+            panic!("expected one clipboard read approval");
+        };
         assert_eq!(
-            term.effects.clipboard_requests,
-            vec![ClipboardRequest::Read {
+            approval.request(),
+            &ClipboardRequest::Read {
                 kind: ClipboardKind::Clipboard,
                 response_selector: b"c".to_vec(),
                 c1_mode: C1Mode::SevenBit,
-            }]
+            }
         );
     }
 
@@ -802,7 +808,7 @@ mod tests {
         let writes: Vec<_> = effects
             .clipboard_requests
             .iter()
-            .filter_map(|request| match request {
+            .filter_map(|approval| match approval.request() {
                 ClipboardRequest::Write { text, .. } => Some(text.as_str()),
                 _ => None,
             })

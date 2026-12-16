@@ -2,6 +2,8 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Weak;
+use std::sync::mpsc;
 use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
@@ -27,6 +29,7 @@ const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 struct PendingClipboardRead {
     text: PendingText,
     request: QueuedClipboardRead,
+    deadline: Instant,
 }
 
 #[derive(Debug)]
@@ -35,7 +38,7 @@ struct QueuedClipboardRead {
     selector: Vec<u8>,
     c1_mode: C1Mode,
     origin: ClipboardReadOrigin,
-    deadline: Instant,
+    deadline: Option<Instant>,
 }
 
 type WriteCompleted = Box<dyn FnOnce(WriteOutcome) + Send>;
@@ -44,7 +47,7 @@ struct QueuedClipboardWrite {
     kinds: Vec<ClipboardKind>,
     text: String,
     completed: Option<WriteCompleted>,
-    deadline: Instant,
+    deadline: Option<Instant>,
 }
 
 impl std::fmt::Debug for QueuedClipboardWrite {
@@ -61,6 +64,13 @@ impl std::fmt::Debug for QueuedClipboardWrite {
 enum QueuedClipboardRequest {
     Read(QueuedClipboardRead),
     Write(QueuedClipboardWrite),
+    Approval(PendingClipboardApproval),
+}
+
+#[derive(Debug)]
+struct PendingClipboardApproval {
+    request: Weak<ClipboardRequest>,
+    decision: mpsc::Receiver<QueuedClipboardRequest>,
 }
 
 #[derive(Debug, Default)]
@@ -73,6 +83,15 @@ pub(crate) struct ClipboardReads {
 impl ClipboardReads {
     fn is_busy(&self) -> bool {
         self.active.is_some() || !self.waiting.is_empty()
+    }
+
+    fn operation_deadline(&self) -> Option<Instant> {
+        // Time spent waiting for user consent is not platform clipboard time.
+        (!self
+            .waiting
+            .iter()
+            .any(|request| matches!(request, QueuedClipboardRequest::Approval(_))))
+        .then(|| Instant::now() + REQUEST_TIMEOUT)
     }
 
     fn enqueue(
@@ -89,21 +108,20 @@ impl ClipboardReads {
     pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
         self.active
             .as_ref()
-            .map(|read| read.text.deadline().min(read.request.deadline))
+            .map(|read| read.text.deadline().min(read.deadline))
             .or(self.retry_at)
     }
 }
 
 #[derive(Debug)]
-pub(crate) enum ClipboardReadOrigin {
+enum ClipboardReadOrigin {
     Automatic,
-    Approved(Option<std::thread::Thread>, pty_pipe41::PtyForeground, u32),
+    Approved(std::thread::Thread, pty_pipe41::PtyForeground, u32),
 }
 
 pub struct ClipboardReply {
     bytes: Vec<u8>,
-    foreground: pty_pipe41::PtyForeground,
-    group: u32,
+    foreground: Option<(pty_pipe41::PtyForeground, u32)>,
 }
 
 impl std::fmt::Debug for ClipboardReply {
@@ -116,11 +134,23 @@ impl std::fmt::Debug for ClipboardReply {
 }
 
 impl ClipboardReply {
+    pub(crate) fn unguarded(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            foreground: None,
+        }
+    }
+
     pub fn enqueue(
         self,
         writer: &mut pty_pipe41::PtyWriter,
     ) -> std::io::Result<()> {
-        writer.write_foreground_reply(&self.bytes, self.foreground, self.group)
+        match self.foreground {
+            Some((foreground, group)) => {
+                writer.write_foreground_reply(&self.bytes, foreground, group)
+            }
+            None => writer.write_reply(&self.bytes),
+        }
     }
 }
 
@@ -129,47 +159,53 @@ pub(crate) fn begin_clipboard_read(
     kind: ClipboardKind,
     selector: Vec<u8>,
     c1_mode: C1Mode,
-    origin: ClipboardReadOrigin,
     reads: &mut ClipboardReads,
     output: &mut crate::TerminalEffects,
-) {
+) -> bool {
     let request = QueuedClipboardRead {
         kind,
         selector,
         c1_mode,
-        origin,
-        deadline: Instant::now() + REQUEST_TIMEOUT,
+        origin: ClipboardReadOrigin::Automatic,
+        deadline: reads.operation_deadline(),
     };
     if reads.is_busy() {
-        if !reads.enqueue(QueuedClipboardRequest::Read(request)) {
-            debug!("Clipboard read queue is full");
-        }
-        return;
+        return reads.enqueue(QueuedClipboardRequest::Read(request));
     }
     start_clipboard_read(clipboard, reads, request, output);
+    true
 }
 
 fn start_clipboard_read(
     clipboard: &mut Clipboard,
     reads: &mut ClipboardReads,
-    request: QueuedClipboardRead,
+    mut request: QueuedClipboardRead,
     output: &mut crate::TerminalEffects,
 ) {
+    let now = Instant::now();
+    let deadline = *request.deadline.get_or_insert(now + REQUEST_TIMEOUT);
     let read = match &request.origin {
         ClipboardReadOrigin::Automatic => {
             clipboard.begin_read_waking(request.kind, Some(std::thread::current()))
         }
-        ClipboardReadOrigin::Approved(wake, _, _) => {
-            clipboard.begin_read_waking(request.kind, wake.clone())
+        ClipboardReadOrigin::Approved(wake, foreground, group) => {
+            if foreground.process_group() != Some(*group) {
+                return;
+            }
+            clipboard.begin_read_waking(request.kind, Some(wake.clone()))
         }
     };
     match read {
         Some(ClipboardRead::Pending(text)) => {
-            reads.active = Some(PendingClipboardRead { text, request });
+            reads.active = Some(PendingClipboardRead {
+                text,
+                request,
+                deadline,
+            });
         }
         Some(ClipboardRead::Ready(text)) => respond_to_read(&request, &text, output),
         None => {
-            reads.retry_at = Some((Instant::now() + BUSY_RETRY_INTERVAL).min(request.deadline));
+            reads.retry_at = Some((now + BUSY_RETRY_INTERVAL).min(deadline));
             reads
                 .waiting
                 .push_front(QueuedClipboardRequest::Read(request));
@@ -182,20 +218,16 @@ pub(crate) fn begin_clipboard_write(
     reads: &mut ClipboardReads,
     kinds: Vec<ClipboardKind>,
     text: String,
-    completed: Option<WriteCompleted>,
 ) -> bool {
     if !reads.is_busy() {
-        return match completed {
-            Some(completed) => clipboard.write_text_async(kinds, text, completed),
-            None => clipboard.begin_write(kinds, text),
-        };
+        return clipboard.begin_write(kinds, text);
     }
     // The clipboard worker cannot order writes behind reads it has not seen.
     reads.enqueue(QueuedClipboardRequest::Write(QueuedClipboardWrite {
         kinds,
         text,
-        completed,
-        deadline: Instant::now() + REQUEST_TIMEOUT,
+        completed: None,
+        deadline: reads.operation_deadline(),
     }))
 }
 
@@ -211,7 +243,7 @@ fn finish_queued_write(
         PermissionPolicy::Ask => request.completed.is_some(),
         PermissionPolicy::Deny => false,
     };
-    if !permitted || now >= request.deadline {
+    if !permitted || request.deadline.is_some_and(|deadline| now >= deadline) {
         if let Some(completed) = request.completed {
             completed(WriteOutcome::Failed);
         } else if permitted {
@@ -257,7 +289,7 @@ pub(crate) fn drain_clipboard_read(
     loop {
         let now = Instant::now();
         if let Some(read) = &reads.active {
-            if !permitted(&read.request) || now >= read.request.deadline {
+            if !permitted(&read.request) || now >= read.deadline {
                 respond_to_read(&read.request, "", output);
             } else if let Poll::Ready(text) = read.text.poll() {
                 respond_to_read(&read.request, text.as_deref().unwrap_or_default(), output);
@@ -270,12 +302,25 @@ pub(crate) fn drain_clipboard_read(
             return;
         }
         reads.retry_at = None;
-        let Some(request) = reads.waiting.pop_front() else {
+        let Some(mut request) = reads.waiting.pop_front() else {
             return;
         };
+        if let QueuedClipboardRequest::Approval(approval) = request {
+            request = match approval.decision.try_recv() {
+                Ok(operation) => operation,
+                Err(mpsc::TryRecvError::Disconnected) => continue,
+                Err(mpsc::TryRecvError::Empty) => {
+                    reads
+                        .waiting
+                        .push_front(QueuedClipboardRequest::Approval(approval));
+                    return;
+                }
+            };
+        }
         match request {
             QueuedClipboardRequest::Read(request)
-                if permitted(&request) && now < request.deadline =>
+                if permitted(&request)
+                    && request.deadline.is_none_or(|deadline| now < deadline) =>
             {
                 start_clipboard_read(clipboard, reads, request, output);
             }
@@ -283,6 +328,7 @@ pub(crate) fn drain_clipboard_read(
             QueuedClipboardRequest::Write(request) => {
                 finish_queued_write(clipboard, request, permissions.write, now, output);
             }
+            QueuedClipboardRequest::Approval(_) => unreachable!("approval has no nested approval"),
         }
     }
 }
@@ -294,65 +340,120 @@ fn respond_to_read(
 ) {
     let encode = || encode_osc52_response(text, &request.selector, request.c1_mode);
     match &request.origin {
-        ClipboardReadOrigin::Automatic => output.host_bytes.extend(encode()),
+        ClipboardReadOrigin::Automatic if output.clipboard_replies.is_empty() => {
+            output.host_bytes.extend(encode());
+        }
+        ClipboardReadOrigin::Automatic => output
+            .clipboard_replies
+            .push(ClipboardReply::unguarded(encode())),
         ClipboardReadOrigin::Approved(_, foreground, group)
             if foreground.process_group() == Some(*group) =>
         {
             output.clipboard_replies.push(ClipboardReply {
                 bytes: encode(),
-                foreground: foreground.clone(),
-                group: *group,
+                foreground: Some((foreground.clone(), *group)),
             });
         }
         ClipboardReadOrigin::Approved(..) => {}
     }
 }
 
-/// Start an approved OSC 52 operation without blocking the terminal.
-/// Immediate clipboard reads return their response. Pending operations are
-/// delivered by the terminal worker.
-pub fn queue_approved_clipboard_request(
-    terminal: &mut crate::Terminal,
+pub(crate) fn queue_clipboard_approval(
+    reads: &mut ClipboardReads,
+    output: &mut crate::TerminalEffects,
     request: ClipboardRequest,
-    terminal_thread: Option<std::thread::Thread>,
-    foreground: Option<(pty_pipe41::PtyForeground, u32)>,
-    write_completed: impl FnOnce(WriteOutcome) + Send + 'static,
-) -> Result<Vec<ClipboardReply>, &'static str> {
-    let mut output = crate::TerminalEffects::default();
-    let permissions = &terminal.protocol.feature_permissions.clipboard;
-    match request {
-        ClipboardRequest::Read {
-            kind,
-            response_selector,
-            c1_mode,
-        } if permissions.read != PermissionPolicy::Deny => {
-            let Some((foreground, group)) = foreground else {
-                return Ok(Vec::new());
-            };
-            begin_clipboard_read(
-                &mut terminal.clipboard,
+) {
+    // Repeated adjacent writes can share a prompt. A read always needs its own
+    // reply, and any queued read or automatic write separates write approvals.
+    if matches!(request, ClipboardRequest::Write { .. })
+        && let Some(QueuedClipboardRequest::Approval(previous)) = reads.waiting.back()
+        && previous
+            .request
+            .upgrade()
+            .is_some_and(|previous| *previous == request)
+    {
+        return;
+    }
+    let request = Arc::new(request);
+    let (sender, decision) = mpsc::sync_channel(1);
+    let pending = PendingClipboardApproval {
+        request: Arc::downgrade(&request),
+        decision,
+    };
+    if !reads.enqueue(QueuedClipboardRequest::Approval(pending)) {
+        output.bell = true;
+        return;
+    }
+    output.offer_clipboard_approval(ClipboardApproval {
+        request,
+        sender,
+        wake: WakeClipboardWorker(std::thread::current()),
+    });
+}
+
+/// Holds a clipboard operation in PTY order until the window answers the
+/// prompt. Dropping the handle denies the operation and releases its slot.
+#[derive(Debug)]
+pub struct ClipboardApproval {
+    request: Arc<ClipboardRequest>,
+    // Disconnect the sender before waking the worker on denial.
+    sender: mpsc::SyncSender<QueuedClipboardRequest>,
+    wake: WakeClipboardWorker,
+}
+
+#[derive(Debug)]
+struct WakeClipboardWorker(std::thread::Thread);
+
+impl Drop for WakeClipboardWorker {
+    fn drop(&mut self) {
+        self.0.unpark();
+    }
+}
+
+impl ClipboardApproval {
+    pub fn request(&self) -> &ClipboardRequest {
+        &self.request
+    }
+
+    pub fn is_read(&self) -> bool {
+        matches!(self.request(), ClipboardRequest::Read { .. })
+    }
+
+    /// Release this operation to the terminal worker at its original position.
+    pub fn approve(
+        self,
+        foreground: Option<(pty_pipe41::PtyForeground, u32)>,
+        write_completed: impl FnOnce(WriteOutcome) + Send + 'static,
+    ) -> Result<(), &'static str> {
+        let operation = match Arc::unwrap_or_clone(self.request) {
+            ClipboardRequest::Read {
                 kind,
                 response_selector,
                 c1_mode,
-                ClipboardReadOrigin::Approved(terminal_thread, foreground, group),
-                &mut terminal.pending_clipboard_read,
-                &mut output,
-            );
-        }
-        ClipboardRequest::Write { kinds, text } if permissions.write != PermissionPolicy::Deny => {
-            if !begin_clipboard_write(
-                &mut terminal.clipboard,
-                &mut terminal.pending_clipboard_read,
-                kinds,
-                text,
-                Some(Box::new(write_completed)),
-            ) {
-                return Err("Could not copy: clipboard worker is busy or unavailable");
+            } => {
+                let (foreground, group) =
+                    foreground.ok_or("Clipboard read canceled: missing foreground process")?;
+                QueuedClipboardRequest::Read(QueuedClipboardRead {
+                    kind,
+                    selector: response_selector,
+                    c1_mode,
+                    origin: ClipboardReadOrigin::Approved(self.wake.0.clone(), foreground, group),
+                    deadline: None,
+                })
             }
-        }
-        _ => {}
+            ClipboardRequest::Write { kinds, text } => {
+                QueuedClipboardRequest::Write(QueuedClipboardWrite {
+                    kinds,
+                    text,
+                    completed: Some(Box::new(write_completed)),
+                    deadline: None,
+                })
+            }
+        };
+        self.sender
+            .try_send(operation)
+            .map_err(|_| "Clipboard request canceled: clipboard worker is unavailable")
     }
-    Ok(output.clipboard_replies)
 }
 
 /// Host-driven OSC 52 clipboard operation that needs app-level approval.
@@ -483,7 +584,7 @@ mod tests {
             selector: selector.to_vec(),
             c1_mode: C1Mode::SevenBit,
             origin: ClipboardReadOrigin::Automatic,
-            deadline: Instant::now() + Duration::from_secs(60),
+            deadline: Some(Instant::now() + Duration::from_secs(60)),
         })
     }
 
@@ -557,6 +658,94 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn approved_osc52_reads_keep_an_allowed_write_between_their_replies() {
+        use pty_pipe41::LaunchCommand;
+        use pty_pipe41::Pty;
+        use pty_pipe41::PtyLaunchOptions;
+        use pty_pipe41::test_support::TEST_GEOMETRY;
+
+        let (pty, _writer, _reader) = Pty::spawn_with_options(
+            1_u64,
+            TEST_GEOMETRY,
+            PtyLaunchOptions {
+                command: Some(LaunchCommand::Argv(vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "exec cat".into(),
+                ])),
+                ..Default::default()
+            },
+            Arc::new(std::sync::OnceLock::from(std::thread::current())),
+            |_, _| {},
+        )
+        .unwrap();
+        let foreground = pty.foreground();
+        let group = foreground.process_group().unwrap();
+        let mut term = clipboard_test_term(PermissionPolicy::Allow);
+        term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Ask;
+        term.clipboard.set(ClipboardKind::Clipboard, "old");
+
+        term.process(b"\x1b]52;c;?\x07\x1b]52;c;bmV3\x07\x1b]52;c;?\x07");
+        let [first, second] = std::mem::take(&mut term.effects.clipboard_requests)
+            .try_into()
+            .expect("both reads need approval");
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("old")
+        );
+        assert!(term.effects.clipboard_replies.is_empty());
+        first
+            .approve(Some((foreground.clone(), group)), |_| {})
+            .unwrap();
+        term.process(b"");
+        assert_eq!(term.effects.clipboard_replies.len(), 1);
+        assert_eq!(
+            term.effects.clipboard_replies[0].bytes,
+            b"\x1b]52;c;b2xk\x1b\\"
+        );
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("new")
+        );
+
+        term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Allow;
+        term.process(b"\x1b]52;p;?\x07");
+        assert_eq!(term.effects.clipboard_replies.len(), 1);
+        assert!(term.effects.host_bytes.is_empty());
+        second.approve(Some((foreground, group)), |_| {}).unwrap();
+        term.process(b"");
+        assert_eq!(term.effects.clipboard_replies.len(), 3);
+        assert_eq!(
+            term.effects.clipboard_replies[1].bytes,
+            b"\x1b]52;c;bmV3\x1b\\"
+        );
+        assert_eq!(term.effects.clipboard_replies[2].bytes, b"\x1b]52;p;\x1b\\");
+        assert!(term.effects.clipboard_replies[2].foreground.is_none());
+        assert!(term.effects.host_bytes.is_empty());
+    }
+
+    #[test]
+    fn denying_a_clipboard_read_releases_the_allowed_write_behind_it() {
+        let mut term = clipboard_test_term(PermissionPolicy::Allow);
+        term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Ask;
+        term.clipboard.set(ClipboardKind::Clipboard, "old");
+        term.process(b"\x1b]52;c;?\x07\x1b]52;c;bmV3\x07");
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("old")
+        );
+
+        drop(term.effects.clipboard_requests.pop().unwrap());
+        term.process(b"");
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("new")
+        );
+        assert!(term.effects.clipboard_replies.is_empty());
+    }
+
     #[test]
     fn queued_osc52_writes_respect_the_current_policy_and_deadline() {
         let now = Instant::now();
@@ -572,7 +761,7 @@ mod tests {
                     kinds: vec![ClipboardKind::Clipboard],
                     text: "new".into(),
                     completed: None,
-                    deadline,
+                    deadline: Some(deadline),
                 }))
             );
             let mut output = crate::TerminalEffects::default();
@@ -613,29 +802,50 @@ mod tests {
     }
 
     #[test]
+    fn automatic_and_approval_osc52_reads_report_a_full_queue() {
+        for read in [PermissionPolicy::Allow, PermissionPolicy::Ask] {
+            let mut term = clipboard_test_term(PermissionPolicy::Allow);
+            term.protocol.feature_permissions.clipboard.read = read;
+            term.pending_clipboard_read.retry_at = Some(Instant::now() + Duration::from_secs(60));
+            term.pending_clipboard_read
+                .waiting
+                .resize_with(crate::effects::MAX_PERMISSION_REQUESTS, || {
+                    queued_read(ClipboardKind::Clipboard, b"c")
+                });
+
+            term.process(b"\x1b]52;p;?\x07");
+            assert!(term.effects.bell);
+            assert!(term.effects.clipboard_requests.is_empty());
+            assert!(term.take_pending_output().is_empty());
+            assert_eq!(
+                term.pending_clipboard_read.waiting.len(),
+                crate::effects::MAX_PERMISSION_REQUESTS
+            );
+        }
+    }
+
+    #[test]
     fn approved_osc52_write_can_wait_behind_an_earlier_read() {
         let mut term = clipboard_test_term(PermissionPolicy::Ask);
         term.clipboard.set(ClipboardKind::Clipboard, "old");
         term.pending_clipboard_read
             .waiting
             .push_back(queued_read(ClipboardKind::Clipboard, b"c"));
+        term.pending_clipboard_read.retry_at = Some(Instant::now() + Duration::from_secs(60));
+        term.process(b"\x1b]52;c;bmV3\x07");
         let (complete, outcome) = std::sync::mpsc::channel();
-        queue_approved_clipboard_request(
-            &mut term.inner,
-            ClipboardRequest::Write {
-                kinds: vec![ClipboardKind::Clipboard],
-                text: "new".into(),
-            },
-            None,
-            None,
-            move |outcome| complete.send(outcome).unwrap(),
-        )
-        .unwrap();
+        term.effects
+            .clipboard_requests
+            .pop()
+            .unwrap()
+            .approve(None, move |outcome| complete.send(outcome).unwrap())
+            .unwrap();
         assert_eq!(
             outcome.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
         );
 
+        term.pending_clipboard_read.retry_at = None;
         term.process(b"");
         assert_eq!(term.take_pending_output(), b"\x1b]52;c;b2xk\x1b\\");
         assert_eq!(outcome.try_recv(), Ok(WriteOutcome::LocalOnly));

@@ -4,9 +4,9 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Instant;
 
-use terminal41::ClipboardRequest;
 use terminal41::KittyFileRequest;
 use terminal41::PreparedKittyFile;
+use terminal41::io::clipboard::ClipboardApproval;
 
 use super::PermissionDecision;
 use super::PermissionModalState;
@@ -198,43 +198,28 @@ fn resolve_permission_request(
 fn resolve_clipboard_request(
     host: &mut WindowHost,
     tab_id: TabId,
-    request: ClipboardRequest,
+    request: ClipboardApproval,
     process_group: Option<u32>,
     decision: PermissionDecision,
 ) {
     if decision != PermissionDecision::Allow {
         return;
     }
-    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
+    let Some(target) = host.input.endpoints.get(&tab_id) else {
         return;
     };
-    if matches!(request, ClipboardRequest::Read { .. })
+    if request.is_read()
         && (process_group.is_none() || target.foreground.process_group() != process_group)
     {
         show_toast(host, UNVERIFIED_CLIPBOARD_READ);
         return;
     }
-    let replies = {
-        let mut terminal = target.terminal.lock();
-        let proxy = host.render.event_proxy.clone();
-        terminal41::io::clipboard::queue_approved_clipboard_request(
-            &mut terminal,
-            request,
-            target.terminal_thread.get().cloned(),
-            process_group.map(|group| (target.foreground.clone(), group)),
-            move |outcome| proxy.send_tab_event(tab_id, TabMessage::ClipboardWritten(outcome)),
-        )
-    };
-    let replies = match replies {
-        Ok(replies) => replies,
-        Err(message) => {
-            show_toast(host, message);
-            return;
-        }
-    };
-    unpark_thread_if_started(&target.terminal_thread);
-    for reply in replies {
-        let _ = reply.enqueue(&mut target.writer);
+    let proxy = host.render.event_proxy.clone();
+    if let Err(message) = request.approve(
+        process_group.map(|group| (target.foreground.clone(), group)),
+        move |outcome| proxy.send_tab_event(tab_id, TabMessage::ClipboardWritten(outcome)),
+    ) {
+        show_toast(host, message);
     }
 }
 
@@ -350,8 +335,8 @@ fn queue_permission_request(
         return false;
     }
     if matches!(
-        request,
-        PermissionRequest::Clipboard(terminal41::ClipboardRequest::Read { .. }, None)
+        &request,
+        PermissionRequest::Clipboard(approval, None) if approval.is_read()
     ) {
         show_toast(host, UNVERIFIED_CLIPBOARD_READ);
         return false;
@@ -372,23 +357,19 @@ fn queue_permission_request(
         )
     {
         let pending = &mut host.modals.queued_permission_requests;
-        let mut outstanding = pending
+        let duplicate = pending
             .iter()
             .rev()
             .map(|(tab, queued)| (*tab, queued))
             .chain(modal.map(|modal| (modal.tab_id, &modal.request)))
-            .filter_map(|(tab, queued)| (tab == tab_id).then_some(queued));
-        let duplicate = if matches!(request, PermissionRequest::Clipboard(..)) {
-            outstanding
-                .find(|queued| matches!(queued, PermissionRequest::Clipboard(..)))
-                .is_some_and(|queued| queued.coalesces_with(&request))
-        } else {
-            outstanding.any(|queued| queued.coalesces_with(&request))
-        };
+            .any(|(tab, queued)| tab == tab_id && queued.coalesces_with(&request));
         if duplicate {
             return false;
         }
         if pending.len() >= 3 {
+            if matches!(&request, PermissionRequest::Clipboard(approval, _) if approval.is_read()) {
+                show_toast(host, "Clipboard read canceled: approval queue is full");
+            }
             let dropped_download = matches!(
                 request,
                 PermissionRequest::ItermDownload(_) | PermissionRequest::SaveDownloadCopy { .. }
@@ -409,7 +390,7 @@ fn show_permission_modal(
     request: PermissionRequest,
 ) {
     let detail = match &request {
-        PermissionRequest::Clipboard(request, _) => request.permission_feature(),
+        PermissionRequest::Clipboard(approval, _) => approval.request().permission_feature(),
         PermissionRequest::KittyFile(request) => request.permission_feature(),
         PermissionRequest::ItermDownload(download) => {
             super::downloads::permission_details(download)
@@ -546,8 +527,7 @@ pub(crate) fn discard_tab_permissions(
 
 #[cfg(test)]
 mod tests {
-    use clip41::ClipboardKind;
-    #[cfg(unix)]
+    use config41::PermissionPolicy;
     use terminal41::test_support::TestTerm;
 
     use super::super::test_support::headless_host;
@@ -555,23 +535,23 @@ mod tests {
     use super::super::test_support::test_pty;
     use super::*;
 
+    fn clipboard_approvals(bytes: &[u8]) -> Vec<ClipboardApproval> {
+        let mut term = TestTerm::new_80x24();
+        let mut config = config41::Config::default();
+        config.feature_permissions.clipboard.read = PermissionPolicy::Ask;
+        config.feature_permissions.clipboard.write = PermissionPolicy::Ask;
+        term.apply_settings((&config).into());
+        term.process(bytes);
+        term.effects.clipboard_requests
+    }
+
     #[test]
     fn unverified_clipboard_reads_do_not_open_permission_prompts() {
         let (mut host, _) = headless_host();
         let tab_id = TabId(1);
         host.input.active_tab = Some(tab_id);
-        request_permission(
-            &mut host,
-            tab_id,
-            PermissionRequest::Clipboard(
-                terminal41::ClipboardRequest::Read {
-                    kind: ClipboardKind::Clipboard,
-                    response_selector: b"c".to_vec(),
-                    c1_mode: terminal41::C1Mode::SevenBit,
-                },
-                None,
-            ),
-        );
+        let read = clipboard_approvals(b"\x1b]52;c;?\x07").pop().unwrap();
+        request_permission(&mut host, tab_id, PermissionRequest::Clipboard(read, None));
         assert!(host.modals.permission_modal.is_none());
         assert!(host.modals.queued_permission_requests.is_empty());
         assert_eq!(
@@ -581,34 +561,53 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_reads_stay_on_both_sides_of_a_write() {
+    fn clipboard_reads_each_get_a_prompt() {
         let (mut host, _) = headless_host();
         let id = TabId(1);
         host.input.active_tab = Some(id);
-        let read = ClipboardRequest::Read {
-            kind: ClipboardKind::Clipboard,
-            response_selector: b"c".to_vec(),
-            c1_mode: terminal41::C1Mode::SevenBit,
-        };
-        let write = ClipboardRequest::Write {
-            kinds: vec![ClipboardKind::Clipboard],
-            text: "updated".into(),
-        };
-        for request in [&read, &read, &write, &read, &read] {
+        for approval in
+            clipboard_approvals(b"\x1b]52;c;?\x07\x1b]52;c;?\x07\x1b]52;c;bmV3\x07\x1b]52;c;?\x07")
+        {
             request_permission(
                 &mut host,
                 id,
-                PermissionRequest::Clipboard(request.clone(), Some(3)),
+                PermissionRequest::Clipboard(approval, Some(3)),
             );
         }
-        for expected in [&read, &write, &read] {
+        for is_read in [true, true, false, true] {
             assert!(matches!(
                 &host.modals.permission_modal.as_ref().unwrap().request,
-                PermissionRequest::Clipboard(request, Some(3)) if request == expected
+                PermissionRequest::Clipboard(approval, Some(3)) if approval.is_read() == is_read
             ));
             settle_permission_modal(&mut host, PermissionDecision::Deny);
         }
         assert!(host.modals.permission_modal.is_none());
+    }
+
+    #[test]
+    fn full_permission_queue_reports_a_dropped_clipboard_read() {
+        let (mut host, _) = headless_host();
+        let id = TabId(1);
+        host.input.active_tab = Some(id);
+        request_permission(
+            &mut host,
+            id,
+            PermissionRequest::OpenLink("https://example.com".into()),
+        );
+        for approval in
+            clipboard_approvals(b"\x1b]52;c;?\x07\x1b]52;c;?\x07\x1b]52;c;?\x07\x1b]52;c;?\x07")
+        {
+            request_permission(
+                &mut host,
+                id,
+                PermissionRequest::Clipboard(approval, Some(3)),
+            );
+        }
+        assert_eq!(host.modals.queued_permission_requests.len(), 3);
+        assert_eq!(
+            host.render.input_state.lock().toast.as_ref().unwrap().text,
+            "Clipboard read canceled: approval queue is full",
+        );
     }
 
     #[cfg(unix)]
