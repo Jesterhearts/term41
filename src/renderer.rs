@@ -100,7 +100,7 @@ cfg_if::cfg_if! {
         use renderer41::{TAB_SPARK_INTERVAL, should_suspend_terminal_area};
         use renderer41::paint::tab_spark_animates;
         use terminal41::VisibleImage;
-        use self::tab_presentation::TabBarPresentation;
+        use self::tab_presentation::{PresentedTabBar, TabBarPresentation};
     }
 }
 
@@ -1898,7 +1898,7 @@ impl RenderHost {
         let tab = &self.tabs[active_idx];
 
         let tab_bar = TabBarPresentation::capture(&self.input_state.lock());
-        let tab_infos = tab_bar.entries(
+        let (tab_slots, tab_infos) = tab_bar.entries(
             self.tabs.iter().zip(&snapshots).map(|(tab, snapshot)| {
                 (
                     tab.id,
@@ -2000,7 +2000,18 @@ impl RenderHost {
             );
             self.terminal_area_suspended = frozen;
             self.last_rendered_tab_id = Some(active_tab_id);
-            self.input_state.lock().last_presented_tab = Some(active_tab_id);
+            let tab_bar = PresentedTabBar::new(
+                presented.surface_width,
+                self.font_system.cell_width,
+                self.font_system.cell_height,
+                tab_slots,
+                &tab_infos,
+            );
+            {
+                let mut state = self.input_state.lock();
+                state.last_presented_tab = Some(active_tab_id);
+                state.presented_tab_bar = Some(tab_bar);
+            }
             if frame.acknowledge_launch(&mut self.launch_presented) {
                 tracing::debug!("Presented first GPU frame");
                 self.proxy

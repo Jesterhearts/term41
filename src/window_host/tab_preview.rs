@@ -13,7 +13,7 @@ pub(crate) struct TabDropSlot {
 pub(crate) fn tab_bar_entries<'a>(
     tabs: impl IntoIterator<Item = (TabId, TabInfo<'a>)>,
     mut slot: Option<TabDropSlot>,
-) -> Vec<TabBarEntry<'a>> {
+) -> Vec<(Option<TabId>, TabBarEntry<'a>)> {
     let mut entries = Vec::new();
     let dragged = slot.map(|preview| preview.dragged);
     for (id, tab) in tabs {
@@ -21,13 +21,13 @@ pub(crate) fn tab_bar_entries<'a>(
             continue;
         }
         if slot.is_some_and(|preview| preview.before == Some(id)) {
-            entries.push(TabBarEntry::DropSlot);
+            entries.push((None, TabBarEntry::DropSlot));
             slot = None;
         }
-        entries.push(TabBarEntry::Tab(tab));
+        entries.push((Some(id), TabBarEntry::Tab(tab)));
     }
     if slot.is_some() {
-        entries.push(TabBarEntry::DropSlot);
+        entries.push((None, TabBarEntry::DropSlot));
     }
     entries
 }
@@ -77,9 +77,9 @@ mod tests {
         assert!(matches!(
             entries.as_slice(),
             [
-                TabBarEntry::Tab(_),
-                TabBarEntry::DropSlot,
-                TabBarEntry::Tab(_),
+                (Some(TabId(1)), TabBarEntry::Tab(_)),
+                (None, TabBarEntry::DropSlot),
+                (Some(TabId(2)), TabBarEntry::Tab(_)),
             ]
         ));
     }

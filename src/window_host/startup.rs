@@ -13,6 +13,7 @@ use crate::app::WindowLifecycleEvent;
 use crate::renderer;
 use crate::renderer::grid::fit_startup_tab;
 use crate::renderer::tab_presentation::InteractionPresentation;
+use crate::renderer::tab_presentation::PresentedTabBar;
 use crate::renderer::tab_presentation::TabBarPresentation;
 use crate::unpark_thread_if_started;
 
@@ -125,7 +126,7 @@ pub(crate) fn present_startup_frame(
             ))
         })
         .collect();
-    let tabs = tab_bar.entries(
+    let (tab_slots, tabs) = tab_bar.entries(
         tab_labels
             .iter()
             .map(|(id, title, activity)| (*id, title.as_deref(), activity.as_ref())),
@@ -184,7 +185,18 @@ pub(crate) fn present_startup_frame(
     let success = delay.is_ok();
     frame.commit_if_presented(&tab.route, success);
     if success {
-        host.render.input_state.lock().last_presented_tab = Some(tab_id);
+        let tab_bar = PresentedTabBar::new(
+            size.width,
+            presenter.font_system().cell_width,
+            presenter.font_system().cell_height,
+            tab_slots,
+            &tabs,
+        );
+        {
+            let mut state = host.render.input_state.lock();
+            state.last_presented_tab = Some(tab_id);
+            state.presented_tab_bar = Some(tab_bar);
+        }
         if frame.acknowledge_launch(&mut host.startup.launch_presented) {
             host.render
                 .event_proxy

@@ -19,6 +19,35 @@ pub(crate) struct TabBarPresentation {
     drop_slot: Option<TabDropSlot>,
 }
 
+/// Hit-test inputs from the last successful presentation.
+pub(crate) struct PresentedTabBar {
+    pub(crate) surface_width: u32,
+    pub(crate) cell_width: u32,
+    pub(crate) cell_height: u32,
+    pub(crate) slots: Vec<Option<TabId>>, // A drop slot has no tab to act on.
+    pub(crate) has_dragged_tab: bool,
+}
+
+impl PresentedTabBar {
+    pub(crate) fn new(
+        surface_width: u32,
+        cell_width: u32,
+        cell_height: u32,
+        slots: Vec<Option<TabId>>,
+        entries: &[TabBarEntry<'_>],
+    ) -> Self {
+        Self {
+            surface_width,
+            cell_width,
+            cell_height,
+            slots,
+            has_dragged_tab: entries
+                .iter()
+                .any(|entry| matches!(entry, TabBarEntry::Tab(tab) if tab.drag_left.is_some())),
+        }
+    }
+}
+
 impl TabBarPresentation {
     pub(crate) fn capture(state: &InputState) -> Self {
         Self {
@@ -32,7 +61,7 @@ impl TabBarPresentation {
         tabs: impl Iterator<Item = (TabId, Option<&'a str>, Option<&'a TabActivity>)>,
         displayed_tab: TabId,
         script_title: Option<&'a str>,
-    ) -> Vec<TabBarEntry<'a>> {
+    ) -> (Vec<Option<TabId>>, Vec<TabBarEntry<'a>>) {
         tab_bar_entries(
             tabs.map(|(id, terminal_title, activity)| {
                 let active = id == displayed_tab;
@@ -52,6 +81,8 @@ impl TabBarPresentation {
             }),
             self.drop_slot,
         )
+        .into_iter()
+        .unzip()
     }
 }
 
@@ -111,10 +142,14 @@ mod tests {
             (untitled, None, None),
             (departing, Some("departing title"), None),
         ];
-        let entries = TabBarPresentation::capture(&state).entries(
+        let (slots, entries) = TabBarPresentation::capture(&state).entries(
             tabs.into_iter(),
             displayed,
             Some("script title"),
+        );
+        assert_eq!(
+            slots,
+            [Some(displayed), Some(dragged), None, Some(untitled)]
         );
         let [
             TabBarEntry::Tab(first),

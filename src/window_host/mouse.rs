@@ -429,7 +429,6 @@ pub(crate) fn handle_mouse_input(
         || !terminal_ready
         || handle_search_mouse_input(host, pressed, button, hit) == MouseHandling::Handled
         || matches!(hit, PointerHit::Status) && pressed
-        || handle_editor_mouse_input(host, pressed, button) == MouseHandling::Handled
     {
         return;
     }
@@ -439,6 +438,7 @@ pub(crate) fn handle_mouse_input(
     if finish_mouse_selection(host, pressed, button) == MouseHandling::Handled
         || (pressed
             && report_mouse_press_to_app(host, button, term_button) == MouseHandling::Handled)
+        || handle_editor_mouse_input(host, pressed, button) == MouseHandling::Handled
     {
         return;
     }
@@ -1848,8 +1848,18 @@ pub(crate) fn is_in_tab_bar(
     mouse: &MouseRuntime,
     render: &RenderRuntime,
 ) -> bool {
-    let (_, cell_h, _, _) = layout_snapshot(render);
-    (mouse.pos.1.max(0.0) as u32) < renderer41::layout::tab_bar_height(cell_h)
+    mouse_in_tab_bar(mouse, &render.input_state.lock())
+}
+
+fn mouse_in_tab_bar(
+    mouse: &MouseRuntime,
+    state: &InputState,
+) -> bool {
+    let cell_height = state
+        .presented_tab_bar
+        .as_ref()
+        .map_or(state.cell_height, |bar| bar.cell_height);
+    (mouse.pos.1.max(0.0) as u32) < renderer41::layout::tab_bar_height(cell_height)
 }
 
 pub(crate) fn window_button_at(
@@ -1871,17 +1881,28 @@ pub(crate) fn tab_at_mouse(
     metrics: &WindowMetrics,
 ) -> Option<(TabId, f32)> {
     let state = render.input_state.lock();
+    if !mouse_in_tab_bar(mouse, &state) {
+        return None;
+    }
     let mx = mouse.pos.0.max(0.0) as f32;
-    let layout = build_tab_bar_layout(
-        state.tab_order.len(),
-        metrics.window_size.0 as f32,
-        state.cell_width as f32,
-    );
+    let layout = tab_bar_input_layout(&state, metrics);
     let idx = layout
         .tabs
         .iter()
         .position(|tab| mx >= tab.x && mx < tab.x + tab.width)?;
-    Some((state.tab_order[idx], layout.tabs[idx].x))
+    let tab_id = if let Some(bar) = &state.presented_tab_bar {
+        // The dragged tab can overlap another slot. Wait for the settled bar.
+        if bar.has_dragged_tab {
+            return None;
+        }
+        bar.slots[idx]?
+    } else {
+        *state.tab_order.get(idx)?
+    };
+    state
+        .tab_order
+        .contains(&tab_id)
+        .then_some((tab_id, layout.tabs[idx].x))
 }
 
 pub(crate) fn tab_drag_target_at_x(
@@ -2001,9 +2022,15 @@ pub(crate) fn is_in_titlebar_drag_region(
     render: &RenderRuntime,
     metrics: &WindowMetrics,
 ) -> bool {
-    is_in_tab_bar(mouse, render)
-        && tab_at_mouse(mouse, render, metrics).is_none()
-        && tab_bar_hover_at(mouse, render, metrics).is_none()
+    let state = render.input_state.lock();
+    mouse_in_tab_bar(mouse, &state)
+        && !state
+            .presented_tab_bar
+            .as_ref()
+            .is_some_and(|bar| bar.has_dragged_tab)
+        && tab_bar_input_layout(&state, metrics)
+            .hover_at(mouse.pos.0 as f32)
+            .is_none()
 }
 
 pub(crate) fn tab_bar_hover_at(
@@ -2011,13 +2038,22 @@ pub(crate) fn tab_bar_hover_at(
     render: &RenderRuntime,
     metrics: &WindowMetrics,
 ) -> Option<renderer::TabBarHover> {
-    if mouse.pos.1 < 0.0 || !is_in_tab_bar(mouse, render) {
+    let state = render.input_state.lock();
+    if mouse.pos.1 < 0.0 || !mouse_in_tab_bar(mouse, &state) {
         return None;
     }
-    let (cell_w, _, _, tab_count) = layout_snapshot(render);
-    let mx = mouse.pos.0 as f32;
-    let layout = build_tab_bar_layout(tab_count, metrics.window_size.0 as f32, cell_w as f32);
-    layout.hover_at(mx)
+    tab_bar_input_layout(&state, metrics).hover_at(mouse.pos.0 as f32)
+}
+
+fn tab_bar_input_layout(
+    state: &InputState,
+    metrics: &WindowMetrics,
+) -> renderer41::TabBarLayout {
+    let (count, width, cell_width) = state.presented_tab_bar.as_ref().map_or(
+        (state.tab_count, metrics.window_size.0, state.cell_width),
+        |bar| (bar.slots.len(), bar.surface_width, bar.cell_width),
+    );
+    build_tab_bar_layout(count, width as f32, cell_width as f32)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2176,6 +2212,50 @@ fn popup_hit_at(
 #[cfg(test)]
 mod tab_drag_tests {
     use super::*;
+
+    #[test]
+    fn middle_click_closes_the_tab_under_the_pointer_before_tab_removal_is_repainted() {
+        use crate::renderer::tab_presentation::PresentedTabBar;
+        use crate::renderer::tab_presentation::TabBarPresentation;
+
+        let (mut host, _) = super::super::test_support::headless_host();
+        let (sender, events) = std::sync::mpsc::channel();
+        host.render.event_tx = sender;
+        host.metrics.window_size = (400, 120);
+        let [a, b, c] = [TabId(1), TabId(2), TabId(3)];
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.last_presented_tab = Some(a);
+            let (slots, entries) = TabBarPresentation::capture(&state).entries(
+                [a, b, c].into_iter().map(|id| (id, None, None)),
+                a,
+                None,
+            );
+            state.presented_tab_bar = Some(PresentedTabBar::new(400, 8, 16, slots, &entries));
+            state.tab_order = vec![b, c];
+            state.tab_count = 2;
+        }
+        let old_b = build_tab_bar_layout(3, 400.0, 8.0).tabs[1];
+        let x = old_b.x + old_b.width * 0.9;
+        assert_eq!(
+            build_tab_bar_layout(2, 400.0, 8.0).hover_at(x),
+            Some(renderer::TabBarHover::Tab(1))
+        );
+
+        handle_cursor_moved(&mut host, 20.0, 10.0, false);
+        handle_mouse_input(&mut host, true, MouseButton::Middle, false);
+        handle_mouse_input(&mut host, false, MouseButton::Middle, false);
+        assert!(host.input.closing_tabs.is_empty());
+
+        handle_cursor_moved(&mut host, f64::from(x), 10.0, false);
+        handle_mouse_input(&mut host, true, MouseButton::Middle, false);
+        handle_mouse_input(&mut host, false, MouseButton::Middle, false);
+        assert!(matches!(events.try_recv(), Ok(RenderEvent::CloseTab(id)) if id == b));
+        assert!(host.input.closing_tabs.contains(&b));
+        assert!(!host.input.closing_tabs.contains(&c));
+    }
 
     #[test]
     fn tab_menu_actions_work_during_launch_even_over_the_tab_bar() {
@@ -3286,7 +3366,10 @@ mod displayed_selection_tests {
     use crate::window_host::test_support::headless_host;
     use crate::window_host::test_support::test_pty;
 
-    fn tracking_exit_during_presentation_lag(synchronized: bool) {
+    fn tracking_exit_during_presentation_lag(
+        synchronized: bool,
+        resumes_editor: bool,
+    ) {
         use std::time::Duration;
 
         use crate::window_host::test_support::capture_pty_input;
@@ -3295,6 +3378,10 @@ mod displayed_selection_tests {
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
+        if resumes_editor {
+            term.set_shell_prompt_token(Some("test"));
+            term.process(b"\x1b[?1049h");
+        }
         term.process(b"\x1b[?1003;1006hvisible");
         term.clipboard = clip41::Clipboard::in_memory();
         term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
@@ -3330,7 +3417,21 @@ mod displayed_selection_tests {
                 processor.process_bytes(&mut terminal, b"\x1b[?2026h");
             }
             processor.process_bytes(&mut terminal, b"\x1b[?1003l");
+            if resumes_editor {
+                processor.process_bytes(
+                    &mut terminal,
+                    b"\x1b[?1049l\x1b]133;A\x07$ \x1b]133;B;term41=test\x07",
+                );
+            }
             assert_eq!(terminal_scene_is_frozen(endpoint, &terminal), synchronized);
+        }
+        if resumes_editor {
+            host.render.input_state.lock().command_editor_config.enabled = true;
+            crate::window_host::refresh_command_editor_view(&mut host);
+            assert!(command_editor_view_open_for_input_tab(
+                &host.render.input_state.lock(),
+                Some(tab)
+            ));
         }
         for button in [MouseButton::Right, MouseButton::Middle] {
             handle_mouse_input(&mut host, true, button, false);
@@ -3345,16 +3446,41 @@ mod displayed_selection_tests {
             capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
             b"|"
         );
+        if resumes_editor {
+            let endpoint = &host.input.endpoints[&tab];
+            let (_, snapshots) =
+                terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
+            endpoint
+                .route
+                .commit_presentation(crate::session::PresentedTerminalScene {
+                    snapshot: snapshots.output_buffer().clone(),
+                    images: Default::default(),
+                    blink_sampled_at: Instant::now(),
+                });
+            handle_mouse_input(&mut host, true, MouseButton::Middle, false);
+            assert!(matches!(
+                host.input.endpoints[&tab]
+                    .pending_local_paste
+                    .as_ref()
+                    .map(|paste| paste.destination()),
+                Some(LocalPasteDestination::Editor)
+            ));
+        }
     }
 
     #[test]
     fn tracking_exit_during_ordinary_presentation_lag_suppresses_paste() {
-        tracking_exit_during_presentation_lag(false);
+        tracking_exit_during_presentation_lag(false, false);
     }
 
     #[test]
     fn tracking_exit_during_synchronized_presentation_lag_suppresses_paste() {
-        tracking_exit_during_presentation_lag(true);
+        tracking_exit_during_presentation_lag(true, false);
+    }
+
+    #[test]
+    fn displayed_tracking_app_owns_paste_buttons_after_the_editor_resumes() {
+        tracking_exit_during_presentation_lag(false, true);
     }
 
     #[test]
