@@ -65,6 +65,13 @@ fn clear_row_selective(
         grid.default_bg,
         grid.default_bg_source,
     );
+    clear_unprotected_wrap(grid, row);
+}
+
+fn clear_unprotected_wrap(
+    grid: &mut Grid,
+    row: usize,
+) {
     if grid.rows[row].wrapped
         && !grid.rows[row]
             .attrs
@@ -172,6 +179,10 @@ pub(crate) fn erase_in_display_selective(
         0 => {
             let cols = grid.rows[active].cells.len();
             clear_row_range_selective(grid, active, col..cols);
+            let row = &grid.rows[active];
+            if row.wrapped && col < row.content_len() as usize {
+                clear_unprotected_wrap(grid, active);
+            }
             for r in (active + 1)..visible_end {
                 clear_row_selective(grid, r);
             }
@@ -181,8 +192,6 @@ pub(crate) fn erase_in_display_selective(
         1 => {
             for r in first_visible..active {
                 clear_row_selective(grid, r);
-                grid.rows[r].wrapped = false;
-                grid.rows[r].wrap_end = None;
             }
             clear_row_range_selective(grid, active, 0..col + 1);
             clear_anchored_cells(images, first_visible, active, 0, cols);
@@ -400,6 +409,25 @@ mod tests {
     fn full_selective_display_erase_preserves_wrap_on_rows_with_protected_cells() {
         let mut term = TestTerm::new(4, 3, 100, 16, 8);
         term.process(b"\x1b[1\"qABCDE\x1b[H\x1b[?2J");
+
+        term.resize(8, 3);
+        assert_eq!(term.row_text(0).trim_end(), "ABCDE");
+    }
+
+    #[test]
+    fn selective_display_erase_to_end_breaks_wrap_on_erased_row() {
+        let mut term = TestTerm::new(4, 3, 100, 16, 8);
+        term.process(b"ABCDE\x1b[H\x1b[?0JNEW\x1b[2;1HX");
+
+        term.resize(8, 3);
+        assert_eq!(term.row_text(0).trim_end(), "NEW");
+        assert_eq!(term.row_text(1).trim_end(), "X");
+    }
+
+    #[test]
+    fn selective_display_erase_to_cursor_preserves_protected_wrap() {
+        let mut term = TestTerm::new(4, 3, 100, 16, 8);
+        term.process(b"\x1b[1\"qABCDE\x1b[?1J");
 
         term.resize(8, 3);
         assert_eq!(term.row_text(0).trim_end(), "ABCDE");

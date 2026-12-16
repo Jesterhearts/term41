@@ -324,16 +324,20 @@ fn text_point_from_row_start(row: u64) -> TextPoint {
     TextPoint { row, col: 0 }
 }
 
-fn text_point_from_row_end(
+fn wrapped_command_end(
     screen: &Screen,
-    row_abs: u64,
-) -> TextPoint {
-    TextPoint {
-        row: row_abs,
-        col: selection::absolute_row_to_local(screen, row_abs)
-            .map(|local| screen.grid.rows[local].cells.len() as u32)
-            .unwrap_or(0),
+    start_abs: u64,
+) -> Option<TextPoint> {
+    let rows = &screen.grid.rows;
+    let start_local = selection::absolute_row_to_local(screen, start_abs)?;
+    let mut end_local = start_local;
+    while rows[end_local].wrapped && end_local + 1 < rows.len() {
+        end_local += 1;
     }
+    Some(TextPoint {
+        row: start_abs + (end_local - start_local) as u64,
+        col: rows[end_local].printed_len() as u32,
+    })
 }
 
 fn command_start_point(
@@ -370,10 +374,14 @@ fn command_block_end_point(
     if let Some(finished) = command_finished_point(meta) {
         return finished;
     }
-    if let Some(next_prompt) = find_next_prompt_after(screen, prompt_abs) {
-        return text_point_from_row_start(next_prompt);
+    let popped = screen.grid.total_popped as u64;
+    let end_abs = command_end_abs(prompt_abs, screen) + 1;
+    let first_abs = prompt_abs.max(popped);
+    if first_abs >= end_abs {
+        return text_point_from_row_start(end_abs);
     }
-    text_point_from_row_end(screen, command_end_abs(prompt_abs, screen))
+    let local = (first_abs - popped) as usize..(end_abs - popped) as usize;
+    block_text_end(first_abs, screen.grid.rows.range(local))
 }
 
 fn command_text_range(
@@ -389,8 +397,7 @@ fn command_text_range(
     } else if let Some(next_prompt) = find_next_prompt_after(screen, prompt_abs) {
         text_point_from_row_start(next_prompt)
     } else {
-        let end_row = prompt_abs.max(start.row);
-        text_point_from_row_end(screen, end_row)
+        wrapped_command_end(screen, start.row)?
     };
     text_range(start, end)
 }
@@ -606,17 +613,15 @@ fn valid_command_start_col(row: &crate::Row) -> Option<u32> {
     Some(col)
 }
 
-fn rendered_block_text_end(
-    prompt: PromptRef,
-    info: RenderedRowInfo<'_>,
+fn block_text_end<'a>(
+    first_row: u64,
+    mut rows: impl DoubleEndedIterator<Item = &'a Row> + ExactSizeIterator,
 ) -> TextPoint {
-    let trailing_empty = info
-        .following_rows()
-        .skip(1)
-        .rev()
-        .take_while(|row| row.printed_len() == 0)
-        .count();
-    text_point_from_row_start(prompt.rendered_row + (info.len - info.local - trailing_empty) as u64)
+    // Keep the prompt row even when it contains only markers.
+    let row_count = rows
+        .rposition(|row| row.printed_len() > 0)
+        .map_or(1, |last| last + 1);
+    text_point_from_row_start(first_row + row_count as u64)
 }
 
 fn rendered_output_end_point(
@@ -641,7 +646,7 @@ fn rendered_output_end_point(
         finished = finished.filter(|finish| finish.row < next_row);
     }
     let Some(finished) = finished else {
-        return Some(rendered_block_text_end(prompt, info));
+        return Some(block_text_end(prompt.rendered_row, info.following_rows()));
     };
     Some(trim_padding_before_finish(screen, finished))
 }
@@ -1435,6 +1440,41 @@ mod tests {
             command_and_output_text_at(0, &term.metadata.command_metas, &term.active).as_deref(),
             Some("cargoout")
         );
+    }
+
+    #[test]
+    fn unfinished_command_text_and_selection_follow_soft_wraps() {
+        let mut term = TestTerm::new(8, 6, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07abcdefghijk");
+        let metas = &term.metadata.command_metas;
+
+        assert_eq!(
+            command_text_at(0, metas, &term.active).as_deref(),
+            Some("abcdefghijk")
+        );
+        let mut selected = None;
+        select_command_at(&mut selected, 0, metas, &term.active);
+        assert_eq!(
+            selection::selection_text(selected.as_ref(), &term.active).as_deref(),
+            Some("abcdefghijk")
+        );
+    }
+
+    #[test]
+    fn running_command_output_ignores_unused_screen_rows() {
+        let mut term = TestTerm::new(20, 6, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07");
+        let prompt = super::prompt_ref_for_active_abs(&term.active, 0).unwrap();
+
+        for (output, expected) in [("", None), ("first\r\n\r\nlast\r\n", Some("first\n\nlast"))] {
+            term.process(output.as_bytes());
+            let metas = &term.metadata.command_metas;
+            assert_eq!(output_text_at(0, metas, &term.active).as_deref(), expected);
+            assert_eq!(
+                output_text_for_prompt(prompt, metas, &term.active).as_deref(),
+                expected
+            );
+        }
     }
 
     #[test]
