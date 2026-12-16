@@ -305,10 +305,7 @@ fn is_executable_file(entry: &fs::DirEntry) -> bool {
 
 #[cfg(windows)]
 fn is_executable_file(entry: &fs::DirEntry) -> bool {
-    let Ok(metadata) = entry.metadata() else {
-        return false;
-    };
-    metadata.is_file()
+    entry.path().is_file()
 }
 
 #[cfg(unix)]
@@ -380,6 +377,37 @@ mod tests {
             &*catalogs.get_or_load(slow, unexpected_load).names(),
             ["slow-tool"]
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn catalog_includes_file_symlinks_with_an_executable_extension() {
+        use std::os::windows::fs::symlink_dir;
+        use std::os::windows::fs::symlink_file;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let target = dir.join("target.dat");
+        let link = dir.join("tool.exe");
+        fs::write(&target, []).unwrap();
+        if let Err(error) = symlink_file(&target, &link) {
+            // Windows requires Developer Mode or the symlink privilege.
+            if error.raw_os_error() == Some(1314) {
+                return;
+            }
+            panic!("could not create a file symlink: {error}");
+        }
+        symlink_file(dir.join("missing"), dir.join("broken.exe")).unwrap();
+        let directory = dir.join("target-dir");
+        fs::create_dir(&directory).unwrap();
+        symlink_dir(&directory, dir.join("directory.exe")).unwrap();
+        let catalog = CommandCatalog::load(CatalogKey {
+            binary_dirs: vec![dir.into()],
+            extensions: Some(".EXE".into()),
+            ..Default::default()
+        });
+        assert_eq!(catalog.names().as_ref(), ["tool"]);
+        assert_eq!(catalog.paths()["tool"], link.to_str().unwrap());
     }
 
     #[cfg(windows)]

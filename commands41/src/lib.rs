@@ -324,6 +324,19 @@ impl CommandEditor {
         completion::clear_completion_state(self);
     }
 
+    /// Drop completion state that can depend on history, preserving path
+    /// selection.
+    pub fn invalidate_history_completions(&mut self) {
+        self.completion_selection = None;
+        let offer = self
+            .displayed_completion
+            .as_ref()
+            .and_then(|displayed| displayed.offer.as_ref());
+        if !matches!(offer, Some(completion::CompletionOffer::Path(_))) {
+            self.displayed_completion = None;
+        }
+    }
+
     pub fn clear(&mut self) {
         self.buffer.clear();
         self.cursor = 0;

@@ -937,6 +937,27 @@ mod tests {
     }
 
     #[test]
+    fn history_invalidation_discards_the_selected_history_completion() {
+        let mut settings = EditorSettings {
+            history_entries: ["cargo check", "cargo test"]
+                .into_iter()
+                .map(HistoryEntry::external)
+                .collect(),
+            ..Default::default()
+        };
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert("cargo ".into()), &settings);
+        apply_input(&mut editor, EditorInput::HistoryNext, &settings);
+        let selected = editor.displayed_view(&settings);
+        assert_eq!(selected.candidates[selected.candidate_index], "cargo check");
+
+        settings.history_entries = vec![HistoryEntry::external("cargo build")];
+        editor.invalidate_history_completions();
+        apply_input(&mut editor, EditorInput::Complete, &settings);
+        assert_eq!(editor.view(&settings).text, "cargo build");
+    }
+
+    #[test]
     fn quoted_executable_path_preserves_backslashes_for_structured_completion() {
         let mut settings = command_settings(&["cargo"]);
         settings.command_completions = vec![CommandCompletion {

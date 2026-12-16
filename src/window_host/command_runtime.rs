@@ -198,7 +198,7 @@ impl WindowHost {
         self.command.recent_history = None;
         self.command.recent_history_retry = None;
         for endpoint in self.input.endpoints.values_mut() {
-            endpoint.command_editor.invalidate_completions();
+            endpoint.command_editor.invalidate_history_completions();
         }
         refresh_command_editor_view(self);
     }
@@ -1004,6 +1004,66 @@ mod tests {
         let input =
             super::super::command_editor_input(&key, ModifiersState::empty(), false).unwrap();
         apply_input(editor, input, settings);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_history_change_keeps_the_selected_path_completion() {
+        use terminal41::test_support::TestTerm;
+        use winit::keyboard::KeyCode;
+
+        use super::super::test_support::headless_host;
+        use super::super::test_support::press_test_key;
+        use super::super::test_support::test_pty;
+
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["food.txt", "foot.txt"] {
+            std::fs::write(dir.path().join(name), []).unwrap();
+        }
+        let mut terminal = TestTerm::new_80x24();
+        terminal.set_shell_prompt_token(Some("test"));
+        terminal.process(
+            format!(
+                "\x1b]7;file://localhost{}\x07\x1b]133;A\x07\x1b]133;B;term41=test\x07",
+                dir.path().display(),
+            )
+            .as_bytes(),
+        );
+        let (mut host, _events) = headless_host();
+        let tab = TabId(1);
+        let (endpoint, _pty, _reader) = test_pty(tab, terminal.inner, "exec cat");
+        host.input.active_tab = Some(tab);
+        host.input.endpoints.insert(tab, endpoint);
+        host.render.input_state.lock().command_editor_config.enabled = true;
+
+        super::super::input::handle_ime_commit(&mut host, "cat ./foo");
+        let request = path_completion_request(&host, tab).unwrap();
+        host.command.path_completions = PathCompletions {
+            desired: Some((tab, request.clone())),
+            result: Some(Arc::new(request.scan())),
+            scan_at: Some(Instant::now() + PATH_COMPLETION_REFRESH),
+            ..PathCompletions::default()
+        };
+        refresh_command_editor_view(&mut host);
+        press_test_key(&mut host, Key::Named(NamedKey::Tab), KeyCode::Tab, false);
+        assert_eq!(
+            host.render.input_state.lock().command_editor_views[&tab]
+                .completion
+                .as_deref(),
+            Some("t.txt")
+        );
+
+        host.invalidate_persistent_history();
+        press_test_key(
+            &mut host,
+            Key::Named(NamedKey::ArrowRight),
+            KeyCode::ArrowRight,
+            false,
+        );
+        assert_eq!(
+            host.render.input_state.lock().command_editor_views[&tab].text,
+            "cat ./foot.txt"
+        );
     }
 
     #[test]
