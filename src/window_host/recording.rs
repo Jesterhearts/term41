@@ -145,8 +145,7 @@ pub(crate) fn settle_close_recording(
     if let Some(RecordingPopupState::FinishingWindow {
         tabs,
         recordings,
-        failed,
-        ..
+        confirmed_failures,
     }) = &mut host.modals.recording_popup
     {
         let before = recordings.len();
@@ -156,25 +155,16 @@ pub(crate) fn settle_close_recording(
         }
         let still_finishing = !recordings.is_empty();
         if !matches!(result.end, RecordingEnd::Complete) {
-            *failed = true;
-            update_recording_popup_view(
-                host,
-                Some(
-                    RecordingPopupView::new(failed_recording_close_lines(still_finishing))
-                        .with_detail(recording_result_message(result)),
-                ),
-            );
+            host.modals
+                .recording_close_failures
+                .push(recording_result_message(result));
+            show_failed_recording_close(host, still_finishing);
         } else if !still_finishing {
-            if *failed {
-                let popup = host.render.input_state.lock().recording_popup.clone();
-                if let Some(mut popup) = popup {
-                    popup.lines = failed_recording_close_lines(false);
-                    popup.invalidate_presentation();
-                    update_recording_popup_view(host, Some(popup));
-                }
-            } else {
+            if host.modals.recording_close_failures.len() == *confirmed_failures {
                 let tabs = tabs.clone();
                 close_after_recordings(host, tabs);
+            } else {
+                show_failed_recording_close(host, false);
             }
         }
     } else if let Some(RecordingPopupState::PendingClose { tabs }) = &host.modals.recording_popup
@@ -186,6 +176,9 @@ pub(crate) fn settle_close_recording(
                 .is_some_and(|endpoint| endpoint.recorder.owns_result(result))
         })
     {
+        host.modals
+            .recording_close_failures
+            .push(recording_result_message(result));
         let confirm = "Enter: close anyway";
         #[cfg(any(target_os = "macos", test))]
         let confirm = if host.modals.quit_recording_review {
@@ -193,27 +186,50 @@ pub(crate) fn settle_close_recording(
         } else {
             confirm
         };
-        update_recording_popup_view(
-            host,
-            Some(
-                RecordingPopupView::new(vec![
-                    "Recording incomplete".into(),
-                    confirm.into(),
-                    "Esc: cancel close".into(),
-                ])
-                .with_detail(recording_result_message(result)),
-            ),
-        );
+        let lines = vec![
+            recording_failure_title(host.modals.recording_close_failures.len(), false),
+            confirm.into(),
+            "Esc: cancel close".into(),
+        ];
+        show_recording_failures(host, lines);
     }
 }
 
-fn failed_recording_close_lines(still_finishing: bool) -> Vec<String> {
-    let lines = if still_finishing {
-        ["Failed; still saving", "Enter: abort & close"]
+fn recording_failure_title(
+    count: usize,
+    still_finishing: bool,
+) -> String {
+    match (count, still_finishing) {
+        (1, true) => "Failed; still saving".into(),
+        (1, false) => "Recording incomplete".into(),
+        (_, true) => format!("{count} failed; saving"),
+        (_, false) => format!("Recordings failed: {count}"),
+    }
+}
+
+fn show_failed_recording_close(
+    host: &mut WindowHost,
+    still_finishing: bool,
+) {
+    let confirm = if still_finishing {
+        "Enter: abort & close"
     } else {
-        ["Recording incomplete", "Enter: close anyway"]
+        "Enter: close anyway"
     };
-    lines.map(String::from).into()
+    let title =
+        recording_failure_title(host.modals.recording_close_failures.len(), still_finishing);
+    show_recording_failures(host, vec![title, confirm.into()]);
+}
+
+fn show_recording_failures(
+    host: &mut WindowHost,
+    lines: Vec<String>,
+) {
+    let detail = host.modals.recording_close_failures.join("\n");
+    update_recording_popup_view(
+        host,
+        Some(RecordingPopupView::new(lines).with_detail(detail)),
+    );
 }
 
 pub(crate) fn finalize_recordings_before_close(
@@ -273,6 +289,7 @@ fn show_recording_close(
     title: &str,
     confirm: &str,
 ) {
+    host.modals.recording_close_failures.clear();
     host.modals.recording_popup = Some(RecordingPopupState::PendingClose { tabs });
     update_recording_popup_view(
         host,
@@ -363,7 +380,7 @@ fn finalize_recordings(
     host.modals.recording_popup = Some(RecordingPopupState::FinishingWindow {
         tabs,
         recordings,
-        failed: false,
+        confirmed_failures: host.modals.recording_close_failures.len(),
     });
     update_recording_popup_view(
         host,
@@ -656,7 +673,6 @@ fn close_waits_for_an_already_queued_flush_failure() {
         host.modals.recording_popup,
         Some(RecordingPopupState::FinishingWindow {
             ref recordings,
-            failed: true,
             ..
         }) if recordings.is_empty()
     ));
@@ -735,6 +751,73 @@ fn failure_during_close_confirmation_requires_the_updated_prompt() {
     assert!(
         matches!(actions.try_recv(), Ok(RenderEvent::CloseWindowAfterRecordings(tabs)) if tabs == [id])
     );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn close_counts_recording_failures_across_confirmation_and_finishing() {
+    use std::time::Duration;
+
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+
+    let (mut host, events) = super::test_support::headless_host();
+    let (send, actions) = std::sync::mpsc::channel();
+    host.render.event_tx = send;
+    let tabs = vec![TabId(1), TabId(2), TabId(3)];
+    let sessions: Vec<_> = tabs
+        .iter()
+        .map(|&id| {
+            let (mut endpoint, pty, reader) =
+                super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+            endpoint.recording_start = RecordingStart::Preparing;
+            host.input.endpoints.insert(id, endpoint);
+            finish_recording_start(
+                &mut host,
+                id,
+                PreparedRecording::with_test_writer(format!("tab-{}.rec", id.0).into(), Vec::new()),
+            );
+            (pty, reader)
+        })
+        .collect();
+    let settle_next = |host: &mut WindowHost| {
+        let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) =
+            events.recv_timeout(Duration::from_secs(5)).unwrap()
+        else {
+            panic!("expected a recording to finish");
+        };
+        settle_close_recording(host, &result);
+    };
+
+    finalize_recordings_before_close(&mut host, tabs.clone());
+    for id in &tabs[..2] {
+        host.input.endpoints[id]
+            .recorder
+            .finish_session(RecordingEnd::PtyReadFailed);
+        settle_next(&mut host);
+    }
+    let title = |host: &WindowHost| {
+        host.render
+            .input_state
+            .lock()
+            .recording_popup
+            .as_ref()
+            .unwrap()
+            .lines[0]
+            .clone()
+    };
+    assert_eq!(title(&host), "Recordings failed: 2");
+
+    confirm_recording_close(&mut host);
+    settle_next(&mut host);
+    assert_eq!(title(&host), "Recordings failed: 3");
+    assert!(actions.try_recv().is_err());
+    abandon_recordings_and_close(&mut host);
+    assert!(
+        matches!(actions.try_recv(), Ok(RenderEvent::CloseWindowAfterRecordings(closed)) if closed == tabs)
+    );
+    drop(sessions);
 }
 
 #[cfg(all(test, unix))]
@@ -945,7 +1028,7 @@ fn failed_recording_close_warns_until_the_remaining_flush_finishes() {
         host.modals.recording_popup = Some(RecordingPopupState::FinishingWindow {
             tabs: tabs.clone(),
             recordings: vec![failed, remaining],
-            failed: false,
+            confirmed_failures: 0,
         });
         fail.send(Err(io::Error::other("test flush failure")))
             .unwrap();
@@ -1000,6 +1083,7 @@ pub(crate) fn dismiss_recording_popup(
     window: Option<&Arc<Window>>,
 ) {
     modals.recording_popup = None;
+    modals.recording_close_failures.clear();
     render.input_state.lock().recording_popup = None;
     notify_interaction_changed(input, render, startup, window);
 }

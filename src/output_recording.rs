@@ -1114,7 +1114,7 @@ mod tests {
             Some(crate::window_host::RecordingPopupState::FinishingWindow {
                 tabs: Vec::new(),
                 recordings: vec![closing],
-                failed: false,
+                confirmed_failures: 0,
             });
         let result = completed.recv_timeout(TIMEOUT).unwrap();
         assert!(matches!(

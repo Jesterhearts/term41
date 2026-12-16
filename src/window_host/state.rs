@@ -391,7 +391,8 @@ pub(crate) enum RecordingPopupState {
     FinishingWindow {
         tabs: Vec<TabId>,
         recordings: Vec<crate::output_recording::ClosingRecording>,
-        failed: bool,
+        // Keep these in the total without prompting about them again.
+        confirmed_failures: usize,
     },
 }
 
@@ -798,6 +799,7 @@ pub(crate) struct ModalRuntime {
     pub(crate) confirmation: Option<Confirmation>,
     pub(crate) pending_close_confirmation: Option<Vec<TabId>>,
     pub(crate) recording_close_tabs: Option<TabRecordingClose>,
+    pub(super) recording_close_failures: Vec<String>,
     #[cfg(any(target_os = "macos", test))]
     pub(crate) quit_recording_review: bool,
     pub(crate) queued_permission_requests: VecDeque<(TabId, PermissionRequest)>,

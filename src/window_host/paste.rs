@@ -206,11 +206,7 @@ pub(crate) fn request_local_paste(
     let (target, input) = match destination {
         LocalPasteDestination::Terminal => {
             let target = PasteTerminalState::capture(&terminal);
-            let foreground = if target.bracketed {
-                None
-            } else {
-                endpoint.foreground.process_group()
-            };
+            let foreground = endpoint.foreground.process_group();
             (
                 LocalPasteTarget::Terminal(target),
                 PendingPasteInput::Terminal(TerminalPastePhase::Reading { foreground }),
@@ -677,7 +673,7 @@ fn finish_terminal_paste(
     let mut terminal = endpoint.terminal.lock();
     if PasteTerminalState::capture(&terminal) != target
         || endpoint.route.exited.load(Ordering::Acquire)
-        || (!target.bracketed && endpoint.foreground.process_group() != foreground)
+        || endpoint.foreground.process_group() != foreground
     {
         return Err("Paste canceled because the terminal state changed");
     }
@@ -1016,7 +1012,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn single_line_paste_rechecks_the_foreground_group_before_writing() {
+    fn terminal_paste_rechecks_the_foreground_group_before_writing() {
         use super::super::test_support::headless_host;
         use super::super::test_support::ready_echo_pty;
 
@@ -1032,27 +1028,36 @@ mod tests {
         assert_ne!(tab_group, other_group);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        begin_raw_paste_test(&mut host, tab, "arg");
-        press_test_key(
-            &mut host,
-            Key::Named(NamedKey::Enter),
-            KeyCode::Enter,
-            false,
-        );
-        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
-
-        // Simulate a foreground change without changing the terminal modes or
-        // prompt.
-        host.input.endpoints.get_mut(&tab).unwrap().foreground = other.foreground;
         let timeout = Duration::from_secs(5);
-        dispatch_local_paste_reply(&mut host, &replies, timeout);
-        assert!(host.modals.permission_modal.is_none());
-        assert_eq!(
-            host.render.input_state.lock().toast.as_ref().unwrap().text,
-            "Paste canceled because the terminal state changed; queued input canceled"
-        );
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
-        assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
+        for (mode, text) in [(b"\x1b[?2004l", "arg"), (b"\x1b[?2004h", "one\ntwo")] {
+            terminal41::TerminalProcessor::new()
+                .process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), mode);
+            begin_raw_paste_test(&mut host, tab, text);
+            press_test_key(
+                &mut host,
+                Key::Named(NamedKey::Enter),
+                KeyCode::Enter,
+                false,
+            );
+            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
+
+            // The program can return control to the shell without changing the
+            // terminal modes or prompt.
+            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+            let foreground = std::mem::replace(&mut endpoint.foreground, other.foreground.clone());
+            dispatch_local_paste_reply(&mut host, &replies, timeout);
+            assert!(host.modals.permission_modal.is_none());
+            assert_eq!(
+                host.render.input_state.lock().toast.as_ref().unwrap().text,
+                "Paste canceled because the terminal state changed; queued input canceled"
+            );
+            let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+            assert_eq!(
+                capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
+                b"|"
+            );
+            endpoint.foreground = foreground;
+        }
     }
 
     #[cfg(unix)]
