@@ -226,7 +226,7 @@ pub(super) struct HookedBashPty {
 pub(super) fn hooked_bash_pty(
     id: TabId,
     root: &std::path::Path,
-    rc_setup: &str,
+    profile_setup: &str,
 ) -> HookedBashPty {
     let hooks = hooks41::install_shell_hooks_with_environment(
         hooks41::ShellDetection::Supported {
@@ -237,32 +237,46 @@ pub(super) fn hooked_bash_pty(
     )
     .unwrap()
     .unwrap();
-    let hook_path = hooks
-        .command()
-        .env
-        .iter()
-        .find(|(key, _)| key == "__TERM41_BASH_INIT")
-        .unwrap();
-    let hook_path = std::path::Path::new(&hook_path.1).with_file_name("term41.bash");
-    let rc = root.join("interactive bash's rc");
     std::fs::write(
-        &rc,
-        format!(
-            "unset PROMPT_COMMAND ATUIN_SESSION ATUIN_HISTORY_ID\n{rc_setup}\n. {}\n",
-            quote_shell_path(&hook_path),
-        ),
+        root.join(".bash_profile"),
+        format!("unset PROMPT_COMMAND ATUIN_SESSION ATUIN_HISTORY_ID\n{profile_setup}\n"),
     )
     .unwrap();
-    let script = format!(
-        "export HOME={} HISTFILE= TERM=xterm-256color LC_ALL=C.UTF-8 INPUTRC=/dev/null; unset \
-         BASH_ENV ENV POSIXLY_CORRECT SHELLOPTS BASHOPTS __TERM41_SHELL_INTEGRATION_INSTALLED; \
-         exec bash --noprofile --rcfile {} -i",
-        quote_shell_path(root),
-        quote_shell_path(&rc),
-    );
+    let mut environment: std::collections::BTreeMap<_, _> = std::env::vars_os().collect();
+    for key in [
+        "BASH_ENV",
+        "POSIXLY_CORRECT",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "__TERM41_SHELL_INTEGRATION_INSTALLED",
+    ] {
+        environment.remove(std::ffi::OsStr::new(key));
+    }
+    environment.extend([
+        ("HOME".into(), root.as_os_str().into()),
+        ("HISTFILE".into(), "".into()),
+        ("LC_ALL".into(), "C.UTF-8".into()),
+        ("INPUTRC".into(), "/dev/null".into()),
+    ]);
+    let command = hooks.command();
+    environment.extend(command.env.iter().cloned());
+    let environment: Vec<_> = environment.into_iter().collect();
+    let argv = std::iter::once(command.program.clone())
+        .chain(command.args.iter().cloned())
+        .collect();
     let mut term = terminal41::test_support::TestTerm::new_80x24();
     term.set_shell_prompt_token(hooks.prompt_token());
-    let (endpoint, pty, reader) = test_pty(id, term.inner, &script);
+    let (endpoint, pty, reader) = test_pty_with_options(
+        id,
+        term.inner,
+        PtyLaunchOptions {
+            command: Some(LaunchCommand::Argv(argv)),
+            environment: Some(&environment),
+            cwd: Some(root.to_owned()),
+            ..PtyLaunchOptions::default()
+        },
+        std::sync::Arc::new(std::sync::OnceLock::from(std::thread::current())),
+    );
     HookedBashPty {
         endpoint,
         reader,
@@ -312,8 +326,30 @@ pub(super) fn echo_editor_pty(
 #[cfg(unix)]
 pub(crate) fn test_pty_with_wakeup(
     id: TabId,
-    mut terminal: Terminal,
+    terminal: Terminal,
     script: &str,
+    thread: std::sync::Arc<std::sync::OnceLock<std::thread::Thread>>,
+) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
+    test_pty_with_options(
+        id,
+        terminal,
+        PtyLaunchOptions {
+            command: Some(LaunchCommand::Argv(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                script.into(),
+            ])),
+            ..PtyLaunchOptions::default()
+        },
+        thread,
+    )
+}
+
+#[cfg(unix)]
+fn test_pty_with_options(
+    id: TabId,
+    mut terminal: Terminal,
+    options: PtyLaunchOptions<'_>,
     thread: std::sync::Arc<std::sync::OnceLock<std::thread::Thread>>,
 ) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
     use std::sync::Arc;
@@ -326,14 +362,7 @@ pub(crate) fn test_pty_with_wakeup(
             rows: viewport.rows,
             ..TEST_GEOMETRY
         },
-        PtyLaunchOptions {
-            command: Some(LaunchCommand::Argv(vec![
-                "/bin/sh".into(),
-                "-c".into(),
-                script.into(),
-            ])),
-            ..PtyLaunchOptions::default()
-        },
+        options,
         thread.clone(),
         |_, _| {},
     )
