@@ -158,20 +158,31 @@ impl Command {
             }
             return Ok(self.candidate(&path).unwrap_or(path));
         }
-        self.get_env("PATH")
+        let directories = self
+            .get_env("PATH")
             .into_iter()
             .flat_map(std::env::split_paths)
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .find_map(|dir| {
-                let path = cwd.join(dir).join(executable);
-                path.is_absolute().then(|| self.candidate(&path)).flatten()
-            })
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("Unable to find executable {executable:?} in PATH"),
-                )
-            })
+            .filter(|dir| !dir.as_os_str().is_empty());
+        let mut extensionless = None;
+        for dir in directories {
+            let path = cwd.join(dir).join(executable);
+            if !path.is_absolute() {
+                continue;
+            }
+            if let Some(candidate) = self.candidate(&path) {
+                return Ok(candidate);
+            }
+            // A shell wrapper can appear before its Windows program in PATH.
+            if extensionless.is_none() && path.extension().is_none() && path.is_file() {
+                extensionless = Some(path);
+            }
+        }
+        extensionless.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Unable to find executable {executable:?} in PATH"),
+            )
+        })
     }
 
     fn candidate(
@@ -181,8 +192,8 @@ impl Command {
         if path.extension().is_some() && path.is_file() {
             return Some(path.to_path_buf());
         }
-        std::env::split_paths(self.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE")))
-            .find_map(|ext| {
+        std::env::split_paths(self.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"))).find_map(
+            |ext| {
                 let suffix = ext.as_os_str().as_encoded_bytes().strip_prefix(b".")?;
                 if suffix.is_empty() || suffix.iter().any(|b| matches!(b, b'/' | b'\\' | b':' | 0))
                 {
@@ -193,9 +204,8 @@ impl Command {
                 Path::new(&candidate)
                     .is_file()
                     .then(|| PathBuf::from(candidate))
-            })
-            // An extensionless shell wrapper may sit beside the Windows program.
-            .or_else(|| path.is_file().then(|| path.to_path_buf()))
+            },
+        )
     }
 
     pub(super) fn prepare(&self) -> io::Result<Prepared> {
@@ -438,6 +448,34 @@ mod tests {
         assert_eq!(launch.resolve(OsStr::new("tool")).unwrap(), executable);
         std::fs::remove_file(executable).unwrap();
         assert_eq!(launch.resolve(OsStr::new("tool")).unwrap(), wrapper);
+    }
+
+    #[test]
+    fn later_path_executable_takes_precedence_over_an_extensionless_wrapper() {
+        let cwd = tempfile::tempdir().unwrap();
+        std::fs::create_dir(cwd.path().join("wrapper")).unwrap();
+        std::fs::create_dir(cwd.path().join("bin")).unwrap();
+        let wrapper = cwd.path().join("wrapper").join("tool");
+        let executable = cwd.path().join("bin").join("tool.EXE");
+        std::fs::write(&wrapper, b"#!/bin/sh\n").unwrap();
+        std::fs::write(&executable, b"").unwrap();
+        let environment = [("PATH".into(), "wrapper;bin".into())];
+        let launch = Command::new(
+            LaunchCommand::Argv(vec!["tool".into()]),
+            Some(&environment),
+            Some(cwd.path()),
+        );
+
+        let prepared = launch.prepare().unwrap();
+        assert_eq!(
+            prepared.executable,
+            nul_terminated(executable.as_os_str()).unwrap()
+        );
+        assert_eq!(launch.resolve(wrapper.as_os_str()).unwrap(), wrapper);
+        assert_eq!(
+            launch.resolve(OsStr::new(r"wrapper\tool")).unwrap(),
+            wrapper
+        );
     }
 
     #[test]
