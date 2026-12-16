@@ -798,25 +798,32 @@ Notes:
   boundary; it cannot recover any missing boundaries between two timestamps. After the last
   timestamp, it skips a multiline tail rather than guessing where commands end. This can omit a
   genuine final multiline entry. A newline-terminated, single-line tail is still eligible when the
-  shell reports timestamped or line-based history. When Bash's `HISTTIMEFORMAT` is unset, unframed
-  history is skipped. Set `HISTTIMEFORMAT` in every Bash session that writes to the file for
-  consistent timestamp boundaries. Discovered commands are offered only where a shell command can
-  start, so they do not pollute normal argument completion. For history completions, Tab accepts the
-  next whitespace-delimited token or path element, while Right accepts the full visible history
-  item. When a filesystem path has multiple matches, Tab cycles the ghost candidate and Right
-  accepts the active one; ambiguous completions show up to five ranked matches near the shell
-  cursor, and Up/Down rotates the active match while the list is visible. Command-name and
-  whole-command history candidates also include fuzzy matches after prefix matches; fuzzy matches
-  never create ghost text and require explicit Up/Down selection before Tab or Right accepts them.
-  Suggestions appear at the live shell cursor. The shell handles wrapping, multi-line layout, and
-  any shell syntax highlighting. Up/Down move between input lines when possible. In hooked Bash 5.2
-  or newer, term41 can also cycle past multiline history entries and restore the draft at its
-  original cursor. This requires bracketed paste and the standard Readline Emacs bindings for
-  `Ctrl+A`, `Ctrl+K`, `Ctrl+X Ctrl+X`, and `Ctrl+L`. The hook checks these at each prompt without
-  rebinding any keys. If the check fails, term41 omits multiline and tabbed Bash entries from inline
-  history and completion. An unsupported Up/Down edit leaves the live multiline draft unchanged; use
-  the shell's history search (`Ctrl+R`) or toggle off inline editing for native history. Bindings
-  changed by custom widgets while the same prompt is active are not rechecked until the next prompt.
+  shell reports timestamped or line-based history. When Bash's `HISTTIMEFORMAT` is unset, term41
+  skips unstamped history but can still import older records bounded by two timestamps. It checks
+  for here-documents so lines in their contents that look like timestamps do not split a record.
+  Term41 only offers entries from the last 4 MiB. In this fallback, it scans up to 64 MiB from the
+  start of the file to recover context at the first full line in that tail. It skips the history
+  file, even if it contains timestamped entries, when reaching that line would exceed the scan limit
+  or the scan encounters a line longer than 8 MiB. Set `HISTTIMEFORMAT` in every Bash session that
+  writes to the file for consistent timestamp boundaries.
+
+  Discovered commands are offered only where a shell command can start, so they do not pollute
+  normal argument completion. For history completions, Tab accepts the next whitespace-delimited
+  token or path element, while Right accepts the full visible history item. When a filesystem path
+  has multiple matches, Tab cycles the ghost candidate and Right accepts the active one; ambiguous
+  completions show up to five ranked matches near the shell cursor, and Up/Down rotates the active
+  match while the list is visible. Command-name and whole-command history candidates also include
+  fuzzy matches after prefix matches; fuzzy matches never create ghost text and require explicit
+  Up/Down selection before Tab or Right accepts them. Suggestions appear at the live shell cursor.
+  The shell handles wrapping, multi-line layout, and any shell syntax highlighting. Up/Down move
+  between input lines when possible. In hooked Bash 5.2 or newer, term41 can also cycle past
+  multiline history entries and restore the draft at its original cursor. This requires bracketed
+  paste and the standard Readline Emacs bindings for `Ctrl+A`, `Ctrl+K`, `Ctrl+X Ctrl+X`, and
+  `Ctrl+L`. The hook checks these at each prompt without rebinding any keys. If the check fails,
+  term41 omits multiline and tabbed Bash entries from inline history and completion. An unsupported
+  Up/Down edit leaves the live multiline draft unchanged; use the shell's history search (`Ctrl+R`)
+  or toggle off inline editing for native history. Bindings changed by custom widgets while the same
+  prompt is active are not rechecked until the next prompt.
 
   In Fish, drafts unrelated to literal abbreviations keep inline editing and history. When a draft
   may match an abbreviation and you type a separator that can expand it, Fish takes over editing and
