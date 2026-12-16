@@ -111,11 +111,22 @@ impl ConfigGeneration {
     }
 
     #[cfg(target_os = "linux")]
-    fn same_file(
+    pub(super) fn same_file(
         &self,
         other: &Self,
     ) -> bool {
         self.target == other.target && self.device == other.device && self.inode == other.inode
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn matches_file(
+        &self,
+        file: &std::fs::File,
+    ) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+
+        file.metadata()
+            .is_ok_and(|metadata| self.device == metadata.dev() && self.inode == metadata.ino())
     }
 
     #[cfg(target_os = "linux")]
@@ -173,8 +184,10 @@ impl ConfigGeneration {
         let contents_changed = !self.same_content_stamp(&snapshot);
         // A publisher may remove the staging name after linking the config.
         // Its link count and ctime change even if the contents are untouched.
-        let staging_link_removed =
-            !matches!(source, PublicationSource::Save) && snapshot.links < self.links;
+        let staging_link_removed = !matches!(
+            source,
+            PublicationSource::Save | PublicationSource::InodeClose
+        ) && snapshot.links < self.links;
         let metadata_changed = self.mode != snapshot.mode
             || (!contents_changed && *self != snapshot && !staging_link_removed);
         let read_error = |source| ConfigLoadError::Read {
@@ -201,6 +214,18 @@ impl ConfigGeneration {
         let busy = lease
             .as_ref()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
+        if matches!(source, PublicationSource::InodeClose)
+            && let Err(error) = &lease
+        {
+            if !busy {
+                warn!(
+                    "cannot confirm in-place config save at {}: {error}",
+                    path.display()
+                );
+            }
+            // The last writer's close will generate another inode event.
+            return PublicationLoad::Superseded;
+        }
         let source = if matches!(source, PublicationSource::Rename) && (busy || lease.is_ok()) {
             // An alias can change the published inode without notifying this
             // watch. Retry while a writer is present, or read the updated
@@ -258,6 +283,8 @@ impl ConfigGeneration {
 enum PublicationSource {
     Save,
     #[cfg(target_os = "linux")]
+    InodeClose,
+    #[cfg(target_os = "linux")]
     Rename,
     #[cfg(target_os = "linux")]
     RenameByInode,
@@ -284,7 +311,8 @@ impl PublicationSource {
         observed: &ConfigGeneration,
     ) -> bool {
         expected.same_file(observed)
-            && (!matches!(self, Self::Save | Self::Rename) || expected.same_content_stamp(observed))
+            && (!matches!(self, Self::Save | Self::InodeClose | Self::Rename)
+                || expected.same_content_stamp(observed))
     }
 }
 
@@ -610,6 +638,28 @@ impl ConfigPublication {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn saved_by_inode(
+        &mut self,
+        generation: ConfigGeneration,
+        deadline: Instant,
+    ) {
+        // A close through the configured path can appear on both watches.
+        // Keep the existing path-based handling when it observed this save.
+        if matches!(
+            &self.pending,
+            Some(PendingConfig::Confirmed(Some(saved), PublicationSource::Save))
+                if *saved == generation
+        ) {
+            return;
+        }
+        self.deadline = Some(deadline);
+        self.pending = Some(PendingConfig::Confirmed(
+            Some(generation),
+            PublicationSource::InodeClose,
+        ));
+    }
+
     pub(super) fn opened(
         &mut self,
         empty: impl FnOnce() -> bool,
@@ -740,6 +790,8 @@ impl ConfigPublication {
             #[cfg(target_os = "linux")]
             PublicationLoad::Superseded => None,
             #[cfg(target_os = "linux")]
+            PublicationLoad::Retry(PublicationSource::InodeClose) => None,
+            #[cfg(target_os = "linux")]
             PublicationLoad::Retry(source) => {
                 let pending = match pending {
                     PendingConfig::Confirmed(generation, _) => {
@@ -808,6 +860,27 @@ mod tests {
     use super::*;
     use crate::Config;
     use crate::runtime::install_config;
+
+    #[test]
+    fn an_inode_close_requires_a_lease_and_does_not_poll_for_one() {
+        with_config_path("inode-close-lease", |path| {
+            std::fs::write(path, "opacity = 0.5").unwrap();
+            for kind in [
+                std::io::ErrorKind::WouldBlock,
+                std::io::ErrorKind::PermissionDenied,
+            ] {
+                let now = Instant::now();
+                let mut publication = ConfigPublication::default();
+                publication.saved_by_inode(ConfigGeneration::read(path).unwrap(), now);
+                let replacement =
+                    publication.flush_with_loader(path, now, |generation, path, source| {
+                        generation.load_with_lease(path, source, |_| Err(kind.into()))
+                    });
+                assert!(replacement.is_none());
+                assert_eq!(publication.deadline(), None);
+            }
+        });
+    }
 
     #[test]
     fn unavailable_lease_reports_only_settings_that_were_deferred() {

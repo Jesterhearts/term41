@@ -15,6 +15,102 @@ use super::publication::ConfigPublication;
 use super::publication::confirmed_save;
 use super::publication::renamed_into_place;
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(super) struct ConfigFileWatch {
+    next_id: u64,
+    active: Option<(u64, ConfigGeneration, std::fs::File)>,
+}
+
+#[cfg(target_os = "linux")]
+impl ConfigFileWatch {
+    pub(super) fn refresh(
+        &mut self,
+        watcher: &mut notify::RecommendedWatcher,
+        config_path: &Path,
+    ) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        use notify::Watcher as _;
+
+        let generation = ConfigGeneration::read(config_path);
+        if let Some((_, watched, _)) = &self.active
+            && generation
+                .as_ref()
+                .is_some_and(|file| watched.same_file(file))
+        {
+            return;
+        }
+        self.clear(watcher);
+        let Some(generation) = generation else {
+            return;
+        };
+        // Pin the inode while registering the watch. O_PATH does not count
+        // as a reader or writer, so it does not interfere with read leases.
+        let Ok(file) = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH)
+            .open(config_path)
+        else {
+            return;
+        };
+        if !generation.matches_file(&file) {
+            return;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let options = notify::WatchPathConfig::new(notify::RecursiveMode::NonRecursive)
+            .with_dereference_symlinks(true)
+            .with_user_data(id);
+        match watcher.watch_with(&fd_path(&file), options) {
+            Ok(()) => self.active = Some((id, generation, file)),
+            Err(error) => warn!(
+                "failed to watch config inode at {}: {error}",
+                config_path.display()
+            ),
+        }
+    }
+
+    pub(super) fn clear(
+        &mut self,
+        watcher: &mut notify::RecommendedWatcher,
+    ) {
+        use notify::Watcher as _;
+
+        if let Some((_, _, file)) = self.active.take() {
+            let _ = watcher.unwatch(&fd_path(&file));
+        }
+    }
+
+    pub(super) fn record(
+        &self,
+        publication: &mut ConfigPublication,
+        id: u64,
+        kind: EventKind,
+        generation: Option<ConfigGeneration>,
+        deadline: Instant,
+    ) {
+        use notify::event::AccessKind;
+        use notify::event::AccessMode;
+
+        if kind == EventKind::Access(AccessKind::Close(AccessMode::Write))
+            && let Some((active_id, watched, _)) = &self.active
+            && *active_id == id
+            && let Some(generation) = generation
+            && watched.same_file(&generation)
+        {
+            publication.saved_by_inode(generation, deadline);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn fd_path(file: &std::fs::File) -> PathBuf {
+    use std::os::fd::AsRawFd as _;
+
+    PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
 pub(super) struct WatchEventImpact {
     pub(super) path_tree_changed: bool,
     pub(super) base_changed: bool,

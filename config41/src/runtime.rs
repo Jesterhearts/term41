@@ -35,6 +35,8 @@ use publication::read_config_excluding_writers;
 use script_events::ScriptEvents;
 #[cfg(target_os = "linux")]
 use script_events::confirm_creation;
+#[cfg(target_os = "linux")]
+use watch_event::ConfigFileWatch;
 use watch_event::classify_watch_event;
 use watch_event::record_config_publication;
 
@@ -990,6 +992,8 @@ fn watch_config_events(
             }
         };
         if event.need_rescan() {
+            #[cfg(target_os = "linux")]
+            paths.config_file.clear(&mut watcher);
             discard_external_watches(&mut paths, &mut watcher, |_| true);
             if let Some(parent) = base.parent() {
                 restore_dir_watch(&mut watcher, parent, RecursiveMode::NonRecursive);
@@ -1001,6 +1005,17 @@ fn watch_config_events(
             catalog_events.rescan(deadline);
             script_events.rescan(deadline);
             script_scan.requested = true;
+            continue;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(id) = event.user_data() {
+            paths.config_file.record(
+                &mut publication,
+                id,
+                event.kind,
+                event_generation,
+                Instant::now() + WATCH_DEBOUNCE,
+            );
             continue;
         }
         // A replacement can remove paths from the next watch set. Classify
@@ -1054,6 +1069,8 @@ struct WatchPaths {
     base_links: BTreeSet<PathBuf>,
     config_target: Option<PathBuf>,
     config_links: BTreeSet<PathBuf>,
+    #[cfg(target_os = "linux")]
+    config_file: ConfigFileWatch,
     completions: BTreeMap<PathBuf, CompletionWatchPaths>,
     scripts: ScriptWatchPaths,
     external_dirs: BTreeSet<PathBuf>,
@@ -1243,6 +1260,8 @@ impl WatchPaths {
                 });
         }
         self.refresh_external_dirs(watcher, config_path);
+        #[cfg(target_os = "linux")]
+        self.config_file.refresh(watcher, config_path);
     }
 
     fn refresh_external_dirs(
@@ -3171,6 +3190,66 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn the_config_inode_watch_waits_for_alias_writers_and_follows_replacements() {
+        use std::fs;
+        use std::io::Write as _;
+
+        let external = tempfile::tempdir().unwrap();
+        let alias = external.path().join("alias");
+        with_watched_config_setup(
+            "config-inode",
+            |path| {
+                fs::create_dir(path.parent().unwrap()).unwrap();
+                fs::write(path, "font_size = 23").unwrap();
+            },
+            |path, current, changes, _| {
+                // A hard link may appear after the config was first loaded.
+                fs::hard_link(path, &alias).unwrap();
+                let mut draft = fs::File::create(&alias).unwrap();
+                writeln!(draft, "font_size = 26\nopacity = 0.7").unwrap();
+                assert_eq!(
+                    changes.recv_timeout(Duration::from_millis(350)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                drop(fs::OpenOptions::new().write(true).open(&alias).unwrap());
+                assert_eq!(
+                    changes.recv_timeout(Duration::from_millis(350)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                assert_eq!(current.lock().as_ref().unwrap().font_size, 23.0);
+                writeln!(draft, "background_opacity = 0.6").unwrap();
+                drop(draft);
+                wait_for_config(current, changes, "closed alias save", |config| {
+                    config.font_size == 26.0
+                        && config.opacity == 0.7
+                        && config.background_opacity == 0.6
+                        && config.reload == ConfigReload::Confirmed
+                });
+
+                let replacement = path.with_file_name("replacement");
+                let replacement_alias = external.path().join("replacement-alias");
+                fs::write(&replacement, "font_size = 28").unwrap();
+                fs::hard_link(&replacement, &replacement_alias).unwrap();
+                fs::rename(replacement, path).unwrap();
+                wait_for_config(current, changes, "atomic replacement", |config| {
+                    config.font_size == 28.0
+                });
+
+                fs::write(&alias, "font_size = 31").unwrap();
+                assert_eq!(
+                    changes.recv_timeout(Duration::from_millis(350)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                fs::write(replacement_alias, "font_size = 33").unwrap();
+                wait_for_config(current, changes, "save to replacement inode", |config| {
+                    config.font_size == 33.0 && config.reload == ConfigReload::Confirmed
+                });
+            },
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn config_uses_complete_writes_and_recovers_its_directory_watch() {
         use std::io::Write;
 
@@ -3698,13 +3777,15 @@ mod tests {
             let (sender, events) = watch_event_channel();
             let weak = std::sync::Arc::downgrade(&sender);
             let event_delivery = delivery.clone();
-            let watcher = watch_config_dir(&path, move |message| {
+            let mut watcher = watch_config_dir(&path, move |message| {
                 let _delivery = event_delivery.lock();
                 if let Some(sender) = weak.upgrade() {
                     let _ = sender.send(message);
                 }
             })
             .unwrap();
+            let mut paths = WatchPaths::default();
+            paths.refresh(&mut watcher, &path, None);
             *current.lock() = Some(load_startup_config(&path).0);
             let (changed, changes) = mpsc::channel();
             let watched_path = &path;
@@ -3715,7 +3796,7 @@ mod tests {
                     events,
                     watched_path,
                     shared_config,
-                    WatchPaths::default(),
+                    paths,
                     false,
                     ScriptWatchPaths::resolve,
                     |_| {
