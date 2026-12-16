@@ -339,11 +339,11 @@ pub(crate) fn translate_gl_del(
     upss: UserPreferredSupplementalSet,
 ) -> Option<SmolStr> {
     let charset = state.designated(state.single_shift.unwrap_or(state.gl_slot()));
-    if !matches!(
-        charset,
-        CharacterSet::IsoLatin1Supplemental | CharacterSet::Drcs(_, CharsetSize::Cs96)
-    ) {
-        return None;
+    match charset {
+        CharacterSet::IsoLatin1Supplemental | CharacterSet::Drcs(_, CharsetSize::Cs96) => {}
+        CharacterSet::UserPreferredSupplemental
+            if upss == UserPreferredSupplementalSet::IsoLatin1Supplemental => {}
+        _ => return None,
     }
     state.single_shift = None;
     translate_ascii_byte(0x7f, charset, nrc_mode, upss)
@@ -722,6 +722,20 @@ mod tests {
             assert_eq!(
                 &term.visible_row(0).cells()[..3],
                 &["\u{ff}", "X", "\u{ff}"]
+            );
+            assert_eq!(term.cursor_col(), 3);
+        }
+    }
+
+    #[test]
+    fn del_consumes_single_shift_when_upss_is_latin1() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(mode);
+            term.process(b"\x1b*<\x1bN\x7fX\x1bP1!uA\x1b\\\x1bN\x7fX");
+            assert_eq!(
+                &term.visible_row(0).cells()[..3],
+                &["\u{00d8}", "\u{00ff}", "X"]
             );
             assert_eq!(term.cursor_col(), 3);
         }

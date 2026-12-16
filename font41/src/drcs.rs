@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 use smol_str::SmolStr;
@@ -141,15 +142,19 @@ pub fn rasterize(
     let mut bitmap = vec![0u8; (draw_w * draw_h * 4) as usize];
 
     for y in 0..draw_h {
-        let src_y = y * gh / draw_h;
+        let src_rows = source_span(y, gh, draw_h);
         for x in 0..draw_w {
-            let src_x = x * gw / draw_w;
-            let src_idx = (src_y * gw + src_x) as usize;
-            if glyph.pixels.get(src_idx).copied().unwrap_or(0) == 0 {
-                continue;
+            let src_cols = source_span(x, gw, draw_w);
+            let has_ink = src_rows.clone().any(|src_y| {
+                src_cols.clone().any(|src_x| {
+                    let src_idx = (src_y * gw + src_x) as usize;
+                    glyph.pixels.get(src_idx).copied().unwrap_or(0) != 0
+                })
+            });
+            if has_ink {
+                let dst_idx = ((y * draw_w + x) * 4) as usize;
+                bitmap[dst_idx + 3] = 255;
             }
-            let dst_idx = ((y * draw_w + x) * 4) as usize;
-            bitmap[dst_idx + 3] = 255;
         }
     }
 
@@ -161,6 +166,18 @@ pub fn rasterize(
         bearing_y: ascent.floor() as i32 - offset_y,
         is_color: false,
     }
+}
+
+fn source_span(
+    position: u32,
+    source_len: u32,
+    target_len: u32,
+) -> Range<u32> {
+    let start = position * source_len / target_len;
+    let end = (position + 1) * source_len / target_len;
+    // Shrinking assigns every source pixel to a bucket. Enlarging keeps one
+    // sample per pixel.
+    start..end.max(start + 1)
 }
 
 fn resolve_glyph(
@@ -251,6 +268,33 @@ mod tests {
         assert_eq!(decode_cell("\u{f0001}"), None);
         assert_eq!(decode_cell("\u{f0001}\u{e007f}"), None);
         assert_eq!(decode_cell("X\0"), None);
+    }
+
+    #[test]
+    fn rasterize_preserves_a_single_pixel_when_downscaling() {
+        let glyph_id = 7;
+        let geometry = GeometryClass::Col80Line24;
+        let mut pixels = vec![0; 100];
+        pixels[99] = 1;
+        let glyphs = Arc::new(HashMap::from([(
+            (geometry, glyph_id),
+            GlyphDef {
+                glyph_id,
+                width: 10,
+                height: 10,
+                full_cell: false,
+                pixels,
+            },
+        )]));
+        let context = Context {
+            geometry,
+            glyphs: &glyphs,
+        };
+        let raster = rasterize(glyph_id, 8, 8, 6.0, Some(context));
+        let mut expected = vec![0; 8 * 8 * 4];
+        *expected.last_mut().unwrap() = 255;
+        assert_eq!((raster.width, raster.height), (8, 8));
+        assert_eq!(raster.bitmap, expected);
     }
 
     #[test]
