@@ -7,6 +7,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
 use std::thread::Thread;
@@ -17,6 +19,8 @@ use config41::ScriptPermissions;
 
 use super::MAX_SCRIPT_SOURCE_BYTES;
 use super::ScriptFile;
+use super::ScriptHandle;
+use super::spawn_script;
 
 // Keep independent capacity for directory listings and file reads. A blocked
 // filesystem call keeps its slot even after the scan that started it is gone.
@@ -36,7 +40,7 @@ pub(super) struct Discovery {
 struct Scan {
     id: u64,
     directory: PathBuf,
-    revision: u64,
+    revision: Arc<AtomicU64>,
     listed_revision: Option<u64>,
     listing_requested: bool,
     unread: VecDeque<ScriptFile>,
@@ -63,6 +67,12 @@ struct SourceRead {
 struct SourceResult {
     generation: Option<SourceGeneration>,
     source: io::Result<Option<String>>,
+    committed: Option<CommittedSource>,
+}
+
+struct CommittedSource {
+    permissions: ScriptPermissions,
+    worker: Option<ScriptHandle>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -79,6 +89,7 @@ struct SourceGeneration {
 pub(super) struct DiscoveryUpdate {
     pub files: Option<Vec<ScriptFile>>,
     pub sources: Vec<ScriptSource>,
+    pub started: Vec<ScriptHandle>,
 }
 
 pub(super) struct ScriptSource {
@@ -95,6 +106,9 @@ impl Discovery {
         permissions: &BTreeMap<String, ScriptPermissions>,
         render_thread: Arc<OnceLock<Thread>>,
     ) {
+        if let Some(scan) = &self.current {
+            scan.revision.fetch_add(1, Ordering::AcqRel);
+        }
         let Some(directory) = directory else {
             self.current = None;
             return;
@@ -102,7 +116,6 @@ impl Discovery {
         if let Some(scan) = &mut self.current
             && scan.directory == directory
         {
-            scan.revision += 1;
             scan.listing_requested = true;
             scan.permissions.clone_from(permissions);
             scan.render_thread = render_thread;
@@ -111,7 +124,7 @@ impl Discovery {
             self.current = Some(Scan {
                 id: self.next_id,
                 directory,
-                revision: 0,
+                revision: Arc::default(),
                 listed_revision: None,
                 listing_requested: true,
                 unread: VecDeque::new(),
@@ -146,20 +159,21 @@ impl Discovery {
         }) {
             Ok(entries) => self.listings.push(Listing {
                 scan_id: scan.id,
-                revision: scan.revision,
+                revision: scan.revision(),
                 entries,
             }),
             Err(error) => log::warn!("could not start Lua script discovery: {error}"),
         }
     }
 
-    pub fn poll(
+    pub fn poll_with_scripts(
         &mut self,
         read_source: impl Fn(&Path) -> io::Result<Option<String>> + Clone + Send + 'static,
+        scripts: &[ScriptHandle],
     ) -> DiscoveryUpdate {
         let mut update = DiscoveryUpdate::default();
         self.poll_listings(&mut update);
-        self.poll_reads(&read_source, &mut update);
+        self.poll_reads(&read_source, scripts, &mut update);
         self.retry_busy_reads();
         self.start_listing();
         self.start_reads(read_source, &mut update);
@@ -176,6 +190,14 @@ impl Discovery {
             self.current = None;
         }
         update
+    }
+
+    #[cfg(test)]
+    fn poll(
+        &mut self,
+        read_source: impl Fn(&Path) -> io::Result<Option<String>> + Clone + Send + 'static,
+    ) -> DiscoveryUpdate {
+        self.poll_with_scripts(read_source, &[])
     }
 
     fn poll_listings(
@@ -221,10 +243,11 @@ impl Discovery {
     fn poll_reads(
         &mut self,
         read_source: &(impl Fn(&Path) -> io::Result<Option<String>> + Clone + Send + 'static),
+        scripts: &[ScriptHandle],
         update: &mut DiscoveryUpdate,
     ) {
         self.reads.retain_mut(|read| {
-            let result = match read.result.try_recv() {
+            let mut result = match read.result.try_recv() {
                 Ok(result) => result,
                 Err(error) => return error == mpsc::TryRecvError::Empty,
             };
@@ -238,37 +261,37 @@ impl Discovery {
                 scan.finish_read(&read.file, result.source, update);
                 return false;
             }
-            if read.revision == scan.revision
-                || (read.checked_after_newer_listing && result.generation.is_some())
-            {
-                // A name-only listing cannot contradict the generation
-                // observed by the check. Keep its queued read if it was
-                // requested later, so any subsequent replacement is seen.
+            let permissions = scan.permissions_for(&read.file);
+            let committed = result
+                .committed
+                .take()
+                .filter(|started| started.permissions == permissions);
+            if read.revision == scan.revision() || committed.is_some() {
+                // A later listing still needs to check for changes after an
+                // asynchronous startup committed.
                 if scan
                     .listed_revision
                     .is_none_or(|listed| listed <= read.revision)
                 {
                     scan.unread.retain(|file| file.path != read.file.path);
                 }
-                scan.finish_read(&read.file, result.source, update);
+                if let Some(started) = committed
+                    && result.source.as_ref().is_ok_and(Option::is_some)
+                {
+                    update.started.extend(started.worker);
+                } else {
+                    scan.finish_read(&read.file, result.source, update);
+                }
                 return false;
             }
             // A newer reload may have replaced the path even after a recheck.
             // Keep the bytes and the read slot so another check needs only
             // metadata for an unchanged file and can run ahead of its listing.
             scan.unread.retain(|file| file.path != read.file.path);
-            let path = read.file.path.clone();
-            let read_source = read_source.clone();
-            match spawn_io("lua-source-check", scan.render_thread.clone(), move || {
-                if result.generation.is_some() {
-                    result.check(&path)
-                } else {
-                    read_script_source(&path, read_source)
-                }
-            }) {
+            match scan.start_source_check(read, result, read_source.clone(), scripts) {
                 Ok(result) => {
-                    read.revision = scan.revision;
-                    let first_check = *read.first_check_revision.get_or_insert(scan.revision);
+                    read.revision = scan.revision();
+                    let first_check = *read.first_check_revision.get_or_insert(read.revision);
                     // Once a later listing still includes this path, a check
                     // started after that listing can make progress even when
                     // further reloads keep overtaking it.
@@ -337,7 +360,7 @@ impl Discovery {
             }) {
                 Ok(result) => self.reads.push(SourceRead {
                     scan_id: Some(scan.id),
-                    revision: scan.revision,
+                    revision: scan.revision(),
                     first_check_revision: None,
                     checked_after_newer_listing: false,
                     file,
@@ -350,6 +373,64 @@ impl Discovery {
 }
 
 impl Scan {
+    fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Acquire)
+    }
+
+    fn start_source_check(
+        &self,
+        read: &SourceRead,
+        result: SourceResult,
+        read_source: impl FnOnce(&Path) -> io::Result<Option<String>> + Send + 'static,
+        scripts: &[ScriptHandle],
+    ) -> io::Result<mpsc::Receiver<SourceResult>> {
+        let can_commit = read.checked_after_newer_listing && result.generation.is_some();
+        let file = read.file.clone();
+        let revision = self.revision();
+        let scan_revision = self.revision.clone();
+        let render_thread = self.render_thread.clone();
+        let permissions = self.permissions_for(&file);
+        let reuse = match &result.source {
+            Ok(Some(source)) if can_commit => scripts
+                .binary_search_by(|handle| handle.script.name.cmp(&file.name))
+                .ok()
+                .map(|index| &scripts[index])
+                .filter(|handle| handle.reuses_source(&file, source, permissions))
+                .map(|handle| handle.live.clone()),
+            _ => None,
+        };
+        spawn_io("lua-source-check", render_thread.clone(), move || {
+            let mut result = if result.generation.is_some() {
+                result.check(&file.path)
+            } else {
+                read_script_source(&file.path, read_source)
+            };
+            // A matching revision commits startup on this thread, next to
+            // the generation check. Waiting for another render poll would
+            // let reloads repeatedly overtake the check.
+            if can_commit
+                && result.generation.is_some()
+                && scan_revision.load(Ordering::Acquire) == revision
+            {
+                let still_live = reuse.is_some_and(|live| live.load(Ordering::Acquire));
+                let worker = match &result.source {
+                    Ok(Some(source)) if !still_live => Some(spawn_script(
+                        file,
+                        Ok(source.clone()),
+                        permissions,
+                        render_thread,
+                    )),
+                    _ => None,
+                };
+                result.committed = Some(CommittedSource {
+                    permissions,
+                    worker,
+                });
+            }
+            result
+        })
+    }
+
     fn needs_listing(
         &self,
         listing: &Listing,
@@ -416,17 +497,23 @@ impl Scan {
         file: ScriptFile,
         source: io::Result<Option<String>>,
     ) -> ScriptSource {
-        let permissions = self
-            .permissions
-            .get(&file.name)
-            .copied()
-            .unwrap_or_default();
+        let permissions = self.permissions_for(&file);
         ScriptSource {
             file,
             source,
             permissions,
             render_thread: self.render_thread.clone(),
         }
+    }
+
+    fn permissions_for(
+        &self,
+        file: &ScriptFile,
+    ) -> ScriptPermissions {
+        self.permissions
+            .get(&file.name)
+            .copied()
+            .unwrap_or_default()
     }
 }
 
@@ -444,6 +531,7 @@ impl SourceResult {
                 io::ErrorKind::WouldBlock,
                 "script changed during discovery",
             )),
+            committed: None,
         }
     }
 }
@@ -460,7 +548,12 @@ fn read_script_source(
 ) -> SourceResult {
     let generation = source_generation(path);
     let source = read_source(path);
-    SourceResult { generation, source }.check(path)
+    SourceResult {
+        generation,
+        source,
+        committed: None,
+    }
+    .check(path)
 }
 
 #[cfg(unix)]
@@ -624,6 +717,26 @@ mod tests {
 
     #[test]
     fn repeated_reloads_leave_a_listing_and_its_reads_room_to_finish() {
+        check_repeated_reload_startup(StartupReload::Unchanged);
+    }
+
+    #[test]
+    fn repeated_reloads_revalidate_a_replacement_after_the_last_check() {
+        check_repeated_reload_startup(StartupReload::Replace);
+    }
+
+    #[test]
+    fn a_reload_revoking_permissions_discards_an_uncollected_startup() {
+        check_repeated_reload_startup(StartupReload::Revoke);
+    }
+
+    enum StartupReload {
+        Unchanged,
+        Replace,
+        Revoke,
+    }
+
+    fn check_repeated_reload_startup(reload: StartupReload) {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("script.lua");
         let mut discovery = Discovery::default();
@@ -667,8 +780,8 @@ mod tests {
             assert!(update.sources.is_empty());
             (complete, result) = hold_read(&mut discovery);
         }
-        // A check started after the newer listing confirms the cached source.
-        // Another request can overtake that check without starving it.
+        // A check started after the newer listing reaches the startup path
+        // even if another request overtakes it.
         discovery.request(directory.clone(), &permissions, Arc::default());
         older.send(Ok(stale_files)).unwrap();
         newest.send(Ok(files)).unwrap();
@@ -678,15 +791,59 @@ mod tests {
         assert!(update.sources.is_empty());
         let (_later, _) = hold_listing(&mut discovery);
         let (complete, checked) = hold_read(&mut discovery);
-        discovery.request(directory, &permissions, Arc::default());
+        if matches!(reload, StartupReload::Replace) {
+            let replacement = root.path().join("replacement");
+            fs::write(&replacement, "return 2").unwrap();
+            fs::rename(replacement, &path).unwrap();
+        }
+        discovery.request(directory.clone(), &permissions, Arc::default());
         let (_latest, _) = hold_listing(&mut discovery);
         complete.send(checked).unwrap();
         let update = discovery.poll(unexpected_read);
-        let [script] = &update.sources[..] else {
-            panic!("the completed recheck must not wait for the next listing");
-        };
-        assert_eq!(script.source.as_ref().unwrap().as_deref(), Some("return 1"));
-        assert_eq!(script.permissions, latest_permissions);
+        assert!(update.sources.is_empty());
+        assert!(update.started.is_empty());
+
+        let (complete, checked) = hold_read(&mut discovery);
+        if matches!(reload, StartupReload::Replace) {
+            assert!(checked.committed.is_none());
+            complete.send(checked).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let update = discovery.poll(read_source);
+                assert!(update.started.is_empty());
+                if let [script] = &update.sources[..] {
+                    assert_eq!(script.source.as_ref().unwrap().as_deref(), Some("return 2"));
+                    assert_eq!(script.permissions, latest_permissions);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "Lua discovery stalled");
+                thread::park_timeout(Duration::from_millis(1));
+            }
+        } else {
+            if matches!(reload, StartupReload::Revoke) {
+                permissions.clear();
+            }
+            // A reload with the same permissions can collect a startup
+            // that committed with the source check.
+            discovery.request(directory, &permissions, Arc::default());
+            complete.send(checked).unwrap();
+            let mut update = discovery.poll(unexpected_read);
+            let mut expected_permissions = latest_permissions;
+            if matches!(reload, StartupReload::Revoke) {
+                // Collection must still respect the permissions on reload.
+                assert!(update.started.is_empty());
+                assert!(update.sources.is_empty());
+                let (complete, checked) = hold_read(&mut discovery);
+                complete.send(checked).unwrap();
+                update = discovery.poll(unexpected_read);
+                expected_permissions = ScriptPermissions::default();
+            }
+            let [script] = &update.started[..] else {
+                panic!("startup stalled behind a pending listing");
+            };
+            assert_eq!(script.source.as_deref(), Some("return 1"));
+            assert_eq!(script.permissions, expected_permissions);
+        }
     }
 
     #[cfg(unix)]

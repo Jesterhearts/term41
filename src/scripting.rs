@@ -105,6 +105,18 @@ struct ScriptHandle {
 }
 
 impl ScriptHandle {
+    fn reuses_source(
+        &self,
+        file: &ScriptFile,
+        source: &str,
+        permissions: ScriptPermissions,
+    ) -> bool {
+        self.script.path == file.path
+            && self.live.load(Ordering::Acquire)
+            && Some(source) == self.source.as_deref()
+            && permissions == self.permissions
+    }
+
     fn status_for(
         &mut self,
         input: &ScriptInput,
@@ -170,7 +182,10 @@ impl ScriptRuntime {
         permissions: &BTreeMap<String, ScriptPermissions>,
         render_thread_handle: Arc<OnceLock<Thread>>,
     ) {
-        if scripts_dir.is_none() {
+        let disabled = scripts_dir.is_none();
+        self.discovery
+            .request(scripts_dir, permissions, render_thread_handle);
+        if disabled {
             self.scripts.clear();
         }
         // Revoked permissions take effect even if reading the new files is
@@ -182,8 +197,6 @@ impl ScriptRuntime {
                 .unwrap_or_default()
                 == script.permissions
         });
-        self.discovery
-            .request(scripts_dir, permissions, render_thread_handle);
     }
 
     fn install_discovered_scripts(
@@ -194,6 +207,15 @@ impl ScriptRuntime {
             let paths: BTreeSet<_> = files.iter().map(|file| &file.path).collect();
             self.scripts
                 .retain(|handle| paths.contains(&handle.script.path));
+        }
+        for handle in update.started {
+            let index = self
+                .scripts
+                .binary_search_by(|existing| existing.script.name.cmp(&handle.script.name));
+            match index {
+                Ok(index) => self.scripts[index] = handle,
+                Err(index) => self.scripts.insert(index, handle),
+            }
         }
         for ScriptSource {
             file,
@@ -214,11 +236,9 @@ impl ScriptRuntime {
             match index {
                 Ok(index) => {
                     let handle = &self.scripts[index];
-                    if handle.live.load(Ordering::Acquire)
-                        && source
-                            .as_ref()
-                            .is_ok_and(|source| Some(source) == handle.source.as_ref())
-                        && permissions == handle.permissions
+                    if source
+                        .as_ref()
+                        .is_ok_and(|source| handle.reuses_source(&file, source, permissions))
                     {
                         continue;
                     }
@@ -238,7 +258,9 @@ impl ScriptRuntime {
         &mut self,
         mut input: ScriptInput,
     ) -> ScriptOutput {
-        let discovered = self.discovery.poll(discovery::read_source);
+        let discovered = self
+            .discovery
+            .poll_with_scripts(discovery::read_source, &self.scripts);
         self.install_discovered_scripts(discovered);
         if let Some(previous) = &self.latest_input {
             input.generation = previous.generation;
@@ -860,7 +882,9 @@ mod tests {
     ) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let update = runtime.discovery.poll(read_source.clone());
+            let update = runtime
+                .discovery
+                .poll_with_scripts(read_source.clone(), &runtime.scripts);
             runtime.install_discovered_scripts(update);
             if ready(runtime) {
                 return;
