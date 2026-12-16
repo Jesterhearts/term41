@@ -901,6 +901,12 @@ fn read_terminal_reply_from_fd(
     let mut bytes = Vec::new();
     let mut frame = None::<StringReplyFrame>;
     let mut utf8 = *stream_utf8;
+    // A prior probe or a menu read may have buffered the start of a paste.
+    let mut paste = ProbePaste::default();
+    for &byte in unread.iter() {
+        paste.push(byte);
+    }
+    paste.delimiter.utf8 = *stream_utf8;
     while Instant::now() < deadline && bytes.len() < 64 * 1024 {
         // Leave input after the reply in the TTY, including partial key
         // sequences.
@@ -912,6 +918,13 @@ fn read_terminal_reply_from_fd(
         if reply_tail.discard(&byte)?.is_empty() {
             // The next input byte starts at the live stream boundary, not
             // after any partial key kept in unread while discarding the reply.
+            utf8 = *stream_utf8;
+            paste.delimiter.utf8 = *stream_utf8;
+            continue;
+        }
+        if frame.is_none() && paste.push(byte[0]) {
+            unread.extend(bytes.drain(..));
+            unread.push_back(byte[0]);
             utf8 = *stream_utf8;
             continue;
         }
@@ -931,6 +944,7 @@ fn read_terminal_reply_from_fd(
             let header = bytes.split_off(bytes.len() - len);
             unread.extend(bytes.drain(..));
             utf8 = *stream_utf8;
+            paste = ProbePaste::default();
             frame = reply_tail.begin_frame(reply, kind, header);
             continue;
         }
@@ -1620,28 +1634,32 @@ fn demo_event(event: Event) -> DemoEvent {
 
 #[cfg(unix)]
 const PASTE_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+#[cfg(unix)]
+const PASTE_START: &[u8] = b"\x1b[200~";
+#[cfg(unix)]
+const PASTE_END: &[u8] = b"\x1b[201~";
 
 #[cfg(unix)]
 struct PendingPaste {
-    end: PasteEnd,
+    end: PasteDelimiter,
     idle_until: Instant,
 }
 
 #[cfg(unix)]
 #[derive(Default)]
-struct PasteEnd {
+struct PasteDelimiter {
     utf8: Utf8Boundary,
     matched: usize,
     c1: bool,
 }
 
 #[cfg(unix)]
-impl PasteEnd {
+impl PasteDelimiter {
     fn push(
         &mut self,
         byte: u8,
+        delimiter: &[u8],
     ) -> Option<usize> {
-        const END: &[u8] = b"\x1b[201~";
         let continuation = self.utf8.continuation(byte);
         match byte {
             0x1b => {
@@ -1652,16 +1670,38 @@ impl PasteEnd {
                 self.matched = 2;
                 self.c1 = true;
             }
-            _ if self.matched != 0 && END[self.matched] == byte => {
+            _ if self.matched != 0 && delimiter[self.matched] == byte => {
                 self.matched += 1;
-                if self.matched == END.len() {
+                if self.matched == delimiter.len() {
                     self.matched = 0;
-                    return Some(END.len() - usize::from(self.c1));
+                    return Some(delimiter.len() - usize::from(self.c1));
                 }
             }
             _ => self.matched = 0,
         }
         None
+    }
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+struct ProbePaste {
+    delimiter: PasteDelimiter,
+    active: bool,
+}
+
+#[cfg(unix)]
+impl ProbePaste {
+    fn push(
+        &mut self,
+        byte: u8,
+    ) -> bool {
+        let delimiter = if self.active { PASTE_END } else { PASTE_START };
+        if self.delimiter.push(byte, delimiter).is_some() {
+            self.active = !self.active;
+            return true;
+        }
+        self.active
     }
 }
 
@@ -1708,7 +1748,7 @@ impl DemoInput {
         }
         for (index, &byte) in bytes.iter().enumerate() {
             if let Some(paste) = &mut self.paste {
-                if paste.end.push(byte).is_some() {
+                if paste.end.push(byte, PASTE_END).is_some() {
                     self.paste = None;
                 }
                 continue;
@@ -1752,7 +1792,7 @@ impl DemoInput {
                         action: '~',
                     } if intermediates.as_slice().is_empty() && params.iter().eq([&[200][..]]) => {
                         self.paste = Some(PendingPaste {
-                            end: PasteEnd::default(),
+                            end: PasteDelimiter::default(),
                             idle_until: now + PASTE_IDLE_TIMEOUT,
                         });
                     }

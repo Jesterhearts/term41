@@ -44,6 +44,7 @@ mod enabled {
     #[derive(Default)]
     struct TabCtrlCPerf {
         pending_hits: VecDeque<Instant>,
+        latest_ambiguous_hit: Option<Instant>,
         caret_at: Option<Instant>,
     }
 
@@ -54,8 +55,15 @@ mod enabled {
         ) {
             self.pending_hits
                 .retain(|start| now.saturating_duration_since(*start) < ECHO_TIMEOUT);
+            if self
+                .latest_ambiguous_hit
+                .is_some_and(|start| now.saturating_duration_since(start) >= ECHO_TIMEOUT)
+            {
+                self.latest_ambiguous_hit = None;
+            }
             if self.pending_hits.is_empty() {
                 self.caret_at = None;
+                self.latest_ambiguous_hit = None;
             }
         }
 
@@ -74,13 +82,18 @@ mod enabled {
             }
             // An echo carries no press identity. If more than one press or
             // marker could explain it, there is no usable latency sample.
-            let observation = if markers == 1 && self.pending_hits.len() == 1 {
-                self.pending_hits.pop_front()
-            } else {
-                None
-            };
-            self.pending_hits.clear();
-            observation.map(|start| now.saturating_duration_since(start))
+            if markers == 1 && self.pending_hits.len() == 1 && self.latest_ambiguous_hit.is_none() {
+                return self
+                    .pending_hits
+                    .pop_front()
+                    .map(|start| now.saturating_duration_since(start));
+            }
+            // Drain only the observed markers. Keep the newest timestamps as
+            // the latest possible expiry for echoes whose identity is unknown.
+            let drained = markers.min(self.pending_hits.len());
+            self.pending_hits.drain(..drained);
+            self.latest_ambiguous_hit = self.pending_hits.iter().copied().max();
+            None
         }
     }
 
@@ -248,6 +261,40 @@ mod enabled {
             tab.pending_hits
                 .extend([now - Duration::from_millis(4), fresh]);
             assert_eq!(tab.take_observation(now, b"press-4:\x03"), None);
+        }
+
+        #[test]
+        fn overlapping_presses_remain_ambiguous_until_their_echoes_drain() {
+            let first = Instant::now();
+            let second = first + Duration::from_millis(1);
+            let third = second + Duration::from_millis(1);
+            let mut tab = TabCtrlCPerf::default();
+            tab.pending_hits.extend([first, second]);
+            assert_eq!(tab.take_observation(second, b"^C"), None);
+
+            tab.pending_hits.push_back(third);
+            assert_eq!(tab.take_observation(third, b"^C"), None);
+            assert_eq!(tab.take_observation(third, b"\x03"), None);
+
+            let next = third + Duration::from_millis(1);
+            tab.pending_hits.push_back(next);
+            assert_eq!(tab.take_observation(next, b"^C"), Some(Duration::ZERO));
+        }
+
+        #[test]
+        fn expired_ambiguous_presses_do_not_hide_a_fresh_echo() {
+            let first = Instant::now();
+            let second = first + Duration::from_millis(1);
+            let fresh = second + ECHO_TIMEOUT - Duration::from_millis(1);
+            let mut tab = TabCtrlCPerf::default();
+            tab.pending_hits.extend([first, second]);
+            assert_eq!(tab.take_observation(second, b"^C"), None);
+
+            tab.pending_hits.push_back(fresh);
+            assert_eq!(
+                tab.take_observation(second + ECHO_TIMEOUT, b"^C"),
+                Some(Duration::from_millis(1))
+            );
         }
 
         #[cfg(unix)]
