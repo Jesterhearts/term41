@@ -447,7 +447,7 @@ pub fn is_cell_match(
     screen_col: u32,
 ) -> bool {
     searchable_position(search, screen, viewport, screen_row, screen_col)
-        .is_some_and(|row| is_absolute_cell_match(search, row, screen_col))
+        .is_some_and(|point| is_absolute_cell_match(search, point.row, point.col))
 }
 
 /// Test a cell using its document row, or its absolute grid row on the
@@ -478,7 +478,7 @@ pub fn is_cell_active_match(
     screen_col: u32,
 ) -> bool {
     searchable_position(search, screen, viewport, screen_row, screen_col)
-        .is_some_and(|row| is_absolute_cell_active_match(search, row, screen_col))
+        .is_some_and(|point| is_absolute_cell_active_match(search, point.row, point.col))
 }
 
 fn searchable_position(
@@ -487,15 +487,25 @@ fn searchable_position(
     viewport: &Viewport,
     screen_row: u32,
     col: u32,
-) -> Option<u64> {
+) -> Option<SelectionPoint> {
     let id = search_row(search, screen, viewport, screen_row)?;
     let row = if search.on_alt_screen {
         &screen.grid.rows[absolute_row_to_local(screen, id)?]
     } else {
         super::rendered::rendered_row_ref(screen, id)?
     };
-    let col = col as usize;
-    (col < searchable_cells(row, viewport.cols).len() && !is_reserved_cell(row, col)).then_some(id)
+    if col >= row.line_attr.display_cols(viewport.cols) {
+        return None;
+    }
+    let columns_per_cell = u32::from(row.line_attr.text_layout().0.columns_per_cell());
+    let (offset, col) = row.text_hit(col * columns_per_cell);
+    if offset == 0 && col as usize >= searchable_cells(row, viewport.cols).len() {
+        return None;
+    }
+    Some(SelectionPoint {
+        row: id.checked_sub(u64::from(offset))?,
+        col,
+    })
 }
 
 fn search_row(
@@ -975,6 +985,12 @@ mod tests {
                 end_col: 3,
             }]
         );
+        for col in 0..4 {
+            assert_eq!(
+                is_cell_match(&term.search, term.active(), term.viewport(), 1, col),
+                col >= 2,
+            );
+        }
 
         term.update_search(SearchAction::Open);
         term.update_search(SearchAction::Append("A"));
@@ -983,8 +999,30 @@ mod tests {
         crate::publish_terminal_snapshot(&mut term.inner, &mut publisher);
         output.update();
         let snapshot = output.read();
-        for row in &snapshot.rows[..2] {
-            assert_eq!(&row.active_match[..3], &[true, true, false]);
+        for (row, snapshot_row) in snapshot.rows[..2].iter().enumerate() {
+            assert_eq!(&snapshot_row.active_match[..3], &[true, true, false]);
+            for col in 0..3 {
+                assert_eq!(
+                    is_cell_match(
+                        &term.search,
+                        term.active(),
+                        term.viewport(),
+                        row as u32,
+                        col
+                    ),
+                    snapshot_row.matched[col as usize]
+                );
+                assert_eq!(
+                    is_cell_active_match(
+                        &term.search,
+                        term.active(),
+                        term.viewport(),
+                        row as u32,
+                        col
+                    ),
+                    snapshot_row.active_match[col as usize]
+                );
+            }
         }
     }
 

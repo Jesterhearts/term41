@@ -152,10 +152,13 @@ fn resize_scrolling_grid(
             .row
             .saturating_sub(popped + visible_start)
             .min(new_rows as usize - 1) as u32;
-        if width_changed {
-            let row = grid.rows.get(visible_start + cursor.row as usize);
+        let cursor_row = visible_start + cursor.row as usize;
+        let moved = position.row != popped + cursor_row;
+        if width_changed || moved {
+            let row = grid.rows.get(cursor_row);
             let cols = row.map_or(new_cols, |row| row.line_attr.display_cols(new_cols));
-            cursor.col = insertion_column(position.col as u32, cols, row);
+            // Pending wrap belongs to the original row.
+            cursor.col = insertion_column(position.col as u32, cols, row.filter(|_| !moved));
         }
     };
     restore_cursor(&mut screen.cursor, cursor_index);
@@ -262,6 +265,23 @@ mod tests {
     use super::rendered_scrollback_len;
     use crate::test_support::TestTerm;
     use crate::test_support::place_test_image;
+
+    #[test]
+    fn shrinking_height_clamps_cursor_on_new_double_width_row() {
+        for scrollback in [0, 100] {
+            let mut term = TestTerm::new(8, 4, scrollback, 16, 8);
+            term.process(b"\x1b[3;1H\x1b#6AB\x1b[4;1HZ\x1b[1;8H\x1b7");
+
+            term.resize(8, 2);
+
+            assert_eq!(term.cursor(), (0, 3));
+            term.process(b"X");
+            assert!(term.row_text(0).starts_with("AB X"));
+            assert!(term.row_text(1).starts_with('Z'));
+            term.process(b"\x1b8");
+            assert_eq!(term.cursor(), (0, 3));
+        }
+    }
 
     #[test]
     fn narrowing_live_mixed_rows_bounds_storage_and_keeps_positions() {

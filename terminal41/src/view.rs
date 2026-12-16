@@ -10,6 +10,7 @@ use crate::VisibleImage;
 use crate::lifecycle_ops;
 use crate::prompt;
 use crate::screen;
+use crate::screen::row::CellSpace;
 use crate::selection;
 
 /// A command-block boundary relative to the current viewport.
@@ -661,7 +662,7 @@ pub fn shell_prompt_is_empty(terminal: &crate::Terminal) -> bool {
     meta.command_row == Some(absolute)
         && terminal.active.cursor.col == col
         && terminal.active.grid.rows.get(local).is_some_and(|row| {
-            if row.content_len() <= col {
+            if row.printed_len() <= col as usize {
                 return true;
             }
             let Some((right_row, right)) = &terminal.shell_prompt_trust.right_prompt else {
@@ -673,9 +674,13 @@ pub fn shell_prompt_is_empty(terminal: &crate::Terminal) -> bool {
                 && row
                     .cells
                     .iter()
+                    .zip(&row.spaces)
                     .enumerate()
                     .skip(col as usize)
-                    .all(|(index, cell)| cell == " " || right.contains(&(index as u32)))
+                    .all(|(index, (cell, space))| {
+                        right.contains(&(index as u32))
+                            || (cell == " " && *space != CellSpace::Printed)
+                    })
         })
 }
 
@@ -685,4 +690,30 @@ pub fn shell_prompt_document_row(terminal: &crate::Terminal) -> Option<u64> {
     let prompt = terminal.metadata.current_prompt_row?;
     let local = prompt.checked_sub(terminal.active.grid.total_popped as u64)?;
     Some(crate::screen::active_block_document_base(&terminal.active) + local)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shell_prompt_is_empty;
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn printed_spaces_count_as_shell_input() {
+        for right_prompt in [
+            b"".as_slice(),
+            b"\x1b[1;71H\x1b]133;R;start;term41=local\x07 clock \x1b]133;R;end;term41=local\x07\x1b[1;4H",
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("local"));
+            term.process(b"\x1b]133;A\x07p> \x1b]133;B;term41=local\x07");
+            term.process(right_prompt);
+            assert!(term.trusted_shell_prompt());
+            assert!(shell_prompt_is_empty(&term.inner));
+
+            term.process(b"  \x1b[1;4H");
+            assert!(!shell_prompt_is_empty(&term.inner));
+            term.process(b"\x1b[2X");
+            assert!(shell_prompt_is_empty(&term.inner));
+        }
+    }
 }

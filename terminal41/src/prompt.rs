@@ -231,6 +231,14 @@ impl<'a> RenderedRowInfo<'a> {
     ) -> impl DoubleEndedIterator<Item = &'a crate::Row> + ExactSizeIterator {
         self.rows.range(self.local..self.len)
     }
+
+    fn prompt_rows(&self) -> impl Iterator<Item = &'a Row> {
+        std::iter::once(self.row).chain(
+            self.following_rows()
+                .skip(1)
+                .take_while(|row| !row.prompt_start),
+        )
+    }
 }
 
 /// Find the nearest prompt marker at or above a viewport row in the rendered
@@ -545,7 +553,7 @@ fn rendered_output_start_point(
     screen: &Screen,
 ) -> Option<TextPoint> {
     let info = rendered_row_info(screen, prompt.rendered_row)?;
-    for (offset, row) in info.following_rows().enumerate() {
+    for (offset, row) in info.prompt_rows().enumerate() {
         if row.output_start {
             return Some(TextPoint {
                 row: prompt.rendered_row + offset as u64,
@@ -563,7 +571,7 @@ fn rendered_command_start_point(
     screen: &Screen,
 ) -> Option<TextPoint> {
     let info = rendered_row_info(screen, prompt.rendered_row)?;
-    for (offset, row) in info.following_rows().enumerate() {
+    for (offset, row) in info.prompt_rows().enumerate() {
         if let Some(col) = valid_command_start_col(row) {
             return Some(TextPoint {
                 row: prompt.rendered_row + offset as u64,
@@ -612,8 +620,15 @@ fn rendered_output_end_point(
             screen::active_block_document_base(screen) - screen.grid.total_popped as u64;
         finished
     });
-    let info = rendered_row_info(screen, prompt.rendered_row)?;
-    let Some(finished) = active_finish.or(info.archived_finish) else {
+    let mut info = rendered_row_info(screen, prompt.rendered_row)?;
+    let mut finished = active_finish.or(info.archived_finish);
+    let prompt_rows = info.prompt_rows().count();
+    if info.local + prompt_rows < info.len {
+        info.len = info.local + prompt_rows;
+        let next_row = prompt.rendered_row + prompt_rows as u64;
+        finished = finished.filter(|finish| finish.row < next_row);
+    }
+    let Some(finished) = finished else {
         return Some(rendered_block_text_end(prompt, info));
     };
     Some(trim_padding_before_finish(screen, finished))
@@ -1407,6 +1422,32 @@ mod tests {
             command_and_output_text_at(0, &term.metadata.command_metas, &term.active).as_deref(),
             Some("cargoout")
         );
+    }
+
+    #[test]
+    fn page_memory_keeps_command_markers_with_their_own_prompt() {
+        let mut term = TestTerm::new(20, 6, 100, 16, 8);
+        term.process(b"\x1b[V\x1b]133;A\x07first\r\n");
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07run\x1b]133;C\x07result\r\n");
+        term.process(b"\x1b]133;A\x07third");
+        assert!(screen::page_memory_active(term.active()));
+
+        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        assert_eq!(document.blocks.len(), 3);
+        assert_eq!(document.blocks[0].command, None);
+        assert_eq!(document.blocks[0].output, None);
+        let mut selected = None;
+        select_command_for_prompt(
+            &mut selected,
+            document.blocks[0].prompt,
+            &term.metadata.command_metas,
+            &term.active,
+        );
+        assert!(selected.is_none());
+        let second = &document.blocks[1];
+        assert_eq!(second.command.as_ref().unwrap().text, "run");
+        assert_eq!(second.output.as_deref(), Some("result"));
+        assert_eq!(second.command_and_output.as_deref(), Some("runresult"));
     }
 
     #[test]
