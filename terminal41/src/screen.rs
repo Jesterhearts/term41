@@ -327,6 +327,10 @@ pub(super) fn status_line_writable(screen: &Screen) -> bool {
     screen.status_display == StatusDisplayKind::HostWritable && screen.status_line.is_some()
 }
 
+pub(super) fn status_line_selected(screen: &Screen) -> bool {
+    screen.active_display == ActiveDisplay::Status && status_line_writable(screen)
+}
+
 pub(super) fn status_line_rows(screen: &Screen) -> u32 {
     u32::from(status_line_visible(screen))
 }
@@ -1042,7 +1046,10 @@ pub(super) fn clear_visible(
     }
 }
 
-fn reset_alt_entry_state(screen: &mut Screen) {
+fn reset_alt_entry_state(
+    screen: &mut Screen,
+    palette: &ColorPalette,
+) {
     screen.active_display = ActiveDisplay::Main;
     screen.cursor = Cursor::default();
     screen.fg = screen.grid.default_fg;
@@ -1055,6 +1062,13 @@ fn reset_alt_entry_state(screen: &mut Screen) {
     screen.current_hyperlink = None;
     screen.cursor_visible = true;
     screen.last_char = None;
+    if let Some(status) = screen.status_line.as_mut() {
+        *status = StatusLine::new(
+            status.row.len(),
+            palette.status_line_fg(),
+            palette.status_line_bg(),
+        );
+    }
 }
 
 pub(super) fn ensure_cursor_row_exists(
@@ -1161,7 +1175,7 @@ pub(super) fn set_private_mode(
             switch_screen(enable, active, stash, viewport, on_alt);
             if enable && *on_alt {
                 clear_visible(active, viewport);
-                reset_alt_entry_state(active);
+                reset_alt_entry_state(active, palette);
             }
         }
         ScreenPrivateMode::SaveCursor => {
@@ -1185,7 +1199,7 @@ pub(super) fn set_private_mode(
                 active.grid.default_bg = palette.bg;
                 active.grid.default_bg_source = ColorSource::Default;
                 clear_visible(active, viewport);
-                reset_alt_entry_state(active);
+                reset_alt_entry_state(active, palette);
             } else if *on_alt {
                 clear_visible(active, viewport);
                 switch_screen(false, active, stash, viewport, on_alt);
@@ -1581,6 +1595,24 @@ mod integration_tests {
         assert_eq!(term.row_text(0), "abcdefghiY");
         assert_eq!(term.cursor(), (0, 10));
         assert!(!term.visible_row(0).wrapped);
+    }
+
+    #[test]
+    fn resets_do_not_turn_autowrap_off_at_the_edge_into_pending_wrap() {
+        for reset in [b"\x1b[!p".as_slice(), b"\x1b[64;1\"p"] {
+            for (setup, row) in [
+                (b"\x1b[?7labcd".as_slice(), "abcX"),
+                (b"\x1b[?69h\x1b[2;3s\x1b[2G\x1b[?7lab", " aX "),
+            ] {
+                let mut term = TestTerm::new(4, 3, 0, 16, 8);
+                term.process(setup);
+                term.process(reset);
+                term.process(b"X");
+                assert_eq!(term.row_text(0), row);
+                assert_eq!(term.row_text(1), "    ");
+                assert!(!term.visible_row(0).wrapped);
+            }
+        }
     }
 
     #[test]
@@ -2962,15 +2994,27 @@ mod integration_tests {
     #[test]
     fn alt_screen_1049_reentry_routes_output_to_the_main_display() {
         let mut term = TestTerm::new(8, 4, 100, 16, 8);
-        term.process(b"\x1b[?1049h\x1b[2$~\x1b[1$}OLD");
+        term.process(
+            b"\x1b[?1049h\x1b[2$~\x1b[1$}\x1b[1;31;44;58;5;12m\x1b]8;;https://example.org\x1b\\OLD\x1b7",
+        );
         assert_eq!(status_line_text(&term).unwrap().trim_end(), "OLD");
 
         term.process(b"\x1b[?1049l\x1b[?1049hMAIN");
         assert_eq!(term.row_text(0), "MAIN    ");
         assert_eq!(status_line_text(&term).unwrap().trim_end(), "");
 
-        term.process(b"\x1b[1$}NEW");
+        let status = term.active.status_line.as_ref().unwrap();
+        assert_eq!(status.row.bg, [term.palette.status_line_bg(); 8]);
+        assert_eq!(status.saved_cursor, None);
+
+        term.process(b"\x1b[1$}\x1b[b\x1b8NEW");
         assert_eq!(status_line_text(&term).unwrap().trim_end(), "NEW");
+        let status = term.active.status_line.as_ref().unwrap();
+        assert_eq!(status.row.fg[0], term.palette.status_line_fg());
+        assert_eq!(status.row.bg[0], term.palette.status_line_bg());
+        assert_eq!(status.row.attrs[0], CellAttrs::empty());
+        assert_eq!(status.row.underline_color[0], None);
+        assert_eq!(status.row.links[0], None);
     }
 
     #[test]

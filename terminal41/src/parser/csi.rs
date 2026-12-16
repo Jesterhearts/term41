@@ -27,7 +27,9 @@ use crate::parser::current_row_display_cols;
 use crate::parser::next_tab_stop;
 use crate::parser::prev_tab_stop;
 use crate::parser::row_display_cols;
+use crate::parser::status::erase_status_line;
 use crate::parser::write::repeat_main_cell;
+use crate::parser::write::status_line_mut;
 use crate::report::write_color_scheme_report;
 use crate::report::write_visibility_report;
 use crate::screen;
@@ -414,11 +416,7 @@ pub(crate) fn csi_parse<'a>(
             (b'=', 'c') => ParsedCsiAction::ReportTertiaryDeviceAttrs,
             _ => ParsedCsiAction::Unsupported,
         },
-        b"" if screen.active_display == ActiveDisplay::Status
-            && screen::status_line_writable(screen) =>
-        {
-            parse_status_line_plain_csi(params, action)
-        }
+        b"" if screen::status_line_selected(screen) => parse_status_line_plain_csi(params, action),
         b"" => parse_main_plain_csi(modes, params, action),
         _ => ParsedCsiAction::Unsupported,
     }
@@ -1069,8 +1067,16 @@ pub(crate) fn csi_apply(
     preparation: CsiPreparation,
     effects: &mut crate::TerminalEffects,
 ) -> PendingApplication {
+    let screen = &mut *state.screens.active;
+    if let ParsedCsiAction::SelectiveEraseDisplay { mode }
+    | ParsedCsiAction::SelectiveEraseLine { mode } = action
+        && screen::status_line_selected(screen)
+        && let Some(status) = status_line_mut(screen)
+    {
+        erase_status_line(status, mode, true);
+        return PendingApplication::None;
+    }
     if preparation == CsiPreparation::CancelWrap {
-        let screen = &mut *state.screens.active;
         screen.cursor.col = super::visible_cursor_column(screen, state.screens.viewport);
         screen.last_char = None;
     }
@@ -1259,11 +1265,18 @@ pub(crate) fn csi_apply(
         ParsedCsiAction::PrevPage { count } => {
             navigate_page(screen, viewport, PageNavigation::Previous(count));
         }
-        ParsedCsiAction::SetCharacterProtection { mode } => match mode {
-            1 => screen.attrs.insert(CellAttrs::PROTECTED),
-            0 | 2 => screen.attrs.remove(CellAttrs::PROTECTED),
-            _ => {}
-        },
+        ParsedCsiAction::SetCharacterProtection { mode } => {
+            let status_selected = screen::status_line_selected(screen);
+            let attrs = match screen.status_line.as_mut().filter(|_| status_selected) {
+                Some(status) => &mut status.attrs,
+                None => &mut screen.attrs,
+            };
+            match mode {
+                1 => attrs.insert(CellAttrs::PROTECTED),
+                0 | 2 => attrs.remove(CellAttrs::PROTECTED),
+                _ => {}
+            }
+        }
         ParsedCsiAction::InsertColumns { count } | ParsedCsiAction::DeleteColumns { count } => {
             let (left, right) = if modes.declrmm {
                 (screen.left_margin, screen.right_margin)
@@ -1296,6 +1309,10 @@ pub(crate) fn csi_apply(
                 && (modes.vt52_mode || !modes.conformance_level.supports_c1_negotiation())
             {
                 return PendingApplication::None;
+            }
+            if !screen.autowrap {
+                // The insertion column past the edge was not a pending wrap.
+                screen.cursor.col = super::visible_cursor_column(screen, viewport);
             }
             screen::deactivate_page_memory(screen, viewport);
             screen.fg = palette.fg;

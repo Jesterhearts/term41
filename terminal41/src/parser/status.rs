@@ -12,6 +12,7 @@ use crate::color::apply_sgr_groups;
 use crate::parser::AsciiControlBytes;
 use crate::parser::StatusLineCsiAction;
 use crate::parser::next_tab_stop;
+use crate::screen::StatusLine;
 
 pub(crate) fn execute_status(
     screen: &mut Screen,
@@ -75,7 +76,6 @@ pub(crate) fn apply_status_line_csi(
     if matches!(
         action,
         StatusLineCsiAction::InsertChars { .. }
-            | StatusLineCsiAction::EraseInLine { .. }
             | StatusLineCsiAction::DeleteChars { .. }
             | StatusLineCsiAction::EraseChars { .. }
     ) {
@@ -85,6 +85,7 @@ pub(crate) fn apply_status_line_csi(
         action,
         StatusLineCsiAction::SetGraphicsRendition { .. }
             | StatusLineCsiAction::RepeatLastChar { .. }
+            | StatusLineCsiAction::EraseInLine { .. }
     ) {
         status.last_char = None;
     }
@@ -127,30 +128,7 @@ pub(crate) fn apply_status_line_csi(
             cursor.col = (col.max(1) as u32 - 1).min(cols - 1);
         }
         StatusLineCsiAction::EraseInLine { mode } => {
-            let col = cursor.col as usize;
-            let len = cols as usize;
-            match mode {
-                0 => status.row.clear_range_styled(
-                    col..len,
-                    status.fg,
-                    status.fg_index,
-                    status.bg,
-                    status.bg_index,
-                ),
-                1 => status.row.clear_range_styled(
-                    0..(col + 1),
-                    status.fg,
-                    status.fg_index,
-                    status.bg,
-                    status.bg_index,
-                ),
-                2 => {
-                    status
-                        .row
-                        .clear_styled(status.fg, status.fg_index, status.bg, status.bg_index)
-                }
-                _ => {}
-            }
+            erase_status_line(status, mode, false);
         }
         StatusLineCsiAction::DeleteChars { count } => {
             status_delete_chars(status, count as usize);
@@ -168,6 +146,32 @@ pub(crate) fn apply_status_line_csi(
     }
 }
 
+pub(super) fn erase_status_line(
+    status: &mut StatusLine,
+    mode: u16,
+    selective: bool,
+) {
+    let len = status.row.len().max(1);
+    status.cursor.col = status.cursor.col.min(len - 1);
+    status.last_char = None;
+    let col = status.cursor.col as usize;
+    let range = match mode {
+        0 => col..len as usize,
+        1 => 0..col + 1,
+        2 => 0..len as usize,
+        _ => return,
+    };
+    let row = &mut status.row;
+    let (fg, fg_index, bg, bg_index) = (status.fg, status.fg_index, status.bg, status.bg_index);
+    if selective {
+        row.clear_range_selective_styled(range, fg, fg_index, bg, bg_index);
+    } else if mode == 2 {
+        row.clear_styled(fg, fg_index, bg, bg_index);
+    } else {
+        row.clear_range_styled(range, fg, fg_index, bg, bg_index);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use config41::default_bg;
@@ -180,6 +184,32 @@ mod tests {
     use crate::parser::test_support::*;
     use crate::screen;
     use crate::screen::ActiveDisplay;
+
+    #[test]
+    fn selective_erase_uses_status_protection_without_touching_main() {
+        use crate::test_support::TestTerm;
+
+        for (mode, expected) in [(0, "a\u{754c}  "), (1, " \u{754c} c"), (2, " \u{754c}  ")] {
+            for command in ['J', 'K'] {
+                let mut term = TestTerm::new(5, 4, 0, 16, 8);
+                term.process(b"\x1b[2$~MAIN!\x1b[1$}");
+                term.process(
+                    format!(
+                        "a\x1b[1\"q\u{754c}\x1bP$q\"q\x1b\\\x1b[2\"qbc\x1b[4G\x1b[?{mode}{command}"
+                    )
+                    .as_bytes(),
+                );
+                assert_eq!(term.take_pending_output(), b"\x1bP1$r1\"q\x1b\\");
+                let status = term.active.status_line.as_ref().unwrap();
+                assert_eq!(status.row.cells().concat(), expected);
+                assert_eq!(term.row_text(0), "MAIN!");
+
+                term.process(b"\x1b[0$}\x1bP$q\"q\x1b\\X");
+                assert_eq!(term.take_pending_output(), b"\x1bP1$r0\"q\x1b\\");
+                assert_eq!(term.row_text(1), "X    ");
+            }
+        }
+    }
 
     #[test]
     fn status_line_edits_keep_the_same_wide_cell_boundaries_as_main_rows() {

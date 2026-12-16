@@ -87,16 +87,17 @@ pub(crate) fn handle_decrqss(
 ) {
     let out = output;
     let c1_mode = terminal.modes.c1_mode;
+    let screen = &terminal.active;
+    let status = screen
+        .status_line
+        .as_ref()
+        .filter(|_| screen::status_line_selected(screen));
 
     match selector {
         b"m" => {
-            let screen = &terminal.active;
-            let mut parts: Vec<String> = Vec::new();
+            // The host can replay this SGR over any current rendition.
+            let mut parts = vec!["0".into()];
             use font41::attrs::CellAttrs;
-            let status = (screen.active_display == crate::screen::ActiveDisplay::Status
-                && screen::status_line_writable(screen))
-            .then_some(screen.status_line.as_ref())
-            .flatten();
             let (attrs, fg_index, fg, bg_index, bg, underline_index, underline_color) = status
                 .map_or(
                     (
@@ -158,9 +159,6 @@ pub(crate) fn handle_decrqss(
             append_sgr_color(&mut parts, 48, bg_index, bg);
             if let Some(color) = underline_color {
                 append_sgr_color(&mut parts, 58, underline_index, color);
-            }
-            if parts.is_empty() {
-                parts.push("0".into());
             }
             let sgr = parts.join(";");
             conformance::write_dcs(out, c1_mode, format_args!("1$r{sgr}m"));
@@ -274,15 +272,8 @@ pub(crate) fn handle_decrqss(
             }
         }
         b"\"q" => {
-            let ps = if terminal
-                .active
-                .attrs
-                .contains(font41::attrs::CellAttrs::PROTECTED)
-            {
-                1
-            } else {
-                0
-            };
+            let attrs = status.map_or(screen.attrs, |status| status.attrs);
+            let ps = u8::from(attrs.contains(font41::attrs::CellAttrs::PROTECTED));
             conformance::write_dcs(out, c1_mode, format_args!("1$r{ps}\"q"));
         }
         _ => {
@@ -595,9 +586,9 @@ fn sgr_report_uses_the_selected_display() {
 
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[3;38;5;10m\x1b[2$~\x1b[1$}\x1b[1;38;5;11m\x1bP$qm\x1b\\");
-    assert_eq!(term.take_pending_output(), b"\x1bP1$r1;38;5;11m\x1b\\");
+    assert_eq!(term.take_pending_output(), b"\x1bP1$r0;1;38;5;11m\x1b\\");
     term.process(b"\x1b[0$}\x1bP$qm\x1b\\");
-    assert_eq!(term.take_pending_output(), b"\x1bP1$r3;38;5;10m\x1b\\");
+    assert_eq!(term.take_pending_output(), b"\x1bP1$r0;3;38;5;10m\x1b\\");
 }
 
 pub(crate) fn restore_deccir(
@@ -1168,9 +1159,12 @@ mod integration_tests {
                 .unwrap()
                 .strip_suffix(b"\x1b\\")
                 .unwrap();
-            term.process(b"\x1b[0m");
+            term.process(b"\x1b[1;3;4;7;31;44;58;5;12m");
             term.process(&[b"\x1b[", sgr].concat());
             assert_eq!(term.active.attrs, attrs, "SGR {style}");
+            assert_eq!(term.active.fg_index, crate::color::ColorSource::Default);
+            assert_eq!(term.active.bg_index, crate::color::ColorSource::Default);
+            assert_eq!(term.active.underline_color, None);
         }
     }
 
