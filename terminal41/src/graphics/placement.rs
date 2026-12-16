@@ -341,7 +341,12 @@ pub(super) fn placement_anchor(
     };
     let row = usize::try_from(row).map_err(|_| "EINVAL")?;
     let col = u32::try_from(col).map_err(|_| "EINVAL")?;
-    if row >= screen.grid.rows.len() || col >= viewport.cols {
+    // In a compact block, images can make rows visible without allocating text
+    // cells.
+    if col >= viewport.cols
+        || (row >= screen.grid.rows.len()
+            && row >= screen::active_block_rendered_rows_len_for_viewport(screen, viewport))
+    {
         return Err("EINVAL");
     }
     Ok(KittyPlacementAnchor {
@@ -423,6 +428,27 @@ mod tests {
             );
             assert_eq!(term.take_pending_output(), reply);
         }
+    }
+
+    #[test]
+    fn relative_kitty_placement_can_anchor_to_an_image_only_row() {
+        let mut term = TestTerm::new(10, 8, 100, 16, 8);
+        term.process(b"old\x1b]133;A\x07>");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,p=11,r=3,C=1,q=2;/wAA/w==\x1b\\");
+        assert_eq!(term.active.grid.rows.len(), 1);
+
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,p=12,P=7,Q=11,V=1;AP8A/w==\x1b\\");
+        assert_eq!(term.take_pending_output(), b"\x1b_Gi=8,p=12;OK\x1b\\");
+        assert_eq!(term.active.grid.rows.len(), 1);
+        assert_eq!(term.cursor(), (0, 1));
+        let child = visible_images(&term)
+            .into_iter()
+            .find(|image| image.kitty_image_id == Some(8))
+            .unwrap();
+        assert_eq!((child.screen_row, child.screen_col), (3, 1));
+
+        term.process(b"\x1b_Ga=p,i=8,p=12,P=7,Q=11,V=3\x1b\\");
+        assert_eq!(term.take_pending_output(), b"\x1b_Gi=8,p=12;EINVAL\x1b\\");
     }
 
     #[test]

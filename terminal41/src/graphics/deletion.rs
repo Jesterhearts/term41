@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::ops::Range;
 use std::time::Instant;
 
 use super::CellDimensions;
@@ -8,6 +9,7 @@ use crate::PlacedImage;
 use crate::Screen;
 use crate::Viewport;
 use crate::image::VirtualAnchors;
+use crate::image::image_screen_column;
 use crate::image::kitty_placement_is_current;
 use crate::image::positioned_anchor;
 use crate::image::resolve_placement_anchor;
@@ -98,14 +100,15 @@ pub(super) fn handle_kitty_delete(
         b'c' => {
             let cursor_row = screen::active_row_index(screen, viewport);
             let cursor_col = crate::parser::visible_cursor_column(screen, viewport);
+            let columns = cell_screen_columns(screen, cursor_row, cursor_col);
             remove_positioned_kitty(
-                &mut screen.images,
+                screen,
                 store,
                 &virtual_anchors,
                 rendered_base,
                 |img, (row, col)| {
                     placement_intersects_row(img, row, cursor_row, cell_height)
-                        && placement_intersects_col(img, col, cursor_col, cell_width)
+                        && placement_intersects_col(img, col, &columns, cell_width)
                 },
             );
         }
@@ -114,15 +117,16 @@ pub(super) fn handle_kitty_delete(
             let target_row =
                 view.top_index(screen.grid.rows.len()) + cmd.src_y.saturating_sub(1) as usize;
             let target_col = cmd.src_x.saturating_sub(1);
+            let columns = cell_screen_columns(screen, target_row, target_col);
             remove_positioned_kitty(
-                &mut screen.images,
+                screen,
                 store,
                 &virtual_anchors,
                 rendered_base,
                 |img, (row, col)| {
                     (cmd.delete.eq_ignore_ascii_case(&b'p') || img.z_index == cmd.z_index)
                         && placement_intersects_row(img, row, target_row, cell_height)
-                        && placement_intersects_col(img, col, target_col, cell_width)
+                        && placement_intersects_col(img, col, &columns, cell_width)
                 },
             );
         }
@@ -140,13 +144,14 @@ pub(super) fn handle_kitty_delete(
             }
         }
         b'x' => {
-            let target_col = cmd.src_x.saturating_sub(1);
+            let target_col = i64::from(cmd.src_x.saturating_sub(1));
+            let columns = target_col..target_col + 1;
             remove_positioned_kitty(
-                &mut screen.images,
+                screen,
                 store,
                 &virtual_anchors,
                 rendered_base,
-                |img, (_, col)| placement_intersects_col(img, col, target_col, cell_width),
+                |img, (_, col)| placement_intersects_col(img, col, &columns, cell_width),
             );
         }
         b'y' => {
@@ -154,7 +159,7 @@ pub(super) fn handle_kitty_delete(
             let target_row =
                 view.top_index(screen.grid.rows.len()) + cmd.src_y.saturating_sub(1) as usize;
             remove_positioned_kitty(
-                &mut screen.images,
+                screen,
                 store,
                 &virtual_anchors,
                 rendered_base,
@@ -223,28 +228,31 @@ fn remove_detached_placements(
 }
 
 fn remove_positioned_kitty(
-    images: &mut BTreeMap<u64, PlacedImage>,
+    screen: &mut Screen,
     store: &image41::kitty::KittyImageStore,
     virtual_anchors: &VirtualAnchors,
     rendered_base: usize,
     mut matches: impl FnMut(&PlacedImage, (i64, i64)) -> bool,
 ) {
     let index = store.placement_index();
-    let removed: Vec<_> = images
+    let removed: Vec<_> = screen
+        .images
         .values()
         .filter_map(|image| {
-            let anchor = positioned_anchor(
+            let (row, col) = positioned_anchor(
                 image,
-                images,
+                &screen.images,
                 &index,
                 || Some(virtual_anchors),
                 rendered_base,
             )?;
-            (image.is_kitty && matches(image, anchor)).then_some(image.id)
+            // All rows of the image use the anchor row's horizontal scale.
+            let col = image_screen_column(&screen.grid.rows, row, col);
+            (image.is_kitty && matches(image, (row, col))).then_some(image.id)
         })
         .collect();
     for id in removed {
-        images.remove(&id);
+        screen.images.remove(&id);
     }
 }
 
@@ -260,7 +268,7 @@ fn delete_visible_kitty_placements(
     let top = view.top_index(screen.grid.rows.len()) as i64;
     let bottom = top + i64::from(view.rows);
     remove_positioned_kitty(
-        &mut screen.images,
+        screen,
         store,
         virtual_anchors,
         rendered_base,
@@ -304,16 +312,27 @@ fn placement_intersects_row(
     top < cell_bottom && bottom > cell_top
 }
 
+fn cell_screen_columns(
+    screen: &Screen,
+    row: usize,
+    col: u32,
+) -> Range<i64> {
+    let rows = &screen.grid.rows;
+    let row = row as i64;
+    let col = i64::from(col);
+    image_screen_column(rows, row, col)..image_screen_column(rows, row, col + 1)
+}
+
 fn placement_intersects_col(
     img: &PlacedImage,
     anchor_col: i64,
-    col: u32,
+    columns: &Range<i64>,
     cell_width: u32,
 ) -> bool {
     let left = i128::from(anchor_col) * i128::from(cell_width) + i128::from(img.cell_x_offset);
     let right = left + i128::from(img.display_width);
-    let cell_left = i128::from(col) * i128::from(cell_width);
-    let cell_right = cell_left + i128::from(cell_width);
+    let cell_left = i128::from(columns.start) * i128::from(cell_width);
+    let cell_right = i128::from(columns.end) * i128::from(cell_width);
     left < cell_right && right > cell_left
 }
 
@@ -333,6 +352,37 @@ mod tests {
             assert_eq!(term.cursor(), (2, 4));
             term.process(b"\x1b[1;1Habcde\x1b_Ga=d,d=c\x1b\\");
             assert!(visible_images(&term).is_empty());
+        }
+    }
+
+    #[test]
+    fn kitty_delete_hit_tests_use_the_rendered_column_of_a_double_width_anchor() {
+        for (miss, hit) in [
+            (
+                "\x1b[2;3H\x1b_Ga=d,d=c\x1b\\",
+                "\x1b[2;5H\x1b_Ga=d,d=c\x1b\\",
+            ),
+            ("\x1b_Ga=d,d=p,x=3,y=2\x1b\\", "\x1b_Ga=d,d=p,x=5,y=2\x1b\\"),
+            (
+                "\x1b_Ga=d,d=q,x=3,y=2,z=0\x1b\\",
+                "\x1b_Ga=d,d=q,x=5,y=2,z=0\x1b\\",
+            ),
+            ("\x1b_Ga=d,d=x,x=3\x1b\\", "\x1b_Ga=d,d=x,x=5\x1b\\"),
+            (
+                "\x1b[1;2H\x1b_Ga=d,d=c\x1b\\",
+                "\x1b[1;3H\x1b_Ga=d,d=c\x1b\\",
+            ),
+        ] {
+            let mut term = TestTerm::new(10, 4, 20, 16, 8);
+            term.process(b"\x1b#6\x1b[1;3H\x1b_Ga=T,f=32,s=1,v=1,r=2,C=1,q=2;/wAA/w==\x1b\\");
+            let images = visible_images(&term);
+            assert_eq!(images.len(), 1);
+            assert_eq!((images[0].screen_row, images[0].screen_col), (0, 4));
+
+            term.process(miss.as_bytes());
+            assert_eq!(visible_images(&term).len(), 1, "{miss:?}");
+            term.process(hit.as_bytes());
+            assert!(visible_images(&term).is_empty(), "{hit:?}");
         }
     }
 
