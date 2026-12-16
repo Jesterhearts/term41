@@ -1011,6 +1011,7 @@ impl WindowHost {
                     self.mouse.last_motion_position = None;
                     update_hovered_tab_bar_button(&self.render, None);
                     self.render.input_state.lock().image_hover_pointer = None;
+                    self.keyboard.modifiers = Default::default();
                     self.keyboard.physical_modifiers = PhysicalModifierState::default();
                     let tabs: Vec<_> = self.input.endpoints.keys().copied().collect();
                     for tab in tabs {
@@ -1179,6 +1180,26 @@ fn a_failed_tab_launch_reports_the_discarded_input() {
         host.render.input_state.lock().toast.as_ref().unwrap().text,
         "Could not open tab: test launch error. Queued actions canceled.",
     );
+}
+
+#[cfg(test)]
+#[test]
+fn focus_loss_clears_window_and_physical_modifiers() {
+    use winit::keyboard::ModifiersState;
+
+    let (mut host, _) = super::headless_host();
+    host.handle_window_event(WindowEvent::Focused(true), false);
+    host.handle_window_event(
+        WindowEvent::ModifiersChanged((ModifiersState::CONTROL | ModifiersState::ALT).into()),
+        false,
+    );
+    host.keyboard.physical_modifiers.shift_left = true;
+
+    host.handle_window_event(WindowEvent::Focused(false), false);
+    host.handle_window_event(WindowEvent::Focused(true), false);
+
+    assert!(host.keyboard.modifiers.is_empty());
+    assert!(super::mouse::effective_mouse_modifiers(&host.keyboard).is_empty());
 }
 
 #[cfg(all(test, unix))]

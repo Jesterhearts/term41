@@ -153,6 +153,16 @@ impl CapturedSelection {
         self.text.as_deref()
     }
 
+    /// Reuse the drag endpoints once the presented scene matches live rows.
+    pub fn as_live_selection(
+        &self,
+        presented: &Arc<TermSnapshot>,
+        terminal: &crate::Terminal,
+    ) -> Option<&Selection> {
+        (terminal.matches_render_snapshot(presented) && self.matches_scene(presented))
+            .then_some(&self.selection)
+    }
+
     pub fn matches_scene(
         &self,
         snapshot: &Arc<TermSnapshot>,

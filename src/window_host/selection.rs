@@ -310,10 +310,13 @@ pub(crate) fn current_selection_autoscroll_direction(
     let (_, cell_height, _, _) = layout_snapshot(&host.render);
     let target = active_input_target(&mut host.input)?;
     let terminal = target.terminal.lock();
-    if super::mouse::terminal_scene_is_frozen(target, &terminal) {
+    let captured = target.route.captured_selection.lock().is_some();
+    if !captured
+        && (terminal.selection().is_none()
+            || super::mouse::terminal_scene_is_frozen(target, &terminal))
+    {
         return None;
     }
-    terminal.selection()?;
     let viewport_rows = terminal.viewport().rows;
     selection_autoscroll_direction(
         mouse_y,
@@ -346,31 +349,57 @@ pub(crate) fn stop_selection_drag(mouse: &mut MouseRuntime) {
     clear_selection_autoscroll(mouse);
 }
 
-pub(crate) fn apply_selection_autoscroll(
+enum AutoscrollStep {
+    Scrolled,
+    WaitingForPresentation,
+    Stopped,
+}
+
+fn apply_selection_autoscroll(
     host: &mut WindowHost,
     direction: SelectionAutoscroll,
-) -> bool {
+) -> AutoscrollStep {
     let cell = cell_at(host, host.mouse.pos.0, host.mouse.pos.1);
     let Some(target) = active_input_target(&mut host.input) else {
-        return false;
+        return AutoscrollStep::Stopped;
     };
-    let mut guard = target.terminal.lock();
-    let terminal = &mut *guard;
-    if terminal.selection().is_none() || super::mouse::terminal_scene_is_frozen(target, terminal) {
-        return false;
-    }
+    let mut terminal = target.terminal.lock();
+    let frozen = super::mouse::terminal_scene_is_frozen(target, &terminal);
+    let presented = target.route.presented.lock();
+    let mut captured = target.route.captured_selection.lock();
+    let resumed = if let Some(selection) = captured.as_ref() {
+        let Some(selection) = presented
+            .as_ref()
+            .filter(|_| !frozen)
+            .and_then(|scene| selection.as_live_selection(&scene.snapshot, &terminal))
+        else {
+            return AutoscrollStep::WaitingForPresentation;
+        };
+        Some(selection.clone())
+    } else {
+        if frozen || terminal.selection().is_none() {
+            return AutoscrollStep::Stopped;
+        }
+        None
+    };
     let scrolled = match direction {
         SelectionAutoscroll::Up => terminal.scroll_viewport_up(1),
         SelectionAutoscroll::Down => terminal.scroll_viewport_down(1),
     };
     if scrolled == 0 {
-        return false;
+        return AutoscrollStep::Stopped;
     }
-    if let Some(new_sel) = extend_mouse_selection(target, terminal, cell, false) {
+    if let Some(selection) = resumed {
+        terminal.set_selection(Some(selection));
+        captured.take();
+    }
+    drop(captured);
+    drop(presented);
+    if let Some(new_sel) = extend_mouse_selection(target, &terminal, cell, false) {
         terminal.set_selection(Some(new_sel));
     }
     terminal.invalidate_snapshot_rows();
-    true
+    AutoscrollStep::Scrolled
 }
 
 pub(crate) fn run_selection_autoscroll(host: &mut WindowHost) {
@@ -385,10 +414,16 @@ pub(crate) fn run_selection_autoscroll(host: &mut WindowHost) {
         return;
     }
 
-    if apply_selection_autoscroll(host, direction) {
-        host.notify_interaction_changed();
-        host.mouse.selection_autoscroll_next = Some(now + SELECTION_AUTOSCROLL_INTERVAL);
-    } else {
-        clear_selection_autoscroll(&mut host.mouse);
+    match apply_selection_autoscroll(host, direction) {
+        AutoscrollStep::Scrolled => {
+            host.notify_interaction_changed();
+            host.mouse.selection_autoscroll_next = Some(now + SELECTION_AUTOSCROLL_INTERVAL);
+        }
+        AutoscrollStep::WaitingForPresentation => {
+            // The renderer may present the matching frame without a window
+            // event.
+            host.mouse.selection_autoscroll_next = Some(now + SELECTION_AUTOSCROLL_INTERVAL);
+        }
+        AutoscrollStep::Stopped => clear_selection_autoscroll(&mut host.mouse),
     }
 }

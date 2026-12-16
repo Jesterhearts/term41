@@ -1734,15 +1734,17 @@ fn mouse_report_scene(
     target: &InputEndpoint,
     terminal: &terminal41::Terminal,
 ) -> MouseReportScene {
-    if !terminal_scene_is_frozen(target, terminal) {
-        return MouseReportScene::Current;
-    }
-    // The live screen, tracking mode and hit test must agree with what the
-    // user can see.
+    // Tracking can change before a new frame is presented, even outside
+    // synchronized output.
     let presented = target.route.presented.lock();
     let Some(scene) = presented.as_ref() else {
-        return MouseReportScene::Stale {
-            displayed_tracking: false,
+        drop(presented);
+        return if terminal_scene_is_frozen(target, terminal) {
+            MouseReportScene::Stale {
+                displayed_tracking: false,
+            }
+        } else {
+            MouseReportScene::Current
         };
     };
     let snapshot = &scene.snapshot;
@@ -3136,6 +3138,77 @@ mod displayed_selection_tests {
     use crate::window_host::test_support::headless_host;
     use crate::window_host::test_support::test_pty;
 
+    fn tracking_exit_during_presentation_lag(synchronized: bool) {
+        use std::time::Duration;
+
+        use crate::window_host::test_support::capture_pty_input;
+        use crate::window_host::test_support::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1003;1006hvisible");
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
+        term.clipboard.set_primary_selection("primary".into());
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let scene = crate::session::PresentedTerminalScene {
+            snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
+            images: Default::default(),
+            blink_sampled_at: Instant::now(),
+        };
+        let visible_row =
+            renderer41::layout::terminal_block_y_offset_rows(&scene.snapshot.rows, &scene.snapshot);
+        endpoint.route.commit_presentation(scene);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_count = 1;
+            state.last_presented_tab = Some(tab);
+        }
+        let bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (640, bar + 384);
+        host.mouse.pos = (12.0, f64::from(bar + 16 * visible_row + 8));
+        host.mouse.position_known = true;
+
+        {
+            let endpoint = &host.input.endpoints[&tab];
+            let mut terminal = endpoint.terminal.lock();
+            let mut processor = terminal41::TerminalProcessor::new();
+            if synchronized {
+                processor.process_bytes(&mut terminal, b"\x1b[?2026h");
+            }
+            processor.process_bytes(&mut terminal, b"\x1b[?1003l");
+            assert_eq!(terminal_scene_is_frozen(endpoint, &terminal), synchronized);
+        }
+        for button in [MouseButton::Right, MouseButton::Middle] {
+            handle_mouse_input(&mut host, true, button, false);
+            handle_mouse_input(&mut host, false, button, false);
+            assert!(
+                host.input.endpoints[&tab].pending_local_paste.is_none(),
+                "{button:?} requested a local paste while the displayed app still tracked clicks"
+            );
+        }
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            b"|"
+        );
+    }
+
+    #[test]
+    fn tracking_exit_during_ordinary_presentation_lag_suppresses_paste() {
+        tracking_exit_during_presentation_lag(false);
+    }
+
+    #[test]
+    fn tracking_exit_during_synchronized_presentation_lag_suppresses_paste() {
+        tracking_exit_during_presentation_lag(true);
+    }
+
     #[test]
     fn synchronized_mouse_reports_require_the_displayed_screen() {
         use std::time::Duration;
@@ -3460,6 +3533,74 @@ mod displayed_selection_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn captured_drag_resumes_autoscroll_when_presentation_catches_up() {
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        let lines = (0..25)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        term.process(lines.as_bytes());
+        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let scene = crate::session::PresentedTerminalScene {
+            snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
+            images: Default::default(),
+            blink_sampled_at: Instant::now(),
+        };
+        endpoint.route.commit_presentation(scene.clone());
+        let current_scene = {
+            let mut terminal = endpoint.terminal.lock();
+            terminal41::TerminalProcessor::new().process_bytes(&mut terminal, b"\rnew bottom row");
+            assert!(!terminal.matches_render_snapshot(&scene.snapshot));
+            let (_, snapshot) = terminal41::terminal_snapshot_buffer(&mut terminal);
+            crate::session::PresentedTerminalScene {
+                snapshot: snapshot.output_buffer().clone(),
+                ..scene
+            }
+        };
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut layout = host.render.input_state.lock();
+            layout.cell_width = 8;
+            layout.cell_height = 16;
+            layout.tab_count = 1;
+            layout.last_presented_tab = Some(tab);
+        }
+        let bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (640, bar + 384);
+        handle_cursor_moved(&mut host, 41.0, f64::from(bar + 24), false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_cursor_moved(&mut host, 1.0, f64::from(bar + 1), false);
+        host.tick();
+
+        let endpoint = &host.input.endpoints[&tab];
+        assert!(host.mouse.selection_drag_moved);
+        assert!(endpoint.route.captured_selection.lock().is_some());
+        assert_eq!(view::viewport_offset(endpoint.terminal.lock().active()), 0);
+        assert!(host.mouse.selection_autoscroll_next.is_some());
+        endpoint.route.commit_presentation(current_scene);
+
+        host.mouse.selection_autoscroll_next = Some(Instant::now());
+        host.tick();
+        let endpoint = &host.input.endpoints[&tab];
+        assert_eq!(view::viewport_offset(endpoint.terminal.lock().active()), 1);
+        assert!(endpoint.route.captured_selection.lock().is_none());
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert_eq!(
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .clipboard
+                .get(ClipboardKind::Primary)
+                .as_deref(),
+            Some("line 0\nline 1\nline 2")
+        );
     }
 
     #[cfg(unix)]
