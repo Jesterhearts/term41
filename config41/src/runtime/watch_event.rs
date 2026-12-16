@@ -18,6 +18,7 @@ use super::publication::renamed_into_place;
 pub(super) struct WatchEventImpact {
     pub(super) path_tree_changed: bool,
     pub(super) base_changed: bool,
+    pub(super) base_ancestor_changed: bool,
     pub(super) activity: LinuxFileEvent,
     pub(super) removed: bool,
     pub(super) refresh_config_paths: bool,
@@ -42,7 +43,22 @@ pub(super) fn classify_watch_event(
         event.kind,
         EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
     );
-    let base_changed = path_tree_changed && event.paths.iter().any(|path| path == base);
+    let base_path = |path: &PathBuf| {
+        base.starts_with(path)
+            || previous_paths
+                .base_target
+                .as_ref()
+                .is_some_and(|target| target.starts_with(path))
+            || previous_paths
+                .base_links
+                .iter()
+                .any(|link| link.starts_with(path))
+    };
+    let base_changed = path_tree_changed && event.paths.iter().any(base_path);
+    let base_ancestor_changed = base_changed
+        && event.paths.iter().any(|path| {
+            path != base && previous_paths.base_target.as_ref() != Some(path) && base_path(path)
+        });
     let config_file = |path: &PathBuf| is_watched_config_file(path, config_path, previous_paths);
     let config_parent = |path: &PathBuf| {
         path != config_path
@@ -64,7 +80,7 @@ pub(super) fn classify_watch_event(
     ) && event
         .paths
         .last()
-        .is_some_and(|path| path != base && !config_file(path) && !config_parent(path));
+        .is_some_and(|path| !base_path(path) && !config_file(path) && !config_parent(path));
     let removed = matches!(
         event.kind,
         EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From))
@@ -99,9 +115,12 @@ pub(super) fn classify_watch_event(
                     .is_some_and(|dir| dir.starts_with(path))
         });
     let write_complete = write_complete(event.kind);
+    let config_directory_created = (base_changed || touches_target_parent)
+        && matches!(event.kind, EventKind::Create(CreateKind::Folder));
     WatchEventImpact {
         path_tree_changed,
         base_changed,
+        base_ancestor_changed,
         activity: LinuxFileEvent::from_kind(event.kind),
         removed,
         // Either the configured path or its current target can become a link
@@ -115,11 +134,11 @@ pub(super) fn classify_watch_event(
             || (path_tree_changed && (touches_script || script_target_changed)),
         touches_config: touches_config || base_changed,
         config_moved_away,
-        config_directory_created: (base_changed || touches_target_parent)
-            && matches!(event.kind, EventKind::Create(CreateKind::Folder)),
+        config_directory_created,
         write_complete,
         scripts_changed: script_tree_changed
             || script_target_parent_changed
+            || (base_changed && config_directory_created)
             || ((touches_script || script_target_changed || base_changed)
                 && (write_complete || removed)),
         #[cfg(target_os = "linux")]

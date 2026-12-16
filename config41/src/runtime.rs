@@ -766,17 +766,18 @@ fn discard_external_watches(
     });
 }
 
-fn restore_config_dir_watch(
+fn restore_dir_watch(
     watcher: &mut RecommendedWatcher,
-    base: &Path,
+    dir: &Path,
+    mode: RecursiveMode,
 ) {
-    let _ = watcher.unwatch(base);
-    if base.is_dir()
-        && let Err(error) = watcher.watch(base, RecursiveMode::Recursive)
+    let _ = watcher.unwatch(dir);
+    if dir.is_dir()
+        && let Err(error) = watcher.watch(dir, mode)
     {
         warn!(
-            "failed to restore config directory watch {}: {error}",
-            base.display()
+            "failed to restore directory watch {}: {error}",
+            dir.display()
         );
     }
 }
@@ -990,7 +991,10 @@ fn watch_config_events(
         };
         if event.need_rescan() {
             discard_external_watches(&mut paths, &mut watcher, |_| true);
-            restore_config_dir_watch(&mut watcher, base);
+            if let Some(parent) = base.parent() {
+                restore_dir_watch(&mut watcher, parent, RecursiveMode::NonRecursive);
+            }
+            restore_dir_watch(&mut watcher, base, RecursiveMode::Recursive);
             refresh_watches(&mut paths, &mut watcher, config_path, current);
             let deadline = Instant::now() + WATCH_DEBOUNCE;
             publication.rescan(deadline);
@@ -1008,8 +1012,15 @@ fn watch_config_events(
                 event.paths.iter().any(|path| dir.starts_with(path))
             });
         }
+        // A watch can remain attached to a renamed inode. Restore the parent
+        // first so it can report another replacement of the config directory.
+        if impact.base_ancestor_changed
+            && let Some(parent) = base.parent()
+        {
+            restore_dir_watch(&mut watcher, parent, RecursiveMode::NonRecursive);
+        }
         if impact.base_changed {
-            restore_config_dir_watch(&mut watcher, base);
+            restore_dir_watch(&mut watcher, base, RecursiveMode::Recursive);
         }
         let catalog_paths_changed = catalog_events.record(
             &event,
@@ -1039,6 +1050,8 @@ fn watch_config_events(
 
 #[derive(Default)]
 struct WatchPaths {
+    base_target: Option<PathBuf>,
+    base_links: BTreeSet<PathBuf>,
     config_target: Option<PathBuf>,
     config_links: BTreeSet<PathBuf>,
     completions: BTreeMap<PathBuf, CompletionWatchPaths>,
@@ -1209,6 +1222,13 @@ impl WatchPaths {
         config_path: &Path,
         files: Option<&[PathBuf]>,
     ) {
+        self.base_target = config_path
+            .parent()
+            .and_then(|base| base.canonicalize().ok());
+        self.base_links.clear();
+        if let Some(base) = config_path.parent() {
+            collect_link_paths(base, &mut self.base_links);
+        }
         self.config_target = watched_file_target(config_path);
         self.config_links.clear();
         collect_link_paths(config_path, &mut self.config_links);
@@ -1233,12 +1253,14 @@ impl WatchPaths {
         // Watch directories so atomic replacements still produce events after
         // the original inode is gone. The config directory is already watched
         // recursively.
-        let base = config_path.parent().and_then(|dir| dir.canonicalize().ok());
+        let base = config_path.parent();
+        let parent = base.and_then(Path::parent);
         let dirs: BTreeSet<_> = watch_directories(
             self.config_target
                 .iter()
                 .chain(&self.config_links)
-                .filter_map(|path| path.parent()),
+                .filter_map(|path| path.parent())
+                .chain(base),
         )
         .chain(self.scripts.directories.iter().cloned())
         .chain(
@@ -1246,12 +1268,11 @@ impl WatchPaths {
                 .values()
                 .flat_map(|watched| watched.directories.iter().cloned()),
         )
-        .filter(|dir| base.as_ref().is_none_or(|base| !dir.starts_with(base)))
         .filter(|dir| {
-            config_path
-                .parent()
-                .and_then(Path::parent)
-                .is_none_or(|parent| parent != dir)
+            self.base_target
+                .as_ref()
+                .is_none_or(|base| !dir.starts_with(base))
+                && parent != Some(dir.as_path())
         })
         .collect();
         for dir in self.external_dirs.difference(&dirs) {
@@ -3184,6 +3205,87 @@ mod tests {
                 assert_eq!(current.lock().as_ref().unwrap().font_size, size as f32);
             }
         });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn replacing_the_config_ancestor_preserves_config_and_script_watches() {
+        use std::fs;
+        use std::io::Write;
+
+        with_watched_config_setup(
+            "config-ancestor",
+            |path| {
+                fs::create_dir_all(path.with_file_name("scripts")).unwrap();
+                fs::write(path, "font_size = 23").unwrap();
+            },
+            |path, current, changes, _| {
+                let ancestor = path.parent().unwrap().parent().unwrap();
+                let staging = tempfile::tempdir().unwrap();
+                let replacement = staging.path().join("replacement");
+                let base = replacement.join("config");
+                fs::create_dir_all(base.join("scripts")).unwrap();
+                fs::write(base.join("scripts/test.lua"), "return true").unwrap();
+                let mut draft = fs::File::create(base.join("config.toml")).unwrap();
+                writeln!(draft, "font_size = 28\nopacity = 0.7").unwrap();
+                fs::rename(ancestor, staging.path().join("retired")).unwrap();
+                fs::rename(replacement, ancestor).unwrap();
+
+                // The directory replacement can notify scripts before the
+                // config writer is done. Keep the old config until it closes.
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
+                while changes.recv_timeout(Duration::from_millis(350)).is_ok() {}
+                {
+                    let current = current.lock();
+                    let config = current.as_ref().unwrap();
+                    assert_eq!(config.font_size, 23.0);
+                    assert_eq!(config.opacity, Config::default().opacity);
+                }
+                writeln!(draft, "background_opacity = 0.6").unwrap();
+                drop(draft);
+                wait_for_config(
+                    current,
+                    changes,
+                    "completed config after ancestor swap",
+                    |config| {
+                        config.font_size == 28.0
+                            && config.opacity == 0.7
+                            && config.background_opacity == 0.6
+                            && config.reload == ConfigReload::Confirmed
+                    },
+                );
+
+                for size in [33, 34] {
+                    fs::write(path, format!("font_size = {size}")).unwrap();
+                    wait_for_config(
+                        current,
+                        changes,
+                        "subsequent confirmed config save",
+                        |config| {
+                            config.font_size == size as f32
+                                && config.reload == ConfigReload::Confirmed
+                        },
+                    );
+                }
+
+                let script = path.with_file_name("scripts").join("test.lua");
+                for text in ["return false", "return 42"] {
+                    fs::write(&script, text).unwrap();
+                    changes.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+
+                // The immediate parent watch must also follow the new inode.
+                let next_config_dir = staging.path().join("next-config");
+                fs::create_dir(&next_config_dir).unwrap();
+                fs::write(next_config_dir.join("config.toml"), "font_size = 39").unwrap();
+                let config_dir = path.parent().unwrap();
+                fs::rename(config_dir, staging.path().join("retired-config")).unwrap();
+                fs::rename(next_config_dir, config_dir).unwrap();
+                wait_for_config(current, changes, "replacement config directory", |config| {
+                    config.font_size == 39.0
+                });
+            },
+        );
     }
 
     #[cfg(target_os = "linux")]
