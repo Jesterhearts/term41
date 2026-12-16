@@ -291,8 +291,14 @@ fn apply_esc_next_line(
     screen_view: &Viewport,
     preserve_top_origin_scrollback: bool,
 ) {
-    screen.cursor.col = super::text::carriage_return_column(screen);
-    super::text::advance_line(screen, screen_view, preserve_top_origin_scrollback);
+    super::text::execute_with_scrollback_policy(
+        screen,
+        screen_view,
+        b'\n',
+        &mut false,
+        true,
+        preserve_top_origin_scrollback,
+    );
     clamp_cursor_to_row_width(screen, screen_view);
 }
 
@@ -330,6 +336,10 @@ fn apply_esc_back_index(
         );
     } else {
         screen.cursor.col = screen.cursor.col.saturating_sub(1);
+        if screen.cursor.col == screen.right_margin + 1 {
+            // The cursor moved to a real column outside the margin.
+            screen.last_char = None;
+        }
     }
 }
 
@@ -428,13 +438,12 @@ pub(crate) fn esc_apply(
             apply_esc_index(screen, &screen_view, !on_alt_screen);
         }
         ParsedEscAction::NextLine => {
-            clamp_cursor_to_row_width(screen, viewport);
             let screen_view = screen::screen_viewport(screen, viewport);
             apply_esc_next_line(screen, &screen_view, !on_alt_screen);
         }
         ParsedEscAction::SetTabStop => {
             clamp_cursor_to_row_width(screen, viewport);
-            let col = screen.cursor.col as usize;
+            let col = visible_cursor_column(screen, viewport) as usize;
             if col < screen.tab_stops.len() {
                 screen.tab_stops[col] = true;
             }
@@ -734,6 +743,22 @@ mod tests {
     }
 
     #[test]
+    fn back_index_from_outside_the_margin_does_not_start_pending_wrap() {
+        let mut term = setup_term();
+        term.process(b"\x1b[?69h\x1b[3;6s\x1b[1;7HX\x1b6Y");
+        assert_eq!(term.row_text(0), "      Y   ");
+        assert_eq!(term.cursor(), (0, 7));
+    }
+
+    #[test]
+    fn hts_uses_the_visible_column_when_wrap_is_pending_at_a_side_margin() {
+        let mut term = setup_term();
+        term.process(b"\x1b[3g\x1b[?69h\x1b[3;6s\x1b[1;6HX\x1bH");
+        term.process(b"\x1b[?69l\x1b[H\tY");
+        assert_eq!(term.cell_char(0, 5), 'Y');
+    }
+
+    #[test]
     fn horizontal_index_scrolls_only_at_an_edge_of_the_margin_rectangle() {
         use crate::test_support::TestTerm;
 
@@ -945,10 +970,17 @@ mod tests {
     #[test]
     fn scs_ls2r_maps_g2_into_gr_for_raw_text() {
         let mut term = setup_term();
-        term.process(b"\x1b.%5\x1b}"); // G2 = DEC Supplemental, GR = G2
-        term.process(b"\x1b%@\xa8"); // 0xA8 -> DEC MCS currency sign
+        term.process(b"\x1b%@\x1b.A\x1b-A\x1b~"); // G2 and GR (G1) use Latin-1.
+        assert_eq!(
+            term.active.charset.designated(GraphicSetSlot::G2),
+            CharacterSet::IsoLatin1Supplemental
+        );
+        assert_eq!(term.active.charset.gr_slot(), GraphicSetSlot::G1);
+        term.process(b"\xa8\x1b*%5\xa8\x1b}\xa8");
         let row = term.visible_row(term.cursor_row());
-        assert_eq!(row.cells[0].as_str(), "\u{00A4}");
+        assert_eq!(row.cells[0].as_str(), "\u{00A8}");
+        assert_eq!(row.cells[1].as_str(), "\u{00A8}");
+        assert_eq!(row.cells[2].as_str(), "\u{00A4}");
         assert_eq!(term.active.charset.gr_slot(), GraphicSetSlot::G2);
     }
 
@@ -1050,6 +1082,34 @@ mod tests {
         term.process(b"\x1bE");
         assert_eq!(term.cursor_row(), 1);
         assert_eq!(term.cursor_col(), 0);
+    }
+
+    #[test]
+    fn nel_breaks_a_previous_soft_wrap_when_copying_rows() {
+        use crate::selection::Selection;
+        use crate::selection::SelectionMode;
+        use crate::selection::SelectionPoint;
+        use crate::selection::selection_text;
+        use crate::test_support::TestTerm;
+
+        for nel in [b"\x1bE".as_slice(), b"\x1b G\x85"] {
+            let mut term = TestTerm::new(4, 3, 100, 16, 8);
+            term.process(b"ABCDE\x1b[H1234");
+            term.process(nel);
+            term.process(b"XYZ");
+            let anchor = SelectionPoint { row: 0, col: 0 };
+            let selection = Selection {
+                anchor,
+                head: SelectionPoint { row: 1, col: 2 },
+                mode: SelectionMode::Char,
+                rendered: false,
+                origin: anchor,
+            };
+            assert_eq!(
+                selection_text(Some(&selection), term.active()).as_deref(),
+                Some("1234\nXYZ")
+            );
+        }
     }
 
     /// Enter VT52 then exit via `ESC <`; DECRQM should see ANSI mode restored.

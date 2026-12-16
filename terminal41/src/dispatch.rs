@@ -82,6 +82,7 @@ pub(super) enum Vt52Action<'a> {
         row: u32,
         col: u32,
         trailing_ascii: &'a [u8],
+        grapheme_mode: bool,
     },
 }
 
@@ -158,7 +159,9 @@ pub(super) fn classify_action<'action, 'data>(
 where
     'data: 'action,
 {
-    if let Some(vt52_action) = classify_vt52_cursor_action(vt52_cursor_addr, action) {
+    if let Some(vt52_action) =
+        classify_vt52_cursor_action(vt52_cursor_addr, action, modes.grapheme_mode)
+    {
         return TerminalAction::Vt52(vt52_action);
     }
 
@@ -292,21 +295,39 @@ pub(super) fn apply_vt52_action(
     insert_mode: bool,
     preserve_top_origin_scrollback: bool,
 ) {
-    match action {
-        Vt52Action::AwaitCursorColumn => {}
-        Vt52Action::CursorPosition {
-            row,
-            col,
-            trailing_ascii,
-        } => apply_vt52_cursor_position(
+    let Vt52Action::CursorPosition {
+        row,
+        col,
+        trailing_ascii,
+        grapheme_mode,
+    } = action
+    else {
+        return;
+    };
+    active.cursor.row = row.min(viewport.rows.saturating_sub(1));
+    active.cursor.col = col.min(viewport.cols.saturating_sub(1));
+    if trailing_ascii.is_empty() {
+        return;
+    }
+    if grapheme_mode {
+        let view = screen::screen_viewport(active, viewport);
+        // Only non-ASCII ambiguous characters need cached font widths.
+        put_grapheme_text(
+            active,
+            &view,
+            str::from_utf8(trailing_ascii).unwrap(),
+            insert_mode,
+            preserve_top_origin_scrollback,
+            None,
+        );
+    } else {
+        apply_ascii_run(
             active,
             viewport,
             insert_mode,
             preserve_top_origin_scrollback,
-            row,
-            col,
             trailing_ascii,
-        ),
+        );
     }
 }
 
@@ -332,29 +353,6 @@ pub(super) fn apply_osc_action(
         OscAction::ItermGraphics(_) => {
             unreachable!("image actions are dispatched before OSC application")
         }
-    }
-}
-
-pub(super) fn apply_vt52_cursor_position(
-    active: &mut Screen,
-    viewport: &Viewport,
-    insert_mode: bool,
-    preserve_top_origin_scrollback: bool,
-    row: u32,
-    col: u32,
-    trailing_ascii: &[u8],
-) {
-    active.cursor.row = row.min(viewport.rows.saturating_sub(1));
-    active.cursor.col = col.min(viewport.cols.saturating_sub(1));
-    if !trailing_ascii.is_empty() {
-        let view = screen::screen_viewport(active, viewport);
-        put_ascii_run_with_scrollback_policy(
-            active,
-            &view,
-            trailing_ascii,
-            insert_mode,
-            preserve_top_origin_scrollback,
-        );
     }
 }
 
@@ -535,6 +533,7 @@ pub(super) fn apply_special_csi(
 fn classify_vt52_cursor_action<'a>(
     vt52_cursor_addr: &mut Vt52CursorAddr,
     action: &Action<'a>,
+    grapheme_mode: bool,
 ) -> Option<Vt52Action<'a>> {
     if *vt52_cursor_addr == Vt52CursorAddr::Idle {
         return None;
@@ -557,6 +556,7 @@ fn classify_vt52_cursor_action<'a>(
                     row: byte.saturating_sub(0x20) as u32,
                     col: run[1].saturating_sub(0x20) as u32,
                     trailing_ascii: &run[2..],
+                    grapheme_mode,
                 });
             }
             Some(Vt52Action::AwaitCursorColumn)
@@ -571,6 +571,7 @@ fn classify_vt52_cursor_action<'a>(
                 row: row as u32,
                 col: byte.saturating_sub(0x20) as u32,
                 trailing_ascii,
+                grapheme_mode,
             })
         }
         _ => {
@@ -851,6 +852,7 @@ mod tests {
                 row,
                 col,
                 trailing_ascii,
+                ..
             }) => {
                 assert_eq!(row, 1);
                 assert_eq!(col, 2);
@@ -859,6 +861,32 @@ mod tests {
             other => panic!("unexpected action: {other:?}"),
         }
         assert_eq!(state, Vt52CursorAddr::Idle);
+    }
+
+    #[test]
+    fn vt52_cursor_address_routes_trailing_text_to_the_selected_display() {
+        use crate::test_support::TestTerm;
+
+        let input = b"\x1b[2$~\x1b[1$}\x1b[?2l\x1bY  X";
+        for grapheme_mode in [false, true] {
+            for split in [input.len(), input.len() - 1, input.len() - 2] {
+                let mut term = TestTerm::new_80x24();
+                if grapheme_mode {
+                    term.process(b"\x1b[?2027h");
+                }
+                term.process(&input[..split]);
+                term.process(&input[split..]);
+                let expected = if grapheme_mode {
+                    term.process("\u{0301}".as_bytes());
+                    "X\u{0301}"
+                } else {
+                    "X"
+                };
+                let status = term.active.status_line.as_ref().unwrap();
+                assert_eq!(status.row.cells[0].as_str(), expected);
+                assert_eq!(term.cell_char(0, 0), ' ');
+            }
+        }
     }
 
     #[test]

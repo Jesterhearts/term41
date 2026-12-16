@@ -322,7 +322,10 @@ fn encode_report_byte(bits: u8) -> char {
     char::from(0x40 | (bits & 0x1f))
 }
 
-fn decode_report_byte(byte: u8) -> Option<u8> {
+fn decode_report_byte(field: &str) -> Option<u8> {
+    let &[byte] = field.as_bytes() else {
+        return None;
+    };
     (0x40..=0x5f).contains(&byte).then_some(byte & 0x1f)
 }
 
@@ -516,15 +519,14 @@ fn parse_deccir_designators(mut bytes: &[u8]) -> Option<[Vec<u8>; 4]> {
     bytes.is_empty().then_some(parsed)
 }
 
-fn decode_charset_sizes(bytes: &[u8]) -> Option<[drcs::CharsetSize; 4]> {
-    let bits = decode_report_byte(*bytes.first()?)?;
-    Some(std::array::from_fn(|idx| {
+fn decode_charset_sizes(bits: u8) -> [drcs::CharsetSize; 4] {
+    std::array::from_fn(|idx| {
         if bits & (1 << idx) != 0 {
             drcs::CharsetSize::Cs96
         } else {
             drcs::CharsetSize::Cs94
         }
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -616,18 +618,16 @@ pub(crate) fn restore_deccir(
     let Some(col) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
         return false;
     };
-    let page = fields
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(1)
-        .max(1);
-    let Some(srend) = fields.next().map(str::as_bytes) else {
+    let Some(page) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
         return false;
     };
-    let Some(satt) = fields.next().map(str::as_bytes) else {
+    let Some(srend_bits) = fields.next().and_then(decode_report_byte) else {
         return false;
     };
-    let Some(sflag) = fields.next().map(str::as_bytes) else {
+    let Some(satt_bits) = fields.next().and_then(decode_report_byte) else {
+        return false;
+    };
+    let Some(sflag_bits) = fields.next().and_then(decode_report_byte) else {
         return false;
     };
     let Some(pgl) = fields.next().and_then(|s| s.parse::<u8>().ok()) else {
@@ -636,13 +636,12 @@ pub(crate) fn restore_deccir(
     let Some(pgr) = fields.next().and_then(|s| s.parse::<u8>().ok()) else {
         return false;
     };
-    let Some(scss) = fields.next().map(str::as_bytes) else {
+    let Some(scss_bits) = fields.next().and_then(decode_report_byte) else {
         return false;
     };
     let Some(sdesig) = fields.next().map(str::as_bytes) else {
         return false;
     };
-    let srend_bits = decode_report_byte(*srend.first().unwrap_or(&0x40)).unwrap_or(0);
     let mut attrs = screen.attrs;
     attrs.remove(
         font41::attrs::CellAttrs::BOLD
@@ -664,14 +663,12 @@ pub(crate) fn restore_deccir(
         attrs.insert(font41::attrs::CellAttrs::REVERSE);
     }
 
-    let satt_bits = decode_report_byte(*satt.first().unwrap_or(&0x40)).unwrap_or(0);
     if satt_bits & 1 != 0 {
         attrs.insert(font41::attrs::CellAttrs::PROTECTED);
     } else {
         attrs.remove(font41::attrs::CellAttrs::PROTECTED);
     }
 
-    let sflag_bits = decode_report_byte(*sflag.first().unwrap_or(&0x40)).unwrap_or(0);
     let mut charset_state = screen.charset;
     charset_state.single_shift = match sflag_bits & 0b110 {
         0b010 => Some(charset::GraphicSetSlot::G2),
@@ -693,10 +690,7 @@ pub(crate) fn restore_deccir(
         3 => charset::GraphicSetSlot::G3,
         _ => return false,
     };
-    let sizes = match decode_charset_sizes(scss) {
-        Some(sizes) => sizes,
-        None => return false,
-    };
+    let sizes = decode_charset_sizes(scss_bits);
     let designators = match parse_deccir_designators(sdesig) {
         Some(designators) => designators,
         None => return false,
@@ -1255,6 +1249,30 @@ mod integration_tests {
                 .designated(crate::charset::GraphicSetSlot::G2),
             crate::charset::CharacterSet::DecSupplemental
         );
+    }
+
+    #[test]
+    fn decrsps_rejects_malformed_cursor_report_fields_without_restoring_state() {
+        for (page, rendition, attributes, flags, sizes) in [
+            ("x", "@", "@", "@", "@"),
+            ("", "@", "@", "@", "@"),
+            ("1", "!", "@", "@", "@"),
+            ("1", "@", "!", "@", "@"),
+            ("1", "@", "", "@", "@"),
+            ("1", "@", "@", "!", "@"),
+            ("1", "@", "@", "@@", "@"),
+            ("1", "@", "@", "@", "@@"),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1b[1m\x1b[1\"q\x1b[?6h\x1b(0\x1b[3;4H\x1bN\x1b[1$w");
+            let before = term.take_pending_output();
+            let restore = format!(
+                "\x1bP1$t1;1;{page};{rendition};{attributes};{flags};0;2;{sizes};BB%5%5\x1b\\"
+            );
+            term.process(restore.as_bytes());
+            term.process(b"\x1b[1$w");
+            assert_eq!(term.take_pending_output(), before, "{restore:?}");
+        }
     }
 
     #[test]

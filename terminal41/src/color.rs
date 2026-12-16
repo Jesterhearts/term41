@@ -377,32 +377,34 @@ fn parse_extended_color(
         return None;
     };
 
+    let end = *i
+        + match ext {
+            SrgExt::Indexed => 2,
+            SrgExt::Rgb => 4,
+        };
+    // Consume the recognized color's parameters even if some are missing.
+    // In particular, color modes 2 and 5 are also standalone SGR codes.
+    *i = end.min(groups.len() - 1);
+    if end >= groups.len() {
+        return None;
+    }
+
     match ext {
         SrgExt::Indexed => {
-            if *i + 2 < groups.len() {
-                *i += 2;
-                let index = u8::try_from(*groups[*i].first()?).ok()?;
-                Some(ParsedColor {
-                    value: palette_color(palette, index),
-                    index: ColorSource::Indexed(index),
-                })
-            } else {
-                None
-            }
+            let index = u8::try_from(*groups[end].first()?).ok()?;
+            Some(ParsedColor {
+                value: palette_color(palette, index),
+                index: ColorSource::Indexed(index),
+            })
         }
         SrgExt::Rgb => {
-            if *i + 4 < groups.len() {
-                *i += 4;
-                let red = u8::try_from(*groups[*i - 2].first()?).ok()?;
-                let green = u8::try_from(*groups[*i - 1].first()?).ok()?;
-                let blue = u8::try_from(*groups[*i].first()?).ok()?;
-                Some(ParsedColor {
-                    value: Srgb::new(red, green, blue),
-                    index: ColorSource::Direct,
-                })
-            } else {
-                None
-            }
+            let red = u8::try_from(*groups[end - 2].first()?).ok()?;
+            let green = u8::try_from(*groups[end - 1].first()?).ok()?;
+            let blue = u8::try_from(*groups[end].first()?).ok()?;
+            Some(ParsedColor {
+                value: Srgb::new(red, green, blue),
+                index: ColorSource::Direct,
+            })
         }
     }
 }
@@ -532,6 +534,20 @@ mod tests {
             &pal,
         );
         (attrs, ul_color)
+    }
+
+    #[test]
+    fn truncated_extended_colors_do_not_apply_their_parameters_as_sgr() {
+        for input in [
+            b"\x1b[1;48;5m".as_slice(),
+            b"\x1b[1;38;2;10;20m",
+            b"\x1b[1;58;2;0;5m",
+        ] {
+            let mut attrs = CellAttrs::empty();
+            let (fg, bg) = apply_with_attrs(input, &mut attrs);
+            assert_eq!(attrs, CellAttrs::BOLD, "{input:?}");
+            assert_eq!((fg, bg), (default_fg(), default_bg()));
+        }
     }
 
     #[test]
