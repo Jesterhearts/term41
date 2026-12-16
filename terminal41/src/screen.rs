@@ -2686,6 +2686,7 @@ mod integration_tests {
             term.inner.update_search(crate::view::SearchAction::Open);
             term.inner
                 .update_search(crate::view::SearchAction::Append(expected));
+            term.inner.refresh_search_matches(None);
             assert_eq!(term.search.matches.len(), 1);
             term.resize(10, 4);
             assert_eq!(visible_row_text(&term, 0).trim_end(), expected);
