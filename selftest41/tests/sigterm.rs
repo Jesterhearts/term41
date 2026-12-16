@@ -28,6 +28,8 @@ use rustix::termios::LocalModes;
 use rustix::termios::Winsize;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
+// Scroll & Wrap has up to eight timed pauses before the stage under test.
+const DEMO_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[test]
 fn sigterm_restores_the_terminal_during_menu_and_demo_input() {
@@ -49,6 +51,18 @@ fn sigterm_restores_the_terminal_during_menu_and_demo_input() {
             b"jjjjjjjjjjjj\r",
             b"\x1b[?1004h\x1b[?2004h",
             Some(b"\x1b[?2004l\x1b[?1004l\x1b[?1004;2004r".as_slice()),
+            true,
+        ),
+        (
+            b"jjjjjjjjjjjjjjjjj\r",
+            b"\x1b[21;1Hregion bot",
+            Some(b"\x1b[r".as_slice()),
+            false,
+        ),
+        (
+            b"jjjjjjjjjjjjjjjjj\r",
+            b"inside region via IND",
+            Some(b"\x1b[r".as_slice()),
             true,
         ),
         (
@@ -96,17 +110,17 @@ fn sigterm_restores_the_terminal_during_menu_and_demo_input() {
         );
         let mut master = File::from(master);
         let mut output = Vec::new();
-        wait_for_output(&mut master, &mut output, b"\x1b[c");
+        wait_for_output(&mut master, &mut output, b"\x1b[c", TIMEOUT);
         assert!(has_bytes(&output, b"\x1b[?1049h"));
         master.write_all(b"\x1b[?63;4;7c").unwrap();
         master.write_all(keys).unwrap();
-        wait_for_output(&mut master, &mut output, ready);
+        wait_for_output(&mut master, &mut output, ready, DEMO_READY_TIMEOUT);
         let raw = rustix::termios::tcgetattr(&slave).unwrap();
         assert!(!raw.local_modes.contains(LocalModes::ICANON));
 
         output.clear();
         rustix::process::kill_process(Pid::from_child(&child.0), Signal::TERM).unwrap();
-        wait_for_output(&mut master, &mut output, b"\x1b[?1049l");
+        wait_for_output(&mut master, &mut output, b"\x1b[?1049l", TIMEOUT);
         assert!(has_bytes(&output, b"\x1b[?25h"));
         assert!(has_bytes(&output, b"\x1b[?1000l"));
         let cleanup = output
@@ -155,8 +169,9 @@ fn wait_for_output(
     master: &mut File,
     output: &mut Vec<u8>,
     expected: &[u8],
+    timeout: Duration,
 ) {
-    let deadline = Instant::now() + TIMEOUT;
+    let deadline = Instant::now() + timeout;
     while !has_bytes(output, expected) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         let timeout = Timespec::try_from(remaining).unwrap();

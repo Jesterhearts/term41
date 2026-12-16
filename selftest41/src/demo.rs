@@ -52,8 +52,8 @@ pub fn catalog() -> Vec<Demo> {
         Demo {
             title: "Identity & Queries",
             summary: "DA1, DSR, DECRQM, DECRQSS, DECRQPSR, DECRQTSR, and DECCTR queries.",
-            detail: "Captures raw terminal replies for the main report/query families and prints \
-                     them back to the screen.",
+            detail: "Prints raw terminal replies for the main report/query families and \
+                     summarizes the color table.",
             id: DemoId::Identity,
         },
         Demo {
@@ -402,14 +402,78 @@ fn run_identity_demo(
         b"\x1b[1$u",
         Duration::from_millis(200),
     )?;
-    query_and_print(
-        out,
-        read_reply,
-        "  DECCTR RGB",
-        b"\x1b[2;2$u",
-        Duration::from_millis(200),
-    )?;
-    Ok(())
+    let request = b"\x1b[2;2$u";
+    out.write_all(request)?;
+    out.flush()?;
+    let reply = read_reply(request, Duration::from_millis(200));
+    if let Ok(bytes) = &reply
+        && !bytes.is_empty()
+    {
+        return line(
+            out,
+            &format!("  DECCTR RGB: {}", summarize_color_table(bytes)),
+        );
+    }
+    print_query_reply(out, "  DECCTR RGB", reply)
+}
+
+fn summarize_color_table(reply: &[u8]) -> String {
+    let Some(payload) = reply
+        .strip_prefix(b"\x1bP2$s")
+        .or_else(|| reply.strip_prefix(b"\x902$s"))
+        .and_then(|body| {
+            body.strip_suffix(b"\x1b\\")
+                .or_else(|| body.strip_suffix(b"\x9c"))
+        })
+    else {
+        return "<unrecognized reply>".to_owned();
+    };
+    let entries = payload
+        .split(|&byte| byte == b'/')
+        .filter(|entry| !entry.is_empty())
+        .count();
+    format!("{entries} entries (table summarized)")
+}
+
+#[test]
+fn identity_demo_fits_a_full_color_table_report_on_an_80_by_24_screen() {
+    let table = (0..256)
+        .map(|index| format!("{index};2;100;100;100"))
+        .collect::<Vec<_>>()
+        .join("/");
+    for (start, end) in [
+        (b"\x1bP".as_slice(), b"\x1b\\".as_slice()),
+        (b"\x90", b"\x9c"),
+    ] {
+        let mut output = Vec::new();
+        let capabilities = crate::capabilities::parse_da1_reply(b"\x1b[?65;4;7c").unwrap();
+        run_demo(
+            &mut output,
+            DemoId::Identity,
+            &capabilities,
+            80,
+            &mut |request, _| {
+                Ok(match request {
+                    b"\x1b[c" => b"\x1b[?65;4;7c".to_vec(),
+                    b"\x1b[5n" => b"\x1b[0n".to_vec(),
+                    b"\x1b[6n" => b"\x1b[6;11R".to_vec(),
+                    b"\x1b[2;2$u" => [start, b"2$s", table.as_bytes(), end].concat(),
+                    _ => Vec::new(),
+                })
+            },
+        )
+        .unwrap();
+
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("DECCTR RGB: 256 entries"));
+        assert!(output.contains(r"CPR 6n: \x1b[6;11R"));
+        assert!(output.contains("Press any key to return"));
+        let rows = output
+            .lines()
+            .map(|line| line.len().div_ceil(80).max(1))
+            .sum::<usize>();
+        assert!(rows <= 24, "Identity demo needs up to {rows} rows");
+    }
 }
 
 fn run_reset_reports_demo(
@@ -978,6 +1042,12 @@ fn run_scroll_wrap_demo(
         out,
         "Now restricting the scroll region and exercising IND/RI inside it.",
     )?;
+    let region_result = show_scroll_region(out);
+    let reset_result = out.write_all(b"\x1b[r").and_then(|()| out.flush());
+    region_result.and(reset_result)
+}
+
+fn show_scroll_region(out: &mut impl Write) -> io::Result<()> {
     write!(out, "\x1b[18;22r")?;
     write!(out, "\x1b[18;1Hregion top")?;
     write!(out, "\x1b[19;1Hregion mid")?;
@@ -987,10 +1057,7 @@ fn run_scroll_wrap_demo(
 
     write!(out, "\x1b[22;12H\x1bDinside region via IND")?;
     present_step(out)?;
-    write!(out, "\x1b[18;22H\x1bMinside region via RI")?;
-    write!(out, "\x1b[r")?;
-    out.flush()?;
-    Ok(())
+    write!(out, "\x1b[18;22H\x1bMinside region via RI")
 }
 
 fn run_rectangles_demo(out: &mut impl Write) -> io::Result<()> {

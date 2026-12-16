@@ -276,7 +276,7 @@ case "${3-}:${4-}" in
 esac
 exec "$TERM41_REAL_MV" "$@"
 EOF
-PATH="$scratch/rename-bin:$PATH" timeout 10 sh "$installer" --exec '/bin/false' &
+PATH="$scratch/rename-bin:$PATH" timeout --kill-after=1 10 sh "$installer" --exec '/bin/false' &
 failed_install=$!
 timeout 5 cat "$TERM41_RENAME_READY"
 lock_status=0
@@ -285,14 +285,21 @@ if [ "$lock_status" -ne 73 ]; then
     echo 'The paused installer does not own the transaction lock' >&2
     exit 1
 fi
-timeout 10 sh "$installer" --exec '/bin/true' &
+timeout --kill-after=1 10 sh "$installer" --exec '/bin/true' &
 successful_install=$!
-printf 'release\n' > "$TERM41_RENAME_RELEASE"
-if wait "$failed_install"; then
-    echo 'The paused installer accepted a failed final rename' >&2
+if ! timeout --kill-after=1 5 sh -c 'printf "release\n" > "$TERM41_RENAME_RELEASE"'; then
+    echo 'Could not release the paused installer' >&2
+    wait "$failed_install" || :
+    wait "$successful_install" || :
     exit 1
 fi
+failed_status=0
+wait "$failed_install" || failed_status=$?
 wait "$successful_install"
+if [ "$failed_status" -ne 1 ]; then
+    echo "The paused installer returned $failed_status after the failed final rename (expected 1)" >&2
+    exit 1
+fi
 for id in com.jesterhearts.term41 term41; do
     grep -Fx 'Exec=/bin/true' "$XDG_DATA_HOME/applications/$id.desktop"
 done
