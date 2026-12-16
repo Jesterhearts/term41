@@ -1221,6 +1221,7 @@ impl WindowHost {
 
             WindowEvent::CursorLeft { .. } => {
                 self.mouse.position_known = false;
+                self.mouse.wheel.reset();
                 self.cancel_overlay_mouse_press();
                 update_hovered_tab_bar_button(&self.render, None);
                 self.render.input_state.lock().image_hover_pointer = None;
@@ -2491,7 +2492,7 @@ pub(crate) fn select_input_tab(
     host: &mut WindowHost,
     tab_id: TabId,
 ) {
-    if !host.input.endpoints.contains_key(&tab_id) || host.input.closing_tabs.contains(&tab_id) {
+    if !host.input.can_select_tab(tab_id) {
         return;
     }
     let focus_request = host.begin_tab_focus();

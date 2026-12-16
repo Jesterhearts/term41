@@ -602,6 +602,15 @@ pub(crate) struct InputRuntime {
     pub(crate) launch_umask: Option<u16>,
 }
 
+impl InputRuntime {
+    pub(super) fn can_select_tab(
+        &self,
+        tab: TabId,
+    ) -> bool {
+        self.endpoints.contains_key(&tab) && !self.closing_tabs.contains(&tab)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct NewTabInput {
     pub(crate) events: Vec<NewTabEvent>,
@@ -784,7 +793,7 @@ pub(crate) struct MouseRuntime {
 
 pub(crate) struct ReportedMousePress {
     pub(crate) tab: TabId,
-    pub(crate) position: MouseReportPosition,
+    pub(crate) last_position: MouseReportPosition,
     pub(crate) delivery: pty_pipe41::InputDelivery,
     pub(crate) release: pty_pipe41::WriteReservation,
 }

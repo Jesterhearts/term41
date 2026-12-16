@@ -74,6 +74,9 @@ impl WheelScroll {
 }
 
 fn route_wheel(host: &mut WindowHost) -> Option<WheelDestination> {
+    if !host.mouse.position_known {
+        return None;
+    }
     match modal_input_owner(host) {
         Some(ModalInput::CommandPalette) => return Some(WheelDestination::CommandPalette),
         Some(ModalInput::HistoryDeletion) if history_deletion_is_open(&host.render) => {
@@ -503,6 +506,49 @@ mod destination_tests {
         tab: TabId,
     ) -> u32 {
         view::viewport_offset(host.input.endpoints[&tab].terminal.lock().active())
+    }
+
+    #[test]
+    fn wheel_waits_for_new_pointer_coordinates_after_cursor_left() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::DeviceId;
+        use winit::event::MouseScrollDelta;
+        use winit::event::TouchPhase;
+        use winit::event::WindowEvent;
+
+        let mut host = wheel_host();
+        let tab = TabId(1);
+        let (endpoint, _pty, _reader) = test_pty(tab, scrollback().inner, "exec cat");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let device_id = DeviceId::dummy();
+        let wheel = |host: &mut WindowHost, lines| {
+            host.handle_window_event(
+                WindowEvent::MouseWheel {
+                    device_id,
+                    delta: MouseScrollDelta::LineDelta(0.0, lines),
+                    phase: TouchPhase::Moved,
+                },
+                false,
+            );
+        };
+
+        wheel(&mut host, 0.5);
+        host.handle_window_event(WindowEvent::CursorLeft { device_id }, false);
+        wheel(&mut host, 1.0);
+        assert_eq!(viewport_offset(&host, tab), 0);
+
+        host.handle_window_event(
+            WindowEvent::CursorMoved {
+                device_id,
+                position: PhysicalPosition::new(12.0, 40.0),
+            },
+            false,
+        );
+        wheel(&mut host, 0.5);
+        assert_eq!(viewport_offset(&host, tab), 0);
+        wheel(&mut host, 0.5);
+        assert_eq!(viewport_offset(&host, tab), 1);
     }
 
     #[test]

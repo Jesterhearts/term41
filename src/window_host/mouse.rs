@@ -206,12 +206,12 @@ pub(crate) fn handle_cursor_moved(
         .find_map(|(button, held)| {
             let press = host.mouse.reported_presses.get(&button)?;
             (held && Some(press.tab) == host.input.active_tab && !press.delivery.discarded())
-                .then_some((terminal_mouse_button(button)?, press.delivery.clone()))
+                .then_some((button, press.delivery.clone()))
         });
-        let (button, delivery) = press
-            .map_or((TermMouseButton::None, None), |(button, delivery)| {
-                (button, Some(delivery))
-            });
+        let button = press
+            .as_ref()
+            .and_then(|(button, _)| terminal_mouse_button(*button))
+            .unwrap_or(TermMouseButton::None);
         let Some(tab) = host.input.active_tab else {
             return;
         };
@@ -221,9 +221,15 @@ pub(crate) fn handle_cursor_moved(
             button,
             MouseEventKind::Motion,
             pos,
-            delivery.as_ref(),
+            press.as_ref().map(|(_, delivery)| delivery),
             None,
         );
+        if sent.is_some()
+            && let Some((button, _)) = press
+            && let Some(press) = host.mouse.reported_presses.get_mut(&button)
+        {
+            press.last_position = pos;
+        }
         host.mouse.last_motion_position = sent.map(|_| motion_position);
         return;
     }
@@ -287,14 +293,15 @@ pub(crate) fn handle_mouse_input(
     if !pressed {
         host.mouse.mouse_buttons.set(button, false);
         if let Some(press) = host.mouse.reported_presses.remove(&button) {
-            let position = if host.input.active_tab == Some(press.tab)
+            let position = if host.mouse.position_known
+                && host.input.active_tab == Some(press.tab)
                 && active_mouse_tab_is_presented(host)
                 && search_bar_tab_at_pointer(host).is_none()
             {
                 app_mouse_report_position_at(host, host.mouse.pos.0, host.mouse.pos.1)
-                    .unwrap_or(press.position)
+                    .unwrap_or(press.last_position)
             } else {
-                press.position
+                press.last_position
             };
             if let Some(button) = terminal_mouse_button(button) {
                 send_reported_mouse_button(
@@ -439,7 +446,7 @@ pub(crate) fn release_tab_mouse_buttons(
                     tab,
                     button,
                     MouseEventKind::Release,
-                    press.position,
+                    press.last_position,
                     Some(&press.delivery),
                     Some(press.release),
                 );
@@ -918,7 +925,7 @@ fn report_mouse_press_to_app(
             button,
             super::ReportedMousePress {
                 tab,
-                position: pos,
+                last_position: pos,
                 delivery,
                 release,
             },
@@ -2410,6 +2417,42 @@ mod tests {
         assert_eq!(
             capture_pty_input(writer, &mut reader, timeout),
             b"\x1b[<0;2;2m|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mouse_release_over_chrome_uses_the_last_reported_drag_position() {
+        use std::time::Duration;
+
+        use crate::window_host::test_support::capture_pty_input;
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1049;1002;1006h");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_count = 1;
+        }
+        host.metrics.window_size = (640, 408);
+        handle_cursor_moved(&mut host, 12.0, 40.0, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_cursor_moved(&mut host, 28.0, 40.0, false);
+        handle_cursor_moved(&mut host, 36.0, 8.0, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            b"\x1b[<0;2;2M\x1b[<32;4;2M\x1b[<0;4;2m|"
         );
     }
 

@@ -181,12 +181,23 @@ fn select_adjacent_tab(
     let destination = {
         let state = host.render.input_state.lock();
         let tabs = &state.tab_order;
-        tabs.iter().position(|id| *id == tab_id).map(|idx| {
-            let offset = if forward { 1 } else { tabs.len() - 1 };
-            tabs[(idx + offset) % tabs.len()]
+        tabs.iter().position(|id| *id == tab_id).and_then(|idx| {
+            let (before, from_current) = tabs.split_at(idx);
+            let after = &from_current[1..];
+            let can_select = |id: &TabId| host.input.can_select_tab(*id);
+            if forward {
+                after.iter().chain(before).copied().find(can_select)
+            } else {
+                before
+                    .iter()
+                    .rev()
+                    .chain(after.iter().rev())
+                    .copied()
+                    .find(can_select)
+            }
         })
     };
-    if let Some(id) = destination.filter(|id| *id != tab_id) {
+    if let Some(id) = destination {
         super::events::select_input_tab(host, id);
     }
 }
@@ -544,6 +555,18 @@ mod tests {
             );
             host.input.active_tab = Some(expected);
         }
+        super::super::events::request_close_tab(&mut host, tabs[1]);
+        assert!(matches!(actions.try_recv(), Ok(RenderEvent::CloseTab(id)) if id == tabs[1]));
+        press(&mut host, true);
+        assert_eq!(host.input.active_tab, Some(tabs[2]));
+        assert!(
+            matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id, _)) if id == tabs[2])
+        );
+        select_adjacent_tab(&mut host, tabs[2], false);
+        assert_eq!(host.input.active_tab, Some(tabs[0]));
+        assert!(
+            matches!(actions.try_recv(), Ok(RenderEvent::SetActiveTab(id, _)) if id == tabs[0])
+        );
     }
 
     #[cfg(unix)]
