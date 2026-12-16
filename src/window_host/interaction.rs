@@ -61,6 +61,8 @@ pub(crate) fn open_close_window_confirmation(
         host.modals.pending_close_confirmation = Some(tabs);
         return;
     }
+    // A key queued for a starting tab cannot answer a later confirmation.
+    host.cancel_pending_tab_input("Queued input canceled when the close confirmation opened");
     let count = tabs.len();
     host.modals.confirmation = Some(Confirmation::CloseWindow(tabs));
     update_history_confirmation_view(

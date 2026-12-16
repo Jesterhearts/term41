@@ -60,6 +60,7 @@ use super::copy_active_selection_to_clipboard;
 use super::emit_host_input;
 use super::extend_selection_to_mouse;
 use super::insert_command_editor_text;
+use super::keyboard::show_pty_input_error;
 use super::layout_snapshot;
 use super::refresh_selection_autoscroll_direction;
 use super::request_permission;
@@ -894,8 +895,12 @@ fn report_mouse_press_to_app(
     // SGR reports can contain two ten-digit pixel coordinates. Reserve
     // room for that encoding even if the application changes modes.
     const MAX_MOUSE_REPORT_BYTES: usize = 28;
-    let Ok(release) = target.writer.reserve_write(MAX_MOUSE_REPORT_BYTES) else {
-        return MouseHandling::Handled;
+    let release = match target.writer.reserve_write(MAX_MOUSE_REPORT_BYTES) {
+        Ok(release) => release,
+        Err(error) => {
+            show_pty_input_error(host, error);
+            return MouseHandling::Handled;
+        }
     };
     if let Some(delivery) = send_reported_mouse_button(
         host,
@@ -952,9 +957,11 @@ fn send_reported_mouse_button(
         }
         apply_host_input(&mut terminal, input).host_bytes
     };
-    let sent = if bytes.is_empty() {
-        None
-    } else if let Some(delivery) = delivery {
+    if bytes.is_empty() {
+        host.notify_interaction_changed();
+        return None;
+    }
+    let sent = if let Some(delivery) = delivery {
         let result = if let Some(reservation) = reservation {
             target
                 .writer
@@ -962,16 +969,20 @@ fn send_reported_mouse_button(
         } else {
             target.writer.write_followup(delivery, &bytes, true)
         };
-        result.ok().map(|_| delivery.clone())
+        result.map(|_| delivery.clone())
     } else {
         super::shell_editing::write_shell_handoff(target, |writer| writer.write_tracked(&bytes))
-            .ok()
     };
-    if sent.is_some() {
-        crate::unpark_thread_if_started(&target.terminal_thread);
-    }
+    let sent = match sent {
+        Ok(delivery) => delivery,
+        Err(error) => {
+            show_pty_input_error(host, error);
+            return None;
+        }
+    };
+    crate::unpark_thread_if_started(&target.terminal_thread);
     host.notify_interaction_changed();
-    sent
+    Some(sent)
 }
 
 struct SelectionClick {
@@ -2401,6 +2412,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn mouse_press_reports_full_pty_input_queue() {
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::reserve_remaining_input;
+        use crate::window_host::test_support::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1049;1000;1006h");
+        let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let _reservations = reserve_remaining_input(&mut endpoint.writer);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_count = 1;
+        }
+        host.metrics.window_size = (640, 408);
+        host.mouse.pos = (12.0, 40.0);
+
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+
+        assert!(host.mouse.reported_presses.is_empty());
+        assert_eq!(
+            host.render.input_state.lock().toast.as_ref().unwrap().text,
+            "Terminal input was dropped: the queue is full"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn rejected_mouse_press_preserves_pending_shell_history() {
         use crate::window_host::shell_editing::tests::assert_submitted_command_recalled;
         use crate::window_host::shell_editing::tests::endpoint_with_pending_submission;
@@ -2433,6 +2477,10 @@ mod tests {
                 None,
             )
             .is_none()
+        );
+        assert_eq!(
+            host.render.input_state.lock().toast.as_ref().unwrap().text,
+            "Terminal input was dropped: the queue is full"
         );
         drop(reservations);
         assert_submitted_command_recalled(host.input.endpoints.get_mut(&tab).unwrap());

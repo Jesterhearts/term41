@@ -704,7 +704,7 @@ fn fitted_window_size(
     scale: f64,
 ) -> PhysicalSize<u32> {
     let target = requested_window_size(prepared, Some(scale)).to_physical(scale);
-    WindowHost::fit_initial_window_size(window, target, scale)
+    WindowHost::fit_window_size(window, target, scale)
 }
 
 fn create_pending_surface(

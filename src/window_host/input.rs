@@ -75,25 +75,6 @@ use crate::renderer::latin_shortcut_letter;
 use crate::reset_viewport_and_invalidate;
 use crate::unpark_thread_if_started;
 
-pub(crate) fn write_host_bytes(
-    target: &mut InputEndpoint,
-    host_bytes: Vec<u8>,
-    reset_viewport: bool,
-) -> bool {
-    if host_bytes.is_empty() {
-        return true;
-    }
-    if target.writer.write(&host_bytes).is_err() {
-        return false;
-    }
-    if reset_viewport {
-        let mut terminal = target.terminal.lock();
-        reset_viewport_and_invalidate(&mut terminal);
-        unpark_thread_if_started(&target.terminal_thread);
-    }
-    true
-}
-
 pub(crate) fn emit_host_input(
     target: &mut InputEndpoint,
     input: HostInput<'_>,

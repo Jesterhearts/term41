@@ -29,11 +29,11 @@ use crate::window_host::TabId;
 use crate::window_host::WindowHost;
 use crate::window_host::history_actions::HistoryDeletionScroll;
 use crate::window_host::history_deletion_is_open;
+use crate::window_host::keyboard::show_pty_input_error;
 use crate::window_host::layout_snapshot;
 use crate::window_host::modal_input_owner;
 use crate::window_host::move_host_command_palette_selection;
 use crate::window_host::scroll_host_history_deletion;
-use crate::window_host::write_host_bytes;
 
 // Limit PTY output per axis without reducing how far local scrolling can move.
 const MAX_WHEEL_REPORTS_PER_AXIS: u32 = 64;
@@ -281,7 +281,12 @@ fn scroll_terminal(
             Vec::new()
         }
     };
-    write_host_bytes(target, bytes, false);
+    if !bytes.is_empty()
+        && let Err(error) = target.writer.write(&bytes)
+    {
+        show_pty_input_error(host, error);
+        return;
+    }
     host.notify_interaction_changed();
 }
 
@@ -473,6 +478,7 @@ mod destination_tests {
     use crate::window_host::open_command_palette;
     use crate::window_host::select_input_tab;
     use crate::window_host::test_support::headless_host;
+    use crate::window_host::test_support::reserve_remaining_input;
     use crate::window_host::test_support::test_pty;
 
     fn wheel_host() -> WindowHost {
@@ -497,6 +503,30 @@ mod destination_tests {
         tab: TabId,
     ) -> u32 {
         view::viewport_offset(host.input.endpoints[&tab].terminal.lock().active())
+    }
+
+    #[test]
+    fn wheel_reports_full_pty_input_queue_for_tracking_and_alternate_scroll() {
+        for modes in [b"\x1b[?1000;1006h".as_slice(), b"\x1b[?1049;1007h"] {
+            let mut host = wheel_host();
+            let tab = TabId(1);
+            let mut term = scrollback();
+            term.process(modes);
+            let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+            let _reservations = reserve_remaining_input(&mut endpoint.writer);
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            let tab_bar = renderer41::layout::tab_bar_height(16);
+            host.metrics.window_size = (80, tab_bar + 48);
+            host.mouse.pos.1 = f64::from(tab_bar + 8);
+
+            handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+
+            assert_eq!(
+                host.render.input_state.lock().toast.as_ref().unwrap().text,
+                "Terminal input was dropped: the queue is full"
+            );
+        }
     }
 
     #[test]

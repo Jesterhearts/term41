@@ -109,6 +109,16 @@ fn whole_logical_extent(
     }
 }
 
+fn fit_whole_logical_size(
+    size: PhysicalSize<u32>,
+    scale: f64,
+) -> PhysicalSize<u32> {
+    PhysicalSize::new(
+        whole_logical_extent(size.width, scale),
+        whole_logical_extent(size.height, scale),
+    )
+}
+
 impl WindowHost {
     pub(crate) fn uses_whole_logical_pixels(window: &Window) -> bool {
         #[cfg(target_os = "linux")]
@@ -127,16 +137,13 @@ impl WindowHost {
         }
     }
 
-    pub(crate) fn fit_initial_window_size(
+    pub(crate) fn fit_window_size(
         window: &Window,
         size: PhysicalSize<u32>,
         scale: f64,
     ) -> PhysicalSize<u32> {
         if Self::uses_whole_logical_pixels(window) {
-            PhysicalSize::new(
-                whole_logical_extent(size.width, scale),
-                whole_logical_extent(size.height, scale),
-            )
+            fit_whole_logical_size(size, scale)
         } else {
             size
         }
@@ -160,7 +167,25 @@ fn wayland_rounding_does_not_shrink_the_requested_grid_extent() {
     assert_eq!(nearest.width, 891);
     let columns = |width| (width - compute_gutter_width(cell_width)) / cell_width;
     assert_eq!(columns(nearest.width), INITIAL_COLS - 1);
-    assert_eq!(columns(whole_logical_extent(width, scale)), INITIAL_COLS);
+    let fitted = fit_whole_logical_size(PhysicalSize::new(width, height), scale);
+    assert_eq!(columns(fitted.width), INITIAL_COLS);
+}
+
+#[cfg(test)]
+#[test]
+fn wayland_grid_resize_keeps_the_requested_size_after_backend_rounding() {
+    let scale = 2.25;
+    let requested = PhysicalSize::new(892, 433);
+    assert_eq!(
+        requested.to_logical::<u32>(scale).to_physical::<u32>(scale),
+        PhysicalSize::new(891, 432)
+    );
+    let fitted = fit_whole_logical_size(requested, scale);
+    assert_eq!(fitted, PhysicalSize::new(893, 434));
+    assert_eq!(
+        fitted.to_logical::<u32>(scale).to_physical::<u32>(scale),
+        fitted
+    );
 }
 
 pub(crate) fn create_window(
@@ -461,12 +486,7 @@ impl WindowHost {
                 {
                     let (width, height) =
                         initial_window_dimensions(cell_width, cell_height, gutter);
-                    let size = Self::fit_initial_window_size(
-                        window,
-                        PhysicalSize::new(width, height),
-                        window.scale_factor(),
-                    );
-                    self.request_inner_size(size);
+                    self.request_inner_size(PhysicalSize::new(width, height));
                 }
             }
             WindowMessage::OpenInputTab {
@@ -818,9 +838,10 @@ impl WindowHost {
         // An explicit size request takes precedence even if the window system
         // applies it later.
         self.metrics.initial_size = None;
+        let Some(window) = &self.window else { return };
+        let size = Self::fit_window_size(window, size, window.scale_factor());
         // An immediate resize, such as on Wayland, may not emit Resized.
-        if let Some(window) = &self.window
-            && let Some(applied) = window.request_inner_size(size)
+        if let Some(applied) = window.request_inner_size(size)
             && (self.metrics.window_size != applied.into() || applied != size)
         {
             self.handle_resize(applied);
@@ -910,6 +931,23 @@ impl WindowHost {
             } if event.physical_key == physical_key => Some(event.state == ElementState::Pressed),
             _ => None,
         }) == Some(true)
+    }
+
+    pub(super) fn cancel_pending_tab_input(
+        &mut self,
+        notice: &str,
+    ) {
+        if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
+            self.cancel_stale_ime_owner(ImeOwner::Canceled);
+        }
+        let Some(input) = &mut self.input.new_tab_input else {
+            return;
+        };
+        let before = input.events.len();
+        input.events.retain(NewTabEvent::opens_tab);
+        if input.events.len() < before {
+            show_toast(self, notice);
+        }
     }
 
     fn cancel_stale_ime_owner(
@@ -1103,16 +1141,9 @@ impl WindowHost {
                 if !f {
                     super::paste::note_input_after_paste(self);
                     self.cancel_overlay_mouse_press();
-                    if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-                        self.cancel_stale_ime_owner(ImeOwner::Canceled);
-                    }
-                    if let Some(input) = &mut self.input.new_tab_input {
-                        let before = input.events.len();
-                        input.events.retain(NewTabEvent::opens_tab);
-                        if input.events.len() < before {
-                            show_toast(self, "Queued input canceled when the window lost focus");
-                        }
-                    }
+                    self.cancel_pending_tab_input(
+                        "Queued input canceled when the window lost focus",
+                    );
                     super::stop_selection_drag(&mut self.mouse);
                     self.mouse.last_motion_position = None;
                     update_hovered_tab_bar_button(&self.render, None);
@@ -1324,6 +1355,102 @@ mod ime_tests {
     use crate::window_host::test_support::capture_pty_input;
     use crate::window_host::test_support::read_pty_until;
     use crate::window_host::test_support::ready_echo_pty;
+
+    #[test]
+    fn close_confirmation_cancels_queued_input_but_keeps_tab_launches() {
+        use winit::keyboard::KeyCode;
+        use winit::keyboard::NamedKey;
+
+        use crate::window_host::consent_geometry;
+        use crate::window_host::test_support::press_test_key;
+
+        let (mut host, _) = headless_host();
+        let (send, actions) = std::sync::mpsc::channel();
+        host.render.event_tx = send;
+        let tab = TabId(3);
+        let tabs = vec![TabId(1), TabId(2), tab];
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_count = 2;
+        }
+        open_input_tab(&mut host);
+        assert!(host.should_buffer_tab_key(
+            PhysicalKey::Code(KeyCode::Enter),
+            ElementState::Pressed,
+            false,
+            false,
+        ));
+        host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
+        host.handle_window_event(
+            WindowEvent::Ime(Ime::Preedit("pending".into(), None)),
+            false,
+        );
+        open_input_tab(&mut host);
+
+        host.handle_window_event(WindowEvent::CloseRequested, false);
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(RenderEvent::SpawnNewTab(_, _))
+        ));
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(RenderEvent::Action(Action::CloseWindow))
+        ));
+        host.handle_message(WindowMessage::ShowCloseWindowConfirmation(tabs.clone()))
+            .unwrap();
+        let input = host.input.new_tab_input.as_ref().unwrap();
+        assert!(matches!(
+            input.events.as_slice(),
+            [NewTabEvent::OpenFromActiveTab]
+        ));
+        assert!(input.preedit.is_none());
+        {
+            let state = host.render.input_state.lock();
+            let geometry = consent_geometry(&state, host.metrics.window_size);
+            let modal = state.history_confirmation.as_ref().unwrap();
+            modal.acknowledge_if_readable(geometry, Instant::now());
+            assert!(modal.was_presented_at(geometry));
+        }
+
+        let focus_request = host.input.pending_tab_focus.unwrap();
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
+        host.handle_message(WindowMessage::OpenInputTab {
+            focus_request,
+            tab_id: tab,
+            endpoint: Box::new(endpoint),
+            start_terminal: Box::new(|| Ok(())),
+        })
+        .unwrap();
+        assert!(actions.try_iter().any(
+            |event| matches!(event, RenderEvent::SpawnNewTab(_, next) if next != focus_request)
+        ));
+        assert!(
+            host.render
+                .input_state
+                .lock()
+                .history_confirmation
+                .is_some()
+        );
+        assert_eq!(
+            capture_pty_input(
+                &mut host.input.endpoints.get_mut(&tab).unwrap().writer,
+                &mut reader,
+                Duration::from_secs(5),
+            ),
+            b"|"
+        );
+        press_test_key(
+            &mut host,
+            Key::Named(NamedKey::Enter),
+            KeyCode::Enter,
+            false,
+        );
+        assert!(actions.try_iter().any(
+            |event| matches!(event, RenderEvent::CloseWindowConfirmed(closed) if closed == tabs)
+        ));
+    }
 
     #[test]
     fn pending_tab_input_replays_when_an_existing_tabs_menu_is_open() {
