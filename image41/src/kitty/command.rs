@@ -74,7 +74,7 @@ pub struct KittyCommand {
     pub relative_row_offset: i32,
     /// `d` - delete specifier character.
     pub delete: u8,
-    /// An explicit delete selector field was malformed.
+    /// A delete selector field was malformed or a required identity was absent.
     pub malformed_delete_selector: bool,
     /// Raw base64 payload (not yet decoded).
     pub payload: Vec<u8>,
@@ -150,13 +150,19 @@ pub fn parse_command(payload: &[u8]) -> KittyCommand {
     }
 
     if cmd.action == b'd' {
-        cmd.malformed_delete_selector = control.split(|&byte| byte == b',').any(|field| {
-            let mut parts = field.splitn(2, |&byte| byte == b'=');
-            let Some(&[key]) = parts.next() else {
-                return false;
-            };
-            malformed_delete_field(key, parts.next().unwrap_or_default())
-        });
+        let missing_identity = match cmd.delete.to_ascii_lowercase() {
+            b'i' => cmd.image_id == 0,
+            b'n' => cmd.image_number == 0,
+            _ => false,
+        };
+        cmd.malformed_delete_selector = missing_identity
+            || control.split(|&byte| byte == b',').any(|field| {
+                let mut parts = field.splitn(2, |&byte| byte == b'=');
+                let Some(&[key]) = parts.next() else {
+                    return false;
+                };
+                malformed_delete_field(key, parts.next().unwrap_or_default())
+            });
     }
     cmd
 }
@@ -388,6 +394,12 @@ mod tests {
     fn delete_selectors_require_complete_numbers_in_range() {
         for command in [
             b"p=1suffix,a=d,d=I,i=7".as_slice(),
+            b"a=d,d=i",
+            b"a=d,d=I,I=7",
+            b"a=d,d=I,i=0",
+            b"a=d,d=n",
+            b"a=d,d=N,i=7",
+            b"a=d,d=N,I=0",
             b"a=d,d=R,x=1,y=4294967296",
             b"a=d,d=Z,z=-2147483649",
             b"a=d,d=Z,z=+1",
@@ -396,6 +408,7 @@ mod tests {
         }
         for command in [
             b"a=d,d=I,i=7,p=4294967295".as_slice(),
+            b"a=d,d=N,I=7",
             b"a=d,d=Z,z=-2147483648",
             b"a=d,d=Z,z=2147483647",
             b"a=d",

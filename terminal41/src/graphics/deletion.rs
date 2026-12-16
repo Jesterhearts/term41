@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use super::CellDimensions;
 use super::animation;
+use super::file::invalidate_pending_physical_displays;
 use crate::PlacedImage;
 use crate::Screen;
 use crate::Viewport;
@@ -238,6 +239,8 @@ fn remove_positioned_kitty(
     let removed: Vec<_> = screen
         .images
         .values()
+        // A cell-size change can hide a placement even when its render fit has a rectangle.
+        .filter(|image| image.is_kitty && image.display_width != 0 && image.display_height != 0)
         .filter_map(|image| {
             let (row, col) = positioned_anchor(
                 image,
@@ -248,7 +251,7 @@ fn remove_positioned_kitty(
             )?;
             // All rows of the image use the anchor row's horizontal scale.
             let col = lifecycle_ops::active_image_screen_column(screen, rendered_base, row, col);
-            (image.is_kitty && matches(image, (row, col))).then_some(image.id)
+            matches(image, (row, col)).then_some(image.id)
         })
         .collect();
     for id in removed {
@@ -281,6 +284,7 @@ fn delete_visible_kitty_placements(
 }
 
 pub(crate) fn erase_visible_kitty_placements(terminal: &mut crate::Terminal) {
+    invalidate_pending_physical_displays(terminal);
     let cell_size = CellDimensions::from_terminal(terminal);
     let screen = &mut terminal.active;
     if !screen.images.values().any(|image| image.is_kitty) {
@@ -476,6 +480,32 @@ mod tests {
         let images = visible_images(&term);
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].kitty_image_id, Some(7));
+    }
+
+    #[test]
+    fn kitty_spatial_deletes_preserve_a_placement_hidden_by_cell_size() {
+        for delete in [
+            b"\x1b_Ga=d,d=A\x1b\\".as_slice(),
+            b"\x1b_Ga=d,d=Y,y=1\x1b\\",
+            b"\x1b_Ga=d,d=X,x=2\x1b\\",
+            b"\x1b[2J",
+        ] {
+            let mut term = TestTerm::new(10, 4, 20, 16, 8);
+            term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,c=2,X=7,C=1,q=2;/wAA/w==\x1b\\");
+            let placement_id = visible_images(&term)[0].id;
+            term.set_cell_dimensions(6, 16);
+            assert!(visible_images(&term).is_empty());
+
+            term.process(delete);
+            assert!(visible_images(&term).is_empty());
+            term.set_cell_dimensions(8, 16);
+            let images = visible_images(&term);
+            assert_eq!(images.len(), 1, "{delete:?}");
+            assert_eq!(images[0].id, placement_id);
+
+            term.process(delete);
+            assert!(visible_images(&term).is_empty(), "{delete:?}");
+        }
     }
 
     #[test]

@@ -151,6 +151,12 @@ pub(super) fn record_file_requests(
     }
 }
 
+pub(super) fn invalidate_pending_physical_displays(terminal: &mut Terminal) {
+    // A deferred physical display has no placement to remove yet.
+    terminal.images.kitty_display_generation =
+        terminal.images.kitty_display_generation.wrapping_add(1);
+}
+
 pub(super) fn invalidate_deleted_roots(
     terminal: &mut Terminal,
     cmd: &KittyCommand,
@@ -159,20 +165,9 @@ pub(super) fn invalidate_deleted_roots(
     let pending = &mut terminal.images.pending_kitty_roots;
     let delete_pixels = cmd.delete.is_ascii_uppercase();
     match cmd.delete.to_ascii_lowercase() {
-        0 | b'a' => {
-            // A deferred physical display has no placement to remove yet.
-            terminal.images.kitty_display_generation =
-                terminal.images.kitty_display_generation.wrapping_add(1);
-        }
+        0 | b'a' => invalidate_pending_physical_displays(terminal),
         b'i' | b'n' => {
-            let id = if cmd.delete.eq_ignore_ascii_case(&b'i') {
-                (cmd.image_id != 0).then_some(cmd.image_id)
-            } else if cmd.image_number != 0 {
-                store.resolve_existing_id(cmd)
-            } else {
-                None
-            };
-            if let Some(id) = id
+            if let Some(id) = store.resolve_existing_id(cmd)
                 && ((delete_pixels && cmd.placement_id == 0)
                     || pending
                         .get(&id)
@@ -793,7 +788,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn bulk_kitty_delete_cancels_pending_physical_displays() {
+    fn bulk_kitty_delete_and_full_erase_cancel_pending_physical_displays() {
         let pixels = [255, 0, 0, 255];
         let path = write_temp_payload("bulk-deleted-display", &pixels);
         let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
@@ -802,6 +797,7 @@ pub(super) mod tests {
             b"\x1b_Ga=d,d=a\x1b\\".as_slice(),
             b"\x1b_Ga=d,d=A\x1b\\",
             b"\x1b_Ga=d\x1b\\",
+            b"\x1b[2J",
         ] {
             let mut term = TestTerm::new_80x24();
             term.process(display.as_bytes());
@@ -844,6 +840,37 @@ pub(super) mod tests {
             );
             assert_eq!(response, b"\x1b_Gi=47,p=9;OK\x1b\\");
             assert_eq!(visible_images(&term).len(), 1);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn mismatched_kitty_delete_identity_preserves_stored_and_pending_displays() {
+        let path = write_temp_payload("mismatched-delete-identity", &[0, 255, 0, 255]);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        for (setup, id, delete, error) in [
+            ("i=7", 7, "d=N,i=7", b"\x1b_Gi=7;EINVAL\x1b\\".as_slice()),
+            ("I=7", 1, "d=I,I=7", b"\x1b_Gi=0,I=7;EINVAL\x1b\\"),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.process(
+                format!("\x1b_Ga=T,f=32,s=1,v=1,{setup},C=1,q=2;/wAA/w==\x1b\\").as_bytes(),
+            );
+            term.process(
+                format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i={id},C=1;{encoded}\x1b\\").as_bytes(),
+            );
+            let request = term.effects.kitty_file_requests.pop().unwrap();
+
+            term.process(format!("\x1b_Ga=d,{delete}\x1b\\").as_bytes());
+            assert_eq!(term.take_pending_output(), error);
+            assert_eq!(visible_images(&term)[0].kitty_image_id, Some(id));
+
+            let response = term.inner.apply_prepared_kitty_file(request.prepare());
+            assert_eq!(
+                response.host_bytes,
+                format!("\x1b_Gi={id};OK\x1b\\").as_bytes()
+            );
+            assert_eq!(visible_images(&term)[0].kitty_image_id, Some(id));
         }
         std::fs::remove_file(path).unwrap();
     }
