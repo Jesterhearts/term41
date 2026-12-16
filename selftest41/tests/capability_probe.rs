@@ -196,6 +196,24 @@ fn paste_and_focus_does_not_display_a_reply_to_a_cancelled_clipboard_query() {
 }
 
 #[test]
+fn paste_and_focus_displays_a_lone_escape_after_clipboard_cancellation() {
+    let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
+    cancel_clipboard_query(&mut writer, &mut reader, b"");
+    writer.write(b"xjj\r").unwrap();
+    wait_for_output_after(&mut reader, b"\x1b[1mPaste & Focus\x1b[0m", b"\x1b[?2004h");
+
+    writer.write(b"\x1b").unwrap();
+    wait_for_output(&mut reader, b"  \\x1b\r\n");
+    writer.write(b"\x1b[I").unwrap();
+    wait_for_output(&mut reader, b"  \\x1b[I\r\n");
+
+    writer.write(b"q").unwrap();
+    wait_for_output_after(&mut reader, b"\x1b[?1004;2004r", b"\x1b[?2004h");
+    writer.write(b"q").unwrap();
+    wait_for_successful_exit(&status);
+}
+
+#[test]
 fn an_unterminated_cancelled_clipboard_reply_exits_and_restores_the_terminal() {
     for (before_cancel, late_reply) in [
         (b"\x1b]52;c;dGVz".as_slice(), b"qqqq".as_slice()),

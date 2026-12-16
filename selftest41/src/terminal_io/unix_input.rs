@@ -180,7 +180,8 @@ impl Input {
         }
         self.clipboard_capture
             .wait_until(&self.reply_tail, deadline)?;
-        self.clipboard_capture.flush_idle_prefix(&mut captured);
+        self.clipboard_capture
+            .flush_idle_prefix(&self.reply_tail, &mut captured);
         Ok(captured)
     }
 
@@ -213,7 +214,7 @@ impl ClipboardCapture {
         tail: &ReplyTail,
         deadline: Instant,
     ) -> io::Result<Instant> {
-        if let Some(idle_until) = self.prefix_idle_until {
+        if let Some(idle_until) = self.idle_until(tail) {
             return tail.wait_until(deadline.min(idle_until));
         }
         let header_deadline = tail
@@ -222,12 +223,24 @@ impl ClipboardCapture {
         tail.wait_until_with_clipboard_header(deadline, header_deadline)
     }
 
+    fn idle_until(
+        &self,
+        tail: &ReplyTail,
+    ) -> Option<Instant> {
+        self.prefix_idle_until.or_else(|| {
+            // If no reply follows a lone Escape, it belongs to the demo.
+            tail.clipboard_expected_until
+                .filter(|_| self.prefix == b"\x1b")
+        })
+    }
+
     fn flush_idle_prefix(
         &mut self,
+        tail: &ReplyTail,
         captured: &mut Vec<u8>,
     ) {
         if self
-            .prefix_idle_until
+            .idle_until(tail)
             .is_some_and(|until| Instant::now() >= until)
         {
             captured.append(&mut self.prefix);
@@ -786,15 +799,14 @@ mod tests {
     #[test]
     fn raw_capture_releases_an_idle_escape_without_a_clipboard_expectation() {
         let mut capture = ClipboardCapture::default();
+        let mut tail = ReplyTail::default();
         let mut captured = Vec::new();
-        capture
-            .append(&mut ReplyTail::default(), b"\x1b", &mut captured)
-            .unwrap();
+        capture.append(&mut tail, b"\x1b", &mut captured).unwrap();
         assert!(captured.is_empty());
         assert!(capture.prefix_idle_until.is_some());
 
         capture.prefix_idle_until = Some(Instant::now());
-        capture.flush_idle_prefix(&mut captured);
+        capture.flush_idle_prefix(&tail, &mut captured);
         assert_eq!(captured, b"\x1b");
     }
 

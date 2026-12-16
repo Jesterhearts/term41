@@ -203,16 +203,16 @@ pub fn catalog() -> Vec<Demo> {
         },
         Demo {
             title: "Page Memory & Geometry",
-            summary: "NP, PP, PPA/PPR/PPB, DECCRA, DECXCPR, and page-memory setup.",
-            detail: "Exercises VT420 page-memory navigation and query behavior without relying on \
-                     permanent window changes.",
+            summary: "PPA, a 72-line window request, DECCRA, and DECXCPR.",
+            detail: "Selects pages by number, copies text between pages, and queries the cursor \
+                     position and page number.",
             id: DemoId::PageMemory,
         },
         Demo {
             title: "VT52 / Conformance",
             summary: "Switch into VT52, use VT52 cursor motion, then return to ANSI/C1 \
                       negotiation.",
-            detail: "Exercises VT52 mode entry, VT52 cursor sequences, DECSCL, and S7C1T/S8C1T.",
+            detail: "Exercises VT52 entry, cursor motion, return to ANSI, DECSCL, and S8C1T.",
             id: DemoId::Vt52,
         },
     ];
@@ -498,7 +498,7 @@ fn run_charset_demo(out: &mut impl Write) -> io::Result<()> {
         "\x1b(BDEC Technical via G1/SO: \x1b)> \x0Eabc\x0F\x1b(B",
     )?;
     line(out, "\x1b.AISO Latin-1 via G2/SS2: \x1bN!\x1b(B")?;
-    line(out, "\x1b/BDEC Supplemental via G3/SS3: \x1bO0\x1b(B")?;
+    line(out, "\x1b+%5DEC Supplemental via G3/SS3: \x1bO0\x1b(B")?;
     line(
         out,
         "NRCM British pound sign: \x1b[?42h\x1b(A#\x1b(B\x1b[?42l",
@@ -507,6 +507,14 @@ fn run_charset_demo(out: &mut impl Write) -> io::Result<()> {
     out.flush()?;
     line(out, "")?;
     Ok(())
+}
+
+#[test]
+fn charset_demo_designates_dec_supplemental_before_using_ss3() {
+    let mut out = Vec::new();
+    run_charset_demo(&mut out).unwrap();
+    let sample = b"\x1b+%5DEC Supplemental via G3/SS3: \x1bO0";
+    assert!(out.windows(sample.len()).any(|window| window == sample));
 }
 
 fn run_drcs_demo(out: &mut impl Write) -> io::Result<()> {

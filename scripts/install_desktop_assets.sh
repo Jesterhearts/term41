@@ -37,10 +37,10 @@ repo_root() {
     dirname -- "$script_dir"
 }
 
-default_data_home() {
+set_default_data_home() {
     case ${XDG_DATA_HOME:-} in
         /*)
-            printf '%s\n' "$XDG_DATA_HOME"
+            data_home=$XDG_DATA_HOME
             return
             ;;
     esac
@@ -49,7 +49,7 @@ default_data_home() {
         die "HOME is not set; pass --data-home explicitly"
     fi
 
-    printf '%s\n' "$HOME/.local/share"
+    data_home="$HOME/.local/share"
 }
 
 default_exec_command() {
@@ -352,7 +352,9 @@ main() {
     done
 
     root=$(repo_root)
-    data_home=${data_home:-$(default_data_home)}
+    if [ -z "$data_home" ]; then
+        set_default_data_home
+    fi
 
     lock_desktop_assets "$data_home"
 

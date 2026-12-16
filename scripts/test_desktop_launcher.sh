@@ -164,6 +164,22 @@ lock_name=.term41-desktop-assets.lock
         test ! -e "$XDG_DATA_HOME/$file"
     done
 )
+(
+    plain_data="$scratch/newline-data"
+    export XDG_DATA_HOME="$plain_data
+"
+    install_with_cargo_paths --data-home "$plain_data" --exec '/bin/true'
+    install_with_cargo_paths --exec '/bin/true'
+    for file in applications/com.jesterhearts.term41.desktop applications/term41.desktop "$svg" "$png"; do
+        test -f "$XDG_DATA_HOME/$file"
+    done
+
+    install_with_cargo_paths --uninstall
+    for file in applications/com.jesterhearts.term41.desktop applications/term41.desktop "$svg" "$png"; do
+        test ! -e "$XDG_DATA_HOME/$file"
+        test -f "$plain_data/$file"
+    done
+)
 printf 'previous SVG\n' > "$XDG_DATA_HOME/$svg"
 printf 'previous PNG\n' > "$XDG_DATA_HOME/$png"
 (
