@@ -311,6 +311,22 @@ pub(super) fn is_paste_submit_key(
         }
 }
 
+pub(super) fn legacy_paste_submit_bytes(bytes: &[u8]) -> bool {
+    matches!(bytes, b"\r" | b"\n" | b"\r\n")
+}
+
+pub(super) fn cancel_rejected_paste_submit(
+    host: &mut WindowHost,
+    physical: PhysicalKey,
+) {
+    note_input_after_paste(host);
+    host.keyboard.local_keys.remove(&physical);
+    show_toast(
+        host,
+        "Clipboard paste failed; submission canceled. Press Enter again to submit.",
+    );
+}
+
 // Bound how long later terminal writes can wait for the clipboard.
 const LOCAL_PASTE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_RAW_PASTE_REVIEW_BYTES: usize = 16 * 1024;
@@ -1457,6 +1473,44 @@ mod tests {
                 read_pty_until(&mut reader, b"\x1b[13;1:3u", timeout),
                 b"\x1b[13;1:1u\x1b[13;1:3u"
             );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_paste_blocks_super_enter_only_when_it_sends_a_legacy_return() {
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let timeout = Duration::from_secs(5);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let mut processor = terminal41::TerminalProcessor::new();
+
+        for (modes, expected) in [
+            (b"".as_slice(), b"|".as_slice()),
+            (b"\x1b[>1u", b"\x1b[13;9u|"),
+        ] {
+            processor.process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), modes);
+            begin_raw_paste_test(&mut host, tab, "");
+            dispatch_local_paste_reply(&mut host, &replies, timeout);
+
+            host.keyboard.modifiers = ModifiersState::SUPER;
+            press_test_key(
+                &mut host,
+                Key::Named(NamedKey::Enter),
+                KeyCode::Enter,
+                false,
+            );
+            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
+            host.keyboard.modifiers = ModifiersState::empty();
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
         }
     }
 

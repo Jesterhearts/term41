@@ -60,6 +60,7 @@ use super::keyboard::kitty_event_modifiers;
 use super::keyboard::native_option_text;
 use super::keyboard::show_pty_input_error;
 use super::paste::cancel_paste_for_interrupt;
+use super::paste::cancel_rejected_paste_submit;
 use super::paste::is_paste_submit_key;
 use super::paste::note_input_after_paste;
 use super::paste::queue_search_key_during_paste;
@@ -434,21 +435,16 @@ fn handle_key_press_with_preedit(
         _ => None,
     };
     let submit = is_paste_submit_key(&key, physical, modifiers, editor);
+    let reject_paste_submit = binding.is_none()
+        && rejected_paste_submit.is_some_and(|(tab_id, deadline)| {
+            command_tab == Some(tab_id) && Instant::now() < deadline
+        });
+    if reject_paste_submit && submit {
+        cancel_rejected_paste_submit(host, physical);
+        return;
+    }
     if fresh_non_modifier && (submit || command_tab.is_none() || binding.is_some()) {
         note_input_after_paste(host);
-    }
-    if binding.is_none()
-        && submit
-        && let Some((tab_id, deadline)) = rejected_paste_submit
-        && command_tab == Some(tab_id)
-        && Instant::now() < deadline
-    {
-        host.keyboard.local_keys.remove(&physical);
-        show_toast(
-            host,
-            "Clipboard paste failed; submission canceled. Press Enter again to submit.",
-        );
-        return;
     }
     if repeat {
         if !handle_key_repeat(
@@ -537,6 +533,7 @@ fn handle_key_press_with_preedit(
         native_text,
         text_modifiers,
         plain_control_character_key(local_key, modifiers, "c"),
+        reject_paste_submit,
     );
 }
 

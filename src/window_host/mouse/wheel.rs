@@ -14,6 +14,7 @@ use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
 
 use super::PointerHit;
+use super::active_mouse_tab_is_presented;
 use super::app_mouse_report_position_for_target;
 use super::close_gutter_popup;
 use super::is_in_tab_bar;
@@ -79,6 +80,7 @@ fn route_wheel(host: &mut WindowHost) -> Option<WheelDestination> {
         None => {}
     }
     if is_in_tab_bar(&host.mouse, &host.render)
+        || !active_mouse_tab_is_presented(host)
         || matches!(
             pointer_hit_at(host),
             PointerHit::Find(_) | PointerHit::Popup(_) | PointerHit::Status

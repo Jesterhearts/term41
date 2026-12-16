@@ -779,7 +779,6 @@ pub(crate) struct ReportedMousePress {
 #[derive(Clone, Copy)]
 pub(crate) struct TabDrag {
     pub(crate) tab_id: TabId,
-    pub(crate) current_idx: usize,
     pub(crate) grab_offset: f32,
     pub(crate) left: f32,
     pub(crate) in_bar: bool,

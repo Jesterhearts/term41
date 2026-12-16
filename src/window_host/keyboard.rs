@@ -21,6 +21,8 @@ use super::TabId;
 use super::WindowHost;
 use super::dec_local_function_key_selector;
 use super::dec_udk_selector;
+use super::paste::cancel_rejected_paste_submit;
+use super::paste::legacy_paste_submit_bytes;
 use super::show_toast;
 use crate::renderer::KittyInput;
 use crate::renderer::KittyKeyEventType;
@@ -69,6 +71,7 @@ pub(super) fn forward_key_press(
     native_text: Option<&str>,
     text_modifiers: ModifiersState,
     interrupt: bool,
+    reject_paste_submit: bool,
 ) {
     let Some(target) = host.input.endpoints.get(&tab_id) else {
         return;
@@ -138,6 +141,11 @@ pub(super) fn forward_key_press(
         lock_keys,
         &modes,
     ) {
+        // Legacy encoding can discard modifiers and leave a bare return.
+        if reject_paste_submit && legacy_paste_submit_bytes(&bytes) {
+            cancel_rejected_paste_submit(host, physical);
+            return;
+        }
         let press = TerminalPress {
             encoding,
             release: None,

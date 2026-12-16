@@ -90,7 +90,6 @@ mod tests {
         let state = InputState {
             tab_drag: Some(TabDrag {
                 tab_id: dragged,
-                current_idx: 1,
                 grab_offset: 0.0,
                 left: 80.0,
                 in_bar: true,
