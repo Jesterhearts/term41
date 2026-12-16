@@ -46,7 +46,10 @@ pub(super) fn classify_watch_event(
     let config_file = |path: &PathBuf| is_watched_config_file(path, config_path, previous_paths);
     let config_parent = |path: &PathBuf| {
         path != config_path
-            && (previous_paths.config_links.contains(path)
+            && (previous_paths
+                .config_links
+                .iter()
+                .any(|link| link.starts_with(path))
                 || previous_paths
                     .config_target
                     .as_ref()
@@ -87,7 +90,8 @@ pub(super) fn classify_watch_event(
                 .scripts
                 .files
                 .iter()
-                .any(|file| file != path && file.starts_with(path))
+                .chain(&previous_paths.scripts.links)
+                .any(|entry| entry != path && entry.starts_with(path))
                 || previous_paths
                     .scripts
                     .directory

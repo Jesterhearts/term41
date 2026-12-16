@@ -127,6 +127,7 @@ fn install_config(
     reload: ConfigReload,
 ) -> InstalledConfig {
     let mut current = current.lock();
+    let has_configured_history_limit = replacement.configured_persistent_history_limit.is_some();
     let mut replacement = replacement.resolve(current.as_ref());
     let mut deferred = Vec::new();
     let mut change = ConfigChange::default();
@@ -159,13 +160,20 @@ fn install_config(
         defer!(!=; gutter);
         defer!(!=; status_line);
     } else if let Some(previous) = current.as_ref() {
+        let previous_limit = previous.command_editor.max_persistent_history_per_dir;
         let limit = replacement.command_editor.max_persistent_history_per_dir;
-        if limit < previous.command_editor.max_persistent_history_per_dir {
+        if limit < previous_limit {
             match reload {
-                ConfigReload::Confirmed => change.persistent_history_trim = Some(limit),
+                ConfigReload::Confirmed => {
+                    // Restoring the default after tentative startup does not
+                    // authorize pruning every directory's existing history.
+                    if previous_limit != KEEP_ALL_PERSISTENT_HISTORY || has_configured_history_limit
+                    {
+                        change.persistent_history_trim = Some(limit);
+                    }
+                }
                 ConfigReload::Debounced => {
-                    replacement.command_editor.max_persistent_history_per_dir =
-                        previous.command_editor.max_persistent_history_per_dir;
+                    replacement.command_editor.max_persistent_history_per_dir = previous_limit;
                     deferred.push("command_editor.max_persistent_history_per_dir");
                 }
                 ConfigReload::Unconfirmed => {}
@@ -256,22 +264,42 @@ pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> (Config
             on_change,
         );
     } else if !config.command_editor.completion_files.is_empty() {
-        let mut editor = config.command_editor.clone();
+        let files = config.command_editor.completion_files.clone();
         let _ = std::thread::Builder::new()
             .name("completion-catalogs".into())
-            .spawn(move || {
-                let mut catalogs = CompletionCatalogs::default();
-                for path in &editor.completion_files {
-                    catalogs.apply(path.clone(), read_catalog(path).ok().flatten());
-                }
-                catalogs.update_editor(&mut editor);
-                if let Some(config) = CONFIG.lock().as_mut() {
-                    config.command_editor = editor;
-                }
-                on_change(ConfigChange::default());
-            });
+            .spawn(move || load_catalogs_without_watcher(&files, &CONFIG, on_change));
     }
     (config, startup_change)
+}
+
+fn load_catalogs_without_watcher(
+    files: &[PathBuf],
+    current: &Mutex<Option<Config>>,
+    on_change: impl Fn(ConfigChange),
+) {
+    let mut catalogs = CompletionCatalogs::default();
+    let mut pending: Vec<_> = files.iter().collect();
+    while !pending.is_empty() {
+        let before = pending.len();
+        // Try every pending catalog before waiting for an open writer.
+        pending.retain(|path| {
+            let Ok(entries) = read_catalog(path) else {
+                return true;
+            };
+            catalogs.apply((*path).clone(), entries);
+            false
+        });
+        if pending.len() < before {
+            let completions = catalogs.merge(files);
+            if let Some(config) = current.lock().as_mut() {
+                config.command_editor.command_completions = completions;
+            }
+            on_change(ConfigChange::default());
+        }
+        if !pending.is_empty() {
+            std::thread::sleep(WATCH_DEBOUNCE);
+        }
+    }
 }
 
 fn load_startup_config(path: &Path) -> (Config, ConfigChange, bool) {
@@ -1324,6 +1352,80 @@ mod tests {
                 .max_persistent_history_per_dir,
             1000
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn a_completed_startup_save_without_a_limit_does_not_trim_all_history() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut writer = std::fs::File::create(&path).unwrap();
+        let (config, change, retry) = load_startup_config(&path);
+        assert!(retry);
+        assert_eq!(change.persistent_history_trim, None);
+        assert_eq!(
+            config.command_editor.max_persistent_history_per_dir,
+            KEEP_ALL_PERSISTENT_HISTORY
+        );
+        let current = Mutex::new(Some(config));
+        writeln!(writer, "opacity = 0.5").unwrap();
+        drop(writer);
+
+        let mut publication = ConfigPublication::new(retry);
+        let timeout = Instant::now() + Duration::from_secs(5);
+        let (replacement, status) = loop {
+            if let Some(replacement) = publication.flush(&path, publication.deadline().unwrap()) {
+                break replacement;
+            }
+            assert!(Instant::now() < timeout, "startup save was not confirmed");
+            std::thread::sleep(WATCH_DEBOUNCE);
+        };
+        assert_eq!(status.confidence(), ConfigReload::Confirmed);
+        let installed = install_config(&current, replacement.unwrap(), status.confidence());
+        assert_eq!(installed.change.persistent_history_trim, None);
+        let config = current.lock();
+        let config = config.as_ref().unwrap();
+        assert_eq!(config.opacity, 0.5);
+        assert_eq!(
+            config.command_editor.max_persistent_history_per_dir,
+            Config::default()
+                .command_editor
+                .max_persistent_history_per_dir,
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn catalog_fallback_publishes_ready_entries_and_retries_busy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let busy = dir.path().join("busy.json");
+        let ready = dir.path().join("ready.json");
+        std::fs::write(&ready, r#"{"command":"ready"}"#).unwrap();
+        let files = [busy.clone(), ready];
+        let mut config = Config::default();
+        config.command_editor.completion_files = files.to_vec();
+        let current = Mutex::new(Some(config));
+        let (changed, changes) = mpsc::channel();
+
+        std::thread::scope(|scope| {
+            use std::io::Write as _;
+
+            let mut writer = std::fs::File::create(&busy).unwrap();
+            let files = &files;
+            let current = &current;
+            scope.spawn(move || {
+                load_catalogs_without_watcher(files, current, |_| {
+                    let _ = changed.send(());
+                });
+            });
+            wait_for_first_catalog_command(current, &changes, "ready");
+
+            write!(writer, r#"{{"command":"completed"}}"#).unwrap();
+            drop(writer);
+            wait_for_first_catalog_command(current, &changes, "completed");
+        });
     }
 
     #[cfg(target_os = "windows")]
@@ -2871,6 +2973,48 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reloads_external_scripts_when_a_directory_containing_a_link_is_replaced() {
+        with_watched_config_setup(
+            "external-script-directory",
+            |path| {
+                let scripts = path.with_file_name("scripts");
+                let root = path.parent().unwrap().parent().unwrap();
+                std::fs::create_dir_all(&scripts).unwrap();
+                for (routing, source) in [("routing", "old"), ("next", "new")] {
+                    std::fs::create_dir(root.join(routing)).unwrap();
+                    std::fs::create_dir(root.join(source)).unwrap();
+                    std::fs::write(root.join(source).join("example.lua"), "return true").unwrap();
+                    std::os::unix::fs::symlink(
+                        root.join(source),
+                        root.join(routing).join("current"),
+                    )
+                    .unwrap();
+                }
+                std::os::unix::fs::symlink(
+                    root.join("routing/current/example.lua"),
+                    scripts.join("example.lua"),
+                )
+                .unwrap();
+            },
+            |path, _, changes, _| {
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
+                let root = path.parent().unwrap().parent().unwrap();
+                let routing = root.join("routing");
+                std::fs::rename(&routing, root.join("retired")).unwrap();
+                std::fs::rename(root.join("next"), routing).unwrap();
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
+
+                // Let any notifications from the replacement settle before
+                // checking that the new external target is watched.
+                while changes.recv_timeout(Duration::from_millis(350)).is_ok() {}
+                std::fs::write(root.join("new/example.lua"), "return false").unwrap();
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            },
+        );
+    }
+
     fn with_watched_config(
         name: &str,
         exercise: impl FnOnce(&Path, &Mutex<Option<Config>>, &mpsc::Receiver<()>),
@@ -3041,15 +3185,17 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let base = root.path().join("config");
         let external = root.path().join("external");
+        let routing = root.path().join("routing");
         let path = base.join("config.toml");
         std::fs::create_dir_all(&base).unwrap();
-        for (version, size) in [("old", 12), ("new", 22)] {
+        std::fs::create_dir(&routing).unwrap();
+        for (version, size) in [("old", 12), ("new", 22), ("latest", 32)] {
             let dir = external.join(version);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("config.toml"), format!("font_size = {size}")).unwrap();
         }
-        std::os::unix::fs::symlink("old", external.join("current")).unwrap();
-        std::os::unix::fs::symlink(external.join("current/config.toml"), &path).unwrap();
+        std::os::unix::fs::symlink(external.join("old"), routing.join("current")).unwrap();
+        std::os::unix::fs::symlink(routing.join("current/config.toml"), &path).unwrap();
         let current = Mutex::new(Some(load_startup_config(&path).0));
         assert_eq!(current.lock().as_ref().unwrap().font_size, 12.0);
         std::thread::scope(|scope| {
@@ -3078,9 +3224,9 @@ mod tests {
                     },
                 )
             });
-            let replacement = external.join("replacement");
-            std::os::unix::fs::symlink("new", &replacement).unwrap();
-            std::fs::rename(replacement, external.join("current")).unwrap();
+            let replacement = routing.join("replacement");
+            std::os::unix::fs::symlink(external.join("new"), &replacement).unwrap();
+            std::fs::rename(replacement, routing.join("current")).unwrap();
             changes.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(current.lock().as_ref().unwrap().font_size, 22.0);
 
@@ -3090,6 +3236,25 @@ mod tests {
                 &changes,
                 "opacity 0.7 after editing the new target",
                 |config| config.opacity == 0.7,
+            );
+
+            let next = root.path().join("next");
+            std::fs::create_dir(&next).unwrap();
+            std::os::unix::fs::symlink(external.join("latest"), next.join("current")).unwrap();
+            std::fs::rename(&routing, root.path().join("retired")).unwrap();
+            std::fs::rename(next, &routing).unwrap();
+            wait_for_config(
+                &current,
+                &changes,
+                "config through replaced directory",
+                |config| config.font_size == 32.0,
+            );
+            std::fs::write(external.join("latest/config.toml"), "opacity = 0.8").unwrap();
+            wait_for_config(
+                &current,
+                &changes,
+                "save at new external config",
+                |config| config.opacity == 0.8,
             );
         });
     }
@@ -3285,7 +3450,7 @@ mod tests {
                 let base = path.parent().unwrap();
                 let external = base.with_file_name("external");
                 std::fs::create_dir_all(base).unwrap();
-                for command in ["alpha", "beta"] {
+                for command in ["alpha", "beta", "gamma"] {
                     let dir = external.join(command);
                     std::fs::create_dir_all(&dir).unwrap();
                     std::fs::write(
@@ -3294,24 +3459,42 @@ mod tests {
                     )
                     .unwrap();
                 }
-                let link = external.join("current");
-                std::os::unix::fs::symlink("alpha", &link).unwrap();
+                let routing = external.join("routing");
+                std::fs::create_dir(&routing).unwrap();
+                let link = routing.join("current");
+                std::os::unix::fs::symlink("../alpha", &link).unwrap();
+                let catalog = base.join("catalog.json");
+                std::os::unix::fs::symlink(link.join("commands.json"), &catalog).unwrap();
                 std::fs::write(
                     path,
                     format!(
                         "[command_editor]\ncompletion_files = ['{}']\n",
-                        link.join("commands.json").display()
+                        catalog.display()
                     ),
                 )
                 .unwrap();
             },
             |path, current, changes, _| {
                 let external = path.parent().unwrap().with_file_name("external");
+                let routing = external.join("routing");
                 wait_for_catalog_command(current, changes, "alpha");
-                let replacement = external.join("next");
-                std::os::unix::fs::symlink("beta", &replacement).unwrap();
-                std::fs::rename(replacement, external.join("current")).unwrap();
+                let replacement = routing.join("next");
+                std::os::unix::fs::symlink("../beta", &replacement).unwrap();
+                std::fs::rename(replacement, routing.join("current")).unwrap();
                 wait_for_catalog_command(current, changes, "beta");
+
+                let next = external.join("next");
+                std::fs::create_dir(&next).unwrap();
+                std::os::unix::fs::symlink("../gamma", next.join("current")).unwrap();
+                std::fs::rename(&routing, external.join("retired")).unwrap();
+                std::fs::rename(next, routing).unwrap();
+                wait_for_catalog_command(current, changes, "gamma");
+                std::fs::write(
+                    external.join("gamma/commands.json"),
+                    r#"{"command":"delta"}"#,
+                )
+                .unwrap();
+                wait_for_catalog_command(current, changes, "delta");
             },
         );
     }

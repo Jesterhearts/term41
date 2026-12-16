@@ -72,7 +72,7 @@ impl CatalogEvents {
             let touches_file = event.paths.iter().any(|path| watched.files.contains(path));
             let touches_parent = path_tree_changed
                 && event.paths.iter().any(|path| {
-                    watched.links.contains(path)
+                    watched.links.iter().any(|link| link.starts_with(path))
                         || watched
                             .files
                             .iter()
