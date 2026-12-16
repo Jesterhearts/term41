@@ -617,10 +617,13 @@ impl PathCompletions {
         if now >= deadline || result.scan_failed() {
             self.defer_retry(now);
         } else {
+            let refresh_at = now + PATH_COMPLETION_REFRESH;
             self.in_flight = None;
-            self.pending_until = None;
+            // Tab can arrive after the result expires but before the worker
+            // starts.
+            self.pending_until = Some(refresh_at + PATH_COMPLETION_BUDGET);
             self.retries = 0;
-            self.scan_at = Some(now + PATH_COMPLETION_REFRESH);
+            self.scan_at = Some(refresh_at);
             self.result = Some(Arc::new(result));
         }
         true
@@ -783,20 +786,37 @@ fn a_path_scan_refreshes_after_a_rename_without_resetting_an_active_cycle() {
 
     std::fs::rename(dir.path().join("foot"), dir.path().join("foo-new")).unwrap();
     paths.update(id, Some(request));
-    paths.scan_at = Some(Instant::now());
+    let refresh_at = paths.scan_at.unwrap();
+    let mut fresh_editor = editor.clone();
+    fresh_editor.invalidate_completions();
+    settings.path_completion = paths.source_at(id, refresh_at);
+    assert_eq!(
+        apply_input(&mut fresh_editor, EditorInput::Complete, &settings),
+        commands41::EditOutcome::CompletionPending,
+    );
     let (send, receive) = std::sync::mpsc::channel();
     paths
         .start(
-            Instant::now(),
+            refresh_at,
             PathCompletionRequest::scan_until,
             move |id, generation, result| {
                 send.send((id, generation, result)).unwrap();
             },
         )
         .unwrap();
+    settings.path_completion = paths.source_at(id, refresh_at);
+    assert_eq!(
+        apply_input(&mut fresh_editor, EditorInput::Complete, &settings),
+        commands41::EditOutcome::CompletionPending,
+    );
+    settings.path_completion = paths.source_at(id, refresh_at + PATH_COMPLETION_BUDGET);
+    assert_eq!(
+        apply_input(&mut fresh_editor, EditorInput::Complete, &settings),
+        commands41::EditOutcome::NoCompletion,
+    );
     let (id, generation, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
-    assert!(paths.finish(id, generation, result, Instant::now()));
-    settings.path_completion = paths.source(id);
+    assert!(paths.finish(id, generation, result, refresh_at));
+    settings.path_completion = paths.source_at(id, refresh_at);
     assert_eq!(
         editor.displayed_view(&settings).completion.as_deref(),
         Some("t")

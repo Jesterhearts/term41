@@ -169,6 +169,7 @@ pub(crate) fn undo_text_edit(
     editor: &mut CommandEditor,
     vim_mode: bool,
 ) -> EditOutcome {
+    editor.vim_pending = None;
     let Some(point) = Arc::make_mut(&mut editor.undo.undo).pop() else {
         return EditOutcome::Ignored;
     };
@@ -181,6 +182,7 @@ pub(crate) fn redo_text_edit(
     editor: &mut CommandEditor,
     vim_mode: bool,
 ) -> EditOutcome {
+    editor.vim_pending = None;
     let Some(point) = Arc::make_mut(&mut editor.undo.redo).pop() else {
         return EditOutcome::Ignored;
     };
@@ -217,7 +219,6 @@ fn apply_point(
             inverse
         }
     };
-    editor.vim_pending = None;
     editing::replace_history_edit_with_draft(editor);
     if vim_mode && !editor.is_vim_insert_mode() {
         crate::vim::normalize_vim_normal_cursor(editor);
@@ -230,6 +231,40 @@ mod tests {
     use super::*;
     use crate::EditorInput;
     use crate::EditorSettings;
+    use crate::VimKey;
+
+    #[test]
+    fn unavailable_undo_or_redo_cancels_a_pending_vim_operator() {
+        let settings = EditorSettings {
+            vim_mode: true,
+            ..EditorSettings::default()
+        };
+        for action in [EditorInput::Redo, EditorInput::Undo] {
+            let mut editor = CommandEditor {
+                buffer: "one two".into(),
+                ..CommandEditor::default()
+            };
+            editing::apply_input(
+                &mut editor,
+                EditorInput::Vim(VimKey::Text("d".into())),
+                &settings,
+            );
+            assert_eq!(
+                editing::apply_input(&mut editor, action, &settings),
+                EditOutcome::Ignored
+            );
+            assert_eq!(
+                editing::apply_input(
+                    &mut editor,
+                    EditorInput::Vim(VimKey::Text("w".into())),
+                    &settings,
+                ),
+                EditOutcome::Updated
+            );
+            assert_eq!(editor.view(&settings).text, "one two");
+            assert_eq!(editor.view(&settings).cursor, 4);
+        }
+    }
 
     #[test]
     fn undo_and_redo_restore_insertion_cursor_after_disabling_vim() {

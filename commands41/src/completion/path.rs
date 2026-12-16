@@ -401,6 +401,16 @@ fn path_completion_request(
         && raw_dir
             .strip_prefix('~')
             .is_some_and(|rest| rest.starts_with(is_path_separator));
+    // An unquoted ~name can expand to a home directory. A suffix cannot
+    // make a leading tilde already typed by the user literal.
+    if word.syntax == PathCompletionSyntax::ShellEscapes
+        && word.escape_character == '\\'
+        && word.quote.is_none()
+        && word.raw.starts_with('~')
+        && !expand_tilde
+    {
+        return None;
+    }
     let directory = path_completion_directory(current_dir, decoded_dir, expand_tilde, home)?;
     let typed_entry_prefix = word.raw[raw_dir.len()..].to_owned();
     if word.quote.is_none() && raw_dir.is_empty() && typed_entry_prefix.starts_with('#') {
@@ -722,6 +732,30 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_tilde_paths_require_a_literal_prefix_in_unix_shells() {
+        let dir = unique_test_dir("local-tilde");
+        fs::create_dir_all(dir.join("~root")).unwrap();
+        fs::write(dir.join("~root/file"), []).unwrap();
+        let settings = path_settings(dir.clone());
+        for (word, expected) in [
+            ("cat ~r", None),
+            ("cat ~root/f", None),
+            ("cat ./~r", Some("oot/")),
+            ("cat \\~r", Some("oot/")),
+            ("cat '~r", Some("oot/")),
+        ] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert(word.into()), &settings);
+            assert_eq!(
+                editor.view(&settings).completion.as_deref(),
+                expected,
+                "{word}"
+            );
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
