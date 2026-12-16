@@ -48,7 +48,7 @@ pub(in crate::renderer::r#impl) fn render_gutter_popup(
             row.bounds.1,
             baseline,
             cell_w,
-            cell_h,
+            row.bounds.3,
             pack_color(&row.text_color, 255),
             fg,
         );

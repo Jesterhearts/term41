@@ -981,18 +981,14 @@ fn paint_gutter_popup(
             );
         }
 
-        let label = label_row(row.label, row.text_color, style.surface);
-        paint_shaped_label(
+        let painter = overlays::OverlayPainter {
             font_system,
             glyph_cache,
-            snap,
             buffer,
             width,
             height,
-            &label,
-            text_x,
-            row.bounds.1,
-        );
+        };
+        paint_context_menu_label(painter, row.label, row.text_color, text_x, row.bounds);
     }
 }
 
@@ -1012,7 +1008,7 @@ fn paint_tab_context_menu(
         menu.x,
         (cell_w as f32, cell_h as f32),
         menu_y as f32,
-        width as f32,
+        (width as f32, height as f32),
     );
     let style = CardStyle::new(&snap.palette, cell_h as f32);
     paint_card_spans(buffer, width, height, card_paint(layout.bounds(), &style));
@@ -1028,21 +1024,40 @@ fn paint_tab_context_menu(
             );
         }
 
-        let label = label_row(row.label, style.text, style.surface);
-        paint_shaped_label(
+        let painter = overlays::OverlayPainter {
             font_system,
             glyph_cache,
-            snap,
             buffer,
             width,
             height,
-            &label,
-            text_x,
-            row.bounds.1,
-        );
+        };
+        paint_context_menu_label(painter, row.label, style.text, text_x, row.bounds);
     }
 }
 
+fn paint_context_menu_label(
+    mut painter: overlays::OverlayPainter<'_>,
+    text: &str,
+    color: Srgb<u8>,
+    x: f32,
+    (_, y, _, row_h): (f32, f32, f32, f32),
+) {
+    let label = renderer41::overlay::Label {
+        cells: renderer41::text::chrome_cells(text, usize::MAX),
+        x,
+        y,
+        color,
+        round_y_up: false,
+    };
+    painter.paint_label(
+        label,
+        painter.font_system.cell_width as f32,
+        painter.font_system.baseline_offset(),
+        Some((y, y + row_h)),
+    );
+}
+
+#[cfg(test)]
 fn label_row(
     text: &str,
     fg: Srgb<u8>,
@@ -1436,6 +1451,54 @@ mod tests {
         let normal = paint(&snap);
         snap.screen_reverse = true;
         assert_eq!(paint(&snap), normal);
+    }
+
+    #[test]
+    fn short_tab_menu_paints_each_label_within_its_action_row() {
+        let snap = test_snapshot(40, 12, &[0]);
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut glyphs = GlyphCache::new();
+        let menu = TabContextMenu {
+            tab_id: renderer41::TabId(1),
+            x: 24.0,
+            hovered_item: None,
+        };
+        let cell_w = fonts.cell_width as i32;
+        let cell_h = fonts.cell_height as i32;
+        let (width, height) = (440, 36);
+        let mut buffer = vec![0; width * height];
+        paint_tab_context_menu(
+            &mut fonts,
+            &mut glyphs,
+            &snap,
+            &mut buffer,
+            width,
+            height,
+            &menu,
+            cell_w,
+            cell_h,
+            20,
+        );
+
+        let layout = TabMenuLayout::new(
+            menu.x,
+            (cell_w as f32, cell_h as f32),
+            20.0,
+            (width as f32, height as f32),
+        );
+        let style = CardStyle::new(&snap.palette, cell_h as f32);
+        let surface = raster::pack_rgb(style.surface);
+        for (_, (x, y, _, row_h)) in layout.item_rows() {
+            // Sample inside the card and across the first word of the label.
+            let left = x as usize + cell_w as usize;
+            let right = left + 5 * cell_w as usize;
+            let painted = (y as usize + 1..(y + row_h) as usize - 1).any(|py| {
+                buffer[py * width + left..py * width + right]
+                    .iter()
+                    .any(|&pixel| pixel != surface)
+            });
+            assert!(painted, "missing menu label at y={y}");
+        }
     }
 
     #[test]

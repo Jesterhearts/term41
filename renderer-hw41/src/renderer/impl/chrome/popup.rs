@@ -74,17 +74,11 @@ pub(in crate::renderer::r#impl) fn shape_popup_line(
     y: f32,
     baseline: f32,
     cell_w: f32,
-    _cell_h: f32,
+    row_h: f32,
     color: u32,
     fg: &mut FgGeometry,
 ) {
-    let cells: Vec<smol_str::SmolStr> = text
-        .chars()
-        .map(|c| {
-            let mut buf = [0u8; 4];
-            smol_str::SmolStr::new_inline(c.encode_utf8(&mut buf))
-        })
-        .collect();
+    let cells = renderer41::text::chrome_cells(text, usize::MAX);
     render_label_cells(
         &mut renderer.glyph_atlas,
         &renderer.device,
@@ -97,7 +91,7 @@ pub(in crate::renderer::r#impl) fn shape_popup_line(
         cell_w,
         color,
         false,
-        None,
+        Some((y, y + row_h)),
         fg,
     );
 }

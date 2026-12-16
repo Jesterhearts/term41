@@ -66,7 +66,6 @@ type Rect = (f32, f32, f32, f32);
 pub struct TabMenuLayout {
     bounds: Rect,
     cell_w: f32,
-    cell_h: f32,
 }
 
 pub struct TabMenuPaintRow {
@@ -81,17 +80,17 @@ impl TabMenuLayout {
         anchor_x: f32,
         (cell_w, cell_h): (f32, f32),
         tab_bar_h: f32,
-        window_w: f32,
+        (window_w, window_h): (f32, f32),
     ) -> Self {
         let width = cell_w * TAB_MENU_WIDTH_CELLS;
-        let height = TAB_MENU_ITEMS.len() as f32 * cell_h;
+        let (y, height) =
+            fit_menu_rows(tab_bar_h, tab_bar_h, window_h, cell_h, TAB_MENU_ITEMS.len());
         // Card painting rounds the edges to pixels. Snap the anchor once so
         // text placement and hit testing use the same edges as the card.
         let x = anchor_x.min(window_w - width).max(0.0).round();
         Self {
-            bounds: (x, tab_bar_h, width, height),
+            bounds: (x, y, width, height),
             cell_w,
-            cell_h,
         }
     }
 
@@ -104,11 +103,12 @@ impl TabMenuLayout {
     }
 
     pub fn item_rows(&self) -> impl Iterator<Item = (&'static TabMenuItem, Rect)> + '_ {
-        let (x, y, width, _) = self.bounds;
-        TAB_MENU_ITEMS
-            .iter()
-            .enumerate()
-            .map(move |(idx, item)| (item, (x, y + idx as f32 * self.cell_h, width, self.cell_h)))
+        TAB_MENU_ITEMS.iter().enumerate().map(move |(idx, item)| {
+            (
+                item,
+                menu_row_bounds(self.bounds, TAB_MENU_ITEMS.len(), idx),
+            )
+        })
     }
 
     /// Return the visible labels and highlights in hit-test order.
@@ -137,6 +137,36 @@ impl TabMenuLayout {
                     .then_some((item.action, idx))
             })
     }
+}
+
+pub(crate) fn fit_menu_rows(
+    anchor_y: f32,
+    tab_bar_h: f32,
+    window_h: f32,
+    cell_h: f32,
+    rows: usize,
+) -> (f32, f32) {
+    let height = (rows as f32 * cell_h).min(window_h);
+    let max_y = window_h - height;
+    // Use space in the tab bar before reducing the height of each action.
+    let y = anchor_y.max(tab_bar_h).min(max_y).round();
+    (y, height)
+}
+
+pub(crate) fn menu_row_bounds(
+    (x, y, width, height): Rect,
+    rows: usize,
+    index: usize,
+) -> Rect {
+    let row_h = height / rows as f32;
+    let edge = |index| {
+        let offset = index as f32 * row_h;
+        // Match card painting without losing any fractional space when the
+        // entire window has fewer pixels than there are actions.
+        if row_h >= 1.0 { offset.round() } else { offset }
+    };
+    let top = edge(index);
+    (x, y + top, width, edge(index + 1) - top)
 }
 
 /// The content and placement of a tab in the title bar.
@@ -169,7 +199,7 @@ mod tests {
 
     #[test]
     fn fractional_anchor_uses_the_painted_edges_for_hits() {
-        let layout = TabMenuLayout::new(20.75, (8.0, 16.0), 24.0, 400.0);
+        let layout = TabMenuLayout::new(20.75, (8.0, 16.0), 24.0, (400.0, 100.0));
         assert_eq!(layout.bounds(), (21.0, 24.0, 192.0, 64.0));
         assert_eq!(layout.text_x(), 25.0);
         assert!(layout.item_at((20.875, 32.0)).is_none());
@@ -188,16 +218,30 @@ mod tests {
 
     #[test]
     fn menu_shifts_left_to_fit_when_possible() {
-        let layout = TabMenuLayout::new(200.75, (8.0, 16.0), 24.0, 300.0);
+        let layout = TabMenuLayout::new(200.75, (8.0, 16.0), 24.0, (300.0, 100.0));
         assert_eq!(layout.bounds(), (108.0, 24.0, 192.0, 64.0));
 
-        let narrow = TabMenuLayout::new(50.75, (8.0, 16.0), 24.0, 100.0);
+        let narrow = TabMenuLayout::new(50.75, (8.0, 16.0), 24.0, (100.0, 100.0));
         assert_eq!(narrow.bounds(), (0.0, 24.0, 192.0, 64.0));
     }
 
     #[test]
+    fn short_window_keeps_every_menu_row_in_bounds() {
+        for height in [80.0, 64.0, 47.0, 16.0] {
+            let layout = TabMenuLayout::new(20.75, (8.0, 16.0), 24.0, (400.0, height));
+            for (index, row) in layout.paint_rows(None).enumerate() {
+                let (x, y, _, row_h) = row.bounds;
+                assert!(y >= 0.0 && y + row_h <= height);
+                assert_eq!(y.fract(), 0.0);
+                assert_eq!(layout.item_at((x, y + row_h / 2.0)).unwrap().1, index);
+            }
+            assert!(layout.item_at((21.0, height)).is_none());
+        }
+    }
+
+    #[test]
     fn paint_rows_highlight_the_hit_item() {
-        let layout = TabMenuLayout::new(20.75, (8.0, 16.0), 24.0, 400.0);
+        let layout = TabMenuLayout::new(20.75, (8.0, 16.0), 24.0, (400.0, 100.0));
         let (_, hovered_item) = layout.item_at((21.0, 40.0)).unwrap();
         let rows: Vec<_> = layout
             .paint_rows(Some(hovered_item))

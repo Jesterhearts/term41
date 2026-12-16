@@ -113,7 +113,8 @@ pub(crate) fn handle_cursor_moved(
         state.image_hover_pointer = pointer;
         (state.tab_drag, pointer_moved)
     };
-    let hovered_button = if tab_drag.is_none() {
+    let hit = pointer_hit_at(host);
+    let hovered_button = if tab_drag.is_none() && !matches!(hit, PointerHit::Popup(_)) {
         tab_bar_hover_at(&host.mouse, &host.render, &host.metrics)
     } else {
         None
@@ -122,7 +123,6 @@ pub(crate) fn handle_cursor_moved(
         host.notify_interaction_changed();
     }
 
-    let hit = pointer_hit_at(host);
     let menu_hover_changed = {
         let mut state = host.render.input_state.lock();
         let mut changed = false;
@@ -392,6 +392,22 @@ pub(crate) fn handle_mouse_input(
     let Some(term_button) = terminal_mouse_button(button) else {
         return;
     };
+    // Popups can cover the tab bar in short windows. Give their visible rows
+    // priority over the chrome and keep them usable while the next tab loads.
+    let popup_hit = if pressed {
+        popup_hit_at(
+            &host.render.input_state.lock(),
+            &host.metrics,
+            host.mouse.pos,
+        )
+    } else {
+        None
+    };
+    if let Some(hit) = popup_hit {
+        host.mouse.mouse_buttons.set(button, true);
+        handle_popup_mouse_input(host, true, button, PointerHit::Popup(hit));
+        return;
+    }
     #[cfg(not(target_os = "macos"))]
     if handle_window_resize(host, pressed, button) {
         return;
@@ -400,12 +416,17 @@ pub(crate) fn handle_mouse_input(
 
     if handle_window_mouse_input(host, pressed, button) == MouseHandling::Handled
         || handle_tab_bar_mouse_input(host, pressed, button) == MouseHandling::Handled
-        || pressed && !active_mouse_tab_is_presented(host)
     {
         return;
     }
-    let hit = pointer_hit_at(host);
+    let terminal_ready = !pressed || active_mouse_tab_is_presented(host);
+    let hit = if terminal_ready {
+        pointer_hit_at(host)
+    } else {
+        PointerHit::Other
+    };
     if handle_popup_mouse_input(host, pressed, button, hit) == MouseHandling::Handled
+        || !terminal_ready
         || handle_search_mouse_input(host, pressed, button, hit) == MouseHandling::Handled
         || matches!(hit, PointerHit::Status) && pressed
         || handle_editor_mouse_input(host, pressed, button) == MouseHandling::Handled
@@ -718,7 +739,10 @@ fn handle_popup_mouse_input(
                     execute_tab_menu_action(host, action, tab_id);
                     host.notify_interaction_changed();
                 }
-                PopupHit::Gutter(action, _) => execute_popup_action(host, action),
+                PopupHit::Gutter(action, _) if active_mouse_tab_is_presented(host) => {
+                    execute_popup_action(host, action);
+                }
+                PopupHit::Gutter(..) => {}
             }
         }
         return MouseHandling::Handled;
@@ -2129,7 +2153,7 @@ fn popup_hit_at(
             menu.x,
             (state.cell_width as f32, state.cell_height as f32),
             renderer41::layout::tab_bar_height(state.cell_height) as f32,
-            metrics.window_size.0 as f32,
+            (metrics.window_size.0 as f32, metrics.window_size.1 as f32),
         );
         let (action, idx) = layout.item_at((x as f32, y as f32))?;
         return Some(PopupHit::Tab(action, menu.tab_id, idx));
@@ -2152,6 +2176,56 @@ fn popup_hit_at(
 #[cfg(test)]
 mod tab_drag_tests {
     use super::*;
+
+    #[test]
+    fn tab_menu_actions_work_during_launch_even_over_the_tab_bar() {
+        let tab = TabId(1);
+        for height in [120, 48] {
+            let (mut host, _) = super::super::test_support::headless_host();
+            let (sender, events) = std::sync::mpsc::channel();
+            host.render.event_tx = sender;
+            {
+                let mut state = host.render.input_state.lock();
+                state.cell_width = 8;
+                state.cell_height = 16;
+                state.tab_order = vec![tab];
+                state.tab_count = 1;
+                state.last_presented_tab = Some(tab);
+            }
+            host.metrics.window_size = (400, height);
+            super::super::events::open_input_tab(&mut host);
+            assert!(matches!(
+                events.try_recv(),
+                Ok(RenderEvent::SpawnNewTab(..))
+            ));
+            assert!(host.input.active_tab.is_none());
+
+            handle_cursor_moved(&mut host, 20.0, 10.0, false);
+            handle_mouse_input(&mut host, true, MouseButton::Right, false);
+            assert!(host.render.input_state.lock().tab_context_menu.is_some());
+            let (x, y, _, row_h) = TabMenuLayout::new(
+                20.0,
+                (8.0, 16.0),
+                renderer41::layout::tab_bar_height(16) as f32,
+                (400.0, height as f32),
+            )
+            .item_rows()
+            .find_map(|(item, bounds)| {
+                matches!(item.action, TabMenuAction::CloseTab).then_some(bounds)
+            })
+            .unwrap();
+            handle_cursor_moved(
+                &mut host,
+                f64::from(x + 4.0),
+                f64::from(y + row_h / 2.0),
+                false,
+            );
+            handle_mouse_input(&mut host, true, MouseButton::Left, false);
+
+            assert!(host.render.input_state.lock().tab_context_menu.is_none());
+            assert!(matches!(events.try_recv(), Ok(RenderEvent::CloseTab(id)) if id == tab));
+        }
+    }
 
     #[test]
     fn tab_drag_stays_put_until_its_center_crosses_a_tab_boundary() {

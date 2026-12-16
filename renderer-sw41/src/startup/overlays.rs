@@ -63,59 +63,66 @@ impl OverlayPainter<'_> {
     ) {
         paint_card_spans(self.buffer, self.width, self.height, overlay.rects);
         for label in overlay.labels {
-            let attrs = vec![CellAttrs::default(); label.cells.len()];
-            let glyphs = self.font_system.shape_row(&label.cells, &attrs);
-            for glyph in glyphs {
-                let raster = self.glyph_cache.get_or_rasterize(
-                    self.font_system,
-                    font41::GlyphRasterRequest::unscaled(
-                        &glyph,
-                        [label.color.red, label.color.green, label.color.blue],
-                    ),
+            self.paint_label(label, layout.cell_w, layout.baseline, overlay.text_band);
+        }
+    }
+
+    pub(super) fn paint_label(
+        &mut self,
+        label: overlay::Label,
+        cell_w: f32,
+        baseline: f32,
+        text_band: Option<(f32, f32)>,
+    ) {
+        let attrs = vec![CellAttrs::default(); label.cells.len()];
+        let glyphs = self.font_system.shape_row(&label.cells, &attrs);
+        for glyph in glyphs {
+            let raster = self.glyph_cache.get_or_rasterize(
+                self.font_system,
+                font41::GlyphRasterRequest::unscaled(
+                    &glyph,
+                    [label.color.red, label.color.green, label.color.blue],
+                ),
+            );
+            let x = label.x + glyph.col as f32 * cell_w + raster.bearing_x as f32 + glyph.x_offset;
+            let offset = baseline - raster.bearing_y as f32 - glyph.y_offset;
+            if let Some(band) = text_band {
+                let x = x.floor();
+                let glyph_w = raster.width as f32;
+                let Some(y) = renderer41::text::overlay_glyph_y(
+                    offset,
+                    0.0..raster.height as f32,
+                    band,
+                    self.font_system.cell_height as f32,
+                ) else {
+                    continue;
+                };
+                blit_glyph_region(
+                    self.buffer,
+                    self.width,
+                    self.height,
+                    (x..x + glyph_w, 0.0..glyph_w),
+                    y,
+                    &raster,
+                    label.color,
+                    (0.0, 0.0),
                 );
-                let x = label.x
-                    + glyph.col as f32 * layout.cell_w
-                    + raster.bearing_x as f32
-                    + glyph.x_offset;
-                let offset = layout.baseline - raster.bearing_y as f32 - glyph.y_offset;
-                if let Some(band) = overlay.text_band {
-                    let x = x.floor();
-                    let glyph_w = raster.width as f32;
-                    let Some(y) = renderer41::text::overlay_glyph_y(
-                        offset,
-                        0.0..raster.height as f32,
-                        band,
-                        self.font_system.cell_height as f32,
-                    ) else {
-                        continue;
-                    };
-                    blit_glyph_region(
-                        self.buffer,
-                        self.width,
-                        self.height,
-                        (x..x + glyph_w, 0.0..glyph_w),
-                        y,
-                        &raster,
-                        label.color,
-                        (0.0, 0.0),
-                    );
+            } else {
+                let y = label.y + offset;
+                let y = if label.round_y_up {
+                    y.ceil()
                 } else {
-                    let y = label.y + offset;
-                    let y = if label.round_y_up {
-                        y.ceil()
-                    } else {
-                        y.floor()
-                    };
-                    blit_glyph(
-                        self.buffer,
-                        self.width,
-                        self.height,
-                        x.floor() as i32,
-                        y as i32,
-                        &raster,
-                        label.color,
-                    );
-                }
+                    y.floor()
+                };
+                blit_glyph(
+                    self.buffer,
+                    self.width,
+                    self.height,
+                    x.floor() as i32,
+                    y as i32,
+                    &raster,
+                    label.color,
+                );
             }
         }
     }

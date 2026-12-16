@@ -146,6 +146,13 @@ fn take_whole_lines(
         *carry = 0.0;
     }
     *carry += delta;
+    // Repeated pixel-to-line conversions can leave a complete step a few
+    // floating-point units short of the threshold.
+    let nearest = carry.round();
+    if nearest != 0.0 && (*carry - nearest).abs() <= 16.0 * f64::EPSILON {
+        *carry = 0.0;
+        return nearest as i32;
+    }
     let whole = carry.trunc();
     *carry -= whole;
     whole as i32
@@ -377,6 +384,20 @@ mod wheel_scroll_tests {
         assert_eq!(scroll_lines(&mut carry, 8.0, true), 0);
         assert_eq!(scroll_lines(&mut carry, 8.0, true), 0);
         assert_eq!(scroll_lines(&mut carry, 8.0, true), -1);
+    }
+
+    #[test]
+    fn ten_tenth_cell_steps_scroll_before_stopping_or_reversing() {
+        let mut carry = (0.0, 0.0);
+        for _ in 0..9 {
+            assert_eq!(scroll_lines(&mut carry, 2.0, true), 0);
+        }
+        assert_eq!(scroll_lines(&mut carry, 2.0, true), -1);
+        assert_eq!(scroll_lines(&mut carry, 0.0, true), 0);
+        for _ in 0..9 {
+            assert_eq!(scroll_lines(&mut carry, -2.0, true), 0);
+        }
+        assert_eq!(scroll_lines(&mut carry, -2.0, true), 1);
     }
 
     #[test]

@@ -127,7 +127,8 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
 
     // ---- Tab context menu ----
     if let Some((menu_x, hovered_idx)) = controls.tab_menu {
-        let layout = TabMenuLayout::new(menu_x, (cell_w, cell_h), bar_h, surface_w);
+        let surface_h = renderer.surface_config.height as f32;
+        let layout = TabMenuLayout::new(menu_x, (cell_w, cell_h), bar_h, (surface_w, surface_h));
         let style = CardStyle::new(palette, cell_h);
         push_card(
             layout.bounds(),
@@ -149,17 +150,15 @@ pub(in crate::renderer::r#impl) fn render_tab_bar(
                 );
             }
 
-            super::shape_and_render_label(
+            super::shape_popup_line(
                 renderer,
                 font_system,
                 row.label,
-                CellAttrs::empty(),
                 text_x,
                 row.bounds.1,
                 baseline,
                 cell_w,
-                None,
-                Some(cell_h),
+                row.bounds.3,
                 menu_label_fg,
                 overlay_fg,
             );

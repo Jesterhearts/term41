@@ -689,6 +689,14 @@ impl WindowHost {
         if input.overflowed {
             show_toast(self, "Input canceled: too many keys while opening the tab");
         }
+        // This menu opened after the input was queued. It owns live keys,
+        // but must not consume keys or composition already meant for the tab.
+        if input.has_queued_events() || input.preedit.is_some() {
+            let dismissed = self.render.input_state.lock().tab_context_menu.take();
+            if dismissed.is_some() {
+                self.notify_interaction_changed();
+            }
+        }
         let replay_ime = self.input.active_tab == Some(tab_id);
         self.replay_pending_tab_events(input.events, replay_ime);
         // Queued actions can open Find or start another tab before the
@@ -1314,6 +1322,84 @@ mod ime_tests {
     use crate::window_host::test_support::capture_pty_input;
     use crate::window_host::test_support::read_pty_until;
     use crate::window_host::test_support::ready_echo_pty;
+
+    #[test]
+    fn pending_tab_input_replays_when_an_existing_tabs_menu_is_open() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::DeviceId;
+        use winit::event::MouseButton;
+
+        let (mut host, _) = headless_host();
+        let original = TabId(1);
+        let launched = TabId(2);
+        let spawn = |tab| ready_echo_pty(tab, TestTerm::new_80x24().inner);
+        let (original_endpoint, _original_pty, mut original_reader) = spawn(original);
+        let (launched_endpoint, _launched_pty, mut launched_reader) = spawn(launched);
+        host.input.endpoints.insert(original, original_endpoint);
+        host.input.active_tab = Some(original);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_order = vec![original];
+            state.tab_count = 1;
+            state.last_presented_tab = Some(original);
+        }
+
+        open_input_tab(&mut host);
+        host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
+        assert!(matches!(
+            host.input.new_tab_input.as_ref().unwrap().events.as_slice(),
+            [NewTabEvent::ImeCommit(text)] if text == "queued"
+        ));
+        let device_id = DeviceId::dummy();
+        host.handle_window_event(
+            WindowEvent::CursorMoved {
+                device_id,
+                position: PhysicalPosition::new(10.0, 8.0),
+            },
+            false,
+        );
+        for state in [ElementState::Pressed, ElementState::Released] {
+            host.handle_window_event(
+                WindowEvent::MouseInput {
+                    device_id,
+                    state,
+                    button: MouseButton::Right,
+                },
+                false,
+            );
+        }
+        assert_eq!(
+            host.render
+                .input_state
+                .lock()
+                .tab_context_menu
+                .as_ref()
+                .map(|menu| menu.tab_id),
+            Some(original)
+        );
+
+        host.handle_message(WindowMessage::OpenInputTab {
+            focus_request: host.input.pending_tab_focus.unwrap(),
+            tab_id: launched,
+            endpoint: Box::new(launched_endpoint),
+            start_terminal: Box::new(|| Ok(())),
+        })
+        .unwrap();
+
+        assert!(host.render.input_state.lock().tab_context_menu.is_none());
+        for (tab, reader, expected) in [
+            (original, &mut original_reader, b"|".as_slice()),
+            (launched, &mut launched_reader, b"queued|".as_slice()),
+        ] {
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(
+                capture_pty_input(writer, reader, Duration::from_secs(5)),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn ime_composition_does_not_move_from_a_dismissed_palette_to_the_child() {
