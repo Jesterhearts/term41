@@ -11,7 +11,7 @@ pub struct KittyCommand {
     pub has_command_header: bool,
     /// Whether the action was explicit in the control block.
     pub has_explicit_action: bool,
-    /// `a` - action (default `t`).
+    /// `a` - action (default `t`, or zero if an action value was malformed).
     pub action: u8,
     /// `e` - action whose supported options a feature query asks about.
     pub feature_query: Option<u8>,
@@ -180,6 +180,7 @@ fn malformed_delete_field(
     value: &[u8],
 ) -> bool {
     match key {
+        b'a' => value != b"d",
         b'd' => !matches!(value, [selector] if selector.is_ascii_alphabetic()),
         b'i' | b'I' | b'p' | b'r' | b'x' | b'y' => {
             !value.iter().all(u8::is_ascii_digit)
@@ -219,10 +220,11 @@ fn apply_key(
     val: &[u8],
 ) {
     match key {
-        b'a' => {
-            if let Some(&v) = val.first() {
-                cmd.action = v;
-            }
+        b'a' if cmd.action != 0 => {
+            cmd.action = match val {
+                [action] if action.is_ascii_alphabetic() => *action,
+                _ => 0,
+            };
         }
         b'e' => cmd.feature_query = val.first().copied(),
         b'f' => cmd.format = parse_u32(val),
@@ -348,6 +350,15 @@ impl ChunkedTransmission {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_actions_do_not_become_delete_or_transmit() {
+        for command in [b"a=display,i=7".as_slice(), b"a=,i=7", b"a=bad,a=d,i=7"] {
+            assert_eq!(parse_command(command).action, 0);
+        }
+        assert!(parse_command(b"a=d,a,i=7").malformed_delete_selector);
+        assert!(parse_command(b"a=d, a=display,i=7").malformed_delete_selector);
+    }
 
     #[test]
     fn animation_gap_accepts_the_full_signed_integer_range() {

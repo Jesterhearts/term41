@@ -40,7 +40,7 @@ pub struct TerminalProtocolState {
 pub struct TerminalImageState {
     pub(crate) next_image_id: u64,
     pub(crate) screen_epoch: u64,
-    pub(crate) pending_kitty_displays: Vec<std::sync::Weak<crate::image::PendingKittyDisplay>>,
+    pub(crate) pending_kitty_displays: Vec<crate::graphics::PendingKittyDisplay>,
     /// Kitty graphics protocol image store. Images transmitted via `a=t`
     /// live here until placed or deleted.
     pub kitty_images: image41::kitty::KittyImageStore,

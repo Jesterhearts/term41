@@ -17,8 +17,8 @@ use crate::screen;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct KittyPlacementAnchor {
-    row: usize,
-    col: u32,
+    pub(super) row: usize,
+    pub(super) col: u32,
     from_cursor: bool,
 }
 
@@ -113,15 +113,7 @@ pub(super) fn prepare_kitty_placement(
 
     let source_rect = [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h];
     let [_, _, width, height] = image41::kitty::source_rect(image, source_rect);
-    let geometry = crate::image::KittyPlacementGeometry {
-        source_size: (width, height),
-        cell_span: (cmd.columns, cmd.rows),
-        offsets: (cmd.cell_x_offset, cmd.cell_y_offset),
-        cell_size: (cell_size.width, cell_size.height),
-        clipped_rows: 0,
-        clipped_pixels: 0,
-        crop: 0.0,
-    };
+    let geometry = kitty_placement_geometry(cmd, (width, height), cell_size);
     let layout = geometry.layout(geometry.cell_size).ok_or("EINVAL")?;
 
     let (image, placement_charge) = if kitty_image_id == 0 {
@@ -192,6 +184,22 @@ pub(super) fn prepare_kitty_placement(
             placed_at: Instant::now(),
         },
     })
+}
+
+pub(super) fn kitty_placement_geometry(
+    cmd: &image41::kitty::KittyCommand,
+    source_size: (u32, u32),
+    cell_size: CellDimensions,
+) -> crate::image::KittyPlacementGeometry {
+    crate::image::KittyPlacementGeometry {
+        source_size,
+        cell_span: (cmd.columns, cmd.rows),
+        offsets: (cmd.cell_x_offset, cmd.cell_y_offset),
+        cell_size: (cell_size.width, cell_size.height),
+        clipped_rows: 0,
+        clipped_pixels: 0,
+        crop: 0.0,
+    }
 }
 
 pub(super) fn commit_kitty_placement(

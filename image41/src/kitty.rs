@@ -62,12 +62,20 @@ pub fn crop_source_rect(
 /// Intersect a Kitty source rectangle with the image dimensions.
 pub fn source_rect(
     image: &DecodedImage,
+    rect: [u32; 4],
+) -> [u32; 4] {
+    source_rect_for_size((image.width, image.height), rect)
+}
+
+/// Intersect a Kitty source rectangle with known pixel dimensions.
+pub fn source_rect_for_size(
+    (image_width, image_height): (u32, u32),
     [x, y, width, height]: [u32; 4],
 ) -> [u32; 4] {
-    let x = x.min(image.width);
-    let y = y.min(image.height);
-    let remaining_width = image.width - x;
-    let remaining_height = image.height - y;
+    let x = x.min(image_width);
+    let y = y.min(image_height);
+    let remaining_width = image_width - x;
+    let remaining_height = image_height - y;
     [
         x,
         y,

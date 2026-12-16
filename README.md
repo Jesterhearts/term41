@@ -412,6 +412,11 @@ placements hidden while their parent has no placeholder cells. Each terminal can
 physical Kitty placements, with up to 16 direct placements at the same cell. Physical placement
 metadata also counts toward the inline graphics limit.
 
+While an encoded Kitty file placement (`t=f`, `f=100`) awaits approval, the terminal keeps up to 32
+distinct spatial delete checks for that placement. On approval, a matching check returns `ENOENT`.
+If more checks were needed and none of the saved checks match, the terminal rejects the placement
+with `ENOSPC`.
+
 To try terminal-driven playback, run `python3 examples/kitty_animation.py`. The program exits after
 uploading the frames, and the terminal plays three loops.
 

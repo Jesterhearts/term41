@@ -24,11 +24,6 @@ pub(crate) struct PendingKittyRoot {
     pub(crate) placement_id: Option<u32>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct PendingKittyDisplay {
-    pub(crate) z_index: i32,
-}
-
 pub fn is_kitty_unicode_placeholder_cell(cell: &str) -> bool {
     cell.starts_with(KITTY_UNICODE_PLACEHOLDER)
 }
@@ -248,6 +243,15 @@ pub(crate) struct KittyPlacementGeometry {
 }
 
 impl KittyPlacementGeometry {
+    pub(crate) fn rect(
+        self,
+        cell_width: u32,
+        row_pitch: f32,
+    ) -> Option<(f32, f32, f32, f32)> {
+        self.render_fit()?
+            .kitty_rect(self.source_size, (cell_width as f32, row_pitch))
+    }
+
     pub(crate) fn layout(
         self,
         cell_size: (u32, u32),
@@ -371,7 +375,7 @@ impl ItermPlacementGeometry {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelativePlacement {
     pub(crate) parent: PlacementParent,
     pub(crate) row_offset: i32,
@@ -621,7 +625,25 @@ pub(crate) fn positioned_anchor<'a>(
     if !kitty_placement_is_current(image, index) {
         return None;
     }
-    match image.relative_to {
+    positioned_kitty_anchor(
+        image.relative_to,
+        (image.row as i64, i64::from(image.col)),
+        images,
+        index,
+        virtual_anchors,
+        rendered_base,
+    )
+}
+
+pub(crate) fn positioned_kitty_anchor<'a>(
+    relative: Option<RelativePlacement>,
+    grid_anchor: (i64, i64),
+    images: &BTreeMap<u64, PlacedImage>,
+    index: &KittyPlacementIndex,
+    virtual_anchors: impl FnOnce() -> Option<&'a VirtualAnchors>,
+    rendered_base: usize,
+) -> Option<(i64, i64)> {
+    match relative {
         Some(relative) => match resolve_placement_anchor(images, index, relative, None).ok()? {
             PlacementAnchor::Grid(row, col) => Some((row, col)),
             PlacementAnchor::Virtual(parent, row_offset, col_offset) => {
@@ -629,7 +651,7 @@ pub(crate) fn positioned_anchor<'a>(
                 Some((row - rendered_base as i64 + row_offset, col + col_offset))
             }
         },
-        None => Some((image.row as i64, i64::from(image.col))),
+        None => Some(grid_anchor),
     }
 }
 
@@ -819,10 +841,7 @@ impl PlacedImage {
         cell_width: u32,
         row_pitch: f32,
     ) -> Option<(f32, f32, f32, f32)> {
-        let geometry = self.kitty_geometry?;
-        geometry
-            .render_fit()?
-            .kitty_rect(geometry.source_size, (cell_width as f32, row_pitch))
+        self.kitty_geometry?.rect(cell_width, row_pitch)
     }
 
     pub(super) fn layout_extent(

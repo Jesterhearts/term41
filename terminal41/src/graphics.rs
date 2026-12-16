@@ -36,13 +36,14 @@ mod placement;
 
 pub(crate) use self::deletion::erase_visible_kitty_placements;
 pub use self::file::KittyFileRequest;
+pub(crate) use self::file::PendingKittyDisplay;
 pub use self::file::PreparedKittyFile;
 pub(crate) use self::file::apply_decoded_kitty_file_request;
 pub(crate) use self::file::deny_kitty_file_request;
 pub(crate) use self::iterm::handle_iterm_graphics;
 pub(crate) use self::iterm::is_iterm_image_cmd;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CellDimensions {
     width: u32,
     height: u32,
@@ -103,7 +104,7 @@ pub(crate) fn handle_kitty_graphics(
     let chunked = &mut terminal.images.kitty_chunked;
     let c1_mode = terminal.modes.c1_mode;
     let pending_output = &mut effects.host_bytes;
-    if parsed.action == b'd' && parsed.malformed_delete_selector {
+    if parsed.action == 0 || (parsed.action == b'd' && parsed.malformed_delete_selector) {
         send_kitty_response(
             &parsed,
             response_image_id(&parsed),
@@ -662,7 +663,12 @@ fn handle_kitty_transmit(
         .transpose();
     let anchor = match target.and_then(|target| {
         let anchor = target.as_ref().and_then(|target| target.anchor);
-        let action = KittyFileAction::Transmit { target };
+        if cmd.transmission != b'f' {
+            return Ok((None, anchor));
+        }
+        let action = KittyFileAction::Transmit {
+            target: target.map(std::sync::Arc::new),
+        };
         Ok((
             make_file_request(cmd, action, c1_mode, state.limits, file_policy.generation)?,
             anchor,

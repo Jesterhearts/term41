@@ -24,6 +24,106 @@ pub(super) fn kitty_delete_selector_supported(selector: u8) -> bool {
     )
 }
 
+pub(super) struct SpatialDelete {
+    rows: Option<Range<i64>>,
+    columns: Option<Range<i64>>,
+    layer: Option<i32>,
+}
+
+impl SpatialDelete {
+    pub(super) fn from_command(
+        cmd: &image41::kitty::KittyCommand,
+        screen: &Screen,
+        viewport: &Viewport,
+    ) -> Option<Self> {
+        let selector = cmd.delete.to_ascii_lowercase();
+        let (rows, columns) = match selector {
+            b'c' => {
+                let row = screen::active_row_index(screen, viewport);
+                let col = crate::parser::visible_cursor_column(screen, viewport);
+                (Some(row), Some(cell_screen_columns(screen, row, col)))
+            }
+            b'p' | b'q' | b'y' => {
+                let view = screen::screen_viewport(screen, viewport);
+                let row =
+                    view.top_index(screen.grid.rows.len()) + cmd.src_y.saturating_sub(1) as usize;
+                let col = cmd.src_x.saturating_sub(1);
+                let columns = (selector != b'y').then(|| cell_screen_columns(screen, row, col));
+                (Some(row), columns)
+            }
+            b'x' => {
+                let col = i64::from(cmd.src_x.saturating_sub(1));
+                (None, Some(col..col + 1))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            rows: rows.map(|row| row as i64..row as i64 + 1),
+            columns,
+            layer: (selector == b'q').then_some(cmd.z_index),
+        })
+    }
+
+    pub(super) fn at_anchor(
+        &self,
+        (row, col): (i64, i64),
+        z_index: i32,
+        cell_size: CellDimensions,
+    ) -> Option<SpatialDeleteHit> {
+        if self.layer.is_some_and(|layer| layer != z_index) {
+            return None;
+        }
+        let relative_pixels = |range: &Range<i64>, anchor: i64, pitch: u32| {
+            let edge = |cell| (i128::from(cell) - i128::from(anchor)) * i128::from(pitch);
+            edge(range.start)..edge(range.end)
+        };
+        let rows = self
+            .rows
+            .as_ref()
+            .map(|rows| relative_pixels(rows, row, cell_size.height));
+        let columns = self
+            .columns
+            .as_ref()
+            .map(|cols| relative_pixels(cols, col, cell_size.width));
+        Some(SpatialDeleteHit {
+            rows,
+            columns,
+            cell_size,
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct SpatialDeleteHit {
+    rows: Option<Range<i128>>,
+    columns: Option<Range<i128>>,
+    pub(super) cell_size: CellDimensions,
+}
+
+impl SpatialDeleteHit {
+    pub(super) fn can_hit_untrimmed(&self) -> bool {
+        self.rows.as_ref().is_none_or(|rows| rows.end > 0)
+            && self.columns.as_ref().is_none_or(|cols| cols.end > 0)
+    }
+
+    pub(super) fn intersects(
+        &self,
+        (left, top, width, height): (f32, f32, f32, f32),
+    ) -> bool {
+        let overlaps = |range: &Range<i128>, start: f32, end: f32| {
+            f64::from(start).max(range.start as f64) < f64::from(end).min(range.end as f64)
+        };
+        // Crop any part of a trimmed image above its anchor.
+        self.rows
+            .as_ref()
+            .is_none_or(|rows| overlaps(rows, top.max(0.0), top + height))
+            && self
+                .columns
+                .as_ref()
+                .is_none_or(|cols| overlaps(cols, left, left + width))
+    }
+}
+
 pub(super) fn handle_kitty_delete(
     cmd: &image41::kitty::KittyCommand,
     screen: &mut Screen,
@@ -94,37 +194,16 @@ pub(super) fn handle_kitty_delete(
                 store.remove_virtual_placements(id, None);
             }
         }
-        b'c' => {
-            let cursor_row = screen::active_row_index(screen, viewport);
-            let cursor_col = crate::parser::visible_cursor_column(screen, viewport);
-            let columns = cell_screen_columns(screen, cursor_row, cursor_col);
-            remove_positioned_kitty(
+        b'c' | b'p' | b'q' | b'x' | b'y' => {
+            let spatial = SpatialDelete::from_command(cmd, screen, viewport)
+                .expect("validated spatial selector");
+            delete_spatial_placements(
                 screen,
                 store,
+                cell_size,
                 &virtual_anchors,
                 rendered_base,
-                |img, (row, col)| {
-                    placement_intersects_row(img, row, cursor_row, cell_size)
-                        && placement_intersects_col(img, col, &columns, cell_size)
-                },
-            );
-        }
-        b'p' | b'q' => {
-            let view = screen::screen_viewport(screen, viewport);
-            let target_row =
-                view.top_index(screen.grid.rows.len()) + cmd.src_y.saturating_sub(1) as usize;
-            let target_col = cmd.src_x.saturating_sub(1);
-            let columns = cell_screen_columns(screen, target_row, target_col);
-            remove_positioned_kitty(
-                screen,
-                store,
-                &virtual_anchors,
-                rendered_base,
-                |img, (row, col)| {
-                    (cmd.delete.eq_ignore_ascii_case(&b'p') || img.z_index == cmd.z_index)
-                        && placement_intersects_row(img, row, target_row, cell_size)
-                        && placement_intersects_col(img, col, &columns, cell_size)
-                },
+                &spatial,
             );
         }
         b'r' => {
@@ -139,29 +218,6 @@ pub(super) fn handle_kitty_delete(
             if uppercase {
                 affected.extend(store.image_ids().filter(|id| (lo..=hi).contains(id)));
             }
-        }
-        b'x' => {
-            let target_col = i64::from(cmd.src_x.saturating_sub(1));
-            let columns = target_col..target_col + 1;
-            remove_positioned_kitty(
-                screen,
-                store,
-                &virtual_anchors,
-                rendered_base,
-                |img, (_, col)| placement_intersects_col(img, col, &columns, cell_size),
-            );
-        }
-        b'y' => {
-            let view = screen::screen_viewport(screen, viewport);
-            let target_row =
-                view.top_index(screen.grid.rows.len()) + cmd.src_y.saturating_sub(1) as usize;
-            remove_positioned_kitty(
-                screen,
-                store,
-                &virtual_anchors,
-                rendered_base,
-                |img, (row, _)| placement_intersects_row(img, row, target_row, cell_size),
-            );
         }
         b'z' => {
             crate::screen::retain_images(screen, |img| !img.is_kitty || img.z_index != cmd.z_index);
@@ -270,15 +326,49 @@ fn delete_visible_kitty_placements(
     let view = screen::screen_viewport(screen, viewport);
     let top = view.top_index(screen.grid.rows.len()) as i64;
     let bottom = top + i64::from(view.rows);
-    let columns = 0..i64::from(view.cols);
+    let spatial = SpatialDelete {
+        rows: Some(top..bottom),
+        columns: Some(0..i64::from(view.cols)),
+        layer: None,
+    };
+    delete_spatial_placements(
+        screen,
+        store,
+        cell_size,
+        virtual_anchors,
+        rendered_base,
+        &spatial,
+    );
+}
+
+fn delete_spatial_placements(
+    screen: &mut Screen,
+    store: &image41::kitty::KittyImageStore,
+    cell_size: CellDimensions,
+    virtual_anchors: &VirtualAnchors,
+    rendered_base: usize,
+    spatial: &SpatialDelete,
+) {
     remove_positioned_kitty(
         screen,
         store,
         virtual_anchors,
         rendered_base,
-        |image, (row, col)| {
-            placement_intersects_rows(image, row, top..bottom, cell_size)
-                && placement_intersects_col(image, col, &columns, cell_size)
+        |image, anchor| {
+            spatial
+                .at_anchor(anchor, image.z_index, cell_size)
+                .is_some_and(|hit| {
+                    hit.intersects(
+                        image
+                            .kitty_rect(cell_size.width, cell_size.height as f32)
+                            .unwrap_or((
+                                image.cell_x_offset as f32,
+                                image.cell_y_offset as f32,
+                                image.display_width as f32,
+                                image.display_height as f32,
+                            )),
+                    )
+                })
         },
     );
 }
@@ -308,36 +398,6 @@ pub(crate) fn erase_visible_kitty_placements(terminal: &mut crate::Terminal) {
     remove_detached_screen_placements(screen, store);
 }
 
-fn placement_intersects_row(
-    img: &PlacedImage,
-    anchor_row: i64,
-    row: usize,
-    cell_size: CellDimensions,
-) -> bool {
-    let row = row as i64;
-    placement_intersects_rows(img, anchor_row, row..row + 1, cell_size)
-}
-
-fn placement_intersects_rows(
-    img: &PlacedImage,
-    anchor_row: i64,
-    rows: Range<i64>,
-    cell_size: CellDimensions,
-) -> bool {
-    let (top, height) = img
-        .kitty_rect(cell_size.width, cell_size.height as f32)
-        .map_or(
-            (img.cell_y_offset as f32, img.display_height as f32),
-            |(_, y, _, height)| (y, height),
-        );
-    // A trimmed image can extend above its anchor, where it is cropped.
-    let row_edge = |row: i64| {
-        ((i128::from(row) - i128::from(anchor_row)) * i128::from(cell_size.height)) as f64
-    };
-    let bottom = f64::from(top + height);
-    f64::from(top.max(0.0)).max(row_edge(rows.start)) < bottom.min(row_edge(rows.end))
-}
-
 fn cell_screen_columns(
     screen: &Screen,
     row: usize,
@@ -347,25 +407,6 @@ fn cell_screen_columns(
     let row = row as i64;
     let col = i64::from(col);
     image_screen_column(rows, row, col)..image_screen_column(rows, row, col + 1)
-}
-
-fn placement_intersects_col(
-    img: &PlacedImage,
-    anchor_col: i64,
-    columns: &Range<i64>,
-    cell_size: CellDimensions,
-) -> bool {
-    let (left, width) = img
-        .kitty_rect(cell_size.width, cell_size.height as f32)
-        .map_or(
-            (img.cell_x_offset as f32, img.display_width as f32),
-            |(x, _, width, _)| (x, width),
-        );
-    let cell_edge = |col: i64| {
-        ((i128::from(col) - i128::from(anchor_col)) * i128::from(cell_size.width)) as f64
-    };
-    let right = f64::from(left + width);
-    f64::from(left).max(cell_edge(columns.start)) < right.min(cell_edge(columns.end))
 }
 
 #[cfg(test)]
@@ -541,6 +582,16 @@ mod tests {
         term.process(b"\x1b_Ga=d,d=I,i=7\x1b\\");
         assert!(visible_images(&term).is_empty());
         assert!(term.kitty_images().get(7).is_none());
+    }
+
+    #[test]
+    fn malformed_kitty_action_preserves_placements_and_pixels() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=display,i=7\x1b\\");
+        assert_eq!(term.take_pending_output(), b"\x1b_Gi=7;EINVAL\x1b\\");
+        assert_eq!(visible_images(&term).len(), 1);
+        assert!(term.kitty_images().get(7).is_some());
     }
 
     #[test]

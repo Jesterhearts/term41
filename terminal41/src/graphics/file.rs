@@ -8,11 +8,15 @@ use image41::kitty::KittyCommand;
 use image41::kitty::KittyImageStore;
 use vte_mode41::C1Mode;
 
+use super::CellDimensions;
 use super::KittyTransmissionState;
 use super::animation;
+use super::deletion::SpatialDelete;
+use super::deletion::SpatialDeleteHit;
 use super::finish_kitty_transmission;
 use super::kitty_decode_limit;
 use super::placement::KittyPlacementAnchor;
+use super::placement::kitty_placement_geometry;
 use super::placement::named_physical_placement;
 use super::placement::placement_anchor;
 use super::placement::relative_placement;
@@ -22,9 +26,12 @@ use crate::Screen;
 use crate::Terminal;
 use crate::TerminalLimits;
 use crate::Viewport;
-use crate::image::PendingKittyDisplay;
+use crate::image::KittyPlacementGeometry;
 use crate::image::PendingKittyRoot;
 use crate::image::PlacementParent;
+use crate::image::RelativePlacement;
+use crate::image::positioned_kitty_anchor;
+use crate::lifecycle_ops;
 use crate::screen;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,7 +43,19 @@ pub struct KittyFileRequest {
     limits: TerminalLimits,
     policy_generation: u64,
     root: Option<KittyRootRevision>,
-    physical_display: Option<Arc<PendingKittyDisplay>>,
+}
+
+// Raw uploads already declare their size. For encoded files, keep a bounded
+// set of hit tests until approval reveals the dimensions.
+const MAX_DEFERRED_SPATIAL_HITS: usize = 32;
+
+#[derive(Debug)]
+pub(crate) struct PendingKittyDisplay {
+    target: Weak<KittyDisplayTarget>,
+    z_index: i32,
+    raw_geometry: Option<KittyPlacementGeometry>,
+    spatial_hits: Vec<SpatialDeleteHit>,
+    hit_limit_reached: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,16 +152,30 @@ pub(super) fn record_file_requests(
     requests: &mut [KittyFileRequest],
 ) {
     let root = replacement_id(cmd);
+    let cell_size = CellDimensions::from_terminal(terminal);
     let pending = &mut terminal.images.pending_kitty_roots;
     let displays = &mut terminal.images.pending_kitty_displays;
     for request in requests {
-        if cmd.action == b'T' && !cmd.virtual_placement {
-            displays.retain(|ticket| ticket.strong_count() > 0);
-            let ticket = Arc::new(PendingKittyDisplay {
-                z_index: cmd.z_index,
+        if let KittyFileAction::Transmit {
+            target: Some(target),
+        } = &request.action
+            && target.anchor.is_some()
+        {
+            displays.retain(|display| display.target.strong_count() > 0);
+            let raw_geometry = matches!(cmd.format, 24 | 32).then(|| {
+                let [_, _, width, height] = image41::kitty::source_rect_for_size(
+                    (cmd.width, cmd.height),
+                    [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h],
+                );
+                kitty_placement_geometry(cmd, (width, height), cell_size)
             });
-            displays.push(Arc::downgrade(&ticket));
-            request.physical_display = Some(ticket);
+            displays.push(PendingKittyDisplay {
+                target: Arc::downgrade(target),
+                z_index: cmd.z_index,
+                raw_geometry,
+                spatial_hits: Vec::new(),
+                hit_limit_reached: false,
+            });
         }
         if let Some(key) = root {
             pending.retain(|_, ticket| ticket.strong_count() > 0);
@@ -202,13 +235,129 @@ pub(super) fn invalidate_deleted_file_requests(
                             .is_some_and(|root| root.placement_id.is_none()))
             });
         }
-        b'z' => terminal.images.pending_kitty_displays.retain(|ticket| {
-            ticket
-                .upgrade()
-                .is_some_and(|display| display.z_index != cmd.z_index)
-        }),
+        b'z' => terminal
+            .images
+            .pending_kitty_displays
+            .retain(|display| display.target.strong_count() > 0 && display.z_index != cmd.z_index),
+        b'c' | b'p' | b'q' | b'x' | b'y' => record_spatial_delete(terminal, cmd),
         _ => {}
     }
+}
+
+fn record_spatial_delete(
+    terminal: &mut Terminal,
+    cmd: &KittyCommand,
+) {
+    let cell_size = CellDimensions::from_terminal(terminal);
+    let displays = &mut terminal.images.pending_kitty_displays;
+    if displays.is_empty() {
+        return;
+    }
+    let screen = &terminal.active;
+    let spatial =
+        SpatialDelete::from_command(cmd, screen, &terminal.viewport).expect("spatial selector");
+    let index = terminal.images.kitty_images.placement_index();
+    let rendered_base = lifecycle_ops::image_active_rendered_base(screen);
+    let virtual_anchors = std::cell::OnceCell::new();
+    let epoch = terminal.images.screen_epoch;
+    let document_base = screen::active_block_document_base(screen);
+    displays.retain_mut(|display| {
+        let Some(target) = display.target.upgrade() else {
+            return false;
+        };
+        if target.screen_epoch != epoch || target.document_base != document_base {
+            return true;
+        }
+        let anchor = target
+            .anchor
+            .expect("pending physical display has an anchor");
+        let Some((row, col)) = positioned_kitty_anchor(
+            target.relative,
+            (anchor.row as i64, i64::from(anchor.col)),
+            &screen.images,
+            &index,
+            || {
+                Some(virtual_anchors.get_or_init(|| {
+                    lifecycle_ops::virtual_placement_anchors(screen, terminal.viewport.cols, &index)
+                }))
+            },
+            rendered_base,
+        ) else {
+            return true;
+        };
+        let col = lifecycle_ops::active_image_screen_column(screen, rendered_base, row, col);
+        // Approval must use the position and cell size at deletion time.
+        let Some(hit) = spatial.at_anchor((row, col), display.z_index, cell_size) else {
+            return true;
+        };
+        if let Some(geometry) = display.raw_geometry {
+            return !hit_intersects_geometry(&hit, geometry);
+        }
+        if !hit.can_hit_untrimmed() || display.spatial_hits.contains(&hit) {
+            return true;
+        }
+        if display.spatial_hits.len() == MAX_DEFERRED_SPATIAL_HITS {
+            display.hit_limit_reached = true;
+        } else {
+            display.spatial_hits.push(hit);
+        }
+        true
+    });
+}
+
+fn hit_intersects_geometry(
+    hit: &SpatialDeleteHit,
+    geometry: KittyPlacementGeometry,
+) -> bool {
+    let cell_size = hit.cell_size;
+    let Some(layout) = geometry.layout((cell_size.width, cell_size.height)) else {
+        return false;
+    };
+    hit.intersects(
+        geometry
+            .rect(cell_size.width, cell_size.height as f32)
+            .unwrap_or((
+                layout.x as f32,
+                layout.y as f32,
+                layout.width as f32,
+                layout.height as f32,
+            )),
+    )
+}
+
+fn pending_display_error(
+    displays: &mut Vec<PendingKittyDisplay>,
+    target: &Arc<KittyDisplayTarget>,
+    cmd: &KittyCommand,
+    decoded: Option<&DecodedImage>,
+) -> Result<(), &'static str> {
+    if target.anchor.is_none() {
+        return Ok(());
+    }
+    let target = Arc::downgrade(target);
+    let index = displays
+        .iter()
+        .position(|display| display.target.ptr_eq(&target))
+        .ok_or("ENOENT")?;
+    let display = displays.swap_remove(index);
+    let Some(image) = decoded else {
+        return Ok(());
+    };
+    if !display.spatial_hits.is_empty() {
+        let [_, _, width, height] =
+            image41::kitty::source_rect(image, [cmd.src_x, cmd.src_y, cmd.src_w, cmd.src_h]);
+        if display.spatial_hits.iter().any(|hit| {
+            let geometry = kitty_placement_geometry(cmd, (width, height), hit.cell_size);
+            hit_intersects_geometry(hit, geometry)
+        }) {
+            return Err("ENOENT");
+        }
+    }
+    if display.hit_limit_reached {
+        // Do not resurrect a placement if a hit test had to be dropped.
+        return Err("ENOSPC");
+    }
+    Ok(())
 }
 
 /// The result of reading an approved file, ready to apply to the terminal.
@@ -222,7 +371,7 @@ pub struct PreparedKittyFile {
 pub(super) enum KittyFileAction {
     Query,
     Transmit {
-        target: Option<KittyDisplayTarget>,
+        target: Option<Arc<KittyDisplayTarget>>,
     },
     Frame {
         image_id: u32,
@@ -238,7 +387,7 @@ pub(super) struct KittyDisplayTarget {
     document_base: u64,
     grid_size: (u32, u32),
     pub(super) anchor: Option<KittyPlacementAnchor>,
-    parent: Option<PlacementParent>,
+    relative: Option<RelativePlacement>,
     replaced_placement: Option<PlacementParent>,
 }
 
@@ -271,7 +420,7 @@ pub(super) fn display_target(
         anchor: (!cmd.virtual_placement)
             .then(|| placement_anchor(cmd, screen, viewport, store))
             .transpose()?,
-        parent: relative_placement(cmd, screen, store)?.map(|placement| placement.parent),
+        relative: relative_placement(cmd, screen, store)?,
         replaced_placement,
     })
 }
@@ -304,7 +453,6 @@ pub(super) fn make_file_request(
         limits,
         policy_generation,
         root: None,
-        physical_display: None,
     }))
 }
 
@@ -453,19 +601,18 @@ pub(crate) fn apply_decoded_kitty_file_request(
         }
         (KittyFileAction::Transmit { target }, decoded) => {
             let screen_epoch = terminal.images.screen_epoch;
-            let deleted = request.physical_display.is_some_and(|ticket| {
-                let ticket = Arc::downgrade(&ticket);
-                !terminal
-                    .images
-                    .pending_kitty_displays
-                    .iter()
-                    .any(|pending| pending.ptr_eq(&ticket))
+            let pending = target.as_ref().map_or(Ok(()), |target| {
+                pending_display_error(
+                    &mut terminal.images.pending_kitty_displays,
+                    target,
+                    &cmd,
+                    decoded.as_ref(),
+                )
             });
             let state = KittyTransmissionState::borrow(terminal);
-            if decoded.is_some()
-                && let Some(target) = &target
-                && (deleted
-                    || display_target(
+            let stale = decoded.is_some()
+                && target.as_ref().is_some_and(|target| {
+                    display_target(
                         screen_epoch,
                         &cmd,
                         state.screen,
@@ -473,13 +620,14 @@ pub(crate) fn apply_decoded_kitty_file_request(
                         state.store,
                     )
                     .as_ref()
-                        != Ok(target))
-            {
+                        != Ok(target.as_ref())
+                });
+            if let Err(error) = if stale { Err("ENOENT") } else { pending } {
                 send_kitty_response(
                     &cmd,
                     response_image_id(&cmd),
                     false,
-                    "ENOENT",
+                    error,
                     request.c1_mode,
                     pending_output,
                 );
@@ -522,6 +670,11 @@ pub(super) mod tests {
     use crate::graphics::tests::visible_images;
     use crate::settings;
     use crate::test_support::TestTerm;
+
+    const PNG_PIXEL: &str = concat!(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+        "iZk9HQAAAABJRU5ErkJggg==",
+    );
 
     pub(in crate::graphics) fn write_temp_payload(
         name: &str,
@@ -910,6 +1063,89 @@ pub(super) mod tests {
                 Some(&path),
             );
             assert_eq!(response, b"\x1b_Gi=47,p=9;OK\x1b\\");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn spatial_kitty_deletes_match_pending_file_placements() {
+        let raw = write_temp_payload("spatial-raw", &[255, 0, 0, 255]);
+        let png = write_temp_payload("spatial-png", &BASE64.decode(PNG_PIXEL).unwrap());
+        for (path, format) in [(&raw, "f=32,s=1,v=1"), (&png, "f=100")] {
+            let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+            for (delete, canceled) in [
+                ("d=c", true),
+                ("d=C", true),
+                ("d=p,x=1,y=1", true),
+                ("d=P,x=2,y=1", false),
+                ("d=q,x=1,y=1,z=-3", true),
+                ("d=Q,x=1,y=1,z=3", false),
+                ("d=X,x=1", true),
+                ("d=x,x=2", false),
+                ("d=Y,y=1", true),
+                ("d=y,y=2", false),
+            ] {
+                let mut term = TestTerm::new_80x24();
+                term.process(
+                    format!("\x1b_Ga=T,t=f,{format},i=47,C=1,z=-3;{encoded}\x1b\\").as_bytes(),
+                );
+                let request = term.effects.kitty_file_requests.pop().unwrap();
+                term.process(b"\x1b_Ga=display,i=47\x1b\\");
+                term.process(format!("\x1b_Ga=d,{delete}\x1b\\").as_bytes());
+
+                let status = if canceled { "ENOENT" } else { "OK" };
+                let response = term.inner.apply_kitty_file_request(request);
+                assert_eq!(
+                    response.host_bytes,
+                    format!("\x1b_Gi=47;{status}\x1b\\").as_bytes(),
+                    "{format}: {delete}"
+                );
+                assert_eq!(visible_images(&term).is_empty(), canceled);
+            }
+
+            let mut term = TestTerm::new(10, 4, 20, 16, 8);
+            term.process(
+                format!("\x1b_Ga=T,t=f,{format},i=47,c=2,r=1,C=1;{encoded}\x1b\\").as_bytes(),
+            );
+            term.process(format!("\x1b_Ga=T,t=f,{format},i=48,C=1;{encoded}\x1b\\").as_bytes());
+            term.process(b"\x1b_Ga=d,d=x,x=2\x1b\\");
+            let requests = std::mem::take(&mut term.effects.kitty_file_requests);
+            let responses: Vec<_> = requests
+                .into_iter()
+                .map(|request| term.inner.apply_kitty_file_request(request).host_bytes)
+                .collect();
+            assert_eq!(
+                responses,
+                [
+                    b"\x1b_Gi=47;ENOENT\x1b\\".as_slice(),
+                    b"\x1b_Gi=48;OK\x1b\\"
+                ],
+                "{format}"
+            );
+        }
+        std::fs::remove_file(raw).unwrap();
+        std::fs::remove_file(png).unwrap();
+    }
+
+    #[test]
+    fn pending_encoded_kitty_placement_bounds_distinct_spatial_hit_tests() {
+        let path = write_temp_payload("spatial-hit-limit", &BASE64.decode(PNG_PIXEL).unwrap());
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        for (distinct, status) in [(false, "OK"), (true, "ENOSPC")] {
+            let mut term = TestTerm::new_80x24();
+            term.process(format!("\x1b_Ga=T,t=f,f=100,i=47,C=1;{encoded}\x1b\\").as_bytes());
+            let request = term.effects.kitty_file_requests.pop().unwrap();
+            for index in 0..=super::MAX_DEFERRED_SPATIAL_HITS {
+                let col = if distinct { index + 2 } else { 2 };
+                term.process(format!("\x1b_Ga=d,d=x,x={col}\x1b\\").as_bytes());
+            }
+
+            let response = term.inner.apply_kitty_file_request(request);
+            assert_eq!(
+                response.host_bytes,
+                format!("\x1b_Gi=47;{status}\x1b\\").as_bytes()
+            );
+            assert_eq!(visible_images(&term).is_empty(), distinct);
         }
         std::fs::remove_file(path).unwrap();
     }
