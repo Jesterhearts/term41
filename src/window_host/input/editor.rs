@@ -148,6 +148,9 @@ pub(in crate::window_host) fn handle_command_editor_input(
     };
     shell_editing::adopt_shell_input(target);
     if !shell_editing::shell_editing_active(target) {
+        if matches!(input, EditorInput::Cancel) && !control_c {
+            return shell_editing::cancel_fish_abbreviation_handoff(target);
+        }
         return Ok(false);
     }
     let history_arrow = matches!(

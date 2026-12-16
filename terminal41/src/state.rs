@@ -360,6 +360,15 @@ impl Terminal {
         self.trusted_shell_prompt() && self.shell_prompt_trust.bash_multiline_replay
     }
 
+    /// Whether an abbreviation reported by an authenticated Fish prompt may
+    /// match the draft.
+    pub fn fish_abbreviation_may_match(
+        &self,
+        draft: &str,
+    ) -> bool {
+        self.trusted_shell_prompt() && self.shell_prompt_trust.fish_abbreviation_may_match(draft)
+    }
+
     pub fn last_executed_shell_prompt(&self) -> Option<u64> {
         self.shell_prompt_trust
             .executed_prompt

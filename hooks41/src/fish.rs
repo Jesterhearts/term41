@@ -82,6 +82,35 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
         end
     end
 
+    function __term41_abbreviation_capability
+        set -l __term41_definitions (builtin abbr --show 2>/dev/null)
+        or begin
+            printf ';abbreviations=1'
+            return
+        end
+        if not set -q __term41_definitions[1]
+            return
+        end
+
+        set -l __term41_names
+        for __term41_definition in $__term41_definitions
+            # Only names from recognized literal definitions cross the PTY.
+            # Regexes and unrecognized options need a conservative handoff.
+            set -l __term41_fields (string match -r -- '^abbr -a(?: --position anywhere)? -- ([-A-Za-z0-9_./+]+) ' "$__term41_definition")
+            if not set -q __term41_fields[2]
+                printf ';abbreviations=1'
+                return
+            end
+            set -a __term41_names $__term41_fields[2]
+        end
+        set -l __term41_encoded (string join , -- $__term41_names)
+        if test (string length -- "$__term41_encoded") -le 512
+            printf ';abbreviations=list:%s' "$__term41_encoded"
+        else
+            printf ';abbreviations=1'
+        end
+    end
+
     set -g __term41_new_prompt 1
     set -g __term41_prompt_serial 0
     if functions -q fish_prompt
@@ -95,7 +124,8 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
         set -l __term41_prompt (__term41_original_fish_prompt | string collect -N)
         if set -q __term41_new_prompt
             set -g __term41_prompt_serial (math $__term41_prompt_serial + 1)
-            printf '\e]133;A;fish=%s\a' $__term41_prompt_serial
+            set -l __term41_capability (__term41_abbreviation_capability | string collect)
+            printf '\e]133;A;fish=%s%s\a' $__term41_prompt_serial "$__term41_capability"
             set -e __term41_new_prompt
         end
         __term41_emit_history
@@ -389,6 +419,61 @@ mod tests {
         assert!(stdout.contains("left 0:1,0\x1b]133;B\x07"));
         assert!(stdout.contains("\x1b]133;R;start\x07right 0:1,0\x1b]133;R;end\x07"));
     }
+
+    #[test]
+    #[ignore = "requires fish on PATH; run the shell integration tests explicitly"]
+    fn fish_prompt_reports_abbreviations_without_changing_them() {
+        let root = create_temp_dir().unwrap();
+        let hook = write_hook(&root, "term41.fish", FISH_HOOK, "test-token").unwrap();
+        let script = format!(
+            r#"
+            set -e __TERM41_SHELL_INTEGRATION_INSTALLED
+            function fish_prompt; end
+            source {}
+            fish_prompt
+            abbr --add ll 'ls -l --regex'
+            abbr --add --position anywhere go+ 'echo +'
+            emit fish_cancel
+            fish_prompt
+            abbr --query ll; or exit 1
+            abbr --add --regex '^ll$' regex-name 'ls -l'
+            emit fish_cancel
+            fish_prompt
+            abbr --erase ll go+ regex-name
+            abbr --add (string repeat -n 513 a) echo
+            emit fish_cancel
+            fish_prompt
+            abbr --erase (string repeat -n 513 a)
+            emit fish_cancel
+            fish_prompt
+            "#,
+            fish_quote(&hook),
+        );
+        let output = std::process::Command::new("fish")
+            .args(["--no-config", "--private", "-c", &script])
+            .env("XDG_CONFIG_HOME", &root)
+            .env("XDG_DATA_HOME", &root)
+            .output()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            osc133_markers(&stdout)
+                .into_iter()
+                .filter(|marker| marker.starts_with("A;"))
+                .collect::<Vec<_>>(),
+            [
+                "A;term41=test-token;fish=1",
+                "A;term41=test-token;fish=2;abbreviations=list:ll,go+",
+                "A;term41=test-token;fish=3;abbreviations=1",
+                "A;term41=test-token;fish=4;abbreviations=1",
+                "A;term41=test-token;fish=5",
+            ]
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     #[ignore = "requires fish on PATH; run the shell integration tests explicitly"]

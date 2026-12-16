@@ -818,6 +818,18 @@ Notes:
   the shell's history search (`Ctrl+R`) or toggle off inline editing for native history. Bindings
   changed by custom widgets while the same prompt is active are not rechecked until the next prompt.
 
+  In Fish, drafts unrelated to literal abbreviations keep inline editing and history. When a draft
+  may match an abbreviation and you type a separator that can expand it, Fish takes over editing and
+  completion until the next prompt. For example, with `ll` configured, `echo hi` stays in the
+  editor, while typing `ll` then Space hands the draft to Fish. Term41 checks for possible literal
+  names throughout the draft without parsing Fish syntax, so it can hand off even if Fish would not
+  expand the name at that cursor position. The hook reports a bounded list of supported ASCII
+  trigger names, without their expansions. Regex abbreviations, unsupported definitions, or an
+  oversized list make Term41 treat any draft as a possible match. When Fish history is enabled, Fish
+  records commands that may expand on submission in its native history. They can be recalled through
+  deep history integration. The hook checks definitions at each new prompt and recognizes Fish's
+  standard abbreviation-expanding bindings.
+
   Mouse drag uses normal terminal selection, including command text. Copy and right-click copy the
   selected terminal text. Paste, middle-click primary selection paste, and right-click paste apply
   through term41 while inline editing is active. Path completion understands single- and

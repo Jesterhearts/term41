@@ -19,6 +19,7 @@ pub(crate) struct ShellEditing {
     confirmed: Option<commands41::CommandEditor>,
     paste: Option<InputDelivery>,
     submission: Option<PendingSubmission>,
+    fish_abbreviation_handoff: bool,
 }
 
 struct PendingSubmission {
@@ -44,7 +45,10 @@ pub(super) fn submit_shell_input(
     if !write_shell_edit(&mut target.writer, &target.shell_editing, b"\r") {
         return false;
     }
-    target.shell_editing.submission = if !command.starts_with(char::is_whitespace)
+    // Fish can expand an abbreviation during Enter itself. Its native history
+    // records the expanded command, while the editor only knows the draft.
+    target.shell_editing.submission = if !terminal.fish_abbreviation_may_match(&command)
+        && !command.starts_with(char::is_whitespace)
         && !command.is_empty()
         && terminal.shell_prompt_history_file() != Some(&ShellHistoryFile::Disabled)
     {
@@ -156,7 +160,10 @@ fn prepare_shell_input(
 ) {
     match shell_input_adoption(terminal, editing) {
         ShellInputAdoption::Keep => {}
-        ShellInputAdoption::Suspend => editing.suspended = true,
+        ShellInputAdoption::Suspend => {
+            editing.suspended = true;
+            editing.fish_abbreviation_handoff = false;
+        }
         ShellInputAdoption::Clear => {
             if editing.sent.take().is_some() {
                 editor.clear();
@@ -167,6 +174,7 @@ fn prepare_shell_input(
             editor.clear();
             editing.prompt = Some(prompt);
             editing.suspended = false;
+            editing.fish_abbreviation_handoff = false;
             editing.sent = Some((String::new(), 0));
             editing.paste = None;
             editing.confirmed = Some(editor.clone());
@@ -263,6 +271,7 @@ pub(super) fn suspend_shell_editing_at(
 ) {
     target.shell_editing.suspended = true;
     target.shell_editing.prompt = prompt;
+    target.shell_editing.fish_abbreviation_handoff = false;
 }
 
 pub(super) fn interrupt_shell_editor_at(
@@ -338,6 +347,8 @@ pub(super) fn write_shell_handoff<T>(
     invalidate_shell_submission(&mut target.shell_editing, &terminal);
     target.shell_editing.suspended = true;
     target.shell_editing.prompt = terminal.shell_prompt_id();
+    // Later Escape keys belong to Fish once it has handled another native edit.
+    target.shell_editing.fish_abbreviation_handoff = false;
     Ok(result)
 }
 
@@ -414,7 +425,7 @@ pub(crate) fn sync_shell_input(
         .map(|(edit, cursor)| (edit, 0..0, cursor))
     };
     match edit {
-        Ok((edit, suffix, cursor_after_edit)) => {
+        Ok((mut edit, suffix, cursor_after_edit)) => {
             let mut terminal = target.terminal.lock();
             if terminal.shell_prompt_id() != target.shell_editing.prompt
                 || terminal.modes.bracketed_paste != bracketed_paste
@@ -424,6 +435,15 @@ pub(crate) fn sync_shell_input(
                 drop(terminal);
                 restore_shell_editor(target);
                 return Err("The shell input state changed before the edit could be sent");
+            }
+            // A separator can expose a token in the new prefix or in the
+            // existing suffix before the remaining characters are inserted.
+            let fish_handoff = edit.inserts_fish_abbreviation_separator()
+                && (terminal.fish_abbreviation_may_match(text)
+                    || terminal.fish_abbreviation_may_match(&view.text));
+            if fish_handoff {
+                // Cursor motions after expansion would use stale offsets.
+                edit.stop_after_insertion();
             }
             let has_bytes = !edit.bytes.is_empty();
             let tracked_newline = matches!(insertion_mode, InsertionMode::BracketedNewline)
@@ -460,6 +480,11 @@ pub(crate) fn sync_shell_input(
             if has_bytes {
                 crate::reset_viewport_and_invalidate(&mut terminal);
                 crate::unpark_thread_if_started(&target.terminal_thread);
+            }
+            if fish_handoff {
+                target.shell_editing.suspended = true;
+                target.shell_editing.fish_abbreviation_handoff = true;
+                return Ok(true);
             }
             if cursor_after_edit != view.cursor {
                 keep_shell_cursor(&mut target.command_editor, view, cursor_after_edit);
@@ -543,6 +568,17 @@ fn handoff_shell_cancel(target: &mut InputEndpoint) -> Result<bool, &'static str
     crate::unpark_thread_if_started(&target.terminal_thread);
     interrupt_shell_editor_at(target, prompt);
     Ok(false)
+}
+
+pub(in crate::window_host) fn cancel_fish_abbreviation_handoff(
+    target: &mut InputEndpoint
+) -> Result<bool, &'static str> {
+    if !target.shell_editing.fish_abbreviation_handoff
+        || target.terminal.lock().shell_prompt_id() != target.shell_editing.prompt
+    {
+        return Ok(false);
+    }
+    handoff_shell_cancel(target).map(|_| true)
 }
 
 pub(crate) fn restore_shell_editor(target: &mut InputEndpoint) {
@@ -815,6 +851,210 @@ pub(super) mod tests {
             read_pty_until(&mut reader, b"\r", timeout),
             b"echo 'hello' 'world'\r"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fish_escape_cancels_the_live_draft_without_replaying_backspaces() {
+        use std::time::Duration;
+
+        use super::super::TabId;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
+
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(
+            b"\x1b]133;A;term41=test-token;fish=1;abbreviations=1\x07$ \x1b]133;B;term41=test-token\x07",
+        );
+        let (mut endpoint, _pty, mut reader) = ready_echo_pty(TabId(1), term.inner);
+        endpoint.hooked_shell = Some(hooks41::Shell::Fish);
+        adopt_shell_input(&mut endpoint);
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut endpoint.command_editor,
+            EditorInput::Insert("ll".into()),
+            &settings,
+        );
+        let mut view = endpoint.command_editor.view(&settings);
+        assert_eq!(
+            sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Local),
+            Ok(true)
+        );
+        assert!(shell_editing_active(&endpoint));
+        apply_input(
+            &mut endpoint.command_editor,
+            EditorInput::Insert(" ".into()),
+            &settings,
+        );
+        let mut view = endpoint.command_editor.view(&settings);
+        assert_eq!(
+            sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Local),
+            Ok(true)
+        );
+        assert!(!shell_editing_active(&endpoint));
+        let timeout = Duration::from_secs(5);
+        assert_eq!(read_pty_until(&mut reader, b"ll ", timeout), b"ll ");
+        terminal41::TerminalProcessor::new()
+            .process_bytes(&mut endpoint.terminal.lock(), b"ls -l ");
+
+        assert_eq!(cancel_fish_abbreviation_handoff(&mut endpoint), Ok(true));
+        assert_eq!(read_pty_until(&mut reader, b"\x03", timeout), b"\x03");
+        assert!(endpoint.command_editor.is_empty());
+        assert!(!shell_editing_active(&endpoint));
+
+        terminal41::TerminalProcessor::new().process_bytes(
+            &mut endpoint.terminal.lock(),
+            b"\r\x1b[2K\x1b]133;A;term41=test-token;fish=2\x07$ \x1b]133;B;term41=test-token\x07",
+        );
+        adopt_shell_input(&mut endpoint);
+        assert!(shell_editing_active(&endpoint));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fish_abbreviation_boundary_hands_following_keys_to_the_shell() {
+        use std::time::Duration;
+
+        use winit::keyboard::Key;
+        use winit::keyboard::KeyCode;
+        use winit::keyboard::KeyLocation;
+        use winit::keyboard::NamedKey;
+        use winit::keyboard::PhysicalKey;
+
+        use super::super::TabId;
+        use super::super::input::handle_key_press;
+        use super::super::keyboard::handle_key_release;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
+
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(
+            b"\x1b]133;A;term41=test-token;fish=1;abbreviations=list:ll\x07$ \x1b]133;B;term41=test-token\x07",
+        );
+        let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        endpoint.hooked_shell = Some(hooks41::Shell::Fish);
+        let (mut host, _) = headless_host();
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.render.input_state.lock().command_editor_config.enabled = true;
+        let press = |host: &mut super::super::WindowHost, key: Key, code, text| {
+            let physical = PhysicalKey::Code(code);
+            handle_key_press(
+                host,
+                key.clone(),
+                KeyLocation::Standard,
+                physical,
+                false,
+                key,
+                text,
+            );
+            handle_key_release(host, physical);
+        };
+        for (text, code) in [
+            ("l", KeyCode::KeyL),
+            ("l", KeyCode::KeyL),
+            (" ", KeyCode::Space),
+        ] {
+            press(
+                &mut host,
+                Key::Character(text.into()),
+                code,
+                Some(text.into()),
+            );
+        }
+        assert!(!shell_editing_active(&host.input.endpoints[&tab]));
+        assert!(
+            !host
+                .render
+                .input_state
+                .lock()
+                .command_editor_views
+                .contains_key(&tab)
+        );
+
+        press(
+            &mut host,
+            Key::Character("c".into()),
+            KeyCode::KeyC,
+            Some("c".into()),
+        );
+        for (key, code) in [
+            (NamedKey::Tab, KeyCode::Tab),
+            (NamedKey::ArrowLeft, KeyCode::ArrowLeft),
+            (NamedKey::Backspace, KeyCode::Backspace),
+            (NamedKey::Enter, KeyCode::Enter),
+        ] {
+            press(&mut host, Key::Named(key), code, None);
+        }
+        assert_eq!(
+            read_pty_until(&mut reader, b"\r", Duration::from_secs(5)),
+            b"ll c\t\x1b[D\x7f\r"
+        );
+        let editing = &host.input.endpoints[&tab].shell_editing;
+        assert!(!editing.fish_abbreviation_handoff);
+        assert!(editing.submission.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unrelated_fish_draft_keeps_local_editing_and_history() {
+        use std::time::Duration;
+
+        use super::super::TabId;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
+
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;P;term41=test-token;file://localhost/\x07");
+        term.process(
+            b"\x1b]133;A;term41=test-token;fish=1;abbreviations=list:ll\x07$ \x1b]133;B;term41=test-token\x07",
+        );
+        let prompt = term.shell_prompt_id();
+        let (mut endpoint, _pty, mut reader) = ready_echo_pty(TabId(1), term.inner);
+        endpoint.hooked_shell = Some(hooks41::Shell::Fish);
+        adopt_shell_input(&mut endpoint);
+        let settings = EditorSettings::default();
+        for text in ["echo", " ", "hi"] {
+            apply_input(
+                &mut endpoint.command_editor,
+                EditorInput::Insert(text.into()),
+                &settings,
+            );
+            let mut view = endpoint.command_editor.view(&settings);
+            assert_eq!(
+                sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Local),
+                Ok(true)
+            );
+            assert!(shell_editing_active(&endpoint));
+        }
+        let command = endpoint.command_editor.take_submission();
+        assert_eq!(command, "echo hi");
+        assert!(submit_shell_input(
+            &mut endpoint,
+            prompt,
+            command,
+            &config41::CommandEditorConfig::default(),
+        ));
+        assert_eq!(
+            read_pty_until(&mut reader, b"\r", Duration::from_secs(5)),
+            b"echo hi\r"
+        );
+        terminal41::TerminalProcessor::new().process_bytes(
+            &mut endpoint.terminal.lock(),
+            b"\x1b]133;C;term41=test-token;fish-history-pending\x07\x1b]133;D;0;term41=test-token;fish-history\x07",
+        );
+        assert!(confirm_shell_submission(&mut endpoint).is_some());
+        apply_input(
+            &mut endpoint.command_editor,
+            EditorInput::HistoryPrevious,
+            &settings,
+        );
+        assert_eq!(endpoint.command_editor.view(&settings).text, "echo hi");
     }
 
     #[cfg(unix)]

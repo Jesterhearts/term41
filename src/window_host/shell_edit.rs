@@ -18,6 +18,21 @@ pub(super) struct ShellEdit {
 }
 
 impl ShellEdit {
+    pub(super) fn inserts_fish_abbreviation_separator(&self) -> bool {
+        // Fish's standard insertion bindings run expand-abbr after these
+        // characters.
+        !self.bracketed_insertion
+            && self.bytes[self.insertion.clone()]
+                .iter()
+                .any(|byte| matches!(byte, b' ' | b';' | b'|' | b'&' | b'<' | b'>' | b')'))
+    }
+
+    pub(super) fn stop_after_insertion(&mut self) {
+        self.bytes.truncate(self.insertion.end);
+        self.key_runs
+            .retain(|run| run.range.end <= self.insertion.end);
+    }
+
     fn repeat_key(
         &mut self,
         key: &[u8],
@@ -283,6 +298,24 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn fish_handoff_preserves_prefix_keys_but_lets_fish_position_its_cursor() {
+        let mut edit = shell_edit_bytes("llXYZ", 2, "ll ;", 3, Plain, false).unwrap();
+        assert!(edit.inserts_fish_abbreviation_separator());
+        edit.stop_after_insertion();
+        assert_eq!(edit.bytes, b"\x1b[C\x1b[C\x1b[C\x7f\x7f\x7f ;");
+        assert_eq!(
+            edit.key_runs,
+            [EditKeyRun {
+                range: 0..9,
+                key_len: 3,
+            }]
+        );
+        let edit = shell_edit_bytes("ll", 2, "ll ", 3, Bracketed, false).unwrap();
+        assert!(!edit.inserts_fish_abbreviation_separator());
+        assert_eq!(edit.bytes, b"\x1b[200~ \x1b[201~");
     }
 
     #[test]

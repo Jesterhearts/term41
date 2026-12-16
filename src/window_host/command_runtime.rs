@@ -159,9 +159,14 @@ pub(crate) fn set_command_editor_view(
         Ok(false)
     };
     match sync_result {
-        Ok(false) => view = None,
+        Ok(true)
+            if host
+                .input
+                .endpoints
+                .get(&tab_id)
+                .is_some_and(super::shell_editing_active) => {}
+        Ok(_) => view = None,
         Err(_) => view = command_editor_view_for_tab(host, tab_id),
-        Ok(true) => {}
     }
     if host.input.active_tab == Some(tab_id) {
         let request = view

@@ -57,6 +57,35 @@ pub(crate) enum PromptShell {
     PowerShell,
 }
 
+enum FishAbbreviations {
+    Any,
+    LiteralNames(Box<str>),
+}
+
+fn parse_fish_abbreviations(capabilities: &[u8]) -> Option<FishAbbreviations> {
+    let value = capabilities.strip_prefix(b"abbreviations=")?;
+    let Some(names) = value.strip_prefix(b"list:") else {
+        return Some(FishAbbreviations::Any);
+    };
+    if names.len() > 512 {
+        return Some(FishAbbreviations::Any);
+    }
+    let Ok(names) = std::str::from_utf8(names) else {
+        return Some(FishAbbreviations::Any);
+    };
+    let valid = names.split(',').all(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'+'))
+    });
+    Some(if valid {
+        FishAbbreviations::LiteralNames(names.into())
+    } else {
+        FishAbbreviations::Any
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct ShellPromptTrust {
     pub(crate) token: Option<String>,
@@ -69,6 +98,7 @@ pub(crate) struct ShellPromptTrust {
     drawing_hooked_prompt: bool,
     prompt_serial: Option<(PromptShell, u64)>,
     pub(crate) bash_multiline_replay: bool,
+    fish_abbreviations: Option<FishAbbreviations>,
     redrawing_prompt: bool,
     pending_directory: Option<(PathBuf, PathBuf)>,
     pub(crate) directory: Option<(PathBuf, PathBuf)>,
@@ -90,6 +120,29 @@ impl std::fmt::Debug for ShellPromptTrust {
 }
 
 impl ShellPromptTrust {
+    pub(crate) fn fish_abbreviation_may_match(
+        &self,
+        draft: &str,
+    ) -> bool {
+        match &self.fish_abbreviations {
+            Some(FishAbbreviations::Any) => true,
+            Some(FishAbbreviations::LiteralNames(names)) => {
+                // Fish matches the raw token. Contiguous ASCII word characters
+                // cannot straddle a token boundary; treat punctuation as a
+                // possible boundary without duplicating Fish's tokenizer.
+                let is_word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+                names.split(',').any(|name| {
+                    if name.chars().all(is_word) {
+                        draft.split(|ch| !is_word(ch)).any(|part| part == name)
+                    } else {
+                        draft.contains(name)
+                    }
+                })
+            }
+            None => false,
+        }
+    }
+
     pub(crate) fn reset_prompt(&mut self) {
         *self = Self {
             token: self.token.take(),
@@ -210,6 +263,9 @@ impl ShellPromptTrust {
                 self.prompt_serial = serial;
                 self.bash_multiline_replay = matches!(serial, Some((PromptShell::Bash, _)))
                     && capabilities == b"multiline-replay=1";
+                self.fish_abbreviations = matches!(serial, Some((PromptShell::Fish, _)))
+                    .then(|| parse_fish_abbreviations(capabilities))
+                    .flatten();
                 self.authenticated = false;
                 if !self.redrawing_prompt {
                     self.execution_prompt = None;
@@ -364,6 +420,50 @@ fn multiline_replay_requires_an_authenticated_bash_prompt() {
         assert_eq!(term.bash_multiline_replay(), available, "{start}");
         term.process(b"\x1b]133;C;term41=local;bash-history\x07");
         assert!(!term.bash_multiline_replay());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn fish_abbreviation_capability_belongs_to_the_authenticated_prompt() {
+    let mut term = crate::test_support::TestTerm::new_80x24();
+    term.set_shell_prompt_token(Some("local"));
+    for (start, matching, unrelated) in [
+        (
+            "133;A;term41=wrong;fish=1;abbreviations=list:ll",
+            false,
+            false,
+        ),
+        (
+            "133;A;term41=local;bash=1;abbreviations=list:ll",
+            false,
+            false,
+        ),
+        (
+            "133;A;term41=local;fish=2;abbreviations=list:ll,g,go+",
+            true,
+            false,
+        ),
+        (
+            "133;A;term41=local;fish=3;abbreviations=list:ll,",
+            true,
+            true,
+        ),
+        ("133;A;term41=local;fish=4;abbreviations=1", true, true),
+        ("133;A;term41=local;fish=5", false, false),
+    ] {
+        term.process(format!("\x1b]{start}\x07").as_bytes());
+        assert!(!term.fish_abbreviation_may_match("ll"));
+        term.process(b"$ \x1b]133;B;term41=local\x07");
+        assert_eq!(term.fish_abbreviation_may_match("ll"), matching, "{start}");
+        assert_eq!(
+            term.fish_abbreviation_may_match("echo hi"),
+            unrelated,
+            "{start}"
+        );
+        assert_eq!(term.fish_abbreviation_may_match("hello git"), unrelated);
+        term.process(b"\x1b]133;C;term41=local;fish-history-pending\x07");
+        assert!(!term.fish_abbreviation_may_match("ll"));
     }
 }
 
