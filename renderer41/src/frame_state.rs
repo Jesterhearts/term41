@@ -170,6 +170,18 @@ pub fn initial_synchronized_snapshot(incoming: &TermSnapshot) -> TermSnapshot {
     snap
 }
 
+/// A pinned prompt may cover row zero only if it leaves the live input row
+/// and visible search results exposed.
+pub fn sticky_prompt_can_cover_top_row(snap: &TermSnapshot) -> bool {
+    !snap.on_alt_screen
+        && snap.viewport_rows > 1
+        && snap.input_caret.is_none_or(|(row, _)| row != 0)
+        && !snap
+            .rows
+            .iter()
+            .any(|row| row.screen_row == 0 && row.matched.iter().any(|matched| *matched))
+}
+
 /// Apply the pinned prompt after deciding whether to reuse the terminal area.
 pub fn apply_sticky_prompt(
     snap: &mut TermSnapshot,
@@ -178,15 +190,7 @@ pub fn apply_sticky_prompt(
     let Some(mut row) = row else {
         return;
     };
-    if snap.on_alt_screen || snap.viewport_rows <= 1 {
-        return;
-    }
-    // The pinned prompt must not cover visible search results.
-    if snap
-        .rows
-        .iter()
-        .any(|row| row.screen_row == 0 && row.matched.iter().any(|matched| *matched))
-    {
+    if !sticky_prompt_can_cover_top_row(snap) {
         return;
     }
 
@@ -255,6 +259,30 @@ mod tests {
         snap.cursor_style.blink = false;
         assert_eq!(terminal_cursor(&snap, None, true), visible);
         assert!(!terminal_cursor_blinks(&snap));
+    }
+
+    #[test]
+    fn sticky_prompt_preserves_the_live_row_when_a_command_homes_the_cursor() {
+        let mut term = TestTerm::new(8, 3, 100, 16, 8);
+        term.process(
+            b"\x1b]133;A\x07$ long\x1b]133;B\x07\r\n\x1b]133;C\x07out1\r\nout2\r\nout3\r\nout4\x1b[H",
+        );
+        for cursor in [Some((0, 0)), None] {
+            if cursor.is_none() {
+                term.process(b"\x1b[?25l");
+            }
+            let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+            let mut snap = output.read().as_ref().clone();
+            assert_eq!(snap.cursor, cursor);
+            assert_eq!(snap.input_caret, Some((0, 0)));
+            let sticky = terminal41::sticky_prompt_for_snapshot(&term.inner, &snap)
+                .expect("active prompt above output");
+            assert_eq!(snap.rows[0].cells.concat().trim_end(), "out2");
+
+            apply_sticky_prompt(&mut snap, Some(sticky));
+            assert!(!snap.rows[0].sticky_prompt);
+            assert_eq!(snap.rows[0].cells.concat().trim_end(), "out2");
+        }
     }
 
     #[test]

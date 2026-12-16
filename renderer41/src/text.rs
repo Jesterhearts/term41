@@ -10,7 +10,6 @@ use terminal41::TextSize;
 use unicode_segmentation::UnicodeSegmentation;
 use utils41::lerp_u8;
 
-use crate::PreeditState;
 use crate::paint::blink_animation_enabled;
 use crate::paint::bold_glyph_enabled;
 use crate::paint::resolve_painted_cell;
@@ -407,7 +406,7 @@ pub fn collect_row_glyphs(
         .map(|col| {
             let color =
                 resolve_painted_cell(snap, snap_row, row, col as u32, block_cursor, false).fg;
-            u32::from_be_bytes([0, color.red, color.green, color.blue])
+            u32::from_be_bytes([color.alpha, color.red, color.green, color.blue])
         })
         .collect::<Vec<_>>();
     let bold_enabled = bold_glyph_enabled(snap);
@@ -531,20 +530,22 @@ pub fn drcs_geometry_class(snap: &TermSnapshot) -> Option<font41::DrcsGeometryCl
         (81.., 37..) => Some(font41::DrcsGeometryClass::Col132Line48),
     }
 }
+
+/// Return the visible preedit cells and their starting byte offset in `text`.
+/// Give the selected byte range priority over surrounding text.
 pub(crate) fn preedit_window(
-    state: &PreeditState,
+    text: &str,
+    (start, end): (usize, usize),
     cols: usize,
     fonts: &mut FontSystem,
 ) -> (usize, Vec<SmolStr>) {
     let mut measure = |g: &str| label_columns(fonts, CellAttrs::empty(), g);
-    let text = state.text.as_str();
     let prefix = measured_cells(text, cols, &mut measure);
     let prefix_end: usize = prefix.iter().map(|cell| cell.len()).sum();
     if prefix_end == text.len() || cols == 0 {
         return (0, prefix);
     }
 
-    let (start, end) = state.cursor.unwrap_or((0, 0));
     if !prefix.is_empty() && start.max(end) <= prefix_end {
         return (0, prefix);
     }
@@ -794,6 +795,45 @@ mod tests {
         .unwrap();
         assert!(draw.start >= 0.0 && draw.end <= width);
         assert!(samples.start <= ink_left + 0.001 && samples.end >= ink_right - 0.001);
+    }
+
+    #[test]
+    fn a_ligature_cannot_span_different_foreground_opacities() {
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        // The embedded Fairfax HD face has a ligature for U+E026 followed by
+        // U+E041.
+        term.process(
+            "\x1b]21;1=red@0.5;2=red\x07\x1b[31m\u{e026}\u{e041}\r\n\u{e026}\x1b[32m\u{e041}"
+                .as_bytes(),
+        );
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        let collect = |fonts: &mut FontSystem, row| {
+            collect_row_glyphs(
+                fonts,
+                snap,
+                &snap.rows[row as usize],
+                row,
+                2,
+                None,
+                false,
+                false,
+            )
+        };
+        let joined = collect(&mut fonts, 0);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].cells_wide, 2);
+
+        let split = collect(&mut fonts, 1);
+        let styles: Vec<_> = split.iter().map(|glyph| (glyph.col, glyph.fg)).collect();
+        assert_eq!(
+            styles,
+            [
+                (0, palette::Srgba::new(255, 0, 0, 128)),
+                (1, palette::Srgba::new(255, 0, 0, 255)),
+            ]
+        );
     }
 
     #[test]
