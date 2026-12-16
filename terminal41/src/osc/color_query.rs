@@ -286,7 +286,10 @@ fn parse_high_bits_hex_component(component: &str) -> Option<u8> {
 }
 
 fn parse_hex_component(component: &str) -> Option<u16> {
-    if component.is_empty() || component.len() > 4 {
+    if component.is_empty()
+        || component.len() > 4
+        || !component.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
         return None;
     }
     u16::from_str_radix(component, 16).ok()
@@ -411,6 +414,22 @@ mod tests {
     #[test]
     fn osc_4_requires_ascii_hex() {
         assert!(parse_palette("0;#１２３".as_bytes()).is_none());
+    }
+
+    #[test]
+    fn osc_11_rejects_signed_hex_without_changing_the_background() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]11;rgb:12/34/56\x07");
+        for invalid in [b"\x1b]11;rgb:+f/00/00\x07", b"\x1b]11;rgb:-f/00/00\x07"] {
+            term.process(invalid);
+            term.process(b"\x1b]11;?\x07");
+            assert_eq!(
+                term.take_pending_output(),
+                b"\x1b]11;rgb:1212/3434/5656\x07"
+            );
+        }
     }
 
     #[test]

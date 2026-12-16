@@ -26,6 +26,7 @@ use crate::osc::handle_osc;
 use crate::parser::ParsedCsiAction;
 use crate::parser::ParsedEscAction;
 use crate::parser::csi_parse;
+use crate::parser::current_row_display_cols;
 use crate::parser::esc_parse;
 use crate::parser::execute_status;
 use crate::parser::execute_with_scrollback_policy;
@@ -307,8 +308,16 @@ pub(super) fn apply_vt52_action(
     else {
         return;
     };
-    active.cursor.row = row.min(viewport.rows.saturating_sub(1));
-    active.cursor.col = col.min(viewport.cols.saturating_sub(1));
+    if screen::status_line_selected(active) {
+        let status = active.status_line.as_mut().expect("selected status line");
+        status.cursor.row = 0;
+        status.cursor.col = col.min(status.row.len().saturating_sub(1));
+        status.last_char = None;
+    } else {
+        active.cursor.row = row.min(viewport.rows.saturating_sub(1));
+        let cols = current_row_display_cols(active, viewport);
+        active.cursor.col = col.min(cols.saturating_sub(1));
+    }
     if trailing_ascii.is_empty() {
         return;
     }
@@ -873,7 +882,7 @@ mod tests {
     fn vt52_cursor_address_routes_trailing_text_to_the_selected_display() {
         use crate::test_support::TestTerm;
 
-        let input = b"\x1b[2$~\x1b[1$}\x1b[?2l\x1bY  X";
+        let input = b"\x1b[3;6H\x1b[2$~\x1b[1$}ABC\x1b[?2l\x1bY  X";
         for grapheme_mode in [false, true] {
             for split in [input.len(), input.len() - 1, input.len() - 2] {
                 let mut term = TestTerm::new_80x24();
@@ -890,8 +899,30 @@ mod tests {
                 };
                 let status = term.active.status_line.as_ref().unwrap();
                 assert_eq!(status.row.cells[0].as_str(), expected);
+                assert_eq!(status.row.cells[1].as_str(), "B");
+                assert_eq!(term.cursor(), (2, 5));
                 assert_eq!(term.cell_char(0, 0), ' ');
             }
+        }
+    }
+
+    #[test]
+    fn vt52_cursor_address_clamps_to_the_destination_row_width() {
+        use crate::test_support::TestTerm;
+
+        for grapheme_mode in [false, true] {
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1b[2;1H\x1b#6\x1b[H");
+            if grapheme_mode {
+                term.process(b"\x1b[?2027h");
+            }
+            // Address row 2, column 60 with VT52's zero-based, space-offset
+            // bytes.
+            term.process(b"\x1b[?2l\x1bY![");
+            assert_eq!(term.cursor(), (1, 39));
+            term.process(b"X");
+            assert_eq!(term.cell_char(1, 39), 'X');
+            assert_eq!(term.cell_char(2, 0), ' ');
         }
     }
 

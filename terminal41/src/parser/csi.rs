@@ -112,6 +112,10 @@ fn nth_group_param(
         .unwrap_or(default)
 }
 
+fn is_device_attributes_request(params: &BorrowedParams<'_>) -> bool {
+    params.len() <= 1 && matches!(params.get(0), None | Some([0]))
+}
+
 fn parse_status_line_plain_csi<'a>(
     params: BorrowedParams<'a>,
     action: char,
@@ -157,7 +161,9 @@ fn parse_main_plain_csi<'a>(
                 requested_tests: groups.flat_map(|g| g.iter().copied()).collect(),
             }
         }
-        'c' => ParsedCsiAction::Main(MainCsiAction::ReportPrimaryDeviceAttrs),
+        'c' if is_device_attributes_request(&params) => {
+            ParsedCsiAction::Main(MainCsiAction::ReportPrimaryDeviceAttrs)
+        }
         'n' => ParsedCsiAction::Main(MainCsiAction::DeviceStatusReport {
             selector: first_group_param(&params, 0),
         }),
@@ -410,10 +416,12 @@ pub(crate) fn csi_parse<'a>(
                 params,
             },
             (b'>', 'q') => ParsedCsiAction::ReportXtVersion,
-            (b'>', 'c') if params.len() <= 1 && matches!(params.get(0), None | Some([0])) => {
+            (b'>', 'c') if is_device_attributes_request(&params) => {
                 ParsedCsiAction::ReportSecondaryDeviceAttrs
             }
-            (b'=', 'c') => ParsedCsiAction::ReportTertiaryDeviceAttrs,
+            (b'=', 'c') if is_device_attributes_request(&params) => {
+                ParsedCsiAction::ReportTertiaryDeviceAttrs
+            }
             _ => ParsedCsiAction::Unsupported,
         },
         b"" if screen::status_line_selected(screen) => parse_status_line_plain_csi(params, action),
@@ -1333,7 +1341,9 @@ pub(crate) fn csi_apply(
             screen.last_char = None;
             screen.tab_stops = screen::init_tab_stops(viewport.cols);
             screen.origin_mode = false;
+            // DECAUPSS assigns the same set to both screens.
             screen.upss = charset::UserPreferredSupplementalSet::DecSupplemental;
+            stash.upss = screen.upss;
             screen.autowrap = true;
             screen.app_cursor_keys = false;
             screen.attr_change_extent = grid::AttrChangeExtent::Stream;
@@ -1404,6 +1414,35 @@ pub(crate) fn csi_apply(
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn da1_and_da3_require_an_omitted_or_zero_parameter() {
+    use crate::test_support::TestTerm;
+
+    let mut term = TestTerm::new_80x24();
+    for (request, reply) in [
+        (b"\x1b[c".as_slice(), b"\x1b[?63;4;7;21;22;28c".as_slice()),
+        (b"\x1b[0c", b"\x1b[?63;4;7;21;22;28c"),
+        (b"\x1b[=c", b"\x1bP!|00000000\x1b\\"),
+        (b"\x1b[=0c", b"\x1bP!|00000000\x1b\\"),
+    ] {
+        term.process(request);
+        assert_eq!(term.take_pending_output(), reply, "{request:?}");
+    }
+
+    for non_request in [
+        b"\x1b[1c".as_slice(),
+        b"\x1b[0;0c",
+        b"\x1b[0:0c",
+        b"\x1b[=1c",
+        b"\x1b[=0;0c",
+        b"\x1b[=0:0c",
+    ] {
+        term.process(non_request);
+        assert!(term.take_pending_output().is_empty(), "{non_request:?}");
+    }
+}
 
 #[cfg(test)]
 #[test]

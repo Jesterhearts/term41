@@ -342,6 +342,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preferred_supplemental_set_assignment_and_soft_reset_apply_to_both_screens() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?47h\x1bP1!uA\x1b\\\x1b[&u\x1b[?47l\x1b[&u");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1bP1!uA\x1b\\\x1bP1!uA\x1b\\"
+        );
+
+        term.process(b"\x1b[?47h\x1b[!p\x1b[&u\x1b[?47l\x1b[&u");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1bP0!u%5\x1b\\\x1bP0!u%5\x1b\\"
+        );
+    }
+
+    #[test]
     fn accumulator_returns_non_dcs_actions_to_caller() {
         let mut accumulator = HookAccumulator::default();
         let mut parser = vtepp::Parser::new();
