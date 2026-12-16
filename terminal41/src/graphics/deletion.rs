@@ -36,10 +36,7 @@ pub(super) fn handle_kitty_delete(
     if !kitty_delete_selector_supported(cmd.delete) {
         return;
     }
-    let CellDimensions {
-        width: cell_width,
-        height: cell_height,
-    } = cell_size;
+    let cell_height = cell_size.height;
     let uppercase = cmd.delete.is_ascii_uppercase();
     let selector = cmd.delete.to_ascii_lowercase();
     let mut affected = HashSet::new();
@@ -107,8 +104,8 @@ pub(super) fn handle_kitty_delete(
                 &virtual_anchors,
                 rendered_base,
                 |img, (row, col)| {
-                    placement_intersects_row(img, row, cursor_row, cell_height)
-                        && placement_intersects_col(img, col, &columns, cell_width)
+                    placement_intersects_row(img, row, cursor_row, cell_size)
+                        && placement_intersects_col(img, col, &columns, cell_size)
                 },
             );
         }
@@ -125,8 +122,8 @@ pub(super) fn handle_kitty_delete(
                 rendered_base,
                 |img, (row, col)| {
                     (cmd.delete.eq_ignore_ascii_case(&b'p') || img.z_index == cmd.z_index)
-                        && placement_intersects_row(img, row, target_row, cell_height)
-                        && placement_intersects_col(img, col, &columns, cell_width)
+                        && placement_intersects_row(img, row, target_row, cell_size)
+                        && placement_intersects_col(img, col, &columns, cell_size)
                 },
             );
         }
@@ -151,7 +148,7 @@ pub(super) fn handle_kitty_delete(
                 store,
                 &virtual_anchors,
                 rendered_base,
-                |img, (_, col)| placement_intersects_col(img, col, &columns, cell_width),
+                |img, (_, col)| placement_intersects_col(img, col, &columns, cell_size),
             );
         }
         b'y' => {
@@ -163,7 +160,7 @@ pub(super) fn handle_kitty_delete(
                 store,
                 &virtual_anchors,
                 rendered_base,
-                |img, (row, _)| placement_intersects_row(img, row, target_row, cell_height),
+                |img, (row, _)| placement_intersects_row(img, row, target_row, cell_size),
             );
         }
         b'z' => {
@@ -307,13 +304,19 @@ fn placement_intersects_row(
     img: &PlacedImage,
     anchor_row: i64,
     row: usize,
-    cell_height: u32,
+    cell_size: CellDimensions,
 ) -> bool {
-    let top = i128::from(anchor_row) * i128::from(cell_height) + i128::from(img.cell_y_offset);
-    let bottom = top + i128::from(img.display_height);
-    let cell_top = row as i128 * i128::from(cell_height);
-    let cell_bottom = cell_top + i128::from(cell_height);
-    top < cell_bottom && bottom > cell_top
+    let (top, height) = img
+        .kitty_rect(cell_size.width, cell_size.height as f32)
+        .map_or(
+            (img.cell_y_offset as f32, img.display_height as f32),
+            |(_, y, _, height)| (y, height),
+        );
+    // A trimmed image can extend above its anchor, where it is cropped.
+    let cell_top = ((row as i128 - i128::from(anchor_row)) * i128::from(cell_size.height)) as f64;
+    let cell_bottom = cell_top + f64::from(cell_size.height);
+    let bottom = f64::from(top + height);
+    f64::from(top.max(0.0)).max(cell_top) < bottom.min(cell_bottom)
 }
 
 fn cell_screen_columns(
@@ -331,13 +334,19 @@ fn placement_intersects_col(
     img: &PlacedImage,
     anchor_col: i64,
     columns: &Range<i64>,
-    cell_width: u32,
+    cell_size: CellDimensions,
 ) -> bool {
-    let left = i128::from(anchor_col) * i128::from(cell_width) + i128::from(img.cell_x_offset);
-    let right = left + i128::from(img.display_width);
-    let cell_left = i128::from(columns.start) * i128::from(cell_width);
-    let cell_right = i128::from(columns.end) * i128::from(cell_width);
-    left < cell_right && right > cell_left
+    let (left, width) = img
+        .kitty_rect(cell_size.width, cell_size.height as f32)
+        .map_or(
+            (img.cell_x_offset as f32, img.display_width as f32),
+            |(x, _, width, _)| (x, width),
+        );
+    let cell_edge = |col: i64| {
+        ((i128::from(col) - i128::from(anchor_col)) * i128::from(cell_size.width)) as f64
+    };
+    let right = f64::from(left + width);
+    f64::from(left).max(cell_edge(columns.start)) < right.min(cell_edge(columns.end))
 }
 
 #[cfg(test)]
@@ -369,6 +378,29 @@ mod tests {
             (cursor_after_image, visible_images(&term).len()),
             ((2, 1), 0)
         );
+    }
+
+    #[test]
+    fn kitty_delete_hits_fractional_edges_of_centered_images() {
+        for (width, height, cols, rows, miss, hit) in [
+            (8, 17, 1, 3, "d=y,y=4", "d=y,y=3"),
+            (8, 16, 1, 3, "d=y,y=3", "d=y,y=2"),
+            (9, 32, 3, 2, "d=x,x=4", "d=x,x=3"),
+            (8, 32, 3, 2, "d=x,x=3", "d=x,x=2"),
+        ] {
+            let mut term = TestTerm::new(5, 5, 50, 16, 8);
+            let pixels = BASE64.encode([255, 0, 0, 255].repeat(width * height));
+            term.process(
+                format!(
+                    "\x1b_Ga=T,f=32,s={width},v={height},i=7,c={cols},r={rows},C=1;{pixels}\x1b\\"
+                )
+                .as_bytes(),
+            );
+            term.process(format!("\x1b_Ga=d,{miss}\x1b\\").as_bytes());
+            assert_eq!(visible_images(&term).len(), 1);
+            term.process(format!("\x1b_Ga=d,{hit}\x1b\\").as_bytes());
+            assert!(visible_images(&term).is_empty(), "{hit}");
+        }
     }
 
     #[test]

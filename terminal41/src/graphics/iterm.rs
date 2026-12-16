@@ -123,7 +123,7 @@ fn place_iterm_image(
             placement_charge: None,
             kitty_geometry: None,
             sixel_geometry: None,
-            iterm_geometry: geometry.uses_cell_units().then_some(geometry),
+            iterm_geometry: geometry.uses_relative_dimensions().then_some(geometry),
             name: cmd
                 .name
                 .as_deref()
@@ -339,6 +339,34 @@ mod tests {
             assert_eq!(old.screen_col, new.screen_col);
         }
         assert_eq!(term.cursor(), cursor);
+    }
+
+    #[test]
+    fn iterm_percent_dimensions_refit_on_cell_metric_changes() {
+        const PNG: &str = concat!(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+            "iZk9HQAAAABJRU5ErkJggg==",
+        );
+        for (width, height, initial, resized) in [
+            ("50%", "auto", (40, 40), (30, 30)),
+            ("50%", "3", (40, 40), (30, 30)),
+            ("auto", "25%", (32, 32), (48, 48)),
+        ] {
+            let mut term = TestTerm::new(10, 8, 0, 16, 8);
+            term.process(
+                format!(
+                    "\x1b]1337;File=inline=1;doNotMoveCursor=1;width={width};height={height}:\
+                     {PNG}\x07"
+                )
+                .as_bytes(),
+            );
+            let original = visible_images(&term).pop().unwrap();
+            assert_eq!((original.display_width, original.display_height), initial);
+            term.set_cell_dimensions(6, 24);
+            let image = visible_images(&term).pop().unwrap();
+            assert_eq!((image.display_width, image.display_height), resized);
+            assert_eq!(image.id, original.id);
+        }
     }
 
     #[test]

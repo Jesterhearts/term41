@@ -190,6 +190,21 @@ fn loading_playback_only_schedules_redraws_for_timed_frames() {
 }
 
 #[test]
+fn deleting_a_gapless_loading_tail_does_not_restart_the_previous_gap() {
+    let now = Instant::now();
+    let mut store = store();
+    append(&mut store, [255, 255, 255, 255], "z=-1", now);
+    control(&mut store, "r=1,z=20,s=2", now);
+    let deletion = now + Duration::from_millis(30);
+    assert_eq!(pixels(&store, deletion), [255, 0, 0, 255]);
+    store.delete_frame(7, 2, false, deletion).unwrap();
+
+    let appended = deletion + Duration::from_millis(5);
+    append(&mut store, [0, 255, 0, 255], "z=20", appended);
+    assert_eq!(pixels(&store, appended), [0, 255, 0, 255]);
+}
+
+#[test]
 fn root_gap_and_stop_resume_use_one_shared_clock() {
     let now = Instant::now();
     let mut store = store();

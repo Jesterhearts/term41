@@ -222,14 +222,9 @@ pub(crate) fn handle_kitty_graphics(
         ),
         b'p' => handle_kitty_place(
             &cmd,
-            store,
-            &mut terminal.active,
-            &terminal.viewport,
-            &mut terminal.images.next_image_id,
-            cell_size,
+            KittyTransmissionState::borrow(terminal),
             c1_mode,
             pending_output,
-            limits.inline_graphics_decoded_bytes,
         ),
         b'd' => {
             file::invalidate_deleted_roots(terminal, &cmd);
@@ -351,7 +346,7 @@ fn kitty_decode_limit(
 
 fn store_kitty_virtual_placement(
     store: &mut image41::kitty::KittyImageStore,
-    screen: &mut Screen,
+    screens: [&mut Screen; 2],
     cmd: &image41::kitty::KittyCommand,
     kitty_image_id: u32,
     cell_size: CellDimensions,
@@ -362,8 +357,10 @@ fn store_kitty_virtual_placement(
         .store_virtual_placement(kitty_image_id, cmd)
         .map_err(|_| "ENOSPC")?;
     if cmd.placement_id != 0 {
-        remove_kitty_physical_placement(screen, kitty_image_id, cmd.placement_id);
-        remove_detached_screen_placements(screen, store);
+        for screen in screens {
+            remove_kitty_physical_placement(screen, kitty_image_id, cmd.placement_id);
+            remove_detached_screen_placements(screen, store);
+        }
     }
     Ok(())
 }
@@ -717,15 +714,19 @@ fn finish_kitty_transmission(
 
 fn handle_kitty_place(
     cmd: &image41::kitty::KittyCommand,
-    store: &mut image41::kitty::KittyImageStore,
-    screen: &mut Screen,
-    viewport: &Viewport,
-    next_image_id: &mut u64,
-    cell_size: CellDimensions,
+    state: KittyTransmissionState<'_>,
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
-    inline_limit: usize,
 ) {
+    let KittyTransmissionState {
+        store,
+        screen,
+        stash,
+        viewport,
+        next_image_id,
+        cell_size,
+        limits,
+    } = state;
     let Some(id) = store.resolve_existing_id(cmd) else {
         send_kitty_response(
             cmd,
@@ -738,7 +739,7 @@ fn handle_kitty_place(
         return;
     };
     let result = if cmd.virtual_placement {
-        store_kitty_virtual_placement(store, screen, cmd, id, cell_size)
+        store_kitty_virtual_placement(store, [screen, stash], cmd, id, cell_size)
     } else if let Some(image) = store.get(id) {
         let prepared = placement_anchor(cmd, screen, viewport, store).and_then(|anchor| {
             prepare_kitty_placement(
@@ -749,7 +750,7 @@ fn handle_kitty_place(
                 screen,
                 cell_size,
                 anchor,
-                inline_limit,
+                limits.inline_graphics_decoded_bytes,
                 None,
             )
         });
@@ -1764,6 +1765,28 @@ mod tests {
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].clip_cell, None);
         assert_eq!((images[0].screen_row, images[0].screen_col), (2, 2));
+    }
+
+    #[test]
+    fn kitty_virtual_placement_replaces_physical_placements_on_both_screens() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,p=9,C=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=8,P=42,Q=9,H=2,q=2;AP8A/w==\x1b\\");
+        term.process(b"\x1b[2;1H\x1b_Ga=p,i=42,p=10,C=1,q=2\x1b\\");
+        assert_eq!(visible_images(&term).len(), 3);
+        term.process(b"\x1b[?1049h\x1b_Ga=p,i=42,p=9,C=1,q=2\x1b\\");
+        assert_eq!(visible_images(&term).len(), 1);
+        term.process(b"\x1b_Ga=p,i=42,p=9,U=1,c=1,r=1,q=2\x1b\\");
+        assert!(visible_images(&term).is_empty());
+
+        term.process(b"\x1b[?1049l\x1b[1;1H");
+        term.process("\x1b[38;5;42;58;5;9m\u{10EEEE}\u{0305}\u{0305}".as_bytes());
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 2);
+        assert!(images.iter().any(|image| image.clip_cell == Some((0, 0))));
+        assert!(images.iter().any(|image| {
+            image.screen_row == 1 && image.kitty_image_id == Some(42) && image.clip_cell.is_none()
+        }));
     }
 
     #[test]

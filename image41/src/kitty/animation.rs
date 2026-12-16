@@ -630,7 +630,16 @@ impl KittyImageStore {
             image.current -= 1;
         } else if index == image.current {
             image.current = index.min(image.frames.len() - 1);
-            image.started_at = now;
+            image.started_at = if image.mode == PlaybackMode::Loading
+                && index == image.frames.len()
+                && removed.gap.is_zero()
+            {
+                // Playback was already waiting for a new frame. The preceding
+                // frame's gap has expired even if it is now the last frame.
+                now - image.frames[image.current].gap
+            } else {
+                now
+            };
         }
         self.mark_image_updated(id);
         Ok(())

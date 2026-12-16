@@ -288,10 +288,12 @@ pub(crate) struct ItermPlacementGeometry {
 }
 
 impl ItermPlacementGeometry {
-    pub(crate) fn uses_cell_units(self) -> bool {
+    pub(crate) fn uses_relative_dimensions(self) -> bool {
         use image41::iterm::Dimension;
 
-        matches!(self.width, Dimension::Cells(_)) || matches!(self.height, Dimension::Cells(_))
+        [self.width, self.height]
+            .into_iter()
+            .any(|dimension| matches!(dimension, Dimension::Cells(_) | Dimension::Percent(_)))
     }
 
     pub(crate) fn layout(
@@ -343,7 +345,8 @@ impl ItermPlacementGeometry {
         let rows = match self.height {
             Dimension::Cells(rows) => Some(rows),
             Dimension::Auto
-                if self.preserve_aspect && matches!(self.width, Dimension::Cells(_)) =>
+                if self.preserve_aspect
+                    && matches!(self.width, Dimension::Cells(_) | Dimension::Percent(_)) =>
             {
                 None
             }
