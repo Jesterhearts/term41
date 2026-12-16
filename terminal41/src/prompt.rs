@@ -131,6 +131,8 @@ struct TextRange {
 }
 
 /// Prompt marker resolved from the rendered command-block stream.
+///
+/// Row coordinates can change or be reused when the terminal updates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PromptRef {
     /// Row in the rendered command-block document.
@@ -493,6 +495,20 @@ fn prompt_ref_for_active_abs(
     })
 }
 
+fn rendered_row_matches_prompt(
+    screen: &Screen,
+    prompt: PromptRef,
+) -> bool {
+    match prompt.active_abs_row {
+        Some(abs) => prompt_ref_for_active_abs(screen, abs) == Some(prompt),
+        None => {
+            prompt.rendered_row < screen::active_block_document_base(screen)
+                && rendered_row_info(screen, prompt.rendered_row)
+                    .is_some_and(|info| info.row.prompt_start)
+        }
+    }
+}
+
 fn rendered_output_start_point(
     prompt: PromptRef,
     screen: &Screen,
@@ -537,14 +553,6 @@ fn valid_command_start_col(row: &crate::Row) -> Option<u32> {
         return None;
     }
     Some(col)
-}
-
-fn rendered_block_end_point(
-    prompt: PromptRef,
-    screen: &Screen,
-) -> Option<TextPoint> {
-    let info = rendered_row_info(screen, prompt.rendered_row)?;
-    Some(rendered_block_text_end(prompt, info))
 }
 
 fn rendered_block_text_end(
@@ -609,6 +617,7 @@ fn trim_padding_before_finish(
 
 fn rendered_command_text_range(
     prompt: PromptRef,
+    command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<TextRange> {
     let start = rendered_command_start_point(prompt, screen)?;
@@ -620,7 +629,7 @@ fn rendered_command_text_range(
                 output
             }
         })
-        .or_else(|| rendered_block_end_point(prompt, screen))?;
+        .or_else(|| rendered_output_end_point(prompt, command_metas, screen))?;
     text_range(start, end)
 }
 
@@ -737,7 +746,10 @@ pub fn command_text_for_prompt(
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<String> {
-    if let Some(text) = rendered_command_text(prompt, screen) {
+    if !rendered_row_matches_prompt(screen, prompt) {
+        return None;
+    }
+    if let Some(text) = rendered_command_text(prompt, command_metas, screen) {
         return Some(text);
     }
     if let Some(prompt_abs) = prompt.active_abs_row
@@ -760,9 +772,13 @@ pub fn command_text_for_prompt(
 
 fn rendered_command_text(
     prompt: PromptRef,
+    command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<String> {
-    let text = extract_rendered_range_text(screen, rendered_command_text_range(prompt, screen)?);
+    let text = extract_rendered_range_text(
+        screen,
+        rendered_command_text_range(prompt, command_metas, screen)?,
+    );
     if text.is_empty() { None } else { Some(text) }
 }
 
@@ -795,6 +811,9 @@ pub fn output_text_for_prompt(
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<String> {
+    if !rendered_row_matches_prompt(screen, prompt) {
+        return None;
+    }
     if let Some(text) = rendered_output_text(prompt, command_metas, screen) {
         return Some(text);
     }
@@ -838,6 +857,9 @@ pub fn command_and_output_text_for_prompt(
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<String> {
+    if !rendered_row_matches_prompt(screen, prompt) {
+        return None;
+    }
     if let Some(text) = rendered_command_and_output_text(prompt, command_metas, screen) {
         return Some(text);
     }
@@ -922,12 +944,7 @@ pub fn command_block_command_for_prompt(
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> Option<CommandBlockCommand> {
-    let info = rendered_row_info(screen, prompt.rendered_row)?;
-    if !info.row.prompt_start
-        || prompt
-            .active_abs_row
-            .is_some_and(|abs| prompt_ref_for_active_abs(screen, abs) != Some(prompt))
-    {
+    if !rendered_row_matches_prompt(screen, prompt) {
         return None;
     }
     if let Some(text) = command_text_for_prompt(prompt, command_metas, screen) {
@@ -1132,7 +1149,10 @@ pub fn select_command_for_prompt(
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) {
-    if select_rendered_command_for_prompt(selection, prompt, screen) {
+    if !rendered_row_matches_prompt(screen, prompt) {
+        return;
+    }
+    if select_rendered_command_for_prompt(selection, prompt, command_metas, screen) {
         return;
     }
     if let Some(prompt_abs) = prompt.active_abs_row {
@@ -1143,9 +1163,10 @@ pub fn select_command_for_prompt(
 fn select_rendered_command_for_prompt(
     selection: &mut Option<Selection>,
     prompt: PromptRef,
+    command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> bool {
-    let Some(range) = rendered_command_text_range(prompt, screen) else {
+    let Some(range) = rendered_command_text_range(prompt, command_metas, screen) else {
         return false;
     };
     let text = extract_rendered_range_text(screen, range);
@@ -1381,6 +1402,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn command_text_and_selection_stop_at_finish_without_output_marker() {
+        let mut term = TestTerm::new(20, 6, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07abcdef\x1b]133;D;0\x07after");
+
+        for archived in [false, true] {
+            if archived {
+                term.process(b"\r\n\x1b]133;A\x07$ next");
+            }
+            for cols in [20, 6] {
+                term.resize(cols, 6);
+                let document = command_block_document(&term.active, &term.metadata.command_metas);
+                let block = &document.blocks[0];
+                assert_eq!(block.prompt.active_abs_row.is_none(), archived);
+                assert_eq!(block.command.as_ref().unwrap().text, "abcdef");
+                assert_eq!(block.output, None);
+
+                let mut selected = None;
+                select_command_for_prompt(
+                    &mut selected,
+                    block.prompt,
+                    &term.metadata.command_metas,
+                    &term.active,
+                );
+                assert_eq!(
+                    selection::selection_text(selected.as_ref(), &term.active).as_deref(),
+                    Some("abcdef")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stale_active_prompt_does_not_copy_from_reused_absolute_row() {
+        let mut term = TestTerm::new(20, 6, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;C\x07\x1b]133;D;0\x07");
+        let old =
+            command_block_document(&term.active, &term.metadata.command_metas).blocks[0].prompt;
+
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07new\x1b]133;C\x07output");
+        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        let new = &document.blocks[1];
+        assert_eq!(old.active_abs_row, new.prompt.active_abs_row);
+        assert_ne!(old.rendered_row, new.prompt.rendered_row);
+        assert_eq!(new.output.as_deref(), Some("output"));
+
+        let metas = &term.metadata.command_metas;
+        assert_eq!(output_text_for_prompt(old, metas, &term.active), None);
+        assert_eq!(
+            command_and_output_text_for_prompt(old, metas, &term.active),
+            None
+        );
     }
 
     #[test]

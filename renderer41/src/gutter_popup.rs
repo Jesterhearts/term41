@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use palette::Srgb;
+use terminal41::prompt::CommandBlockCommand;
 
 use crate::card::CardStyle;
 use crate::text::char_prefix;
@@ -42,12 +45,19 @@ pub const GUTTER_MENU_ITEMS: &[GutterMenuItem] = &[
 
 pub const POPUP_WIDTH_CELLS: f32 = 20.0;
 
+/// Text captured from the clicked block before its document rows can move.
+#[derive(Clone, Default)]
+pub struct GutterPopupText {
+    pub command: Option<CommandBlockCommand>,
+    pub command_and_output: Option<String>,
+    pub output: Option<String>,
+}
+
 /// State of the gutter popup while it is open.
 #[derive(Clone)]
 pub struct GutterPopup {
     pub tab_id: crate::TabId,
-    /// Prompt whose marker was clicked.
-    pub prompt: terminal41::prompt::PromptRef,
+    pub text: Arc<GutterPopupText>,
     /// Mouse X position where the popup was opened, in window pixels.
     pub anchor_x: f32,
     /// Mouse Y position where the popup was opened, in window pixels.
@@ -181,10 +191,7 @@ mod tests {
         for duration in [None, Some("\u{e9}".repeat(20))] {
             let popup = GutterPopup {
                 tab_id: crate::TabId(1),
-                prompt: terminal41::prompt::PromptRef {
-                    rendered_row: 0,
-                    active_abs_row: Some(0),
-                },
+                text: Default::default(),
                 anchor_x: 3.0,
                 anchor_y: 51.75,
                 duration_text: duration,

@@ -240,7 +240,6 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry() {
     use renderer41::GUTTER_MENU_ITEMS;
     use renderer41::POPUP_WIDTH_CELLS;
     use renderer41::TabInfo;
-    use terminal41::prompt::PromptRef;
     use terminal41::test_support::TestTerm;
 
     let event_loop = wayland_event_loop();
@@ -271,10 +270,7 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry() {
     };
     let gutter = GutterPopup {
         tab_id: TabId(1),
-        prompt: PromptRef {
-            rendered_row: 0,
-            active_abs_row: Some(0),
-        },
+        text: Default::default(),
         anchor_x: 0.0,
         anchor_y: layout.tab_bar_h,
         duration_text: None,

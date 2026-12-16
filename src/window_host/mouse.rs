@@ -9,6 +9,7 @@ use config41::keybindings::Action;
 use renderer41::GutterCopyAction;
 use renderer41::GutterMenuAction;
 use renderer41::GutterPopupLayout;
+use renderer41::GutterPopupText;
 use renderer41::TabMenuAction;
 use renderer41::TabMenuLayout;
 use renderer41::build_tab_bar_layout;
@@ -19,12 +20,7 @@ use terminal41::MouseEventKind;
 use terminal41::MouseModifiers;
 use terminal41::apply_host_input;
 use terminal41::host;
-use terminal41::prompt::CommandBlockCommand;
-use terminal41::prompt::PromptRef;
-use terminal41::prompt::command_and_output_text_for_prompt;
-use terminal41::prompt::command_block_command_for_prompt;
 use terminal41::prompt::command_block_view_for_screen_row;
-use terminal41::prompt::output_text_for_prompt;
 use terminal41::selection::SelectionMode;
 use terminal41::selection::extend_document_selection;
 use terminal41::selection::extend_rendered_selection;
@@ -1375,7 +1371,11 @@ fn open_gutter_popup(
         &host.render,
         Some(renderer::GutterPopup {
             tab_id,
-            prompt: block.prompt,
+            text: Arc::new(GutterPopupText {
+                command: block.command,
+                command_and_output: block.command_and_output,
+                output: block.output,
+            }),
             anchor_x: host.mouse.pos.0.max(0.0) as f32,
             anchor_y: host.mouse.pos.1.max(0.0) as f32,
             duration_text,
@@ -1385,22 +1385,16 @@ fn open_gutter_popup(
     true
 }
 
-fn popup_rerun_command_for_tab(
+fn prepare_popup_rerun(
     host: &mut WindowHost,
     tab_id: TabId,
-    prompt: PromptRef,
-) -> Option<(CommandBlockCommand, bool)> {
+) -> Option<bool> {
     let target = host.input.endpoints.get_mut(&tab_id)?;
     let mut terminal = target.terminal.lock();
-    let command = command_block_command_for_prompt(
-        prompt,
-        &terminal.metadata.command_metas,
-        terminal.active(),
-    )?;
     let bracketed_paste_enabled = terminal.modes.bracketed_paste;
     terminal.clear_selection();
     target.route.captured_selection.lock().take();
-    Some((command, bracketed_paste_enabled))
+    Some(bracketed_paste_enabled)
 }
 
 fn execute_popup_action(
@@ -1415,11 +1409,14 @@ fn execute_popup_action(
     if host.input.active_tab != Some(tab_id) {
         return;
     }
+    let text = &popup.text;
     match action {
         GutterMenuAction::Rerun => {
-            let Some((cmd, bracketed_paste_enabled)) =
-                popup_rerun_command_for_tab(host, tab_id, popup.prompt)
-            else {
+            let Some(bracketed_paste_enabled) = prepare_popup_rerun(host, tab_id) else {
+                return;
+            };
+            let Some(cmd) = text.command.clone() else {
+                host.notify_interaction_changed();
                 return;
             };
             let config = command_editor_config(&host.render);
@@ -1466,17 +1463,11 @@ fn execute_popup_action(
             };
             let accepted = {
                 let mut terminal = target.terminal.lock();
-                let metas = &terminal.metadata.command_metas;
                 let screen = terminal.active();
                 let text = match copy {
-                    GutterCopyAction::Command => {
-                        command_block_command_for_prompt(popup.prompt, metas, screen)
-                            .map(popup_rerun_command_text)
-                    }
-                    GutterCopyAction::CommandAndOutput => {
-                        command_and_output_text_for_prompt(popup.prompt, metas, screen)
-                    }
-                    GutterCopyAction::Output => output_text_for_prompt(popup.prompt, metas, screen),
+                    GutterCopyAction::Command => text.command.clone().map(popup_rerun_command_text),
+                    GutterCopyAction::CommandAndOutput => text.command_and_output.clone(),
+                    GutterCopyAction::Output => text.output.clone(),
                 };
                 let clear = terminal.selection().cloned().and_then(|selection| {
                     let text = terminal41::selection::selection_text(Some(&selection), screen)?;
@@ -2318,6 +2309,57 @@ mod tests {
             rx.try_recv(),
             Ok(RenderEvent::Action(Action::CloseWindow))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gutter_copy_uses_clicked_command_after_archive_reflow() {
+        use terminal41::prompt::command_block_document;
+
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::test_pty;
+
+        for (action, expected) in [
+            (GutterCopyAction::Command, "b"),
+            (GutterCopyAction::CommandAndOutput, "bok"),
+            (GutterCopyAction::Output, "ok"),
+        ] {
+            let (mut host, _) = headless_host();
+            let tab = TabId(1);
+            let mut term = TestTerm::new(6, 8, 100, 16, 8);
+            term.clipboard = clip41::Clipboard::in_memory();
+            term.process(
+                b"\x1b]133;A\x07$ \x1b]133;B\x07a\x1b]133;C\x070123456789abcd\x1b]133;D;0\x07",
+            );
+            term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07b\x1b]133;C\x07ok\x1b]133;D;0\x07");
+            term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07c\x1b]133;C\x07no\x1b]133;D;0\x07");
+            term.process(b"\x1b]133;A\x07$ next");
+            term.set_viewport_offset(u32::MAX);
+            let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+            let terminal = endpoint.terminal.clone();
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+
+            assert!(open_gutter_popup(&mut host, 4));
+            {
+                let mut terminal = terminal.lock();
+                terminal.resize(20, 8);
+                let document =
+                    command_block_document(terminal.active(), &terminal.metadata.command_metas);
+                assert_eq!(document.blocks[2].prompt.rendered_row, 4);
+                assert_eq!(document.blocks[2].output.as_deref(), Some("no"));
+            }
+
+            execute_popup_action(&mut host, GutterMenuAction::Copy(action));
+            assert_eq!(
+                terminal
+                    .lock()
+                    .clipboard
+                    .get(ClipboardKind::Clipboard)
+                    .as_deref(),
+                Some(expected),
+            );
+        }
     }
 
     #[cfg(unix)]

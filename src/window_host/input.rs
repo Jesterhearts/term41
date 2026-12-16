@@ -3169,10 +3169,7 @@ mod tests {
 
         host.render.input_state.lock().gutter_popup = Some(crate::renderer::GutterPopup {
             tab_id: id,
-            prompt: terminal41::prompt::PromptRef {
-                rendered_row: 0,
-                active_abs_row: Some(0),
-            },
+            text: Default::default(),
             anchor_x: 0.0,
             anchor_y: 0.0,
             duration_text: None,

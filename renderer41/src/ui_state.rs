@@ -392,10 +392,7 @@ mod tests {
         };
         let gutter = GutterPopup {
             tab_id: crate::TabId(1),
-            prompt: terminal41::prompt::PromptRef {
-                rendered_row: 0,
-                active_abs_row: Some(0),
-            },
+            text: Default::default(),
             anchor_x: 0.0,
             anchor_y: 24.0,
             duration_text: None,
