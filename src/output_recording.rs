@@ -421,12 +421,22 @@ impl RecorderControl {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_capturing(&self) -> bool {
         self.state
             .lock()
             .active
             .as_ref()
             .is_some_and(|active| active.sender.is_some())
+    }
+
+    /// A drain still accepts buffered output, but cannot be canceled.
+    pub(crate) fn can_keep_recording(&self) -> bool {
+        self.state
+            .lock()
+            .active
+            .as_ref()
+            .is_some_and(|active| active.sender.is_some() && !active.draining)
     }
 
     pub(crate) fn begin_finish(&self) -> Option<ClosingRecording> {

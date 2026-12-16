@@ -318,6 +318,8 @@ pub(super) fn is_paste_submit_key(
 // Bound how long later terminal writes can wait for the clipboard.
 const LOCAL_PASTE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_RAW_PASTE_REVIEW_BYTES: usize = 16 * 1024;
+// The Find matcher builds a prefix table for the entire query on each edit.
+const MAX_FIND_PASTE_QUERY_BYTES: usize = 16 * 1024;
 const RAW_PASTE_REVIEW_IDLE: Duration = Duration::from_secs(60);
 const RAW_PASTE_REVIEW_LIFETIME: Duration = Duration::from_secs(5 * 60);
 
@@ -454,7 +456,7 @@ fn cancel_pending_paste(
         }
         PendingPasteInput::Editor(actions) => !actions.is_empty(),
         PendingPasteInput::Search(keys) => {
-            apply_search_paste(endpoint, None, keys);
+            replay_search_keys(&mut endpoint.terminal.lock(), keys);
             false
         }
     }
@@ -534,8 +536,7 @@ pub(crate) fn finish_local_paste(
     } else if let Some(text) = text.filter(|text| !text.is_empty()) {
         match (target, &mut pending.input) {
             (LocalPasteTarget::Search, PendingPasteInput::Search(keys)) => {
-                apply_search_paste(endpoint, Some(&text), keys);
-                Ok(())
+                apply_search_paste(endpoint, &text, keys)
             }
             (LocalPasteTarget::Editor(target), PendingPasteInput::Editor(actions)) => {
                 if PasteTerminalState::capture(&endpoint.terminal.lock()) != target {
@@ -728,7 +729,7 @@ pub(super) fn queue_search_key_during_paste(
     }
     let keys = std::mem::take(keys);
     endpoint.pending_local_paste = None;
-    apply_search_paste(endpoint, None, &keys);
+    replay_search_keys(&mut endpoint.terminal.lock(), &keys);
     false
 }
 
@@ -740,18 +741,31 @@ pub(super) fn discard_search_paste(endpoint: &mut InputEndpoint) {
 
 fn apply_search_paste(
     endpoint: &InputEndpoint,
-    text: Option<&str>,
+    text: &str,
+    keys: &[(Key, ModifiersState)],
+) -> Result<(), &'static str> {
+    let mut terminal = endpoint.terminal.lock();
+    if !search_active(&terminal.search) {
+        return Ok(());
+    }
+    let remaining = MAX_FIND_PASTE_QUERY_BYTES.saturating_sub(terminal.search.query.len());
+    if text.len() > remaining {
+        return Err("Clipboard text would make the Find query too long");
+    }
+    terminal.update_search(SearchAction::Append(text));
+    replay_search_keys(&mut terminal, keys);
+    Ok(())
+}
+
+fn replay_search_keys(
+    terminal: &mut Terminal,
     keys: &[(Key, ModifiersState)],
 ) {
-    let mut terminal = endpoint.terminal.lock();
     if !search_active(&terminal.search) {
         return;
     }
-    if let Some(text) = text {
-        terminal.update_search(SearchAction::Append(text));
-    }
     for (key, modifiers) in keys {
-        handle_search_key(&mut terminal, key, *modifiers);
+        handle_search_key(terminal, key, *modifiers);
     }
 }
 
@@ -992,7 +1006,7 @@ mod tests {
                     KeyCode::Enter,
                     false,
                 );
-                dispatch_raw_paste_reply(&mut host, &replies, timeout);
+                dispatch_local_paste_reply(&mut host, &replies, timeout);
                 handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
                 let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
                 assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
@@ -1031,7 +1045,7 @@ mod tests {
         // prompt.
         host.input.endpoints.get_mut(&tab).unwrap().foreground = other.foreground;
         let timeout = Duration::from_secs(5);
-        dispatch_raw_paste_reply(&mut host, &replies, timeout);
+        dispatch_local_paste_reply(&mut host, &replies, timeout);
         assert!(host.modals.permission_modal.is_none());
         assert_eq!(
             host.render.input_state.lock().toast.as_ref().unwrap().text,
@@ -1071,7 +1085,7 @@ mod tests {
             let start = begin_raw_paste_test(&mut host, tab, text);
             press_test_key(&mut host, Key::Character("x".into()), KeyCode::KeyX, false);
             handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyX));
-            dispatch_raw_paste_reply(&mut host, &replies, timeout);
+            dispatch_local_paste_reply(&mut host, &replies, timeout);
             assert!(raw_paste_pending(&host.input, tab, start));
             let modal = host
                 .render
@@ -1126,7 +1140,7 @@ mod tests {
             b"\x1b[?2004h",
         );
         begin_raw_paste_test(&mut host, tab, "one\ntwo");
-        dispatch_raw_paste_reply(&mut host, &replies, timeout);
+        dispatch_local_paste_reply(&mut host, &replies, timeout);
         assert!(host.modals.permission_modal.is_none());
         let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
         assert_eq!(
@@ -1160,7 +1174,7 @@ mod tests {
         }
         let text = format!("{}end|", "line\n".repeat(55));
         begin_raw_paste_test(&mut host, tab, &text);
-        dispatch_raw_paste_reply(&mut host, &replies, timeout);
+        dispatch_local_paste_reply(&mut host, &replies, timeout);
 
         let now = Instant::now();
         let requested_at = now - RAW_PASTE_REVIEW_IDLE - Duration::from_secs(5);
@@ -1288,7 +1302,7 @@ mod tests {
                 false,
             );
             handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
-            dispatch_raw_paste_reply(&mut host, &replies, timeout);
+            dispatch_local_paste_reply(&mut host, &replies, timeout);
             assert!(raw_paste_pending(&host.input, tab, requested_at));
             match scenario {
                 0 => {
@@ -1357,7 +1371,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn dispatch_raw_paste_reply(
+    fn dispatch_local_paste_reply(
         host: &mut WindowHost,
         replies: &std::sync::mpsc::Receiver<crate::app::AppEvent>,
         timeout: Duration,
@@ -2310,6 +2324,65 @@ mod tests {
         assert_eq!(
             read_pty_until(&mut reader, b"\x1b[201~", timeout),
             b"\x1b[200~ next\x1b[201~"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn find_rejects_paste_that_would_exceed_the_query_limit_and_replays_keys() {
+        let (mut host, replies) = super::super::test_support::headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24().inner;
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.update_search(SearchAction::Open);
+        let (endpoint, _pty, _reader) = super::super::test_support::test_pty(tab, term, "exec cat");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        let request = |host: &mut WindowHost, text| {
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .clipboard
+                .set(ClipboardKind::Clipboard, text);
+            request_local_paste(
+                host,
+                tab,
+                ClipboardKind::Clipboard,
+                LocalPasteDestination::Search,
+            );
+        };
+        let deliver = |host: &mut WindowHost| {
+            dispatch_local_paste_reply(host, &replies, Duration::from_secs(5));
+        };
+        let prefix = "x".repeat(MAX_FIND_PASTE_QUERY_BYTES - "é".len());
+        request(&mut host, &prefix);
+        deliver(&mut host);
+        request(&mut host, "é");
+        deliver(&mut host);
+        assert_eq!(
+            host.input.endpoints[&tab].terminal.lock().search.query,
+            format!("{prefix}é")
+        );
+
+        request(&mut host, "z");
+        assert_eq!(
+            route_local_input(
+                &mut host,
+                &Key::Named(NamedKey::Backspace),
+                InputSource::Keyboard,
+                None,
+            ),
+            None
+        );
+        deliver(&mut host);
+        assert_eq!(
+            host.input.endpoints[&tab].terminal.lock().search.query,
+            prefix
+        );
+        assert_eq!(
+            host.render.input_state.lock().toast.as_ref().unwrap().text,
+            "Clipboard text would make the Find query too long"
         );
     }
 

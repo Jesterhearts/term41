@@ -233,7 +233,7 @@ fn would_stop_recording(
 ) -> bool {
     tabs.iter().any(|id| {
         host.input.endpoints.get(id).is_some_and(|endpoint| {
-            endpoint.recorder.is_capturing()
+            endpoint.recorder.can_keep_recording()
                 || (endpoint.recording_start == RecordingStart::Preparing
                     && !recording_output_has_ended(endpoint))
         })
@@ -524,6 +524,53 @@ fn recording_preparation_is_canceled_or_finalized_when_the_window_closes() {
         }
         assert!(host.modals.recording_popup.is_none());
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn close_waits_for_a_manual_stop_already_draining_output() {
+    use std::time::Duration;
+
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+
+    let (mut host, events) = super::test_support::headless_host();
+    let (send, actions) = std::sync::mpsc::channel();
+    host.render.event_tx = send;
+    let id = TabId(1);
+    let (mut endpoint, _pty, _reader) =
+        super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+    // Leave the worker unstarted so the manual stop remains in its drain phase.
+    let worker = Arc::new(terminal41::TerminalThread::new());
+    endpoint.terminal_worker = Arc::downgrade(&worker);
+    endpoint.recording_start = RecordingStart::Preparing;
+    let recorder = endpoint.recorder.clone();
+    host.input.endpoints.insert(id, endpoint);
+    let dir = tempfile::tempdir().unwrap();
+    let prepared = PreparedRecording::with_test_writer(dir.path().join("session.rec"), Vec::new());
+    finish_recording_start(&mut host, id, prepared);
+    recorder.begin_finish().unwrap().drain(Some(&worker));
+    assert!(recorder.is_capturing());
+
+    finalize_recordings_before_close(&mut host, vec![id]);
+    assert!(matches!(
+        host.modals.recording_popup,
+        Some(RecordingPopupState::FinishingWindow { .. })
+    ));
+    assert!(actions.try_recv().is_err());
+
+    recorder.stop();
+    let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) =
+        events.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected the recording to finish");
+    };
+    assert!(matches!(result.end, RecordingEnd::Complete));
+    settle_close_recording(&mut host, &result);
+    assert!(
+        matches!(actions.try_recv(), Ok(RenderEvent::CloseWindowAfterRecordings(tabs)) if tabs == [id])
+    );
 }
 
 #[cfg(all(test, unix))]
