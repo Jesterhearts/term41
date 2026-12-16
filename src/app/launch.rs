@@ -702,14 +702,19 @@ fn surface_failure(
     }
 }
 
-fn initial_launch_failure(reply: LaunchReply) -> Option<String> {
-    match reply {
-        LaunchReply::Failed(error) => Some(error),
-        LaunchReply::PossiblyStarted(error) => Some(format!(
+fn report_initial_launch_failure(
+    mut diagnostic: impl io::Write,
+    reply: LaunchReply,
+) -> bool {
+    let error = match reply {
+        LaunchReply::Failed(error) => error,
+        LaunchReply::PossiblyStarted(error) => format!(
             "The requested process may have run. Check its effects before retrying: {error}"
-        )),
-        LaunchReply::Opened | LaunchReply::Retry => None,
-    }
+        ),
+        LaunchReply::Opened | LaunchReply::Retry => return false,
+    };
+    let _ = writeln!(diagnostic, "term41: failed to open initial window: {error}");
+    true
 }
 
 fn check_launch_surface(
@@ -1537,17 +1542,7 @@ impl AppHost {
     ) {
         if let Some(requester) = requester {
             self.reply_to_window_request(requester, reply);
-        } else if let Some(error) = initial_launch_failure(reply) {
-            #[cfg(windows)]
-            {
-                use std::io::Write;
-                let _ = writeln!(
-                    io::stderr().lock(),
-                    "term41: failed to open initial window: {error}"
-                );
-            }
-            #[cfg(not(windows))]
-            error!("failed to open initial window: {error}");
+        } else if report_initial_launch_failure(io::stderr(), reply) {
             self.exit_status = ExitCode::FAILURE;
         }
     }
@@ -1830,21 +1825,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn initial_launch_failures_warn_when_a_process_may_have_run() {
-        for cause in [
-            "Timed out during session setup",
-            "software: could not present the first frame",
+    fn initial_launch_failures_write_one_diagnostic_without_tracing() {
+        for (reply, expected) in [
+            (
+                LaunchReply::Failed("Window creation failed".into()),
+                "term41: failed to open initial window: Window creation failed\n",
+            ),
+            (
+                LaunchReply::PossiblyStarted("Timed out during session setup".into()),
+                "term41: failed to open initial window: The requested process may have run. Check \
+                 its effects before retrying: Timed out during session setup\n",
+            ),
         ] {
-            let message = initial_launch_failure(LaunchReply::PossiblyStarted(cause.into()))
-                .expect("initial launch diagnostic");
-            assert!(message.contains(cause));
-            assert!(message.contains("The requested process may have run"));
-            assert!(message.contains("before retrying"));
+            let mut diagnostic = Vec::new();
+            assert!(report_initial_launch_failure(&mut diagnostic, reply));
+            assert_eq!(diagnostic, expected.as_bytes());
         }
-        assert_eq!(
-            initial_launch_failure(LaunchReply::Failed("Window creation failed".into())).as_deref(),
-            Some("Window creation failed"),
-        );
+        for reply in [LaunchReply::Opened, LaunchReply::Retry] {
+            let mut diagnostic = Vec::new();
+            assert!(!report_initial_launch_failure(&mut diagnostic, reply));
+            assert!(diagnostic.is_empty());
+        }
     }
 
     #[test]

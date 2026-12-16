@@ -156,19 +156,33 @@ fn reset_tab_viewport_and_invalidate(
 }
 
 fn format_duration(d: Duration) -> String {
-    let secs = d.as_secs_f64();
-    if secs < 1.0 {
-        format!("{:.0}ms", secs * 1000.0)
-    } else if secs < 60.0 {
-        format!("{secs:.1}s")
-    } else if secs < 3600.0 {
-        let m = (secs / 60.0).floor();
-        let s = secs - m * 60.0;
-        format!("{m:.0}m {s:.0}s")
+    let seconds = d.as_secs();
+    if seconds == 0 {
+        return format!("{:.0}ms", d.as_secs_f64() * 1000.0);
+    }
+    if seconds < 60 {
+        return format!("{:.1}s", d.as_secs_f64());
+    }
+
+    let seconds = seconds + u64::from(seconds < 3600 && d.subsec_millis() >= 500);
+    let minutes = seconds / 60;
+    if minutes < 60 {
+        format!("{minutes}m {}s", seconds % 60)
     } else {
-        let h = (secs / 3600.0).floor();
-        let m = ((secs - h * 3600.0) / 60.0).floor();
-        format!("{h:.0}h {m:.0}m")
+        format!("{}h {}m", minutes / 60, minutes % 60)
+    }
+}
+
+#[test]
+fn duration_rounding_carries_to_the_next_minute_or_hour() {
+    for (millis, expected) in [
+        (119_499, "1m 59s"),
+        (119_600, "2m 0s"),
+        (3_599_499, "59m 59s"),
+        (3_599_500, "1h 0m"),
+        (3_659_999, "1h 0m"),
+    ] {
+        assert_eq!(format_duration(Duration::from_millis(millis)), expected);
     }
 }
 
