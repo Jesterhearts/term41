@@ -489,8 +489,13 @@ fn handle_key_press_with_preedit(
         return;
     };
     if let Some(action) = binding {
-        if repeat && !action.repeats_on_hold() {
-            return;
+        if !action.repeats_on_hold() {
+            // A shortcut press does not give the current field ownership of
+            // its repeats, even if changing modifiers removes the binding.
+            if repeat {
+                return;
+            }
+            host.keyboard.local_keys.remove(&physical);
         }
         if matches!(action, Action::NextTab | Action::PrevTab) {
             host.keyboard
@@ -1229,9 +1234,62 @@ mod tests {
         host.handle_window_event(WindowEvent::Focused(true), false);
         mouse(&mut host, PermissionChoice::Allow, false);
         assert!(host.modals.permission_modal.is_some());
+        mouse(&mut host, PermissionChoice::Allow, true);
+        host.handle_window_event(
+            WindowEvent::CursorLeft {
+                device_id: winit::event::DeviceId::dummy(),
+            },
+            false,
+        );
+        mouse(&mut host, PermissionChoice::Allow, false);
+        assert!(host.modals.permission_modal.is_some());
         release(&mut host, KeyCode::KeyY);
         allow(&mut host, false);
         assert!(host.modals.permission_modal.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeating_copy_after_releasing_shift_does_not_interrupt_the_editor() {
+        use super::super::test_support::capture_pty_input;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let timeout = Duration::from_secs(5);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("copy-test"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=copy-test\x07");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.command_editor_config.enabled = true;
+            state.keybindings = config41::keybindings::Keybindings::defaults();
+        }
+
+        handle_ime_commit(&mut host, "draft");
+        assert_eq!(read_pty_until(&mut reader, b"draft", timeout), b"draft");
+        handle_modifiers_changed(&mut host, ModifiersState::CONTROL | ModifiersState::SHIFT);
+        press_test_key(&mut host, Key::Character("C".into()), KeyCode::KeyC, false);
+        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+        press_test_key(&mut host, Key::Character("c".into()), KeyCode::KeyC, true);
+
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+        assert_eq!(
+            endpoint
+                .command_editor
+                .view(&commands41::EditorSettings::default())
+                .text,
+            "draft"
+        );
+        assert_eq!(
+            capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
+            b"|"
+        );
     }
 
     #[cfg(unix)]

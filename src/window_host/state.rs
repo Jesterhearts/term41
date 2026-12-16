@@ -605,11 +605,15 @@ pub(crate) enum NewTabEvent {
     ImeCommit(String),
     Open(crate::session::SessionLaunch),
     OpenFromActiveTab,
+    OpenFromShortcut,
 }
 
 impl NewTabEvent {
     pub(crate) fn opens_tab(&self) -> bool {
-        matches!(self, Self::Open(_) | Self::OpenFromActiveTab)
+        matches!(
+            self,
+            Self::Open(_) | Self::OpenFromActiveTab | Self::OpenFromShortcut
+        )
     }
 }
 

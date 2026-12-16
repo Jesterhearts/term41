@@ -653,6 +653,11 @@ impl WindowHost {
                 NewTabEvent::ImeCommit(_) => {}
                 NewTabEvent::Open(launch) => queue_input_tab(self, launch),
                 NewTabEvent::OpenFromActiveTab => open_input_tab(self),
+                NewTabEvent::OpenFromShortcut => {
+                    if super::input_overlay(self).is_none() {
+                        open_or_queue_input_tab(self, NewTabEvent::OpenFromShortcut);
+                    }
+                }
             }
         }
         self.keyboard.modifiers = modifiers;
@@ -939,7 +944,7 @@ impl WindowHost {
         {
             let modifiers = self.keyboard.modifiers;
             let event = if super::input::is_new_tab_shortcut(self, key, modifiers) {
-                NewTabEvent::OpenFromActiveTab
+                NewTabEvent::OpenFromShortcut
             } else {
                 let ime_preedit_active = queued_preedit.unwrap_or_else(|| {
                     self.keyboard.ime_preedit_active
@@ -983,8 +988,9 @@ impl WindowHost {
                 sync_window_visibility(self);
                 if !f {
                     super::paste::note_input_after_paste(self);
-                    if let Some(modal) = &mut self.modals.permission_modal {
-                        modal.pressed = None;
+                    self.cancel_overlay_mouse_press();
+                    if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
+                        self.cancel_stale_ime_owner(ImeOwner::Canceled);
                     }
                     if let Some(input) = &mut self.input.new_tab_input {
                         let before = input.events.len();
@@ -994,7 +1000,6 @@ impl WindowHost {
                         }
                     }
                     super::stop_selection_drag(&mut self.mouse);
-                    self.mouse.palette_pressed_row = None;
                     self.mouse.last_motion_position = None;
                     update_hovered_tab_bar_button(&self.render, None);
                     self.render.input_state.lock().image_hover_pointer = None;
@@ -1066,6 +1071,7 @@ impl WindowHost {
 
             WindowEvent::CursorLeft { .. } => {
                 self.mouse.position_known = false;
+                self.cancel_overlay_mouse_press();
                 update_hovered_tab_bar_button(&self.render, None);
                 self.render.input_state.lock().image_hover_pointer = None;
                 self.notify_interaction_changed();
@@ -1097,6 +1103,13 @@ impl WindowHost {
             _ => return,
         };
         send(&mut self.render, ev);
+    }
+
+    fn cancel_overlay_mouse_press(&mut self) {
+        if let Some(modal) = &mut self.modals.permission_modal {
+            modal.pressed = None;
+        }
+        self.mouse.palette_pressed_row = None;
     }
 }
 
@@ -1558,6 +1571,36 @@ mod ime_tests {
     }
 
     #[test]
+    fn focus_loss_cancels_composition_while_a_tab_is_opening() {
+        let (mut host, _) = headless_host();
+        let tab_id = TabId(1);
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab_id, TestTerm::new_80x24().inner);
+
+        host.handle_window_event(WindowEvent::Focused(true), false);
+        open_input_tab(&mut host);
+        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
+        host.handle_window_event(WindowEvent::Focused(false), false);
+        host.handle_message(WindowMessage::OpenInputTab {
+            focus_request: host.input.pending_tab_focus.unwrap(),
+            tab_id,
+            endpoint: Box::new(endpoint),
+            start_terminal: Box::new(|| Ok(())),
+        })
+        .unwrap();
+        host.handle_window_event(WindowEvent::Focused(true), false);
+        host.handle_window_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)), false);
+        host.handle_window_event(WindowEvent::Ime(Ime::Commit("stale".into())), false);
+        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("fresh".into(), None)), false);
+        host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
+
+        let writer = &mut host.input.endpoints.get_mut(&tab_id).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            b"fresh|"
+        );
+    }
+
+    #[test]
     fn selecting_an_existing_tab_cancels_ime_composition_from_a_pending_tab() {
         let (mut host, _) = headless_host();
         let original = TabId(1);
@@ -1581,6 +1624,27 @@ mod ime_tests {
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
         assert_eq!(read_pty_until(&mut reader, b"fresh", timeout), b"fresh");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn a_queued_new_tab_shortcut_does_not_open_a_tab_over_the_palette() {
+    let (mut host, _) = super::headless_host();
+    let (sender, events) = std::sync::mpsc::channel();
+    host.render.event_tx = sender;
+    super::command_runtime::open_command_palette(&mut host);
+
+    host.replay_pending_tab_events(vec![NewTabEvent::OpenFromShortcut], true);
+
+    assert!(host.input.pending_tab_focus.is_none());
+    assert!(events.try_recv().is_err());
+    assert!(host.render.input_state.lock().command_palette.is_some());
+
+    host.replay_pending_tab_events(vec![NewTabEvent::OpenFromActiveTab], true);
+    assert!(matches!(
+        events.try_recv(),
+        Ok(RenderEvent::SpawnNewTab(..))
+    ));
 }
 
 #[cfg(all(test, unix))]
@@ -1725,8 +1789,8 @@ fn a_timed_out_tab_launch_retries_queued_opens_but_not_terminal_input() {
     let RenderEvent::SpawnNewTab(_, stalled) = events.try_recv().unwrap() else {
         panic!("expected the initial launch");
     };
-    open_input_tab(&mut host);
     let input = host.input.new_tab_input.as_mut().unwrap();
+    input.push(NewTabEvent::OpenFromShortcut);
     for _ in 0..128 {
         input.push(NewTabEvent::ImeCommit("do not replay".into()));
     }
@@ -1963,8 +2027,15 @@ fn show_tab_open_error(
 }
 
 pub(crate) fn open_input_tab(host: &mut WindowHost) {
+    open_or_queue_input_tab(host, NewTabEvent::OpenFromActiveTab);
+}
+
+fn open_or_queue_input_tab(
+    host: &mut WindowHost,
+    deferred: NewTabEvent,
+) {
     if let Some(input) = &mut host.input.new_tab_input {
-        input.push(NewTabEvent::OpenFromActiveTab);
+        input.push(deferred);
         return;
     }
     let launch = host

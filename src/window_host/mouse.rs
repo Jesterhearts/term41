@@ -2076,7 +2076,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn palette_click_does_not_accept_a_replacement_at_the_same_row() {
+    fn palette_click_cancels_if_the_row_changes_or_the_cursor_leaves() {
         let (mut host, _) = crate::window_host::test_support::headless_host();
         let tab = TabId(1);
         host.input.active_tab = Some(tab);
@@ -2103,6 +2103,18 @@ mod tests {
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
         assert!(host.render.input_state.lock().command_palette.is_some());
 
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        host.handle_window_event(
+            winit::event::WindowEvent::CursorLeft {
+                device_id: winit::event::DeviceId::dummy(),
+            },
+            false,
+        );
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert!(host.render.input_state.lock().command_palette.is_some());
+
+        let (x, y) = host.mouse.pos;
+        handle_cursor_moved(&mut host, x, y, false);
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
         handle_mouse_input(&mut host, false, MouseButton::Left, false);
         assert!(host.render.input_state.lock().command_palette.is_none());
