@@ -1170,8 +1170,19 @@ fn completion_watch_paths(path: &Path) -> CompletionWatchPaths {
         .into_iter()
         .flatten()
         .collect();
-    let directories =
-        watch_directories(files.iter().chain(&links).filter_map(|path| path.parent())).collect();
+    let parents = files.iter().chain(&links).filter_map(|path| path.parent());
+    #[cfg(target_os = "linux")]
+    let directories = {
+        let mut directories = BTreeSet::new();
+        for dir in existing_watch_parents(parents) {
+            // Inotify watches stay with the old inodes when a higher
+            // directory is renamed. Watch each ancestor for replacements.
+            directories.extend(dir.ancestors().map(Path::to_path_buf));
+        }
+        directories
+    };
+    #[cfg(not(target_os = "linux"))]
+    let directories = watch_directories(parents).collect();
     CompletionWatchPaths {
         target,
         files,
@@ -1181,13 +1192,18 @@ fn completion_watch_paths(path: &Path) -> CompletionWatchPaths {
 }
 
 fn watch_directories<'a>(parents: impl Iterator<Item = &'a Path>) -> impl Iterator<Item = PathBuf> {
+    existing_watch_parents(parents).flat_map(|dir| {
+        let parent = dir.parent().map(Path::to_path_buf);
+        std::iter::once(dir).chain(parent)
+    })
+}
+
+fn existing_watch_parents<'a>(
+    parents: impl Iterator<Item = &'a Path>
+) -> impl Iterator<Item = PathBuf> {
     parents
         .filter_map(|parent| parent.ancestors().find(|dir| dir.is_dir()))
         .filter_map(|dir| dir.canonicalize().ok())
-        .flat_map(|dir| {
-            let parent = dir.parent().map(Path::to_path_buf);
-            std::iter::once(dir).chain(parent)
-        })
 }
 
 impl WatchPaths {
@@ -2338,38 +2354,43 @@ mod tests {
     fn native_watcher_retries_a_renamed_config_while_its_alias_writer_is_open() {
         use std::io::Write as _;
 
-        with_watched_config("renamed-config-alias-writer", |path, current, changes| {
-            std::fs::write(path, "font_size = 31").unwrap();
-            changes.recv_timeout(Duration::from_secs(5)).unwrap();
+        for unlink_alias in [false, true] {
+            with_watched_config("renamed-config-alias-writer", |path, current, changes| {
+                std::fs::write(path, "font_size = 31").unwrap();
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
 
-            let unwatched = path.parent().unwrap().with_file_name("unwatched");
-            std::fs::create_dir(&unwatched).unwrap();
-            let alias = unwatched.join("draft.toml");
-            let mut writer = std::fs::File::create(&alias).unwrap();
-            writeln!(writer, "opacity = 0.7").unwrap();
-            let staging = path.with_file_name("staging.toml");
-            std::fs::hard_link(&alias, &staging).unwrap();
-            std::fs::rename(staging, path).unwrap();
-            assert_eq!(
-                changes.recv_timeout(Duration::from_millis(350)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            );
+                let unwatched = path.parent().unwrap().with_file_name("unwatched");
+                std::fs::create_dir(&unwatched).unwrap();
+                let alias = unwatched.join("draft.toml");
+                let mut writer = std::fs::File::create(&alias).unwrap();
+                writeln!(writer, "opacity = 0.7").unwrap();
+                let staging = path.with_file_name("staging.toml");
+                std::fs::hard_link(&alias, &staging).unwrap();
+                if unlink_alias {
+                    std::fs::remove_file(alias).unwrap();
+                }
+                std::fs::rename(staging, path).unwrap();
+                assert_eq!(
+                    changes.recv_timeout(Duration::from_millis(350)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
 
-            writeln!(writer, "font_size = 25").unwrap();
-            assert_eq!(
-                changes.recv_timeout(Duration::from_millis(350)),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            );
-            assert_eq!(current.lock().as_ref().unwrap().font_size, 31.0);
-            drop(writer);
+                writeln!(writer, "font_size = 25").unwrap();
+                assert_eq!(
+                    changes.recv_timeout(Duration::from_millis(350)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                );
+                assert_eq!(current.lock().as_ref().unwrap().font_size, 31.0);
+                drop(writer);
 
-            changes.recv_timeout(Duration::from_secs(5)).unwrap();
-            let config = current.lock();
-            let config = config.as_ref().unwrap();
-            assert_eq!(config.opacity, 0.7);
-            assert_eq!(config.font_size, 25.0);
-            assert_eq!(config.reload, ConfigReload::Confirmed);
-        });
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
+                let config = current.lock();
+                let config = config.as_ref().unwrap();
+                assert_eq!(config.opacity, 0.7);
+                assert_eq!(config.font_size, 25.0);
+                assert_eq!(config.reload, ConfigReload::Confirmed);
+            });
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -3195,10 +3216,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn follows_catalog_directory_replacement_and_subsequent_saves() {
         with_watched_config("completion-directory", |path, current, changes| {
-            let directory = path.parent().unwrap().with_file_name("external");
-            let staged = directory.with_file_name("replacement");
-            std::fs::create_dir(&directory).unwrap();
-            std::fs::create_dir(&staged).unwrap();
+            let workspace = path.parent().unwrap().with_file_name("external");
+            let project = workspace.join("project");
+            let staged = project.with_file_name("replacement");
+            let directory = project.join("config/catalogs");
+            let staged_directory = staged.join("config/catalogs");
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::create_dir_all(&staged_directory).unwrap();
             let catalog = directory.join("commands.json");
             std::fs::write(&catalog, r#"{"command":"old"}"#).unwrap();
             std::fs::write(
@@ -3211,9 +3235,13 @@ mod tests {
             .unwrap();
             let wait_for = |command| wait_for_catalog_command(current, changes, command);
             wait_for("old");
-            std::fs::write(staged.join("commands.json"), r#"{"command":"replaced"}"#).unwrap();
-            std::fs::rename(&directory, directory.with_file_name("retired")).unwrap();
-            std::fs::rename(&staged, &directory).unwrap();
+            std::fs::write(
+                staged_directory.join("commands.json"),
+                r#"{"command":"replaced"}"#,
+            )
+            .unwrap();
+            std::fs::rename(&project, project.with_file_name("retired")).unwrap();
+            std::fs::rename(&staged, &project).unwrap();
             wait_for("replaced");
             for command in ["first-save", "second-save"] {
                 std::fs::write(&catalog, format!(r#"{{"command":"{command}"}}"#)).unwrap();

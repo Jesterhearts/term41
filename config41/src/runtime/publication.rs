@@ -134,7 +134,9 @@ impl ConfigGeneration {
     ) -> Option<PublicationLoad> {
         match observed {
             Some(observed) if *self == observed => None,
-            Some(observed) if source.matches(self, &observed) => Some(PublicationLoad::Retry),
+            Some(observed) if source.matches(self, &observed) => {
+                Some(PublicationLoad::Retry(source))
+            }
             _ => Some(PublicationLoad::Superseded),
         }
     }
@@ -162,7 +164,7 @@ impl ConfigGeneration {
         source: PublicationSource,
         acquire_lease: impl FnOnce(&std::fs::File) -> std::io::Result<()>,
     ) -> PublicationLoad {
-        let Some(snapshot) = Self::read(path).filter(|snapshot| source.matches(self, snapshot))
+        let Some(snapshot) = Self::read(path).filter(|snapshot| source.can_probe(self, snapshot))
         else {
             return PublicationLoad::Superseded;
         };
@@ -181,9 +183,12 @@ impl ConfigGeneration {
         };
         let file = match crate::open_regular_file(path) {
             Ok(file) => file,
-            Err(source) => {
+            Err(error) => {
+                if !source.matches(self, &snapshot) {
+                    return PublicationLoad::Superseded;
+                }
                 return PublicationLoad::Ready((
-                    Err(read_error(source)),
+                    Err(read_error(error)),
                     if metadata_changed {
                         ReloadStatus::MetadataChanged
                     } else {
@@ -196,6 +201,16 @@ impl ConfigGeneration {
         let busy = lease
             .as_ref()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
+        let source = if busy && matches!(source, PublicationSource::Rename) {
+            // A writer can still hold the published inode after its original
+            // name is gone. Its writes and close may never reach this watch.
+            PublicationSource::RenameByInode
+        } else {
+            source
+        };
+        if !source.matches(self, &snapshot) {
+            return PublicationLoad::Superseded;
+        }
         if let Some(change) = snapshot.changed_while_loading(
             file.metadata()
                 .ok()
@@ -205,7 +220,7 @@ impl ConfigGeneration {
             return change;
         }
         if busy && (!matches!(source, PublicationSource::Create) || *self != snapshot) {
-            return PublicationLoad::Retry;
+            return PublicationLoad::Retry(source);
         }
         if metadata_changed && let Err(error) = &lease {
             let source = std::io::Error::new(
@@ -242,12 +257,25 @@ impl ConfigGeneration {
 enum PublicationSource {
     Save,
     #[cfg(target_os = "linux")]
-    RenamedHardLink,
+    Rename,
+    #[cfg(target_os = "linux")]
+    RenameByInode,
     Create,
     CreateAfterTentativeRead,
 }
 
 impl PublicationSource {
+    #[cfg(target_os = "linux")]
+    fn can_probe(
+        self,
+        expected: &ConfigGeneration,
+        observed: &ConfigGeneration,
+    ) -> bool {
+        // Probe a changed rename only to find out if the writer is still open.
+        matches!(self, Self::Rename) && expected.same_file(observed)
+            || self.matches(expected, observed)
+    }
+
     #[cfg(target_os = "linux")]
     fn matches(
         self,
@@ -255,7 +283,7 @@ impl PublicationSource {
         observed: &ConfigGeneration,
     ) -> bool {
         expected.same_file(observed)
-            && (!matches!(self, Self::Save) || expected.same_content_stamp(observed))
+            && (!matches!(self, Self::Save | Self::Rename) || expected.same_content_stamp(observed))
     }
 }
 
@@ -417,7 +445,7 @@ enum PublicationLoad {
     #[cfg(target_os = "linux")]
     Busy(Result<String, ConfigLoadError>),
     #[cfg(target_os = "linux")]
-    Retry,
+    Retry(PublicationSource),
     #[cfg(target_os = "linux")]
     Superseded,
 }
@@ -564,13 +592,13 @@ impl ConfigPublication {
             if cfg!(target_os = "linux") && reload == ConfigReload::Confirmed {
                 let source = PublicationSource::Save;
                 #[cfg(target_os = "linux")]
-                let source = if renamed_into_place(kind)
-                    && generation.as_ref().is_some_and(|file| file.links > 1)
-                {
-                    // A write through another name may have no corresponding
-                    // event here. Keep checking this inode until it can be
-                    // leased.
-                    PublicationSource::RenamedHardLink
+                let source = if renamed_into_place(kind) {
+                    if generation.as_ref().is_some_and(|file| file.links > 1) {
+                        // Writes through another name can miss this watch.
+                        PublicationSource::RenameByInode
+                    } else {
+                        PublicationSource::Rename
+                    }
                 } else {
                     source
                 };
@@ -711,7 +739,13 @@ impl ConfigPublication {
             #[cfg(target_os = "linux")]
             PublicationLoad::Superseded => None,
             #[cfg(target_os = "linux")]
-            PublicationLoad::Retry => {
+            PublicationLoad::Retry(source) => {
+                let pending = match pending {
+                    PendingConfig::Confirmed(generation, _) => {
+                        PendingConfig::Confirmed(generation, source)
+                    }
+                    pending => pending,
+                };
                 self.retry(pending);
                 None
             }
@@ -876,7 +910,8 @@ mod tests {
             std::fs::rename(replacement, &target).unwrap();
             for source in [
                 PublicationSource::Save,
-                PublicationSource::RenamedHardLink,
+                PublicationSource::Rename,
+                PublicationSource::RenameByInode,
                 PublicationSource::Create,
             ] {
                 assert!(matches!(
@@ -898,7 +933,54 @@ mod tests {
                 std::fs::write(target, "opacity = 0.7\nfont_size = 25").unwrap();
                 Err(std::io::ErrorKind::WouldBlock.into())
             });
-            assert!(matches!(result, PublicationLoad::Retry));
+            assert!(matches!(
+                result,
+                PublicationLoad::Retry(PublicationSource::Create)
+            ));
+        });
+    }
+
+    #[test]
+    fn renamed_config_tracks_a_single_link_inode_when_it_changes_during_the_lease_probe() {
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        with_config_path("rename-race", |path| {
+            let alias = path.parent().unwrap().with_file_name("draft");
+            let mut writer = std::fs::File::create(&alias).unwrap();
+            writeln!(writer, "font_size = 25").unwrap();
+            let staging = path.with_file_name("staging.toml");
+            std::fs::hard_link(&alias, &staging).unwrap();
+            std::fs::remove_file(alias).unwrap();
+            std::fs::rename(staging, path).unwrap();
+            assert_eq!(path.metadata().unwrap().nlink(), 1);
+
+            let mut publication = ConfigPublication::default();
+            let deadline = Instant::now();
+            let rename = EventKind::Modify(notify::event::ModifyKind::Name(
+                notify::event::RenameMode::To,
+            ));
+            publication.saved(rename, ConfigGeneration::read(path), deadline);
+            let result =
+                publication.flush_with_loader(path, deadline, |generation, path, source| {
+                    generation.load_with_lease(path, source, |_| {
+                        writeln!(writer, "scrollback_lines = 12000").unwrap();
+                        Err(std::io::ErrorKind::WouldBlock.into())
+                    })
+                });
+            assert!(result.is_none());
+
+            let retry_at = publication.deadline().unwrap();
+            assert!(retry_at >= deadline + WATCH_DEBOUNCE);
+            drop(writer);
+            let (replacement, status) = publication
+                .flush_with_loader(path, retry_at, |generation, path, source| {
+                    generation.load_with_lease(path, source, |_| Ok(()))
+                })
+                .unwrap();
+            assert_eq!(replacement.unwrap().config.scrollback_lines, 12_000);
+            assert_eq!(status.confidence(), ConfigReload::Confirmed);
+            assert!(publication.deadline().is_none());
         });
     }
 
