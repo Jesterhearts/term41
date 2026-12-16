@@ -76,6 +76,7 @@ report_grid='
 terminal=$!
 SWAYSOCK=$(find "$work" -name 'sway-ipc.*.sock' -print -quit)
 export SWAYSOCK
+expected_app_id=com.jesterhearts.term41
 app_id=
 attempt=0
 while [ -z "$app_id" ] && [ "$attempt" -lt 50 ]; do
@@ -84,8 +85,11 @@ while [ -z "$app_id" ] && [ "$attempt" -lt 50 ]; do
     attempt=$((attempt + 1))
     [ -n "$app_id" ] || sleep 0.1
 done
-test -n "$app_id"
-test -f "$XDG_DATA_HOME/applications/$app_id.desktop"
+if [ "$app_id" != "$expected_app_id" ]; then
+    printf 'Expected Wayland app ID %s, got %s\n' "$expected_app_id" "${app_id:-<none>}" >&2
+    exit 1
+fi
+test -f "$XDG_DATA_HOME/applications/$expected_app_id.desktop"
 
 valid_grid_size() {
     awk '
@@ -118,5 +122,5 @@ check_grid "$work"
 mkdir "$work/forwarded"
 timeout 15 "$term41" -- /bin/sh -c "$report_grid" sh "$work/forwarded"
 check_grid "$work/forwarded"
-swaymsg -t get_tree -r | jq -e --argjson pid "$terminal" \
-    '[.. | objects | select(.pid == $pid and .app_id != null)] | length == 2' >/dev/null
+swaymsg -t get_tree -r | jq -e --argjson pid "$terminal" --arg app_id "$expected_app_id" \
+    '[.. | objects | select(.pid == $pid and .app_id != null) | .app_id] == [$app_id, $app_id]' >/dev/null

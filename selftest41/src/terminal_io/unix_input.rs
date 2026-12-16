@@ -61,6 +61,10 @@ impl Input {
         } else {
             File::open("/dev/tty")?.into()
         };
+        Self::from_tty(tty)
+    }
+
+    fn from_tty(tty: OwnedFd) -> io::Result<Self> {
         let (resize, notify) = UnixStream::pair()?;
         let resize_signal =
             signal_hook::low_level::pipe::register(signal_hook::consts::SIGWINCH, notify)?;
@@ -96,15 +100,12 @@ impl Input {
                 return Ok(Some(event));
             }
             let wait_until = self.decoder.paste_wait_until(deadline);
-            let wait_until = if self.decoder.ambiguous_escape() {
-                wait_until.min(Instant::now() + ESCAPE_DELAY)
-            } else {
-                wait_until
-            };
-            let ready = poll_until(&mut fds, self.poll_deadline(wait_until)?)?;
+            let wait_until = self.decoder.escape_wait_until(wait_until);
+            let wait_until = self.poll_deadline(wait_until)?;
+            let ready = poll_until(&mut fds, wait_until)?;
             self.poll_deadline(deadline)?;
             if !ready {
-                return Ok(self.decoder.finish_escape());
+                return Ok(self.decoder.finish_escape(wait_until));
             }
             if fds[1].revents().contains(PollFlags::IN) {
                 read(self.resize.as_fd(), &mut bytes)?;
@@ -151,6 +152,7 @@ impl Input {
         // Each raw demo starts after a complete menu event. If a resize or
         // timeout preceded the transition, any prefix still comes first.
         let mut buffered = std::mem::take(&mut self.decoder.prefix);
+        self.decoder.escape_deadline = None;
         buffered.extend(self.unread.drain(..));
         let mut captured = Vec::new();
         if self.reply_tail.is_pending() {
@@ -304,6 +306,7 @@ struct EventDecoder {
     prefix: Vec<u8>,
     interrupted_prefix: Vec<u8>,
     reply_tail: ReplyTail,
+    escape_deadline: Option<Instant>,
     clipboard_prefix_deadline: Option<Instant>,
     discard_csi: bool,
     paste: Option<PendingPaste>,
@@ -315,9 +318,22 @@ struct PendingPaste {
 }
 
 impl EventDecoder {
-    fn ambiguous_escape(&self) -> bool {
-        self.clipboard_prefix_deadline.is_none()
+    fn escape_wait_until(
+        &mut self,
+        deadline: Instant,
+    ) -> Instant {
+        if self.clipboard_prefix_deadline.is_none()
             && matches!(self.prefix.as_slice(), b"\x1b" | b"\x1b]" | b"\x1bP")
+        {
+            // The menu can time out and redraw while the escape is still
+            // ambiguous.
+            let escape_deadline = self
+                .escape_deadline
+                .get_or_insert_with(|| Instant::now() + ESCAPE_DELAY);
+            deadline.min(*escape_deadline)
+        } else {
+            deadline
+        }
     }
 
     fn recovery_deadline(
@@ -342,18 +358,23 @@ impl EventDecoder {
             .map_or(deadline, |paste| deadline.min(paste.idle_until))
     }
 
-    fn finish_escape(&mut self) -> Option<Event> {
+    fn finish_escape(
+        &mut self,
+        wait_until: Instant,
+    ) -> Option<Event> {
         // A lone Escape is still a key if the reply never arrives.
-        let recovered_escape = self.prefix == b"\x1b"
-            && self
-                .clipboard_prefix_deadline
-                .is_some_and(|until| Instant::now() >= until);
-        if !self.ambiguous_escape() && !recovered_escape {
+        let escape_deadline = if self.prefix == b"\x1b" {
+            self.clipboard_prefix_deadline.or(self.escape_deadline)
+        } else {
+            self.escape_deadline
+        };
+        if escape_deadline.is_none_or(|until| wait_until < until) {
             return None;
         }
         let event = terminput::Event::parse_from(&self.prefix).ok().flatten();
         self.prefix.clear();
         self.interrupted_prefix.clear();
+        self.escape_deadline = None;
         self.clipboard_prefix_deadline = None;
         terminput_crossterm::to_crossterm(event?).ok()
     }
@@ -372,6 +393,7 @@ impl EventDecoder {
             self.prefix.clear();
         }
         while let Some(byte) = unread.pop_front() {
+            self.escape_deadline = None;
             if let Some(paste) = &mut self.paste {
                 paste.idle_until = Instant::now() + PASTE_IDLE_TIMEOUT;
                 // Keep scanning for the end of an oversize paste so its text
@@ -613,6 +635,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn menu_poll_expiration_preserves_a_split_arrow_key() {
+        use std::io::Write;
+
+        let (mut terminal, tty) = UnixStream::pair().unwrap();
+        let mut input = Input::from_tty(tty.into()).unwrap();
+
+        terminal.write_all(b"\x1b").unwrap();
+        assert_eq!(input.poll_event(Duration::ZERO).unwrap(), None);
+        terminal.write_all(b"[A").unwrap();
+        assert_eq!(
+            input.poll_event(Duration::from_secs(1)).unwrap(),
+            Some(Event::Key(KeyCode::Up.into()))
+        );
+    }
+
+    #[test]
     fn escape_and_alt_right_bracket_are_available_without_a_clipboard_expectation() {
         let mut decoder = EventDecoder::default();
         for (bytes, key) in [
@@ -629,7 +667,10 @@ mod tests {
                     .unwrap()
                     .is_none()
             );
-            assert_eq!(decoder.finish_escape(), Some(Event::Key(key)));
+            let now = Instant::now();
+            let until = decoder.escape_wait_until(now + Duration::from_secs(1));
+            assert_eq!(decoder.finish_escape(now), None);
+            assert_eq!(decoder.finish_escape(until), Some(Event::Key(key)));
         }
     }
 
@@ -646,7 +687,7 @@ mod tests {
                     .is_none()
             );
             assert_eq!(decoder.clipboard_prefix_deadline, expectation);
-            assert!(decoder.finish_escape().is_none());
+            assert!(decoder.finish_escape(Instant::now()).is_none());
         }
     }
 

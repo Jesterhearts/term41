@@ -652,12 +652,29 @@ fn normalized_drcs_script(script: &str) -> String {
 fn run_line_attrs_demo(out: &mut impl Write) -> io::Result<()> {
     heading(out, "DEC Line Attributes")?;
     line(out, "Single-width line")?;
-    write!(out, "Double-width line centered by the terminal\x1b#6")?;
+    write!(out, "Double-width line: half the columns\x1b#6")?;
     write!(out, "\r\nThis line should appear double-height\x1b#3")?;
     write!(out, "\r\nThis line should appear double-height\x1b#4")?;
     write!(out, "\r\nBack to single width\x1b#5")?;
     out.flush()?;
     Ok(())
+}
+
+#[test]
+fn double_sized_line_samples_fit_an_80_column_terminal() {
+    let mut out = Vec::new();
+    run_line_attrs_demo(&mut out).unwrap();
+    let output = std::str::from_utf8(&out).unwrap();
+    for attribute in ["\x1b#6", "\x1b#3", "\x1b#4"] {
+        let sample = output
+            .split("\r\n")
+            .find_map(|line| line.strip_suffix(attribute))
+            .unwrap();
+        assert!(
+            unicode_width::UnicodeWidthStr::width(sample) <= 40,
+            "{sample}"
+        );
+    }
 }
 
 fn run_tabs_demo(out: &mut impl Write) -> io::Result<()> {
