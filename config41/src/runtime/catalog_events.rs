@@ -12,24 +12,17 @@ use super::watch_event::write_complete;
 
 #[derive(Default)]
 pub(super) struct CatalogEvents {
-    changed: BTreeSet<PathBuf>,
-    batch: Option<CatalogBatch>,
-}
-
-struct CatalogBatch {
-    deadline: Instant,
-    from_rescan: bool,
-}
-
-#[derive(Default)]
-pub(super) struct CatalogEventChange {
-    pub(super) paths_changed: bool,
-    pub(super) debounce: bool,
+    pending: BTreeMap<PathBuf, Instant>,
+    rescan_deadline: Option<Instant>,
 }
 
 impl CatalogEvents {
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.batch.as_ref().map(|batch| batch.deadline)
+        self.pending
+            .values()
+            .copied()
+            .chain(self.rescan_deadline)
+            .min()
     }
 
     pub(super) fn rescan(
@@ -38,25 +31,8 @@ impl CatalogEvents {
     ) {
         // Lost events may include a new write, invalidating earlier
         // confirmations.
-        *self = Self {
-            batch: Some(CatalogBatch {
-                deadline,
-                from_rescan: true,
-            }),
-            ..Self::default()
-        };
-    }
-
-    pub(super) fn debounce(
-        &mut self,
-        deadline: Instant,
-    ) {
-        self.batch
-            .get_or_insert(CatalogBatch {
-                deadline,
-                from_rescan: false,
-            })
-            .deadline = deadline;
+        self.pending.clear();
+        self.rescan_deadline = Some(deadline);
     }
 
     pub(super) fn record(
@@ -66,8 +42,9 @@ impl CatalogEvents {
         path_tree_changed: bool,
         removed: bool,
         activity: LinuxFileEvent,
-    ) -> CatalogEventChange {
-        let mut change = CatalogEventChange::default();
+        deadline: Instant,
+    ) -> bool {
+        let mut paths_changed = false;
         for (catalog, watched) in watched_catalogs {
             let touches_file = event.paths.iter().any(|path| watched.files.contains(path));
             let touches_parent = path_tree_changed
@@ -78,20 +55,19 @@ impl CatalogEvents {
                             .iter()
                             .any(|file| file != path && file.starts_with(path))
                 });
-            change.paths_changed |= touches_parent || (touches_file && path_tree_changed);
+            paths_changed |= touches_parent || (touches_file && path_tree_changed);
             if (touches_file
                 && (write_complete(event.kind, false)
                     || removed
                     || activity == LinuxFileEvent::Create))
                 || (touches_parent && !touches_file)
             {
-                self.changed.insert(catalog.clone());
-                change.debounce = true;
+                self.pending.insert(catalog.clone(), deadline);
             } else if touches_file && activity == LinuxFileEvent::Write {
-                self.changed.remove(catalog);
+                self.pending.remove(catalog);
             }
         }
-        change
+        paths_changed
     }
 
     pub(super) fn flush(
@@ -101,20 +77,23 @@ impl CatalogEvents {
         queued_at: Instant,
         config_changed: bool,
     ) {
-        let batch = self.batch.take_if(|batch| batch.deadline <= queued_at);
-        if batch.is_none() && !config_changed {
+        let from_rescan = self
+            .rescan_deadline
+            .take_if(|deadline| *deadline <= queued_at)
+            .is_some();
+        let ready: BTreeSet<_> = self
+            .pending
+            .extract_if(.., |_, deadline| *deadline <= queued_at)
+            .map(|(path, _)| path)
+            .collect();
+        if ready.is_empty() && !from_rescan && !config_changed {
             return;
         }
-
-        // A config-only retry can change the configured files before the
-        // catalog batch is due.
-        let (changed, from_rescan) = if let Some(batch) = batch {
-            (std::mem::take(&mut self.changed), batch.from_rescan)
-        } else {
-            (BTreeSet::new(), false)
-        };
         if let Some(files) = configured {
-            loads.request(files, |path| from_rescan || changed.contains(path));
+            // A save observed after a rescan keeps its own quiet period.
+            loads.request(files, |path| {
+                ready.contains(path) || (from_rescan && !self.pending.contains_key(path))
+            });
         }
     }
 }
@@ -123,7 +102,62 @@ impl CatalogEvents {
 mod tests {
     use std::time::Duration;
 
+    use notify::EventKind;
+    use notify::event::ModifyKind;
+    use notify::event::RenameMode;
+
     use super::*;
+
+    #[test]
+    fn repeated_catalog_saves_do_not_postpone_another_catalog() {
+        let mut events = CatalogEvents::default();
+        let mut loads = CatalogLoads::new();
+        let frequent = PathBuf::from("frequent.toml");
+        let stable = PathBuf::from("stable.toml");
+        let configured = [frequent.clone(), stable.clone()];
+        let watches = configured
+            .iter()
+            .map(|path| {
+                (
+                    path.clone(),
+                    CompletionWatchPaths {
+                        files: BTreeSet::from([path.clone()]),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        loads.request(&configured, |_| false);
+        loads.pending.clear();
+        let due = Instant::now() + Duration::from_millis(100);
+        let saved = EventKind::Modify(ModifyKind::Name(RenameMode::To));
+        for (path, deadline) in [
+            (&frequent, due),
+            (&stable, due),
+            (&frequent, due + Duration::from_millis(50)),
+            (&frequent, due + Duration::from_millis(90)),
+        ] {
+            events.record(
+                &Event::new(saved).add_path(path.clone()),
+                &watches,
+                true,
+                false,
+                LinuxFileEvent::Other,
+                deadline,
+            );
+        }
+
+        assert_eq!(events.deadline(), Some(due));
+        events.flush(&mut loads, Some(&configured), due, false);
+        assert_eq!(loads.pending.keys().collect::<Vec<_>>(), [&stable]);
+        loads.pending.clear();
+
+        let frequent_due = due + Duration::from_millis(90);
+        assert_eq!(events.deadline(), Some(frequent_due));
+        events.flush(&mut loads, Some(&configured), frequent_due, false);
+        assert_eq!(loads.pending.keys().collect::<Vec<_>>(), [&frequent]);
+        assert_eq!(events.deadline(), None);
+    }
 
     #[test]
     fn config_only_flush_does_not_consume_pending_catalog_rescan() {

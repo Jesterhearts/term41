@@ -949,20 +949,18 @@ fn watch_config_events(
         if impact.base_changed {
             restore_config_dir_watch(&mut watcher, base);
         }
-        let catalog_change = catalog_events.record(
+        let catalog_paths_changed = catalog_events.record(
             &event,
             &paths.completions,
             impact.path_tree_changed,
             impact.removed,
             impact.activity,
+            Instant::now() + WATCH_DEBOUNCE,
         );
-        if impact.refresh_config_paths || catalog_change.paths_changed {
+        if impact.refresh_config_paths || catalog_paths_changed {
             refresh_watches(&mut paths, &mut watcher, config_path, current);
         }
         let deadline = Instant::now() + WATCH_DEBOUNCE;
-        if catalog_change.debounce {
-            catalog_events.debounce(deadline);
-        }
         let refreshed_paths = &paths;
         record_config_publication(
             &mut publication,

@@ -901,6 +901,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn replacing_the_scripts_directory_with_a_file_unloads_scripts() {
+        let root = tempfile::tempdir().unwrap();
+        let scripts = root.path().join("scripts");
+        fs::create_dir(&scripts).unwrap();
+        fs::write(scripts.join("example.lua"), "return 1").unwrap();
+        let permissions = BTreeMap::new();
+        let mut runtime =
+            ScriptRuntime::discover(Some(scripts.clone()), &permissions, Arc::default());
+        poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
+            !runtime.discovery.is_pending()
+        });
+        assert_eq!(runtime.scripts.len(), 1);
+
+        fs::rename(&scripts, root.path().join("retired")).unwrap();
+        fs::write(&scripts, "").unwrap();
+        runtime.reload(Some(scripts), &permissions, Arc::default());
+        poll_discovery_until(&mut runtime, discovery::read_source, |runtime| {
+            !runtime.discovery.is_pending()
+        });
+        assert!(runtime.is_empty());
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn worker_launch_can_reopen_the_executable_after_atomic_replacement() {

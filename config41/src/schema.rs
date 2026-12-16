@@ -20,6 +20,7 @@ use crate::compatibility::ShellIntegrationSettings;
 use crate::compatibility::build_compatibility;
 use crate::compatibility::build_shell_integration;
 use crate::deserialize::HistoryLimit;
+use crate::deserialize::KeybindingEntries;
 use crate::deserialize::bell_mode_opt;
 use crate::deserialize::cursor_blink_opt;
 use crate::deserialize::cursor_shape_opt;
@@ -73,7 +74,7 @@ pub(crate) struct ConfigFile {
     /// disables all bindings, which is useful for debugging conflicts.
     #[serde(deserialize_with = "keybindings_opt")]
     #[serde(default)]
-    keybindings: Option<Vec<KeybindingConfig>>,
+    keybindings: Option<KeybindingEntries>,
     /// Bell behaviour: `off`, `visual`, or `urgent`.
     #[serde(deserialize_with = "bell_mode_opt")]
     #[serde(default)]
@@ -229,7 +230,7 @@ pub(crate) fn parse_config(
     }
 
     let cursor_style = build_cursor_style(file.cursor_shape, file.cursor_blink);
-    let keybindings = build_keybindings(file.keybindings, source);
+    let keybindings = build_keybindings(file.keybindings.map(|entries| entries.bindings), source);
     let palette = build_palette(file.colors);
     let security = build_security(file.security);
     let compatibility = build_compatibility(file.compatibility);
@@ -308,9 +309,17 @@ pub(crate) fn parse_config_file(
 ) -> Result<(ConfigFile, Vec<String>), toml::de::Error> {
     let mut ignored = vec![];
     let deserializer = toml::Deserializer::parse(contents)?;
-    let file = serde_ignored::deserialize(deserializer, |path| {
+    let mut file: ConfigFile = serde_ignored::deserialize(deserializer, |path| {
         ignored.push(normalize_ignored_path(&path.to_string()));
     })?;
+    if let Some(entries) = &mut file.keybindings {
+        ignored.extend(
+            entries
+                .ignored_keys
+                .drain(..)
+                .map(|path| normalize_ignored_path(&path)),
+        );
+    }
     Ok((file, ignored))
 }
 

@@ -111,31 +111,40 @@ where
     })
 }
 
+#[derive(Default)]
+pub(crate) struct KeybindingEntries {
+    pub(crate) bindings: Vec<KeybindingConfig>,
+    pub(crate) ignored_keys: Vec<String>,
+}
+
 pub(crate) fn keybindings_opt<'de, D>(
     deserializer: D
-) -> Result<Option<Vec<KeybindingConfig>>, D::Error>
+) -> Result<Option<KeybindingEntries>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     match Option::<Vec<toml::Value>>::deserialize(deserializer) {
         Ok(Some(entries)) => {
-            let parsed: Vec<KeybindingConfig> = entries
-                .into_iter()
-                .enumerate()
-                .filter_map(|(index, entry)| match entry.try_into() {
-                    Ok(binding) => Some(binding),
+            let mut parsed = KeybindingEntries::default();
+            for (index, entry) in entries.into_iter().enumerate() {
+                let binding = serde_ignored::deserialize(entry, |path| {
+                    parsed
+                        .ignored_keys
+                        .push(format!("keybindings.{index}.{path}"));
+                });
+                match binding {
+                    Ok(binding) => parsed.bindings.push(binding),
                     Err(error) => {
                         warn!("ignoring keybinding {}: {error}", index + 1);
-                        None
                     }
-                })
-                .collect();
+                }
+            }
             Ok(Some(parsed))
         }
         Ok(None) => Ok(None),
         Err(e) => {
             warn!("failed to parse keybindings in config: {e}");
-            Ok(Some(Vec::new()))
+            Ok(Some(KeybindingEntries::default()))
         }
     }
 }

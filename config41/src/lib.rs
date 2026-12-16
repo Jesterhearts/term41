@@ -772,6 +772,24 @@ max_persistent_history_per_dir = 75
     }
 
     #[test]
+    fn keybindings_report_unknown_fields_and_keep_valid_entries() {
+        use winit::keyboard::Key;
+        use winit::keyboard::ModifiersState;
+
+        let source = r#"keybindings = [
+            { keys = "Ctrl+X", action = "unknown" },
+            { keys = "Ctrl+W", action = "Copy", description = "close tab" },
+        ]"#;
+        assert_eq!(ignored_keys(source), ["keybindings.1.description"]);
+        assert_eq!(
+            parse(source)
+                .keybindings
+                .lookup(&Key::Character("w".into()), ModifiersState::CONTROL),
+            Some(keybindings::Action::Copy)
+        );
+    }
+
+    #[test]
     fn background_image_defaults_to_none() {
         let cfg = parse("");
         assert!(cfg.background_image.is_none());
