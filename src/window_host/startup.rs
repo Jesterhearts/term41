@@ -50,17 +50,22 @@ fn prepare_software_terminal_frame(
     row_pitch: impl FnOnce(&terminal41::TermSnapshot) -> f32,
     script_status: Option<(&crate::scripting::StatusText, u64)>,
 ) -> renderer::PreparedTerminalFrame {
+    let worker_failed = tab
+        .terminal_worker
+        .upgrade()
+        .is_some_and(|worker| worker.has_failed());
     if !snapshot.synchronized_update_active
         && startup_grid.is_some_and(|grid| grid != (snapshot.viewport_cols, snapshot.total_rows))
     {
         // No resized grid has been published yet. Pending frames can paint
         // controls even if the terminal worker has stopped publishing.
-        return renderer::prepare_pending_terminal_frame(snapshot, &tab.route);
+        return renderer::prepare_pending_terminal_frame(snapshot, &tab.route, worker_failed);
     }
     renderer::prepare_terminal_frame(
         snapshot,
         &tab.route,
         &tab.terminal,
+        worker_failed,
         row_pitch,
         script_status,
     )
@@ -282,6 +287,45 @@ fn software_can_paint_controls_while_the_resized_grid_is_unpublished() {
         assert!(Arc::ptr_eq(&pending.scene.snapshot, &first.scene.snapshot));
         assert!(Arc::ptr_eq(&pending.scene.images, &first.scene.images));
         assert_eq!(pending.scene.blink_sampled_at, first.scene.blink_sampled_at);
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn software_presents_retained_rows_after_a_failed_worker_cannot_publish_the_new_grid() {
+    use crate::renderer::test_support::fail_terminal_worker;
+    use crate::renderer::test_support::test_tab_pty;
+
+    let (tab, mut endpoint, reader) = test_tab_pty(TabId(1), "exec cat");
+    let saved = {
+        let mut terminal = tab.terminal.lock();
+        terminal41::TerminalProcessor::new().process_bytes(
+            &mut terminal,
+            b"saved\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\",
+        );
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
+        output.read().clone()
+    };
+    let first = prepare_software_terminal_frame(&saved, None, &endpoint, |_| 16.0, None);
+    assert_eq!(first.scene.images.len(), 1);
+    first.commit_if_presented(&tab.route, true);
+    fail_terminal_worker(&tab.terminal_thread, &mut endpoint, reader);
+    tab.terminal.lock().resize(40, 10);
+
+    for grid in [Some((40, 10)), None] {
+        let frame = prepare_software_terminal_frame(&saved, grid, &endpoint, |_| 16.0, None);
+        let mut launch_presented = false;
+        assert!(frame.mode().is_frozen());
+        assert!(Arc::ptr_eq(&frame.scene.snapshot, &first.scene.snapshot));
+        assert!(Arc::ptr_eq(&frame.scene.images, &first.scene.images));
+        assert!(frame.acknowledge_launch(&mut launch_presented));
+
+        let previous = tab.route.presented.lock().take();
+        let frame = prepare_software_terminal_frame(&saved, grid, &endpoint, |_| 16.0, None);
+        assert!(frame.scene.snapshot.rows.is_empty());
+        let mut launch_presented = false;
+        assert!(!frame.acknowledge_launch(&mut launch_presented));
+        *tab.route.presented.lock() = previous;
     }
 }
 

@@ -299,6 +299,7 @@ enum TerminalFrameSource {
     PreviousPresentation,
     ChromeOnly,
     PendingSnapshot { reuse_rows: bool },
+    RetainedAfterWorkerFailure,
 }
 
 pub(crate) struct PreparedTerminalFrame {
@@ -324,7 +325,8 @@ impl PreparedTerminalFrame {
     pub(crate) fn mode(&self) -> TerminalFrameMode {
         match self.source {
             TerminalFrameSource::Live => TerminalFrameMode::Live,
-            TerminalFrameSource::PreviousPresentation => TerminalFrameMode::Frozen {
+            TerminalFrameSource::PreviousPresentation
+            | TerminalFrameSource::RetainedAfterWorkerFailure => TerminalFrameMode::Frozen {
                 refresh_rows: false,
             },
             TerminalFrameSource::NewCapture | TerminalFrameSource::ChromeOnly => {
@@ -340,13 +342,16 @@ impl PreparedTerminalFrame {
         matches!(self.source, TerminalFrameSource::PendingSnapshot { .. })
     }
 
-    /// After a successful paint, mark the launch complete unless the terminal
-    /// snapshot is still pending.
+    /// After a successful paint, mark the launch complete once terminal rows
+    /// have been presented.
     pub(crate) fn acknowledge_launch(
         &self,
         launch_presented: &mut bool,
     ) -> bool {
-        if *launch_presented || self.is_pending_snapshot() {
+        if *launch_presented
+            || self.is_pending_snapshot()
+            || self.source == TerminalFrameSource::ChromeOnly
+        {
             return false;
         }
         *launch_presented = true;
@@ -357,7 +362,9 @@ impl PreparedTerminalFrame {
         &self,
         interaction: &mut InteractionPresentation,
     ) {
-        if self.is_pending_snapshot() {
+        if self.is_pending_snapshot()
+            || self.source == TerminalFrameSource::RetainedAfterWorkerFailure
+        {
             // Terminal-local input belongs to the new rows and cursor. Window
             // controls and their dialogs can still update over the old scene.
             interaction.command_editor = None;
@@ -410,8 +417,18 @@ fn chrome_only_scene(incoming: &terminal41::TermSnapshot) -> session::PresentedT
 pub(crate) fn prepare_pending_terminal_frame(
     incoming: &terminal41::TermSnapshot,
     route: &session::SessionRoute,
+    worker_failed: bool,
 ) -> PreparedTerminalFrame {
     let previous = route.presented.lock().clone();
+    if worker_failed && let Some(scene) = previous {
+        // A failed worker can never publish the resized rows. The last scene
+        // is still safe to paint, including its images and frozen cursor.
+        return PreparedTerminalFrame::new(
+            route,
+            scene,
+            TerminalFrameSource::RetainedAfterWorkerFailure,
+        );
+    }
     let reuse_rows = previous.is_some();
     let scene = previous.unwrap_or_else(|| {
         let mut scene = chrome_only_scene(incoming);
@@ -435,6 +452,7 @@ pub(crate) fn prepare_terminal_frame(
     incoming: &Arc<terminal41::TermSnapshot>,
     route: &session::SessionRoute,
     terminal: &Mutex<terminal41::Terminal>,
+    worker_failed: bool,
     row_pitch: impl FnOnce(&terminal41::TermSnapshot) -> f32,
     script_status: Option<(&StatusText, u64)>,
 ) -> PreparedTerminalFrame {
@@ -461,7 +479,7 @@ pub(crate) fn prepare_terminal_frame(
             drop(terminal);
             // The producer can change the terminal before it publishes again.
             // Keep the last complete scene so the chrome can still repaint.
-            return prepare_pending_terminal_frame(incoming, route);
+            return prepare_pending_terminal_frame(incoming, route, worker_failed);
         }
         let sampled_at = Instant::now();
         let images = terminal41::view::visible_image_sources_at_pitch(
@@ -521,6 +539,7 @@ fn synchronized_status_refresh_preserves_host_text_and_does_not_repeat_script_te
             incoming,
             &tab.route,
             &tab.terminal,
+            false,
             |_| 16.0,
             Some((&script, 1)),
         )
@@ -578,8 +597,9 @@ fn unpublished_terminal_output_keeps_the_last_painted_scene_available() {
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
         output.read().clone()
     };
-    let prepare =
-        |snapshot| prepare_terminal_frame(snapshot, &tab.route, &tab.terminal, |_| 16.0, None);
+    let prepare = |snapshot| {
+        prepare_terminal_frame(snapshot, &tab.route, &tab.terminal, false, |_| 16.0, None)
+    };
     let initial = publish(b"first\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
     let painted = prepare(&initial);
     assert_eq!(painted.scene.images.len(), 1);
@@ -592,6 +612,7 @@ fn unpublished_terminal_output_keeps_the_last_painted_scene_available() {
             outdated,
             &tab.route,
             &tab.terminal,
+            false,
             |_| panic!("outdated rows must not sample live images"),
             None,
         );
@@ -622,7 +643,8 @@ fn resizing_without_a_live_publisher_stops_terminal_frame_wakeups() {
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
         output.read().clone()
     };
-    let prepare = || prepare_terminal_frame(&incoming, &tab.route, &tab.terminal, |_| 16.0, None);
+    let prepare =
+        || prepare_terminal_frame(&incoming, &tab.route, &tab.terminal, false, |_| 16.0, None);
     let painted = prepare();
     painted.commit_if_presented(&tab.route, true);
 
@@ -1903,6 +1925,7 @@ impl RenderHost {
             incoming,
             &tab.route,
             &tab.terminal,
+            tab.terminal_thread.has_failed(),
             |snap| renderer.terminal_row_pitch(&self.font_system, !tab_infos.is_empty(), snap),
             script_output
                 .status_text
@@ -2679,6 +2702,41 @@ pub(crate) mod test_support {
         let (endpoint, pty, reader) = crate::window_host::test_pty(id, terminal, script);
         let tab = tab_from_pty(id, &endpoint, pty, Default::default());
         (tab, endpoint, reader)
+    }
+
+    pub(crate) fn fail_terminal_worker(
+        worker: &Arc<terminal41::TerminalThread>,
+        endpoint: &mut InputEndpoint,
+        reader: pty_pipe41::PtyReader,
+    ) {
+        endpoint.terminal_worker = Arc::downgrade(worker);
+        let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
+        let (finished, failure) = mpsc::channel();
+        let publication_attempted = AtomicBool::new(false);
+        worker
+            .spawn_with_shutdown(
+                "failed-render-test-worker".into(),
+                endpoint.terminal.clone(),
+                reader,
+                publisher,
+                Box::new(move || {
+                    // The worker calls this again to report its failure.
+                    assert!(
+                        publication_attempted.swap(true, Ordering::Relaxed),
+                        "first snapshot callback failed"
+                    );
+                }),
+                Box::new(|_| {}),
+                Box::new(|_| {}),
+                Box::new(move |end| finished.send(end).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(
+            failure
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            terminal41::TerminalOutputEnd::WorkerFailed
+        );
     }
 }
 

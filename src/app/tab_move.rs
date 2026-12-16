@@ -201,6 +201,10 @@ impl AppHost {
             return;
         };
         pending.restore = Some(restore);
+        if tab.terminal_thread.has_failed() && tab.route.presented.lock().is_none() {
+            self.restore_tab(id, pending, Arc::new(TabAttachment::new(tab)));
+            return;
+        }
         let (target, before, focus_generation) = match pending.destination {
             MoveDestination::Existing { window, before } => (window, before, pending.target_focus),
             MoveDestination::NewWindow(position) => (open_target(self, position), None, None),
@@ -353,7 +357,11 @@ impl AppHost {
                 let host = self.windows.get_mut(&target.id).unwrap();
                 *endpoint.route.view.lock() = SessionView {
                     renderer: host.render.thread_handle.clone(),
-                    startup_redraw: None,
+                    startup_redraw: host
+                        .startup
+                        .presenter
+                        .as_ref()
+                        .map(|_| host.render.event_proxy.clone()),
                 };
                 host.input.endpoints.insert(id, endpoint);
             } else {
@@ -483,16 +491,32 @@ impl AppHost {
     pub(super) fn recover_unpresented_moves(&mut self) {
         let failed: std::collections::HashMap<_, _> = self
             .pending_moves
-            .values()
-            .filter_map(|pending| {
+            .iter()
+            .filter_map(|(&id, pending)| {
                 let (target, _) = pending.attachment.as_ref()?;
-                let startup = &self.live_window(*target)?.startup;
-                pending.waiting_for_presentation.then_some(())?;
-                presentation_failure(startup).map(|error| (target.id, error))
+                let host = self.live_window(*target)?;
+                if !pending.waiting_for_presentation || host.startup.launch_presented {
+                    return None;
+                }
+                if let Some(error) = presentation_failure(&host.startup) {
+                    return Some((target.id, Err(error)));
+                }
+                // A transfer window can close to restore its only tab. Leave
+                // other tabs in place so they can finish presenting.
+                if host.input.endpoints.len() != 1 {
+                    return None;
+                }
+                let endpoint = host.input.endpoints.get(&id)?;
+                let worker = endpoint.terminal_worker.upgrade()?;
+                // There is no publisher to finish the resize and no scene the
+                // presenter can fall back to. Closing returns the tab to its
+                // source.
+                (worker.has_failed() && endpoint.route.presented.lock().is_none())
+                    .then_some((target.id, Ok(())))
             })
             .collect();
-        for (id, error) in failed {
-            self.close_window(id, Err(error));
+        for (id, result) in failed {
+            self.close_window(id, result);
         }
     }
 }
@@ -511,6 +535,7 @@ mod tests {
     use crate::app::WindowLifecycleEvent;
     use crate::renderer::RenderHost;
     use crate::renderer::test_support::connect_renderer;
+    use crate::renderer::test_support::fail_terminal_worker;
     use crate::renderer::test_support::test_tab_pty;
     use crate::window_host::Tab;
     use crate::window_host::TabRecordingClose;
@@ -783,7 +808,7 @@ mod tests {
         source_events: mpsc::Receiver<AppEvent>,
         target_events: mpsc::Receiver<AppEvent>,
         route: Arc<crate::session::SessionRoute>,
-        reader: pty_pipe41::PtyReader,
+        reader: Option<pty_pipe41::PtyReader>,
     }
 
     impl TransferFixture {
@@ -831,7 +856,7 @@ mod tests {
                     source_events,
                     target_events,
                     route,
-                    reader,
+                    reader: Some(reader),
                 },
                 target_renderer,
             )
@@ -931,6 +956,23 @@ mod tests {
             assert_eq!(self.source_renderer.pending_departures_for_test(), 1);
         }
 
+        fn fail_worker_at(
+            &mut self,
+            owner: WindowAddress,
+            worker: &Arc<terminal41::TerminalThread>,
+        ) {
+            let endpoint = self
+                .app
+                .windows
+                .get_mut(&owner.id)
+                .unwrap()
+                .input
+                .endpoints
+                .get_mut(&MOVED)
+                .unwrap();
+            fail_terminal_worker(worker, endpoint, self.reader.take().unwrap());
+        }
+
         fn stop_target_renderer(
             &mut self,
             target_renderer: RenderHost,
@@ -979,11 +1021,13 @@ mod tests {
             let endpoint = owner.input.endpoints.get_mut(&MOVED).unwrap();
             let launch = crate::window_host::input::launch_from_endpoint(endpoint, None);
             assert_eq!(launch.prepare().unwrap().umask, Some(0o077));
-            endpoint.writer.write(b"retained").unwrap();
-            assert_eq!(
-                read_pty_until(&mut self.reader, b"retained", Duration::from_secs(5)),
-                b"retained"
-            );
+            if let Some(reader) = &mut self.reader {
+                endpoint.writer.write(b"retained").unwrap();
+                assert_eq!(
+                    read_pty_until(reader, b"retained", Duration::from_secs(5)),
+                    b"retained"
+                );
+            }
         }
     }
 
@@ -1207,6 +1251,103 @@ mod tests {
 
         transfer.present_target();
         transfer.assert_completed(transfer.destination, MOVED);
+    }
+
+    #[test]
+    fn moving_a_failed_worker_to_a_different_grid_completes_or_restores_the_tab() {
+        for source_presented in [true, false] {
+            let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+            transfer.app.begin_tab_move(
+                transfer.origin,
+                MOVED,
+                TabDestination::NewWindow(None).into(),
+            );
+            let detached = transfer.take_detached_tab();
+            let old_snapshot = {
+                let mut terminal = detached.tab.terminal.lock();
+                terminal41::TerminalProcessor::new().process_bytes(&mut terminal, b"saved");
+                let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut terminal);
+                output.read().clone()
+            };
+            if source_presented {
+                crate::renderer::prepare_terminal_frame(
+                    &old_snapshot,
+                    &transfer.route,
+                    &detached.tab.terminal,
+                    false,
+                    |_| 16.0,
+                    None,
+                )
+                .commit_if_presented(&transfer.route, true);
+            }
+            let terminal = detached.tab.terminal.clone();
+            let worker = detached.tab.terminal_thread.clone();
+            if source_presented {
+                transfer.fail_worker_at(transfer.origin, &worker);
+            }
+
+            let destination = transfer.destination;
+            transfer.app.windows[&destination.id]
+                .render
+                .event_tx
+                .send(crate::renderer::RenderEvent::Resized {
+                    width: 480,
+                    height: 240,
+                })
+                .unwrap();
+            target_renderer.drain_render_events();
+            transfer
+                .app
+                .attach_detached_tab(transfer.origin, MOVED, Some(detached), |_, _| destination);
+            transfer.acknowledge_target_attachment(&mut target_renderer);
+            transfer.assert_departure_pending();
+            assert_ne!(terminal.lock().viewport().cols, old_snapshot.viewport_cols);
+            if !source_presented {
+                transfer.fail_worker_at(destination, &worker);
+            }
+
+            let frame = crate::renderer::prepare_terminal_frame(
+                &old_snapshot,
+                &transfer.route,
+                &terminal,
+                worker.has_failed(),
+                |_| panic!("stale rows must not sample live images"),
+                None,
+            );
+            let mut launch_presented = false;
+            assert_eq!(
+                frame.acknowledge_launch(&mut launch_presented),
+                source_presented
+            );
+            transfer.app.recover_unpresented_moves();
+            if source_presented {
+                assert!(Arc::ptr_eq(&frame.scene.snapshot, &old_snapshot));
+                transfer.present_target();
+                transfer.assert_completed(destination, MOVED);
+            } else {
+                assert!(!transfer.app.windows.contains_key(&destination.id));
+                transfer.stop_target_renderer(target_renderer);
+                transfer.finish_restoration(MOVED);
+            }
+        }
+    }
+
+    #[test]
+    fn moving_a_failed_worker_without_a_saved_scene_restores_the_tab_before_opening_a_window() {
+        let (mut transfer, _target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        transfer.app.begin_tab_move(
+            transfer.origin,
+            MOVED,
+            TabDestination::NewWindow(None).into(),
+        );
+        let detached = transfer.take_detached_tab();
+        transfer.fail_worker_at(transfer.origin, &detached.tab.terminal_thread);
+        transfer
+            .app
+            .attach_detached_tab(transfer.origin, MOVED, Some(detached), |_, _| {
+                panic!("cannot present the tab in a new window")
+            });
+        transfer.finish_restoration(MOVED);
     }
 
     #[test]
