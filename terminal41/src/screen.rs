@@ -1451,7 +1451,10 @@ mod integration_tests {
             term.process(input.as_bytes());
             let link = term.visible_row(0).links[3];
             term.inner.update_search(SearchAction::Open);
-            term.inner.update_search(SearchAction::Append(text));
+            term.inner
+                .update_search_with_deadline(SearchAction::Append(text), std::time::Instant::now());
+            assert!(term.search.results_pending());
+            term.inner.refresh_search_matches(None);
             assert_eq!(term.search.matches.len(), 1);
 
             term.resize(3, 4);
@@ -1459,6 +1462,7 @@ mod integration_tests {
             assert_eq!(first.line_attr, super::row::LineAttr::DoubleWidth);
             assert_eq!(first.wrap_end, Some(2));
             assert_eq!(&first.cells[..2], &["界", ""]);
+            term.inner.refresh_search_matches(None);
             assert_eq!(term.search.matches.len(), 1);
             let start =
                 start_selection(&term.active, &term.viewport, 0, 0, SelectionMode::Char).unwrap();
@@ -1478,6 +1482,7 @@ mod integration_tests {
 
             term.resize(16, 4);
             assert!(visible_row_text(&term, 0).starts_with(text));
+            term.inner.refresh_search_matches(None);
             assert_eq!(term.search.matches.len(), 1);
         }
     }
