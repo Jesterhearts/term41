@@ -41,14 +41,32 @@ enum Request {
 }
 
 impl Request {
-    fn write_deadline(&self) -> Option<Instant> {
-        match self {
-            Self::SetText(_, _, _, deadline)
-            | Self::SetSelections(_, _, _, deadline)
-            | Self::SetPrimarySelection(_, deadline) => Some(*deadline),
-            _ => None,
-        }
+    fn write_info(&self) -> Option<WriteInfo> {
+        let (kinds, deadline) = match self {
+            Self::SetText(kind, _, _, deadline) => (std::slice::from_ref(kind), deadline),
+            Self::SetSelections(kinds, _, _, deadline) => (kinds.as_slice(), deadline),
+            Self::SetPrimarySelection(_, deadline) => (&[ClipboardKind::Primary][..], deadline),
+            _ => return None,
+        };
+        Some(WriteInfo {
+            deadline: *deadline,
+            selections: [
+                kinds.contains(&ClipboardKind::Clipboard),
+                kinds.contains(&ClipboardKind::Primary),
+            ],
+        })
     }
+}
+
+struct WriteInfo {
+    deadline: Instant,
+    selections: [bool; 2],
+}
+
+struct DeferredRead {
+    request: Request,
+    deadline: Instant,
+    ordered_after_copy: bool,
 }
 
 pub(super) struct ClipboardWorker {
@@ -63,11 +81,11 @@ pub(super) struct ClipboardWorker {
 #[derive(Default)]
 struct AfterWrite {
     write_deadline: Option<Instant>,
-    active_write_deadline: Option<Instant>,
+    active_write: Option<WriteInfo>,
     selection_before_write: Option<(String, Instant)>,
     queued_write: Option<Request>,
     selection_before_read: Option<(String, Instant)>,
-    read: Option<(Request, Instant)>,
+    read: Option<DeferredRead>,
     primary_selection: Option<(String, Instant)>,
 }
 
@@ -323,7 +341,7 @@ fn run(
     let mut next = None;
     loop {
         let (request, ordered_after_copy) = match next.take() {
-            Some(request) => (request, true),
+            Some(scheduled) => scheduled,
             None => {
                 // An independent read can see a fresh selection set by another
                 // app.
@@ -381,44 +399,48 @@ fn run(
 fn finish_request(
     idle: &SyncSender<()>,
     after_write: &Mutex<AfterWrite>,
-) -> Option<Request> {
+) -> Option<(Request, bool)> {
     let mut state = after_write.lock().unwrap();
     let now = Instant::now();
-    if let Some((text, deadline)) = state.selection_before_write.take() {
-        state.active_write_deadline = Some(deadline);
-        return Some(Request::SetPrimarySelection(text, deadline));
+    let next_write = state
+        .selection_before_write
+        .take()
+        .map(|(text, deadline)| Request::SetPrimarySelection(text, deadline))
+        .or_else(|| state.queued_write.take())
+        .or_else(|| {
+            state
+                .selection_before_read
+                .take()
+                .map(|(text, deadline)| Request::SetPrimarySelection(text, deadline))
+        });
+    if let Some(write) = next_write {
+        state.active_write = write.write_info();
+        return Some((write, false));
     }
-    if let Some(write) = state.queued_write.take() {
-        state.active_write_deadline = write.write_deadline();
-        return Some(write);
-    }
-    if let Some((text, deadline)) = state.selection_before_read.take() {
-        state.active_write_deadline = Some(deadline);
-        return Some(Request::SetPrimarySelection(text, deadline));
-    }
-    state.active_write_deadline = None;
+    state.active_write = None;
     let expired = match state.read.take() {
         // The read owns the idle token before the write reports completion.
-        Some((read, deadline)) if now < deadline => {
+        Some(read) if now < read.deadline => {
             if state.primary_selection.is_none() {
                 state.write_deadline = None;
             }
-            return Some(read);
+            return Some((read.request, read.ordered_after_copy));
         }
         expired => expired,
     };
     let next = if let Some((text, deadline)) = state.primary_selection.take() {
-        state.active_write_deadline = Some(deadline);
-        Some(Request::SetPrimarySelection(text, deadline))
+        let write = Request::SetPrimarySelection(text, deadline);
+        state.active_write = write.write_info();
+        Some((write, false))
     } else {
         state.write_deadline = None;
         let _ = idle.send(());
         None
     };
     drop(state);
-    match expired {
-        Some((Request::ReadText(_, callback, _), _)) => callback(None),
-        Some((Request::GetText(_, reply, wake, _), _)) => {
+    match expired.map(|read| read.request) {
+        Some(Request::ReadText(_, callback, _)) => callback(None),
+        Some(Request::GetText(_, reply, wake, _)) => {
             let _ = reply.send(Err(read_timeout()));
             if let Some(thread) = wake {
                 thread.unpark();
@@ -460,8 +482,9 @@ fn admit(
     if matches!(idle, Err(mpsc::TryRecvError::Empty))
         && let Request::SetSelections(_, _, _, deadline) = &request
         && state
-            .active_write_deadline
-            .is_some_and(|deadline| now < deadline)
+            .active_write
+            .as_ref()
+            .is_some_and(|write| now < write.deadline)
         && state.queued_write.is_none()
         && state.read.is_none()
         && state.selection_before_read.is_none()
@@ -484,26 +507,45 @@ fn admit(
         && read_after_write
         && state.read.is_none()
         && state.write_deadline.is_some_and(|deadline| now < deadline)
-        && let Request::GetText(_, _, _, deadline) | Request::ReadText(_, _, deadline) = &request
+        && let Request::GetText(kind, _, _, deadline) | Request::ReadText(kind, _, deadline) =
+            &request
     {
         let deadline = *deadline;
+        let selection = selection_index(*kind);
+        // A read can wait for unrelated writes without inheriting the outcome
+        // of an earlier copy that had already completed.
+        let ordered_after_copy = state
+            .active_write
+            .as_ref()
+            .is_some_and(|write| write.selections[selection])
+            || state
+                .queued_write
+                .as_ref()
+                .and_then(Request::write_info)
+                .is_some_and(|write| write.selections[selection])
+            || (*kind == ClipboardKind::Primary
+                && (state.selection_before_write.is_some() || state.primary_selection.is_some()));
         state.selection_before_read = state.primary_selection.take();
-        state.read = Some((request, deadline));
+        state.read = Some(DeferredRead {
+            request,
+            deadline,
+            ordered_after_copy,
+        });
         return Ok(());
     }
     idle.map_err(|error| match error {
         mpsc::TryRecvError::Empty => "previous clipboard request is still running".to_owned(),
         mpsc::TryRecvError::Disconnected => "clipboard worker stopped".to_owned(),
     })?;
-    let write_deadline = request.write_deadline();
+    let write = request.write_info();
     worker
         .requests
         .try_send(request)
         .map_err(|_| "clipboard worker stopped".to_owned())?;
-    state.active_write_deadline = write_deadline;
-    if write_deadline.is_some() {
-        state.write_deadline = write_deadline;
+    if let Some(write) = &write {
+        state.write_deadline = Some(write.deadline);
     }
+    state.active_write = write;
     Ok(())
 }
 
@@ -687,13 +729,13 @@ mod tests {
 
         let (clipboard, peer) = scripted_test_worker(&[(b"\x01\x00", b"\x00external")]);
         backend.clipboard = Some(PlatformClipboard::Process(clipboard));
-        let Some(Request::GetText(kind, reply, _, deadline)) =
+        let Some((Request::GetText(kind, reply, _, deadline), ordered_after_copy)) =
             finish_request(&idle, &worker.after_write)
         else {
             panic!("expected the queued read");
         };
         reply
-            .send(backend.get_before(kind, true, deadline))
+            .send(backend.get_before(kind, ordered_after_copy, deadline))
             .unwrap();
         assert_eq!(read.recv().unwrap().unwrap(), "local copy");
 
@@ -877,7 +919,7 @@ mod tests {
         backend
             .set(kind, &first, Instant::now() + REQUEST_TIMEOUT)
             .unwrap();
-        let Some(Request::SetSelections(_, second, _, _)) =
+        let Some((Request::SetSelections(_, second, _, _), _)) =
             finish_request(&idle, &worker.after_write)
         else {
             panic!("second write")
@@ -885,11 +927,12 @@ mod tests {
         backend
             .set(kind, &second, Instant::now() + REQUEST_TIMEOUT)
             .unwrap();
-        let Some(Request::GetText(kind, reply, _, _)) = finish_request(&idle, &worker.after_write)
+        let Some((Request::GetText(kind, reply, _, _), ordered_after_copy)) =
+            finish_request(&idle, &worker.after_write)
         else {
             panic!("read")
         };
-        reply.send(backend.get(kind, true)).unwrap();
+        reply.send(backend.get(kind, ordered_after_copy)).unwrap();
         assert_eq!(read.recv().unwrap().unwrap(), "second");
     }
 
@@ -928,24 +971,24 @@ mod tests {
         let finish = || finish_request(&idle, &worker.after_write);
         assert!(matches!(
             finish(),
-            Some(Request::SetPrimarySelection(text, at)) if text == "before copy" && at == deadline
+            Some((Request::SetPrimarySelection(text, at), false)) if text == "before copy" && at == deadline
         ));
         assert!(matches!(
             finish(),
-            Some(Request::SetSelections(kinds, text, _, at))
+            Some((Request::SetSelections(kinds, text, _, at), false))
                 if kinds == [kind] && text == "copy" && at == copy_deadline
         ));
         assert!(matches!(
             finish(),
-            Some(Request::SetPrimarySelection(text, _)) if text == "before paste"
+            Some((Request::SetPrimarySelection(text, _), false)) if text == "before paste"
         ));
         assert!(matches!(
             finish(),
-            Some(Request::ReadText(ClipboardKind::Clipboard, ..))
+            Some((Request::ReadText(ClipboardKind::Clipboard, ..), true))
         ));
         assert!(matches!(
             finish(),
-            Some(Request::SetPrimarySelection(text, _)) if text == "after paste"
+            Some((Request::SetPrimarySelection(text, _), false)) if text == "after paste"
         ));
         assert!(finish().is_none());
         assert!(worker.pending_write_deadline().is_none());
@@ -977,7 +1020,7 @@ mod tests {
         );
         assert!(matches!(
             finish_request(&idle, &worker.after_write),
-            Some(Request::SetPrimarySelection(text, _)) if text == "pending"
+            Some((Request::SetPrimarySelection(text, _), false)) if text == "pending"
         ));
     }
 
@@ -1002,7 +1045,7 @@ mod tests {
             retry_at: Some(Instant::now() + REQUEST_TIMEOUT),
             ..Default::default()
         };
-        let Some(Request::SetPrimarySelection(text, _)) =
+        let Some((Request::SetPrimarySelection(text, _), _)) =
             finish_request(&idle, &worker.after_write)
         else {
             panic!("newest copy must run first");
@@ -1014,13 +1057,14 @@ mod tests {
                 Instant::now() + REQUEST_TIMEOUT,
             )
             .unwrap();
-        let Some(Request::ReadText(kind, callback, _)) = finish_request(&idle, &worker.after_write)
+        let Some((Request::ReadText(kind, callback, _), ordered_after_copy)) =
+            finish_request(&idle, &worker.after_write)
         else {
             panic!("paste must run after the copy");
         };
-        callback(backend.get(kind, true).ok());
+        callback(backend.get(kind, ordered_after_copy).ok());
         assert_eq!(receive.recv().unwrap().as_deref(), Some("newest"));
-        let Some(Request::SetPrimarySelection(text, _)) =
+        let Some((Request::SetPrimarySelection(text, _), _)) =
             finish_request(&idle, &worker.after_write)
         else {
             panic!("the later copy must run after the paste");
@@ -1052,6 +1096,49 @@ mod tests {
             assert!(backend.get(other, true).is_ok());
             assert_eq!(backend.get(kind, false).unwrap(), "fresh");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_completed_clipboard_failure_does_not_affect_a_paste_waiting_for_primary() {
+        let (clipboard, peer) = scripted_test_worker(&[
+            (b"\x02\x00copy", b"\x04"),
+            (b"\x02\x01selection", b"\x00"),
+            (b"\x01\x00", b"\x00external"),
+        ]);
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let (completed, result) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let kind = ClipboardKind::Clipboard;
+        begin_set_selections(
+            &worker,
+            vec![kind],
+            "copy".into(),
+            Box::new(move |outcome| {
+                completed.send(outcome).unwrap();
+                paused.recv_timeout(REQUEST_TIMEOUT).unwrap();
+            }),
+        )
+        .unwrap();
+        set_primary_selection(&worker, "selection".into()).unwrap();
+
+        let after_write = worker.after_write.clone();
+        let backend = WorkerBackend {
+            clipboard: Some(PlatformClipboard::Process(clipboard)),
+            ..Default::default()
+        };
+        let server = thread::spawn(move || run(requests, idle, &after_write, backend));
+        assert_eq!(
+            result.recv_timeout(REQUEST_TIMEOUT).unwrap(),
+            WriteOutcome::Failed
+        );
+        let paste = begin_get_text(&worker, kind, None, true).unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(receive(paste, REQUEST_TIMEOUT).unwrap(), "external");
+        drop(worker);
+        server.join().unwrap();
+        peer.join().unwrap();
     }
 
     #[test]
@@ -1235,7 +1322,8 @@ mod tests {
         let Request::SetSelections(_, written, _, _) = requests.recv().unwrap() else {
             panic!("expected write request");
         };
-        let Some(Request::GetText(kind, reply, _, _)) = finish_request(&idle, &worker.after_write)
+        let Some((Request::GetText(kind, reply, _, _), true)) =
+            finish_request(&idle, &worker.after_write)
         else {
             panic!("expected the deferred read");
         };
@@ -1271,7 +1359,7 @@ mod tests {
             panic!("expected the copy first");
         };
         assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        let Some(Request::ReadText(selected, callback, _)) =
+        let Some((Request::ReadText(selected, callback, _), true)) =
             finish_request(&idle, &worker.after_write)
         else {
             panic!("expected a pending paste");

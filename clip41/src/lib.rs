@@ -25,10 +25,15 @@ pub use worker_process::configure_platform_worker;
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 128 * 1024 * 1024;
 pub use worker_process::run_platform_worker;
 
+/// Release clipboard ownership and stop the platform helpers with a bounded
+/// wait.
 pub fn shutdown_platform_workers() {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
     #[cfg(target_os = "linux")]
-    raw_children::shutdown();
-    worker_process::shutdown_platform_workers();
+    let raw_children = raw_children::close();
+    #[cfg(not(target_os = "linux"))]
+    let raw_children = Vec::new();
+    worker_process::shutdown_platform_workers(raw_children, deadline);
 }
 
 #[macro_use]
@@ -522,7 +527,7 @@ fn bounded_clipboard_output(command: &mut std::process::Command) -> RawClipboard
             }
         }
         while Instant::now() < deadline {
-            if let Some(status) = child.lock().unwrap().try_wait().ok()? {
+            if let Some(status) = child.lock().unwrap().as_mut()?.try_wait().ok()? {
                 return if status.success() && !bytes.is_empty() {
                     Some(RawClipboardRead::Bytes(bytes))
                 } else if status.success()
@@ -543,6 +548,7 @@ fn bounded_clipboard_output(command: &mut std::process::Command) -> RawClipboard
 
 #[cfg(target_os = "linux")]
 mod raw_children {
+    use std::io;
     use std::process::Child;
     use std::process::ChildStderr;
     use std::process::ChildStdout;
@@ -550,43 +556,85 @@ mod raw_children {
     use std::process::Stdio;
     use std::sync::Arc;
     use std::sync::Mutex;
-    use std::sync::Weak;
 
-    type RawChild = Arc<Mutex<Child>>;
-    // None means shutdown has begun. Spawn and registration share the lock
-    // so shutdown cannot miss a child that has just been created.
-    static CHILDREN: Mutex<Option<Vec<Weak<Mutex<Child>>>>> = Mutex::new(Some(Vec::new()));
+    use crate::worker_process::WorkerChildren;
+    use crate::worker_process::kill_and_reap;
+
+    type RawChild = Arc<Mutex<Option<Child>>>;
+    static CHILDREN: WorkerChildren<Mutex<Option<Child>>> = WorkerChildren::new();
 
     pub(super) fn spawn(command: &mut Command) -> Option<(RawChild, ChildStdout, ChildStderr)> {
-        let mut registry = CHILDREN.lock().unwrap();
-        let children = registry.as_mut()?;
-        let mut child = command
+        start(&CHILDREN, command, Command::spawn)
+    }
+
+    fn start(
+        registry: &WorkerChildren<Mutex<Option<Child>>>,
+        command: &mut Command,
+        spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+    ) -> Option<(RawChild, ChildStdout, ChildStderr)> {
+        if registry.is_closed() {
+            return None;
+        }
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .ok()?;
+            .stderr(Stdio::piped());
+        let mut child = spawn(command).ok()?;
         let stdout = child.stdout.take().expect("piped clipboard stdout");
         let stderr = child.stderr.take().expect("piped clipboard stderr");
-        let child = Arc::new(Mutex::new(child));
-        children.retain(|child| child.strong_count() != 0);
-        children.push(Arc::downgrade(&child));
+        let child = Arc::new(Mutex::new(Some(child)));
+        if !registry.register(&child) {
+            reap(&child);
+            return None;
+        }
         Some((child, stdout, stderr))
     }
 
     pub(super) fn reap(child: &RawChild) {
-        let mut child = child.lock().unwrap();
-        if !matches!(child.try_wait(), Ok(Some(_))) {
-            let _ = child.kill();
-            let _ = child.wait();
+        let child = child.lock().unwrap().take();
+        if let Some(child) = child {
+            kill_and_reap(child);
         }
     }
 
-    pub(super) fn shutdown() {
-        let children = CHILDREN.lock().unwrap().take().unwrap_or_default();
-        for child in children.iter().filter_map(Weak::upgrade) {
-            reap(&child);
-        }
+    pub(super) fn close() -> Vec<Child> {
+        CHILDREN
+            .close()
+            .iter()
+            .filter_map(|child| child.lock().unwrap().take())
+            .collect()
+    }
+
+    #[test]
+    fn shutdown_closes_the_registry_while_a_raw_helper_is_starting() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let registry = Arc::new(WorkerChildren::new());
+        let (started, start_result) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let opener_registry = registry.clone();
+        let opener = std::thread::spawn(move || {
+            start(
+                &opener_registry,
+                Command::new("/bin/sleep").arg("30"),
+                |command| {
+                    let child = command.spawn()?;
+                    started.send(child.id()).unwrap();
+                    let _ = paused.recv();
+                    Ok(child)
+                },
+            )
+        });
+        let pid = start_result.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (completed, done) = mpsc::channel();
+        let shutdown = std::thread::spawn(move || completed.send(registry.close().is_empty()));
+        let closed_before_spawn = done.recv_timeout(Duration::from_secs(1)) == Ok(true);
+        resume.send(()).unwrap();
+        let _ = shutdown.join().unwrap();
+        assert!(opener.join().unwrap().is_none());
+        assert!(closed_before_spawn);
+        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
     }
 }
 

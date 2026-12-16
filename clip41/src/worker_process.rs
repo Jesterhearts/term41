@@ -51,62 +51,116 @@ const OCCUPIED: u8 = 4;
 const CONVERSION_FAILED: u8 = 5;
 const UNSUPPORTED: u8 = 6;
 static WORKER: OnceLock<PathBuf> = OnceLock::new();
-static CHILDREN: Mutex<WorkerChildren> = Mutex::new(WorkerChildren {
-    closed: false,
-    children: Vec::new(),
-});
+static CHILDREN: WorkerChildren<WorkerChild> = WorkerChildren::new();
 
 struct WorkerChild {
     child: Mutex<Option<Child>>,
     exchanges: mpsc::SyncSender<Exchange>,
 }
 
-struct WorkerChildren {
-    closed: bool,
-    children: Vec<Weak<WorkerChild>>,
+pub(super) struct WorkerChildren<T> {
+    children: Mutex<Option<Vec<Weak<T>>>>,
 }
 
-/// Ask platform workers to release clipboard ownership, then reap them.
-/// Once called, this process cannot start another platform clipboard worker.
-pub fn shutdown_platform_workers() {
-    let mut registry = CHILDREN.lock().unwrap();
-    registry.closed = true;
-    let children: Vec<_> = registry
-        .children
-        .drain(..)
-        .filter_map(|child| child.upgrade())
-        .collect();
-    drop(registry);
-    let deadline = Instant::now() + Duration::from_millis(300);
-    for worker in &children {
-        let (reply, _) = mpsc::sync_channel(1);
-        let _ = worker.exchanges.try_send((vec![SHUTDOWN], reply, deadline));
-    }
-    for worker in children {
-        if let Some(mut child) = worker.child.lock().unwrap().take() {
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) => break,
-                    Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(5));
-                    }
-                    _ => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                }
-            }
+impl<T> WorkerChildren<T> {
+    pub(super) const fn new() -> Self {
+        Self {
+            children: Mutex::new(Some(Vec::new())),
         }
     }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.children.lock().unwrap().is_none()
+    }
+
+    // Spawn can stall before producing a child. The caller must reap a child
+    // if shutdown closed the registry while that spawn was in progress.
+    pub(super) fn register(
+        &self,
+        child: &Arc<T>,
+    ) -> bool {
+        let mut registry = self.children.lock().unwrap();
+        let Some(children) = registry.as_mut() else {
+            return false;
+        };
+        children.retain(|child| child.strong_count() != 0);
+        children.push(Arc::downgrade(child));
+        true
+    }
+
+    pub(super) fn close(&self) -> Vec<Arc<T>> {
+        let children = self.children.lock().unwrap().take().unwrap_or_default();
+        children.iter().filter_map(Weak::upgrade).collect()
+    }
+}
+
+pub(super) fn shutdown_platform_workers(
+    raw_children: Vec<Child>,
+    deadline: Instant,
+) {
+    shutdown_children(&CHILDREN, raw_children, deadline);
+}
+
+fn shutdown_children(
+    registry: &WorkerChildren<WorkerChild>,
+    mut raw_children: Vec<Child>,
+    deadline: Instant,
+) {
+    let mut platform_children = Vec::new();
+    for worker in registry.close() {
+        let child = worker.child.lock().unwrap().take();
+        let Some(child) = child else { continue };
+        let (reply, _) = mpsc::sync_channel(1);
+        let _ = worker.exchanges.try_send((vec![SHUTDOWN], reply, deadline));
+        platform_children.push(child);
+    }
+    for child in &mut raw_children {
+        let _ = child.kill();
+    }
+    loop {
+        platform_children.retain_mut(child_still_running);
+        raw_children.retain_mut(child_still_running);
+        if platform_children.is_empty() && raw_children.is_empty() {
+            return;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5).min(remaining));
+    }
+    for child in &mut platform_children {
+        let _ = child.kill();
+    }
+    raw_children.extend(platform_children);
+    raw_children.retain_mut(child_still_running);
+    if !raw_children.is_empty() {
+        // A child can take longer to exit after a kill, for example if it is
+        // waiting in the kernel. The application can exit while we reap it.
+        let _ = std::thread::Builder::new()
+            .name("clipboard-reaper".into())
+            .spawn(move || {
+                for mut child in raw_children {
+                    let _ = child.wait();
+                }
+            });
+    }
+}
+
+fn child_still_running(child: &mut Child) -> bool {
+    !matches!(child.try_wait(), Ok(Some(_)))
 }
 
 fn stop_child(child: &WorkerChild) {
     let child = child.child.lock().unwrap().take();
-    if let Some(mut child) = child {
-        let _ = child.kill();
-        let _ = child.wait();
+    if let Some(child) = child {
+        kill_and_reap(child);
     }
+}
+
+pub(super) fn kill_and_reap(mut child: Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Use a subprocess of the application to enforce clipboard deadlines.
@@ -139,8 +193,16 @@ impl ProcessClipboard {
         command: &mut Command,
         deadline: Instant,
     ) -> Result<Self, Error> {
-        let mut registry = CHILDREN.lock().unwrap();
-        if registry.closed {
+        Self::start(&CHILDREN, command, Command::spawn, deadline)
+    }
+
+    fn start(
+        registry: &WorkerChildren<WorkerChild>,
+        command: &mut Command,
+        spawn: impl FnOnce(&mut Command) -> io::Result<Child>,
+        deadline: Instant,
+    ) -> Result<Self, Error> {
+        if registry.is_closed() {
             return Err(platform_error("Clipboard worker is shutting down"));
         }
         check_deadline(deadline)?;
@@ -152,12 +214,11 @@ impl ProcessClipboard {
 
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(platform_error)?;
+            .stderr(Stdio::null());
+        let mut child = spawn(command).map_err(platform_error)?;
         let input = child.stdin.take().expect("piped clipboard worker input");
         let output = child.stdout.take().expect("piped clipboard worker output");
         let (exchanges, requests) = mpsc::sync_channel(1);
@@ -165,13 +226,13 @@ impl ProcessClipboard {
             child: Mutex::new(Some(child)),
             exchanges,
         });
-        registry.children.retain(|child| child.strong_count() != 0);
-        registry.children.push(Arc::downgrade(&child));
-        drop(registry);
         let mut clipboard = Self {
             child,
             failed: false,
         };
+        if !registry.register(&clipboard.child) {
+            return Err(platform_error("Clipboard worker is shutting down"));
+        }
         std::thread::Builder::new()
             .name("clipboard-transport".into())
             .spawn(move || run_transport(input, output, requests))
@@ -583,6 +644,46 @@ fn open_test_worker(script: &str) -> ProcessClipboard {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_closes_the_registry_while_a_platform_worker_is_starting() {
+        let registry = Arc::new(WorkerChildren::new());
+        let (started, start) = mpsc::channel();
+        let (resume, paused) = mpsc::channel();
+        let opener_registry = registry.clone();
+        let opener = std::thread::spawn(move || {
+            ProcessClipboard::start(
+                &opener_registry,
+                Command::new("/bin/sleep").arg("30"),
+                |command| {
+                    let child = command.spawn()?;
+                    started.send(child.id()).unwrap();
+                    let _ = paused.recv();
+                    Ok(child)
+                },
+                Instant::now() + Duration::from_secs(3),
+            )
+        });
+        let pid = start.recv_timeout(Duration::from_secs(3)).unwrap();
+        let (completed, done) = mpsc::channel();
+        let shutdown = std::thread::spawn(move || {
+            shutdown_children(
+                &registry,
+                Vec::new(),
+                Instant::now() + Duration::from_millis(300),
+            );
+            completed.send(()).unwrap();
+        });
+        let completed_before_spawn = done.recv_timeout(Duration::from_secs(1)).is_ok();
+        resume.send(()).unwrap();
+        shutdown.join().unwrap();
+        assert!(matches!(
+            opener.join().unwrap(),
+            Err(Error::Unknown { description }) if description == "Clipboard worker is shutting down"
+        ));
+        assert!(completed_before_spawn);
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
 
     #[test]
     fn unsupported_and_missing_selections_have_distinct_worker_replies() {
