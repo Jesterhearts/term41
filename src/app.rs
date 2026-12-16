@@ -457,7 +457,7 @@ impl AppHost {
         };
         for address in canceled {
             if let Some(host) = self.live_window_mut(address) {
-                host.modals.quit_recording_review = false;
+                host.modals.reset_quit_recording_review();
                 crate::window_host::send(&mut host.render, RenderEvent::CancelQuitWindow);
             }
         }

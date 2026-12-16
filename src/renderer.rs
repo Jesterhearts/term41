@@ -3275,7 +3275,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
         )));
         assert!(!renderer.should_exit);
         assert!(window.input.endpoints[&id].recorder.is_capturing());
-        window.modals.quit_recording_review = false;
+        window.modals.reset_quit_recording_review();
         renderer.handle_render_event(&RenderEvent::CancelQuitWindow);
         renderer.handle_render_event(&RenderEvent::ReviewQuitWindow);
         for event in messages.try_iter() {

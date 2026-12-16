@@ -396,6 +396,16 @@ pub(crate) enum RecordingPopupState {
     },
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) enum QuitRecordingReview {
+    Reviewing,
+    Approved {
+        recorders: Vec<(TabId, RecorderControl)>,
+        confirmed_failures: usize,
+    },
+    Committed,
+}
+
 pub(crate) enum TabRecordingClose {
     Tab(TabId),
     OtherTabs { keep: TabId, tabs: Vec<TabId> },
@@ -805,12 +815,19 @@ pub(crate) struct ModalRuntime {
     pub(crate) recording_close_tabs: Option<TabRecordingClose>,
     pub(super) recording_close_failures: Vec<String>,
     #[cfg(any(target_os = "macos", test))]
-    pub(crate) quit_recording_review: bool,
+    pub(crate) quit_recording_review: Option<QuitRecordingReview>,
     pub(crate) queued_permission_requests: VecDeque<(TabId, PermissionRequest)>,
     pub(crate) toast_deadline: Option<Instant>,
 }
 
 impl ModalRuntime {
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn reset_quit_recording_review(&mut self) {
+        if self.quit_recording_review.take().is_some() {
+            self.recording_close_failures.clear();
+        }
+    }
+
     pub(crate) fn invalidate_history_lookup(&mut self) -> u64 {
         self.history_deletion_opening = false;
         self.history_lookup_generation = self.history_lookup_generation.wrapping_add(1);
