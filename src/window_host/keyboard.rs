@@ -933,7 +933,7 @@ mod tests {
         assert_eq!(
             capture_pty_input(writer, &mut reader, timeout),
             b"\x1bOx\x1bOx\x1b[A\x1b[A\x1bOn\x1bOn\x1bOu\x1bOu88\x1b[A\x1b[A\x1b[57419;1:1u\x1b[57419;1:2u\x1b[57419;1:3u\
-              \x1b[57427;1:1u\x1b[57427;1:2u\x1b[57427;1:3u|"
+              \x1b[1;1:1E\x1b[1;1:2E\x1b[1;1:3E|"
         );
     }
 
