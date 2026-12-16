@@ -296,12 +296,12 @@ fn disconnected_lua_owner_stops_a_blocked_shell_command() {
     use std::os::unix::process::CommandExt;
     use std::time::Instant;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("lua's worker ")
+        .tempdir()
+        .unwrap();
     let pid_file = dir.path().join("command.pid");
-    let source = format!(
-        "os.execute([=[sleep 30 & echo $! > '{}'; wait]=])",
-        pid_file.display()
-    );
+    let source = blocked_linux_shell_script(&pid_file);
     let mut worker = Command::new(TERM41)
         .arg("--internal-lua-worker")
         .arg(dir.path().join("inline.lua"))
@@ -354,18 +354,24 @@ fn disconnected_lua_owner_stops_a_blocked_shell_command() {
 #[cfg(any(target_os = "linux", windows))]
 #[test]
 fn lua_timeout_terminates_the_workers_running_shell_command() {
+    #[cfg(target_os = "linux")]
+    let dir = tempfile::Builder::new()
+        .prefix("lua's worker ")
+        .tempdir()
+        .unwrap();
+    #[cfg(windows)]
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("test.lua");
     let pid_file = dir.path().join("command.pid");
     #[cfg(target_os = "linux")]
-    let command = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+    let source = blocked_linux_shell_script(&pid_file);
     #[cfg(windows)]
-    let command = format!(
-        "powershell.exe -NoProfile -Command \"[IO.File]::WriteAllText('{}',[string]$PID); \
-         Start-Sleep -Seconds 30\"",
+    let source = format!(
+        "os.execute([=[powershell.exe -NoProfile -Command \
+         \"[IO.File]::WriteAllText('{}',[string]$PID); Start-Sleep -Seconds 30\"]=])",
         pid_file.display().to_string().replace('\'', "''"),
     );
-    fs::write(&script, format!("os.execute([=[{command}]=])")).unwrap();
+    fs::write(&script, source).unwrap();
     let (send, updates) = mpsc::channel();
     send.send(scripting::ScriptInput::default()).unwrap();
     let error = supervise(
@@ -387,6 +393,28 @@ fn lua_timeout_terminates_the_workers_running_shell_command() {
         .parse()
         .unwrap();
     assert_shell_stopped(pid);
+}
+
+#[cfg(target_os = "linux")]
+fn blocked_linux_shell_script(pid_file: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut command = b"sleep 30 & echo $! > '".to_vec();
+    let path = pid_file.as_os_str().as_bytes();
+    for (index, part) in path.split(|&byte| byte == b'\'').enumerate() {
+        if index != 0 {
+            command.extend_from_slice(b"'\\''");
+        }
+        command.extend_from_slice(part);
+    }
+    command.extend_from_slice(b"'; wait");
+    // Lua needs its own quoting after the shell path is quoted.
+    let literal: String = command
+        .into_iter()
+        .flat_map(std::ascii::escape_default)
+        .map(char::from)
+        .collect();
+    format!("os.execute(\"{literal}\")")
 }
 
 #[cfg(target_os = "linux")]

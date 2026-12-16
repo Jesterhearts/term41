@@ -503,9 +503,12 @@ fn run_charset_demo(out: &mut impl Write) -> io::Result<()> {
         out,
         "NRCM British pound sign: \x1b[?42h\x1b(A#\x1b(B\x1b[?42l",
     )?;
-    out.write_all(b"\r\n8-bit text mode GR sample: \x1b%@\xa1\xb0\x1b%G")?;
-    out.flush()?;
-    line(out, "")?;
+    blank(out)?;
+    #[cfg(windows)]
+    // Windows console stdout requires UTF-8, even for terminal escape sequences.
+    line(out, "8-bit GR reference (shown in UTF-8): \u{00a1}\u{00b0}")?;
+    #[cfg(not(windows))]
+    out.write_all(b"8-bit text mode GR sample: \x1b%@\xa1\xb0\x1b%G\r\n")?;
     Ok(())
 }
 
@@ -515,6 +518,15 @@ fn charset_demo_designates_dec_supplemental_before_using_ss3() {
     run_charset_demo(&mut out).unwrap();
     let sample = b"\x1b+%5DEC Supplemental via G3/SS3: \x1bO0";
     assert!(out.windows(sample.len()).any(|window| window == sample));
+}
+
+#[cfg(windows)]
+#[test]
+fn charset_demo_uses_utf8_for_windows_console_output() {
+    let mut out = Vec::new();
+    run_charset_demo(&mut out).unwrap();
+    let text = std::str::from_utf8(&out).unwrap();
+    assert!(text.contains("8-bit GR reference (shown in UTF-8): \u{00a1}\u{00b0}"));
 }
 
 fn run_drcs_demo(out: &mut impl Write) -> io::Result<()> {
