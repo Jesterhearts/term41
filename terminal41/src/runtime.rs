@@ -168,8 +168,9 @@ pub(crate) fn run_terminal_thread(
         }
 
         if drained.is_some() {
-            batch_effects
-                .extend(processor.finish_input(TerminalAccess::Shared(&mut terminal.lock())));
+            batch_effects.extend(
+                processor.finish_input_with_access(TerminalAccess::Shared(&mut terminal.lock())),
+            );
         }
         if !batch_effects.is_empty() {
             deliver_effects(batch_effects);

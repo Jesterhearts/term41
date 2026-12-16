@@ -525,7 +525,7 @@ pub(crate) fn spawn_session(
                         .then(|| worker_foreground.process_group())
                         .flatten();
                     effects.bell |= pending.extend(requests, process_group);
-                    effects.host_bytes.append(&mut pending.files.host_bytes);
+                    effects.append_host_bytes(std::mem::take(&mut pending.files.host_bytes));
                     drop(pending);
                     if notify {
                         events.send(AppEvent::Tab(id, TabMessage::PermissionRequestsReady));

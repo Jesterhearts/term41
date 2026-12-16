@@ -14,9 +14,10 @@ pub struct ItermDownload {
 /// Host-facing side effects produced while applying terminal input.
 #[derive(Debug, Default)]
 pub struct TerminalEffects {
-    /// Bytes that must be written back to the PTY, such as query replies.
+    /// Unguarded PTY reply bytes to write before `clipboard_replies`.
     pub host_bytes: Vec<u8>,
-    /// Ordered clipboard replies, with foreground checks for approved reads.
+    /// Ordered PTY replies after `host_bytes`, including guarded clipboard
+    /// replies and any unguarded replies generated after them.
     pub clipboard_replies: Vec<ClipboardReply>,
     /// True when terminal state changed in a way that can affect host-side
     /// input routing or cached editor UI.
@@ -41,6 +42,20 @@ pub struct TerminalEffects {
 }
 
 impl TerminalEffects {
+    /// Append unguarded PTY reply bytes after all replies already in this
+    /// batch.
+    pub fn append_host_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+    ) {
+        if self.clipboard_replies.is_empty() {
+            self.host_bytes.extend(bytes);
+        } else if !bytes.is_empty() {
+            self.clipboard_replies
+                .push(ClipboardReply::unguarded(bytes));
+        }
+    }
+
     pub(crate) fn offer_clipboard_approval(
         &mut self,
         approval: ClipboardApproval,
@@ -86,12 +101,7 @@ impl TerminalEffects {
         &mut self,
         other: Self,
     ) {
-        if self.clipboard_replies.is_empty() {
-            self.host_bytes.extend(other.host_bytes);
-        } else if !other.host_bytes.is_empty() {
-            self.clipboard_replies
-                .push(ClipboardReply::unguarded(other.host_bytes));
-        }
+        self.append_host_bytes(other.host_bytes);
         self.clipboard_replies.extend(other.clipboard_replies);
         self.input_context_changed |= other.input_context_changed;
         self.text_area_changed |= other.text_area_changed;
@@ -103,6 +113,7 @@ impl TerminalEffects {
         for request in other.clipboard_requests {
             self.offer_clipboard_approval(request);
         }
+        let mut denied_file_replies = Vec::new();
         for request in other.kitty_file_requests {
             if self
                 .kitty_file_requests
@@ -114,9 +125,10 @@ impl TerminalEffects {
             if self.kitty_file_requests.len() < MAX_PERMISSION_REQUESTS {
                 self.kitty_file_requests.push(request);
             } else {
-                crate::graphics::deny_kitty_file_request(request, &mut self.host_bytes);
+                crate::graphics::deny_kitty_file_request(request, &mut denied_file_replies);
             }
         }
+        self.append_host_bytes(denied_file_replies);
         let available = MAX_PERMISSION_REQUESTS.saturating_sub(self.iterm_downloads.len());
         self.dropped_iterm_downloads = self
             .dropped_iterm_downloads

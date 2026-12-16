@@ -289,6 +289,16 @@ impl TerminalProcessor {
             .1
     }
 
+    /// Finish the PTY output stream and apply any trailing legacy graphic
+    /// bytes. Call this at EOF, after passing all available bytes to
+    /// [`Self::process_bytes`].
+    pub fn finish_input(
+        &mut self,
+        terminal: &mut Terminal,
+    ) -> TerminalEffects {
+        self.finish_input_with_access(TerminalAccess::Exclusive(terminal))
+    }
+
     pub(crate) fn process(
         &mut self,
         mut access: TerminalAccess<'_, '_>,
@@ -299,10 +309,13 @@ impl TerminalProcessor {
         let terminal = access.terminal();
         let viewport_before = (terminal.viewport.cols, terminal.viewport.rows);
         let mut viewport_changed_during_batch = false;
-        let mut effects = TerminalEffects::default();
         // Committed host changes precede the commands in this PTY batch,
-        // including commands that disable future reports.
-        drain_host_reports(terminal, &mut effects);
+        // including commands that disable future reports. Keep their effects
+        // separate so later PTY replies cannot bypass guarded clipboard
+        // replies.
+        let mut host_effects = TerminalEffects::default();
+        drain_host_reports(terminal, &mut host_effects);
+        let mut effects = TerminalEffects::default();
         let mut root_offset = 0;
         terminal.active.defer_palette_rows = true;
         terminal.stash.defer_palette_rows = true;
@@ -484,6 +497,10 @@ impl TerminalProcessor {
                 size.write_resize_report(terminal.modes.c1_mode, &mut effects.host_bytes);
             }
         }
+        if !host_effects.is_empty() {
+            host_effects.extend(effects);
+            effects = host_effects;
+        }
         (root_offset, effects)
     }
 
@@ -493,7 +510,7 @@ impl TerminalProcessor {
             || self.frames[0].parser.has_buffered_work()
     }
 
-    pub(crate) fn finish_input(
+    pub(crate) fn finish_input_with_access(
         &mut self,
         access: TerminalAccess<'_, '_>,
     ) -> TerminalEffects {
@@ -574,6 +591,22 @@ mod tests {
         replay.process(b"\x1bP1;0;1!zE1A0\x1b\\");
         replay.process(b"\x1b[1*zA");
         assert_eq!(replay.row_text(0), direct.row_text(0));
+    }
+
+    #[test]
+    fn standalone_eof_flushes_a_trailing_legacy_byte_once() {
+        let mut processor = TerminalProcessor::new();
+        let mut term = TestTerm::new_80x24();
+        let mut legacy = TestTerm::new_80x24();
+        legacy.process(b"\xe9\n");
+        assert_ne!(legacy.cell_char(0, 0), ' ');
+
+        processor.process_bytes(&mut term.inner, b"\xe9");
+        assert_eq!(term.cell_char(0, 0), ' ');
+        processor.finish_input(&mut term.inner);
+        processor.finish_input(&mut term.inner);
+
+        assert_eq!(term.row_text(0), legacy.row_text(0));
     }
 
     #[test]

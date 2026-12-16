@@ -340,12 +340,7 @@ fn respond_to_read(
 ) {
     let encode = || encode_osc52_response(text, &request.selector, request.c1_mode);
     match &request.origin {
-        ClipboardReadOrigin::Automatic if output.clipboard_replies.is_empty() => {
-            output.host_bytes.extend(encode());
-        }
-        ClipboardReadOrigin::Automatic => output
-            .clipboard_replies
-            .push(ClipboardReply::unguarded(encode())),
+        ClipboardReadOrigin::Automatic => output.append_host_bytes(encode()),
         ClipboardReadOrigin::Approved(_, foreground, group)
             if foreground.process_group() == Some(*group) =>
         {
@@ -660,7 +655,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn approved_osc52_reads_keep_an_allowed_write_between_their_replies() {
+    fn approved_osc52_replies_preserve_clipboard_operations_and_pty_reply_order() {
         use pty_pipe41::LaunchCommand;
         use pty_pipe41::Pty;
         use pty_pipe41::PtyLaunchOptions;
@@ -715,14 +710,21 @@ mod tests {
         assert_eq!(term.effects.clipboard_replies.len(), 1);
         assert!(term.effects.host_bytes.is_empty());
         second.approve(Some((foreground, group)), |_| {}).unwrap();
-        term.process(b"");
-        assert_eq!(term.effects.clipboard_replies.len(), 3);
+        term.process(b"\x1b[5n\x1b]52;c;?\x07\x1b[6n");
+        assert_eq!(term.effects.clipboard_replies.len(), 4);
         assert_eq!(
             term.effects.clipboard_replies[1].bytes,
             b"\x1b]52;c;bmV3\x1b\\"
         );
         assert_eq!(term.effects.clipboard_replies[2].bytes, b"\x1b]52;p;\x1b\\");
+        assert!(term.effects.clipboard_replies[0].foreground.is_some());
+        assert!(term.effects.clipboard_replies[1].foreground.is_some());
         assert!(term.effects.clipboard_replies[2].foreground.is_none());
+        assert_eq!(
+            term.effects.clipboard_replies[3].bytes,
+            b"\x1b[0n\x1b]52;c;bmV3\x1b\\\x1b[1;1R"
+        );
+        assert!(term.effects.clipboard_replies[3].foreground.is_none());
         assert!(term.effects.host_bytes.is_empty());
     }
 
