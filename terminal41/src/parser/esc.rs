@@ -229,6 +229,7 @@ fn apply_screen_alignment_test(
     let bg = palette.bg;
     grid::sized::erase_split_at(&mut screen.grid, first_visible);
     grid::sized::erase_split_at(&mut screen.grid, end);
+    screen.grid.clear_predecessor_wrap(first_visible);
     for local in first_visible..end {
         screen.grid.track_selection_row(local);
         let row = &mut screen.grid.rows[local];
@@ -449,7 +450,6 @@ pub(crate) fn esc_apply(
             apply_esc_next_line(screen, &screen_view, !on_alt_screen);
         }
         ParsedEscAction::SetTabStop => {
-            clamp_cursor_to_row_width(screen, viewport);
             let col = visible_cursor_column(screen, viewport) as usize;
             if col < screen.tab_stops.len() {
                 screen.tab_stops[col] = true;
@@ -651,6 +651,50 @@ mod tests {
     }
 
     // -- esc_dispatch ------------------------------------------------------
+
+    #[test]
+    fn hts_preserves_pending_wrap() {
+        let mut term = crate::test_support::TestTerm::new(5, 3, 100, 16, 8);
+        term.process(b"\x1b[3gABCDE\x1bHX");
+
+        assert!(term.active.tab_stops[4]);
+        assert_eq!(term.row_text(0), "ABCDE");
+        assert_eq!(term.cell_char(1, 0), 'X');
+    }
+
+    #[test]
+    fn decaln_keeps_replaced_rows_separate_from_scrollback() {
+        let mut term = crate::test_support::TestTerm::new(4, 2, 10, 16, 8);
+        term.process(b"abcde\r\n\x1b#8");
+        assert_eq!(term.row_text(0), "EEEE");
+        assert_eq!(term.row_text(1), "EEEE");
+
+        term.resize(8, 2);
+        assert_eq!(term.grid_row(0).cells().concat().trim_end(), "abcd");
+        assert_eq!(term.grid_row(1).cells().concat().trim_end(), "EEEE");
+    }
+
+    #[test]
+    fn index_scroll_does_not_join_new_text_to_a_fixed_footer() {
+        use crate::selection::SelectionMode;
+        use crate::selection::extend_selection;
+        use crate::selection::selection_text;
+        use crate::selection::start_selection;
+
+        let mut term = crate::test_support::TestTerm::new(4, 4, 100, 16, 8);
+        term.process(b"\x1b[3;1HABCDE\x1b[2;3r\x1b[3;1H\x1bDXYZ");
+
+        for width in [4, 8] {
+            term.resize(width, 4);
+            let start =
+                start_selection(&term.active, &term.viewport, 0, 1, SelectionMode::Char).unwrap();
+            let selection = extend_selection(&start, &term.active, &term.viewport, 0, 3);
+            assert_eq!(
+                selection_text(selection.as_ref(), &term.active).as_deref(),
+                Some("ABCD\nXYZ\nE"),
+            );
+        }
+    }
 
     #[test]
     fn set_tab_stop_at_pending_status_line_wrap_uses_last_visible_column() {

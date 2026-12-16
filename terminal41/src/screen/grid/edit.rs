@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use font41::attrs::CellAttrs;
+
 use super::sized;
 use crate::Viewport;
 use crate::image::PlacedImage;
@@ -63,6 +65,14 @@ fn clear_row_selective(
         grid.default_bg,
         grid.default_bg_source,
     );
+    if grid.rows[row].wrapped
+        && !grid.rows[row]
+            .attrs
+            .iter()
+            .any(|attrs| attrs.contains(CellAttrs::PROTECTED))
+    {
+        grid.clear_predecessor_wrap(row + 1);
+    }
 }
 
 fn clear_row_range_selective(
@@ -240,9 +250,8 @@ pub(crate) fn erase_in_line(
             let end = col.saturating_add(1).min(cols);
             clear_row_range(grid, active, 0..end);
             clear_anchored_cells(images, active, active + 1, 0, end);
-            if end == cols && grid.rows[active].wrapped {
-                grid.rows[active].wrapped = false;
-                grid.rows[active].wrap_end = None;
+            if end >= grid.rows[active].line_attr.display_cols(viewport.cols) as usize {
+                grid.clear_predecessor_wrap(active + 1);
             }
         }
         2 => {
@@ -371,4 +380,37 @@ pub(crate) fn erase_chars(
 
     clear_row_range(grid, active, col..end);
     clear_anchored_cells(images, active, active + 1, col, end);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn full_selective_display_erase_breaks_wrap_on_rows_without_protected_cells() {
+        let mut term = TestTerm::new(4, 3, 100, 16, 8);
+        term.process(b"ABCDE\x1b[H\x1b[?2JNEW\x1b[2;1HX");
+
+        term.resize(8, 3);
+        assert_eq!(term.row_text(0).trim_end(), "NEW");
+        assert_eq!(term.row_text(1).trim_end(), "X");
+    }
+
+    #[test]
+    fn full_selective_display_erase_preserves_wrap_on_rows_with_protected_cells() {
+        let mut term = TestTerm::new(4, 3, 100, 16, 8);
+        term.process(b"\x1b[1\"qABCDE\x1b[H\x1b[?2J");
+
+        term.resize(8, 3);
+        assert_eq!(term.row_text(0).trim_end(), "ABCDE");
+    }
+
+    #[test]
+    fn erase_to_cursor_breaks_wrap_at_the_end_of_a_double_width_line() {
+        let mut term = TestTerm::new(8, 3, 100, 16, 8);
+        term.process(b"\x1b#6ABCDE\x1b[1;4H\x1b[1K");
+
+        assert!(!term.visible_row(0).wrapped);
+        assert_eq!(term.cell_char(1, 0), 'E');
+    }
 }

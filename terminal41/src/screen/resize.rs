@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::Screen;
+use super::cancel_saved_interior_margin_wrap;
 use super::grid;
 use super::grid::Cursor;
 use super::grid::Grid;
@@ -19,6 +20,7 @@ use crate::image::rebase_images_after_front_trim;
 use crate::metadata::TerminalMetadata;
 use crate::metadata::restore_command_meta_positions;
 use crate::metadata::track_command_meta_positions;
+use crate::parser::current_row_display_cols;
 
 /// Resize a single screen to new dimensions.
 ///
@@ -48,6 +50,16 @@ pub(crate) fn resize_screen(
         cols: new_cols,
         top: 0,
     };
+    let margin_end = screen.right_margin.saturating_add(1);
+    if screen.cursor.col == margin_end
+        && screen.last_char.is_some()
+        && margin_end < current_row_display_cols(screen, &old_viewport)
+    {
+        // The one-past-margin position becomes usable when resize resets
+        // margins.
+        screen.cursor.col = screen.right_margin;
+    }
+    cancel_saved_interior_margin_wrap(screen, &old_viewport);
     let top = reading_position(screen, &old_viewport).map(|position| position.top as usize);
     let completed_rows = screen.archive.rendered_rows();
     let mut active_top = top.and_then(|row| row.checked_sub(completed_rows));
@@ -266,6 +278,22 @@ mod tests {
     use crate::screen::row::LineAttr;
     use crate::test_support::TestTerm;
     use crate::test_support::place_test_image;
+
+    #[test]
+    fn height_resize_keeps_the_visible_column_of_pending_side_margin_wrap() {
+        for page_memory in [b"".as_slice(), b"\x1b[1U"] {
+            let mut term = TestTerm::new(8, 4, 100, 16, 8);
+            term.process(page_memory);
+            term.process(b"\x1b[?69h\x1b[3;6s\x1b[1;6HX\x1b7");
+
+            term.resize(8, 5);
+            term.process(b"y");
+            assert_eq!(term.row_text(0), "     y  ");
+
+            term.process(b"\x1b[2;1H\x1b8z");
+            assert_eq!(term.row_text(0), "     z  ");
+        }
+    }
 
     #[test]
     fn resize_preserves_origin_mode_cursor_on_an_implicit_blank_row() {

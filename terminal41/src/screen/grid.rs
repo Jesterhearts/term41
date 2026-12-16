@@ -163,7 +163,7 @@ impl Grid {
         self.clear_predecessor_wrap(first + bottom as usize + 1);
     }
 
-    fn clear_predecessor_wrap(
+    pub(crate) fn clear_predecessor_wrap(
         &mut self,
         row: usize,
     ) {

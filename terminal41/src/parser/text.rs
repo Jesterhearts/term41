@@ -94,6 +94,10 @@ pub(super) fn advance_line(
             return;
         }
         let region = scroll::margin_scroll_region(screen, viewport);
+        if let scroll::ScrollRegion::Rows { bottom, .. } = region {
+            // An explicit line advance does not continue into the fixed footer.
+            screen.grid.clear_scroll_bottom_wrap(viewport, bottom);
+        }
         scroll::scroll_up(screen, viewport, region, 1, preserve_top_origin_scrollback);
     } else if screen.cursor.row < viewport.rows - 1 {
         screen.cursor.row += 1;
