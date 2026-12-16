@@ -345,10 +345,9 @@ fn command_word_completion_matches(
     let mut catalog = editor.completion_catalog.borrow_mut();
     if !std::sync::Arc::ptr_eq(&catalog.source, &settings.command_words) {
         catalog.source = settings.command_words.clone();
-        catalog.sorted = settings.command_words.to_vec();
-        catalog
-            .sorted
-            .sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        let mut sorted = settings.command_words.to_vec();
+        sorted.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+        catalog.sorted = sorted.into();
     }
     let words = command_words(&entries, settings, &catalog.sorted);
     let mut candidates = prefix_then_fuzzy_completion_candidates(
@@ -564,7 +563,7 @@ fn dedupe_completion_candidates(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CommandCatalog {
     source: std::sync::Arc<[String]>,
-    sorted: Vec<String>,
+    sorted: std::sync::Arc<[String]>,
 }
 
 #[derive(Debug, Clone, Default)]

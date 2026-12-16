@@ -1,3 +1,4 @@
+use commands41::CommandEditorCursorStyle;
 use commands41::CommandLineView;
 use pty_pipe41::InputDelivery;
 use pty_pipe41::PtyWriter;
@@ -383,6 +384,7 @@ pub(crate) fn sync_shell_input(
     let replace = bash_replay && multiline_arrow && (text != &view.text || *cursor != view.cursor);
     let edit = if replace {
         super::shell_edit::bash_replace_buffer(&view.text, view.cursor)
+            .map(|(edit, suffix)| (edit, suffix, view.cursor))
     } else {
         super::shell_edit::shell_edit_bytes(
             text,
@@ -392,10 +394,27 @@ pub(crate) fn sync_shell_input(
             insertion_mode,
             app_cursor,
         )
-        .map(|edit| (edit, 0..0))
+        .map(|edit| (edit, view.cursor))
+        .or_else(|error| {
+            if error != ShellEditError::RequiresShell
+                || !matches!(policy, ShellEditPolicy::Paste)
+                || view.cursor_style != CommandEditorCursorStyle::Block
+            {
+                return Err(error);
+            }
+            super::shell_edit::paste_with_unmoved_shell_cursor(
+                text,
+                *cursor,
+                &view.text,
+                view.cursor,
+                insertion_mode,
+                app_cursor,
+            )
+        })
+        .map(|(edit, cursor)| (edit, 0..0, cursor))
     };
     match edit {
-        Ok((edit, suffix)) => {
+        Ok((edit, suffix, cursor_after_edit)) => {
             let mut terminal = target.terminal.lock();
             if terminal.shell_prompt_id() != target.shell_editing.prompt
                 || terminal.modes.bracketed_paste != bracketed_paste
@@ -442,7 +461,12 @@ pub(crate) fn sync_shell_input(
                 crate::reset_viewport_and_invalidate(&mut terminal);
                 crate::unpark_thread_if_started(&target.terminal_thread);
             }
-            target.shell_editing.sent = Some((view.text.clone(), view.cursor));
+            if cursor_after_edit != view.cursor {
+                keep_shell_cursor(&mut target.command_editor, view, cursor_after_edit);
+            }
+            if text != &view.text || *cursor != view.cursor {
+                target.shell_editing.sent = Some((view.text.clone(), view.cursor));
+            }
             target.shell_editing.confirmed = Some(target.command_editor.clone());
             Ok(true)
         }
@@ -451,12 +475,7 @@ pub(crate) fn sync_shell_input(
         {
             // Escape can change modes without simulating a Unicode motion.
             // Keep both cursors at the byte boundary the shell already holds.
-            commands41::set_cursor(&mut target.command_editor, *cursor);
-            view.cursor = *cursor;
-            view.selection = None;
-            view.completion = None;
-            view.candidates.clear();
-            view.candidate_index = 0;
+            keep_shell_cursor(&mut target.command_editor, view, *cursor);
             target.shell_editing.confirmed = Some(target.command_editor.clone());
             Ok(true)
         }
@@ -491,6 +510,19 @@ pub(crate) fn sync_shell_input(
             Err(error)
         }
     }
+}
+
+fn keep_shell_cursor(
+    editor: &mut commands41::CommandEditor,
+    view: &mut CommandLineView,
+    cursor: usize,
+) {
+    commands41::set_cursor(editor, cursor);
+    view.cursor = cursor;
+    view.selection = None;
+    view.completion = None;
+    view.candidates.clear();
+    view.candidate_index = 0;
 }
 
 fn handoff_shell_cancel(target: &mut InputEndpoint) -> Result<bool, &'static str> {
@@ -782,6 +814,62 @@ pub(super) mod tests {
         assert_eq!(
             read_pty_until(&mut reader, b"\r", timeout),
             b"echo 'hello' 'world'\r"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn vim_normal_clipboard_paste_leaves_the_cursor_on_the_last_character() {
+        use std::time::Duration;
+
+        use winit::keyboard::Key;
+        use winit::keyboard::ModifiersState;
+
+        use super::super::TabId;
+        use super::super::input::editor::EditorInputOrigin;
+        use super::super::input::editor::handle_command_editor_input;
+        use super::super::insert_command_editor_text;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.command_editor_config.enabled = true;
+            state.command_editor_config.vim_mode = true;
+        }
+
+        let timeout = Duration::from_secs(5);
+        assert!(insert_command_editor_text(&mut host, tab, "ab".into()).unwrap());
+        assert_eq!(read_pty_until(&mut reader, b"\x1b[D", timeout), b"ab\x1b[D");
+        assert_eq!(
+            host.render.input_state.lock().command_editor_views[&tab].cursor,
+            1
+        );
+        assert!(
+            handle_command_editor_input(
+                &mut host,
+                tab,
+                &Key::Character("x".into()),
+                ModifiersState::empty(),
+                None,
+                EditorInputOrigin::Keyboard,
+            )
+            .unwrap()
+        );
+        let delete = b"\x1b[C\x7f\x1b[D";
+        assert_eq!(read_pty_until(&mut reader, delete, timeout), delete);
+        assert_eq!(
+            host.render.input_state.lock().command_editor_views[&tab].text,
+            "a"
         );
     }
 

@@ -24,6 +24,7 @@ pub use editing::selected_text;
 pub use editing::set_cursor;
 pub use history::HistoryEntry;
 pub use history::HistorySource;
+pub use history::has_unsupported_shell_controls;
 pub use syntax::HighlightKind;
 pub use syntax::HighlightSpan;
 pub use syntax::highlight_shell;
@@ -48,6 +49,8 @@ pub struct EditorSettings {
     pub command_paths: std::sync::Arc<std::collections::BTreeMap<String, String>>,
     pub command_completions: Vec<CommandCompletion>,
     pub history_entries: Vec<HistoryEntry>,
+    /// Keep external pastes on a character in Vim normal mode.
+    pub vim_mode: bool,
     pub current_dir: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
     pub max_history: usize,
@@ -75,6 +78,7 @@ impl Default for EditorSettings {
             command_paths: Default::default(),
             command_completions: Vec::new(),
             history_entries: Vec::new(),
+            vim_mode: false,
             current_dir: None,
             home_dir: std::env::var_os("HOME")
                 .filter(|home| !home.is_empty())
@@ -146,6 +150,8 @@ pub enum CommandEditorCursorStyle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorInput {
     Insert(String),
+    /// Insert clipboard text as a separate undo step.
+    Paste(String),
     Vim(VimKey),
     Enter,
     Backspace,

@@ -106,7 +106,7 @@ pub(super) fn editor_paste_input(text: String) -> EditorInput {
     } else {
         text
     };
-    EditorInput::Insert(text)
+    EditorInput::Paste(text)
 }
 
 pub(crate) fn dec_udk_selector(

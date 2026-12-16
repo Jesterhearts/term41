@@ -91,16 +91,25 @@ fn apply_editor_input(
     {
         undo::end_typing_group(editor);
     }
+    let paste = matches!(input, EditorInput::Paste(_));
     match input {
-        EditorInput::Insert(text) => {
+        EditorInput::Insert(text) | EditorInput::Paste(text) => {
             if text.is_empty() {
                 return EditOutcome::Ignored;
             }
             editor.vim_pending = None;
-            undo::begin_insert(editor, &text);
+            if paste {
+                editor.undo.vim_active |= settings.vim_mode;
+                undo::push_undo_snapshot(editor);
+            } else {
+                undo::begin_insert(editor, &text);
+            }
             completion::clear_completion_state(editor);
             replace_history_edit_with_draft(editor);
             replace_selection_or_insert(editor, &text);
+            if paste && settings.vim_mode && !editor.is_vim_insert_mode() {
+                crate::vim::normalize_vim_normal_cursor(editor);
+            }
             EditOutcome::Updated
         }
         EditorInput::Vim(key) => crate::vim::apply_vim_key(editor, key, settings),

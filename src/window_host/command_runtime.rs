@@ -309,6 +309,7 @@ pub(super) fn prepare_command_editor_settings(
         command_paths: catalog.paths(),
         command_completions: command_completion_settings(config),
         history_entries,
+        vim_mode: config.vim_mode,
         current_dir: context.filesystem_dir,
         home_dir: session_completion_home(target),
         max_history: config.max_history,

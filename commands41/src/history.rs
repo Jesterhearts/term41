@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::EditorSelection;
 use crate::undo::UndoHistory;
 
@@ -31,9 +33,9 @@ impl HistoryEntry {
 
 #[derive(Debug, Clone, Default)]
 pub(super) struct EditorHistory {
-    local: Vec<String>,
+    local: Arc<Vec<String>>,
     pub(super) draft: Option<Draft>,
-    candidates: std::cell::RefCell<Option<CachedHistory>>,
+    candidates: std::cell::RefCell<Option<Arc<CachedHistory>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -49,10 +51,10 @@ pub(super) enum HistoryNavigation {
     Draft(Draft),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct CachedHistory {
     external: Vec<HistoryEntry>,
-    entries: std::sync::Arc<[Candidate]>,
+    entries: Arc<[Candidate]>,
 }
 
 #[derive(Debug)]
@@ -121,6 +123,12 @@ pub(super) fn eligible_candidates(
         .filter(move |entry| allow_multiline || !entry.command.contains(['\n', '\t']))
 }
 
+/// Check whether text contains controls other than literal newlines or tabs.
+pub fn has_unsupported_shell_controls(text: &str) -> bool {
+    text.chars()
+        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+}
+
 fn recall_commands(
     candidates: &[Candidate],
     limit: usize,
@@ -147,19 +155,20 @@ pub(super) fn push(
     if trimmed.is_empty() || history.local.last().is_some_and(|last| last == command) {
         return;
     }
-    history.local.push(command.to_owned());
+    let local = Arc::make_mut(&mut history.local);
+    local.push(command.to_owned());
     history.candidates.get_mut().take();
     let max_history = max_history.max(1);
-    let excess = history.local.len().saturating_sub(max_history);
+    let excess = local.len().saturating_sub(max_history);
     if excess > 0 {
-        history.local.drain(0..excess);
+        local.drain(0..excess);
     }
 }
 
 pub(super) fn commands(
     history: &EditorHistory,
     external: &[HistoryEntry],
-) -> std::sync::Arc<[Candidate]> {
+) -> Arc<[Candidate]> {
     ensure_candidates(history, external);
     history
         .candidates
@@ -193,16 +202,20 @@ fn ensure_candidates(
                 .rev()
                 .map(|entry| (&entry.command, entry.source == HistorySource::Shell)),
         )
-        .filter(|(command, _)| !command.trim().is_empty() && seen.insert(command.as_str()))
+        .filter(|(command, _)| {
+            !command.trim().is_empty()
+                && !has_unsupported_shell_controls(command)
+                && seen.insert(command.as_str())
+        })
         .map(|(command, shell_only)| Candidate {
             command: command.clone(),
             shell_only,
         })
         .collect();
-    *cache = Some(CachedHistory {
+    *cache = Some(Arc::new(CachedHistory {
         external: external.to_vec(),
         entries: entries.into(),
-    });
+    }));
 }
 
 #[cfg(test)]
@@ -241,6 +254,27 @@ mod tests {
             (EditorInput::HistoryNext, "draft"),
         ] {
             navigate(&mut editor, input, &external);
+            assert_eq!(editor.buffer, expected);
+        }
+    }
+
+    #[test]
+    fn recall_skips_controls_without_hiding_older_commands_or_the_draft() {
+        let entries = [
+            HistoryEntry::external("echo older"),
+            HistoryEntry::external("echo \u{009b}"),
+            HistoryEntry::shell("echo older shell"),
+            HistoryEntry::shell("echo \x1b[201~"),
+        ];
+        let mut editor = CommandEditor::new();
+        navigate(&mut editor, EditorInput::Insert("draft".into()), &entries);
+        for (input, expected) in [
+            (EditorInput::HistoryPrevious, "echo older"),
+            (EditorInput::HistoryPrevious, "echo older shell"),
+            (EditorInput::HistoryNext, "echo older"),
+            (EditorInput::HistoryNext, "draft"),
+        ] {
+            navigate(&mut editor, input, &entries);
             assert_eq!(editor.buffer, expected);
         }
     }

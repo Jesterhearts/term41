@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::CommandEditor;
 use crate::EditOutcome;
 use crate::EditorSelection;
@@ -38,8 +40,9 @@ impl UndoPoint {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UndoHistory {
     pub(super) vim_active: bool,
-    undo: Vec<UndoPoint>,
-    redo: Vec<UndoPoint>,
+    // Shell rollback snapshots share the stacks until the editor edits them.
+    undo: Arc<Vec<UndoPoint>>,
+    redo: Arc<Vec<UndoPoint>>,
     typing: Option<(usize, std::time::Instant)>,
     before_large_edit: Option<EditorSnapshot>,
 }
@@ -73,7 +76,9 @@ pub(crate) fn begin_insert(
 
 pub(crate) fn push_undo_snapshot(editor: &mut CommandEditor) {
     end_typing_group(editor);
-    editor.undo.redo.clear();
+    if !editor.undo.redo.is_empty() {
+        editor.undo.redo = Arc::default();
+    }
     if editor.undo.before_large_edit.is_some() {
         return;
     }
@@ -83,7 +88,7 @@ pub(crate) fn push_undo_snapshot(editor: &mut CommandEditor) {
     } else {
         let point = UndoPoint::Snapshot(snapshot);
         if editor.undo.undo.last() != Some(&point) {
-            push_point(&mut editor.undo.undo, point);
+            push_point(Arc::make_mut(&mut editor.undo.undo), point);
         }
     }
 }
@@ -114,13 +119,14 @@ pub(crate) fn finish_edit(editor: &mut CommandEditor) {
     if before_end - prefix > MAX_UNDO_BYTES {
         // Relative edits before this gap no longer apply. An older full
         // snapshot, such as the state before the paste, is still usable.
-        while matches!(editor.undo.undo.last(), Some(UndoPoint::Replace { .. })) {
-            editor.undo.undo.pop();
+        let stack = Arc::make_mut(&mut editor.undo.undo);
+        while matches!(stack.last(), Some(UndoPoint::Replace { .. })) {
+            stack.pop();
         }
         return;
     }
     push_point(
-        &mut editor.undo.undo,
+        Arc::make_mut(&mut editor.undo.undo),
         UndoPoint::Replace {
             range: prefix..after_end,
             text: before.buffer[prefix..before_end].to_owned(),
@@ -161,20 +167,20 @@ fn push_point(
 }
 
 pub(crate) fn undo_text_edit(editor: &mut CommandEditor) -> EditOutcome {
-    let Some(point) = editor.undo.undo.pop() else {
+    let Some(point) = Arc::make_mut(&mut editor.undo.undo).pop() else {
         return EditOutcome::Ignored;
     };
     let inverse = apply_point(editor, point);
-    push_point(&mut editor.undo.redo, inverse);
+    push_point(Arc::make_mut(&mut editor.undo.redo), inverse);
     EditOutcome::Updated
 }
 
 pub(crate) fn redo_text_edit(editor: &mut CommandEditor) -> EditOutcome {
-    let Some(point) = editor.undo.redo.pop() else {
+    let Some(point) = Arc::make_mut(&mut editor.undo.redo).pop() else {
         return EditOutcome::Ignored;
     };
     let inverse = apply_point(editor, point);
-    push_point(&mut editor.undo.undo, inverse);
+    push_point(Arc::make_mut(&mut editor.undo.undo), inverse);
     EditOutcome::Updated
 }
 
@@ -211,4 +217,36 @@ fn apply_point(
         crate::vim::normalize_vim_normal_cursor(editor);
     }
     inverse
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::EditorInput;
+    use crate::EditorSettings;
+
+    #[test]
+    fn refreshed_editor_snapshots_share_undo_without_changing_rollback() {
+        let settings = EditorSettings::default();
+        let mut editor = CommandEditor::new();
+        editing::apply_input(
+            &mut editor,
+            EditorInput::Insert("a".repeat(256 * 1024)),
+            &settings,
+        );
+        editing::apply_input(&mut editor, EditorInput::Insert("bc".into()), &settings);
+        let confirmed = editor.clone();
+        for _ in 0..3 {
+            editor.displayed_view(&settings);
+            assert!(Arc::ptr_eq(&confirmed.undo.undo, &editor.clone().undo.undo));
+        }
+        assert_eq!(undo_text_edit(&mut editor), EditOutcome::Updated);
+        assert_eq!(editor.buffer.len(), 256 * 1024);
+        assert!(confirmed.buffer.ends_with("bc"));
+        let mut restored = confirmed.clone();
+        assert_eq!(undo_text_edit(&mut restored), EditOutcome::Updated);
+        assert_eq!(restored.buffer, editor.buffer);
+        assert_eq!(undo_text_edit(&mut restored), EditOutcome::Updated);
+        assert!(restored.buffer.is_empty());
+    }
 }

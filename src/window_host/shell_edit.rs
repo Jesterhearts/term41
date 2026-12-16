@@ -69,10 +69,7 @@ pub(super) fn shell_edit_bytes(
     if !before.is_char_boundary(before_cursor) || !after.is_char_boundary(after_cursor) {
         return Err(ShellEditError::Invalid("invalid cursor boundary"));
     }
-    if after
-        .chars()
-        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
-    {
+    if commands41::has_unsupported_shell_controls(after) {
         return Err(ShellEditError::Invalid(
             "control characters cannot be inserted into shell input",
         ));
@@ -136,10 +133,7 @@ pub(super) fn bash_replace_buffer(
     if !text.is_char_boundary(cursor) {
         return Err(ShellEditError::Invalid("invalid cursor boundary"));
     }
-    if text
-        .chars()
-        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
-    {
+    if commands41::has_unsupported_shell_controls(text) {
         return Err(ShellEditError::Invalid(
             "control characters cannot be inserted into shell input",
         ));
@@ -155,6 +149,43 @@ pub(super) fn bash_replace_buffer(
         edit.repeat_key(b"\x18\x18", 1);
     }
     Ok((edit, suffix))
+}
+
+pub(super) fn paste_with_unmoved_shell_cursor(
+    before: &str,
+    before_cursor: usize,
+    after: &str,
+    vim_cursor: usize,
+    insertion_mode: InsertionMode,
+    app_cursor: bool,
+) -> Result<(ShellEdit, usize), ShellEditError> {
+    // Some shells cannot safely move back over the last pasted grapheme.
+    // Preserve a pure insertion by leaving the cursor where the paste ends.
+    let suffix = &before[before_cursor..];
+    let Some(prefix) = after.strip_suffix(suffix) else {
+        return Err(ShellEditError::RequiresShell);
+    };
+    let end = prefix.len();
+    let is_last_inserted_grapheme = prefix.get(vim_cursor..).is_some_and(|tail| {
+        tail.graphemes(true)
+            .next()
+            .is_some_and(|grapheme| grapheme.len() == tail.len())
+    });
+    if !prefix.starts_with(&before[..before_cursor])
+        || !is_last_inserted_grapheme
+        || !(end == after.len() || after.as_bytes()[end] == b'\n')
+    {
+        return Err(ShellEditError::RequiresShell);
+    }
+    shell_edit_bytes(
+        before,
+        before_cursor,
+        after,
+        end,
+        insertion_mode,
+        app_cursor,
+    )
+    .map(|edit| (edit, end))
 }
 
 fn insert_text(
@@ -330,6 +361,28 @@ mod tests {
                 .bytes,
             b"\x1b[200~echo one\necho two\n\x1b[201~"
         );
+    }
+
+    #[test]
+    fn unicode_vim_paste_still_sends_text_without_assuming_shell_cursor_units() {
+        let settings = EditorSettings {
+            vim_mode: true,
+            ..EditorSettings::default()
+        };
+        let mut editor = CommandEditor::new();
+        let text = "a\u{301}";
+        apply_input(&mut editor, editor_paste_input(text.into()), &settings);
+        let view = editor.view(&settings);
+        assert_eq!(view.cursor, 0);
+        assert_eq!(
+            shell_edit_bytes("", 0, &view.text, view.cursor, Bracketed, false),
+            Err(ShellEditError::RequiresShell)
+        );
+        let (edit, cursor) =
+            paste_with_unmoved_shell_cursor("", 0, &view.text, view.cursor, Bracketed, false)
+                .unwrap();
+        assert_eq!(edit.bytes, format!("\x1b[200~{text}\x1b[201~").as_bytes());
+        assert_eq!(cursor, text.len());
     }
 
     #[test]
