@@ -35,7 +35,7 @@ use super::WindowAddress;
 use super::WindowEventSender;
 use super::WindowLifecycleEvent;
 use super::WindowProxy;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 use super::tab_drop;
 use super::tab_drop::WindowPosition;
 use crate::instance::Launch;
@@ -646,6 +646,10 @@ fn create_pending_surface(
     if let Some(WindowPosition::AppKit(point)) = prepared.position {
         tab_drop::position_macos_window(&window, point);
     }
+    #[cfg(windows)]
+    if let Some(WindowPosition::Physical(point)) = prepared.position {
+        tab_drop::position_windows_window(&window, point);
+    }
     let size = StartupSize::new(
         window.inner_size(),
         requested.to_physical(window.scale_factor()),
@@ -695,6 +699,16 @@ fn surface_failure(
         LaunchReply::PossiblyStarted(error)
     } else {
         LaunchReply::Failed(error)
+    }
+}
+
+fn initial_launch_failure(reply: LaunchReply) -> Option<String> {
+    match reply {
+        LaunchReply::Failed(error) => Some(error),
+        LaunchReply::PossiblyStarted(error) => Some(format!(
+            "The requested process may have run. Check its effects before retrying: {error}"
+        )),
+        LaunchReply::Opened | LaunchReply::Retry => None,
     }
 }
 
@@ -1225,14 +1239,14 @@ impl AppHost {
             font_system,
             render_thread_handle,
             tab_id,
-            position,
             ..
         } = prepared;
         let (cell_width, cell_height) = (font_system.cell_width, font_system.cell_height);
         if let Some(presenter) = &mut presenter {
             presenter.set_layout(font_system.fork(), config.gutter);
         }
-        if let Some(WindowPosition::Physical(position)) = position {
+        #[cfg(not(windows))]
+        if let Some(WindowPosition::Physical(position)) = prepared.position {
             window.set_outer_position(position);
         }
         let id = window.id();
@@ -1524,7 +1538,7 @@ impl AppHost {
     ) {
         if let Some(requester) = requester {
             self.reply_to_window_request(requester, reply);
-        } else if let LaunchReply::Failed(error) | LaunchReply::PossiblyStarted(error) = reply {
+        } else if let Some(error) = initial_launch_failure(reply) {
             #[cfg(windows)]
             {
                 use std::io::Write;
@@ -1815,6 +1829,24 @@ mod tests {
     use super::super::quit;
     use super::super::tests::add_quit_test_window;
     use super::*;
+
+    #[test]
+    fn initial_launch_failures_warn_when_a_process_may_have_run() {
+        for cause in [
+            "Timed out during session setup",
+            "software: could not present the first frame",
+        ] {
+            let message = initial_launch_failure(LaunchReply::PossiblyStarted(cause.into()))
+                .expect("initial launch diagnostic");
+            assert!(message.contains(cause));
+            assert!(message.contains("The requested process may have run"));
+            assert!(message.contains("before retrying"));
+        }
+        assert_eq!(
+            initial_launch_failure(LaunchReply::Failed("Window creation failed".into())).as_deref(),
+            Some("Window creation failed"),
+        );
+    }
 
     #[test]
     fn closing_the_last_window_preserves_an_on_time_local_launch() {

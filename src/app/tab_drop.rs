@@ -1,4 +1,6 @@
 use winit::dpi::PhysicalPosition;
+#[cfg(any(windows, test))]
+use winit::dpi::PhysicalSize;
 use winit::window::WindowId;
 
 use super::AppHost;
@@ -203,6 +205,89 @@ fn macos_window_top_left(
             .y
             .clamp(top - (visible.size.height - size.height).max(0.0), top),
     )
+}
+
+#[cfg(windows)]
+pub(super) fn position_windows_window(
+    window: &winit::window::Window,
+    point: PhysicalPosition<i32>,
+) {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::GetMonitorInfoW;
+    use windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST;
+    use windows_sys::Win32::Graphics::Gdi::MONITORINFO;
+    use windows_sys::Win32::Graphics::Gdi::MonitorFromPoint;
+
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // The monitor is selected using the drop point in virtual screen
+    // coordinates.
+    let monitor = unsafe {
+        MonitorFromPoint(
+            POINT {
+                x: point.x,
+                y: point.y,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        )
+    };
+    if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        window.set_outer_position(point);
+        return;
+    }
+    let work = info.rcWork;
+    let top_left = PhysicalPosition::new(work.left, work.top);
+    let bottom_right = PhysicalPosition::new(work.right, work.bottom);
+    let place = |size| {
+        window.set_outer_position(windows_window_top_left(point, top_left, bottom_right, size))
+    };
+    let scale = window.scale_factor();
+    place(window.outer_size());
+    // Crossing to a monitor with a different DPI can resize the outer frame.
+    if window.scale_factor() != scale {
+        place(window.outer_size());
+    }
+}
+
+#[cfg(any(windows, test))]
+fn windows_window_top_left(
+    point: PhysicalPosition<i32>,
+    top_left: PhysicalPosition<i32>,
+    bottom_right: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+) -> PhysicalPosition<i32> {
+    let max_x = bottom_right
+        .x
+        .saturating_sub_unsigned(size.width)
+        .max(top_left.x);
+    let max_y = bottom_right
+        .y
+        .saturating_sub_unsigned(size.height)
+        .max(top_left.y);
+    PhysicalPosition::new(
+        point.x.clamp(top_left.x, max_x),
+        point.y.clamp(top_left.y, max_y),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn windows_tab_detachment_keeps_the_window_in_the_drop_monitors_work_area() {
+    let top_left = PhysicalPosition::new(-1600, -40);
+    let bottom_right = PhysicalPosition::new(0, 820);
+    let place = |x, y, width, height| {
+        windows_window_top_left(
+            PhysicalPosition::new(x, y),
+            top_left,
+            bottom_right,
+            PhysicalSize::new(width, height),
+        )
+    };
+    assert_eq!(place(-100, 810, 600, 400), PhysicalPosition::new(-600, 420));
+    assert_eq!(place(-1200, 60, 600, 400), PhysicalPosition::new(-1200, 60));
+    assert_eq!(place(-1300, 20, 1700, 1000), top_left);
 }
 
 #[cfg(all(test, target_os = "macos"))]

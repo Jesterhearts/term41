@@ -523,11 +523,17 @@ fn resolve_command_palette_working_directory(
     }
     let path = if argument == "~" {
         home?.to_owned()
-    } else if let Some(rest) = argument.strip_prefix("~/").or(if cfg!(windows) {
-        argument.strip_prefix("~\\")
-    } else {
-        None
-    }) {
+    } else if let Some(rest) = argument
+        .strip_prefix('~')
+        .filter(|rest| rest.starts_with(std::path::is_separator))
+    {
+        let rest = std::path::Path::new(rest.trim_start_matches(std::path::is_separator));
+        if matches!(
+            rest.components().next(),
+            Some(std::path::Component::Prefix(_))
+        ) {
+            return None;
+        }
         home?.join(rest)
     } else {
         PathBuf::from(argument)
@@ -541,6 +547,34 @@ mod tests {
     use terminal41::view;
 
     use super::*;
+
+    #[test]
+    fn palette_tilde_paths_keep_the_home_directory() {
+        let home = std::path::Path::new(if cfg!(windows) {
+            r"C:\Users\term41"
+        } else {
+            "/home/term41"
+        });
+        assert_eq!(
+            resolve_command_palette_working_directory(Some(home), "~//tmp"),
+            Some(home.join("tmp"))
+        );
+        assert_eq!(
+            resolve_command_palette_working_directory(Some(home), "~///"),
+            Some(home.to_owned())
+        );
+        #[cfg(windows)]
+        {
+            assert_eq!(
+                resolve_command_palette_working_directory(Some(home), r"~\/tmp"),
+                Some(home.join("tmp"))
+            );
+            assert_eq!(
+                resolve_command_palette_working_directory(Some(home), "~/D:/tmp"),
+                None
+            );
+        }
+    }
 
     #[test]
     fn selection_autoscroll_detects_terminal_edges() {
