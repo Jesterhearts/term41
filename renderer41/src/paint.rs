@@ -492,10 +492,14 @@ pub fn text_cursor(
     row: u32,
     col: u32,
 ) -> TextCursor {
+    let at_cursor_row = |snap_row: &&std::sync::Arc<RowSnapshot>| {
+        snap_row.screen_row == row && !snap_row.sticky_prompt
+    };
     let snap_row = snap
         .rows
         .get(row as usize)
-        .filter(|snap_row| snap_row.screen_row == row && !snap_row.sticky_prompt);
+        .filter(at_cursor_row)
+        .or_else(|| snap.rows.iter().find(at_cursor_row));
     let slice = snap_row.and_then(|snap_row| snap_row.sized_text_at(col as usize));
     if let Some(slice) = slice {
         let top = row as i32 - i32::from(slice.row_offset);
@@ -912,6 +916,25 @@ mod tests {
             let (rect, _) = bar_cursor_rect(snap, row, column, shape, &layout).unwrap();
             assert_eq!(rect, [8.0, 14.0, 16.0, 2.0]);
         }
+    }
+
+    #[test]
+    fn underline_cursor_anchors_to_the_wide_glyph_in_a_sparse_status_row() {
+        use terminal41::test_support::TestTerm;
+
+        let mut terminal = TestTerm::new(8, 4, 10, 16, 8);
+        terminal.process("\x1b[2$~\x1b[1$}A\u{ff2d}\x1b[3G".as_bytes());
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut terminal.inner);
+        let mut snap = (**output.output_buffer()).clone();
+        let (row, col) = snap.cursor.unwrap();
+        assert_eq!(snap.status_line_row, Some(row));
+        assert_eq!(col, 2);
+        snap.rows.retain(|snap_row| snap_row.screen_row == row);
+
+        let cursor = text_cursor(&snap, row, col);
+
+        assert_eq!(cursor.column_on_row(row, CursorShape::Underline), Some(1));
+        assert_eq!(cursor.width, 2);
     }
 
     #[test]

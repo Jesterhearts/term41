@@ -73,7 +73,7 @@ use crate::renderer::pasted_background::PreparedWallpaperPaste;
 use crate::renderer::pasted_background::WallpaperPasteWorker;
 use crate::renderer::pasted_background::begin_wallpaper_paste;
 use crate::renderer::pasted_background::clear_pasted_backgrounds;
-pub(crate) use crate::renderer::pasted_background::effective_bg_path;
+use crate::renderer::pasted_background::effective_background;
 #[cfg(feature = "hardware-accelerated")]
 use crate::renderer::pasted_background::find_pasted_background;
 use crate::renderer::pasted_background::read_wallpaper_paste;
@@ -146,7 +146,7 @@ pub(crate) enum RenderEvent {
         closing: Vec<TabId>,
     },
     CancelWindowClose,
-    RestoreConfiguredBackground,
+    RestoreConfiguredBackground(u64),
     /// The window's DPI scale factor changed (e.g. moved to a different
     /// monitor). The render thread rescales font metrics and re-rasterizes
     /// glyphs.
@@ -240,6 +240,7 @@ pub struct RenderHost {
     ime_cursor_area: Option<(f32, f32, f32, f32)>,
 
     wallpaper_paste: Option<WallpaperPasteWorker>,
+    pasted_background_generation: Option<u64>,
     tab_launches: tab_launch::TabLaunches,
     input_state: Arc<Mutex<InputState>>,
 
@@ -683,6 +684,7 @@ impl RenderHost {
             #[cfg(feature = "hardware-accelerated")]
             ime_cursor_area: None,
             wallpaper_paste: None,
+            pasted_background_generation: None,
             tab_launches: Default::default(),
             input_state,
             should_exit: false,
@@ -813,7 +815,7 @@ impl RenderHost {
             self.restore_software_renderer();
             return Ok(());
         };
-        let path = effective_bg_path(&self.config);
+        let (path, generation) = effective_background(&self.config);
         if let Some(background) =
             background.filter(|bg| bg.matches(path.as_deref()) && bg.playback.is_usable())
         {
@@ -827,6 +829,7 @@ impl RenderHost {
             renderer.set_background(path.as_deref(), self.config.background_opacity);
         }
         self.renderer = Some(renderer);
+        self.pasted_background_generation = generation;
 
         let mut frames = 0u64;
         let mut first_frame = true;
@@ -894,7 +897,9 @@ impl RenderHost {
 
     fn run_software_frames(&mut self) {
         self.sync_software_layout();
-        self.update_background(effective_bg_path(&self.config), false);
+        let (path, generation) = effective_background(&self.config);
+        self.update_background(path, false);
+        self.pasted_background_generation = generation;
 
         while self.software_tick() {
             self.wait_for_work(None);
@@ -1305,7 +1310,9 @@ impl RenderHost {
             }
             RenderEvent::CloseTabAfterRecordings(id) => self.close_tab_after_recordings(*id),
             RenderEvent::CancelWindowClose => self.cancel_window_close(),
-            RenderEvent::RestoreConfiguredBackground => self.restore_configured_background(),
+            RenderEvent::RestoreConfiguredBackground(generation) => {
+                self.restore_configured_background(*generation);
+            }
             RenderEvent::CloseTab(tab_id) => self.request_close_tab(*tab_id),
             RenderEvent::ScaleFactorChanged { scale_factor } => {
                 self.handle_scale_factor_changed(*scale_factor);
@@ -1426,6 +1433,7 @@ impl RenderHost {
             playback,
             first,
         } = paste;
+        let generation = file.generation();
         #[cfg(feature = "hardware-accelerated")]
         if let Some(renderer) = self.renderer.as_mut() {
             return renderer.commit_background(
@@ -1433,10 +1441,17 @@ impl RenderHost {
                 self.config.background_opacity,
                 playback.clone(),
                 first,
-                || file.save(&playback).map(|path| path.is_some()),
+                || {
+                    let saved = file.save(&playback)?.is_some();
+                    if saved {
+                        self.pasted_background_generation = Some(generation);
+                    }
+                    Ok(saved)
+                },
             );
         }
         if let Some(path) = file.save(&playback)? {
+            self.pasted_background_generation = Some(generation);
             self.proxy
                 .send_event(WindowMessage::PreparedSoftwareBackground {
                     path,
@@ -1450,20 +1465,34 @@ impl RenderHost {
 
     fn finish_clear_pasted_background(
         &mut self,
-        result: std::io::Result<()>,
+        result: std::io::Result<u64>,
     ) {
-        if let Err(error) = result {
-            warn!("could not clear pasted wallpaper: {error}");
-            self.fire_ui_bell();
-            return;
-        }
+        let generation = match result {
+            Ok(generation) => generation,
+            Err(error) => {
+                warn!("could not clear pasted wallpaper: {error}");
+                self.fire_ui_bell();
+                return;
+            }
+        };
         self.wallpaper_paste = None;
-        self.restore_configured_background();
-        self.proxy.pasted_background_cleared();
+        self.restore_configured_background(generation);
+        self.proxy.pasted_background_cleared(generation);
     }
 
-    fn restore_configured_background(&mut self) {
+    fn restore_configured_background(
+        &mut self,
+        generation: u64,
+    ) {
+        // The worker result can be processed before a clear broadcast arrives.
+        if self
+            .pasted_background_generation
+            .is_some_and(|saved| saved > generation)
+        {
+            return;
+        }
         self.update_background(self.config.background_image.clone(), false);
+        self.pasted_background_generation = None;
     }
 
     fn update_background(
@@ -1764,7 +1793,10 @@ impl RenderHost {
         if bg_path_changed || bg_opacity_changed {
             self.config.background_image = cfg.background_image.clone();
             self.config.background_opacity = cfg.background_opacity;
-            self.update_background(effective_bg_path(&self.config), false);
+            let (path, generation) = effective_background(&self.config);
+            let replace = generation.is_some() && generation != self.pasted_background_generation;
+            self.update_background(path, replace);
+            self.pasted_background_generation = generation;
         }
     }
 
@@ -2623,7 +2655,7 @@ fn clearing_pasted_background_releases_the_pending_paste_slot() {
         _release_staging: release_staging,
     });
 
-    renderer.finish_clear_pasted_background(Ok(()));
+    renderer.finish_clear_pasted_background(Ok(1));
 
     assert!(renderer.wallpaper_paste.is_none());
     assert!(canceled.load(Ordering::Acquire));
@@ -2636,6 +2668,38 @@ fn clearing_pasted_background_releases_the_pending_paste_slot() {
             .send(Err(std::io::ErrorKind::Interrupted.into()))
             .is_err()
     );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn delayed_clear_leaves_a_newer_committed_wallpaper_in_place() {
+    use crate::app::AppEvent;
+
+    let (mut window, messages) = crate::window_host::headless_host();
+    let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
+    renderer.finish_clear_pasted_background(Ok(1));
+    let clear_generation = messages
+        .try_iter()
+        .find_map(|event| match event {
+            AppEvent::PastedBackgroundCleared(generation) => Some(generation),
+            _ => None,
+        })
+        .expect("clear broadcast");
+    renderer.pasted_background_generation = Some(2);
+
+    renderer.handle_render_event(&RenderEvent::RestoreConfiguredBackground(clear_generation));
+
+    assert!(!messages.try_iter().any(|event| matches!(
+        event,
+        AppEvent::Window(_, WindowMessage::SoftwareBackground { .. })
+    )));
+
+    renderer.handle_render_event(&RenderEvent::RestoreConfiguredBackground(3));
+
+    assert!(messages.try_iter().any(|event| matches!(
+        event,
+        AppEvent::Window(_, WindowMessage::SoftwareBackground { .. })
+    )));
 }
 
 #[cfg(all(test, unix))]

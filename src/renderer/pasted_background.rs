@@ -10,13 +10,21 @@ use image41::background::BackgroundFrame;
 use image41::background::BackgroundPlayback;
 
 static NEXT_PASTE: AtomicU64 = AtomicU64::new(0);
-static PASTE_FILES: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
+static PASTE_FILES: parking_lot::Mutex<PasteFiles> = parking_lot::Mutex::new(PasteFiles {
+    generation: 0,
+    saved_generation: None,
+});
 const SAVED_WALLPAPER: &str = "pasted_background.image";
 
+struct PasteFiles {
+    generation: u64,
+    saved_generation: Option<u64>,
+}
+
 pub(super) fn begin_wallpaper_paste() -> u64 {
-    let mut generation = PASTE_FILES.lock();
-    *generation = generation.wrapping_add(1);
-    *generation
+    let mut files = PASTE_FILES.lock();
+    files.generation = files.generation.wrapping_add(1);
+    files.generation
 }
 
 /// Directory where `PasteAsBackground` persists images.
@@ -32,6 +40,10 @@ fn pasted_background_dir() -> Option<PathBuf> {
 /// saving a new file removes other variants.
 pub(super) fn find_pasted_background() -> Option<PathBuf> {
     let _guard = PASTE_FILES.lock();
+    find_pasted_background_file()
+}
+
+fn find_pasted_background_file() -> Option<PathBuf> {
     let dir = pasted_background_dir()?;
     let saved = dir.join(SAVED_WALLPAPER);
     if saved.is_file() {
@@ -52,11 +64,13 @@ pub(super) fn find_pasted_background() -> Option<PathBuf> {
 
 /// Delete every `pasted_background.*` file in the data directory so a
 /// fresh paste doesn't leave a stale file from a previous format.
-pub(super) fn clear_pasted_backgrounds() -> std::io::Result<()> {
-    let mut generation = PASTE_FILES.lock();
+/// Return the generation of this successful clear for the broadcast.
+pub(super) fn clear_pasted_backgrounds() -> std::io::Result<u64> {
+    let mut files = PASTE_FILES.lock();
     remove_pasted_backgrounds_except(None)?;
-    *generation = generation.wrapping_add(1);
-    Ok(())
+    files.generation = files.generation.wrapping_add(1);
+    files.saved_generation = None;
+    Ok(files.generation)
 }
 
 fn remove_pasted_backgrounds_except(keep: Option<&Path>) -> std::io::Result<()> {
@@ -86,12 +100,16 @@ fn remove_pasted_backgrounds_except(keep: Option<&Path>) -> std::io::Result<()> 
     Ok(())
 }
 
-/// Resolve which background image to actually load: pasted-image-on-disk
-/// always wins over the config-supplied path. The "pasted always wins
-/// until cleared" rule keeps the precedence one-line debuggable -
-/// "does a pasted file exist?" is the whole question.
-pub(crate) fn effective_bg_path(config: &Config) -> Option<PathBuf> {
-    find_pasted_background().or_else(|| config.background_image.clone())
+/// Resolve the wallpaper and its generation from the same saved-file state.
+/// A pasted file wins over the configured path, even if saved by an earlier
+/// process and therefore has no generation in this process.
+pub(super) fn effective_background(config: &Config) -> (Option<PathBuf>, Option<u64>) {
+    let files = PASTE_FILES.lock();
+    if let Some(path) = find_pasted_background_file() {
+        (Some(path), files.saved_generation)
+    } else {
+        (config.background_image.clone(), None)
+    }
 }
 
 /// Encode an RGBA byte buffer to PNG. Always RGBA8, since the
@@ -149,6 +167,10 @@ impl Drop for WallpaperPasteWorker {
 }
 
 impl WallpaperPaste {
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub(super) fn retain_staging(&self) -> Arc<StagedWallpaper> {
         self.staging.clone()
     }
@@ -162,11 +184,12 @@ impl WallpaperPaste {
         self,
         playback: &BackgroundPlayback,
     ) -> std::io::Result<Option<PathBuf>> {
-        let generation = PASTE_FILES.lock();
-        if *generation != self.generation {
+        let mut files = PASTE_FILES.lock();
+        if files.generation != self.generation {
             return Ok(None);
         }
         playback.rename_source(&self.staging.0, &self.destination)?;
+        files.saved_generation = Some(self.generation);
         if let Err(error) = remove_pasted_backgrounds_except(Some(&self.destination)) {
             tracing::warn!("could not remove an older pasted wallpaper: {error}");
         }

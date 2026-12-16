@@ -37,11 +37,14 @@ pub(crate) fn apply_script_status_line(
             if row.generation & SCRIPT_STATUS_GENERATION_BIT != 0 || !row.sized_text.is_empty() {
                 return;
             }
-            let gap = largest_status_gap(&row.cells);
-            let cells = renderer41::text::chrome_cells(text, gap.len());
+            let padding = &row.status_padding;
+            let start = padding.start + usize::from(padding.start != 0);
+            let end = padding
+                .end
+                .saturating_sub(usize::from(padding.end < row.cells.len()));
+            let cells = renderer41::text::chrome_cells(text, end.saturating_sub(start));
             if !cells.is_empty() {
                 let row = std::sync::Arc::make_mut(row);
-                let start = gap.start;
                 row.cells[start..start + cells.len()].clone_from_slice(&cells);
                 row.generation = script_status_row_generation(generation, row.generation);
             }
@@ -64,23 +67,6 @@ pub(crate) fn apply_script_status_line(
             }
         }
     }
-}
-
-fn largest_status_gap(cells: &[smol_str::SmolStr]) -> std::ops::Range<usize> {
-    let mut best = 0..0;
-    let mut start = 0;
-    for group in cells.chunk_by(|left, right| (left == " ") == (right == " ")) {
-        let end = start + group.len();
-        if group[0] == " " {
-            let left = start + usize::from(start != 0);
-            let right = end - usize::from(end != cells.len());
-            if right.saturating_sub(left) > best.len() {
-                best = left..right;
-            }
-        }
-        start = end;
-    }
-    best
 }
 
 fn script_status_row_generation(
@@ -108,8 +94,9 @@ mod tests {
         snap.status_line_row = Some(2);
         snap.status_display = StatusDisplayKind::Indicator;
         snap.reset_cached_rows = false;
-        snap.rows
-            .push(local_status_line_row("/dir", 8, 2, generation, &snap.palette).into());
+        let mut row = local_status_line_row("/dir", 8, 2, generation, &snap.palette);
+        row.status_padding = 4..8;
+        snap.rows.push(row.into());
         snap
     }
 
@@ -157,5 +144,18 @@ mod tests {
             before.rows.last().expect("before status row").generation,
             after.rows.last().expect("after status row").generation
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_status_appends_after_a_directory_with_consecutive_spaces() {
+        let mut terminal = terminal41::test_support::TestTerm::new(12, 4, 10, 16, 8);
+        terminal.process(b"\x1b[1$~\x1b]7;file:///a%20%20%20%20b\x07");
+        let (_, output) = terminal41::terminal_snapshot_buffer(&mut terminal.inner);
+        let mut snap = (**output.output_buffer()).clone();
+
+        apply_script_status_line(&mut snap, Some(&StatusText::Append("X".to_owned())), 1);
+
+        assert_eq!(snap.rows.last().unwrap().cells.concat(), "/ > a    b X");
     }
 }

@@ -32,6 +32,9 @@ pub struct RowSnapshot {
     /// generation matches the last generation they consumed.
     pub generation: u64,
     pub cells: Vec<smol_str::SmolStr>,
+    /// Unoccupied columns between the indicator's left text and right badge.
+    /// Empty for other rows. Spaces within the text are not padding.
+    pub status_padding: std::ops::Range<usize>,
     pub attrs: Vec<CellAttrs>,
     pub fg: Vec<Srgb<u8>>,
     pub bg: Vec<Srgb<u8>>,
@@ -71,6 +74,7 @@ impl RowSnapshot {
             screen_row: 0,
             generation: 0,
             cells,
+            status_padding: 0..0,
             attrs: vec![CellAttrs::default(); cols],
             fg: vec![fg; cols],
             bg: vec![bg; cols],
@@ -601,6 +605,7 @@ fn snapshot_grid_row(
         screen_row: row,
         generation,
         cells: grid_row.cells.clone(),
+        status_padding: 0..0,
         attrs: grid_row.attrs.clone(),
         fg: grid_row.fg.clone(),
         bg: grid_row.bg.clone(),
@@ -792,6 +797,7 @@ fn snapshot_status_line_row(
         screen_row: terminal.viewport.rows,
         generation,
         cells: grid_row.cells.clone(),
+        status_padding: 0..0,
         attrs: grid_row.attrs.clone(),
         fg: grid_row.fg.clone(),
         bg: grid_row.bg.clone(),
@@ -880,20 +886,18 @@ fn status_line_indicator_row(
     );
     let right = format_udk_indicator(udks);
     let right_width = status_text_width(&right);
-    let left_budget = if right.is_empty() {
-        cols as usize
-    } else {
-        (cols as usize).saturating_sub(right_width + 2)
-    };
+    let right_start = (cols as usize).saturating_sub(right_width);
+    let left_budget = right_start.saturating_sub(2 * usize::from(!right.is_empty()));
     let clipped_left = clip_status_line_tail(text, left_budget);
 
     let mut col = 0;
     for grapheme in clipped_left.graphemes(true) {
         col = set_status_cell(&mut row, col, grapheme, palette.status_line_fg());
     }
+    row.status_padding = col.min(right_start)..right_start;
 
     if !right.is_empty() {
-        let mut col = (cols as usize).saturating_sub(right_width);
+        let mut col = right_start;
         let warning_fg = Srgb::new(224, 116, 116);
         let dim_fg = blend_colors(palette.status_line_fg(), palette.status_line_bg(), 0.45);
         let mut in_badge = false;
@@ -1117,6 +1121,7 @@ mod tests {
         );
 
         assert_eq!(row_text(&row), "cwd                   UDK [F6] [F12]");
+        assert_eq!(row.status_padding, 3..22);
         let badge_start = row_text(&row).find("[F6]").expect("badge");
         assert_eq!(row.fg[badge_start], Srgb::new(224, 116, 116));
         assert_eq!(row.fg[badge_start + 1], Srgb::new(224, 116, 116));

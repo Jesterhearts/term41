@@ -77,7 +77,7 @@ pub(crate) enum AppEvent {
     Tab(TabId, TabMessage),
     ConfigChanged(config41::ConfigChange),
     HistoryChanged,
-    PastedBackgroundCleared,
+    PastedBackgroundCleared(u64),
     LogToast,
 }
 
@@ -165,8 +165,12 @@ impl WindowProxy {
         self.proxy.send(AppEvent::Tab(id, message));
     }
 
-    pub(crate) fn pasted_background_cleared(&self) {
-        self.proxy.send(AppEvent::PastedBackgroundCleared);
+    pub(crate) fn pasted_background_cleared(
+        &self,
+        generation: u64,
+    ) {
+        self.proxy
+            .send(AppEvent::PastedBackgroundCleared(generation));
     }
 
     pub(crate) fn history_changed(&self) {
@@ -744,11 +748,11 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     host.invalidate_persistent_history();
                 }
             }
-            AppEvent::PastedBackgroundCleared => {
+            AppEvent::PastedBackgroundCleared(generation) => {
                 for host in self.windows.values_mut() {
                     crate::window_host::send(
                         &mut host.render,
-                        RenderEvent::RestoreConfiguredBackground,
+                        RenderEvent::RestoreConfiguredBackground(generation),
                     );
                 }
             }
