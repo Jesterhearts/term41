@@ -201,9 +201,10 @@ impl ConfigGeneration {
         let busy = lease
             .as_ref()
             .is_err_and(|error| error.kind() == std::io::ErrorKind::WouldBlock);
-        let source = if busy && matches!(source, PublicationSource::Rename) {
-            // A writer can still hold the published inode after its original
-            // name is gone. Its writes and close may never reach this watch.
+        let source = if matches!(source, PublicationSource::Rename) && (busy || lease.is_ok()) {
+            // An alias can change the published inode without notifying this
+            // watch. Retry while a writer is present, or read the updated
+            // inode under the lease if that writer has already closed.
             PublicationSource::RenameByInode
         } else {
             source
@@ -271,7 +272,7 @@ impl PublicationSource {
         expected: &ConfigGeneration,
         observed: &ConfigGeneration,
     ) -> bool {
-        // Probe a changed rename only to find out if the writer is still open.
+        // Probe the published inode even if an alias has changed its contents.
         matches!(self, Self::Rename) && expected.same_file(observed)
             || self.matches(expected, observed)
     }
@@ -979,6 +980,45 @@ mod tests {
                 })
                 .unwrap();
             assert_eq!(replacement.unwrap().config.scrollback_lines, 12_000);
+            assert_eq!(status.confidence(), ConfigReload::Confirmed);
+            assert!(publication.deadline().is_none());
+        });
+    }
+
+    #[test]
+    fn renamed_config_confirms_after_the_unlinked_writer_finishes_before_the_first_probe() {
+        use std::io::Write as _;
+
+        with_config_path("rename-closed-writer", |path| {
+            let alias = path.parent().unwrap().with_file_name("draft");
+            let mut writer = std::fs::File::create(&alias).unwrap();
+            writeln!(writer, "font_size = 25").unwrap();
+            let staging = path.with_file_name("staging.toml");
+            std::fs::hard_link(&alias, &staging).unwrap();
+            std::fs::remove_file(alias).unwrap();
+            std::fs::rename(staging, path).unwrap();
+
+            let mut publication = ConfigPublication::default();
+            let deadline = Instant::now();
+            let rename = EventKind::Modify(notify::event::ModifyKind::Name(
+                notify::event::RenameMode::To,
+            ));
+            publication.saved(rename, ConfigGeneration::read(path), deadline);
+
+            // There is no watched name for these writes or the close.
+            writeln!(writer, "scrollback_lines = 12000").unwrap();
+            drop(writer);
+
+            // Another test can fork and briefly inherit the writer before
+            // exec. Inject lease success to test the first-probe path.
+            let (replacement, status) = publication
+                .flush_with_loader(path, deadline, |generation, path, source| {
+                    generation.load_with_lease(path, source, |_| Ok(()))
+                })
+                .unwrap();
+            let config = replacement.unwrap().config;
+            assert_eq!(config.font_size, 25.0);
+            assert_eq!(config.scrollback_lines, 12_000);
             assert_eq!(status.confidence(), ConfigReload::Confirmed);
             assert!(publication.deadline().is_none());
         });

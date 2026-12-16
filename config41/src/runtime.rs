@@ -1171,17 +1171,6 @@ fn completion_watch_paths(path: &Path) -> CompletionWatchPaths {
         .flatten()
         .collect();
     let parents = files.iter().chain(&links).filter_map(|path| path.parent());
-    #[cfg(target_os = "linux")]
-    let directories = {
-        let mut directories = BTreeSet::new();
-        for dir in existing_watch_parents(parents) {
-            // Inotify watches stay with the old inodes when a higher
-            // directory is renamed. Watch each ancestor for replacements.
-            directories.extend(dir.ancestors().map(Path::to_path_buf));
-        }
-        directories
-    };
-    #[cfg(not(target_os = "linux"))]
     let directories = watch_directories(parents).collect();
     CompletionWatchPaths {
         target,
@@ -1192,6 +1181,13 @@ fn completion_watch_paths(path: &Path) -> CompletionWatchPaths {
 }
 
 fn watch_directories<'a>(parents: impl Iterator<Item = &'a Path>) -> impl Iterator<Item = PathBuf> {
+    #[cfg(target_os = "linux")]
+    return existing_watch_parents(parents).flat_map(|dir| {
+        // Inotify stays attached to the old inode when an ancestor is renamed.
+        // Watch every ancestor so we can detect replacements and reattach.
+        std::iter::successors(Some(dir), |dir| dir.parent().map(Path::to_path_buf))
+    });
+    #[cfg(not(target_os = "linux"))]
     existing_watch_parents(parents).flat_map(|dir| {
         let parent = dir.parent().map(Path::to_path_buf);
         std::iter::once(dir).chain(parent)
@@ -2912,6 +2908,7 @@ mod tests {
         use notify::event::AccessKind;
         use notify::event::AccessMode;
         use notify::event::CreateKind;
+        use notify::event::DataChange;
         use notify::event::ModifyKind;
         use notify::event::RenameMode;
 
@@ -2945,6 +2942,15 @@ mod tests {
                         watcher.input.report(save, &path);
                         Some(draft)
                     } else {
+                        if matches!(save, EventKind::Modify(ModifyKind::Name(_))) {
+                            // A write to the watched name cancels a rename.
+                            // Without this event, the changes could come from a
+                            // completed write through an unwatched alias.
+                            watcher.input.report(
+                                EventKind::Modify(ModifyKind::Data(DataChange::Content)),
+                                &path,
+                            );
+                        }
                         drop(draft);
                         None
                     };
@@ -3250,6 +3256,35 @@ mod tests {
         });
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn follows_external_config_ancestor_replacement_and_subsequent_saves() {
+        with_watched_config("external-config-ancestor", |path, current, changes| {
+            let workspace = path.parent().unwrap().with_file_name("external");
+            let project = workspace.join("project");
+            let staged = project.with_file_name("replacement");
+            let target = project.join("settings/local/config.toml");
+            let staged_target = staged.join("settings/local/config.toml");
+            for (file, size) in [(&target, 25), (&staged_target, 28)] {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, format!("font_size = {size}")).unwrap();
+            }
+            std::os::unix::fs::symlink(&target, path).unwrap();
+            let wait_for_size = |size| {
+                wait_for_config(current, changes, "confirmed external config", |config| {
+                    config.font_size == size && config.reload == ConfigReload::Confirmed
+                });
+            };
+            wait_for_size(25.0);
+
+            std::fs::rename(&project, project.with_file_name("retired")).unwrap();
+            std::fs::rename(&staged, &project).unwrap();
+            wait_for_size(28.0);
+            std::fs::write(&target, "font_size = 30").unwrap();
+            wait_for_size(30.0);
+        });
+    }
+
     #[test]
     fn invalid_catalog_retains_its_entries_alongside_other_updates() {
         let dir = tempfile::tempdir().unwrap();
@@ -3484,6 +3519,44 @@ mod tests {
                 // checking that the new external target is watched.
                 while changes.recv_timeout(Duration::from_millis(350)).is_ok() {}
                 std::fs::write(root.join("new/example.lua"), "return false").unwrap();
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
+            },
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn follows_external_scripts_ancestor_replacement_and_subsequent_saves() {
+        let workspace = |path: &Path| path.parent().unwrap().with_file_name("external");
+        with_watched_config_setup(
+            "external-scripts-ancestor",
+            |path| {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                let workspace = workspace(path);
+                for (project, script) in [("project", "return true"), ("staged", "return false")] {
+                    let dir = workspace.join(project).join("settings/local/scripts");
+                    std::fs::create_dir_all(&dir).unwrap();
+                    std::fs::write(dir.join("example.lua"), script).unwrap();
+                }
+                std::os::unix::fs::symlink(
+                    workspace.join("project/settings/local/scripts"),
+                    path.with_file_name("scripts"),
+                )
+                .unwrap();
+            },
+            |path, _, changes, _| {
+                // The initial notification follows installation of the external
+                // watches.
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
+                let workspace = workspace(path);
+                let project = workspace.join("project");
+                std::fs::rename(&project, workspace.join("retired")).unwrap();
+                std::fs::rename(workspace.join("staged"), &project).unwrap();
+                changes.recv_timeout(Duration::from_secs(5)).unwrap();
+
+                while changes.recv_timeout(Duration::from_millis(350)).is_ok() {}
+                let script = project.join("settings/local/scripts/example.lua");
+                std::fs::write(script, "return 42").unwrap();
                 changes.recv_timeout(Duration::from_secs(5)).unwrap();
             },
         );
