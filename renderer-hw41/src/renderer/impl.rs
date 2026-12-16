@@ -79,8 +79,6 @@ use geometry::push_fg_quad;
 use images::ImageGeometry;
 use images::ImageQuad;
 use images::clip_image_quad;
-use images::image_vertex_z;
-use layers::IMAGE_DEPTH_FORMAT;
 use layers::TerminalLayer;
 use pipelines::BgImagePipeline;
 use pipelines::BgPipeline;
@@ -178,7 +176,6 @@ pub struct Renderer {
     cursor_blink_deadline: Instant,
     text_blink_deadline: Option<Instant>,
     terminal_layer: TerminalLayer,
-    image_depth: Option<wgpu::TextureView>,
     uploads: RendererUploads,
 }
 
@@ -682,7 +679,6 @@ impl Renderer {
             cursor_blink_deadline: app_started,
             text_blink_deadline: None,
             terminal_layer,
-            image_depth: None,
             uploads: RendererUploads::default(),
         };
         renderer.update_screen_size(size);

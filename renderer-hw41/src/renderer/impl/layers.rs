@@ -4,8 +4,6 @@ use wgpu::util::DeviceExt;
 use super::ImageVertex;
 use super::geometry::LayerRect;
 
-pub(super) const IMAGE_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-
 pub(super) struct TerminalLayer {
     pub(super) background: TerminalTexture,
     pub(super) ink: Option<TerminalTexture>,
@@ -115,25 +113,6 @@ impl TerminalLayer {
     }
 }
 
-pub(super) fn create_image_depth_view(
-    device: &wgpu::Device,
-    size: wgpu::Extent3d,
-) -> wgpu::TextureView {
-    device
-        .create_texture(&wgpu::TextureDescriptor {
-            label: Some("image_depth"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: IMAGE_DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        })
-        .create_view(&wgpu::TextureViewDescriptor::default())
-}
-
 pub(super) fn create_terminal_layer_texture(
     device: &wgpu::Device,
     format: TextureFormat,
@@ -168,25 +147,21 @@ pub(super) fn create_terminal_layer_quad(
         ImageVertex {
             pos: [0.0, 0.0],
             uv: [0.0, 0.0],
-            z: 0.0,
             uv_bounds: [0.0, 0.0, 1.0, 1.0],
         },
         ImageVertex {
             pos: [w, 0.0],
             uv: [1.0, 0.0],
-            z: 0.0,
             uv_bounds: [0.0, 0.0, 1.0, 1.0],
         },
         ImageVertex {
             pos: [0.0, h],
             uv: [0.0, 1.0],
-            z: 0.0,
             uv_bounds: [0.0, 0.0, 1.0, 1.0],
         },
         ImageVertex {
             pos: [w, h],
             uv: [1.0, 1.0],
-            z: 0.0,
             uv_bounds: [0.0, 0.0, 1.0, 1.0],
         },
     ];

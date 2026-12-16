@@ -3,7 +3,7 @@ use config41::CursorShape;
 /// Tells the per-cell loops what (if anything) the cursor wants drawn at a
 /// given coordinate. Computed once per frame so blink and viewport-offset
 /// checks don't repeat for every cell.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CursorRenderState {
     Hidden,
     Visible {

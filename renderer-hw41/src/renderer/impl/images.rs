@@ -14,7 +14,6 @@ pub(super) struct ImageQuad {
     pub(super) v0: f32,
     pub(super) u1: f32,
     pub(super) v1: f32,
-    pub(super) z: f32,
 }
 
 pub(super) fn clip_image_quad(
@@ -41,35 +40,24 @@ pub(super) fn clip_image_quad(
         ImageVertex {
             pos: [left, top],
             uv: [u0, v0],
-            z: quad.z,
             uv_bounds,
         },
         ImageVertex {
             pos: [right, top],
             uv: [u1, v0],
-            z: quad.z,
             uv_bounds,
         },
         ImageVertex {
             pos: [left, bottom],
             uv: [u0, v1],
-            z: quad.z,
             uv_bounds,
         },
         ImageVertex {
             pos: [right, bottom],
             uv: [u1, v1],
-            z: quad.z,
             uv_bounds,
         },
     ])
-}
-
-pub(super) fn image_vertex_z(
-    draw_index: usize,
-    draw_count: usize,
-) -> f32 {
-    (draw_index + 1) as f32 / (draw_count + 1).max(2) as f32
 }
 
 #[cfg(test)]
@@ -88,7 +76,6 @@ mod tests {
                 v0: 0.0,
                 u1: 1.0,
                 v1: 1.0,
-                z: 0.25,
             },
             ClipRect {
                 left: 20.0,
@@ -105,8 +92,6 @@ mod tests {
         assert_eq!(vertices[3].pos, [90.0, 70.0]);
         assert_close(vertices[0].uv, [0.1, 0.3]);
         assert_close(vertices[3].uv, [0.8, 0.9]);
-        assert_eq!(vertices[0].z, 0.25);
-        assert_eq!(vertices[3].z, 0.25);
     }
 
     #[test]
@@ -121,7 +106,6 @@ mod tests {
                 v0: 0.0,
                 u1: 1.0,
                 v1: 1.0,
-                z: 0.0,
             },
             ClipRect {
                 left: 0.0,
@@ -132,18 +116,6 @@ mod tests {
         );
 
         assert!(vertices.is_none());
-    }
-
-    #[test]
-    fn image_vertex_z_is_ordered_and_inside_depth_range() {
-        let first = image_vertex_z(0, 3);
-        let second = image_vertex_z(1, 3);
-        let third = image_vertex_z(2, 3);
-
-        assert!(first > 0.0);
-        assert!(first < second);
-        assert!(second < third);
-        assert!(third < 1.0);
     }
 
     fn assert_close(

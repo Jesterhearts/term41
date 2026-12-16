@@ -35,8 +35,6 @@ use super::chrome::render_tab_tooltip;
 use super::clip_image_quad;
 use super::dirty_rect_clear_geometry;
 use super::geometry::push_page_quad;
-use super::image_vertex_z;
-use super::layers::create_image_depth_view;
 use super::pipelines::BgPipeline;
 use super::push_rect;
 use super::row_cache::render_terminal_rows;
@@ -73,10 +71,8 @@ pub(super) fn build_image_geometry(
     content_clip: ClipRect,
 ) -> ImageGeometry {
     let mut geometry = ImageGeometry::default();
-    let draw_count = ordered_images.len();
 
-    for (draw_index, &vis) in ordered_images.iter().enumerate() {
-        let z = image_vertex_z(draw_index, draw_count);
+    for &vis in ordered_images {
         let clip = content_clip.for_image(vis, layout);
         let (base_x, base_y, display_width, display_height) = layout.image_rect(vis);
         let clip = ClipRect {
@@ -130,7 +126,6 @@ pub(super) fn build_image_geometry(
                     v0,
                     u1,
                     v1,
-                    z,
                 },
                 tile_clip,
             ) else {
@@ -614,7 +609,6 @@ pub(super) fn submit_render_passes(
     encode_terminal_scene(
         &mut encoder,
         &view,
-        &mut renderer.image_depth,
         &TerminalScene {
             device: &renderer.device,
             queue: &renderer.queue,
@@ -693,16 +687,9 @@ pub(super) struct TerminalScene<'a> {
 pub(super) fn encode_terminal_scene(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
-    image_depth: &mut Option<wgpu::TextureView>,
     scene: &TerminalScene<'_>,
 ) {
     let draw_middle_image = scene.layer.ink.is_some() && scene.uploads.middle_image.is_drawable();
-    if !draw_middle_image
-        && !scene.uploads.under_image.is_drawable()
-        && !scene.uploads.over_image.is_drawable()
-    {
-        *image_depth = None;
-    }
 
     {
         let mut pass = color_pass(
@@ -716,25 +703,13 @@ pub(super) fn encode_terminal_scene(
         }
     }
 
-    submit_image_pass(
-        scene,
-        encoder,
-        view,
-        image_depth,
-        &scene.uploads.under_image,
-    );
+    submit_image_pass(scene, encoder, view, &scene.uploads.under_image);
 
     if draw_middle_image {
         let mut pass = surface_content_pass(encoder, view);
         draw_cell_backgrounds(&mut pass, scene);
         drop(pass);
-        submit_image_pass(
-            scene,
-            encoder,
-            view,
-            image_depth,
-            &scene.uploads.middle_image,
-        );
+        submit_image_pass(scene, encoder, view, &scene.uploads.middle_image);
     }
 
     {
@@ -766,7 +741,7 @@ pub(super) fn encode_terminal_scene(
         );
     }
 
-    submit_image_pass(scene, encoder, view, image_depth, &scene.uploads.over_image);
+    submit_image_pass(scene, encoder, view, &scene.uploads.over_image);
 }
 
 fn draw_cell_backgrounds<'pass>(
@@ -947,7 +922,6 @@ fn submit_image_pass(
     scene: &TerminalScene<'_>,
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
-    image_depth: &mut Option<wgpu::TextureView>,
     image_upload: &PageGeometryUpload<ImageVertex>,
 ) {
     if !image_upload.is_drawable() {
@@ -960,17 +934,8 @@ fn submit_image_pass(
         return;
     };
 
-    // Image batches share depth within this layer, including streamed atlas
-    // pages. The color-only passes do not need a depth attachment.
-    let size = view.texture().size();
-    if image_depth
-        .as_ref()
-        .is_some_and(|depth| depth.texture().size() != size)
-    {
-        *image_depth = None;
-    }
-    let depth = image_depth.get_or_insert_with(|| create_image_depth_view(scene.device, size));
-
+    // Batches stay in back-to-front order. Submit earlier draws before
+    // overwriting the streaming page so translucent overlaps keep that order.
     let ranges = &image_upload.ranges;
     let mut start = 0;
     while start < ranges.len() {
@@ -1001,35 +966,7 @@ fn submit_image_pass(
                 .count();
             (start + cached, None)
         };
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("image_pass"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-                depth_slice: None,
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: if start == 0 {
-                        wgpu::LoadOp::Clear(0.0)
-                    } else {
-                        wgpu::LoadOp::Load
-                    },
-                    store: if end == ranges.len() {
-                        wgpu::StoreOp::Discard
-                    } else {
-                        wgpu::StoreOp::Store
-                    },
-                }),
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        });
+        let mut pass = color_pass(encoder, view, "image_pass", wgpu::LoadOp::Load);
         pass.set_pipeline(scene.image_pipeline);
         pass.set_bind_group(0, scene.screen, &[]);
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));

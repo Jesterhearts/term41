@@ -77,7 +77,9 @@ pub(super) fn apply_terminal_snapshot_status_row(
         renderer
             .row_geometry_cache
             .resize_with(renderer.terminal_rows.rows().len(), || None);
-        invalidate_row_cache_with_neighbors(&mut renderer.row_geometry_cache, index);
+        // The status line can update while its neighbors keep their baked
+        // pixels. Preserve any pending glyph retries for those frozen rows.
+        renderer.row_geometry_cache[index] = None;
     }
 }
 
@@ -120,10 +122,16 @@ pub(super) fn render_terminal_rows(
         .resize_with(rows.len(), Vec::new);
 
     for snap_row in rows {
-        if row_suspended_by_terminal_area(snap_row, snap, suspend_terminal_area) {
+        let row = snap_row.screen_row;
+        let cached = renderer
+            .row_geometry_cache
+            .get(row as usize)
+            .and_then(Option::as_ref);
+        let frozen = suspend_terminal_area && snap.status_line_row != Some(row);
+        let frozen_retry = cached.filter(|cached| cached.incomplete_glyphs && frozen);
+        if frozen && frozen_retry.is_none() {
             continue;
         }
-        let row = snap_row.screen_row;
         if snap.status_line_row != Some(row)
             && row.saturating_add(renderer.terminal_block_y_offset_rows) >= snap.viewport_rows
             && !snap_row.sticky_prompt
@@ -131,17 +139,6 @@ pub(super) fn render_terminal_rows(
             // Padding for sparse snapshots must never share status-row damage.
             continue;
         }
-        let cursor_state = cursor
-            .as_ref()
-            .and_then(|(shape, cursor)| {
-                let col = cursor.column_on_row(row, *shape)?;
-                Some(CursorRenderState::Visible {
-                    row,
-                    col,
-                    shape: *shape,
-                })
-            })
-            .unwrap_or(CursorRenderState::Hidden);
         if row_hidden_by_sticky_prompt(snap_row, snap, layout) {
             renderer.terminal_layer.cell_background_rects[row as usize].clear();
             push_terminal_dirty_rect(
@@ -157,23 +154,40 @@ pub(super) fn render_terminal_rows(
             }
             continue;
         }
-        let blink_attrs = row_blink_attrs(snap, snap_row);
-        visible_blink_attrs |= blink_attrs;
-        let blink_key = row_blink_key(blink_attrs, blink_off, rapid_blink_off);
+        let (cursor_state, blink_key) = if let Some(cached) = frozen_retry {
+            // Fill in missing glyphs without advancing the frozen cursor or
+            // text blink.
+            (cached.key.cursor, cached.key.blink)
+        } else {
+            let cursor_state = cursor
+                .as_ref()
+                .and_then(|(shape, cursor)| {
+                    let col = cursor.column_on_row(row, *shape)?;
+                    Some(CursorRenderState::Visible {
+                        row,
+                        col,
+                        shape: *shape,
+                    })
+                })
+                .unwrap_or(CursorRenderState::Hidden);
+            let blink_attrs = row_blink_attrs(snap, snap_row);
+            visible_blink_attrs |= blink_attrs;
+            (
+                cursor_state,
+                row_blink_key(blink_attrs, blink_off, rapid_blink_off),
+            )
+        };
         let cache_key = row_render_key(
             renderer,
             snap,
             snap_row,
-            row,
             cursor_state,
             blink_key,
             font_generation,
             layout,
         );
-        if let Some(cached) = renderer
-            .row_geometry_cache
-            .get(row as usize)
-            .and_then(Option::as_ref)
+        if let Some(cached) = cached
+            && !cached.incomplete_glyphs
             && cached.key == cache_key
             && cached.fallback.is_current(font_system)
         {
@@ -197,8 +211,8 @@ pub(super) fn render_terminal_rows(
             snap_row,
             row,
             cursor_state,
-            blink_off,
-            rapid_blink_off,
+            blink_key.blink_off,
+            blink_key.rapid_blink_off,
             layout,
             &mut row_geometry,
         );
@@ -209,11 +223,11 @@ pub(super) fn render_terminal_rows(
                 .row_geometry_cache
                 .resize_with(row as usize + 1, || None);
         }
-        renderer.row_geometry_cache[row as usize] =
-            (!row_geometry.incomplete_glyphs).then_some(CachedRowKey {
-                key: cache_key,
-                fallback: font_system.fallback_since(misses),
-            });
+        renderer.row_geometry_cache[row as usize] = Some(CachedRowKey {
+            key: cache_key,
+            fallback: font_system.fallback_since(misses),
+            incomplete_glyphs: row_geometry.incomplete_glyphs,
+        });
     }
     renderer.text_blink_deadline =
         next_text_blink_deadline(frame_time, elapsed, visible_blink_attrs);
@@ -242,12 +256,10 @@ fn push_terminal_dirty_rect(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn row_render_key(
     renderer: &Renderer,
     snap: &TermSnapshot,
     snap_row: &RowSnapshot,
-    row: u32,
     cursor_state: CursorRenderState,
     blink: RowBlinkKey,
     font_generation: u64,
@@ -262,7 +274,7 @@ fn row_render_key(
             tab_bar_h: layout.tab_bar_h.to_bits(),
             block_y_offset: layout.block_y_offset.to_bits(),
         },
-        cursor: row_cursor_key(cursor_state, row),
+        cursor: cursor_state,
         blink,
         gutter_marker: RowGutterMarkerKey {
             prompt_start: snap_row.prompt_start,
@@ -284,12 +296,13 @@ fn row_render_key(
 pub(super) struct CachedRowKey {
     key: RowRenderKey,
     fallback: font41::FallbackDependency,
+    incomplete_glyphs: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct RowRenderKey {
     layout: RowLayoutKey,
-    cursor: RowCursorKey,
+    cursor: CursorRenderState,
     blink: RowBlinkKey,
     gutter_marker: RowGutterMarkerKey,
     background_present: bool,
@@ -309,14 +322,6 @@ struct RowLayoutKey {
     gutter_px: u32,
     tab_bar_h: u32,
     block_y_offset: u32,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum RowCursorKey {
-    None,
-    Block { col: u32 },
-    Underline { col: u32 },
-    Beam { col: u32 },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -344,29 +349,6 @@ fn invalidate_row_cache_with_neighbors(
     for cache in &mut row_geometry_cache[start..=end] {
         *cache = None;
     }
-}
-
-fn row_cursor_key(
-    cursor_state: CursorRenderState,
-    row: u32,
-) -> RowCursorKey {
-    match cursor_state {
-        CursorRenderState::Hidden => RowCursorKey::None,
-        CursorRenderState::Visible { row: r, col, shape } if r == row => match shape {
-            CursorShape::Block => RowCursorKey::Block { col },
-            CursorShape::Underline => RowCursorKey::Underline { col },
-            CursorShape::Beam => RowCursorKey::Beam { col },
-        },
-        CursorRenderState::Visible { .. } => RowCursorKey::None,
-    }
-}
-
-fn row_suspended_by_terminal_area(
-    snap_row: &RowSnapshot,
-    snap: &TermSnapshot,
-    suspend_terminal_area: bool,
-) -> bool {
-    suspend_terminal_area && snap.status_line_row != Some(snap_row.screen_row)
 }
 
 fn row_blink_key(
@@ -713,7 +695,6 @@ fn append_row_glyphs(
 #[cfg(test)]
 mod tests {
     use palette::Srgb;
-    use renderer41::row_cache::blank_row;
     use renderer41::text::GlyphLayout;
     use renderer41::text::glyph_y;
     use terminal41::LineAttr;
@@ -905,16 +886,5 @@ mod tests {
 
         assert_eq!(draw_y, clear.y..clear.y + clear.h);
         assert_eq!(atlas_y, 67.25..87.5);
-    }
-
-    #[test]
-    fn suspended_terminal_area_keeps_status_row_paintable() {
-        let mut snap = snapshot(80, 24);
-        snap.status_line_row = Some(24);
-        let status_row = blank_row(24, 80, &snap.palette);
-
-        assert!(row_suspended_by_terminal_area(&snap.rows[0], &snap, true));
-        assert!(!row_suspended_by_terminal_area(&status_row, &snap, true));
-        assert!(!row_suspended_by_terminal_area(&snap.rows[0], &snap, false));
     }
 }

@@ -2,7 +2,6 @@ use wgpu::TextureFormat;
 
 use super::BgVertex;
 use super::FgVertex;
-use super::IMAGE_DEPTH_FORMAT;
 use super::ImageVertex;
 use crate::renderer::background::BgImageVertex;
 use crate::renderer::glyph_atlas::GlyphAtlas;
@@ -79,7 +78,6 @@ pub(super) fn build_pipeline_for_format(
                     attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Uint32],
                 },
                 blend,
-                depth_stencil: None,
             },
         )
     };
@@ -119,7 +117,6 @@ pub(super) fn build_pipeline_for_format(
                 ],
             },
             blend: premultiplied,
-            depth_stencil: None,
         },
     );
 
@@ -147,18 +144,10 @@ pub(super) fn build_pipeline_for_format(
                 attributes: &wgpu::vertex_attr_array![
                     0 => Float32x2,
                     1 => Float32x2,
-                    2 => Float32,
-                    3 => Float32x4,
+                    2 => Float32x4,
                 ],
             },
             blend: premultiplied,
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: IMAGE_DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
         },
     );
 
@@ -186,11 +175,9 @@ pub(super) fn build_pipeline_for_format(
                 attributes: &wgpu::vertex_attr_array![
                     0 => Float32x2,
                     1 => Float32x2,
-                    2 => Float32,
                 ],
             },
             blend: premultiplied,
-            depth_stencil: None,
         },
     );
 
@@ -232,7 +219,6 @@ pub(super) fn build_pipeline_for_format(
                 color: wallpaper_blend,
                 alpha: wallpaper_blend,
             }),
-            depth_stencil: None,
         },
     );
 
@@ -281,7 +267,6 @@ struct PipelineSpec<'a> {
     shader: &'a wgpu::ShaderModule,
     vertex_buffer: wgpu::VertexBufferLayout<'a>,
     blend: Option<wgpu::BlendState>,
-    depth_stencil: Option<wgpu::DepthStencilState>,
 }
 
 fn create_pipeline(
@@ -313,7 +298,7 @@ fn create_pipeline(
             topology: wgpu::PrimitiveTopology::TriangleList,
             ..Default::default()
         },
-        depth_stencil: spec.depth_stencil,
+        depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
         cache,
@@ -751,6 +736,7 @@ mod tests {
         use super::super::uploads::GeometryUpload;
         use super::super::uploads::RendererUploads;
         use super::super::uploads::upload_image_geometry;
+        use crate::renderer::image_atlas::IMAGE_ATLAS_SIZE;
 
         let (device, queue) = crate::graphics_device();
         let (screen_layout, screen) = test_screen(&device, 7);
@@ -775,7 +761,6 @@ mod tests {
             &glyph_atlas,
             &image_atlas,
         );
-        let mut depth = None;
         let mut layer = TerminalLayer::new(
             &device,
             image_atlas.bind_group_layout(),
@@ -850,11 +835,25 @@ mod tests {
         let red = [255, 0, 0, 255];
         let green = [0, 255, 0, 255];
         let purple_half_alpha = [255, 0, 255, 128];
+        let blue_half_alpha = [0, 0, 255, 128];
+        // Put the tile seam between the two visible pixels of the purple image.
+        let tiled_width = IMAGE_ATLAS_SIZE + 1;
+        let tiled_purple = VisibleImage {
+            image: image41::DecodedImage::single_frame(
+                tiled_width,
+                1,
+                purple_half_alpha.repeat(tiled_width as usize),
+            ),
+            screen_col: -((IMAGE_ATLAS_SIZE as i32 - 2) / 2),
+            clip_cell: Some((0, 0)),
+            ..solid_image(4, 0, tiled_width, 1, purple_half_alpha)
+        };
         let images = [
             solid_image(1, 1, 5, -1_073_741_825, red),
             solid_image(2, 3, 2, -1_073_741_824, green),
-            solid_image(4, 1, 1, 1, purple_half_alpha),
-            solid_image(3, 1, 1, 0, green),
+            solid_image(5, 0, 2, 1, blue_half_alpha),
+            tiled_purple,
+            solid_image(3, 0, 2, 0, green),
         ];
         let mut ordered_images = images.each_ref();
         let layers = order_image_layers(&mut ordered_images, &layout);
@@ -895,7 +894,7 @@ mod tests {
         let deep = image_geometry(layers.behind_background);
         let middle = image_geometry(layers.between_background_and_text);
         let over = image_geometry(layers.above_text);
-        assert_eq!(over.batches.len(), if stream_images { 2 } else { 1 });
+        assert_eq!(over.batches.len(), if stream_images { 4 } else { 1 });
         let mut uploads = RendererUploads::default();
         upload_image_geometry(&device, &queue, &mut uploads.under_image, &deep);
 
@@ -1002,7 +1001,6 @@ mod tests {
                     encode_terminal_scene(
                         &mut encoder,
                         &view,
-                        &mut depth,
                         &TerminalScene {
                             device: &device,
                             queue: &queue,
@@ -1029,8 +1027,8 @@ mod tests {
                     let blue = [0, 0, cell_alpha, cell_alpha];
                     let expected = if split_ink {
                         [
-                            base_pixel,
-                            [128, 127, 128, 255],
+                            [64, 63, 192, 255],
+                            [64, 63, 192, 255],
                             blue,
                             green,
                             [255; 4],

@@ -273,11 +273,10 @@ mod tests {
                     top: 0.0,
                     right: 1.0,
                     bottom: 1.0,
-                    u0: 0.0,
+                    u0: index as f32 / 4.0,
                     v0: 0.0,
                     u1: 1.0,
                     v1: 1.0,
-                    z: index as f32 / 4.0,
                 },
                 clip,
             )
@@ -316,7 +315,7 @@ mod tests {
         assert_eq!(image_upload.indices, expected_indices);
         for index in 0..4 {
             assert_eq!(foreground_upload.vertices[index * 4].color, index as u32);
-            assert_eq!(image_upload.vertices[index * 4].z, index as f32 / 4.0);
+            assert_eq!(image_upload.vertices[index * 4].uv[0], index as f32 / 4.0);
         }
     }
 }

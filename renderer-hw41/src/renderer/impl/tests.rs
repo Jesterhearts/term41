@@ -50,6 +50,7 @@ fn wayland_frames() {
     open_menus_emit_no_completion_foreground_or_background_geometry(&event_loop);
     geometry_tests::visible_blinking_text_schedules_its_next_phase(&event_loop);
     permission_approval_waits_for_dialog_glyphs(&event_loop);
+    frozen_terminal_retries_incomplete_rows(&event_loop);
 }
 
 #[cfg(target_os = "linux")]
@@ -88,7 +89,6 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     let mut renderer =
         Renderer::from_prepared(prepared, surface, size, 0.5, false, VSync::Off, start)
             .expect("create Wayland renderer");
-    assert!(renderer.image_depth.is_none());
     let cell_w = fonts.cell_width as f32;
     let deep_image = VisibleImage {
         name: None,
@@ -148,7 +148,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         assert!(presented.is_some());
     };
     render_frame(&mut renderer, output.read(), 0, &[]);
-    assert!(renderer.image_depth.is_none());
+    assert!(!renderer.uploads.under_image.is_drawable());
 
     let mut check_frame = |r: &mut Renderer, snap: &TermSnapshot, ms, col: Option<u32>, repaint| {
         render_frame(r, snap, ms, std::slice::from_ref(&deep_image));
@@ -160,9 +160,6 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
             assert!((masks[0].w - width).abs() < 1e-5);
         }
         assert!(r.uploads.under_image.is_drawable());
-        let depth = r.image_depth.as_ref().expect("inline image depth");
-        assert_eq!(depth.texture().width(), r.surface_config.width);
-        assert_eq!(depth.texture().height(), r.surface_config.height);
         assert_eq!(r.uploads.surface_clear.has_indices, col.is_some());
         assert_eq!(r.uploads.terminal_clear.has_indices, repaint);
     };
@@ -219,12 +216,10 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     }
     renderer.resize(PhysicalSize::new(size.width + 1, size.height));
     render_frame(&mut renderer, snap, 1005, std::slice::from_ref(&deep_image));
-    let depth = renderer.image_depth.as_ref().expect("resized image depth");
-    assert_eq!(depth.texture().width(), size.width + 1);
-    assert_eq!(depth.texture().height(), size.height);
+    assert!(renderer.uploads.under_image.is_drawable());
 
     render_frame(&mut renderer, snap, 1006, &[]);
-    assert!(renderer.image_depth.is_none());
+    assert!(!renderer.uploads.under_image.is_drawable());
 }
 
 #[cfg(target_os = "linux")]
@@ -455,6 +450,89 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
     assert!(render(&mut renderer));
     // Terminal misses should not disqualify a frame whose dialog was complete.
     assert!(renderer.glyph_atlas.capacity_missed());
+}
+
+#[cfg(target_os = "linux")]
+fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::EventLoop<()>) {
+    use terminal41::test_support::TestTerm;
+
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    let size = PhysicalSize::new(4 * fonts.cell_width, 2 * fonts.cell_height);
+    let started = Instant::now();
+    let mut renderer =
+        wayland_renderer(event_loop, size, started, PowerPreference::HighPerformance);
+    // Keep the status line's gutter marker out of the constrained atlas.
+    renderer.set_gutter_enabled(false);
+    let mut competing_atlas = renderer.glyph_atlas.share_empty_with_capacity(2);
+    competing_atlas.begin_frame(0);
+    for glyph in fonts.shape_row(&["A".into(), "B".into()], &[CellAttrs::default(); 2]) {
+        assert!(
+            competing_atlas
+                .ensure_cached(
+                    &renderer.device,
+                    &renderer.queue,
+                    &fonts,
+                    font41::GlyphRasterRequest::unscaled(&glyph, [0; 3]),
+                )
+                .is_some()
+        );
+    }
+
+    let mut term = TestTerm::new(4, 2, 0, fonts.cell_height, fonts.cell_width);
+    term.process(b"\x1b[2$~\x1b[?25lX");
+    let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+    let mut render = |renderer: &mut Renderer, snap: &TermSnapshot, frozen| {
+        let frame = renderer.acquire_frame().expect("acquire glyph retry frame");
+        assert!(
+            renderer
+                .render(
+                    frame,
+                    &mut fonts,
+                    TabId(1),
+                    &[],
+                    snap,
+                    &[],
+                    SmolStr::default(),
+                    &WindowControls {
+                        hovered: None,
+                        maximized: false,
+                        tab_menu: None,
+                    },
+                    None,
+                    &Overlays::default(),
+                    None,
+                    frozen,
+                    started,
+                )
+                .is_some()
+        );
+    };
+
+    render(&mut renderer, output.read(), false);
+    assert!(renderer.frame_retry_at.is_some());
+    assert!(!renderer.uploads.terminal_fg.is_drawable());
+
+    term.process(b"\rY\x1b[6 q\x1b[?25h\x1b[1$}\x1b[44m \x1b[0$}");
+    terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+    let snap = output.read();
+    assert_eq!(snap.rows[0].cells[0], "Y");
+    assert_eq!(snap.status_line_row, Some(1));
+    render(&mut renderer, snap, true);
+    assert!(renderer.frame_retry_at.is_some());
+    assert!(!renderer.uploads.terminal_fg.is_drawable());
+    assert_eq!(renderer.uploads.terminal_clear.index_count, 12);
+
+    competing_atlas.end_frame();
+    render(&mut renderer, snap, true);
+    assert!(renderer.uploads.terminal_fg.is_drawable());
+    assert_eq!(renderer.terminal_rows.rows()[0].cells[0], "X");
+    assert_eq!(renderer.uploads.terminal_clear.index_count, 6);
+    assert!(!renderer.uploads.terminal_cursor.has_indices);
+    assert!(renderer.frame_retry_at.is_none());
+
+    render(&mut renderer, snap, true);
+    assert!(!renderer.uploads.terminal_clear.has_indices);
+    assert!(!renderer.uploads.terminal_fg.is_drawable());
 }
 
 pub(super) fn snapshot(
