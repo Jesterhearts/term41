@@ -1281,6 +1281,29 @@ EOF
     }
 
     #[test]
+    fn bash_arithmetic_substitutions_preserve_history_boundaries() {
+        for command in [
+            "echo $(( $(grep -c '(' file) + 1 ))",
+            r#"echo "$(( $(: ")"; printf 1) + 1 ))""#,
+            r#"echo "${x:-$(( $(: ')'; printf 1) + 1 ))}""#,
+            "(( x = $(: '('; printf 1) + 1 ))",
+            "echo $(( $(( 1 + $(\n#1700000000\n: '('; printf 1\n) )) + 1 ))",
+            "printf '%s' $((1))#suffix |\n#1700000000\ncat",
+        ] {
+            let raw =
+                format!("#1700000002\n{command}\n#1700000003\necho next\n#1700000004\necho last\n");
+            assert_eq!(
+                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Timestamped),
+                [command, "echo next", "echo last"]
+            );
+            assert_eq!(
+                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Unframed),
+                [command, "echo next"]
+            );
+        }
+    }
+
+    #[test]
     fn bash_numeric_lines_inside_parameter_expansions_are_not_timestamps() {
         for command in [
             r#"printf '%s\n' "${x:-"first

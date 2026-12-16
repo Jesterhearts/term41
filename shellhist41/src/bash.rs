@@ -14,8 +14,8 @@ use super::strip_line_ending;
 // Bash's parser has 16 pending heredoc slots per command.
 const MAX_PENDING_HEREDOCS: usize = 16;
 // Keep lexical state bounded even when a damaged file never closes a
-// substitution.
-const MAX_SUBSTITUTIONS: usize = 1024;
+// substitution or arithmetic command.
+const MAX_NESTED_SCOPES: usize = 1024;
 const MAX_COMPOUND_DEPTH: usize = 1024;
 
 #[derive(Default)]
@@ -35,7 +35,6 @@ struct LexicalContext {
     command_started: bool,
     prefix: CommandPrefix,
     function_name_pending: bool,
-    arithmetic_depth: usize,
     heredocs: VecDeque<Heredoc>,
     in_heredoc: bool,
     missing_heredoc_delimiter: bool,
@@ -46,6 +45,7 @@ enum Scope {
     #[default]
     Command,
     Parameter,
+    Arithmetic(usize),
 }
 
 #[derive(Default)]
@@ -138,7 +138,6 @@ impl LineContext {
             && self.outer_contexts.is_empty()
             && !self.continued
             && self.current.quote.is_none()
-            && self.current.arithmetic_depth == 0
             && self.current.heredocs.is_empty()
             && self.current.compounds.is_empty()
             && !self.current.function_name_pending
@@ -177,6 +176,20 @@ impl LineContext {
         }
     }
 
+    fn enter_scope(
+        &mut self,
+        scope: Scope,
+    ) -> bool {
+        if self.outer_contexts.len() == MAX_NESTED_SCOPES {
+            self.uncertain = true;
+            return false;
+        }
+        // Quotes and parentheses inside an expansion belong to its own scope.
+        self.outer_contexts.push(std::mem::take(&mut self.current));
+        self.current.scope = scope;
+        true
+    }
+
     // Track the lexical constructs that can contain a line looking like a
     // timestamp. History is not a script, so this does not parse or run it.
     fn scan_command_line(
@@ -191,10 +204,7 @@ impl LineContext {
         self.current.missing_heredoc_delimiter = false;
         let mut word_start = true;
         while let Some((&byte, rest)) = line.split_first() {
-            if self.current.scope == Scope::Command
-                && self.current.quote.is_none()
-                && self.current.arithmetic_depth == 0
-            {
+            if self.current.scope == Scope::Command && self.current.quote.is_none() {
                 if byte == b'#' && word_start {
                     break;
                 }
@@ -215,7 +225,6 @@ impl LineContext {
             line = rest;
             if byte == b'$'
                 && matches!(self.current.quote, None | Some(Quote::Double))
-                && self.current.arithmetic_depth == 0
                 && let Some(rest) = line.strip_prefix(b"$")
             {
                 // The second dollar belongs to the process ID expansion.
@@ -223,18 +232,11 @@ impl LineContext {
                 word_start = false;
                 continue;
             }
-            if self.current.arithmetic_depth == 0
-                && let Some(scope) = substitution_scope(byte, line, &self.current)
-            {
-                if self.outer_contexts.len() == MAX_SUBSTITUTIONS {
-                    self.uncertain = true;
+            if let Some((scope, prefix_len)) = substitution_scope(byte, line, &self.current) {
+                if !self.enter_scope(scope) {
                     return;
                 }
-                // Quotes inside a substitution belong to it. In particular,
-                // a quote in "${var:-"word"}" does not close the outer quote.
-                self.outer_contexts.push(std::mem::take(&mut self.current));
-                self.current.scope = scope;
-                line = &line[1..];
+                line = &line[prefix_len..];
                 word_start = true;
                 continue;
             }
@@ -247,16 +249,7 @@ impl LineContext {
                 word_start = false;
                 continue;
             }
-            if self.current.arithmetic_depth != 0 {
-                match byte {
-                    b'(' => self.current.arithmetic_depth += 1,
-                    b')' => self.current.arithmetic_depth -= 1,
-                    _ => {}
-                }
-                continue;
-            }
-            let in_parameter = self.current.scope == Scope::Parameter;
-            if !in_parameter && self.scan_case_pattern(byte) {
+            if self.current.scope == Scope::Command && self.scan_case_pattern(byte) {
                 word_start = is_word_boundary(byte);
                 continue;
             }
@@ -272,16 +265,22 @@ impl LineContext {
                 b'\'' => self.current.quote = Some(Quote::Single),
                 b'"' => self.current.quote = Some(Quote::Double),
                 b'`' => self.current.quote = Some(Quote::Backtick),
-                b'}' if in_parameter => {
+                b'}' if self.current.scope == Scope::Parameter => {
                     self.current = self.outer_contexts.pop().unwrap();
                     word_start = false;
                     continue;
                 }
-                b'$' if in_parameter && line.starts_with(b"((") => {
-                    line = &line[2..];
-                    self.current.arithmetic_depth = 2;
-                }
-                _ if in_parameter => {}
+                _ if self.current.scope == Scope::Parameter => {}
+                byte if let Scope::Arithmetic(depth) = self.current.scope => match byte {
+                    b'(' => self.current.scope = Scope::Arithmetic(depth + 1),
+                    b')' if depth == 1 => {
+                        self.current = self.outer_contexts.pop().unwrap();
+                        word_start = false;
+                        continue;
+                    }
+                    b')' => self.current.scope = Scope::Arithmetic(depth - 1),
+                    _ => {}
+                },
                 _ if self.current.compounds.last() == Some(&Compound::Test) => {}
                 b'=' | b'?' | b'*' | b'+' | b'@' | b'!' if line.starts_with(b"()") => {
                     line = &line[2..];
@@ -291,8 +290,10 @@ impl LineContext {
                     if word_start {
                         self.current.command_started = false;
                     }
+                    if !self.enter_scope(Scope::Arithmetic(2)) {
+                        return;
+                    }
                     line = &line[1..];
-                    self.current.arithmetic_depth = 2;
                 }
                 b'(' if line.starts_with(b")") => {
                     // A function header can end before its body starts.
@@ -519,13 +520,12 @@ fn substitution_scope(
     byte: u8,
     line: &[u8],
     context: &LexicalContext,
-) -> Option<Scope> {
-    match (byte, line.first(), context.scope, context.quote) {
-        (b'$', Some(b'{'), _, None | Some(Quote::Double)) => Some(Scope::Parameter),
-        (b'$', Some(b'('), _, None | Some(Quote::Double)) if !line.starts_with(b"((") => {
-            Some(Scope::Command)
-        }
-        (b'<' | b'>', Some(b'('), Scope::Command, None) => Some(Scope::Command),
+) -> Option<(Scope, usize)> {
+    match (byte, line, context.scope, context.quote) {
+        (b'$', [b'{', ..], _, None | Some(Quote::Double)) => Some((Scope::Parameter, 1)),
+        (b'$', [b'(', b'(', ..], _, None | Some(Quote::Double)) => Some((Scope::Arithmetic(2), 2)),
+        (b'$', [b'(', ..], _, None | Some(Quote::Double))
+        | (b'<' | b'>', [b'(', ..], Scope::Command, None) => Some((Scope::Command, 1)),
         _ => None,
     }
 }
