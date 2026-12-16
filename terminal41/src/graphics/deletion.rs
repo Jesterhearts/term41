@@ -38,6 +38,7 @@ impl SpatialDelete {
     ) -> Option<Self> {
         let selector = cmd.delete.to_ascii_lowercase();
         let (rows, columns) = match selector {
+            0 | b'a' => return Some(Self::visible(screen, viewport)),
             b'c' => {
                 let row = screen::active_row_index(screen, viewport);
                 let col = crate::parser::visible_cursor_column(screen, viewport);
@@ -62,6 +63,19 @@ impl SpatialDelete {
             columns,
             layer: (selector == b'q').then_some(cmd.z_index),
         })
+    }
+
+    fn visible(
+        screen: &Screen,
+        viewport: &Viewport,
+    ) -> Self {
+        let view = screen::screen_viewport(screen, viewport);
+        let top = view.top_index(screen.grid.rows.len()) as i64;
+        Self {
+            rows: Some(top..top + i64::from(view.rows)),
+            columns: Some(0..i64::from(view.cols)),
+            layer: None,
+        }
     }
 
     pub(super) fn at_anchor(
@@ -160,16 +174,6 @@ pub(super) fn handle_kitty_delete(
                 }
             }
         }
-        b'a' | 0 => {
-            delete_visible_kitty_placements(
-                screen,
-                viewport,
-                store,
-                cell_size,
-                &virtual_anchors,
-                rendered_base,
-            );
-        }
         b'i' | b'n' => {
             let Some(id) = store.resolve_existing_id(cmd) else {
                 return;
@@ -194,7 +198,7 @@ pub(super) fn handle_kitty_delete(
                 store.remove_virtual_placements(id, None);
             }
         }
-        b'c' | b'p' | b'q' | b'x' | b'y' => {
+        0 | b'a' | b'c' | b'p' | b'q' | b'x' | b'y' => {
             let spatial = SpatialDelete::from_command(cmd, screen, viewport)
                 .expect("validated spatial selector");
             delete_spatial_placements(
@@ -315,32 +319,6 @@ fn remove_positioned_kitty(
     }
 }
 
-fn delete_visible_kitty_placements(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    store: &mut image41::kitty::KittyImageStore,
-    cell_size: CellDimensions,
-    virtual_anchors: &VirtualAnchors,
-    rendered_base: usize,
-) {
-    let view = screen::screen_viewport(screen, viewport);
-    let top = view.top_index(screen.grid.rows.len()) as i64;
-    let bottom = top + i64::from(view.rows);
-    let spatial = SpatialDelete {
-        rows: Some(top..bottom),
-        columns: Some(0..i64::from(view.cols)),
-        layer: None,
-    };
-    delete_spatial_placements(
-        screen,
-        store,
-        cell_size,
-        virtual_anchors,
-        rendered_base,
-        &spatial,
-    );
-}
-
 fn delete_spatial_placements(
     screen: &mut Screen,
     store: &image41::kitty::KittyImageStore,
@@ -387,13 +365,14 @@ pub(crate) fn erase_visible_kitty_placements(terminal: &mut crate::Terminal) {
         &store.placement_index(),
     );
     let rendered_base = lifecycle_ops::image_active_rendered_base(screen);
-    delete_visible_kitty_placements(
+    let spatial = SpatialDelete::visible(screen, &terminal.viewport);
+    delete_spatial_placements(
         screen,
-        &terminal.viewport,
         store,
         cell_size,
         &virtual_anchors,
         rendered_base,
+        &spatial,
     );
     remove_detached_screen_placements(screen, store);
 }

@@ -208,7 +208,6 @@ pub(super) fn invalidate_deleted_file_requests(
     let pending = &mut terminal.images.pending_kitty_roots;
     let delete_pixels = cmd.delete.is_ascii_uppercase();
     match cmd.delete.to_ascii_lowercase() {
-        0 | b'a' => invalidate_pending_physical_displays(terminal),
         b'i' | b'n' => {
             if let Some(id) = store.resolve_existing_id(cmd)
                 && ((delete_pixels && cmd.placement_id == 0)
@@ -239,7 +238,7 @@ pub(super) fn invalidate_deleted_file_requests(
             .images
             .pending_kitty_displays
             .retain(|display| display.target.strong_count() > 0 && display.z_index != cmd.z_index),
-        b'c' | b'p' | b'q' | b'x' | b'y' => record_spatial_delete(terminal, cmd),
+        0 | b'a' | b'c' | b'p' | b'q' | b'x' | b'y' => record_spatial_delete(terminal, cmd),
         _ => {}
     }
 }
@@ -1016,6 +1015,49 @@ pub(super) mod tests {
             assert_eq!(visible_images(&term).len(), 1);
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bulk_kitty_delete_preserves_pending_placements_outside_the_right_edge() {
+        let raw = write_temp_payload("bulk-offscreen-raw", &[255, 0, 0, 255]);
+        let png = write_temp_payload("bulk-offscreen-png", &BASE64.decode(PNG_PIXEL).unwrap());
+        for (path, format) in [(&raw, "f=32,s=1,v=1"), (&png, "f=100")] {
+            let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+            for delete in [
+                b"\x1b_Ga=d,d=a\x1b\\".as_slice(),
+                b"\x1b_Ga=d,d=A\x1b\\",
+                b"\x1b_Ga=d\x1b\\",
+            ] {
+                let mut term = TestTerm::new(10, 4, 20, 16, 8);
+                term.process(b"\x1b[1;10H");
+                for (id, cols) in [(7, 6), (8, 3)] {
+                    term.process(
+                        format!("\x1b_Ga=T,t=f,{format},i={id},c={cols},r=1,C=1;{encoded}\x1b\\")
+                            .as_bytes(),
+                    );
+                }
+                term.process(delete);
+
+                let requests = std::mem::take(&mut term.effects.kitty_file_requests);
+                let replies: Vec<_> = requests
+                    .into_iter()
+                    .map(|request| term.inner.apply_kitty_file_request(request).host_bytes)
+                    .collect();
+                assert_eq!(
+                    replies,
+                    [b"\x1b_Gi=7;OK\x1b\\".as_slice(), b"\x1b_Gi=8;ENOENT\x1b\\"],
+                    "{format}: {delete:?}"
+                );
+                assert!(visible_images(&term).is_empty());
+
+                term.resize(16, 4);
+                let images = visible_images(&term);
+                assert_eq!(images.len(), 1);
+                assert_eq!(images[0].kitty_image_id, Some(7));
+            }
+        }
+        std::fs::remove_file(raw).unwrap();
+        std::fs::remove_file(png).unwrap();
     }
 
     #[test]
