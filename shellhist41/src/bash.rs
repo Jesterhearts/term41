@@ -59,6 +59,7 @@ enum CommandPrefix {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Compound {
     If,
+    ForHeader,
     Loop,
     Brace,
     Subshell,
@@ -431,33 +432,39 @@ impl LineContext {
         if std::mem::replace(&mut self.current.command_started, true) {
             return false;
         }
-        let compound = self.current.compounds.last();
+        let compound = self.current.compounds.last_mut();
         match word {
             b"if" => self.current.compounds.push(Compound::If),
-            b"while" | b"until" | b"for" | b"select" => {
-                self.current.compounds.push(Compound::Loop);
+            b"while" | b"until" => self.current.compounds.push(Compound::Loop),
+            b"for" | b"select" => self.current.compounds.push(Compound::ForHeader),
+            b"{" if let Some(header @ Compound::ForHeader) = compound => {
+                // A brace body replaces the loop's `do ... done` form.
+                *header = Compound::Brace;
             }
             b"{" => self.current.compounds.push(Compound::Brace),
             b"[[" => self.current.compounds.push(Compound::Test),
             b"case" => self.current.compounds.push(Compound::Case(Case::Subject)),
-            b"fi" if compound == Some(&Compound::If) => {
+            b"fi" if matches!(compound, Some(Compound::If)) => {
                 self.current.compounds.pop();
                 return true;
             }
-            b"done" if compound == Some(&Compound::Loop) => {
+            b"done" if matches!(compound, Some(Compound::Loop)) => {
                 self.current.compounds.pop();
                 return true;
             }
-            b"}" if compound == Some(&Compound::Brace) => {
+            b"}" if matches!(compound, Some(Compound::Brace)) => {
                 self.current.compounds.pop();
                 return true;
             }
-            b"esac" if compound == Some(&Compound::Case(Case::Body)) => {
+            b"esac" if matches!(compound, Some(Compound::Case(Case::Body))) => {
                 self.current.compounds.pop();
                 return true;
             }
-            b"then" | b"elif" | b"else" if compound == Some(&Compound::If) => {}
-            b"do" if compound == Some(&Compound::Loop) => {}
+            b"then" | b"elif" | b"else" if matches!(compound, Some(Compound::If)) => {}
+            b"do" if let Some(header @ Compound::ForHeader) = compound => {
+                *header = Compound::Loop;
+            }
+            b"do" if matches!(compound, Some(Compound::Loop)) => {}
             b"function" => self.current.function_name_pending = true,
             b"time" => self.current.prefix = CommandPrefix::Time,
             b"coproc" => self.current.prefix = CommandPrefix::Coproc,
