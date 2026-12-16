@@ -43,6 +43,7 @@ pub(crate) struct ControlState<'a> {
     pub keyboard: &'a mut crate::KittyKeyboardState,
     pub metadata: &'a mut TerminalMetadata,
     pub protocol: &'a mut TerminalProtocolState,
+    shell_prompt_trust: &'a mut crate::osc::ShellPromptTrust,
     activity: &'a mut crate::activity::TerminalActivity,
     iterm_chunked: &'a mut image41::iterm::ChunkedTransmission,
     kitty_chunked: &'a mut image41::kitty::ChunkedTransmission,
@@ -82,6 +83,7 @@ impl<'a> ControlState<'a> {
             keyboard: &mut terminal.kitty_keyboard,
             metadata: &mut terminal.metadata,
             protocol: &mut terminal.protocol,
+            shell_prompt_trust: &mut terminal.shell_prompt_trust,
             activity: &mut terminal.activity,
             iterm_chunked: &mut terminal.images.iterm_chunked,
             kitty_chunked: &mut terminal.images.kitty_chunked,
@@ -92,6 +94,7 @@ impl<'a> ControlState<'a> {
     }
 
     pub(crate) fn hard_reset(self) {
+        self.shell_prompt_trust.reset_prompt();
         *self.colors.stack = Default::default();
         *self.activity = Default::default();
         self.iterm_chunked.cancel();
@@ -183,7 +186,6 @@ pub(crate) fn apply_esc(
     effects: &mut TerminalEffects,
 ) -> crate::dispatch::PendingApplication {
     if matches!(action, crate::parser::ParsedEscAction::HardReset) {
-        terminal.shell_prompt_trust.reset_prompt();
         ControlState::new(terminal).hard_reset();
         return crate::dispatch::PendingApplication::ResetTextEncoding;
     }
@@ -199,4 +201,22 @@ pub(crate) fn apply_esc(
         &mut terminal.vt52_cursor_addr,
     );
     crate::dispatch::PendingApplication::None
+}
+
+#[cfg(test)]
+#[test]
+fn hard_reset_discards_pending_authenticated_prompt_execution() {
+    use crate::test_support::TestTerm;
+
+    for reset in [b"\x1bc".as_slice(), b"\x1b[41+p", b"\x1b[4;1y"] {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("local"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=local\x07");
+        assert!(term.shell_prompt_awaiting_execution().is_some());
+
+        term.process(reset);
+        assert_eq!(term.shell_prompt_awaiting_execution(), None, "{reset:?}");
+        term.process(b"\x1b]133;C;term41=local\x07");
+        assert_eq!(term.last_executed_shell_prompt(), None);
+    }
 }

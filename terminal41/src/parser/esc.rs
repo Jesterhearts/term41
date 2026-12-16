@@ -499,10 +499,10 @@ fn apply_status_esc(
 ) -> bool {
     match action {
         ParsedEscAction::SetTabStop => {
-            let col = screen
-                .status_line
-                .as_ref()
-                .map_or(0, |status| status.cursor.col);
+            let Some(status) = screen.status_line.as_ref() else {
+                return true;
+            };
+            let col = status.cursor.col.min(status.row.len().saturating_sub(1));
             if let Some(stop) = screen.tab_stops.get_mut(col as usize) {
                 *stop = true;
             }
@@ -624,6 +624,13 @@ mod tests {
     }
 
     // -- esc_dispatch ------------------------------------------------------
+
+    #[test]
+    fn set_tab_stop_at_pending_status_line_wrap_uses_last_visible_column() {
+        let mut term = crate::test_support::TestTerm::new(5, 3, 100, 16, 8);
+        term.process(b"\x1b[3g\x1b[2$~\x1b[1$}ABCDE\x1bH\x1b[2$w");
+        assert_eq!(term.take_pending_output(), b"\x1bP2$u5\x1b\\");
+    }
 
     #[test]
     fn esc_m_at_scroll_top_scrolls_down() {

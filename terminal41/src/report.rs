@@ -581,6 +581,19 @@ fn cursor_report_restores_only_actual_pending_autowrap() {
 
 #[cfg(test)]
 #[test]
+fn cursor_report_restore_ends_grapheme_continuation() {
+    use crate::test_support::TestTerm;
+
+    let mut term = TestTerm::new_80x24();
+    term.process(b"\x1b[?2027hAB");
+    term.process(b"\x1bP1$t1;2;1;@;@;@;0;2;@;BB%5%5\x1b\\");
+    assert_eq!(term.cursor(), (0, 1));
+    term.process("\u{0301}".as_bytes());
+    assert_eq!(term.row_text(0).trim_end(), "AB");
+}
+
+#[cfg(test)]
+#[test]
 fn sgr_report_uses_the_selected_display() {
     use crate::test_support::TestTerm;
 
@@ -711,6 +724,7 @@ pub(crate) fn restore_deccir(
     screen.cursor.row = row.saturating_sub(1).min(viewport.rows.saturating_sub(1));
     let cols = crate::parser::current_row_display_cols(screen, viewport);
     screen.cursor.col = col.saturating_sub(1).min(cols.saturating_sub(1));
+    screen.grapheme_continuation = false;
     screen.last_char = None;
     let print_cols = crate::parser::write::main_print_cols(screen, viewport);
     if sflag_bits & 8 != 0 && screen.autowrap && col == print_cols {

@@ -238,8 +238,12 @@ pub(crate) fn apply(
         snapshot_dirty::capture_cursor_row(terminal, &mut dirty_before);
     }
     let input_context_before = snapshot_dirty::input_context_state(terminal);
-    let directory_before = matches!(&action, dispatch::TerminalAction::Osc(_))
-        .then(|| terminal.metadata.current_directory.clone());
+    let directory_before = matches!(&action, dispatch::TerminalAction::Osc(_)).then(|| {
+        (
+            terminal.metadata.current_directory.clone(),
+            terminal.metadata.current_directory_is_local_uri,
+        )
+    });
     if !terminal.on_alt_screen
         && !screen::page_memory_active(&terminal.active)
         && action_clears_history_blocks(&action)
@@ -373,12 +377,53 @@ pub(crate) fn apply(
         .set_alternate_screen(terminal.on_alt_screen);
     if snapshot_dirty::input_context_state(terminal) != input_context_before
         || terminal.trusted_shell_prompt() != trusted_prompt_before
-        || directory_before.is_some_and(|cwd| cwd != terminal.metadata.current_directory)
+        || directory_before.is_some_and(|(path, local_uri)| {
+            path != terminal.metadata.current_directory
+                || local_uri != terminal.metadata.current_directory_is_local_uri
+        })
     {
         effects.input_context_changed = true;
     }
     snapshot_dirty::mark_snapshot_dirty_after(terminal, dirty_before, dirty_scope, search_scope);
     pending
+}
+
+#[cfg(test)]
+#[test]
+fn working_directory_locality_changes_notify_input_context() {
+    use crate::test_support::TestTerm;
+
+    let mut term = TestTerm::new_80x24();
+    term.set_shell_prompt_token(Some("local"));
+    term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=local\x07");
+    #[cfg(not(windows))]
+    let (uri, cwd) = (
+        b"\x1b]7;file://localhost/tmp/completion\x07".as_slice(),
+        b"\x1b]633;P;Cwd=/tmp/completion\x07".as_slice(),
+    );
+    #[cfg(windows)]
+    let (uri, cwd) = (
+        b"\x1b]7;file://localhost/C:/completion\x07".as_slice(),
+        b"\x1b]633;P;Cwd=C:/completion\x07".as_slice(),
+    );
+
+    term.process(uri);
+    let local_path = term.local_reported_directory().unwrap().to_owned();
+    term.effects.input_context_changed = false;
+    term.process(cwd);
+    assert_eq!(
+        term.metadata.current_directory.as_deref(),
+        Some(local_path.as_path())
+    );
+    assert_eq!(term.local_reported_directory(), None);
+    assert!(term.effects.input_context_changed);
+
+    term.effects.input_context_changed = false;
+    term.process(cwd);
+    assert!(!term.effects.input_context_changed);
+    term.process(uri);
+    assert!(term.effects.input_context_changed);
+    assert_eq!(term.local_reported_directory(), Some(local_path.as_path()));
 }
 
 pub(crate) fn apply_repeat_slice(
