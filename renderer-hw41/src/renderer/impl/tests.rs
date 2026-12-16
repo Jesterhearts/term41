@@ -440,15 +440,19 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
         );
         modal.approval_ready(consent, Instant::now() + Duration::from_secs(1))
     };
-    for retry_expected in [true, true, true, false] {
+    for retry_expected in [true, true, true, false, false] {
         assert!(!render(&mut renderer));
         assert!(renderer.uploads.dialog_fg.is_drawable());
-        assert_eq!(renderer.frame_retry_at.is_some(), retry_expected);
+        assert_eq!(renderer.frame_retry_wait().is_some(), retry_expected);
     }
     competing_atlas.end_frame();
+    assert_eq!(renderer.frame_retry_wait(), Some(Duration::ZERO));
+    assert!(render(&mut renderer));
+    assert_eq!(renderer.frame_retry_wait(), None);
+
+    // Terminal misses should not disqualify a frame whose dialog was complete.
     renderer.reset_glyph_atlas();
     assert!(render(&mut renderer));
-    // Terminal misses should not disqualify a frame whose dialog was complete.
     assert!(renderer.glyph_atlas.capacity_missed());
 }
 
@@ -687,7 +691,7 @@ fn glyph_atlas_retries_are_delayed_and_bounded() {
     assert_eq!(glyph_retry_deadline(&mut retries, true, now), deadline);
     assert_eq!(glyph_retry_deadline(&mut retries, true, now), None);
 
-    assert_eq!(glyph_retry_deadline(&mut retries, true, now), deadline);
+    assert_eq!(glyph_retry_deadline(&mut retries, true, now), None);
     assert_eq!(glyph_retry_deadline(&mut retries, false, now), None);
     assert_eq!(glyph_retry_deadline(&mut retries, true, now), deadline);
     assert_eq!(glyph_retry_deadline(&mut retries, true, now), deadline);

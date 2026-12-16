@@ -12,9 +12,11 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::RwLock;
+use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
+use std::thread::Thread;
 
 use font41::FontSystem;
 use font41::GlyphCacheKey;
@@ -82,6 +84,29 @@ pub struct GlyphAtlas {
     bindings: [Option<wgpu::BindGroup>; MAX_ATLAS_PAGES],
     drcs_id: u64,
     capacity_missed: bool,
+    capacity_blockers: Option<Vec<Weak<Entry>>>,
+    capacity_wait: Option<Arc<CapacityWait>>,
+}
+
+struct CapacityWait {
+    thread: Thread,
+    blockers: Vec<Weak<Entry>>,
+    ready: AtomicBool,
+}
+
+impl CapacityWait {
+    fn wake_if_available(&self) -> bool {
+        // Only the cache owns an evictable entry. A count of zero means
+        // another frame already evicted it.
+        if self.blockers.iter().any(|entry| entry.strong_count() <= 1) {
+            self.ready.store(true, Ordering::Release);
+            if self.thread.id() != std::thread::current().id() {
+                self.thread.unpark();
+            }
+            return true;
+        }
+        false
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -126,6 +151,7 @@ pub(super) struct GlyphAtlasResources {
     allocator: Mutex<Allocator>,
     releases: AtomicU64,
     full_at: AtomicU64,
+    capacity_waiters: Mutex<Vec<Weak<CapacityWait>>>,
     shards: [Shard; 32],
     hash: RandomState,
 }
@@ -182,6 +208,7 @@ impl GlyphAtlasResources {
             }),
             releases: AtomicU64::new(1),
             full_at: AtomicU64::new(0),
+            capacity_waiters: Mutex::default(),
             shards: Default::default(),
             hash: RandomState::new(),
             bind_group_layout,
@@ -247,6 +274,7 @@ impl Allocator {
 
 impl Drop for GlyphAtlas {
     fn drop(&mut self) {
+        self.cancel_capacity_wait();
         self.end_frame();
     }
 }
@@ -275,6 +303,8 @@ impl GlyphAtlas {
             bindings: Default::default(),
             drcs_id: 0,
             capacity_missed: false,
+            capacity_blockers: None,
+            capacity_wait: None,
         }
     }
 
@@ -287,19 +317,83 @@ impl GlyphAtlas {
             self.frame_pins.is_empty(),
             "previous glyph frame was not submitted"
         );
+        self.cancel_capacity_wait();
         self.drcs_id = drcs_generation;
         self.capacity_missed = false;
+        self.capacity_blockers = None;
     }
 
     pub(super) fn capacity_missed(&self) -> bool {
         self.capacity_missed
     }
 
+    pub(super) fn watch_capacity(&mut self) {
+        self.capacity_blockers = Some(Vec::new());
+    }
+
+    fn record_capacity_blockers(&mut self) {
+        let Some(blockers) = &mut self.capacity_blockers else {
+            return;
+        };
+        let shared = &self.shared;
+        // A later draw can use a slot that another window held at the miss.
+        // Only this frame's pins at the time of the miss are excluded.
+        blockers.extend(
+            shared
+                .allocator
+                .lock()
+                .unwrap()
+                .clock
+                .iter()
+                .filter(|key| !self.frame_pins.contains_key(*key))
+                .map(|key| Arc::downgrade(&shared.shard(key).read().unwrap()[key])),
+        );
+    }
+
+    /// Register before dropping this frame's pins. The release checks both
+    /// these blockers and any blockers released before registration.
+    pub(super) fn notify_on_capacity(&mut self) {
+        let Some(blockers) = self
+            .capacity_blockers
+            .take()
+            .filter(|blockers| !blockers.is_empty())
+        else {
+            return;
+        };
+        let wait = Arc::new(CapacityWait {
+            thread: std::thread::current(),
+            blockers,
+            ready: AtomicBool::new(false),
+        });
+        let mut waiters = self.shared.capacity_waiters.lock().unwrap();
+        if !wait.wake_if_available() {
+            waiters.retain(|waiter| waiter.strong_count() != 0);
+            waiters.push(Arc::downgrade(&wait));
+        }
+        self.capacity_wait = Some(wait);
+    }
+
+    pub(super) fn capacity_ready(&self) -> bool {
+        self.capacity_wait
+            .as_ref()
+            .is_some_and(|wait| wait.ready.load(Ordering::Acquire))
+    }
+
+    pub(super) fn cancel_capacity_wait(&mut self) {
+        self.capacity_wait = None;
+    }
+
     /// Release pins only after commands using this frame's slots are submitted.
     pub fn end_frame(&mut self) {
         if !self.frame_pins.is_empty() {
+            let mut waiters = self.shared.capacity_waiters.lock().unwrap();
             self.frame_pins.clear();
             self.shared.releases.fetch_add(1, Ordering::Release);
+            waiters.retain(|waiter| {
+                waiter
+                    .upgrade()
+                    .is_some_and(|wait| !wait.wake_if_available())
+            });
         }
         self.bindings.fill(None);
     }
@@ -359,6 +453,7 @@ impl GlyphAtlas {
                 if !self.capacity_missed {
                     warn!("glyph atlas could not fit all visible glyphs");
                     self.capacity_missed = true;
+                    self.record_capacity_blockers();
                 }
                 return None;
             }
@@ -1064,11 +1159,14 @@ mod tests {
         let mut fonts = FontSystem::new(None, 18.0, 1);
         let glyphs = downloadable_glyphs(255);
         atlas.begin_frame(1);
+        atlas.watch_capacity();
         cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 0).unwrap();
         cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 1).unwrap();
         assert!(cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 2).is_none());
         queue.submit([]);
+        atlas.notify_on_capacity();
         atlas.end_frame();
+        assert!(!atlas.capacity_ready());
 
         atlas.begin_frame(1);
         let hit = cache_glyph(&mut atlas, &device, &queue, &mut fonts, &glyphs, 0).unwrap();
@@ -1093,5 +1191,49 @@ mod tests {
         assert!(scaled.width() > new.width());
         queue.submit([]);
         atlas.end_frame();
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
+    fn releasing_the_last_foreign_pin_wakes_a_waiting_frame() {
+        let (device, queue) = graphics_device();
+        let mut first = GlyphAtlas::new(&device);
+        let mut second = first.share_empty_with_capacity(1);
+        let mut waiting = GlyphAtlas::from_resources(first.shared.clone());
+        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let glyphs = downloadable_glyphs(255);
+        for atlas in [&mut first, &mut second] {
+            atlas.begin_frame(1);
+            cache_glyph(atlas, &device, &queue, &mut fonts, &glyphs, 0).unwrap();
+        }
+        queue.submit([]);
+
+        let (registered, registration) = std::sync::mpsc::channel();
+        let (repaint, repainted) = std::sync::mpsc::channel();
+        let host = std::thread::spawn(move || {
+            waiting.begin_frame(1);
+            waiting.watch_capacity();
+            assert!(cache_glyph(&mut waiting, &device, &queue, &mut fonts, &glyphs, 1).is_none());
+            waiting.notify_on_capacity();
+            waiting.end_frame();
+            registered
+                .send(waiting.capacity_wait.as_ref().unwrap().clone())
+                .unwrap();
+            while !waiting.capacity_ready() {
+                std::thread::park();
+            }
+            waiting.begin_frame(1);
+            assert!(cache_glyph(&mut waiting, &device, &queue, &mut fonts, &glyphs, 1).is_some());
+            queue.submit([]);
+            waiting.end_frame();
+            repaint.send(()).unwrap();
+        });
+        let timeout = std::time::Duration::from_secs(5);
+        let wait = registration.recv_timeout(timeout).unwrap();
+        first.end_frame();
+        assert!(!wait.ready.load(Ordering::Acquire));
+        second.end_frame();
+        repainted.recv_timeout(timeout).unwrap();
+        host.join().unwrap();
     }
 }

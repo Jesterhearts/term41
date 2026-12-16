@@ -958,6 +958,10 @@ impl Renderer {
     }
 
     pub fn frame_retry_wait(&self) -> Option<Duration> {
+        // Notice a release even if other work consumed the thread's wake.
+        if self.glyph_atlas.capacity_ready() {
+            return Some(Duration::ZERO);
+        }
         self.frame_retry_at
             .map(|at| at.saturating_duration_since(Instant::now()))
     }
@@ -1007,6 +1011,7 @@ impl Renderer {
     /// Returns `None` when a frame is unavailable. Outdated surfaces are
     /// reconfigured here; an unusable surface triggers the software fallback.
     pub fn acquire_frame(&mut self) -> Option<AcquiredFrame> {
+        self.glyph_atlas.cancel_capacity_wait();
         self.frame_retry_at = None;
         self.surface_occluded = false;
         let frame = match self.surface.get_current_texture() {
@@ -1083,6 +1088,9 @@ impl Renderer {
         }
         let terminal_rows = std::mem::take(&mut self.terminal_rows);
         self.glyph_atlas.begin_frame(snap.drcs_generation);
+        if self.glyph_retries >= MAX_GLYPH_RETRIES {
+            self.glyph_atlas.watch_capacity();
+        }
         let image_clip = layout.terminal_image_clip(
             snap,
             self.surface_config.width as f32,
@@ -1172,12 +1180,13 @@ impl Renderer {
             Instant::now(),
         );
         self.image_atlas.end_frame();
+        let capacity_missed = presented && self.glyph_atlas.capacity_missed();
+        self.frame_retry_at =
+            glyph_retry_deadline(&mut self.glyph_retries, capacity_missed, Instant::now());
+        if capacity_missed && self.frame_retry_at.is_none() {
+            self.glyph_atlas.notify_on_capacity();
+        }
         self.glyph_atlas.end_frame();
-        self.frame_retry_at = glyph_retry_deadline(
-            &mut self.glyph_retries,
-            presented && self.glyph_atlas.capacity_missed(),
-            Instant::now(),
-        );
         presented.then_some(PresentedFrame { ime_anchor })
     }
 
@@ -1200,16 +1209,20 @@ impl Renderer {
     }
 }
 
+const MAX_GLYPH_RETRIES: u8 = 3;
+
 fn glyph_retry_deadline(
     retries: &mut u8,
     capacity_missed: bool,
     now: Instant,
 ) -> Option<Instant> {
-    // Releasing the frame pins can make room on a subsequent frame. Limit
-    // automatic redraws if the visible working set still cannot fit.
-    const MAX_GLYPH_RETRIES: u8 = 3;
-    if !capacity_missed || *retries >= MAX_GLYPH_RETRIES {
+    // Releasing this frame's pins can give the next frame a better allocation
+    // order. Once that stops helping, let other frames wake us on release.
+    if !capacity_missed {
         *retries = 0;
+        return None;
+    }
+    if *retries >= MAX_GLYPH_RETRIES {
         return None;
     }
     *retries += 1;
