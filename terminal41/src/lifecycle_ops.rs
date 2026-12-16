@@ -317,8 +317,8 @@ pub(crate) fn visible_images(
         screen,
         view.cols,
         bounds,
-        cell_size.1,
-        cell_size.0,
+        cell_size,
+        row_pitch,
         kitty_images,
         &index,
         now,
@@ -504,12 +504,13 @@ fn append_visible_physical_images<'a>(
         let screen_row = rendered_row - viewport_top as i64;
         let col = screen_column(row, col);
         let reaches_viewport = if img.is_kitty {
+            let bottom = clip_bottom.unwrap_or(viewport_bottom).min(viewport_bottom);
             kitty_image_reaches_viewport(
                 img,
                 (screen_row, col),
-                cell_size,
+                cell_size.0,
                 row_pitch,
-                viewport_width,
+                (viewport_width, (bottom - viewport_top) as f32 * row_pitch),
             )
         } else {
             screen_row + img.rows_from_anchor(cell_size.1) as i64 > 0
@@ -606,33 +607,21 @@ fn image_reaches_viewport_at_reduced_pitch(
 fn kitty_image_reaches_viewport(
     image: &PlacedImage,
     (screen_row, screen_col): (i64, i64),
-    cell_size: (u32, u32),
+    cell_width: u32,
     row_pitch: f32,
-    viewport_width: f32,
+    (viewport_width, viewport_bottom): (f32, f32),
 ) -> bool {
-    let cell_width = cell_size.0;
-    let anchor_x = screen_col as f32 * cell_width as f32;
-    if let Some((x, y, width, height)) = image.kitty_rect(cell_width, row_pitch) {
-        let geometry = image.kitty_geometry.unwrap();
-        let rows = geometry.cell_span.1;
-        if geometry.clipped_rows != 0
-            && rows != 0
-            && screen_row + i64::from(rows.saturating_sub(geometry.clipped_rows)) <= 0
-        {
-            return false;
-        }
-        let left = anchor_x + x;
-        return width > 0.0
-            && height > 0.0
-            && left < viewport_width
-            && left + width > 0.0
-            && screen_row as f32 * row_pitch + (y + height) > 0.0;
-    }
-    let left = anchor_x + image.cell_x_offset as f32;
-    left < viewport_width
-        && left + image.display_width as f32 > 0.0
-        && (screen_row + image.rows_from_anchor(cell_size.1) as i64 > 0
-            || image_reaches_viewport_at_reduced_pitch(image, screen_row, cell_size, row_pitch))
+    let (x, y, width, height) = image.kitty_rect(cell_width, row_pitch).unwrap_or((
+        image.cell_x_offset as f32,
+        image.cell_y_offset as f32,
+        image.display_width as f32,
+        image.display_height as f32,
+    ));
+    let left = screen_col as f32 * cell_width as f32 + x;
+    let anchor_y = screen_row as f32 * row_pitch;
+    // A trimmed fit can extend above its anchor, but that portion is cropped.
+    left.max(0.0) < (left + width).min(viewport_width)
+        && (anchor_y + y.max(0.0)).max(0.0) < (anchor_y + y + height).min(viewport_bottom)
 }
 
 fn image_viewport_bounds<'a>(
@@ -684,8 +673,8 @@ fn append_unicode_placeholder_images(
     screen: &Screen,
     cols: u32,
     (viewport_top, viewport_bottom): (usize, usize),
-    cell_height: u32,
-    cell_width: u32,
+    cell_size: (u32, u32),
+    row_pitch: f32,
     kitty_images: &image41::kitty::KittyImageStore,
     index: &KittyPlacementIndex,
     now: Instant,
@@ -710,8 +699,8 @@ fn append_unicode_placeholder_images(
                 .map(|(row, row_cells)| (base + row, row_cells)),
             viewport_top,
             cols,
-            cell_height,
-            cell_width,
+            cell_size,
+            row_pitch,
             kitty_images,
             index,
             now,
@@ -896,8 +885,8 @@ fn append_unicode_placeholder_images_from_rows<'a>(
     rows: impl Iterator<Item = (usize, &'a Row)>,
     viewport_top: usize,
     viewport_cols: u32,
-    cell_height: u32,
-    cell_width: u32,
+    cell_size: (u32, u32),
+    row_pitch: f32,
     kitty_images: &image41::kitty::KittyImageStore,
     index: &KittyPlacementIndex,
     now: Instant,
@@ -918,21 +907,14 @@ fn append_unicode_placeholder_images_from_rows<'a>(
                 let entry = placements
                     .entry((image_id, placement.placement_id))
                     .or_insert_with(|| {
-                        virtual_image(
-                            kitty_images,
-                            image_id,
-                            placement,
-                            (cell_width, cell_height),
-                            now,
-                        )
+                        virtual_image(kitty_images, image_id, placement, cell_size, now)
                     });
                 let Some(image) = entry else {
                     return;
                 };
                 let screen_row = (row_index - viewport_top) as i32;
                 let clip_col = col as u32 * column_scale;
-                let first_piece = visible.len();
-                visible.push(VisibleImage {
+                let piece = VisibleImage {
                     image: image.source.clone(),
                     source_rect: Some(image.source_rect),
                     name: None,
@@ -942,7 +924,7 @@ fn append_unicode_placeholder_images_from_rows<'a>(
                     kitty_pixel_revision: Some(image.pixel_revision),
                     screen_row: screen_row - cell.row as i32,
                     screen_col: (col as i32 - cell.col as i32) * column_scale as i32,
-                    clip_cell: Some((screen_row as u32, clip_col)),
+                    clip_cell: None,
                     clip_bottom_row: None,
                     cell_fit: Some(crate::ImageCellFit::Kitty {
                         columns: placement.columns,
@@ -961,12 +943,30 @@ fn append_unicode_placeholder_images_from_rows<'a>(
                     frame_index: 0,
                     next_frame_in: image.next_frame_in,
                     z_index: placement.z_index,
+                };
+                let cell_width = cell_size.0 as f32;
+                let animated_rect = piece.next_frame_in.and_then(|_| {
+                    let [_, _, width, height] = piece.source_bounds();
+                    piece
+                        .cell_fit?
+                        .kitty_rect((width, height), (cell_width, row_pitch))
                 });
                 // The renderer clips each piece to one physical terminal cell.
-                for col in clip_col + 1..(clip_col + column_scale).min(viewport_cols) {
+                // A cell containing only letterboxing needs no animation timer.
+                for col in clip_col..(clip_col + column_scale).min(viewport_cols) {
+                    let next_frame_in = piece.next_frame_in.filter(|_| {
+                        let Some((x, y, width, height)) = animated_rect else {
+                            return false;
+                        };
+                        let left = (col as i64 - i64::from(piece.screen_col)) as f32 * cell_width;
+                        let top = cell.row as f32 * row_pitch;
+                        x.max(left) < (x + width).min(left + cell_width)
+                            && y.max(top) < (y + height).min(top + row_pitch)
+                    });
                     visible.push(VisibleImage {
                         clip_cell: Some((screen_row as u32, col)),
-                        ..visible[first_piece].clone()
+                        next_frame_in,
+                        ..piece.clone()
                     });
                 }
             },

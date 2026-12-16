@@ -265,6 +265,19 @@ fn settle_playback(
     }
 }
 
+fn clamp_elapsed_to_gap(
+    image: &mut StoredImage,
+    index: usize,
+    now: Instant,
+) {
+    let gap = image.frames[index].gap;
+    if index == image.current && now.saturating_duration_since(image.started_at) > gap {
+        // A shorter gap may expire now. Time spent in the old gap does not
+        // count toward later frames.
+        image.started_at = now - gap;
+    }
+}
+
 fn displayed_frame(
     image: &StoredImage,
     index: usize,
@@ -473,6 +486,7 @@ impl KittyImageStore {
         settle_playback(image, now);
         let index = if let Some(index) = target {
             image.frames[index] = frame;
+            clamp_elapsed_to_gap(image, index, now);
             index
         } else {
             image.frames.push(frame);
@@ -506,8 +520,12 @@ impl KittyImageStore {
         let displayed = displayed_frame(image, image.current);
         if let Some(index) = affected {
             image.frames[index].gap = frame_gap(cmd.z_index, image.frames[index].gap);
+            clamp_elapsed_to_gap(image, index, now);
         }
         if let Some(index) = selected
+            // Reselecting the visible frame while waiting at a gapless tail
+            // must leave playback at the tail. Stopping selects exact pixels.
+            && (index != displayed || cmd.width == 1)
             && index != image.current
         {
             image.current = index;

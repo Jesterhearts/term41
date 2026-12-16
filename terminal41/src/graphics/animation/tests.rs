@@ -154,6 +154,65 @@ fn animation_control_reaches_unicode_placeholders_and_stops_scheduling_at_loop_e
 }
 
 #[test]
+fn physical_animation_schedules_only_when_pixels_reach_the_viewport() {
+    let mut term = TestTerm::new(10, 4, 20, 16, 8);
+    term.process(b"\x1b[?1049h\x1b[4;1H");
+    send(
+        &mut term,
+        "a=T,i=7,p=1,s=1,v=1,c=1,r=5,C=1",
+        &[255, 0, 0, 255],
+    );
+    send(&mut term, "a=f,i=7,s=1,v=1,z=100", &[0, 0, 255, 255]);
+    let before_start = Instant::now();
+    term.process(b"\x1b_Ga=a,i=7,r=1,z=100,s=3\x1b\\");
+    assert!(
+        visible(&term, before_start)
+            .iter()
+            .all(|image| image.next_frame_in.is_none())
+    );
+
+    term.process(b"\x1b[2;1H\x1b_Ga=p,i=7,p=1,c=1,r=5,C=1\x1b\\");
+    assert!(
+        visible(&term, before_start)
+            .iter()
+            .any(|image| image.next_frame_in.is_some())
+    );
+}
+
+#[test]
+fn virtual_animation_ignores_cells_with_only_letterboxing_at_the_render_pitch() {
+    let mut term = TestTerm::new(10, 4, 20, 16, 8);
+    send(
+        &mut term,
+        "a=T,i=7,s=1,v=1,U=1,c=1,r=2,Y=7",
+        &[255, 0, 0, 255],
+    );
+    // At 16px pitch the fitted image straddles rows 0 and 1. An offset of
+    // 7px moves it entirely into row 1 when the pitch shrinks to 6px.
+    send(&mut term, "a=f,i=7,s=1,v=1,z=100", &[0, 0, 255, 255]);
+    let before_start = Instant::now();
+    term.process(b"\x1b_Ga=a,i=7,r=1,z=100,s=3\x1b\\");
+    let schedules_at_pitch = |term: &TestTerm, pitch| {
+        crate::view::visible_image_sources_at_pitch(
+            term.active(),
+            term.viewport(),
+            term.cell_height(),
+            term.cell_width(),
+            pitch,
+            term.kitty_images(),
+            term.palette(),
+            before_start,
+        )
+        .any(|image| image.next_frame_in.is_some())
+    };
+    term.process("\x1b[38;5;7m\u{10eeee}\u{0305}\u{0305}".as_bytes());
+    assert!(schedules_at_pitch(&term, 16.0));
+    assert!(!schedules_at_pitch(&term, 6.0));
+    term.process("\r\n\u{10eeee}\u{030d}\u{0305}".as_bytes());
+    assert!(schedules_at_pitch(&term, 6.0));
+}
+
+#[test]
 fn animated_relative_placement_stops_scheduling_when_moved_past_either_edge() {
     for (offset, offscreen_col, visible_col) in [(2, 10, 8), (-2, 2, 3)] {
         let mut term = TestTerm::new(10, 4, 20, 16, 8);
