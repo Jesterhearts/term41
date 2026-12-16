@@ -159,6 +159,11 @@ pub(super) fn invalidate_deleted_roots(
     let pending = &mut terminal.images.pending_kitty_roots;
     let delete_pixels = cmd.delete.is_ascii_uppercase();
     match cmd.delete.to_ascii_lowercase() {
+        0 | b'a' => {
+            // A deferred physical display has no placement to remove yet.
+            terminal.images.kitty_display_generation =
+                terminal.images.kitty_display_generation.wrapping_add(1);
+        }
         b'i' | b'n' => {
             let id = if cmd.delete.eq_ignore_ascii_case(&b'i') {
                 (cmd.image_id != 0).then_some(cmd.image_id)
@@ -220,6 +225,7 @@ pub(super) enum KittyFileAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct KittyDisplayTarget {
     screen_epoch: u64,
+    physical_display_generation: Option<u64>,
     document_base: u64,
     grid_size: (u32, u32),
     pub(super) anchor: Option<KittyPlacementAnchor>,
@@ -229,6 +235,7 @@ pub(super) struct KittyDisplayTarget {
 
 pub(super) fn display_target(
     screen_epoch: u64,
+    kitty_display_generation: u64,
     cmd: &KittyCommand,
     screen: &Screen,
     viewport: &Viewport,
@@ -251,6 +258,7 @@ pub(super) fn display_target(
     };
     Ok(KittyDisplayTarget {
         screen_epoch,
+        physical_display_generation: (!cmd.virtual_placement).then_some(kitty_display_generation),
         document_base: screen::active_block_document_base(screen),
         grid_size: (viewport.cols, viewport.rows),
         anchor: (!cmd.virtual_placement)
@@ -442,6 +450,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 && let Some(target) = &target
                 && display_target(
                     screen_epoch,
+                    state.kitty_display_generation,
                     &cmd,
                     state.screen,
                     state.viewport,
@@ -779,6 +788,62 @@ pub(super) mod tests {
             );
             assert_eq!(term.kitty_images().get(47).is_none(), canceled);
             assert_eq!(visible_images(&term).is_empty(), canceled);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn bulk_kitty_delete_cancels_pending_physical_displays() {
+        let pixels = [255, 0, 0, 255];
+        let path = write_temp_payload("bulk-deleted-display", &pixels);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        let display = format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=47,p=9,C=1;{encoded}\x1b\\");
+        for delete in [
+            b"\x1b_Ga=d,d=a\x1b\\".as_slice(),
+            b"\x1b_Ga=d,d=A\x1b\\",
+            b"\x1b_Ga=d\x1b\\",
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.process(display.as_bytes());
+            term.process(format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,I=8,C=1;{encoded}\x1b\\").as_bytes());
+            term.process(format!("\x1b_Ga=t,t=f,f=32,s=1,v=1,i=48;{encoded}\x1b\\").as_bytes());
+            term.process(
+                format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=49,p=9,U=1,c=1,r=1;{encoded}\x1b\\")
+                    .as_bytes(),
+            );
+            term.process(delete);
+            let requests = std::mem::take(&mut term.effects.kitty_file_requests);
+            assert_eq!(requests.len(), 4);
+            let replies: Vec<_> = requests
+                .into_iter()
+                .map(|request| {
+                    term.inner
+                        .apply_prepared_kitty_file(request.prepare())
+                        .host_bytes
+                })
+                .collect();
+            assert_eq!(
+                replies,
+                [
+                    b"\x1b_Gi=47,p=9;ENOENT\x1b\\".as_slice(),
+                    b"\x1b_Gi=0,I=8;ENOENT\x1b\\",
+                    b"\x1b_Gi=48;OK\x1b\\",
+                    b"\x1b_Gi=49,p=9;OK\x1b\\",
+                ],
+                "{delete:?}"
+            );
+            assert!(visible_images(&term).is_empty());
+            assert!(term.kitty_images().get(47).is_none());
+            assert!(term.kitty_images().get(48).is_some());
+            assert!(term.kitty_images().virtual_placement(49, 9).is_some());
+            let response = submit_kitty_transmission(
+                &mut term,
+                "a=T,f=32,s=1,v=1,i=47,p=9,C=1",
+                &pixels,
+                Some(&path),
+            );
+            assert_eq!(response, b"\x1b_Gi=47,p=9;OK\x1b\\");
+            assert_eq!(visible_images(&term).len(), 1);
         }
         std::fs::remove_file(path).unwrap();
     }

@@ -41,8 +41,8 @@ pub enum Dimension {
 }
 
 impl Dimension {
-    /// Resolve to pixels on one axis. `fallback` is used for `Auto` - the
-    /// caller passes the image's intrinsic pixel size there.
+    /// Resolve an explicit dimension to pixels on one axis.
+    /// Returns `None` for `Auto` or if the result cannot fit in a `u32`.
     pub fn to_pixels(
         self,
         cell: u32,

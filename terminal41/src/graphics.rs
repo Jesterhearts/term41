@@ -69,6 +69,7 @@ struct KittyTransmissionState<'a> {
     stash: &'a mut Screen,
     viewport: &'a Viewport,
     next_image_id: &'a mut u64,
+    kitty_display_generation: u64,
     cell_size: CellDimensions,
     limits: TerminalLimits,
 }
@@ -82,6 +83,7 @@ impl<'a> KittyTransmissionState<'a> {
             stash: &mut terminal.stash,
             viewport: &terminal.viewport,
             next_image_id: &mut terminal.images.next_image_id,
+            kitty_display_generation: terminal.images.kitty_display_generation,
             cell_size,
             limits: terminal.protocol.limits,
         }
@@ -412,6 +414,7 @@ fn transmit_kitty_placement(
         next_image_id,
         cell_size,
         limits,
+        ..
     } = state;
     if cmd.virtual_placement {
         validate_virtual_placement(&image, cmd, id, cell_size)?;
@@ -657,7 +660,16 @@ fn handle_kitty_transmit(
         return;
     }
     let target = (cmd.action == b'T')
-        .then(|| display_target(screen_epoch, cmd, state.screen, state.viewport, state.store))
+        .then(|| {
+            display_target(
+                screen_epoch,
+                state.kitty_display_generation,
+                cmd,
+                state.screen,
+                state.viewport,
+                state.store,
+            )
+        })
         .transpose();
     let anchor = match target.and_then(|target| {
         let anchor = target.as_ref().and_then(|target| target.anchor);
@@ -737,6 +749,7 @@ fn handle_kitty_place(
         next_image_id,
         cell_size,
         limits,
+        ..
     } = state;
     let Some(id) = store.resolve_existing_id(cmd) else {
         send_kitty_response(

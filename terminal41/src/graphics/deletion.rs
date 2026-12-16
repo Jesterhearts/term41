@@ -396,6 +396,32 @@ mod tests {
     }
 
     #[test]
+    fn kitty_delete_preserves_images_that_end_exactly_at_a_cell_edge() {
+        for (size, span, expected, miss, hit) in [
+            ((21, 42), "c=3", (24.0, 48.0), "d=y,y=4", "d=y,y=3"),
+            ((42, 21), "r=3", (96.0, 48.0), "d=x,x=13", "d=x,x=12"),
+        ] {
+            let mut term = TestTerm::new(16, 5, 50, 16, 8);
+            let (width, height) = size;
+            let pixels = BASE64.encode([255, 0, 0, 255].repeat((width * height) as usize));
+            term.process(
+                format!("\x1b_Ga=T,f=32,s={width},v={height},i=7,{span},C=1;{pixels}\x1b\\")
+                    .as_bytes(),
+            );
+            term.process(format!("\x1b_Ga=d,{miss}\x1b\\").as_bytes());
+            let images = visible_images(&term);
+            assert_eq!(images.len(), 1, "{miss}");
+            let (width, height) = expected;
+            assert_eq!(
+                images[0].cell_fit.unwrap().kitty_rect(size, (8.0, 16.0)),
+                Some((0.0, 0.0, width, height))
+            );
+            term.process(format!("\x1b_Ga=d,{hit}\x1b\\").as_bytes());
+            assert!(visible_images(&term).is_empty(), "{hit}");
+        }
+    }
+
+    #[test]
     fn kitty_delete_hits_fractional_edges_of_centered_images() {
         for (width, height, cols, rows, miss, hit) in [
             (8, 17, 1, 3, "d=y,y=4", "d=y,y=3"),

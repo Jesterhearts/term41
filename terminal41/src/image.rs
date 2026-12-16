@@ -1079,45 +1079,52 @@ impl ImageCellFit {
         else {
             return None;
         };
-        let (source_width, source_height) =
-            (source_width.max(1) as f32, source_height.max(1) as f32);
+        let (source_width, source_height) = (
+            f64::from(source_width.max(1)),
+            f64::from(source_height.max(1)),
+        );
+        let (cell_width, row_pitch) = (f64::from(cell_width), f64::from(row_pitch));
+        let (x_offset, y_offset) = (f64::from(x_offset), f64::from(y_offset));
         let box_width =
-            (columns != 0).then_some((columns as f32 * cell_width - x_offset as f32).max(0.0));
-        let box_height =
-            (rows != 0).then_some((rows as f32 * row_pitch - y_offset as f32).max(0.0));
-        let scale = match (box_width, box_height) {
-            (Some(w), Some(h)) => (w / source_width).min(h / source_height),
-            (Some(w), None) => w / source_width,
-            (None, Some(h)) => h / source_height,
-            (None, None) => 1.0,
+            (columns != 0).then_some((f64::from(columns) * cell_width - x_offset).max(0.0));
+        let box_height = (rows != 0).then_some((f64::from(rows) * row_pitch - y_offset).max(0.0));
+        // Keep the limiting axis exact and multiply before dividing on the
+        // other axis. A rounded scale can push an exact edge into the next
+        // cell.
+        let (mut width, mut height) = match (box_width, box_height) {
+            (Some(w), Some(h)) if w * source_height > h * source_width => {
+                (h * source_width / source_height, h)
+            }
+            (Some(w), _) => (w, w * source_height / source_width),
+            (None, Some(h)) => (h * source_width / source_height, h),
+            (None, None) => (source_width, source_height),
         };
-        let (mut width, mut height) = (source_width * scale, source_height * scale);
-        let mut y = y_offset as f32 + (box_height.unwrap_or(height) - height) * 0.5;
+        let mut y = y_offset + (box_height.unwrap_or(height) - height) * 0.5;
         if trimmed_rows != 0 {
-            let trimmed_px = trimmed_rows as f32 * row_pitch;
+            let trimmed_px = f64::from(trimmed_rows) * row_pitch;
             let remaining = if rows == 0 {
-                f32::INFINITY
+                f64::INFINITY
             } else {
-                rows.saturating_sub(trimmed_rows) as f32 * row_pitch
+                f64::from(rows.saturating_sub(trimmed_rows)) * row_pitch
             };
             if crop >= 1.0 || remaining <= 0.0 || height <= 0.0 {
                 return Some((0.0, 0.0, 0.0, 0.0));
             }
-            let fitted_height = height.min((f64::from(remaining) / (1.0 - crop)) as f32);
+            let fitted_height = height.min(remaining / (1.0 - crop));
             width *= fitted_height / height;
             height = fitted_height;
             y = if crop > 0.0 {
-                -(crop * f64::from(height)) as f32
+                -(crop * height)
             } else {
                 (y - trimmed_px).clamp(0.0, (remaining - height).max(0.0))
             };
         }
-        let column_scale = column_scale as f32;
+        let column_scale = f64::from(column_scale);
         Some((
-            (x_offset as f32 + (box_width.unwrap_or(width) - width) * 0.5) * column_scale,
-            y,
-            width * column_scale,
-            height,
+            ((x_offset + (box_width.unwrap_or(width) - width) * 0.5) * column_scale) as f32,
+            y as f32,
+            (width * column_scale) as f32,
+            height as f32,
         ))
     }
 }
