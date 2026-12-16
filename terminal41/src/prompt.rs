@@ -1414,6 +1414,52 @@ mod tests {
     }
 
     #[test]
+    fn erasing_the_first_output_line_preserves_command_and_output_boundaries() {
+        let mut term = TestTerm::new(40, 6, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07run\r\n\x1b]133;C\x07old");
+        term.process(b"\r\x1b[2Knew\r\n\x1b]133;D;0\x07");
+
+        for archived in [false, true] {
+            if archived {
+                term.process(b"\x1b]133;A\x07$ next");
+            }
+            let metas = &term.metadata.command_metas;
+            let document = command_block_document(&term.active, metas);
+            let prompt = document.blocks[0].prompt;
+            assert_eq!(prompt.active_abs_row.is_none(), archived);
+            assert_eq!(
+                command_text_for_prompt(prompt, metas, &term.active).as_deref(),
+                Some("run")
+            );
+            assert_eq!(
+                output_text_for_prompt(prompt, metas, &term.active).as_deref(),
+                Some("new")
+            );
+        }
+    }
+
+    #[test]
+    fn growing_a_multiline_prompt_replaces_its_old_command_start() {
+        let mut term = TestTerm::new(40, 6, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07header\r\n$ \x1b]133;B\x07run");
+        term.process(b"\r\x1b[A\x1b]133;A\x07header\r\nextra\r\n$ \x1b]133;B\x07run");
+
+        let metas = &term.metadata.command_metas;
+        let document = command_block_document(&term.active, metas);
+        let prompt = document.blocks[0].prompt;
+        assert_eq!(
+            command_text_for_prompt(prompt, metas, &term.active).as_deref(),
+            Some("run")
+        );
+        let mut selected = None;
+        select_command_for_prompt(&mut selected, prompt, metas, &term.active);
+        assert_eq!(
+            selection::selection_text(selected.as_ref(), &term.active).as_deref(),
+            Some("run")
+        );
+    }
+
+    #[test]
     fn command_text_and_selection_stop_at_finish_without_output_marker() {
         let mut term = TestTerm::new(20, 6, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07abcdef\x1b]133;D;0\x07after");

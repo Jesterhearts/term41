@@ -690,13 +690,8 @@ pub(super) fn apply(
                 command_metas.clear();
             }
             let abs = mark_current_row(screen, viewport, |row| {
+                row.clear_shell_marks();
                 row.prompt_start = true;
-                row.command_start_col = None;
-                row.output_start_col = None;
-                // A fresh prompt invalidates any lingering exit_status from
-                // a prior occupant of this row (e.g. a recycled scrollback
-                // slot). The shell hasn't even shown the prompt yet.
-                row.exit_status = None;
             });
             *current_prompt_row = Some(abs);
             *shell_integration_phase = ShellIntegrationPhase::Prompt;
@@ -766,11 +761,48 @@ fn parse_lifecycle(
 }
 
 fn parse_osc_633_property(args: &[u8]) -> Option<VscodeShellIntegrationAction> {
-    let (key, value) = split_key_value(args)?;
+    let (property, _) = split_osc(args);
+    let (key, value) = split_key_value(property)?;
     if key != b"Cwd" {
         return None;
     }
-    directory::parse_absolute_or_file(value).map(VscodeShellIntegrationAction::SetDirectory)
+    // Leave room for both OSC escapes and URI percent encoding. The directory
+    // parser enforces its own limit on the resulting path.
+    const MAX_ENCODED_DIRECTORY_BYTES: usize = 64 * 1024;
+    if value.len() > MAX_ENCODED_DIRECTORY_BYTES {
+        return None;
+    }
+    let decoded = decode_osc_633_value(value, true)?;
+    directory::parse_absolute_or_file(&decoded).map(VscodeShellIntegrationAction::SetDirectory)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn osc_633_cwd_decodes_escapes_and_ignores_the_optional_nonce() {
+    use std::path::Path;
+
+    let mut term = crate::test_support::TestTerm::new_80x24();
+    for (report, expected) in [
+        (
+            b"\x1b]633;P;Cwd=/tmp/project\\x20space\\x3bpart\\\\dir;nonce\x07".as_slice(),
+            "/tmp/project space;part\\dir",
+        ),
+        (
+            b"\x1b]633;P;Cwd=file://localhost/tmp/project\\x20space%3Bpart\x07",
+            "/tmp/project space;part",
+        ),
+    ] {
+        term.process(report);
+        assert_eq!(
+            term.metadata.current_directory.as_deref(),
+            Some(Path::new(expected))
+        );
+        term.process(b"\x1b]633;P;Cwd=/tmp/bad\\x00path\x07");
+        assert_eq!(
+            term.metadata.current_directory.as_deref(),
+            Some(Path::new(expected))
+        );
+    }
 }
 
 fn parse_osc_633_command_line(args: &[u8]) -> Option<String> {
@@ -845,30 +877,7 @@ fn decode_osc_633_command_line(command_line: &[u8]) -> Option<String> {
     if command_line.len() > 4 * MAX_COMMAND_LINE_BYTES {
         return None;
     }
-    let mut decoded = Vec::with_capacity(command_line.len());
-    let mut i = 0;
-    while i < command_line.len() {
-        if command_line[i] != b'\\' {
-            decoded.push(command_line[i]);
-            i += 1;
-            continue;
-        }
-
-        let escaped = *command_line.get(i + 1)?;
-        match escaped {
-            b'\\' => {
-                decoded.push(b'\\');
-                i += 2;
-            }
-            b'x' | b'X' => {
-                let digits = command_line[i + 2..].first_chunk()?;
-                decoded.push(hex::decode_byte(digits)?);
-                i += 4;
-            }
-            _ => return None,
-        }
-    }
-    let text = String::from_utf8(decoded).ok()?;
+    let text = String::from_utf8(decode_osc_633_value(command_line, false)?).ok()?;
     // Keep literal line breaks and tabs for review and copy. Dropping those
     // bytes or truncating a command would change what a rerun executes.
     (text.len() <= MAX_COMMAND_LINE_BYTES
@@ -876,4 +885,32 @@ fn decode_osc_633_command_line(command_line: &[u8]) -> Option<String> {
             .chars()
             .all(|ch| matches!(ch, '\n' | '\t') || super::is_metadata_character(ch)))
     .then_some(text)
+}
+
+fn decode_osc_633_value(
+    value: &[u8],
+    allow_literal_backslashes: bool,
+) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(value.len());
+    let mut i = 0;
+    while i < value.len() {
+        match &value[i..] {
+            [b'\\', b'\\', ..] => {
+                decoded.push(b'\\');
+                i += 2;
+            }
+            [b'\\', b'x' | b'X', high, low, ..]
+                if let Some(byte) = hex::decode_byte(&[*high, *low]) =>
+            {
+                decoded.push(byte);
+                i += 4;
+            }
+            [b'\\', ..] if !allow_literal_backslashes => return None,
+            _ => {
+                decoded.push(value[i]);
+                i += 1;
+            }
+        }
+    }
+    Some(decoded)
 }

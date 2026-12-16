@@ -513,14 +513,25 @@ impl Row {
         bg: Srgb<u8>,
         bg_source: ColorSource,
     ) {
+        self.clear_cells_styled(fg, fg_source, bg, bg_source);
+        self.clear_shell_marks();
+    }
+
+    pub(crate) fn clear_cells_styled(
+        &mut self,
+        fg: Srgb<u8>,
+        fg_source: ColorSource,
+        bg: Srgb<u8>,
+        bg_source: ColorSource,
+    ) {
         self.sized_text.clear();
         self.wrap_end = None;
         self.clear_expanded_range(0..self.cells.len(), fg, fg_source, bg, bg_source);
         self.has_wide_cells = false;
         self.may_have_kitty_placeholder = false;
-        // A full-row wipe drops the row's semantic (OSC 133) marks. Partial
-        // clears via `clear_range` leave them alone, so apps that use SGR to
-        // redraw a prompt line in place don't lose the mark mid-update.
+    }
+
+    pub(crate) fn clear_shell_marks(&mut self) {
         self.prompt_start = false;
         self.command_start_col = None;
         self.output_start = false;

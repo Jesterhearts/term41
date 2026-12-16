@@ -469,6 +469,11 @@ pub(super) fn start_command_block(
             reset_active_command_block(screen, viewport);
             return true;
         }
+        // OSC 133 B will mark the new prompt end, which can move to a different
+        // row. Clear the old mark without touching the displayed command cells.
+        for row in &mut screen.grid.rows {
+            row.command_start_col = None;
+        }
         return false;
     }
     if !active_block_has_pty_backed_content(screen, viewport) {
@@ -848,9 +853,7 @@ fn grid_has_pty_backed_content(grid: &Grid) -> bool {
 
 fn clear_command_block_metadata(grid: &mut Grid) {
     for row in &mut grid.rows {
-        row.prompt_start = false;
-        row.output_start = false;
-        row.exit_status = None;
+        row.clear_shell_marks();
     }
 }
 

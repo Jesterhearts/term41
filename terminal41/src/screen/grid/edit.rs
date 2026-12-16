@@ -10,13 +10,13 @@ use crate::image::shift_anchored_columns;
 use crate::screen::grid::Cursor;
 use crate::screen::grid::Grid;
 
-fn clear_row(
+fn clear_row_cells(
     grid: &mut Grid,
     row: usize,
 ) {
     sized::erase_intersecting(grid, row, 0..usize::MAX, false);
     grid.track_selection_row(row);
-    grid.rows[row].clear_styled(
+    grid.rows[row].clear_cells_styled(
         grid.default_fg,
         grid.default_fg_source,
         grid.default_bg,
@@ -29,7 +29,8 @@ fn clear_display_rows(
     rows: std::ops::Range<usize>,
 ) {
     for row in rows {
-        clear_row(grid, row);
+        clear_row_cells(grid, row);
+        grid.rows[row].clear_shell_marks();
         grid.rows[row].reset_line_layout();
     }
 }
@@ -245,9 +246,9 @@ pub(crate) fn erase_in_line(
             }
         }
         2 => {
-            clear_row(grid, active);
+            // A line repaint changes cells, not the shell's command boundaries.
+            clear_row_cells(grid, active);
             grid.rows[active].wrapped = false;
-            grid.rows[active].wrap_end = None;
             clear_anchored_cells(images, active, active + 1, 0, cols);
         }
         _ => {}
