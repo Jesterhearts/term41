@@ -55,11 +55,11 @@ mod tab_preview;
 mod wayland_tab_drag;
 
 use launch::LocalWindowPreparation;
+use launch::PendingPresentation;
 use launch::PendingWindow;
 use launch::PreparedWindow;
 use launch::SpawnedSession;
 use launch::WindowPreparation;
-use launch::WindowRequester;
 use tab_move::MoveDestination;
 
 struct CapturedWindowEvent {
@@ -245,7 +245,7 @@ struct AppHost {
     local_preparation_workers: Arc<AtomicUsize>,
     preparing_launches: HashSet<LaunchId>,
     pending_windows: HashMap<WindowId, PendingWindow>,
-    pending_presentations: HashMap<WindowAddress, Option<WindowRequester>>,
+    pending_presentations: HashMap<WindowAddress, PendingPresentation>,
     server: Option<Server>,
     proxy: WindowEventSender,
     windows: HashMap<WindowId, WindowHost>,

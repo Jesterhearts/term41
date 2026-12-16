@@ -20,7 +20,6 @@ use font41::FontSystem;
 use parking_lot::Mutex;
 use pty_pipe41::LaunchCommand;
 use renderer_sw41::StartupPresenter;
-use winit::dpi::PhysicalPosition;
 use winit::dpi::PhysicalSize;
 use winit::dpi::Size;
 use winit::event::WindowEvent;
@@ -79,6 +78,21 @@ impl WindowRequester {
         match self {
             Self::Broker(id) => Some(*id),
             Self::Local(_) => None,
+        }
+    }
+}
+
+pub(super) enum PendingPresentation {
+    Initial,
+    Requested(WindowRequester),
+    ExpiredBroker,
+}
+
+impl PendingPresentation {
+    fn broker(&self) -> Option<LaunchId> {
+        match self {
+            Self::Requested(requester) => requester.broker(),
+            Self::Initial | Self::ExpiredBroker => None,
         }
     }
 }
@@ -166,7 +180,6 @@ struct PendingSurface {
     size: StartupSize,
     focus_serial: u64,
     input_events: Vec<CapturedWindowEvent>,
-    pointer: Option<PhysicalPosition<f64>>,
 }
 
 struct StartupSize {
@@ -383,6 +396,21 @@ impl WindowLaunchPhase {
     }
 }
 
+fn is_startup_input(event: &WindowEvent) -> bool {
+    matches!(
+        event,
+        WindowEvent::Focused(_)
+            | WindowEvent::ModifiersChanged(_)
+            | WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Ime(_)
+            | WindowEvent::Occluded(_)
+            | WindowEvent::CursorMoved { .. }
+            | WindowEvent::CursorLeft { .. }
+            | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. }
+    )
+}
+
 impl PendingWindow {
     pub(super) fn window(&self) -> &Window {
         &self.surface.window
@@ -394,13 +422,9 @@ impl PendingWindow {
         now: Instant,
     ) {
         match event.event {
-            WindowEvent::Focused(_)
-            | WindowEvent::ModifiersChanged(_)
-            | WindowEvent::KeyboardInput { .. }
-            | WindowEvent::Ime(_)
-            | WindowEvent::Occluded(_) => self.surface.input_events.push(event),
-            WindowEvent::CursorMoved { position, .. } => self.surface.pointer = Some(position),
-            WindowEvent::CursorLeft { .. } => self.surface.pointer = None,
+            // Replay pointer movement along with input so each click and wheel
+            // event uses the pointer position it had when it arrived.
+            _ if is_startup_input(&event.event) => self.surface.input_events.push(event),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => match &mut self.phase {
                 WindowLaunchPhase::Configuring(config) => {
                     config.scale_factor = Some(scale_factor);
@@ -691,7 +715,6 @@ fn create_pending_surface(
         size,
         focus_serial,
         input_events: Vec::new(),
-        pointer: None,
     };
     let mut configuration = WindowConfiguration::new(prepared, sizing, Instant::now());
     configuration.shell = shell;
@@ -1130,7 +1153,9 @@ impl AppHost {
                 self.open_prepared_window(event_loop, surface, address, *spawned)
             }) {
                 Ok(address) => {
-                    self.pending_presentations.insert(address, requester);
+                    let presentation = requester
+                        .map_or(PendingPresentation::Initial, PendingPresentation::Requested);
+                    self.pending_presentations.insert(address, presentation);
                 }
                 Err(reply) => self.finish_window_launch(requester.as_ref(), reply),
             }
@@ -1242,7 +1267,6 @@ impl AppHost {
             size,
             focus_serial,
             input_events,
-            pointer,
             start_time,
         } = surface;
         let SpawnedSession {
@@ -1356,11 +1380,7 @@ impl AppHost {
                 config_reload: config_reload.clone(),
             },
             keyboard: KeyboardRuntime::default(),
-            mouse: MouseRuntime {
-                pos: pointer.map(Into::into).unwrap_or_default(),
-                position_known: pointer.is_some(),
-                ..MouseRuntime::default()
-            },
+            mouse: MouseRuntime::default(),
             metrics: WindowMetrics {
                 window_size: window.inner_size().into(),
                 initial_size,
@@ -1625,8 +1645,10 @@ impl AppHost {
         address: WindowAddress,
     ) {
         self.finish_presented_moves(address);
-        if let Some(requester) = self.pending_presentations.remove(&address) {
-            self.finish_window_launch(requester.as_ref(), LaunchReply::Opened);
+        if let Some(PendingPresentation::Requested(requester)) =
+            self.pending_presentations.remove(&address)
+        {
+            self.reply_to_window_request(&requester, LaunchReply::Opened);
         }
     }
 
@@ -1635,12 +1657,11 @@ impl AppHost {
         address: WindowAddress,
         result: Result<(), &'static str>,
     ) -> bool {
-        let Some(requester) = self.pending_presentations.remove(&address) else {
-            return false;
+        let requester = match self.pending_presentations.remove(&address) {
+            Some(PendingPresentation::Initial) if result.is_err() => None,
+            Some(PendingPresentation::Requested(requester)) => Some(requester),
+            _ => return false,
         };
-        if requester.is_none() && result.is_ok() {
-            return false;
-        }
         let message = result
             .err()
             .unwrap_or("Window closed before its first frame");
@@ -1692,9 +1713,9 @@ impl AppHost {
             }
             false
         });
-        for requester in self.pending_presentations.values_mut() {
-            if let Some(id) = expired_launch(requester.as_ref(), now) {
-                *requester = None;
+        for presentation in self.pending_presentations.values_mut() {
+            if let Some(id) = presentation.broker().filter(|id| now >= id.deadline) {
+                *presentation = PendingPresentation::ExpiredBroker;
                 if let Some(server) = server {
                     server.expire(id, now);
                 }
@@ -1746,8 +1767,7 @@ impl AppHost {
     pub(super) fn next_window_launch_deadline(&self) -> Option<Instant> {
         self.pending_presentations
             .values()
-            .filter_map(Option::as_ref)
-            .filter_map(WindowRequester::broker)
+            .filter_map(PendingPresentation::broker)
             .chain(self.preparing_launches.iter().copied())
             .map(|id| id.deadline)
             .chain(
@@ -2061,6 +2081,91 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn buffered_mouse_and_text_input_replay_in_order_at_their_original_positions() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::DeviceId;
+        use winit::event::ElementState;
+        use winit::event::Ime;
+        use winit::event::MouseButton;
+        use winit::event::MouseScrollDelta;
+        use winit::event::TouchPhase;
+
+        let (mut host, _) = crate::window_host::headless_host();
+        let tab = TabId(1);
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b[?1049;1000;1006h");
+        let (endpoint, _pty, mut reader) = crate::window_host::test_pty(
+            tab,
+            term.inner,
+            "stty raw -echo && printf ready && exec cat",
+        );
+        let timeout = Duration::from_secs(5);
+        assert_eq!(
+            crate::window_host::read_pty_until(&mut reader, b"ready", timeout),
+            b"ready"
+        );
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.tab_order = vec![tab];
+            state.tab_count = 1;
+            state.last_presented_tab = Some(tab);
+            state.cell_width = 8;
+            state.cell_height = 16;
+        }
+        host.mouse = MouseRuntime::default();
+
+        let device_id = DeviceId::dummy();
+        let tab_bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (640, tab_bar + 384);
+        let y = f64::from(tab_bar + 8);
+        let move_to = |x| WindowEvent::CursorMoved {
+            device_id,
+            position: PhysicalPosition::new(x, y),
+        };
+        let right_click = |state| WindowEvent::MouseInput {
+            device_id,
+            state,
+            button: MouseButton::Right,
+        };
+        for event in [
+            WindowEvent::Focused(true),
+            move_to(12.0),
+            right_click(ElementState::Pressed),
+            right_click(ElementState::Released),
+            move_to(28.0),
+            WindowEvent::MouseWheel {
+                device_id,
+                delta: MouseScrollDelta::LineDelta(0.0, 1.0),
+                phase: TouchPhase::Moved,
+            },
+            WindowEvent::Ime(Ime::Commit("text".into())),
+            WindowEvent::CursorLeft { device_id },
+            right_click(ElementState::Pressed),
+        ]
+        .into_iter()
+        .filter(is_startup_input)
+        {
+            CapturedWindowEvent::capture(event, || None).deliver(&mut host, false);
+        }
+        assert!(!host.mouse.position_known);
+        assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(
+            crate::window_host::read_pty_until(&mut reader, b"|", timeout),
+            b"\x1b[<2;2;1M\x1b[<2;2;1m\x1b[<64;4;1Mtext|"
+        );
+    }
+
     #[test]
     fn native_quit_releases_blocked_preparation_and_the_worker_discards_its_result() {
         let (events, replies) = mpsc::channel();
@@ -2121,8 +2226,10 @@ mod tests {
         let (source, _) = add_quit_test_window(&mut app, 1);
         let requester = app.windows[&source.id].render.event_proxy.clone();
         app.windows.insert(address.id, window);
-        app.pending_presentations
-            .insert(address, Some(WindowRequester::Local(requester)));
+        app.pending_presentations.insert(
+            address,
+            PendingPresentation::Requested(WindowRequester::Local(requester)),
+        );
         app.window_presented(address);
         app.window_presented(address);
         app.close_window(address.id, Ok(()));
@@ -2148,7 +2255,8 @@ mod tests {
             None,
             Instant::now(),
         );
-        app.pending_presentations.insert(address, None);
+        app.pending_presentations
+            .insert(address, PendingPresentation::Initial);
         window.startup.launch_presented = true;
         app.window_presented(address);
         let result = window.handle_message(WindowMessage::RestoreSoftwareRenderer(Box::new(
@@ -2173,8 +2281,10 @@ mod tests {
         let (source, _) = add_quit_test_window(&mut app, 1);
         let requester = app.windows[&source.id].render.event_proxy.clone();
         app.windows.insert(address.id, window);
-        app.pending_presentations
-            .insert(address, Some(WindowRequester::Local(requester)));
+        app.pending_presentations.insert(
+            address,
+            PendingPresentation::Requested(WindowRequester::Local(requester)),
+        );
         app.close_window(
             address.id,
             Err("software: could not present the first frame"),
@@ -2205,20 +2315,54 @@ mod tests {
         let launch = LaunchId::with_deadline(deadline);
         let mut app = AppHost::new(proxy, None, None, before);
         app.windows.insert(address.id, window);
-        app.pending_presentations
-            .insert(address, Some(WindowRequester::Broker(launch)));
+        app.pending_presentations.insert(
+            address,
+            PendingPresentation::Requested(WindowRequester::Broker(launch)),
+        );
 
         app.expire_forwarded_windows(before);
         assert_eq!(app.next_window_launch_deadline(), Some(deadline));
         app.expire_forwarded_windows(deadline);
         assert!(matches!(
             app.pending_presentations.get(&address),
-            Some(None)
+            Some(PendingPresentation::ExpiredBroker)
         ));
         assert_eq!(app.next_window_launch_deadline(), None);
         app.window_presented(address);
         assert!(app.windows.contains_key(&address.id));
         assert!(app.pending_presentations.is_empty());
+    }
+
+    #[test]
+    fn a_renderer_failure_after_forwarded_launch_expiry_uses_the_window_diagnostic() {
+        let (window, _) = crate::window_host::headless_host();
+        let address = window.render.event_proxy.address;
+        let deadline = Instant::now();
+        let mut app = AppHost::new(
+            window.render.event_proxy.event_sender(),
+            None,
+            None,
+            deadline,
+        );
+        app.windows.insert(address.id, window);
+        app.running_renderers.insert(address);
+        app.pending_presentations.insert(
+            address,
+            PendingPresentation::Requested(WindowRequester::Broker(LaunchId::with_deadline(
+                deadline,
+            ))),
+        );
+
+        app.expire_forwarded_windows(deadline);
+        app.renderer_stopped(address, Err("renderer stopped before its first frame"));
+
+        assert!(app.pending_presentations.is_empty());
+        assert!(!app.windows.contains_key(&address.id));
+        assert_eq!(app.exit_status, ExitCode::FAILURE);
+        assert_eq!(
+            app.window_failure_diagnostic,
+            Some("renderer stopped before its first frame")
+        );
     }
 
     #[test]
