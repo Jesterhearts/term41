@@ -775,7 +775,12 @@ impl Row {
         self.invalidate_kitty_placeholders();
         let dest = dest_offset..dest_offset + src.len();
         if dest.contains(&0) {
-            self.clipped_wide = self.cells.len() == 1 && src.start == 0 && other.clipped_wide;
+            // Multiline reflow can copy only the anchor into a one-column
+            // row. Keep enough information to restore its continuation.
+            self.clipped_wide = self.cells.len() == 1
+                && ((src.start == 0 && other.clipped_wide)
+                    || (other.is_wide_anchor_at(src.start)
+                        && other.sized_text_at(src.start).is_none()));
         }
         self.cells[dest.clone()].clone_from_slice(&other.cells[src.clone()]);
         self.spaces[dest.clone()].copy_from_slice(&other.spaces[src.clone()]);

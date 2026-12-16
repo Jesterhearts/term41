@@ -608,6 +608,11 @@ fn move_markers_in_copied_range(
     dst_start: usize,
     consumed: bool,
 ) {
+    if src_start == 0 && (src_end > 0 || consumed) && src.prompt_start {
+        dst.prompt_start = true;
+        dst.exit_status = src.exit_status.take();
+        src.prompt_start = false;
+    }
     move_command_start_in_copied_range(dst, src, src_start, src_end, dst_start, consumed);
     move_output_start_in_copied_range(dst, src, src_start, src_end, dst_start, consumed);
 }

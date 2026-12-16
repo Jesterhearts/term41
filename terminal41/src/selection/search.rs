@@ -1447,6 +1447,24 @@ mod tests {
     }
 
     #[test]
+    fn erasing_display_invalidates_a_match_in_the_preceding_history_row() {
+        for erase in [b"\x1b[J".as_slice(), b"\x1b[2J"] {
+            let mut term = TestTerm::new(4, 2, 10, 16, 8);
+            term.process(b"ABCDE\x1b[1;2H\x1b[3X\x1b[2;1H\n\x1b[1;1H");
+            assert!(term.active.grid.rows[0].wrapped);
+            term.inner.update_search(SearchAction::Open);
+            term.inner.update_search(SearchAction::Append("A "));
+            assert_eq!(term.search.matches.len(), 1);
+            assert_eq!(term.search.matches[0].row, 0);
+
+            term.process(erase);
+            assert!(!term.active.grid.rows[0].wrapped);
+            term.inner.refresh_search_matches(None);
+            assert!(term.search.matches.is_empty(), "{erase:?}");
+        }
+    }
+
+    #[test]
     fn match_contains_is_inclusive() {
         let m = MatchSpan {
             row: 3,

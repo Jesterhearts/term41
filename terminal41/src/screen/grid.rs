@@ -97,6 +97,10 @@ pub struct Grid {
     /// A write can touch sized text outside the cursor row.
     pub(crate) sized_text_changed: bool,
     pub(crate) combined_predecessor_row: Option<usize>,
+    /// Absolute rows whose soft wraps changed, including rows in history.
+    pub(crate) changed_wrap_rows: Option<Range<usize>>,
+    /// Whole-row shifts to apply to shell metadata at the end of this action.
+    pub(crate) row_shifts: Vec<RowShift>,
     pub(crate) scrolled_rows: Vec<Range<usize>>,
     pub(crate) selection_edit: Option<SelectionEdit>,
     /// Default foreground color for new / cleared cells (from palette).
@@ -105,6 +109,26 @@ pub struct Grid {
     /// Default background color for new / cleared cells (from palette).
     pub default_bg: Srgb<u8>,
     pub(crate) default_bg_source: ColorSource,
+}
+
+#[derive(Debug)]
+pub(crate) struct RowShift {
+    pub(crate) rows: Range<u64>,
+    pub(crate) delta: i64,
+    pub(crate) clipped: bool,
+}
+
+impl RowShift {
+    pub(crate) fn map(
+        &self,
+        row: u64,
+    ) -> Option<u64> {
+        if !self.rows.contains(&row) {
+            return Some(row);
+        }
+        let dest = row.checked_add_signed(self.delta)?;
+        (!self.clipped || self.rows.contains(&dest)).then_some(dest)
+    }
 }
 
 #[derive(Debug)]
@@ -149,6 +173,10 @@ impl Grid {
             self.track_selection_row(prev);
             self.rows[prev].wrapped = false;
             self.rows[prev].wrap_end = None;
+            let absolute = self.total_popped + prev;
+            let changed = self.changed_wrap_rows.get_or_insert(absolute..absolute + 1);
+            changed.start = changed.start.min(absolute);
+            changed.end = changed.end.max(absolute + 1);
         }
     }
 
@@ -211,6 +239,36 @@ impl Grid {
             last.end = last.end.max(rows.end);
         } else {
             self.scrolled_rows.push(rows);
+        }
+    }
+
+    fn record_row_shift(
+        &mut self,
+        rows: Range<usize>,
+        delta: i64,
+        clipped: bool,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let rows = (self.total_popped + rows.start) as u64..(self.total_popped + rows.end) as u64;
+        // A print run can scroll repeatedly. Keep a single entry for each
+        // repeated scroll of the same region or insertion before the same tail.
+        if let Some(last) = self.row_shifts.last_mut()
+            && last.clipped == clipped
+            && last.delta.signum() == delta.signum()
+            && ((clipped && last.rows == rows)
+                || (!clipped
+                    && last.rows.start.checked_add_signed(last.delta) == Some(rows.start)
+                    && last.rows.end.checked_add_signed(last.delta) == Some(rows.end)))
+        {
+            last.delta += delta;
+        } else {
+            self.row_shifts.push(RowShift {
+                rows,
+                delta,
+                clipped,
+            });
         }
     }
 
@@ -390,6 +448,8 @@ mod tests {
             last_popped_wrapped: false,
             sized_text_changed: false,
             combined_predecessor_row: None,
+            changed_wrap_rows: None,
+            row_shifts: Vec::new(),
             scrolled_rows: Vec::new(),
             selection_edit: None,
             default_fg: default_fg(),
@@ -793,6 +853,8 @@ mod tests {
             last_popped_wrapped: false,
             sized_text_changed: false,
             combined_predecessor_row: None,
+            changed_wrap_rows: None,
+            row_shifts: Vec::new(),
             scrolled_rows: Vec::new(),
             selection_edit: None,
             default_fg: default_fg(),
@@ -1141,6 +1203,8 @@ mod tests {
             last_popped_wrapped: false,
             sized_text_changed: false,
             combined_predecessor_row: None,
+            changed_wrap_rows: None,
+            row_shifts: Vec::new(),
             scrolled_rows: Vec::new(),
             selection_edit: None,
             default_fg: default_fg(),
@@ -1203,6 +1267,8 @@ mod tests {
             last_popped_wrapped: false,
             sized_text_changed: false,
             combined_predecessor_row: None,
+            changed_wrap_rows: None,
+            row_shifts: Vec::new(),
             scrolled_rows: Vec::new(),
             selection_edit: None,
             default_fg: default_fg(),
@@ -1234,6 +1300,8 @@ mod tests {
             last_popped_wrapped: false,
             sized_text_changed: false,
             combined_predecessor_row: None,
+            changed_wrap_rows: None,
+            row_shifts: Vec::new(),
             scrolled_rows: Vec::new(),
             selection_edit: None,
             default_fg: default_fg(),

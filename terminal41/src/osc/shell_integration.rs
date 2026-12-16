@@ -928,6 +928,35 @@ fn osc_633_cwd_decodes_escapes_and_ignores_the_optional_nonce() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn inserting_and_deleting_lines_moves_prompt_metadata_with_the_marks() {
+    let mut term = crate::test_support::TestTerm::new(20, 6, 10, 16, 8);
+    term.process(b"\x1b[2;1H\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07output");
+    term.process(b"\x1b[1;1H\x1b[2L");
+    assert_eq!(term.metadata.current_prompt_row, Some(3));
+    let meta = &term.metadata.command_metas[&3];
+    assert_eq!((meta.command_row, meta.command_col), (Some(3), Some(2)));
+    assert_eq!((meta.output_row, meta.output_col), (Some(4), Some(0)));
+    term.process(b"\x1b[2;1H\x1b]133;D;1\x07");
+    assert_eq!(term.visible_row(0).exit_status, None);
+    assert_eq!(term.visible_row(1).exit_status, None);
+    assert!(term.visible_row(3).prompt_start);
+    assert_eq!(term.visible_row(3).exit_status, Some(1));
+
+    term.process(b"\x1b[M");
+    assert_eq!(term.metadata.current_prompt_row, Some(2));
+    let meta = &term.metadata.command_metas[&2];
+    assert_eq!(meta.command_row, Some(2));
+    assert_eq!(meta.output_row, Some(3));
+    assert_eq!(meta.finished_row, None);
+    assert_eq!(term.visible_row(2).exit_status, Some(1));
+
+    term.process(b"\x1b[3;1H\x1b[4L\x1b]133;D;2\x07");
+    assert_eq!(term.metadata.current_prompt_row, None);
+    assert_eq!(term.visible_row(2).exit_status, None);
+}
+
 fn parse_osc_633_command_line(args: &[u8]) -> Option<String> {
     let (command_line, _) = split_osc(args);
     decode_osc_633_command_line(command_line)

@@ -6,13 +6,44 @@ use std::time::Duration;
 use crate::CommandMeta;
 use crate::Row;
 use crate::Screen;
+use crate::TerminalMetadata;
 use crate::Viewport;
 use crate::screen;
+use crate::screen::grid::RowShift;
 use crate::screen::row::CellSpace;
 use crate::selection;
 use crate::selection::Selection;
 use crate::selection::SelectionMode;
 use crate::selection::SelectionPoint;
+
+pub(crate) fn shift_command_metadata(
+    metadata: &mut TerminalMetadata,
+    shift: &RowShift,
+) {
+    metadata.current_prompt_row = metadata.current_prompt_row.and_then(|row| shift.map(row));
+    let mut moved = Vec::new();
+    metadata.command_metas.retain(|&prompt, meta| {
+        let Some(dest) = shift.map(prompt) else {
+            return false;
+        };
+        for (row, col) in [
+            (&mut meta.command_row, &mut meta.command_col),
+            (&mut meta.output_row, &mut meta.output_col),
+            (&mut meta.finished_row, &mut meta.finished_col),
+        ] {
+            *row = row.and_then(|row| shift.map(row));
+            if row.is_none() {
+                *col = None;
+            }
+        }
+        if dest == prompt {
+            return true;
+        }
+        moved.push((dest, std::mem::replace(meta, CommandMeta::new())));
+        false
+    });
+    metadata.command_metas.extend(moved);
+}
 
 pub(crate) fn format_indicator_status(
     current_directory: Option<&std::path::Path>,
@@ -1934,6 +1965,48 @@ mod tests {
             term.active.archive.blocks().last().unwrap().duration,
             Some(duration)
         );
+    }
+
+    #[test]
+    fn prompt_navigation_survives_merging_with_a_preceding_wrap() {
+        let mut term = TestTerm::new(20, 8, 100, 16, 8);
+        term.process(b"\x1b[2;1H\x1b]133;A\x07$ \x1b]133;B\x07abc\x1b]133;D;7\x07");
+        term.resize(7, 8);
+        // Wrap from the previous row into the established prompt.
+        term.process(b"\x1b[1;1H1234567$");
+
+        for width in [7, 20, 7, 20] {
+            term.resize(width, 8);
+            let absolute = term.metadata.current_prompt_row.unwrap();
+            let local = selection::absolute_row_to_local(&term.active, absolute).unwrap();
+            let row = &term.active.grid.rows[local];
+            assert!(row.prompt_start, "width {width}");
+            assert_eq!(row.exit_status, Some(7), "width {width}");
+            let document = command_block_document(&term.active, &term.metadata.command_metas);
+            assert_eq!(document.blocks.len(), 1, "width {width}");
+            assert_eq!(
+                previous_command_block_matching(&document, u64::MAX, |block| {
+                    block.state == CommandBlockState::Failed
+                })
+                .map(|block| block.prompt.active_abs_row),
+                Some(Some(absolute))
+            );
+        }
+    }
+
+    #[test]
+    fn narrowing_moves_a_prompt_pulled_into_a_short_wrap() {
+        let mut term = TestTerm::new(20, 8, 100, 16, 8);
+        term.process(b"\x1b[2;1H\x1b]133;A\x07$ \x1b]133;B\x07abc\x1b]133;D;7\x07");
+        term.process("\x1b[1;1H1234567890123456789界".as_bytes());
+        assert_eq!(term.visible_row(0).wrap_end, Some(19));
+
+        term.resize(7, 8);
+        let absolute = term.metadata.current_prompt_row.unwrap();
+        let row = &term.active.grid.rows[absolute as usize];
+        assert_eq!(row.cells(), &["5", "6", "7", "8", "9", "界", ""]);
+        assert!(row.prompt_start);
+        assert_eq!(row.exit_status, Some(7));
     }
 
     #[test]

@@ -243,6 +243,12 @@ pub(crate) fn mark_snapshot_dirty_after(
 ) {
     let sized_text_changed = std::mem::take(&mut terminal.active.grid.sized_text_changed);
     let predecessor = terminal.active.grid.combined_predecessor_row.take();
+    let changed_wrap_rows = terminal.active.grid.changed_wrap_rows.take();
+    for shift in terminal.active.grid.row_shifts.drain(..) {
+        if !terminal.on_alt_screen {
+            crate::prompt::shift_command_metadata(&mut terminal.metadata, &shift);
+        }
+    }
     if scope == SnapshotDirtyScope::None {
         return;
     }
@@ -260,6 +266,11 @@ pub(crate) fn mark_snapshot_dirty_after(
         if let Some(row) = predecessor {
             let row = after.document_origin + (after.total_popped + row) as u64;
             terminal.search.invalidate_rows(row..row + 1);
+        }
+        if let Some(rows) = changed_wrap_rows {
+            terminal.search.invalidate_rows(
+                after.document_origin + rows.start as u64..after.document_origin + rows.end as u64,
+            );
         }
     }
     match scope {

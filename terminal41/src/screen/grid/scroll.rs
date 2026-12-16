@@ -72,6 +72,7 @@ pub(crate) fn scroll_up_in_region_with_scrollback_policy(
     let n = (n as usize).min(bottom as usize + 1);
     let insert_at = abs_bottom + 1;
     grid.record_scrolled_rows(insert_at..grid.rows.len());
+    grid.record_row_shift(insert_at..grid.rows.len(), n as i64, false);
     sized::erase_split_at(grid, insert_at);
     for _ in 0..n {
         grid.rows.insert(insert_at, blank_row(grid, viewport.cols));
@@ -141,6 +142,7 @@ fn scroll_full_width(
             (bottom, top, count as i64)
         }
     };
+    grid.record_row_shift(top..bottom + 1, delta, true);
     for _ in 0..count {
         grid.rows.remove(remove_at);
         grid.rows.insert(insert_at, blank_row(grid, viewport.cols));

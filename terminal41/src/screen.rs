@@ -267,6 +267,8 @@ impl Screen {
                 last_popped_wrapped: false,
                 sized_text_changed: false,
                 combined_predecessor_row: None,
+                changed_wrap_rows: None,
+                row_shifts: Vec::new(),
                 scrolled_rows: Vec::new(),
                 selection_edit: None,
                 default_fg: fg,
@@ -499,6 +501,8 @@ pub(super) fn start_command_block(
         last_popped_wrapped: false,
         sized_text_changed: false,
         combined_predecessor_row: None,
+        changed_wrap_rows: None,
+        row_shifts: Vec::new(),
         scrolled_rows: Vec::new(),
         selection_edit: None,
         default_fg: screen.grid.default_fg,
@@ -1708,6 +1712,23 @@ mod integration_tests {
         term.resize(4, 4);
         term.process(b"B");
         assert_eq!(term.visible_row(0).cells(), &["A", "\u{754c}", "", "B"]);
+    }
+
+    #[test]
+    fn resizing_mixed_rows_restores_a_clipped_wide_continuation() {
+        let mut term = TestTerm::new(8, 6, 10, 16, 8);
+        term.process("界Z\x1b]66;s=2;A\x07".as_bytes());
+        assert_eq!(term.visible_row(0).sized_text()[0].size.rows(), 2);
+
+        term.resize(1, 6);
+        assert_eq!(term.visible_row(0).cells(), &["界"]);
+        assert!(term.visible_row(0).clipped_wide);
+        assert_eq!(term.visible_row(1).cells(), &["Z"]);
+
+        term.resize(8, 6);
+        assert_eq!(&term.visible_row(0).cells()[..3], &["界", "", "Z"]);
+        term.process(b"X");
+        assert_eq!(&term.visible_row(0).cells()[..4], &["界", "", "Z", "X"]);
     }
 
     #[test]
