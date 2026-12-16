@@ -35,6 +35,7 @@ pub fn reader_with_ended_output(
         output: Arc::new(Mutex::new(OutputBuffer {
             bytes: bytes.iter().copied().collect(),
             state: PumpOutput::Ended(end),
+            consumer_started: None,
         })),
         child_exited_at: Arc::default(),
         exit_drain: Default::default(),

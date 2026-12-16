@@ -69,12 +69,17 @@ pub(crate) struct LaunchDirectorySource {
 
 impl LaunchDirectorySource {
     fn current_directory(&self) -> Option<PathBuf> {
-        self.foreground
-            .working_directory()
-            .filter(|dir| dir.is_dir())
-            .or_else(|| self.reported.as_ref().filter(|dir| dir.is_dir()).cloned())
-            .or_else(|| self.initial.as_ref().filter(|dir| dir.is_dir()).cloned())
-            .or_else(|| self.home.as_ref().filter(|dir| dir.is_dir()).cloned())
+        let foreground = self.foreground.working_directory();
+        [
+            foreground.as_deref(),
+            self.reported.as_deref(),
+            self.initial.as_deref(),
+            self.home.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|dir| dir.is_absolute() && dir.is_dir())
+        .map(std::path::Path::to_owned)
     }
 
     fn prepare(self) -> std::io::Result<Option<PathBuf>> {
@@ -93,6 +98,12 @@ impl LaunchDirectorySource {
             && let Some(base) = self.current_directory()
         {
             path = base.join(path);
+        }
+        if path.is_relative() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("No session directory for relative path: {}", path.display()),
+            ));
         }
         if !path.is_dir() {
             return Err(std::io::Error::new(

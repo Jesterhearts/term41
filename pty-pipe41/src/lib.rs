@@ -181,6 +181,15 @@ const EXIT_DRAIN_LIMIT: Duration = Duration::from_secs(30);
 const LEGACY_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const STAGED_OUTPUT_WAIT: Duration = Duration::from_millis(250);
 
+fn hard_exit_drain_deadline(
+    exited: Instant,
+    consumer_started: Instant,
+) -> Instant {
+    // Startup may have filled the output ring before the consumer started.
+    // Allow it a full window to read that output.
+    exited.max(consumer_started) + EXIT_DRAIN_LIMIT
+}
+
 /// Read half of a PTY connection. Shares a bounded output ring and the
 /// coalesce flag shared with the pump thread. Lives on the terminal thread so
 /// PTY data can be drained and parsed without touching the render thread.
@@ -238,6 +247,7 @@ enum PumpOutput {
 struct OutputBuffer {
     bytes: std::collections::VecDeque<u8>,
     state: PumpOutput,
+    consumer_started: Option<Instant>,
 }
 
 impl Default for OutputBuffer {
@@ -245,11 +255,21 @@ impl Default for OutputBuffer {
         Self {
             bytes: std::collections::VecDeque::with_capacity(MAX_BUFFER),
             state: PumpOutput::Reading,
+            consumer_started: None,
         }
     }
 }
 
 impl PtyReader {
+    /// Start enforcing the hard exit drain deadline in the pump once the
+    /// consumer is ready to drain its output.
+    pub fn begin_exit_drain_window(
+        &self,
+        started: Instant,
+    ) {
+        self.output.lock().consumer_started.get_or_insert(started);
+    }
+
     /// True once the pump has committed its last bytes. Check before the
     /// final ring read so an empty read cannot race the pump's last commit.
     pub fn output_ended(&self) -> bool {
@@ -283,9 +303,7 @@ impl PtyReader {
         match self.exit_drain {
             ExitDrain::Reading => {
                 let exited = *self.child_exited_at.get()?;
-                // Startup may have filled the output ring before the consumer
-                // started. Allow it a full window to read that output.
-                let hard_limit = exited.max(consumer_started) + EXIT_DRAIN_LIMIT;
+                let hard_limit = hard_exit_drain_deadline(exited, consumer_started);
                 let idle_limit = exited.max(last_output_or_start) + EXIT_DRAIN_TIMEOUT;
                 if idle && idle_limit < hard_limit {
                     let action = if self.close_legacy_console.is_some() {
@@ -329,8 +347,7 @@ impl PtyReader {
             return false;
         }
         self.exit_drain = ExitDrain::Cutoff;
-        self.stop_reading();
-        true
+        self.stop_reading()
     }
 
     fn request_legacy_close(&mut self) {
@@ -339,12 +356,12 @@ impl PtyReader {
         }
     }
 
-    fn stop_reading(&mut self) {
+    fn stop_reading(&mut self) -> bool {
         let mut output = self.output.lock();
         let state = match output.state {
             PumpOutput::Reading => PumpOutput::Ended(PtyOutputEnd::DrainTimeout),
             PumpOutput::Staged(remaining) => PumpOutput::DrainingStaged(remaining),
-            _ => return,
+            _ => return false,
         };
         if let Some(disable_input) = self.disable_input.take() {
             disable_input();
@@ -353,6 +370,7 @@ impl PtyReader {
         drop(output);
         self.pump_thread.unpark();
         self.interrupt_native_read();
+        true
     }
 
     fn interrupt_native_read(&mut self) {
@@ -768,6 +786,7 @@ impl Pty {
         let disable_input = pty_writer.input_shutdown();
         let disable_pump_input = disable_input.clone();
         let child_exited_at = Arc::new(OnceLock::new());
+        let pump_exited_at = child_exited_at.clone();
         let watcher_exited_at = child_exited_at.clone();
         let child_consumer = data_thread.clone();
 
@@ -784,6 +803,7 @@ impl Pty {
                     pump_pending_read,
                     pump_stop,
                     &pump_output,
+                    &pump_exited_at,
                     disable_pump_input,
                 );
                 if let Some(consumer) = data_thread.get() {
@@ -858,8 +878,8 @@ impl Pty {
                     #[cfg(target_os = "linux")]
                     child_exit_poll,
                 );
-                child_exited(tab_id, status);
                 let _ = watcher_exited_at.set(Instant::now());
+                child_exited(tab_id, status);
                 if let Some(consumer) = child_consumer.get() {
                     consumer.unpark();
                 }
@@ -1361,6 +1381,7 @@ fn pump_reader(
     pending_read: Arc<AtomicBool>,
     stop_pump: Arc<AtomicBool>,
     output: &parking_lot::Mutex<OutputBuffer>,
+    child_exited_at: &OnceLock<Instant>,
     disable_input: impl FnOnce(),
 ) {
     let mut buf = [0u8; MAX_READ_CHUNK];
@@ -1406,6 +1427,15 @@ fn pump_reader(
             let mut output = output.lock();
             // A read still in flight at the deadline cannot publish late bytes.
             if !matches!(output.state, PumpOutput::Reading) {
+                break;
+            }
+            // The consumer may still be parsing or waiting for the terminal
+            // lock. Check the deadline here before accepting another chunk.
+            if let Some((exited, started)) = child_exited_at.get().zip(output.consumer_started)
+                && Instant::now() >= hard_exit_drain_deadline(*exited, started)
+            {
+                disable_input();
+                output.state = PumpOutput::Ended(PtyOutputEnd::DrainTimeout);
                 break;
             }
             output.state = PumpOutput::Staged(n);
@@ -1533,6 +1563,7 @@ mod tests {
                     pending_read,
                     stop_pump,
                     &output,
+                    &OnceLock::from(started),
                     || {},
                 );
             })
@@ -1634,6 +1665,26 @@ mod tests {
         pump.join().unwrap();
         assert_eq!(reader.read(&mut [0; 8]), 0);
         assert_eq!(reader.output_end(), Some(PtyOutputEnd::DrainTimeout));
+    }
+
+    #[test]
+    fn pump_rejects_late_bytes_without_waiting_for_the_consumer() {
+        let now = Instant::now();
+        let exited = now - EXIT_DRAIN_LIMIT;
+        for (started, expected, end) in [
+            (now, b"prefixtail".as_slice(), PtyOutputEnd::Eof),
+            (exited, b"prefix".as_slice(), PtyOutputEnd::DrainTimeout),
+        ] {
+            let (mut reader, release, pump) =
+                console_drain_test_reader(|| {}, false, exited, b"tail");
+            reader.output.lock().bytes.extend(b"prefix");
+            reader.begin_exit_drain_window(started);
+            release.send(()).unwrap();
+            pump.join().unwrap();
+            assert_eq!(reader.output_end(), Some(end));
+            let bytes = read_output_until(&mut reader, TEST_TIMEOUT, |_, _| false);
+            assert_eq!(bytes, expected);
+        }
     }
 
     #[cfg(unix)]
@@ -1810,6 +1861,7 @@ mod tests {
             output: Arc::new(parking_lot::Mutex::new(OutputBuffer {
                 bytes: b"final output".iter().copied().collect(),
                 state: PumpOutput::Reading,
+                consumer_started: None,
             })),
             child_exited_at: Arc::new(OnceLock::from(started)),
             exit_drain: ExitDrain::default(),
@@ -1882,6 +1934,7 @@ mod tests {
             Arc::default(),
             Arc::default(),
             &output,
+            &OnceLock::new(),
             writer.input_shutdown(),
         );
         let output = output.into_inner();
@@ -2984,6 +3037,7 @@ printf prefix
                 pump_pending_read,
                 pump_stop,
                 &pump_output,
+                &OnceLock::new(),
                 || {},
             );
             consumer.unpark();

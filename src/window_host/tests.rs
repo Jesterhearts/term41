@@ -819,6 +819,16 @@ fn a_new_shell_uses_home_after_the_launch_directory_disappears() {
         prepare(source.clone()).err().unwrap().kind(),
         std::io::ErrorKind::NotFound
     );
+    source.argument = Some(".".into());
+    assert_eq!(prepare(source.clone()).unwrap().cwd, Some(home.clone()));
+    let mut without_base = source.clone();
+    without_base.home = None;
+    assert_eq!(
+        prepare(without_base.clone()).err().unwrap().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    without_base.argument = Some(home.to_str().unwrap().to_owned());
+    assert_eq!(prepare(without_base).unwrap().cwd, Some(home.clone()));
     source.argument = None;
     let launch = prepare(source).unwrap();
     assert_eq!(launch.cwd.as_deref(), Some(home.as_path()));

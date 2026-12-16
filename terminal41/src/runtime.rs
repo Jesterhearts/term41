@@ -66,6 +66,7 @@ pub(crate) fn run_terminal_thread(
     now: impl Fn() -> Instant,
 ) {
     let consumer_started = std::time::Instant::now();
+    pty_reader.begin_exit_drain_window(consumer_started);
     let mut last_output = consumer_started;
     let mut processor = TerminalProcessor::new();
     let mut buf = [0u8; MAX_READ_CHUNK];
@@ -78,8 +79,16 @@ pub(crate) fn run_terminal_thread(
         let mut hit_budget = false;
         let mut drained = None;
         let mut batch_effects = TerminalEffects::default();
+        let batch_started = now();
+        // The cutoff applies to incoming bytes even while the parser has
+        // accepted work left to process.
+        if output_drained.is_some()
+            && pty_reader.advance_exit_drain(consumer_started, last_output, false, batch_started)
+        {
+            exit_drain_cutoff = Some(PtyOutputEnd::DrainTimeout);
+        }
         let mut budget = BatchBudget {
-            deadline: now() + TERMINAL_BATCH_TIME_BUDGET,
+            deadline: batch_started + TERMINAL_BATCH_TIME_BUDGET,
             now: &now,
             remaining_repeats: 4096,
         };
@@ -112,21 +121,15 @@ pub(crate) fn run_terminal_thread(
                     .map_or(buf.len(), |prefix| prefix.remaining.min(buf.len()));
                 read = pty_reader.read(&mut buf[..read_limit]);
                 offset = 0;
-                if output_drained.is_some()
+                if read == 0
+                    && output_drained.is_some()
                     && end.is_none()
-                    && pty_reader.advance_exit_drain(
-                        consumer_started,
-                        last_output,
-                        read == 0,
-                        now(),
-                    )
+                    && pty_reader.advance_exit_drain(consumer_started, last_output, true, now())
                 {
                     // The pump may still be committing staged bytes. A prefix
                     // that finishes in the meantime must report the cutoff.
                     exit_drain_cutoff = Some(PtyOutputEnd::DrainTimeout);
-                    if read == 0 {
-                        continue;
-                    }
+                    continue;
                 }
                 if read == 0 {
                     if finish_output_prefix(prefix, end) {
@@ -665,6 +668,81 @@ mod tests {
         assert_eq!(
             completed.try_recv().unwrap(),
             Err(PtyOutputEnd::DrainTimeout)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_repeats_do_not_delay_the_exit_drain_cutoff() {
+        use std::sync::Arc;
+        use std::sync::OnceLock;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+        use std::thread;
+
+        let (_pty, writer, mut reader) = spawn_shell(
+            TEST_GEOMETRY,
+            "trap '' HUP; /bin/sleep 8 & printf 'x\\033[9000bZ'",
+            Arc::new(OnceLock::from(thread::current())),
+        );
+        let data = b"x\x1b[9000bZ";
+        let start = Instant::now();
+        while reader.buffered_output_len() < data.len()
+            || reader.next_exit_drain_deadline(start, start).is_none()
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "PTY did not buffer output and report child exit"
+            );
+            thread::park_timeout(Duration::from_millis(1));
+        }
+
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, mut output) = crate::terminal_snapshot_buffer(&mut terminal);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_after_drain = stop.clone();
+        let snapshots = AtomicBool::new(false);
+        let writer = Mutex::new(writer);
+        super::run_terminal_thread(
+            Arc::new(Mutex::new(terminal)),
+            reader,
+            stop.clone(),
+            publisher,
+            &|| {
+                if snapshots.swap(true, Ordering::Relaxed) {
+                    assert_eq!(
+                        writer.lock().reserve_write(1).err().unwrap().kind(),
+                        std::io::ErrorKind::BrokenPipe
+                    );
+                }
+            },
+            Box::new(move |chunk| assert_eq!(chunk, data)),
+            Box::new(|_| {}),
+            &Mutex::default(),
+            &mut None,
+            &mut Some(Box::new(move |end| {
+                assert_eq!(
+                    end,
+                    crate::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::DrainTimeout)
+                );
+                stop_after_drain.store(true, Ordering::Release);
+            })),
+            || {
+                if snapshots.load(Ordering::Relaxed) {
+                    start + Duration::from_secs(60)
+                } else {
+                    start
+                }
+            },
+        );
+        assert!(stop.load(Ordering::Acquire));
+        output.update();
+        assert!(
+            output
+                .read()
+                .rows
+                .iter()
+                .any(|row| row.cells.iter().any(|cell| cell == "Z"))
         );
     }
 
