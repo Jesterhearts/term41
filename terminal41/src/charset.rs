@@ -525,6 +525,12 @@ fn translate_iso_latin1_supplemental(byte: u8) -> Option<SmolStr> {
     translate_supplemental(byte, false)
 }
 
+pub(crate) fn graphic_width_override(text: &str) -> Option<usize> {
+    // Latin-1 assigns the soft hyphen a graphic position, even though Unicode
+    // treats it as a zero-width format character.
+    (text == "\u{00ad}").then_some(1)
+}
+
 fn translate_supplemental(
     byte: u8,
     dec_mcs: bool,
@@ -709,6 +715,34 @@ mod tests {
             term.process(b"\x1b.A\x1bn \x0f ");
             assert_eq!(&term.visible_row(0).cells()[..2], &["\u{00a0}", " "]);
         }
+    }
+
+    #[test]
+    fn latin1_soft_hyphen_occupies_a_graphic_cell() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            for input in [
+                b"\x1b.A\x1bn-\x0fX".as_slice(),
+                b"\x1b.A\x1bN-X",
+                b"\x1b%@\x1b-A\x1b~\xadX",
+            ] {
+                let mut term = TestTerm::new_80x24();
+                term.process(mode);
+                term.process(input);
+                assert_eq!(&term.visible_row(0).cells()[..2], &["\u{00ad}", "X"]);
+                assert_eq!(term.cursor_col(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn repeat_preserves_the_latin1_soft_hyphen_cell_width() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b.A\x1bN-\x1b[bX");
+        assert_eq!(
+            &term.visible_row(0).cells()[..3],
+            &["\u{00ad}", "\u{00ad}", "X"]
+        );
+        assert_eq!(term.cursor_col(), 3);
     }
 
     #[test]

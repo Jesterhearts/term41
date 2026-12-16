@@ -117,10 +117,25 @@ pub(crate) fn put_sized_text(
                 let target = WriteTarget::Main {
                     preserve_top_origin_scrollback: preserve_scrollback,
                 };
-                let extended =
+                if let Some((text, width)) =
                     extend_sized_predecessor(screen, viewport, target, cluster, insert_mode)
-                        .or_else(|| try_extend_prev_main_cell(screen, viewport, cluster, false));
-                if let Some((text, width)) = extended {
+                {
+                    set_target_last_char(screen, target, text, width);
+                    screen.grapheme_continuation = true;
+                } else if cluster == "\u{fe0f}"
+                    && extend_grapheme(
+                        screen,
+                        viewport,
+                        target,
+                        cluster,
+                        insert_mode,
+                        GraphemeExtension::VariationSelector16,
+                    )
+                {
+                    screen.grapheme_continuation = true;
+                } else if let Some((text, width)) =
+                    try_extend_prev_main_cell(screen, viewport, cluster, false)
+                {
                     set_target_last_char(screen, target, text, width);
                     screen.grapheme_continuation = true;
                 }
@@ -534,13 +549,14 @@ impl WriteFit {
             };
             let next = skip_lower_slices_in_row(row, self.col, width, cols);
             self.skipped_slice |= next != self.col;
-            self.col = next;
             if next + width <= cols {
+                self.col = next;
                 return true;
             }
             if !can_wrap_past_row(screen, viewport, self.row) {
                 return false;
             }
+            // The slice can extend beyond the margin that caused the wrap.
             self.wrap(screen, viewport);
         }
     }
@@ -593,15 +609,13 @@ pub(super) fn skip_lower_slices(
         if next_col == col {
             return Some(width);
         }
-        screen.cursor.col = next_col as u32;
         screen.grid.sized_text_changed = true;
-        if next_col + width > cols {
-            if !can_wrap_past_row(screen, viewport, screen.cursor.row) {
-                return None;
-            }
+        if next_col + width > cols && can_wrap_past_row(screen, viewport, screen.cursor.row) {
+            // Wrap from the attempted write, not from the end of the slice.
             soft_wrap(screen, viewport, preserve_scrollback, None);
         } else {
-            return Some(width);
+            screen.cursor.col = next_col as u32;
+            return (next_col + width <= cols).then_some(width);
         }
     }
 }
@@ -862,6 +876,20 @@ mod tests {
     }
 
     #[test]
+    fn a_sized_variation_selector_grows_an_ordinary_heart() {
+        for mode in ["", "\x1b[?2027h"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(format!("{mode}\u{2764}\x1b]66;s=2;\u{fe0f}\x07X").as_bytes());
+
+            assert_eq!(
+                &term.visible_row(0).cells()[..3],
+                &["\u{2764}\u{fe0f}", "", "X"]
+            );
+            assert_eq!(term.cursor(), (0, 3));
+        }
+    }
+
+    #[test]
     fn sized_accents_respect_cursor_motion_in_grapheme_mode() {
         for base in ["A", "\x1b]66;w=1;A\x07"] {
             for (motion, expected) in [("", "A\u{0301}"), ("\x1b[1;2H", "A")] {
@@ -886,6 +914,42 @@ mod tests {
         assert!(term.visible_row(1).sized_text().is_empty());
         assert_eq!(term.row_text(0), "          ");
         assert_eq!(term.row_text(1), "12    34  ");
+    }
+
+    #[test]
+    fn skipping_a_lower_slice_wraps_inside_the_original_margins() {
+        for (text, width) in [("X", 1), ("\u{754c}", 2), ("\x1b]66;w=1;X\x07", 1)] {
+            let mut term = TestTerm::new(8, 4, 10, 16, 8);
+            term.process(b"\x1b[3;1HL a\x1b[4;1Hl\x1b[3;5H\x1b]66;s=2:w=2;AB\x07");
+            term.process(b"\x1b[?69h\x1b[3;6s\x1b[4;5H");
+            term.process(text.as_bytes());
+
+            assert_eq!(term.visible_row(2).cells()[0], "L");
+            assert_eq!(term.visible_row(3).cells()[0], "l");
+            assert_eq!(term.visible_row(1).cells()[2], "a");
+            assert_eq!(
+                term.visible_row(3).cells()[2],
+                if width == 1 { "X" } else { text }
+            );
+            assert_eq!(term.cursor(), (3, 2 + width));
+        }
+    }
+
+    #[test]
+    fn blocked_ascii_write_drops_only_one_byte_regardless_of_input_chunks() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            for split in 0..=2 {
+                let mut term = TestTerm::new(4, 4, 10, 16, 8);
+                term.process(mode);
+                term.process(b"\x1b[3;3H\x1b]66;s=2;A\x07\x1b[1;3r\x1b[4;3H");
+                term.process(&b"XY"[..split]);
+                term.process(&b"XY"[split..]);
+
+                assert_eq!(term.row_text(3), "Y   ");
+                assert_eq!(term.visible_row(3).sized_text_at(2).unwrap().row_offset, 1);
+                assert_eq!(term.cursor(), (3, 1));
+            }
+        }
     }
 
     #[test]

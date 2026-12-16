@@ -216,7 +216,9 @@ fn repeat_char(
         Some(cell.width)
     } else {
         screen.charset.single_shift = None;
-        legacy_emoji_scalar_width_override(&cell.text)
+        charset::graphic_width_override(&cell.text)
+            .filter(|&width| width == cell.width)
+            .or_else(|| legacy_emoji_scalar_width_override(&cell.text))
     };
     put_char_to_target(screen, viewport, target, cell.text, insert_mode, width);
 }
@@ -625,7 +627,7 @@ fn put_ascii_run_impl(
         let b = run[0];
         let ch = charset::translate_ascii_byte(b, charset, screen.nrc_mode, screen.upss)
             .unwrap_or_else(|| ascii_cell(b));
-        put_char_impl(screen, viewport, target, ch, insert_mode, false);
+        put_charset_char(screen, viewport, target, ch, insert_mode, false);
         &run[1..]
     } else {
         run
@@ -639,12 +641,35 @@ fn put_ascii_run_impl(
         for &b in run {
             let ch = charset::translate_ascii_byte(b, charset, screen.nrc_mode, screen.upss)
                 .unwrap_or_else(|| ascii_cell(b));
-            put_char_impl(screen, viewport, target, ch, insert_mode, false);
+            put_charset_char(screen, viewport, target, ch, insert_mode, false);
         }
         return;
     }
 
     put_ascii_run_fast(screen, viewport, target, run, insert_mode);
+}
+
+#[inline(always)]
+fn put_charset_char(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    target: WriteTarget,
+    text: SmolStr,
+    insert_mode: bool,
+    legacy_emoji_compatibility: bool,
+) {
+    if let Some(width) = charset::graphic_width_override(&text) {
+        put_char_to_target(screen, viewport, target, text, insert_mode, Some(width));
+    } else {
+        put_char_impl(
+            screen,
+            viewport,
+            target,
+            text,
+            insert_mode,
+            legacy_emoji_compatibility,
+        );
+    }
 }
 
 #[inline(always)]
@@ -713,7 +738,7 @@ fn put_printable_impl(
         && chars.next().is_none()
         && let Some(mapped) = translated_codepoint(screen, ch)
     {
-        put_char_impl(
+        put_charset_char(
             screen,
             viewport,
             target,
@@ -762,7 +787,7 @@ fn put_8bit_byte_impl(
         let ch = char::from(byte);
         SmolStr::new_inline(ch.encode_utf8(&mut [0u8; 4]))
     });
-    put_char_impl(screen, viewport, target, ch, insert_mode, false);
+    put_charset_char(screen, viewport, target, ch, insert_mode, false);
 }
 
 #[inline(always)]
@@ -781,13 +806,11 @@ fn put_text_run_impl(
     let mut chars = run.chars();
     let run = if screen.charset.single_shift.is_some() {
         let ch = chars.next().unwrap();
-        let cell = translated_codepoint(screen, ch)
-            .unwrap_or_else(|| SmolStr::new_inline(ch.encode_utf8(&mut [0u8; 4])));
-        put_char_impl(
+        put_printable_impl(
             screen,
             viewport,
             target,
-            cell,
+            SmolStr::new_inline(ch.encode_utf8(&mut [0u8; 4])),
             insert_mode,
             legacy_emoji_compatibility,
         );
@@ -868,7 +891,9 @@ fn put_ascii_run_fast(
     let mut i = 0;
     while i < run.len() {
         if !prepare_ascii_cursor(screen, viewport, target) {
-            return;
+            // Skipping a lower slice can move the cursor past a blocked byte.
+            i += 1;
+            continue;
         }
 
         let cols = target_cols(screen, viewport, target).unwrap() as usize;
