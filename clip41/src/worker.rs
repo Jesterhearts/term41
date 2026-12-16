@@ -36,7 +36,7 @@ enum Request {
     SetText(ClipboardKind, String, Reply<()>, Instant),
     SetSelections(Vec<ClipboardKind>, String, WriteCallback, Instant),
     SetPrimarySelection(String, Instant),
-    GetImage(Reply<ClipboardImage>),
+    GetImage(Reply<ClipboardImage>, Instant),
 }
 
 impl Request {
@@ -279,8 +279,13 @@ impl WorkerBackend {
         }
     }
 
-    fn get_image(&mut self) -> Result<ClipboardImage, arboard::Error> {
-        self.reconnect(Instant::now() + REQUEST_TIMEOUT);
+    fn get_image(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<ClipboardImage, arboard::Error> {
+        check_read_deadline(deadline)?;
+        self.reconnect(deadline);
+        check_read_deadline(deadline)?;
         let result = match &mut self.clipboard {
             Some(PlatformClipboard::Direct(clipboard)) => clipboard.get_image().and_then(|image| {
                 if image.bytes.len() > super::MAX_CLIPBOARD_IMAGE_BYTES {
@@ -292,10 +297,11 @@ impl WorkerBackend {
                     rgba: image.bytes.into_owned(),
                 })
             }),
-            Some(PlatformClipboard::Process(clipboard)) => clipboard.get_image(),
+            Some(PlatformClipboard::Process(clipboard)) => clipboard.get_image(deadline),
             None => Err(arboard::Error::ContentNotAvailable),
         };
         self.release_failed_worker();
+        check_read_deadline(deadline)?;
         result
     }
 
@@ -364,8 +370,8 @@ fn run(
                 backend.set_primary_before(&text, deadline);
                 next = finish_request(&idle, after_write);
             }
-            Request::GetImage(reply) => {
-                let result = backend.get_image();
+            Request::GetImage(reply, deadline) => {
+                let result = backend.get_image(deadline);
                 next = finish_request(&idle, after_write);
                 let _ = reply.send(result);
             }
@@ -602,8 +608,9 @@ pub(super) fn set_primary_selection(
 
 pub(super) fn get_image(worker: &ClipboardWorker) -> Result<ClipboardImage, String> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    send(worker, Request::GetImage(reply_tx))?;
-    receive(reply_rx, REQUEST_TIMEOUT)
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    send(worker, Request::GetImage(reply_tx, deadline))?;
+    receive(reply_rx, deadline.saturating_duration_since(Instant::now()))
 }
 
 #[cfg(test)]

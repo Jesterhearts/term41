@@ -204,8 +204,11 @@ impl ProcessClipboard {
         self.exchange_before(request, deadline).map(|_| ())
     }
 
-    pub(crate) fn get_image(&mut self) -> Result<ClipboardImage, Error> {
-        let mut response = io::Cursor::new(self.exchange(vec![READ_IMAGE])?);
+    pub(crate) fn get_image(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<ClipboardImage, Error> {
+        let mut response = io::Cursor::new(self.exchange_before(vec![READ_IMAGE], deadline)?);
         let width = read_u32(&mut response).map_err(platform_error)?;
         let height = read_u32(&mut response).map_err(platform_error)?;
         let mut rgba = response.into_inner();
@@ -226,13 +229,6 @@ impl ProcessClipboard {
 
     pub(crate) fn failed(&self) -> bool {
         self.failed
-    }
-
-    fn exchange(
-        &mut self,
-        request: Vec<u8>,
-    ) -> Result<Vec<u8>, Error> {
-        self.exchange_before(request, Instant::now() + crate::worker::REQUEST_TIMEOUT)
     }
 
     fn exchange_before(
@@ -698,6 +694,29 @@ mod tests {
     }
 
     #[test]
+    fn image_retrieval_uses_the_remaining_request_budget() {
+        let (exchanges, requests) = mpsc::sync_channel(1);
+        let mut clipboard = ProcessClipboard {
+            child: Arc::new(WorkerChild {
+                child: Mutex::new(None),
+                exchanges,
+            }),
+            failed: false,
+        };
+        // The caller already spent part of this request's budget on startup.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let read = std::thread::spawn(move || clipboard.get_image(deadline));
+        let (request, reply, transport_deadline) =
+            requests.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(request, [READ_IMAGE]);
+        assert_eq!(transport_deadline, deadline);
+        reply
+            .send(Ok(vec![OK, 1, 0, 0, 0, 1, 0, 0, 0, 20, 40, 60, 255]))
+            .unwrap();
+        assert_eq!(read.join().unwrap().unwrap().rgba, [20, 40, 60, 255]);
+    }
+
+    #[test]
     fn an_oversized_image_preserves_the_error_and_leaves_the_worker_usable() {
         let mut worker = open_test_worker(
             r"
@@ -710,7 +729,7 @@ printf '\003\000\000\000\000ok'
 ",
         );
 
-        let Err(error) = worker.get_image() else {
+        let Err(error) = worker.get_image(Instant::now() + crate::worker::REQUEST_TIMEOUT) else {
             panic!("the worker accepted an oversized image");
         };
         assert!(matches!(
