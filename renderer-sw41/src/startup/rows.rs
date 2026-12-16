@@ -214,10 +214,10 @@ pub(super) fn paint_content(
         let DrawableRow {
             row,
             top,
+            bottom,
             cell_w,
             visible_cols,
             block_cursor,
-            ..
         } = drawable;
         if row.block_separator {
             let (x, y, w, h) = renderer41::decorations::block_separator_span(snap, top, layout);
@@ -242,6 +242,11 @@ pub(super) fn paint_content(
             blink_off,
             rapid_blink_off,
         );
+        // Match background coverage for cell graphics. Adding the nominal pitch
+        // to the row top can land on the other side of a pixel center from the
+        // next row's top.
+        let row_pixel_top = pixel_edge(top);
+        let row_pixel_height = pixel_edge(bottom) - row_pixel_top;
         for glyph in glyphs {
             let request = glyph.raster_request(drcs);
             let raster_scale = request.raster_scale;
@@ -259,10 +264,15 @@ pub(super) fn paint_content(
             ) else {
                 continue;
             };
+            let (glyph_top, glyph_cell_h) = if glyph.fills_cell && glyph.layout.columns.is_none() {
+                (row_pixel_top as f32, row_pixel_height as f32)
+            } else {
+                (top, layout.cell_h)
+            };
             let Some(y) = raster_terminal_glyph_y(
                 glyph.fills_cell,
-                top,
-                layout.cell_h,
+                glyph_top,
+                glyph_cell_h,
                 glyph.layout,
                 baseline - raster.bearing_y as f32 / raster_scale[1] - glyph.y_offset,
                 0.0..raster.height as f32,
@@ -286,7 +296,7 @@ pub(super) fn paint_content(
                 glyph.fg,
                 (
                     renderer41::text::italic_shear(glyph.synth_italic, glyph.layout),
-                    glyph.layout.baseline_y(top, layout.cell_h, baseline),
+                    glyph.layout.baseline_y(glyph_top, glyph_cell_h, baseline),
                 ),
             );
         }
