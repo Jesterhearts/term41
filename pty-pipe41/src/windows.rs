@@ -50,7 +50,7 @@ use windows_sys::s;
 use windows_sys::w;
 
 use crate::ChildWatcherLifetime;
-use crate::PtySize;
+use crate::PtyGeometry;
 
 type Release = unsafe extern "system" fn(HPCON) -> HRESULT;
 
@@ -216,11 +216,26 @@ pub(crate) struct Session {
     pub(crate) legacy_close: Option<CloseConsole>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PtySize {
+    cols: i16,
+    rows: i16,
+}
+
+pub(super) fn pty_size(geometry: PtyGeometry) -> PtySize {
+    // Cache the cell dimensions ConPTY accepts. It does not receive pixel
+    // dimensions.
+    let clamp = |value: u32| value.clamp(1, i16::MAX as u32) as i16;
+    PtySize {
+        cols: clamp(geometry.cols),
+        rows: clamp(geometry.rows),
+    }
+}
+
 fn dimensions(size: PtySize) -> COORD {
-    let clamp = |value: u16| value.clamp(1, i16::MAX as u16) as i16;
     COORD {
-        X: clamp(size.cols),
-        Y: clamp(size.rows),
+        X: size.cols,
+        Y: size.rows,
     }
 }
 

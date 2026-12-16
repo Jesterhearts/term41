@@ -50,6 +50,10 @@ use windows::Command as WindowsCommand;
 use windows::Console as PlatformMaster;
 #[cfg(windows)]
 use windows::Process as PlatformChild;
+#[cfg(windows)]
+use windows::PtySize;
+#[cfg(windows)]
+use windows::pty_size;
 pub use writer::InputDelivery;
 pub use writer::PtyWriter;
 pub use writer::WriteReservation;
@@ -66,6 +70,7 @@ pub struct PtyGeometry {
     pub cell_height: u32,
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PtySize {
     rows: u16,
@@ -1047,6 +1052,7 @@ fn send_pty_size(
     Ok(())
 }
 
+#[cfg(unix)]
 fn pty_size(geometry: PtyGeometry) -> PtySize {
     let PtyGeometry {
         cols,
@@ -3146,5 +3152,38 @@ printf prefix
         .unwrap();
         assert_eq!(last_sent, requested);
         send_pty_size(&mut last_sent, requested, |_| panic!("size already sent")).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn conpty_resize_caches_the_clamped_cell_dimensions() {
+        let mut last_sent = pty_size(TEST_GEOMETRY);
+        let requested = pty_size(PtyGeometry {
+            cols: u32::MAX,
+            rows: 0,
+            ..TEST_GEOMETRY
+        });
+        let clamped = pty_size(PtyGeometry {
+            cols: i16::MAX as u32,
+            rows: 1,
+            ..TEST_GEOMETRY
+        });
+        send_pty_size(&mut last_sent, requested, |size| {
+            assert_eq!(size, clamped);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(last_sent, clamped);
+
+        let same_native_size = pty_size(PtyGeometry {
+            cols: i16::MAX as u32,
+            rows: 1,
+            cell_width: 1,
+            cell_height: 1,
+        });
+        send_pty_size(&mut last_sent, same_native_size, |_| {
+            panic!("size already sent")
+        })
+        .unwrap();
     }
 }
