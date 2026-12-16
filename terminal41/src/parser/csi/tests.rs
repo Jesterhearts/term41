@@ -118,6 +118,18 @@ fn disabling_margins_on_the_alternate_screen_also_restores_primary_wrapping() {
 }
 
 #[test]
+fn invalid_horizontal_margins_preserve_pending_wrap() {
+    for invalid in [b"\x1b[3;3s", b"\x1b[2;5s"] {
+        let mut term = TestTerm::new(4, 2, 0, 16, 8);
+        term.process(b"\x1b[?69habcd");
+        term.process(invalid);
+        term.process(b"X");
+        assert_eq!(term.row_text(0), "abcd");
+        assert_eq!(term.row_text(1), "X   ");
+    }
+}
+
+#[test]
 fn csi_parse_maps_private_mode_query_semantically() {
     assert!(with_csi_action(b"\x1b[?7$p", |action| matches!(
         action,
@@ -629,6 +641,17 @@ fn hts_sets_a_stop_and_tbc_0_clears_only_that_stop() {
     assert_eq!(term.cursor_col(), 8);
     term.process(b"\x1b[0g\r\t");
     assert_eq!(term.cursor_col(), 16);
+}
+
+#[test]
+fn tbc_0_clears_the_visible_cursor_stop_while_wrap_is_pending() {
+    let mut term = setup_term();
+    term.process(b"\x1b[1;5H\x1bH\x1b[1;6H\x1bH\x1b[?69h\x1b[2;5s");
+    term.process(b"\x1b[1;5HX\x1b[0gY");
+    assert_eq!(term.cell_char(0, 4), 'X');
+    assert_eq!(term.cell_char(1, 1), 'Y');
+    term.process(b"\x1b[?69l\r\t");
+    assert_eq!(term.cursor_col(), 5);
 }
 
 #[test]

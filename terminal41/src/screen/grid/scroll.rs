@@ -226,6 +226,24 @@ fn prepare_scroll_rect(
     })
 }
 
+fn copy_scrolled_columns(
+    grid: &mut Grid,
+    src: usize,
+    dst: usize,
+    left: usize,
+    right: usize,
+) {
+    let cells = grid.rows[src].snap_range(left, right);
+    let row = &mut grid.rows[dst];
+    row.paste_range(&cells, left, cells.cells.len());
+    if row.wrap_end.is_some_and(|end| end < right) {
+        let printed = cells.printed_len();
+        if printed != 0 {
+            row.extend_wrap_end(left + printed);
+        }
+    }
+}
+
 pub(crate) fn scroll_up_in_rect(
     grid: &mut Grid,
     viewport: &Viewport,
@@ -248,8 +266,7 @@ pub(crate) fn scroll_up_in_rect(
     };
 
     for row in top..end - count {
-        let cells = grid.rows[row + count].snap_range(left, right);
-        grid.rows[row].paste_range(&cells, left, cells.cells.len());
+        copy_scrolled_columns(grid, row + count, row, left, right);
     }
 
     for row in end - count..end {
@@ -280,8 +297,7 @@ pub(crate) fn scroll_down_in_rect(
     };
 
     for row in (top + count..end).rev() {
-        let cells = grid.rows[row - count].snap_range(left, right);
-        grid.rows[row].paste_range(&cells, left, cells.cells.len());
+        copy_scrolled_columns(grid, row - count, row, left, right);
     }
 
     for row in top..top + count {
@@ -296,16 +312,10 @@ pub(crate) fn scroll_left(
     images: &mut BTreeMap<u64, PlacedImage>,
     top: u32,
     bottom: u32,
+    columns: Range<u32>,
     n: u32,
 ) {
-    grid.scroll_horizontally(
-        viewport,
-        images,
-        top,
-        bottom,
-        0..viewport.cols,
-        -i64::from(n),
-    );
+    grid.scroll_horizontally(viewport, images, top, bottom, columns, -i64::from(n));
 }
 
 pub(crate) fn scroll_right(
@@ -314,16 +324,10 @@ pub(crate) fn scroll_right(
     images: &mut BTreeMap<u64, PlacedImage>,
     top: u32,
     bottom: u32,
+    columns: Range<u32>,
     n: u32,
 ) {
-    grid.scroll_horizontally(
-        viewport,
-        images,
-        top,
-        bottom,
-        0..viewport.cols,
-        i64::from(n),
-    );
+    grid.scroll_horizontally(viewport, images, top, bottom, columns, i64::from(n));
 }
 
 impl Grid {
@@ -417,4 +421,37 @@ fn shift_columns(
     let rows = first_visible + top as usize..first_visible + bottom as usize + 1;
     let cols = columns.start as usize..columns.end as usize;
     shift_rows_horizontally(grid, images, rows, cols, count, direction);
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::selection::Selection;
+    use crate::selection::SelectionMode;
+    use crate::selection::SelectionPoint;
+    use crate::selection::selection_text;
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn rectangular_scrolling_keeps_moved_text_in_the_wrapped_row() {
+        for (text, scroll, row) in [("abc界XY", b"\x1b[S", 0), ("  XY\r\nabc界", b"\x1b[T", 1)] {
+            let mut term = TestTerm::new(4, 3, 0, 16, 8);
+            term.process(text.as_bytes());
+            term.process(b"\x1b[?69h\x1b[3;4s");
+            term.process(scroll);
+            assert_eq!(term.row_text(row as u32), "abXY");
+            let anchor = SelectionPoint { row, col: 0 };
+            let selection = Selection {
+                anchor,
+                head: SelectionPoint {
+                    row: row + 1,
+                    col: 0,
+                },
+                mode: SelectionMode::Exact,
+                rendered: false,
+                origin: anchor,
+            };
+            let copied = selection_text(Some(&selection), &term.active).unwrap();
+            assert!(copied.starts_with("abXY"), "{copied:?}");
+        }
+    }
 }

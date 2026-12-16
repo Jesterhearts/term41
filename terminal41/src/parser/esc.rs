@@ -316,13 +316,16 @@ fn apply_esc_back_index(
     screen: &mut Screen,
     screen_view: &Viewport,
 ) {
-    if screen.cursor.col == 0 {
+    if screen.cursor.col == screen.left_margin
+        && (screen.scroll_top..=screen.scroll_bottom).contains(&screen.cursor.row)
+    {
         grid::scroll_right(
             &mut screen.grid,
             screen_view,
             &mut screen.images,
             screen.scroll_top,
             screen.scroll_bottom,
+            screen.left_margin..screen.right_margin + 1,
             1,
         );
     } else {
@@ -334,16 +337,26 @@ fn apply_esc_forward_index(
     screen: &mut Screen,
     screen_view: &Viewport,
 ) {
-    if screen.cursor.col >= row_display_cols(screen, screen_view, screen.cursor.row) - 1 {
+    let line_right = row_display_cols(screen, screen_view, screen.cursor.row) - 1;
+    let right = screen.right_margin.min(line_right);
+    if screen.cursor.col == right
+        && right >= screen.left_margin
+        && (screen.scroll_top..=screen.scroll_bottom).contains(&screen.cursor.row)
+    {
         grid::scroll_left(
             &mut screen.grid,
             screen_view,
             &mut screen.images,
             screen.scroll_top,
             screen.scroll_bottom,
+            screen.left_margin..screen.right_margin + 1,
             1,
         );
-    } else {
+    } else if screen.cursor.col < line_right {
+        if screen.cursor.col == screen.right_margin {
+            // The next column is a real position outside the margin.
+            screen.last_char = None;
+        }
         screen.cursor.col += 1;
     }
 }
@@ -459,12 +472,12 @@ pub(crate) fn esc_apply(
             screen.charset.set_gr(GraphicSetSlot::G3);
         }
         ParsedEscAction::BackIndex => {
-            clamp_cursor_to_row_width(screen, viewport);
+            cancel_index_wrap(screen, viewport);
             let screen_view = screen::screen_viewport(screen, viewport);
             apply_esc_back_index(screen, &screen_view);
         }
         ParsedEscAction::ForwardIndex => {
-            clamp_cursor_to_row_width(screen, viewport);
+            cancel_index_wrap(screen, viewport);
             let screen_view = screen::screen_viewport(screen, viewport);
             apply_esc_forward_index(screen, &screen_view);
         }
@@ -717,6 +730,58 @@ mod tests {
                 term.process(b"Y");
                 assert_eq!(term.cell_char(dest_row, col), 'Y');
             }
+        }
+    }
+
+    #[test]
+    fn horizontal_index_scrolls_only_at_an_edge_of_the_margin_rectangle() {
+        use crate::test_support::TestTerm;
+
+        for (index, outside_row, outside_col, inside, margin, shifted_row, shifted_next) in [
+            (
+                b"\x1b6",
+                b"\x1b[1;2H",
+                0,
+                b"\x1b[2;3H",
+                b"\x1b[2;2H".as_slice(),
+                "a bcdf",
+                "0 1235",
+            ),
+            (
+                b"\x1b9",
+                b"\x1b[1;5H",
+                5,
+                b"\x1b[2;4H",
+                b"\x1b[2;5He",
+                "acde f",
+                "0234 5",
+            ),
+        ] {
+            let mut term = TestTerm::new(6, 4, 0, 16, 8);
+            term.process(b"ABCDEF\r\nabcdef\r\n012345\r\nUVWXYZ");
+            term.process(b"\x1b[2;3r\x1b[?69h\x1b[2;5s");
+            term.process(outside_row);
+            term.process(index);
+            assert_eq!(term.cursor(), (0, outside_col));
+            let border_columns = if index == b"\x1b6" { [0, 4] } else { [1, 5] };
+            for (border, col) in [b"\x1b[2;1H", b"\x1b[2;6H"].into_iter().zip(border_columns) {
+                term.process(border);
+                term.process(index);
+                assert_eq!(term.cursor(), (1, col));
+                assert_eq!(term.row_text(1), "abcdef");
+            }
+            term.process(inside);
+            term.process(index);
+            let margin_col = if index == b"\x1b6" { 1 } else { 4 };
+            assert_eq!(term.cursor(), (1, margin_col));
+            assert_eq!(term.row_text(1), "abcdef");
+            term.process(margin);
+            term.process(index);
+            assert_eq!(term.cursor(), (1, margin_col));
+            assert_eq!(term.row_text(0), "ABCDEF");
+            assert_eq!(term.row_text(1), shifted_row);
+            assert_eq!(term.row_text(2), shifted_next);
+            assert_eq!(term.row_text(3), "UVWXYZ");
         }
     }
 

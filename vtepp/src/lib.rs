@@ -137,9 +137,10 @@ pub enum Action<'d> {
     /// accumulation happens downstream where the previous cell's contents are
     /// known.
     Print(SmolStr),
-    /// A single raw 8-bit graphic byte (0xA0..=0xFF) that could not be
-    /// validated as UTF-8 text. This preserves the original byte for
-    /// charset-engine consumers instead of dropping it or replacing it.
+    /// A raw byte from 0x80 through 0xFF, emitted in 8-bit text mode or as
+    /// fallback for invalid or incomplete UTF-8. This can include bytes
+    /// 0x80 through 0x9F when C1 controls are disabled or when those bytes
+    /// were read as UTF-8 continuations before validation failed.
     Print8Bit(u8),
     /// A C0 or C1 control character.
     Execute(u8),

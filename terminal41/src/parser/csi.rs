@@ -731,6 +731,7 @@ fn apply_main_csi(
             if left >= right || right >= viewport.cols {
                 return;
             }
+            screen.last_char = None;
             screen.left_margin = left;
             screen.right_margin = right;
             (screen.cursor.row, _) = vertical_bounds(screen, &viewport);
@@ -758,7 +759,7 @@ fn apply_main_csi(
 
             match mode {
                 TabClearMode::Current => {
-                    let col = screen.cursor.col as usize;
+                    let col = super::visible_cursor_column(screen, &viewport) as usize;
                     if col < screen.tab_stops.len() {
                         screen.tab_stops[col] = false;
                     }
@@ -989,8 +990,7 @@ pub(crate) fn csi_preparation(action: &ParsedCsiAction<'_>) -> CsiPreparation {
             | MainCsiAction::EraseInLine { .. }
             | MainCsiAction::DeleteChars { .. }
             | MainCsiAction::InsertChars { .. }
-            | MainCsiAction::EraseChars { .. }
-            | MainCsiAction::SetLeftRightMargins { .. } => CancelWrap,
+            | MainCsiAction::EraseChars { .. } => CancelWrap,
             MainCsiAction::ReportPrimaryDeviceAttrs
             | MainCsiAction::DeviceStatusReport { .. }
             | MainCsiAction::PushTitle
@@ -1005,6 +1005,7 @@ pub(crate) fn csi_preparation(action: &ParsedCsiAction<'_>) -> CsiPreparation {
             | MainCsiAction::ScrollUp { .. }
             | MainCsiAction::ScrollDown { .. }
             | MainCsiAction::SetScrollRegion { .. }
+            | MainCsiAction::SetLeftRightMargins { .. }
             | MainCsiAction::SaveCursor
             | MainCsiAction::RestoreCursor
             | MainCsiAction::NextPage { .. }
