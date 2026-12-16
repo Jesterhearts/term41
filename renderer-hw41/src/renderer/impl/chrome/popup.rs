@@ -5,6 +5,7 @@ use renderer41::card::card_paint;
 
 use super::super::*;
 
+/// Returns whether every glyph that needed a quad had an atlas slot.
 pub(in crate::renderer::r#impl) fn render_overlay(
     renderer: &mut Renderer,
     font_system: &mut FontSystem,
@@ -13,11 +14,20 @@ pub(in crate::renderer::r#impl) fn render_overlay(
     bg_vertices: &mut Vec<BgVertex>,
     bg_indices: &mut Vec<u32>,
     fg: &mut FgGeometry,
-) {
+) -> bool {
     push_card_paint(overlay.rects, bg_vertices, bg_indices);
+    let mut text_complete = true;
     for label in overlay.labels {
-        render_banded_overlay_label(renderer, font_system, &label, layout, overlay.text_band, fg);
+        text_complete &= render_banded_overlay_label(
+            renderer,
+            font_system,
+            &label,
+            layout,
+            overlay.text_band,
+            fg,
+        );
     }
+    text_complete
 }
 
 pub(super) fn render_overlay_label(
@@ -37,7 +47,7 @@ fn render_banded_overlay_label(
     layout: &FrameLayout,
     text_band: Option<(f32, f32)>,
     fg: &mut FgGeometry,
-) {
+) -> bool {
     render_label_cells(
         &mut renderer.glyph_atlas,
         &renderer.device,
@@ -52,7 +62,7 @@ fn render_banded_overlay_label(
         label.round_y_up,
         text_band,
         fg,
-    );
+    )
 }
 
 /// Shape a single line of popup text and push its glyph quads.
@@ -106,20 +116,23 @@ fn render_label_cells(
     round_y_up: bool,
     text_band: Option<(f32, f32)>,
     fg: &mut FgGeometry,
-) {
+) -> bool {
     let attrs = vec![CellAttrs::default(); cells.len()];
     let shaped = font_system.shape_row(cells, &attrs);
     let [red, green, blue, _] = color.to_be_bytes();
 
+    let mut text_complete = true;
     for sg in &shaped {
-        let slot = match glyph_atlas.ensure_cached(
-            device,
-            queue,
-            font_system,
-            font41::GlyphRasterRequest::unscaled(sg, [red, green, blue]),
-        ) {
-            Some(e) => e,
-            None => continue,
+        let request = font41::GlyphRasterRequest::unscaled(sg, [red, green, blue]);
+        let Some(slot) = glyph_atlas.ensure_cached(device, queue, font_system, request) else {
+            // A full cache can reject even a space before it is rasterized.
+            // An empty raster needs no quad, so it does not make text
+            // incomplete.
+            text_complete = text_complete && {
+                let glyph = request.rasterize(font_system);
+                glyph.width == 0 || glyph.height == 0
+            };
+            continue;
         };
         if slot.is_empty() {
             continue;
@@ -155,6 +168,50 @@ fn render_label_cells(
             super::super::geometry::push_label_quad(fg, slot, gx, gy, color);
         }
     }
+    text_complete
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a graphics adapter"]
+fn atlas_pressure_preserves_label_spacing() {
+    let (device, queue) = crate::graphics_device();
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    let atlas = GlyphAtlas::new(&device);
+    let mut full = atlas.share_empty_with_capacity(1);
+    let mut unrestricted = GlyphAtlas::new(&device);
+    let cells = ["A", " ", "A"].map(SmolStr::new);
+    let cell_w = fonts.cell_width as f32;
+    let mut render = |atlas: &mut GlyphAtlas| {
+        atlas.begin_frame(0);
+        let mut fg = FgGeometry::default();
+        assert!(render_label_cells(
+            atlas,
+            &device,
+            &queue,
+            &mut fonts,
+            &cells,
+            0.0,
+            0.0,
+            12.0,
+            cell_w,
+            u32::MAX,
+            false,
+            None,
+            &mut fg,
+        ));
+        queue.submit([]);
+        atlas.end_frame();
+        fg.batches
+            .into_iter()
+            .flat_map(|batch| batch.vertices)
+            .map(|vertex| vertex.pos)
+            .collect::<Vec<_>>()
+    };
+    let expected = render(&mut unrestricted);
+    assert_eq!(expected.len(), 8);
+    assert_eq!(expected[4][0] - expected[0][0], 2.0 * cell_w);
+    assert_eq!(render(&mut full), expected);
 }
 
 #[cfg(test)]

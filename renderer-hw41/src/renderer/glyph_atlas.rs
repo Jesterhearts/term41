@@ -253,6 +253,17 @@ impl Drop for GlyphAtlas {
 
 impl GlyphAtlas {
     #[cfg(test)]
+    pub(super) fn share_empty_with_capacity(
+        &self,
+        capacity: usize,
+    ) -> Self {
+        let mut allocator = self.shared.allocator.lock().unwrap();
+        assert!(allocator.clock.is_empty());
+        allocator.capacity = capacity;
+        Self::from_resources(self.shared.clone())
+    }
+
+    #[cfg(test)]
     pub fn new(device: &wgpu::Device) -> Self {
         Self::from_resources(Arc::new(GlyphAtlasResources::new(device)))
     }

@@ -36,18 +36,30 @@ fn device_loss_wakes_every_registered_render_host() {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires a Wayland compositor and graphics adapter"]
-fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes() {
-    use renderer41::layout::IMAGE_CELL_BACKGROUND_Z;
-    use terminal41::ColorSource;
-    use terminal41::test_support::TestTerm;
+fn wayland_frames() {
     use winit::event_loop::EventLoop;
     use winit::platform::wayland::EventLoopBuilderExtWayland;
 
+    // Winit allows only one event loop per process.
     let event_loop = EventLoop::builder()
         .with_any_thread(true)
         .with_wayland()
         .build()
         .expect("connect to a running Wayland compositor");
+    consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes(&event_loop);
+    open_menus_emit_no_completion_foreground_or_background_geometry(&event_loop);
+    geometry_tests::visible_blinking_text_schedules_its_next_phase(&event_loop);
+    permission_approval_waits_for_dialog_glyphs(&event_loop);
+}
+
+#[cfg(target_os = "linux")]
+fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes(
+    event_loop: &winit::event_loop::EventLoop<()>
+) {
+    use renderer41::layout::IMAGE_CELL_BACKGROUND_Z;
+    use terminal41::ColorSource;
+    use terminal41::test_support::TestTerm;
+
     let mut fonts = FontSystem::new(None, 16.0, 1);
     let window_attributes = Window::default_attributes()
         .with_title("term41 row mask regression")
@@ -216,43 +228,27 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
 }
 
 #[cfg(target_os = "linux")]
-fn wayland_event_loop() -> winit::event_loop::EventLoop<()> {
-    use winit::event_loop::EventLoop;
-    use winit::platform::wayland::EventLoopBuilderExtWayland;
-
-    EventLoop::builder()
-        .with_any_thread(true)
-        .with_wayland()
-        .build()
-        .unwrap()
-}
-
-#[cfg(target_os = "linux")]
 fn wayland_renderer(
     event_loop: &winit::event_loop::EventLoop<()>,
     size: PhysicalSize<u32>,
     started: Instant,
+    preference: PowerPreference,
 ) -> Renderer {
     #[allow(deprecated)]
     let window = event_loop
         .create_window(Window::default_attributes().with_inner_size(size))
         .unwrap();
-    let prepared = Renderer::prepare(
-        event_loop.owned_display_handle(),
-        PowerPreference::default(),
-        None,
-        1.0,
-    )
-    .unwrap();
+    let prepared =
+        Renderer::prepare(event_loop.owned_display_handle(), preference, None, 1.0).unwrap();
     let size = window.inner_size();
     let surface = prepared.surface_factory().create(Arc::new(window)).unwrap();
     Renderer::from_prepared(prepared, surface, size, 1.0, true, VSync::Off, started).unwrap()
 }
 
 #[cfg(target_os = "linux")]
-#[test]
-#[ignore = "requires a Wayland compositor and graphics adapter"]
-fn open_menus_emit_no_completion_foreground_or_background_geometry() {
+fn open_menus_emit_no_completion_foreground_or_background_geometry(
+    event_loop: &winit::event_loop::EventLoop<()>
+) {
     use commands41::CommandEditorCursorStyle;
     use commands41::CommandLineView;
     use renderer41::GUTTER_MENU_ITEMS;
@@ -260,11 +256,10 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry() {
     use renderer41::TabInfo;
     use terminal41::test_support::TestTerm;
 
-    let event_loop = wayland_event_loop();
     let mut fonts = FontSystem::new(None, 16.0, 1);
     let size = PhysicalSize::new(48 * fonts.cell_width, 14 * fonts.cell_height);
     let started = Instant::now();
-    let mut renderer = wayland_renderer(&event_loop, size, started);
+    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
     let mut term = TestTerm::new(40, 12, 0, fonts.cell_height, fonts.cell_width);
     term.process(b"\x1b[2;3H");
     let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
@@ -302,7 +297,7 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry() {
                 tab_menu,
             };
             renderer.glyph_atlas.begin_frame(snap.drcs_generation);
-            let (geometry, _) = frame::build_render_geometry(
+            let (geometry, _, _) = frame::build_render_geometry(
                 &mut renderer,
                 &mut fonts,
                 snap,
@@ -366,6 +361,100 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry() {
         foreground(&open.terminal_overlay_fg)
     );
     assert_eq!(closed.overlay_bg_indices, open.overlay_bg_indices);
+}
+
+#[cfg(target_os = "linux")]
+fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::EventLoop<()>) {
+    use renderer41::Dialog;
+    use renderer41::PermissionModal;
+    use renderer41::card::ConsentGeometry;
+    use terminal41::test_support::TestTerm;
+
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    let size = PhysicalSize::new(48 * fonts.cell_width, 14 * fonts.cell_height);
+    let started = Instant::now();
+    // The preference selects a separate shared device and atlas for this
+    // scenario.
+    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::LowPower);
+    let pin_text = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345678o";
+    let mut competing_atlas = renderer
+        .glyph_atlas
+        .share_empty_with_capacity(pin_text.len());
+    competing_atlas.begin_frame(0);
+    for ch in pin_text.chars() {
+        let glyph = fonts
+            .shape_row(&[ch.to_string().into()], &[CellAttrs::default()])
+            .remove(0);
+        assert!(
+            competing_atlas
+                .ensure_cached(
+                    &renderer.device,
+                    &renderer.queue,
+                    &fonts,
+                    font41::GlyphRasterRequest::unscaled(&glyph, [0; 3]),
+                )
+                .is_some()
+        );
+    }
+    let mut term = TestTerm::new(48, 14, 0, fonts.cell_height, fonts.cell_width);
+    term.process(pin_text.as_bytes());
+    let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+    let snap = snapshots.read();
+    let controls = WindowControls {
+        hovered: None,
+        maximized: false,
+        tab_menu: None,
+    };
+    let overlays = Overlays {
+        dialog: Some(Dialog::Permission(PermissionModal::new(
+            "open this link".into(),
+        ))),
+        ..Default::default()
+    };
+    let Some(Dialog::Permission(modal)) = &overlays.dialog else {
+        unreachable!();
+    };
+    let consent = ConsentGeometry {
+        cell: (fonts.cell_width as f32, fonts.cell_height as f32),
+        surface: (
+            renderer.surface_config.width as f32,
+            renderer.surface_config.height as f32,
+        ),
+        tab_bar_h: 0.0,
+    };
+    let mut render = |renderer: &mut Renderer| {
+        let frame = renderer.acquire_frame().expect("acquire permission frame");
+        assert!(
+            renderer
+                .render(
+                    frame,
+                    &mut fonts,
+                    TabId(1),
+                    &[],
+                    snap,
+                    &[],
+                    SmolStr::default(),
+                    &controls,
+                    None,
+                    &overlays,
+                    None,
+                    false,
+                    started,
+                )
+                .is_some()
+        );
+        modal.approval_ready(consent, Instant::now() + Duration::from_secs(1))
+    };
+    for retry_expected in [true, true, true, false] {
+        assert!(!render(&mut renderer));
+        assert!(renderer.uploads.dialog_fg.is_drawable());
+        assert_eq!(renderer.frame_retry_at.is_some(), retry_expected);
+    }
+    competing_atlas.end_frame();
+    renderer.reset_glyph_atlas();
+    assert!(render(&mut renderer));
+    // Terminal misses should not disqualify a frame whose dialog was complete.
+    assert!(renderer.glyph_atlas.capacity_missed());
 }
 
 pub(super) fn snapshot(
@@ -440,9 +529,9 @@ mod geometry_tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "requires a Wayland compositor and graphics adapter"]
-    fn visible_blinking_text_schedules_its_next_phase() {
+    pub(super) fn visible_blinking_text_schedules_its_next_phase(
+        event_loop: &winit::event_loop::EventLoop<()>
+    ) {
         use std::time::Duration;
         use std::time::Instant;
 
@@ -451,14 +540,13 @@ mod geometry_tests {
         use super::PhysicalSize;
         use super::WindowControls;
         use super::frame;
-        use super::wayland_event_loop;
         use super::wayland_renderer;
 
-        let event_loop = wayland_event_loop();
         let mut fonts = FontSystem::new(None, 16.0, 1);
         let size = PhysicalSize::new(4 * fonts.cell_width, fonts.cell_height);
         let started = Instant::now();
-        let mut renderer = wayland_renderer(&event_loop, size, started);
+        let mut renderer =
+            wayland_renderer(event_loop, size, started, super::PowerPreference::default());
         let mut snap = snapshot(4, 1);
         Arc::make_mut(&mut snap.rows[0]).line_attr = LineAttr::DoubleWidth;
         let layout = frame::frame_layout(&renderer, &fonts, &[], &snap);

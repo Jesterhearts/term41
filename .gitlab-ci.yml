@@ -29,9 +29,7 @@ graphics-and-clipboard:
   stage: test
   variables:
     WAYLAND_RENDERER_TESTS: &wayland_renderer_tests >-
-      renderer::r#impl::tests::consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes
-      renderer::r#impl::tests::open_menus_emit_no_completion_foreground_or_background_geometry
-      renderer::r#impl::tests::geometry_tests::visible_blinking_text_schedules_its_next_phase
+      renderer::r#impl::tests::wayland_frames
   before_script:
     - apt-get update
     - apt-get install -y --no-install-recommends libegl1 libgl1-mesa-dri libxkbcommon-dev mesa-vulkan-drivers xauth xvfb
@@ -84,7 +82,6 @@ wayland-renderer:
           remaining=$((remaining - 1))
           sleep 0.1
         done
-        # Each Winit event loop needs its own test process.
         for test_name in $WAYLAND_RENDERER_TESTS; do
           WGPU_BACKEND=vulkan cargo test --locked -p renderer-hw41 --features vulkan --lib \
             "$test_name" -- --exact --ignored --nocapture

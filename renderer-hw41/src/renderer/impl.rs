@@ -1132,7 +1132,7 @@ impl Renderer {
             image_clip,
         );
         self.under_text_images_visible = !under_text_image_geometry.batches.is_empty();
-        let (geometry, ime_anchor) = frame::build_render_geometry(
+        let (geometry, ime_anchor, dialog_text_complete) = frame::build_render_geometry(
             self,
             font_system,
             snap,
@@ -1170,7 +1170,7 @@ impl Renderer {
             tab_bar_h: layout.tab_bar_h,
         };
         overlays.acknowledge_presentation(
-            presented,
+            presented && dialog_text_complete,
             consent_geometry,
             layout.gutter_px,
             Instant::now(),

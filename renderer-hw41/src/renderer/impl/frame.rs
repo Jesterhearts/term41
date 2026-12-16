@@ -185,7 +185,7 @@ pub(super) fn build_render_geometry(
     layout: &FrameLayout,
     suspend_terminal_area: bool,
     blink_sampled_at: Instant,
-) -> (RenderGeometry, Option<ImeAnchor>) {
+) -> (RenderGeometry, Option<ImeAnchor>, bool) {
     let chrome = overlays.resolve_chrome(
         snap,
         snap.synchronized_update_active,
@@ -202,6 +202,28 @@ pub(super) fn build_render_geometry(
         cell_h: font_system.cell_height as f32,
         ..*layout
     };
+    let surface_size = (
+        renderer.surface_config.width as f32,
+        renderer.surface_config.height as f32,
+    );
+    let card_style = CardStyle::new(&snap.palette, chrome_layout.cell_h);
+    // Pin dialog glyphs before terminal and chrome glyphs compete for space.
+    // This only changes allocation order; the dialog still draws on top.
+    let (dialog_anchor, dialog_text_complete) = overlays
+        .dialog_overlay(&chrome_layout, &card_style, surface_size, font_system)
+        .map_or((None, true), |dialog| {
+            let anchor = dialog.ime_anchor;
+            let text_complete = render_overlay(
+                renderer,
+                font_system,
+                dialog,
+                &chrome_layout,
+                &mut geometry.dialog_bg_vertices,
+                &mut geometry.dialog_bg_indices,
+                &mut geometry.dialog_fg,
+            );
+            (anchor, text_complete)
+        });
     render_terminal_rows(
         renderer,
         font_system,
@@ -263,11 +285,6 @@ pub(super) fn build_render_geometry(
         &mut geometry.terminal_overlay_fg,
     );
 
-    let surface_size = (
-        renderer.surface_config.width as f32,
-        renderer.surface_config.height as f32,
-    );
-    let card_style = CardStyle::new(&snap.palette, chrome_layout.cell_h);
     if chrome.show_tab_tooltip
         && let Some(tooltip) = &tab_tooltip
     {
@@ -324,21 +341,6 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    let dialog_anchor = overlays
-        .dialog_overlay(&chrome_layout, &card_style, surface_size, font_system)
-        .and_then(|dialog| {
-            let anchor = dialog.ime_anchor;
-            render_overlay(
-                renderer,
-                font_system,
-                dialog,
-                &chrome_layout,
-                &mut geometry.dialog_bg_vertices,
-                &mut geometry.dialog_bg_indices,
-                &mut geometry.dialog_fg,
-            );
-            anchor
-        });
     let ime_anchor = overlays.ime_anchor(dialog_anchor, terminal_anchor);
 
     if let Some(command_editor) = chrome.completion_editor {
@@ -373,7 +375,7 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    (geometry, ime_anchor)
+    (geometry, ime_anchor, dialog_text_complete)
 }
 
 pub(super) fn append_visual_bell_overlay(
