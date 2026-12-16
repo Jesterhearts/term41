@@ -444,33 +444,25 @@ fn read_history_tail(
         if start != 0 {
             let mut first_complete =
                 complete_history_start(&bytes, (start - read_from) as usize, continuation);
-            if provider == ShellHistorySource::Bash
-                && options.bash_history_format != BashHistoryFormat::Lines
-                && first_complete < bytes.len()
-            {
+            if provider == ShellHistorySource::Bash && first_complete < bytes.len() {
                 let complete_offset = read_from + first_complete as u64;
-                first_complete += bash::timestamped_tail_start(
-                    &mut file,
-                    complete_offset,
-                    &bytes[first_complete..],
-                    options.bash_timestamp_marker,
-                    options.bash_history_format,
-                )?;
-            }
-            if provider == ShellHistorySource::Bash
-                && options.bash_history_format == BashHistoryFormat::Lines
-                && first_complete < bytes.len()
-                && cached_bash_prefix(
-                    path,
-                    &metadata,
-                    &mut file,
-                    read_from + first_complete as u64,
-                    options.bash_timestamp_marker,
-                )?
-            {
-                first_complete +=
-                    bash_timestamp_offset(&bytes[first_complete..], options.bash_timestamp_marker)
-                        .unwrap_or(bytes.len() - first_complete);
+                if options.bash_history_format != BashHistoryFormat::Lines
+                    || cached_bash_prefix(
+                        path,
+                        &metadata,
+                        &mut file,
+                        complete_offset,
+                        options.bash_timestamp_marker,
+                    )?
+                {
+                    first_complete += bash::timestamped_tail_start(
+                        &mut file,
+                        complete_offset,
+                        &bytes[first_complete..],
+                        options.bash_timestamp_marker,
+                        options.bash_history_format,
+                    )?;
+                }
             }
             bytes.drain(..first_complete);
         }
@@ -566,20 +558,6 @@ fn complete_history_start(
 fn strip_line_ending(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\n")
         .map_or(line, |line| line.strip_suffix(b"\r").unwrap_or(line))
-}
-
-fn bash_timestamp_offset(
-    bytes: &[u8],
-    marker: u8,
-) -> Option<usize> {
-    let mut offset = 0;
-    for raw_line in bytes.split_inclusive(|&byte| byte == b'\n') {
-        if is_bash_timestamp(raw_line, marker, BashHistoryFormat::Lines) {
-            return Some(offset);
-        }
-        offset += raw_line.len();
-    }
-    None
 }
 
 fn decode_zsh_metafied(raw: &[u8]) -> Vec<u8> {
@@ -792,7 +770,7 @@ fn parse_bash_history(
     let mut record_lines = 0;
     let mut complete_line = false;
     for line in raw.split_inclusive(|&byte| byte == b'\n') {
-        let timestamp = if format == BashHistoryFormat::Lines {
+        let timestamp = if format == BashHistoryFormat::Lines && !seen_timestamp {
             is_bash_timestamp(line, marker, format)
         } else {
             context.timestamp(line, marker, format)
@@ -814,13 +792,12 @@ fn parse_bash_history(
         }
     }
     // The final newline can land before the rest of a multiline command.
-    if record_lines == 1 && complete_line && format != BashHistoryFormat::Unframed {
-        if format == BashHistoryFormat::Lines {
-            context.scan_line(&record);
-        }
-        if context.tail_is_complete() {
-            push(&record);
-        }
+    if record_lines == 1
+        && complete_line
+        && format != BashHistoryFormat::Unframed
+        && context.tail_is_complete()
+    {
+        push(&record);
     }
     out
 }
@@ -1255,6 +1232,45 @@ EOF
     }
 
     #[test]
+    fn bash_numeric_lines_inside_parameter_expansions_are_not_timestamps() {
+        for command in [
+            r#"printf '%s\n' "${x:-"first
+#1700000000
+echo payload
+#1700000001
+last"}""#,
+            r#"printf '%s\n' "${x:-${y:-"first}
+#1700000000
+echo payload
+#1700000001
+last"}}""#,
+            r#"printf '%s\n' "${x:-first
+#1700000000
+echo payload
+#1700000001
+last}""#,
+            r#"printf '%s\n' "${x:-$(printf '%s' "first
+#1700000000
+echo payload
+#1700000001
+last")}""#,
+        ] {
+            let raw =
+                format!("#1700000002\n{command}\n#1700000003\necho next\n#1700000004\necho last\n");
+            for format in [BashHistoryFormat::Lines, BashHistoryFormat::Timestamped] {
+                assert_eq!(
+                    parse_bash_history(raw.as_bytes(), b'#', format),
+                    [command, "echo next", "echo last"]
+                );
+            }
+            assert_eq!(
+                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Unframed),
+                [command, "echo next"]
+            );
+        }
+    }
+
+    #[test]
     fn bash_history_skips_lexically_incomplete_stamped_tails() {
         for format in [BashHistoryFormat::Timestamped, BashHistoryFormat::Lines] {
             for incomplete in [
@@ -1264,7 +1280,12 @@ EOF
                 "printf 'first",
                 "printf \"first",
                 "printf '%s' \"$(echo first",
+                r#"printf '%s' "${x:-"first""#,
                 "echo first\\",
+                "echo value |",
+                "echo value |& \t",
+                "echo value | # more to come",
+                "echo value ||",
             ] {
                 let raw = format!("#1710000000\necho earlier\n#1710000001\n{incomplete}\n");
                 assert_eq!(
@@ -1275,11 +1296,19 @@ EOF
             }
             for complete in [
                 r#"printf '%s' "$(printf '%s' "first")""#,
+                r#"printf '%s' "${x:-"first"}""#,
+                r#"printf '%s' "$${""#,
                 r"printf '%s' '$('",
                 r"echo \$\(first",
                 "echo $((1 << 3))",
                 "echo ok # cat <<EOF",
                 "cat <<<EOF",
+                "echo value | cat",
+                "echo value |& cat",
+                "echo value >| file",
+                "echo value # |",
+                "echo 'value |'",
+                r"echo value \|",
             ] {
                 let raw = format!("#1710000000\necho earlier\n#1710000001\n{complete}\n");
                 assert_eq!(
@@ -1287,6 +1316,14 @@ EOF
                     ["echo earlier", complete]
                 );
             }
+            assert_eq!(
+                parse_bash_history(
+                    b"#1710000000\necho value |\ncat\n#1710000001\necho final\n",
+                    b'#',
+                    format,
+                ),
+                ["echo value |\ncat", "echo final"]
+            );
         }
     }
 
@@ -1823,8 +1860,10 @@ last'";
             ("cat <<'EOF'\n", "EOF"),
             ("cat <<$'EOF'\n", "EOF"),
             (r#"printf '%s\n' "$(printf '%s' "first"#, r#"last")""#),
+            (r#"printf '%s\n' "${x:-"first"#, r#"last"}""#),
         ] {
-            let mut raw = start.as_bytes().to_vec();
+            let mut raw = b"#1699999999\n".to_vec();
+            raw.extend_from_slice(start.as_bytes());
             raw.extend(std::iter::repeat_n(b'x', MAX_HISTORY_BYTES as usize));
             raw.extend_from_slice(b"\n#1700000000\necho payload\n#1700000001\n");
             raw.extend_from_slice(end.as_bytes());
@@ -1832,12 +1871,17 @@ last'";
             fs::write(&path, &raw).unwrap();
             assert!(commands(BashHistoryFormat::Unframed).is_empty());
             assert!(commands(BashHistoryFormat::Timestamped).is_empty());
+            assert!(commands(BashHistoryFormat::Lines).is_empty());
 
             raw.extend_from_slice(b"#1700000002\necho real\n#1700000003\necho last\n");
             fs::write(&path, raw).unwrap();
             assert_eq!(commands(BashHistoryFormat::Unframed), ["echo real"]);
             assert_eq!(
                 commands(BashHistoryFormat::Timestamped),
+                ["echo real", "echo last"]
+            );
+            assert_eq!(
+                commands(BashHistoryFormat::Lines),
                 ["echo real", "echo last"]
             );
         }

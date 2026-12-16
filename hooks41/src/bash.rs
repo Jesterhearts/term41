@@ -174,10 +174,11 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   }
 
   __term41_wrap_prompt() {
+    local __term41_prompt=${PS1-}
     local __term41_old_prefix=${__term41_ps1_prefix-}
     local __term41_suffix='\[\033]133;B\007\]'
     if [[ -n $__term41_old_prefix ]]; then
-      PS1=${PS1//"$__term41_old_prefix"/}
+      __term41_prompt=${__term41_prompt//"$__term41_old_prefix"/}
     fi
     __term41_prompt_serial=$(( ${__term41_prompt_serial:-0} + 1 ))
     local __term41_replay=
@@ -185,7 +186,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       __term41_replay=';multiline-replay=1'
     fi
     __term41_ps1_prefix='\[\033]133;A;bash='"$__term41_prompt_serial$__term41_replay"'\007\]'
-    PS1="$__term41_ps1_prefix${PS1//"$__term41_suffix"/}$__term41_suffix"
+    PS1="$__term41_ps1_prefix${__term41_prompt//"$__term41_suffix"/}$__term41_suffix"
     # PROMPT_COMMAND can re-export PS1, and allexport can export our assignments.
     builtin export -n PS1 __term41_ps1_prefix
   }
@@ -763,6 +764,25 @@ type -t __term41_prompt_command"#,
         )
         .unwrap();
         bash.wait_with_output().unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
+    fn bash_wraps_an_unset_prompt_with_nounset_enabled() {
+        let output = run_interactive_bash(
+            "set -u\nunset PS1 PROMPT_COMMAND",
+            "PS1='visible prompt> '\nunset PS1\nexit 0\n",
+        );
+        assert!(output.status.success(), "{output:?}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(!stderr.contains("unbound variable"), "{stderr:?}");
+        let prompts: Vec<_> = osc133_markers(&stderr)
+            .into_iter()
+            .filter(|marker| marker.starts_with("A;") || *marker == "B")
+            .collect();
+        assert_eq!(prompts, ["A;bash=1", "B", "A;bash=2", "B", "A;bash=3", "B"]);
+        assert!(stderr.contains("\x1b]133;A;bash=2\x07visible prompt> \x1b]133;B\x07"));
     }
 
     #[cfg(unix)]

@@ -16,24 +16,33 @@ const MAX_PREFIX_SCAN_BYTES: u64 = 16 * MAX_HISTORY_BYTES;
 const MAX_PENDING_HEREDOCS: usize = 16;
 // Keep lexical state bounded even when a damaged file never closes a
 // substitution.
-const MAX_COMMAND_SUBSTITUTIONS: usize = 1024;
+const MAX_SUBSTITUTIONS: usize = 1024;
 
 #[derive(Default)]
 pub(super) struct LineContext {
-    command: CommandContext,
-    outer_commands: Vec<CommandContext>,
+    current: LexicalContext,
+    outer_contexts: Vec<LexicalContext>,
     continued: bool,
+    trailing_pipeline: bool,
     uncertain: bool,
 }
 
 #[derive(Default)]
-struct CommandContext {
+struct LexicalContext {
+    scope: Scope,
     quote: Option<Quote>,
     paren_depth: usize,
     arithmetic_depth: usize,
     heredocs: VecDeque<Heredoc>,
     in_heredoc: bool,
     missing_heredoc_delimiter: bool,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Scope {
+    #[default]
+    Command,
+    Parameter,
 }
 
 #[derive(Clone, Copy)]
@@ -95,11 +104,11 @@ impl Heredoc {
 impl LineContext {
     fn can_accept_timestamp(&self) -> bool {
         !self.uncertain
-            && self.outer_commands.is_empty()
+            && self.outer_contexts.is_empty()
             && !self.continued
-            && self.command.quote.is_none()
-            && self.command.arithmetic_depth == 0
-            && self.command.heredocs.is_empty()
+            && self.current.quote.is_none()
+            && self.current.arithmetic_depth == 0
+            && self.current.heredocs.is_empty()
     }
 
     pub(super) fn timestamp(
@@ -119,18 +128,20 @@ impl LineContext {
     }
 
     pub(super) fn tail_is_complete(&self) -> bool {
-        self.can_accept_timestamp() && !self.command.missing_heredoc_delimiter
+        self.can_accept_timestamp()
+            && !self.current.missing_heredoc_delimiter
+            && !self.trailing_pipeline
     }
 
-    pub(super) fn scan_line(
+    fn scan_line(
         &mut self,
         line: &[u8],
     ) {
-        if !self.command.in_heredoc {
+        if !self.current.in_heredoc {
             self.scan_command_line(line);
-        } else if self.command.heredocs[0].ends_at(line) {
-            self.command.heredocs.pop_front();
-            self.command.in_heredoc = !self.command.heredocs.is_empty();
+        } else if self.current.heredocs[0].ends_at(line) {
+            self.current.heredocs.pop_front();
+            self.current.in_heredoc = !self.current.heredocs.is_empty();
         }
     }
 
@@ -141,85 +152,130 @@ impl LineContext {
         mut line: &[u8],
     ) {
         self.continued = false;
-        self.command.missing_heredoc_delimiter = false;
+        self.trailing_pipeline = false;
+        self.current.missing_heredoc_delimiter = false;
         let mut word_start = true;
         while let Some((&byte, rest)) = line.split_first() {
             line = rest;
             if byte == b'$'
-                && line.starts_with(b"(")
-                && !line.starts_with(b"((")
-                && matches!(self.command.quote, None | Some(Quote::Double))
-                && self.command.arithmetic_depth == 0
+                && matches!(self.current.quote, None | Some(Quote::Double))
+                && self.current.arithmetic_depth == 0
             {
-                if self.outer_commands.len() == MAX_COMMAND_SUBSTITUTIONS {
-                    self.uncertain = true;
-                    return;
+                if let Some(rest) = line.strip_prefix(b"$") {
+                    // The second dollar belongs to the process ID expansion.
+                    line = rest;
+                    word_start = false;
+                    continue;
                 }
-                // The substitution parses commands with its own quotes. Its
-                // closing parenthesis returns to the outer word or quote.
-                self.outer_commands.push(std::mem::take(&mut self.command));
-                line = &line[1..];
-                word_start = true;
-                continue;
+                if let Some(scope) = substitution_scope(line) {
+                    if self.outer_contexts.len() == MAX_SUBSTITUTIONS {
+                        self.uncertain = true;
+                        return;
+                    }
+                    // Quotes inside a substitution belong to it. In particular,
+                    // a quote in "${var:-"word"}" does not close the outer
+                    // quote.
+                    self.outer_contexts.push(std::mem::take(&mut self.current));
+                    self.current.scope = scope;
+                    line = &line[1..];
+                    word_start = true;
+                    continue;
+                }
             }
-            if let Some(quote) = self.command.quote {
+            if let Some(quote) = self.current.quote {
                 if byte == quote.delimiter() {
-                    self.command.quote = None;
+                    self.current.quote = None;
                 } else if byte == b'\\' && !matches!(quote, Quote::Single) {
                     line = line.get(1..).unwrap_or_default();
                 }
                 word_start = false;
                 continue;
             }
-            if self.command.arithmetic_depth != 0 {
+            if self.current.arithmetic_depth != 0 {
                 match byte {
-                    b'(' => self.command.arithmetic_depth += 1,
-                    b')' => self.command.arithmetic_depth -= 1,
+                    b'(' => self.current.arithmetic_depth += 1,
+                    b')' => self.current.arithmetic_depth -= 1,
                     _ => {}
                 }
                 continue;
             }
+            let in_parameter = self.current.scope == Scope::Parameter;
             match byte {
-                b'#' if word_start => break,
                 b'\\' => {
                     self.continued = line.is_empty();
                     line = line.get(1..).unwrap_or_default();
                 }
                 b'$' if line.starts_with(b"'") => {
                     line = &line[1..];
-                    self.command.quote = Some(Quote::AnsiC);
+                    self.current.quote = Some(Quote::AnsiC);
                 }
-                b'\'' => self.command.quote = Some(Quote::Single),
-                b'"' => self.command.quote = Some(Quote::Double),
-                b'`' => self.command.quote = Some(Quote::Backtick),
-                b'(' if line.starts_with(b"(") => {
-                    line = &line[1..];
-                    self.command.arithmetic_depth = 2;
-                }
-                b'(' if !self.outer_commands.is_empty() => self.command.paren_depth += 1,
-                b')' if self.command.paren_depth != 0 => self.command.paren_depth -= 1,
-                b')' if !self.outer_commands.is_empty() => {
-                    self.command = self.outer_commands.pop().unwrap();
+                b'\'' => self.current.quote = Some(Quote::Single),
+                b'"' => self.current.quote = Some(Quote::Double),
+                b'`' => self.current.quote = Some(Quote::Backtick),
+                b'}' if in_parameter => {
+                    self.current = self.outer_contexts.pop().unwrap();
                     word_start = false;
                     continue;
+                }
+                b'$' if in_parameter && line.starts_with(b"((") => {
+                    line = &line[2..];
+                    self.current.arithmetic_depth = 2;
+                }
+                _ if in_parameter => {}
+                b'#' if word_start => break,
+                b'(' if line.starts_with(b"(") => {
+                    line = &line[1..];
+                    self.current.arithmetic_depth = 2;
+                }
+                b'(' if !self.outer_contexts.is_empty() => self.current.paren_depth += 1,
+                b')' if self.current.paren_depth != 0 => self.current.paren_depth -= 1,
+                b')' if !self.outer_contexts.is_empty() => {
+                    self.current = self.outer_contexts.pop().unwrap();
+                    word_start = false;
+                    continue;
+                }
+                b'>' if line.starts_with(b"|") => line = &line[1..], // Clobber redirection.
+                b'|' => {
+                    line = line
+                        .strip_prefix(b"&")
+                        .or_else(|| line.strip_prefix(b"|"))
+                        .unwrap_or(line);
+                    let blanks = line
+                        .iter()
+                        .take_while(|&&byte| matches!(byte, b' ' | b'\t'));
+                    let rest = &line[blanks.count()..];
+                    if rest.is_empty() || rest.starts_with(b"#") {
+                        self.trailing_pipeline = true;
+                        break;
+                    }
                 }
                 b'<' if line.starts_with(b"<<") => line = &line[2..], // Here-string.
                 b'<' if line.starts_with(b"<") => {
                     let (heredoc, rest) = heredoc_delimiter(&line[1..]);
-                    if heredoc.is_some() && self.command.heredocs.len() == MAX_PENDING_HEREDOCS {
+                    if heredoc.is_some() && self.current.heredocs.len() == MAX_PENDING_HEREDOCS {
                         self.uncertain = true;
                         return;
                     }
-                    self.command.missing_heredoc_delimiter |= heredoc.is_none();
-                    self.command.heredocs.extend(heredoc);
+                    self.current.missing_heredoc_delimiter |= heredoc.is_none();
+                    self.current.heredocs.extend(heredoc);
                     line = rest;
                 }
                 _ => {}
             }
             word_start = is_word_boundary(byte);
         }
-        self.command.in_heredoc =
-            !self.command.heredocs.is_empty() && self.command.quote.is_none() && !self.continued;
+        self.current.in_heredoc =
+            !self.current.heredocs.is_empty() && self.current.quote.is_none() && !self.continued;
+    }
+}
+
+fn substitution_scope(line: &[u8]) -> Option<Scope> {
+    if line.starts_with(b"{") {
+        Some(Scope::Parameter)
+    } else if line.starts_with(b"(") && !line.starts_with(b"((") {
+        Some(Scope::Command)
+    } else {
+        None
     }
 }
 
