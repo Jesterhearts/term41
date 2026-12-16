@@ -545,6 +545,8 @@ fn classify_vt52_cursor_action<'a>(
 
     let byte_opt = match action {
         Action::PrintAscii(run) => run.first().copied(),
+        // CAN and SUB cancel the address instead of supplying a coordinate.
+        Action::Execute(0x18 | 0x1a) => None,
         Action::Execute(byte) => Some(*byte),
         _ => None,
     };
@@ -889,6 +891,23 @@ mod tests {
                 let status = term.active.status_line.as_ref().unwrap();
                 assert_eq!(status.row.cells[0].as_str(), expected);
                 assert_eq!(term.cell_char(0, 0), ' ');
+            }
+        }
+    }
+
+    #[test]
+    fn vt52_cursor_address_can_be_canceled_before_either_coordinate() {
+        use crate::test_support::TestTerm;
+
+        for cancel in [b"\x18".as_slice(), b"\x1a"] {
+            for row in [b"".as_slice(), b"!"] {
+                let mut term = TestTerm::new_80x24();
+                term.process(b"\x1b[3;6H\x1b[?2l");
+                let input = [b"\x1bY".as_slice(), row, cancel, b"AB"].concat();
+                term.process(&input);
+                assert_eq!(term.cursor(), (2, 7));
+                assert_eq!(term.cell_char(2, 5), 'A');
+                assert_eq!(term.cell_char(2, 6), 'B');
             }
         }
     }

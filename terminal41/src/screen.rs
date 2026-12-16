@@ -1157,7 +1157,12 @@ pub(super) fn set_private_mode(
             active.origin_mode = enable;
             // Entering/leaving origin mode homes the cursor per DEC spec.
             active.cursor.row = if enable { active.scroll_top } else { 0 };
-            active.cursor.col = if enable { active.left_margin } else { 0 };
+            active.cursor.col = if enable {
+                let cols = crate::parser::current_row_display_cols(active, viewport);
+                active.left_margin.min(cols.saturating_sub(1))
+            } else {
+                0
+            };
         }
         ScreenPrivateMode::Autowrap => {
             if enable && !active.autowrap {
@@ -1256,6 +1261,16 @@ mod integration_tests {
 
     fn visible_text_flat(term: &Terminal) -> String {
         visible_text(term).replace('\n', "")
+    }
+
+    #[test]
+    fn origin_mode_homes_within_a_double_width_row() {
+        let mut term = TestTerm::new(10, 4, 10, 16, 8);
+        term.process(b"\x1b#6\x1b[?69h\x1b[7;10s\x1b[?6h");
+        assert_eq!(term.cursor(), (0, 4));
+
+        term.process(b"X");
+        assert_eq!(term.cell_char(0, 4), 'X');
     }
 
     #[test]

@@ -160,9 +160,6 @@ impl UdkState {
             let Some((selector, definition)) = parse_definition(part) else {
                 break;
             };
-            if clear == 1 {
-                self.remove_definition(selector);
-            }
             if !self.set_definition(selector, definition, max_storage_bytes) {
                 break;
             }
@@ -296,15 +293,6 @@ impl UdkState {
         self.used_bytes = 0;
     }
 
-    fn remove_definition(
-        &mut self,
-        selector: u16,
-    ) {
-        if let Some(previous) = self.definitions.remove(&selector) {
-            self.used_bytes = self.used_bytes.saturating_sub(previous.len());
-        }
-    }
-
     fn set_definition(
         &mut self,
         selector: u16,
@@ -404,6 +392,18 @@ mod tests {
         state.define(params(&[&[1], &[1]]), b"17/43", 1024);
         assert_eq!(state.definition(17), Some(&b"C"[..]));
         assert_eq!(state.definition(18), Some(&b"B"[..]));
+    }
+
+    #[test]
+    fn decudk_rejected_replacement_keeps_previous_definition() {
+        let mut state = UdkState::default();
+        let keep_unlocked = params(&[&[1], &[1]]);
+        state.define(keep_unlocked, b"17/41", 1);
+        state.define(keep_unlocked, b"17/4243", 1);
+        assert_eq!(state.definition(17), Some(&b"A"[..]));
+
+        state.define(keep_unlocked, b"17/44", 1);
+        assert_eq!(state.definition(17), Some(&b"D"[..]));
     }
 
     #[test]

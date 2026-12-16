@@ -163,17 +163,14 @@ pub(super) fn handle_osc(
     terminal: &mut Terminal,
     effects: &mut TerminalEffects,
 ) {
-    let action = parse_osc_with_permissions(
-        payload,
-        &terminal.protocol.feature_permissions.clipboard,
-        effects.clipboard_requests.len() >= crate::effects::MAX_PERMISSION_REQUESTS,
-    );
+    let action =
+        parse_osc_with_permissions(payload, &terminal.protocol.feature_permissions.clipboard);
     apply_parsed_osc(action, terminator, terminal, effects);
 }
 
 #[cfg(test)]
 fn parse_osc(payload: &[u8]) -> ParsedOscAction<'_> {
-    parse_osc_with_permissions(payload, &config41::ClipboardPermissions::default(), false)
+    parse_osc_with_permissions(payload, &config41::ClipboardPermissions::default())
 }
 
 pub(super) fn osc_number(bytes: &[u8]) -> Option<u16> {
@@ -183,7 +180,6 @@ pub(super) fn osc_number(bytes: &[u8]) -> Option<u16> {
 fn parse_osc_with_permissions<'a>(
     payload: &'a [u8],
     clipboard_permissions: &ClipboardPermissions,
-    queue_full: bool,
 ) -> ParsedOscAction<'a> {
     let (cmd_bytes, rest) = split_osc(payload);
     let Some(cmd) = osc_number(cmd_bytes) else {
@@ -229,7 +225,7 @@ fn parse_osc_with_permissions<'a>(
         OscCommand::FgColor => parse_dynamic_color(rest, DynamicColorTarget::Foreground),
         OscCommand::BgColor => parse_dynamic_color(rest, DynamicColorTarget::Background),
         OscCommand::CursorColor => parse_dynamic_color(rest, DynamicColorTarget::Cursor),
-        OscCommand::Clipboard => clipboard::parse(rest, clipboard_permissions, queue_full)
+        OscCommand::Clipboard => clipboard::parse(rest, clipboard_permissions)
             .map(ParsedOscAction::Clipboard)
             .unwrap_or(ParsedOscAction::Unsupported),
         OscCommand::ResetPalette => color_query::parse_palette_reset(rest)
@@ -342,6 +338,9 @@ fn apply_parsed_osc(
             &permissions.clipboard,
         ),
         ShellIntegration(action) | VscodeShellIntegration(Lifecycle(action)) => {
+            if terminal.on_alt_screen {
+                return;
+            }
             if matches!(action, ShellIntegrationAction::PromptStart) {
                 terminal.activity.clear_transient_programs();
             }
@@ -482,6 +481,30 @@ mod tests {
                 .activity
                 .unwrap();
             assert_eq!((activity.state, activity.progress), expected);
+        }
+    }
+
+    #[test]
+    fn alternate_screen_prompt_start_preserves_primary_program_activity() {
+        for prompt in [b"\x1b]133;A\x07".as_slice(), b"\x1b]633;A\x07"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1b]7501;state=working:id=build:progress=25\x07");
+            let activity = crate::snapshot::snapshot_terminal(&mut term).activity;
+            assert_eq!(
+                activity.as_ref().unwrap().state,
+                crate::ActivityState::Working
+            );
+
+            term.process(b"\x1b[?1049h");
+            term.process(prompt);
+            term.process(b"\x1b[?1049l");
+            assert_eq!(
+                crate::snapshot::snapshot_terminal(&mut term).activity,
+                activity
+            );
+
+            term.process(prompt);
+            assert_eq!(crate::snapshot::snapshot_terminal(&mut term).activity, None);
         }
     }
 

@@ -25,7 +25,6 @@ pub(super) enum ClipboardAction {
 pub(super) fn parse(
     rest: &[u8],
     permissions: &ClipboardPermissions,
-    queue_full: bool,
 ) -> Option<ClipboardAction> {
     let mut fields = rest.splitn(2, |&byte| byte == b';');
     let pc = fields.next()?;
@@ -58,8 +57,8 @@ pub(super) fn parse(
     if permissions.write == PermissionPolicy::Deny {
         return None;
     }
-    if permissions.write == PermissionPolicy::Ask && (queue_full || pd.len() > 1024 * 1024) {
-        debug!("Clipboard write exceeds the approval queue or payload limit");
+    if permissions.write == PermissionPolicy::Ask && pd.len() > 1024 * 1024 {
+        debug!("Clipboard write exceeds the approval payload limit");
         return None;
     }
     let decoded = decode_osc52(pd)?;
@@ -135,25 +134,24 @@ pub(super) fn apply(
 ///
 /// Selectors: `c` and digits `0`..`7` target the clipboard; `p`, `s`, `q`
 /// target the primary selection. An empty selector defaults to the clipboard
-/// (matches how most apps use OSC 52 in practice).
+/// (matches how most apps use OSC 52 in practice). Reads use the first
+/// resolved selection.
 fn resolve_selectors(pc: &[u8]) -> Vec<ClipboardKind> {
-    let mut seen_clipboard = false;
-    let mut seen_primary = false;
+    if pc.is_empty() {
+        return vec![ClipboardKind::Clipboard];
+    }
+    let mut kinds = Vec::new();
     for &b in pc {
-        match b {
-            b'c' | b'0'..=b'7' => seen_clipboard = true,
-            b'p' | b's' | b'q' => seen_primary = true,
-            _ => {}
+        let kind = match b {
+            b'c' | b'0'..=b'7' => ClipboardKind::Clipboard,
+            b'p' | b's' | b'q' => ClipboardKind::Primary,
+            _ => continue,
+        };
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
         }
     }
-    let mut out = Vec::new();
-    if pc.is_empty() || seen_clipboard {
-        out.push(ClipboardKind::Clipboard);
-    }
-    if seen_primary {
-        out.push(ClipboardKind::Primary);
-    }
-    out
+    kinds
 }
 
 /// Base64 decode with whitespace stripping. Some apps fold long payloads
@@ -171,6 +169,43 @@ fn decode_osc52(data: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn osc_52_read_uses_the_first_requested_selection() {
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = Clipboard::in_memory();
+        term.clipboard.set(ClipboardKind::Clipboard, "C");
+        term.clipboard.set(ClipboardKind::Primary, "P");
+        term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Allow;
+
+        term.process(b"\x1b]52;pc;?\x07\x1b]52;cp;?\x07");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b]52;pc;UA==\x1b\\\x1b]52;cp;Qw==\x1b\\"
+        );
+    }
+
+    #[test]
+    fn osc_52_write_approval_overflow_rings_bell_across_batch_boundaries() {
+        let accepted = b"\x1b]52;c;QQ==\x07\x1b]52;c;Qg==\x07\x1b]52;c;Qw==\x07\x1b]52;c;RA==\x07";
+        let overflow = b"\x1b]52;c;RQ==\x07";
+        for split in [false, true] {
+            let mut term = TestTerm::new_80x24();
+            term.protocol.feature_permissions.clipboard.write = PermissionPolicy::Ask;
+            if split {
+                term.process(accepted);
+                assert!(!term.effects.bell);
+                term.process(overflow);
+            } else {
+                term.process(&[accepted.as_slice(), overflow].concat());
+            }
+            assert_eq!(
+                term.effects.clipboard_requests.len(),
+                crate::effects::MAX_PERMISSION_REQUESTS
+            );
+            assert!(term.effects.bell, "split batches: {split}");
+        }
+    }
 
     #[test]
     fn osc_52_requires_a_separator_before_an_empty_payload() {
