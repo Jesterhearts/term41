@@ -382,6 +382,8 @@ impl Terminal {
         self.shell_prompt_trust.executed_prompt == Some((prompt, true))
     }
 
+    /// Check whether the prompt allowed recording and whether any
+    /// shell-reported history text matches the submitted command.
     pub fn shell_prompt_history_matches(
         &self,
         prompt: u64,
@@ -390,7 +392,7 @@ impl Terminal {
         self.shell_prompt_allows_history(prompt)
             && self
                 .shell_prompt_trust
-                .executed_bash_command
+                .accepted_history_text
                 .as_deref()
                 .is_none_or(|accepted| accepted == command)
     }

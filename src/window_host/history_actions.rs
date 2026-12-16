@@ -259,6 +259,22 @@ fn reported_history_refresh_drops_deleted_file_entries() {
     else {
         panic!("expected the shell history reply");
     };
+    let mut disabled = config.clone();
+    disabled.deep_history_integration = false;
+    host.render.input_state.lock().command_editor_config = disabled.clone();
+    assert!(command_editor_history_entries(&mut host, id, &disabled, None).is_empty());
+    host.handle_tab_message(tab, reply);
+    assert!(!host.input.endpoints[&id].shell_history.loading);
+    assert!(host.input.endpoints[&id].shell_history.next_load.is_none());
+    assert!(host.input.endpoints[&id].shell_history.loaded.is_none());
+
+    host.render.input_state.lock().command_editor_config = config.clone();
+    assert!(command_editor_history_entries(&mut host, id, &config, None).is_empty());
+    let AppEvent::Tab(tab, reply @ TabMessage::ShellHistoryLoaded { .. }) =
+        events.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected the shell history reply");
+    };
     host.handle_tab_message(tab, reply);
     let offers = command_editor_history_entries(&mut host, id, &config, None);
     assert_eq!(offers, [HistoryEntry::shell("echo effective")]);

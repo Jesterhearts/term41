@@ -92,7 +92,8 @@ pub(crate) struct ShellPromptTrust {
     pub(crate) authenticated: bool,
     pub(crate) prompt_id: u64,
     pub(crate) executed_prompt: Option<(u64, bool)>,
-    pub(crate) executed_bash_command: Option<String>,
+    /// History text reported by Bash or Zsh for `executed_prompt`.
+    pub(crate) accepted_history_text: Option<String>,
     pub(crate) execution_prompt: Option<(u64, Option<PromptShell>)>,
     fish_execution_allows_history: Option<bool>,
     drawing_hooked_prompt: bool,
@@ -148,7 +149,7 @@ impl ShellPromptTrust {
             token: self.token.take(),
             prompt_id: self.prompt_id,
             executed_prompt: self.executed_prompt,
-            executed_bash_command: self.executed_bash_command.take(),
+            accepted_history_text: self.accepted_history_text.take(),
             ..Self::default()
         };
     }
@@ -289,21 +290,24 @@ impl ShellPromptTrust {
                             );
                             return true;
                         }
-                        self.executed_bash_command = None;
+                        self.accepted_history_text = match shell {
+                            Some(PromptShell::Bash) => history.strip_prefix(b"bash-history="),
+                            Some(PromptShell::Zsh) => history
+                                .strip_prefix(b"zsh-history=")
+                                .filter(|command| !command.is_empty()),
+                            _ => None,
+                        }
+                        .and_then(|command| {
+                            percent_encoding::percent_decode(command)
+                                .decode_utf8()
+                                .ok()
+                                .map(|command| command.into_owned())
+                        });
                         let record_history = match shell {
-                            Some(PromptShell::Fish) => false,
-                            Some(PromptShell::Bash) => {
-                                self.executed_bash_command =
-                                    history.strip_prefix(b"bash-history=").and_then(|command| {
-                                        percent_encoding::percent_decode(command)
-                                            .decode_utf8()
-                                            .ok()
-                                            .map(|command| command.into_owned())
-                                    });
-                                self.executed_bash_command.is_some()
+                            Some(PromptShell::Bash | PromptShell::Zsh) => {
+                                self.accepted_history_text.is_some()
                             }
-                            Some(PromptShell::Zsh) => history == b"zsh-history",
-                            Some(PromptShell::PowerShell) => false,
+                            Some(PromptShell::Fish | PromptShell::PowerShell) => false,
                             None => history.is_empty(),
                         };
                         self.executed_prompt = Some((prompt, history_enabled && record_history));
@@ -325,6 +329,7 @@ impl ShellPromptTrust {
                     if let Some(history_enabled) = self.fish_execution_allows_history
                         && let Some((prompt, Some(PromptShell::Fish))) = self.execution_prompt
                     {
+                        self.accepted_history_text = None;
                         self.executed_prompt =
                             Some((prompt, history_enabled && policy == b"fish-history"));
                     }
@@ -510,11 +515,14 @@ fn zsh_and_powershell_history_do_not_fall_back_to_a_bare_execution_marker() {
     let mut term = crate::test_support::TestTerm::new_80x24();
     term.set_shell_prompt_token(Some("local"));
     for (start, policy, record) in [
-        ("A;term41=local;zsh=1", ";zsh-history", true),
+        ("A;term41=local;zsh=1", ";zsh-history=echo%20seed", true),
         ("A;term41=local;zsh=2", ";zsh-history-filtered", false),
         ("A;term41=local;zsh=3", "", false),
         ("A;term41=local;zsh=4", ";bash-history", false),
         ("A;term41=local;zsh=5", ";zsh-history;extra", false),
+        ("A;term41=local;zsh=6", ";zsh-history", false),
+        ("A;term41=local;zsh=7", ";zsh-history=", false),
+        ("A;term41=local;zsh=8", ";zsh-history=%FF", false),
         (
             "A;term41=local;powershell=1",
             ";powershell-history-unknown",
@@ -533,6 +541,13 @@ fn zsh_and_powershell_history_do_not_fall_back_to_a_bare_execution_marker() {
         term.process(format!("\x1b]133;C;term41=local{policy}\x07\x1b]133;D;0\x07").as_bytes());
         assert_eq!(term.last_executed_shell_prompt(), Some(prompt));
         assert_eq!(term.shell_prompt_allows_history(prompt), record);
+        if start.starts_with("A;term41=local;zsh=") {
+            assert_eq!(
+                term.shell_prompt_history_matches(prompt, "echo seed"),
+                record
+            );
+            assert!(!term.shell_prompt_history_matches(prompt, "!!"));
+        }
     }
 }
 
@@ -541,6 +556,10 @@ fn zsh_and_powershell_history_do_not_fall_back_to_a_bare_execution_marker() {
 fn fish_history_requires_an_authenticated_start_and_completion_for_the_submitted_prompt() {
     let mut term = crate::test_support::TestTerm::new_80x24();
     term.set_shell_prompt_token(Some("local"));
+    term.process(
+        b"\x1b]133;A;term41=local;zsh=1\x07$ \x1b]133;B;term41=local\x07\
+          \x1b]133;C;term41=local;zsh-history=echo%20seed\x07\x1b]133;D;0\x07",
+    );
     let start = "133;C;term41=local;fish-history-pending";
     let allow = "133;D;7;term41=local;fish-history";
     for (index, (report_disabled, execution, completion, allowed)) in [
@@ -619,6 +638,10 @@ fn fish_history_requires_an_authenticated_start_and_completion_for_the_submitted
         term.effects.input_context_changed = false;
         term.process(format!("\x1b]{completion}\x07").as_bytes());
         assert_eq!(term.shell_prompt_allows_history(prompt), allowed);
+        assert_eq!(
+            term.shell_prompt_history_matches(prompt, "echo fish"),
+            allowed
+        );
         assert_eq!(term.shell_prompt_awaiting_execution(), None);
         assert_eq!(term.fish_prompt_awaiting_history(), None);
         if allowed {

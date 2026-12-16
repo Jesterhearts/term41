@@ -19,7 +19,7 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   typeset -g __term41_rprompt_prefix="%{"$'\e]133;R;start\a'"%}"
   typeset -g __term41_rprompt_suffix="%{"$'\e]133;R;end\a'"%}"
 
-  __term41_percent_encode_path() {
+  __term41_percent_encode() {
     emulate -L zsh
     local __term41_input=$1
     local __term41_output=
@@ -32,7 +32,7 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
           __term41_output="${__term41_output}${__term41_char}"
           ;;
         *)
-          __term41_hex=$(printf '%02X' "'$__term41_char")
+          builtin printf -v __term41_hex '%02X' "'$__term41_char"
           __term41_output="${__term41_output}%${__term41_hex}"
           ;;
       esac
@@ -42,12 +42,12 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
 
   __term41_emit_cwd() {
     if [[ -n ${PWD:-} ]]; then
-      printf '\e]7;file://localhost%s\a' "$(__term41_percent_encode_path "$PWD")"
+      printf '\e]7;file://localhost%s\a' "$(__term41_percent_encode "$PWD")"
     fi
     local __term41_physical
     if __term41_physical=$(builtin pwd -P && printf .); then
       __term41_physical=${__term41_physical%$'\n.'}
-      printf '\e]133;P;file://localhost%s\a' "$(__term41_percent_encode_path "$__term41_physical")"
+      printf '\e]133;P;file://localhost%s\a' "$(__term41_percent_encode "$__term41_physical")"
       __term41_emit_history "$__term41_physical"
     fi
   }
@@ -55,6 +55,7 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   __term41_emit_history() {
     local __term41_history=${HISTFILE:-}
     if [[ $__term41_history == /dev/null || $__term41_history -ef /dev/null ]]; then
+      __term41_zsh_history_filtered=1
       printf '\e]133;H;disabled\a'
       return
     fi
@@ -64,18 +65,19 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
         if [[ $__term41_atuin != /* ]]; then
           __term41_atuin="$1/$__term41_atuin"
         fi
-        printf '\e]133;H;atuin;file://localhost%s\a' "$(__term41_percent_encode_path "$__term41_atuin")"
+        printf '\e]133;H;atuin;file://localhost%s\a' "$(__term41_percent_encode "$__term41_atuin")"
         return
       fi
     fi
     if [[ -z $__term41_history || ${SAVEHIST:-0} == 0 ]]; then
+      __term41_zsh_history_filtered=1
       printf '\e]133;H;disabled\a'
       return
     fi
     if [[ $__term41_history != /* ]]; then
       __term41_history="$1/$__term41_history"
     fi
-    printf '\e]133;H;zsh;file://localhost%s\a' "$(__term41_percent_encode_path "$__term41_history")"
+    printf '\e]133;H;zsh;file://localhost%s\a' "$(__term41_percent_encode "$__term41_history")"
   }
 
   __term41_has_history_filter() {
@@ -115,8 +117,8 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
         RPROMPT=${RPROMPT//"$__term41_rprompt_suffix"/}
       fi
     fi
-    __term41_emit_cwd
     __term41_zsh_history_filtered=
+    __term41_emit_cwd
     if __term41_has_history_filter; then
       __term41_zsh_history_filtered=1
     fi
@@ -125,10 +127,15 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   }
 
   __term41_preexec() {
-    if [[ -n $__term41_zsh_history_filtered ]] || __term41_has_history_filter; then
+    local LC_ALL=C
+    # The first preexec argument comes from history, after history expansion
+    # but before alias expansion. Empty means there is no history text.
+    if [[ -z ${1-} || -n $__term41_zsh_history_filtered ]] || __term41_has_history_filter; then
       printf '\e]133;C;term41=;zsh-history-filtered\a'
+    elif (( ${#1} <= 8192 )); then
+      printf '\e]133;C;term41=;zsh-history=%s\a' "$(__term41_percent_encode "$1")"
     else
-      printf '\e]133;C;term41=;zsh-history\a'
+      printf '\e]133;C;term41=;zsh-history-unknown\a'
     fi
     __term41_command_running=1
   }
@@ -339,7 +346,7 @@ exit 0
             }
             assert_eq!(fs::read_to_string(renders).unwrap(), "render\n".repeat(4));
             let (first_prompt, commands) = stdout
-                .split_once(&format!("\x1b]133;C;term41={token};zsh-history\x07"))
+                .split_once(&format!("\x1b]133;C;term41={token};zsh-history="))
                 .unwrap();
             assert!(
                 first_prompt.starts_with("direct-precmd:42\nfirst-precmd:42\nsecond-precmd:42\n")
@@ -406,24 +413,91 @@ exit 0
 
     #[test]
     #[ignore = "requires Zsh on PATH; run the shell integration tests explicitly"]
+    fn hooked_zsh_reports_expanded_history_and_unexpanded_aliases() {
+        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
+        let installed = install_shell_hooks_with_environment(
+            ShellDetection::Supported {
+                shell: Shell::Zsh,
+                path: program,
+            },
+            HookEnvironment::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let home = installed.temp_dir.as_ref().unwrap();
+        let config = home.join("config");
+        fs::create_dir(&config).unwrap();
+        fs::write(
+            config.join(".zshrc"),
+            "HISTFILE=$HOME/history\nHISTSIZE=100\nSAVEHIST=100\nsetopt inc_append_history\nalias \
+             ordinary='echo alias-output'\n",
+        )
+        .unwrap();
+        let input = home.join("commands");
+        fs::write(
+            &input,
+            "echo seed\n!!\nordinary\nprintf '%s' 'line 1\nline 2; %'\nexit 0\n",
+        )
+        .unwrap();
+        let command = installed.command();
+        let output = std::process::Command::new(&command.program)
+            .args(&command.args)
+            .arg("-di")
+            .stdin(fs::File::open(input).unwrap())
+            .current_dir(home)
+            .env("TERM", "dumb")
+            .env("HOME", &config)
+            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+            .envs(command.env.iter().map(|(key, value)| (key, value)))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            fs::read_to_string(config.join("history")).unwrap(),
+            "echo seed\necho seed\nordinary\nprintf '%s' 'line 1\\\nline 2; %'\nexit 0\n",
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let token = installed.prompt_token().unwrap();
+        let prefix = format!("C;term41={token};zsh-history=");
+        let accepted: Vec<_> = osc133_markers(&stdout)
+            .into_iter()
+            .filter_map(|marker| marker.strip_prefix(&prefix))
+            .collect();
+        assert_eq!(
+            accepted,
+            [
+                "echo%20seed",
+                "echo%20seed",
+                "ordinary",
+                "printf%20%27%25s%27%20%27line%201%0Aline%202%3B%20%25%27",
+                "exit%200",
+            ]
+        );
+    }
+
+    #[test]
+    #[ignore = "requires Zsh on PATH; run the shell integration tests explicitly"]
     fn zsh_reports_history_ignore_without_exposing_the_pattern() {
         let script = format!(
             r#"
             unset __TERM41_SHELL_INTEGRATION_INSTALLED HISTORY_IGNORE
+            HISTFILE=$HOME/history
+            SAVEHIST=10
             {ZSH_HOOK}
             __term41_precmd
-            __term41_preexec
+            __term41_preexec 'echo ordinary'
             HISTORY_IGNORE='synthetic-(sample|example)*'
             __term41_precmd
-            __term41_preexec
+            __term41_preexec 'synthetic-command'
             unset HISTORY_IGNORE
-            __term41_preexec
+            __term41_preexec 'synthetic-command'
             __term41_precmd
             HISTORY_IGNORE='synthetic-(sample|example)*'
-            __term41_preexec
+            __term41_preexec 'synthetic-command'
             HISTORY_IGNORE=''
             __term41_precmd
-            __term41_preexec
+            __term41_preexec 'echo ordinary'
+            __term41_preexec "${{(l:8193::x:)HISTORY_IGNORE}}"
             "#
         );
         let output = std::process::Command::new("zsh")
@@ -441,11 +515,12 @@ exit 0
         assert_eq!(
             markers,
             [
-                "C;term41=;zsh-history",
+                "C;term41=;zsh-history=echo%20ordinary",
                 "C;term41=;zsh-history-filtered",
                 "C;term41=;zsh-history-filtered",
                 "C;term41=;zsh-history-filtered",
-                "C;term41=;zsh-history",
+                "C;term41=;zsh-history=echo%20ordinary",
+                "C;term41=;zsh-history-unknown",
             ]
         );
     }
@@ -542,8 +617,10 @@ history_filter() {{
                         markers,
                         [
                             format!("C;term41={token};zsh-history-filtered"),
-                            format!("C;term41={token};zsh-history"),
-                            format!("C;term41={token};zsh-history"),
+                            format!(
+                                "C;term41={token};zsh-history=print%20-r%20--%20ordinary-command"
+                            ),
+                            format!("C;term41={token};zsh-history=exit%200"),
                         ],
                         "{kind}"
                     );
@@ -624,10 +701,15 @@ alias private-alias=' print -r -- expanded-private-alias'
                 .filter(|marker| marker.starts_with("C;"))
                 .collect();
             let filtered = format!("C;term41={token};zsh-history-filtered");
-            let ordinary = format!("C;term41={token};zsh-history");
             assert_eq!(
                 markers,
-                [&filtered, &filtered, &filtered, &ordinary, &ordinary],
+                [
+                    &filtered,
+                    &filtered,
+                    &filtered,
+                    &format!("C;term41={token};zsh-history=true%20ordinary-history"),
+                    &format!("C;term41={token};zsh-history=exit%200"),
+                ],
                 "{option}: {stdout:?}"
             );
         }
@@ -740,7 +822,7 @@ bindkey '^Xr' reset_test_prompt
         assert!(hooked.contains("left%? value> ab"), "{hooked:?}");
         let token = installed.prompt_token().unwrap();
         let b = format!("\x1b]133;B;term41={token}\x07");
-        let c = format!("\x1b]133;C;term41={token};zsh-history\x07");
+        let c = format!("\x1b]133;C;term41={token};zsh-history-filtered\x07");
         assert_eq!(hooked.matches(&c).count(), 4, "{hooked:?}");
         assert!(
             hooked.contains(&format!("{c}\x1b]133;D;1;term41={token}\x07")),

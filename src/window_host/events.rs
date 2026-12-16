@@ -170,6 +170,14 @@ impl WindowHost {
                         }
                         return;
                     }
+                    let config = super::command_editor_config(&self.render);
+                    if !config.deep_history_integration || config.max_history != limit {
+                        endpoint.shell_history.next_load = None;
+                        if !config.deep_history_integration {
+                            endpoint.shell_history.loaded = None;
+                        }
+                        return;
+                    }
                     endpoint.shell_history.next_load = Some((
                         limit,
                         Instant::now()
@@ -179,16 +187,7 @@ impl WindowHost {
                                 std::time::Duration::from_secs(5)
                             },
                     ));
-                    let config = super::command_editor_config(&self.render);
-                    match entries {
-                        Some(entries)
-                            if config.deep_history_integration && config.max_history == limit =>
-                        {
-                            endpoint.shell_history.loaded = Some((limit, entries));
-                        }
-                        None => endpoint.shell_history.loaded = None,
-                        Some(_) => return,
-                    }
+                    endpoint.shell_history.loaded = entries.map(|entries| (limit, entries));
                     if self.input.active_tab == Some(id) {
                         refresh_command_editor_view(self);
                     }

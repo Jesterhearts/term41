@@ -51,6 +51,11 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
         set -q fish_history; and test -z "$fish_history"
     end
 
+    function __term41_has_history_filter
+        # Listing names includes autoloaded functions without sourcing them.
+        builtin functions --names | builtin string match --quiet -- fish_should_add_to_history
+    end
+
     function __term41_emit_history
         if __term41_history_disabled
             printf '\e]133;H;disabled\a'
@@ -127,6 +132,11 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
             set -l __term41_capability (__term41_abbreviation_capability | string collect)
             printf '\e]133;A;fish=%s%s\a' $__term41_prompt_serial "$__term41_capability"
             set -e __term41_new_prompt
+            set -g __term41_history_filtered 0
+            # A history filter can remove itself before fish_preexec runs.
+            if __term41_has_history_filter
+                set -g __term41_history_filtered 1
+            end
         end
         __term41_emit_history
         printf '%s\e]133;B\a' "$__term41_prompt"
@@ -154,6 +164,11 @@ if not set -q __TERM41_SHELL_INTEGRATION_INSTALLED
     function __term41_preexec --on-event fish_preexec
         set -g __term41_history_policy fish-history
         set -g __term41_command_running 1
+        # Fish does not tell event handlers whether it accepted the command.
+        # Do not rerun a user filter or infer acceptance from old history.
+        if test "$__term41_history_filtered" = 1; or __term41_has_history_filter
+            set -g __term41_history_policy fish-history-disabled
+        end
         __term41_latch_history_policy
         printf '\e]133;C;term41=;fish-history-pending\a'
     end
@@ -306,6 +321,12 @@ mod tests {
         fs::set_permissions(&atuin, fs::Permissions::from_mode(0o700)).unwrap();
         let mut path = vec![root.clone()];
         path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        fs::write(
+            root.join("fish_should_add_to_history.fish"),
+            "echo filter-must-not-run-from-hooks\nfunction fish_should_add_to_history; return 1; \
+             end\n",
+        )
+        .unwrap();
         let hook = write_hook(&root, "term41.fish", FISH_HOOK, "test-token").unwrap();
         let script = format!(
             r#"
@@ -340,8 +361,24 @@ mod tests {
             set -g fish_history ''
             set -g fish_history custom
             emit fish_postexec 'synthetic test command'
+            function fish_should_add_to_history
+                echo filter-must-not-run-from-hooks
+                return 1
+            end
+            fish_prompt
+            functions --erase fish_should_add_to_history
+            emit fish_preexec 'synthetic test command'
+            emit fish_postexec 'synthetic test command'
+            fish_prompt
+            emit fish_preexec 'synthetic test command'
+            emit fish_postexec 'synthetic test command'
+            set -p fish_function_path {}
+            fish_prompt
+            emit fish_preexec 'synthetic test command'
+            emit fish_postexec 'synthetic test command'
             "#,
             fish_quote(&hook),
+            fish_quote(&root),
         );
         let output = std::process::Command::new("fish")
             .args(["--no-config", "--private", "-c", &script])
@@ -356,12 +393,13 @@ mod tests {
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert!(!stdout.contains("synthetic test command"));
         assert!(!stdout.contains("fake-session"));
+        assert!(!stdout.contains("filter-must-not-run-from-hooks"));
         let reports: Vec<_> = stdout
             .split('\x1b')
             .filter_map(|part| part.strip_prefix("]133;H;term41=test-token;"))
             .filter_map(|part| part.split_once('\x07').map(|(report, _)| report))
             .collect();
-        assert_eq!(reports.len(), 5);
+        assert_eq!(reports.len(), 8);
         assert_eq!(reports[0], "disabled");
         assert!(reports[1].starts_with("atuin;file://localhost/"));
         assert!(reports[1].ends_with("/atuin"));
@@ -381,6 +419,9 @@ mod tests {
                 "fish-history-disabled",
                 "fish-history",
                 "fish-history-disabled",
+                "fish-history-disabled",
+                "fish-history-disabled",
+                "fish-history",
                 "fish-history-disabled",
             ]
         );
