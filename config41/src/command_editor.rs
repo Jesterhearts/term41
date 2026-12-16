@@ -8,6 +8,8 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use serde::Deserializer;
+use serde::de::MapAccess;
+use serde::de::Visitor;
 
 use crate::dedupe_paths;
 use crate::deserialize::HistoryLimit;
@@ -293,10 +295,7 @@ where
             .into_iter()
             .map(JsonSubcommandListEntry::into_subcommand)
             .collect(),
-        JsonSubcommands::Map(items) => items
-            .into_iter()
-            .map(|(name, value)| value.into_subcommand(name))
-            .collect(),
+        JsonSubcommands::Map(items) => items,
     })
 }
 
@@ -304,7 +303,51 @@ where
 #[serde(untagged)]
 enum JsonSubcommands {
     List(Vec<JsonSubcommandListEntry>),
-    Map(BTreeMap<String, JsonSubcommandValue>),
+    Map(
+        #[serde(deserialize_with = "deserialize_json_subcommand_map")]
+        Vec<JsonSubcommandCompletion>,
+    ),
+}
+
+fn deserialize_json_subcommand_map<'de, D>(
+    deserializer: D
+) -> Result<Vec<JsonSubcommandCompletion>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct SubcommandMapVisitor;
+
+    impl<'de> Visitor<'de> for SubcommandMapVisitor {
+        type Value = Vec<JsonSubcommandCompletion>;
+
+        fn expecting(
+            &self,
+            formatter: &mut std::fmt::Formatter<'_>,
+        ) -> std::fmt::Result {
+            formatter.write_str("a map of subcommands")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            let mut positions = HashMap::new();
+            let mut subcommands = Vec::new();
+            while let Some((name, value)) = map.next_entry::<String, JsonSubcommandValue>()? {
+                // A repeated JSON key replaces its value without moving its
+                // first position.
+                if let Some(&index) = positions.get(&name) {
+                    subcommands[index] = value.into_subcommand(name);
+                } else {
+                    positions.insert(name.clone(), subcommands.len());
+                    subcommands.push(value.into_subcommand(name));
+                }
+            }
+            Ok(subcommands)
+        }
+    }
+
+    deserializer.deserialize_map(SubcommandMapVisitor)
 }
 
 #[derive(Deserialize)]
@@ -660,7 +703,7 @@ mod tests {
         fs::write(
             &first,
             r#"[
-                {"command":"z","subcommands":[{"name":"y","arguments":["second","first"]},"x"]},
+                {"command":"z","subcommands":{"y":["overwritten"],"x":[],"y":["second","first"]}},
                 {"command":"a"}
             ]"#,
         )
