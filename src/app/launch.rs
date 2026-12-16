@@ -221,7 +221,7 @@ impl PendingSurface {
         };
         // With both startup buffers submitted, the first content frame
         // would block until Wayland releases the original buffer.
-        if uses_whole_logical_pixels(&self.window)
+        if WindowHost::uses_whole_logical_pixels(&self.window)
             && let Err(error) = presenter.recreate_surface(self.window.clone())
         {
             tracing::warn!("Could not replace the startup buffers: {error}");
@@ -309,7 +309,7 @@ impl WindowConfiguration {
         now: Instant,
     ) {
         let current = surface.size.current;
-        let scaled = if uses_whole_logical_pixels(&surface.window) {
+        let scaled = if WindowHost::uses_whole_logical_pixels(&surface.window) {
             current
                 .to_logical::<u32>(self.scale_factor)
                 .to_physical::<u32>(scale_factor)
@@ -380,12 +380,7 @@ impl WindowConfiguration {
         surface: &PendingSurface,
     ) -> (PreparedWindow, (u32, u32)) {
         let prepared = &mut self.prepared;
-        prepared.reconcile_config(config41::config());
-        let scale = prepared
-            .config
-            .dpi_scale
-            .unwrap_or(self.scale_factor as f32);
-        prepared.font_system.set_scale_factor(scale);
+        prepared.reconcile_window_config(config41::config(), self.scale_factor);
         prepared.font_system.sync_loaded_fonts();
         let grid = renderer_sw41::startup_grid_dimensions(
             &prepared.font_system,
@@ -555,6 +550,16 @@ impl PreparedWindow {
         }
         self.config = current;
     }
+
+    fn reconcile_window_config(
+        &mut self,
+        current: config41::Config,
+        native_scale: f64,
+    ) {
+        self.reconcile_config(current);
+        let scale = self.config.dpi_scale.unwrap_or(native_scale as f32);
+        self.font_system.set_scale_factor(scale);
+    }
 }
 
 fn prepare_window(
@@ -672,52 +677,13 @@ fn requested_window_size(
     )
 }
 
-fn uses_whole_logical_pixels(window: &Window) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        use winit::raw_window_handle::HasWindowHandle;
-        use winit::raw_window_handle::RawWindowHandle;
-
-        window
-            .window_handle()
-            .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = window;
-        false
-    }
-}
-
-fn whole_logical_extent(
-    pixels: u32,
-    scale: f64,
-) -> u32 {
-    // Wayland uses integer logical dimensions. Round up if the nearest
-    // representable extent would lose a row or column.
-    let logical = (f64::from(pixels) / scale).round();
-    let to_pixels = |logical: f64| (logical * scale).round() as u32;
-    if to_pixels(logical) < pixels {
-        to_pixels(logical + 1.0)
-    } else {
-        to_pixels(logical)
-    }
-}
-
 fn fitted_window_size(
     prepared: &PreparedWindow,
     window: &Window,
     scale: f64,
 ) -> PhysicalSize<u32> {
     let target = requested_window_size(prepared, Some(scale)).to_physical(scale);
-    if uses_whole_logical_pixels(window) {
-        PhysicalSize::new(
-            whole_logical_extent(target.width, scale),
-            whole_logical_extent(target.height, scale),
-        )
-    } else {
-        target
-    }
+    WindowHost::fit_initial_window_size(window, target, scale)
 }
 
 fn create_pending_surface(
@@ -756,7 +722,7 @@ fn create_pending_surface(
     }
     let native_scale = window.scale_factor();
     let mut initial_pixels = requested.to_physical(native_scale);
-    if matches!(requested, Size::Physical(_)) && uses_whole_logical_pixels(&window) {
+    if matches!(requested, Size::Physical(_)) && WindowHost::uses_whole_logical_pixels(&window) {
         initial_pixels = initial_pixels
             .to_logical::<u32>(native_scale)
             .to_physical(native_scale);
@@ -1366,7 +1332,7 @@ impl AppHost {
         } = spawned;
         // Configuration can change while the worker is opening the PTY.
         // Apply it before the terminal starts interpreting child output.
-        prepared.reconcile_config(config41::config());
+        prepared.reconcile_window_config(config41::config(), window.scale_factor());
         prepared.install_ready_background(presenter.as_mut());
         if let Some(session) = &session {
             crate::renderer::grid::apply_tab_settings(&session.tab, &prepared.config);
@@ -2526,14 +2492,6 @@ mod tests {
 
         assert_ne!(grid(logical), expected);
         assert_eq!(grid(fitted), expected);
-        assert_eq!(
-            grid(PhysicalSize::new(
-                whole_logical_extent(fitted.width, scale),
-                whole_logical_extent(fitted.height, scale),
-            )),
-            expected
-        );
-
         prepared.config.dpi_scale = Some(1.25);
         assert_eq!(
             requested_window_size(&prepared, Some(2.0)).to_physical::<u32>(2.0),
@@ -2542,10 +2500,35 @@ mod tests {
     }
 
     #[test]
-    fn wayland_rounding_does_not_shrink_the_requested_grid_extent() {
-        assert_eq!(whole_logical_extent(1040, 1.25), 1040);
-        assert_eq!(whole_logical_extent(1042, 1.25), 1043);
-        assert_eq!(whole_logical_extent(1045, 2.25), 1046);
+    fn reconciling_session_config_resets_the_previous_fixed_dpi() {
+        let mut prepared = test_configuration(Instant::now()).prepared;
+        let mut config = prepared.config.clone();
+        config.dpi_scale = Some(1.0);
+        prepared.reconcile_window_config(config.clone(), 1.25);
+        let base_pitch = (
+            prepared.font_system.cell_width,
+            prepared.font_system.cell_height,
+        );
+
+        config.dpi_scale = Some(2.0);
+        prepared.reconcile_window_config(config.clone(), 1.25);
+        assert_ne!(
+            (
+                prepared.font_system.cell_width,
+                prepared.font_system.cell_height
+            ),
+            base_pitch,
+        );
+
+        config.dpi_scale = Some(1.0);
+        prepared.reconcile_window_config(config, 1.25);
+        assert_eq!(
+            (
+                prepared.font_system.cell_width,
+                prepared.font_system.cell_height
+            ),
+            base_pitch,
+        );
     }
 
     #[test]

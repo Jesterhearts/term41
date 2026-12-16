@@ -724,18 +724,15 @@ impl RenderHost {
         background: Option<startup_background::StartupBackground>,
     ) -> Result<(), &'static str> {
         self.window = Some(window.clone());
-        self.sync_input_state();
 
         // Apply DPI scale factor: honour the config override if set,
         // otherwise use the monitor's native scale.
         let scale = self
             .config
             .dpi_scale
-            .map(|s| s as f64)
-            .unwrap_or_else(|| window.scale_factor());
-        if scale != 1.0 {
-            self.font_system.set_scale_factor(scale as f32);
-        }
+            .unwrap_or_else(|| window.scale_factor() as f32);
+        self.font_system.set_scale_factor(scale);
+        self.sync_input_state();
 
         let initial_size = window.inner_size();
         self.window_size = (initial_size.width, initial_size.height);

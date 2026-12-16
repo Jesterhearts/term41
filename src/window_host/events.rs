@@ -93,6 +93,75 @@ pub(crate) fn initial_window_size(
     }
 }
 
+fn whole_logical_extent(
+    pixels: u32,
+    scale: f64,
+) -> u32 {
+    // Wayland uses integer logical dimensions. Round up if the nearest
+    // representable extent would lose a row or column.
+    let logical = (f64::from(pixels) / scale).round();
+    let to_pixels = |logical: f64| (logical * scale).round() as u32;
+    if to_pixels(logical) < pixels {
+        to_pixels(logical + 1.0)
+    } else {
+        to_pixels(logical)
+    }
+}
+
+impl WindowHost {
+    pub(crate) fn uses_whole_logical_pixels(window: &Window) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            use winit::raw_window_handle::HasWindowHandle;
+            use winit::raw_window_handle::RawWindowHandle;
+
+            window
+                .window_handle()
+                .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = window;
+            false
+        }
+    }
+
+    pub(crate) fn fit_initial_window_size(
+        window: &Window,
+        size: PhysicalSize<u32>,
+        scale: f64,
+    ) -> PhysicalSize<u32> {
+        if Self::uses_whole_logical_pixels(window) {
+            PhysicalSize::new(
+                whole_logical_extent(size.width, scale),
+                whole_logical_extent(size.height, scale),
+            )
+        } else {
+            size
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wayland_rounding_does_not_shrink_the_requested_grid_extent() {
+    assert_eq!(whole_logical_extent(1040, 1.25), 1040);
+    assert_eq!(whole_logical_extent(1042, 1.25), 1043);
+    assert_eq!(whole_logical_extent(1045, 2.25), 1046);
+
+    let cell_width = 11;
+    let (width, height) = initial_window_dimensions(cell_width, 18, true);
+    let scale = 2.25;
+    assert_eq!(width, 892);
+    let nearest = PhysicalSize::new(width, height)
+        .to_logical::<u32>(scale)
+        .to_physical::<u32>(scale);
+    assert_eq!(nearest.width, 891);
+    let columns = |width| (width - compute_gutter_width(cell_width)) / cell_width;
+    assert_eq!(columns(nearest.width), INITIAL_COLS - 1);
+    assert_eq!(columns(whole_logical_extent(width, scale)), INITIAL_COLS);
+}
+
 pub(crate) fn create_window(
     event_loop: &ActiveEventLoop,
     size: winit::dpi::Size,
@@ -390,7 +459,12 @@ impl WindowHost {
                 {
                     let (width, height) =
                         initial_window_dimensions(cell_width, cell_height, gutter);
-                    self.request_inner_size(PhysicalSize::new(width, height));
+                    let size = Self::fit_initial_window_size(
+                        window,
+                        PhysicalSize::new(width, height),
+                        window.scale_factor(),
+                    );
+                    self.request_inner_size(size);
                 }
             }
             WindowMessage::OpenInputTab {
