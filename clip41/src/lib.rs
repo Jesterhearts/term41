@@ -259,8 +259,8 @@ impl Clipboard {
     /// Request text without waiting for the platform. The callback runs once
     /// with the result, on the worker thread or inline for the in-memory
     /// backend. Blocking calls to the shared clipboard worker fail immediately
-    /// from its callbacks. A busy or closed worker returns `false` without
-    /// calling the callback.
+    /// from its callbacks. The worker continues if a callback panics on it.
+    /// A busy or closed worker returns `false` without calling the callback.
     pub fn read_text_async(
         &mut self,
         kind: ClipboardKind,
@@ -310,7 +310,8 @@ impl Clipboard {
 
     /// Run the callback when the accepted write completes, on the worker
     /// thread or inline for the in-memory backend. Blocking calls to the
-    /// shared clipboard worker fail immediately from its callbacks.
+    /// shared clipboard worker fail immediately from its callbacks. The
+    /// worker continues if a callback panics on it.
     /// An empty selection list is a successful no-op: it returns `true` and
     /// calls the callback inline with [`WriteOutcome::System`]. Rejected
     /// requests do not call the callback.

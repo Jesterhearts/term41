@@ -2,6 +2,8 @@
 //! forever.
 
 use std::cell::Cell;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc;
@@ -368,7 +370,7 @@ fn run(
             Request::ReadText(kind, callback, deadline) => {
                 let text = backend.get_before(kind, ordered_after_copy, deadline).ok();
                 next = finish_request(&idle, after_write);
-                callback(text);
+                complete_callback(callback, text);
             }
             Request::SetText(kind, text, reply, deadline) => {
                 let result = backend.set(kind, &text, deadline).map(|_| ());
@@ -387,7 +389,7 @@ fn run(
                     .reduce(WriteOutcome::combine)
                     .unwrap_or(WriteOutcome::System);
                 next = finish_request(&idle, after_write);
-                callback(outcome);
+                complete_callback(callback, outcome);
             }
             Request::SetPrimarySelection(text, deadline) => {
                 backend.set_primary_before(&text, deadline);
@@ -398,6 +400,19 @@ fn run(
                 next = finish_request(&idle, after_write);
                 let _ = reply.send(result);
             }
+        }
+    }
+}
+
+fn complete_callback<T>(
+    callback: impl FnOnce(T),
+    result: T,
+) {
+    if let Err(payload) = catch_unwind(AssertUnwindSafe(|| callback(result))) {
+        log::warn!("clipboard completion callback panicked");
+        // A custom panic payload may itself panic when dropped.
+        if let Err(drop_panic) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+            std::mem::forget(drop_panic);
         }
     }
 }
@@ -445,7 +460,7 @@ fn finish_request(
     };
     drop(state);
     match expired.map(|read| read.request) {
-        Some(Request::ReadText(_, callback, _)) => callback(None),
+        Some(Request::ReadText(_, callback, _)) => complete_callback(callback, None),
         Some(Request::GetText(_, reply, wake, _)) => {
             let _ = reply.send(Err(read_timeout()));
             if let Some(thread) = wake {
@@ -744,6 +759,111 @@ mod tests {
 
         drop(worker);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn a_panicking_read_callback_leaves_the_worker_available() {
+        struct PanicsOnDrop;
+
+        impl Drop for PanicsOnDrop {
+            fn drop(&mut self) {
+                panic!("panic payload failed to drop");
+            }
+        }
+
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let kind = ClipboardKind::Clipboard;
+        let (completed, result) = mpsc::channel();
+        let server = run_local_worker(&worker, requests, idle);
+        set_text(&worker, kind, "copied").unwrap();
+        assert!(read_text_async(
+            &worker,
+            kind,
+            Box::new(move |text| {
+                completed.send(text).unwrap();
+                std::panic::panic_any(PanicsOnDrop);
+            }),
+        ));
+
+        assert_eq!(
+            result.recv_timeout(REQUEST_TIMEOUT).unwrap().as_deref(),
+            Some("copied")
+        );
+        assert_eq!(get_text(&worker, kind).unwrap(), "copied");
+        drop(worker);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_panicking_write_callback_preserves_the_ordered_read() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let kind = ClipboardKind::Clipboard;
+        let (completed, result) = mpsc::channel();
+        begin_set_selections(
+            &worker,
+            vec![kind],
+            "copied".into(),
+            Box::new(move |outcome| {
+                completed.send(outcome).unwrap();
+                panic!("write callback failed");
+            }),
+        )
+        .unwrap();
+        let read = begin_get_text(&worker, kind, None, true).unwrap();
+
+        let server = run_local_worker(&worker, requests, idle);
+        assert_eq!(
+            result.recv_timeout(REQUEST_TIMEOUT).unwrap(),
+            WriteOutcome::LocalOnly
+        );
+        assert_eq!(receive(read, REQUEST_TIMEOUT).unwrap(), "copied");
+        drop(worker);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_panicking_expired_read_callback_preserves_the_next_write() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let (completed, result) = mpsc::channel();
+        let kind = ClipboardKind::Primary;
+        set_primary_selection(&worker, "first".into()).unwrap();
+        admit(
+            &worker,
+            Request::ReadText(
+                kind,
+                Box::new(move |text| {
+                    completed.send(text).unwrap();
+                    panic!("expired read callback failed");
+                }),
+                Instant::now(),
+            ),
+            true,
+        )
+        .unwrap();
+        set_primary_selection(&worker, "later".into()).unwrap();
+
+        let server = run_local_worker(&worker, requests, idle);
+        assert_eq!(result.recv_timeout(REQUEST_TIMEOUT).unwrap(), None);
+        let read = begin_get_text(&worker, kind, None, true).unwrap();
+        assert_eq!(receive(read, REQUEST_TIMEOUT).unwrap(), "later");
+        drop(worker);
+        server.join().unwrap();
+    }
+
+    fn run_local_worker(
+        worker: &ClipboardWorker,
+        requests: Receiver<Request>,
+        idle: SyncSender<()>,
+    ) -> thread::JoinHandle<()> {
+        let after_write = worker.after_write.clone();
+        let backend = WorkerBackend {
+            retry_at: Some(Instant::now() + RECONNECT_INTERVAL),
+            ..Default::default()
+        };
+        thread::spawn(move || run(requests, idle, &after_write, backend))
     }
 
     #[test]
