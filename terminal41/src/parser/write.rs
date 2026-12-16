@@ -470,7 +470,7 @@ fn grapheme_width(
 enum GraphemeExtension<'a> {
     Unicode(Option<&'a mut font41::GraphemeWidths>),
     Flag,
-    VariationSelector16,
+    EmojiPresentation,
     EmojiModifier,
 }
 
@@ -532,7 +532,7 @@ fn extend_grapheme(
                 grapheme_width(&combined, row.attrs[col], widths).max(old_width)
             }
             GraphemeExtension::Flag => 2,
-            GraphemeExtension::VariationSelector16 | GraphemeExtension::EmojiModifier => {
+            GraphemeExtension::EmojiPresentation | GraphemeExtension::EmojiModifier => {
                 let width = combined.width().min(2);
                 if width <= old_width || width <= row.cells[col].width() {
                     return false;
@@ -693,7 +693,7 @@ fn put_char_impl(
 
     if !legacy_emoji_compatibility {
         let extension = if s == "\u{FE0F}" {
-            Some(GraphemeExtension::VariationSelector16)
+            Some(GraphemeExtension::EmojiPresentation)
         } else if is_single_regional_indicator(&s) {
             Some(GraphemeExtension::Flag)
         } else if is_single_emoji_modifier(&s) {

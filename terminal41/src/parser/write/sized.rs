@@ -122,14 +122,14 @@ pub(crate) fn put_sized_text(
                 {
                     set_target_last_char(screen, target, text, width);
                     screen.grapheme_continuation = true;
-                } else if cluster == "\u{fe0f}"
+                } else if cluster.starts_with('\u{fe0f}')
                     && extend_grapheme(
                         screen,
                         viewport,
                         target,
                         cluster,
                         insert_mode,
-                        GraphemeExtension::VariationSelector16,
+                        GraphemeExtension::EmojiPresentation,
                     )
                 {
                     screen.grapheme_continuation = true;
@@ -886,6 +886,42 @@ mod tests {
                 &["\u{2764}\u{fe0f}", "", "X"]
             );
             assert_eq!(term.cursor(), (0, 3));
+        }
+    }
+
+    #[test]
+    fn a_sized_keycap_suffix_grows_an_ordinary_digit() {
+        for mode in ["", "\x1b[?2027h"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(format!("{mode}1\x1b]66;;\u{fe0f}\u{20e3}\x07X").as_bytes());
+
+            let row = term.visible_row(0);
+            assert_eq!(&row.cells()[..3], &["1\u{fe0f}\u{20e3}", "", "X"]);
+            assert!(row.sized_text().is_empty());
+            assert_eq!(term.cursor(), (0, 3));
+        }
+    }
+
+    #[test]
+    fn a_sized_wide_combining_mark_uses_the_bases_columns() {
+        for mode in ["", "\x1b[?2027h"] {
+            for (base, sized) in [("\u{304b}", false), ("\x1b]66;;\u{304b}\x07", true)] {
+                let mut term = TestTerm::new_80x24();
+                term.process(format!("{mode}{base}\x1b]66;;\u{3099}\x07X").as_bytes());
+
+                let row = term.visible_row(0);
+                assert_eq!(&row.cells()[..3], &["\u{304b}\u{3099}", "", "X"]);
+                assert_eq!(term.cursor(), (0, 3));
+                if sized {
+                    let [slice] = row.sized_text() else {
+                        panic!("expected one sized slice");
+                    };
+                    assert_eq!(slice.text, "\u{304b}\u{3099}");
+                    assert_eq!(slice.columns(), 0..2);
+                } else {
+                    assert!(row.sized_text().is_empty());
+                }
+            }
         }
     }
 
