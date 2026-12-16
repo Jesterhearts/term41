@@ -1,6 +1,7 @@
 //! Keep platform clipboard calls from blocking terminal and window threads
 //! forever.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::mpsc;
@@ -21,6 +22,10 @@ use super::worker_process::ProcessClipboard;
 
 pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
+
+thread_local! {
+    static ON_CLIPBOARD_WORKER: Cell<bool> = const { Cell::new(false) };
+}
 
 type Reply<T> = SyncSender<Result<T, arboard::Error>>;
 type TextCallback = Box<dyn FnOnce(Option<String>) + Send>;
@@ -338,6 +343,7 @@ fn run(
     after_write: &Mutex<AfterWrite>,
     mut backend: WorkerBackend,
 ) {
+    ON_CLIPBOARD_WORKER.set(true);
     let mut next = None;
     loop {
         let (request, ordered_after_copy) = match next.take() {
@@ -562,10 +568,21 @@ fn receive<T>(
         .map_err(|error| error.to_string())
 }
 
+fn check_blocking_request() -> Result<(), String> {
+    // Completion callbacks run on the same thread that processes requests.
+    // Reject before admission so the callback cannot queue work it would wait
+    // for.
+    if ON_CLIPBOARD_WORKER.get() {
+        return Err("cannot wait for a clipboard request on the clipboard worker".to_owned());
+    }
+    Ok(())
+}
+
 pub(super) fn get_text(
     worker: &ClipboardWorker,
     kind: ClipboardKind,
 ) -> Result<String, String> {
+    check_blocking_request()?;
     let reply_rx = begin_get_text(worker, kind, None, false)?;
     receive(reply_rx, REQUEST_TIMEOUT)
 }
@@ -616,6 +633,7 @@ pub(super) fn set_text(
     kind: ClipboardKind,
     text: &str,
 ) -> Result<(), String> {
+    check_blocking_request()?;
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     send(
@@ -648,6 +666,7 @@ pub(super) fn set_primary_selection(
 }
 
 pub(super) fn get_image(worker: &ClipboardWorker) -> Result<ClipboardImage, String> {
+    check_blocking_request()?;
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     send(worker, Request::GetImage(reply_tx, deadline))?;
@@ -674,6 +693,96 @@ mod tests {
             WriteOutcome::System.combine(WriteOutcome::Failed),
             WriteOutcome::Failed
         );
+    }
+
+    #[test]
+    fn completion_callbacks_cannot_queue_blocking_requests_on_their_worker() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let worker = Arc::new(worker);
+        let after_write = worker.after_write.clone();
+        let backend = WorkerBackend {
+            retry_at: Some(Instant::now() + RECONNECT_INTERVAL),
+            ..Default::default()
+        };
+        let server = thread::spawn(move || run(requests, idle, &after_write, backend));
+
+        let kind = ClipboardKind::Clipboard;
+        let (completed, result) = mpsc::channel();
+        let other_handle = worker.clone();
+        begin_set_selections(
+            &worker,
+            vec![kind],
+            "copied".into(),
+            Box::new(move |outcome| {
+                let read = get_text(&other_handle, kind);
+                let write = set_text(&other_handle, kind, "unexpected copy");
+                completed.send((outcome, read, write)).unwrap();
+            }),
+        )
+        .unwrap();
+        let (outcome, read, write) = result.recv_timeout(RECONNECT_INTERVAL).unwrap();
+        let expected = "cannot wait for a clipboard request on the clipboard worker";
+        assert_eq!(outcome, WriteOutcome::LocalOnly);
+        assert_eq!(read.unwrap_err(), expected);
+        assert_eq!(write.unwrap_err(), expected);
+
+        let (completed, result) = mpsc::channel();
+        let other_handle = worker.clone();
+        assert!(read_text_async(
+            &worker,
+            kind,
+            Box::new(move |text| {
+                let image_error = get_image(&other_handle).err();
+                completed.send((text, image_error)).unwrap();
+            }),
+        ));
+        let (text, image_error) = result.recv_timeout(RECONNECT_INTERVAL).unwrap();
+        assert_eq!(text.as_deref(), Some("copied"));
+        assert_eq!(image_error.as_deref(), Some(expected));
+        assert_eq!(get_text(&worker, kind).unwrap(), "copied");
+
+        drop(worker);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn empty_selection_writes_complete_inline_even_if_the_worker_is_busy() {
+        use super::super::Backend;
+        use super::super::Clipboard;
+
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let kind = ClipboardKind::Clipboard;
+        begin_set_selections(&worker, vec![kind], "pending".into(), Box::new(|_| {})).unwrap();
+        let deadline = worker.pending_write_deadline();
+        assert!(deadline.is_some());
+        let mut real = Clipboard {
+            backend: Arc::new(Backend::Real(worker)),
+        };
+        let mut local = Clipboard::in_memory();
+        local.set(kind, "previous");
+
+        for clipboard in [&mut real, &mut local] {
+            let (completed, result) = mpsc::channel();
+            assert!(
+                clipboard.write_text_async(vec![], "unused".into(), move |outcome| {
+                    completed.send(outcome).unwrap();
+                })
+            );
+            assert_eq!(result.try_recv(), Ok(WriteOutcome::System));
+        }
+
+        assert_eq!(local.get(kind).as_deref(), Some("previous"));
+        let Backend::Real(worker) = real.backend.as_ref() else {
+            unreachable!();
+        };
+        assert_eq!(worker.pending_write_deadline(), deadline);
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(Request::SetSelections(..))
+        ));
+        assert!(finish_request(&idle, &worker.after_write).is_none());
     }
 
     #[cfg(target_os = "linux")]

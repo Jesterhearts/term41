@@ -257,8 +257,10 @@ impl Clipboard {
     }
 
     /// Request text without waiting for the platform. The callback runs once
-    /// with the result, possibly inline for the in-memory backend. A busy or
-    /// closed worker returns `false` without calling it.
+    /// with the result, on the worker thread or inline for the in-memory
+    /// backend. Blocking calls to the shared clipboard worker fail immediately
+    /// from its callbacks. A busy or closed worker returns `false` without
+    /// calling the callback.
     pub fn read_text_async(
         &mut self,
         kind: ClipboardKind,
@@ -275,7 +277,8 @@ impl Clipboard {
     }
 
     /// Start an ordered write without waiting. Returns whether the worker
-    /// accepted the request, or the in-memory selections were updated.
+    /// accepted the request, the in-memory selections were updated, or no
+    /// selections were requested.
     pub fn begin_write(
         &mut self,
         kinds: Vec<ClipboardKind>,
@@ -305,14 +308,22 @@ impl Clipboard {
         }
     }
 
-    /// Run the callback when the accepted write completes. An in-memory
-    /// write can complete inline. Rejected requests do not call the callback.
+    /// Run the callback when the accepted write completes, on the worker
+    /// thread or inline for the in-memory backend. Blocking calls to the
+    /// shared clipboard worker fail immediately from its callbacks.
+    /// An empty selection list is a successful no-op: it returns `true` and
+    /// calls the callback inline with [`WriteOutcome::System`]. Rejected
+    /// requests do not call the callback.
     pub fn write_text_async(
         &mut self,
         kinds: Vec<ClipboardKind>,
         text: String,
         callback: impl FnOnce(WriteOutcome) + Send + 'static,
     ) -> bool {
+        if kinds.is_empty() {
+            callback(WriteOutcome::System);
+            return true;
+        }
         match self.backend.as_ref() {
             Backend::Real(worker) => {
                 if let Err(error) =
