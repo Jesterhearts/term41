@@ -212,6 +212,7 @@ pub(super) fn render_terminal_rows(
         );
         let mut row_geometry = RowGeometry::default();
         let misses = font_system.fallback_misses();
+        let was_incomplete = cached.is_some_and(|row| row.retry_glyphs);
         let cell_background_rect = append_row_geometry(
             renderer,
             font_system,
@@ -225,6 +226,11 @@ pub(super) fn render_terminal_rows(
             coverage,
             &mut row_geometry,
         );
+        if was_incomplete && !row_geometry.retry_glyphs {
+            // This row can now keep its baked pixels and leave slots for other
+            // rows on the next frame.
+            renderer.glyph_retries = 0;
+        }
         renderer.terminal_layer.cell_background_rects[row as usize] = cell_background_rect;
         append_cached_row_geometry(geometry, &row_geometry);
         if row as usize >= renderer.row_geometry_cache.len() {

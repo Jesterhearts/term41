@@ -160,6 +160,7 @@ pub struct Renderer {
     bell_started: Option<Instant>,
     frame_retry_at: Option<Instant>,
     glyph_retries: u8,
+    glyph_retry_snapshot: Option<(TabId, u64)>,
     surface_occluded: bool,
 
     /// Show the OSC 133 shell-integration gutter on the left edge. When
@@ -673,6 +674,7 @@ impl Renderer {
             bell_started: None,
             frame_retry_at: None,
             glyph_retries: 0,
+            glyph_retry_snapshot: None,
             surface_occluded: false,
             gutter_enabled,
             terminal_rows: SnapshotRows::default(),
@@ -1092,6 +1094,10 @@ impl Renderer {
             row_cache::apply_terminal_snapshot_rows(self, tab_id, snap, block_y_offset_rows);
         }
         let terminal_rows = std::mem::take(&mut self.terminal_rows);
+        let snapshot = (tab_id, snap.generation);
+        if self.glyph_retry_snapshot.replace(snapshot) != Some(snapshot) {
+            self.glyph_retries = 0;
+        }
         self.glyph_atlas.begin_frame(snap.drcs_generation);
         if self.glyph_retries >= MAX_GLYPH_RETRIES {
             self.glyph_atlas.watch_capacity();
@@ -1231,7 +1237,8 @@ fn glyph_retry_deadline(
     now: Instant,
 ) -> Option<Instant> {
     // Releasing this frame's pins can give the next frame a better allocation
-    // order. Once that stops helping, let other frames wake us on release.
+    // order. A new snapshot or a completed row restarts the budget. Without
+    // progress, let other windows wake us when they release their pins.
     if !capacity_missed {
         *retries = 0;
         return None;

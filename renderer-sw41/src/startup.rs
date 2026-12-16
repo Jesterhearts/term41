@@ -66,6 +66,7 @@ use renderer41::layout::terminal_block_y_offset_rows;
 use renderer41::layout::window_grid_dimensions;
 use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::command_completion;
+#[cfg(test)]
 use renderer41::paint::direct_color_row;
 use renderer41::paint::gutter_marker_rect;
 use renderer41::paint::gutter_marker_rgb;
@@ -1146,21 +1147,15 @@ fn paint_command_editor(
     for paint in command_completion(snap, editor, layout, &style, font_system) {
         match paint {
             CompletionPaint::Rects(rects) => paint_card_spans(buffer, width, height, rects),
-            CompletionPaint::Label {
-                label, background, ..
-            } => {
-                let row = direct_color_row(label.cells, label.color, background);
-                paint_shaped_label(
+            CompletionPaint::Label { label, .. } => {
+                overlays::OverlayPainter {
                     font_system,
                     glyph_cache,
-                    snap,
                     buffer,
                     width,
                     height,
-                    &row,
-                    label.x,
-                    label.y,
-                );
+                }
+                .paint_label(label, layout.cell_w, layout.baseline, None);
             }
         }
     }
@@ -1423,6 +1418,48 @@ mod tests {
         assert_eq!(background.paint(&mut buffer, 1, 1, 0), (false, None));
         assert_eq!(buffer, [0]);
         assert!(background.scaled.pixels.is_empty());
+    }
+
+    #[test]
+    fn command_completion_floors_fractional_glyph_positions() {
+        let mut snap = test_snapshot(4, 2, &[0]);
+        snap.input_caret = Some((0, 0));
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut cache = GlyphCache::new();
+        let editor = commands41::CommandLineView {
+            text: String::new(),
+            cursor: 0,
+            cursor_style: commands41::CommandEditorCursorStyle::Beam,
+            spans: Vec::new(),
+            selection: None,
+            completion: Some("H".into()),
+            candidates: Vec::new(),
+            candidate_index: 0,
+        };
+        let mut layout = FrameLayout::new(&fonts, 0, false, 64);
+        let tab_bar_h = 8.0 + layout.baseline.ceil() - layout.baseline;
+        let mut paint = |offset_x: f32, offset_y: f32| {
+            let mut buffer = [0; 64 * 64];
+            layout.gutter_px = 4.0 + offset_x;
+            layout.tab_bar_h = tab_bar_h + offset_y;
+            paint_command_editor(
+                &mut fonts,
+                &mut cache,
+                &snap,
+                &editor,
+                &layout,
+                &mut buffer,
+                64,
+                64,
+            );
+            buffer
+        };
+        let whole = paint(0.0, 0.0);
+        assert!(whole.iter().any(|&pixel| pixel != 0));
+        assert_eq!(paint(0.75, 0.0), whole);
+        assert_eq!(paint(0.0, 0.75), whole);
+        assert_ne!(paint(1.0, 0.0), whole);
+        assert_ne!(paint(0.0, 1.0), whole);
     }
 
     #[test]

@@ -54,6 +54,7 @@ fn wayland_frames() {
     permission_approval_waits_for_dialog_glyphs(&event_loop);
     frozen_terminal_retries_incomplete_rows(&event_loop);
     terminal_rows_reuse_pixels_after_an_oversized_glyph(&event_loop);
+    changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(&event_loop);
 }
 
 #[cfg(target_os = "linux")]
@@ -1023,4 +1024,72 @@ fn glyph_atlas_retries_are_delayed_and_bounded() {
     assert_eq!(glyph_retry_deadline(&mut retries, true, now), deadline);
     assert_eq!(glyph_retry_deadline(&mut retries, true, now), deadline);
     assert_eq!(glyph_retry_deadline(&mut retries, true, now), None);
+}
+
+#[cfg(target_os = "linux")]
+fn changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(
+    event_loop: &winit::event_loop::EventLoop<()>
+) {
+    use terminal41::test_support::TestTerm;
+
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    let size = PhysicalSize::new(2 * fonts.cell_width, 5 * fonts.cell_height);
+    let started = Instant::now();
+    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
+    renderer.glyph_atlas = GlyphAtlas::new(&renderer.device).share_empty_with_capacity(1);
+    renderer.set_gutter_enabled(false);
+
+    let mut term = TestTerm::new(2, 5, 0, fonts.cell_height, fonts.cell_width);
+    term.process(b"\x1b[?25lAA\r\nBB\r\nCC\r\nDD\r\nEE");
+    let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+    let mut render = |renderer: &mut Renderer, snap: &TermSnapshot| {
+        let frame = renderer.acquire_frame().expect("acquire glyph retry frame");
+        assert!(
+            renderer
+                .render(
+                    frame,
+                    &mut fonts,
+                    TabId(1),
+                    &[],
+                    snap,
+                    &[],
+                    SmolStr::default(),
+                    &WindowControls {
+                        hovered: None,
+                        maximized: false,
+                        tab_menu: None,
+                    },
+                    None,
+                    &Overlays::default(),
+                    None,
+                    false,
+                    started,
+                )
+                .is_some()
+        );
+    };
+    for &glyph in b"FGHI" {
+        term.process(b"\x1b[H");
+        term.process(&[glyph; 2]);
+        terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+        render(&mut renderer, output.read());
+        assert!(renderer.frame_retry_wait().is_some());
+    }
+
+    // After output stops, each retry bakes one more row and releases its slot.
+    for complete in 2..=5 {
+        render(&mut renderer, output.read());
+        assert!(renderer.uploads.terminal_fg.is_drawable());
+        assert_eq!(renderer.frame_retry_wait().is_some(), complete < 5);
+    }
+
+    // Two distinct glyphs in one row cannot fit, so this scene stops retrying.
+    term.process(b"\x1b[HXY");
+    terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+    render(&mut renderer, output.read());
+    for _ in 0..MAX_GLYPH_RETRIES {
+        render(&mut renderer, output.read());
+    }
+    assert!(renderer.glyph_atlas.capacity_missed());
+    assert_eq!(renderer.frame_retry_wait(), None);
 }
