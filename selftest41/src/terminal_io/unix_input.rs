@@ -21,6 +21,7 @@ use super::PASTE_END;
 use super::PASTE_IDLE_TIMEOUT;
 use super::PASTE_START;
 use super::PasteDelimiter;
+use super::PasteFraming;
 use super::PendingPaste;
 use super::REPLY_RECOVERY_TIMEOUT;
 use super::Reply;
@@ -28,6 +29,7 @@ use super::ReplyTail;
 use super::StringEnd;
 use super::StringReplyKind;
 use super::clipboard_header_prefix;
+use super::discard_paste;
 use super::read_terminal_reply_from_fd;
 use super::string_reply_header;
 use crate::reply_bytes::Utf8Boundary;
@@ -51,6 +53,8 @@ pub(super) struct Input {
     clipboard_capture: ClipboardCapture,
     // Track the physical TTY stream across read-ahead, queries and capture.
     stream_utf8: Utf8Boundary,
+    // An oversized paste can outlive the probe that started draining it.
+    discarded_paste: Option<PasteDelimiter>,
     resize: UnixStream,
     resize_signal: SigId,
 }
@@ -78,6 +82,7 @@ impl Input {
             reply_tail: ReplyTail::default(),
             clipboard_capture: ClipboardCapture::default(),
             stream_utf8: Utf8Boundary::default(),
+            discarded_paste: None,
             resize,
             resize_signal,
         })
@@ -120,8 +125,9 @@ impl Input {
                 return Err(input_closed());
             }
             self.stream_utf8.advance(&bytes[..count]);
+            let bytes = self.reply_tail.discard(&bytes[..count])?;
             self.unread
-                .extend(self.reply_tail.discard(&bytes[..count])?);
+                .extend(discard_paste(&mut self.discarded_paste, bytes));
         }
     }
 
@@ -145,6 +151,7 @@ impl Input {
             &mut self.unread,
             &mut self.reply_tail,
             &mut self.stream_utf8,
+            &mut self.discarded_paste,
         )
     }
 
@@ -176,7 +183,7 @@ impl Input {
                 return Err(input_closed());
             }
             self.stream_utf8.advance(&bytes[..count]);
-            let bytes = &bytes[..count];
+            let bytes = discard_paste(&mut self.discarded_paste, &bytes[..count]);
             self.clipboard_capture
                 .append(&mut self.reply_tail, bytes, &mut captured)?;
             if Instant::now() >= deadline {
@@ -185,8 +192,8 @@ impl Input {
         }
         self.clipboard_capture
             .wait_until(&self.reply_tail, deadline)?;
-        self.clipboard_capture
-            .flush_idle_key(&self.reply_tail, &mut captured);
+        self.clipboard_capture.expire_paste();
+        self.clipboard_capture.flush_idle_key(&mut captured);
         Ok(captured)
     }
 
@@ -211,14 +218,13 @@ struct ClipboardCapture {
     prefix: Vec<u8>,
     prefix_deadline: Option<Instant>,
     utf8: Utf8Boundary,
+    paste: PasteFraming,
+    paste_idle_until: Option<Instant>,
 }
 
 impl ClipboardCapture {
-    fn is_key_prefix(
-        &self,
-        expected_until: Option<Instant>,
-    ) -> bool {
-        self.prefix == b"\x1b" || (self.prefix == b"\x1b]" && expected_until.is_none())
+    fn is_key_prefix(&self) -> bool {
+        matches!(self.prefix.as_slice(), b"\x1b" | b"\x1b]")
     }
 
     fn wait_until(
@@ -226,7 +232,10 @@ impl ClipboardCapture {
         tail: &ReplyTail,
         deadline: Instant,
     ) -> io::Result<Instant> {
-        if self.is_key_prefix(tail.clipboard_expected_until)
+        let deadline = self
+            .paste_idle_until
+            .map_or(deadline, |until| deadline.min(until));
+        if self.is_key_prefix()
             && let Some(until) = self.prefix_deadline
         {
             return tail.wait_until(deadline.min(until));
@@ -236,10 +245,9 @@ impl ClipboardCapture {
 
     fn flush_idle_key(
         &mut self,
-        tail: &ReplyTail,
         captured: &mut Vec<u8>,
     ) {
-        if self.is_key_prefix(tail.clipboard_expected_until)
+        if self.is_key_prefix()
             && self
                 .prefix_deadline
                 .is_some_and(|until| Instant::now() >= until)
@@ -251,21 +259,27 @@ impl ClipboardCapture {
 
     fn hold_prefix(
         &mut self,
-        expected_until: Option<Instant>,
+        expecting_clipboard: bool,
     ) {
         let now = Instant::now();
-        // A timed-out query may still return an OSC 52 header split across
-        // capture calls. Otherwise ESC ] can be an idle Alt+] key.
-        let timeout = if self.is_key_prefix(expected_until) {
+        // A permission prompt can outlast the query and its recovery window.
+        // Give even a bare ESC time to complete the header in that case.
+        let timeout = if self.is_key_prefix() && !expecting_clipboard {
             ESCAPE_DELAY
         } else {
             REPLY_RECOVERY_TIMEOUT
         };
-        self.prefix_deadline = Some(
-            expected_until
-                .filter(|&until| now < until)
-                .unwrap_or(now + timeout),
-        );
+        self.prefix_deadline = Some(now + timeout);
+    }
+
+    fn expire_paste(&mut self) {
+        if self
+            .paste_idle_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.paste = PasteFraming::default();
+            self.paste_idle_until = None;
+        }
     }
 
     fn append(
@@ -275,10 +289,21 @@ impl ClipboardCapture {
         captured: &mut Vec<u8>,
     ) -> io::Result<()> {
         self.wait_until(tail, Instant::now())?;
+        self.expire_paste();
         for &byte in bytes {
             let continuation = self.utf8.continuation(byte);
             if tail.is_pending() {
                 tail.discard(&[byte])?;
+                continue;
+            }
+            let was_pasting = self.paste.active;
+            self.paste.push(byte);
+            if was_pasting || self.paste.active {
+                self.paste_idle_until = self
+                    .paste
+                    .active
+                    .then(|| Instant::now() + PASTE_IDLE_TIMEOUT);
+                captured.push(byte);
                 continue;
             }
             if !self.prefix.is_empty() {
@@ -290,7 +315,7 @@ impl ClipboardCapture {
                     continue;
                 }
                 if clipboard_header_prefix(&self.prefix) {
-                    self.hold_prefix(tail.clipboard_expected_until);
+                    self.hold_prefix(tail.clipboard_expected_until.is_some());
                     continue;
                 }
                 // The mismatching byte may itself start another header.
@@ -300,7 +325,7 @@ impl ClipboardCapture {
             }
             if byte == 0x1b || (byte == 0x9d && !continuation) {
                 self.prefix.push(byte);
-                self.hold_prefix(tail.clipboard_expected_until);
+                self.hold_prefix(tail.clipboard_expected_until.is_some());
             } else {
                 captured.push(byte);
             }
@@ -741,6 +766,7 @@ mod tests {
             &mut unread,
             &mut ReplyTail::default(),
             &mut stream_utf8,
+            &mut None,
         )
         .unwrap();
         assert_eq!(reply, b"\x1b[?63;4;7c");
@@ -907,6 +933,94 @@ mod tests {
     }
 
     #[test]
+    fn a_probe_drops_oversize_paste_and_drains_its_tail_after_timeout() {
+        use std::io::Write;
+
+        let (mut terminal, tty) = UnixStream::pair().unwrap();
+        let mut input = Input::from_tty(tty.into()).unwrap();
+        terminal.write_all(b"q\x1b[200~").unwrap();
+        terminal.write_all(&vec![b'x'; 64 * 1024]).unwrap();
+        terminal.write_all(b"\x1b[20").unwrap();
+
+        assert!(
+            input
+                .read_reply(&Reply::Da1, Instant::now() + Duration::from_secs(1))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(input.unread, [b'q']);
+        assert!(input.discarded_paste.is_some());
+
+        terminal.write_all(b"1~j").unwrap();
+        for byte in ['q', 'j'] {
+            assert_eq!(
+                input.poll_event(Duration::from_secs(1)).unwrap(),
+                Some(Event::Key(KeyCode::Char(byte).into()))
+            );
+        }
+        assert!(input.discarded_paste.is_none());
+    }
+
+    #[test]
+    fn clipboard_probe_skips_fake_reply_and_cancel_in_oversize_paste() {
+        use std::io::Write;
+
+        let (mut terminal, tty) = UnixStream::pair().unwrap();
+        let mut input = Input::from_tty(tty.into()).unwrap();
+        terminal.write_all(b"q\x9b200~").unwrap();
+        terminal.write_all(&vec![b'x'; 64 * 1024]).unwrap();
+        terminal
+            .write_all(b"\x03\x1b]52;c;fake\x07\x9b201~\x1b]52;c;eA==\x07j")
+            .unwrap();
+        let wait = Duration::from_secs(1);
+        assert_eq!(
+            input
+                .read_reply(&Reply::Osc52, Instant::now() + wait)
+                .unwrap(),
+            b"\x1b]52;c;eA==\x07"
+        );
+        assert_eq!(input.unread, [b'q']);
+        for byte in ['q', 'j'] {
+            assert_eq!(
+                input.poll_event(wait).unwrap(),
+                Some(Event::Key(KeyCode::Char(byte).into()))
+            );
+        }
+    }
+
+    #[test]
+    fn buffered_ctrl_c_cancels_a_clipboard_query_outside_paste() {
+        use std::io::Write;
+
+        let (mut terminal, tty) = UnixStream::pair().unwrap();
+        let mut input = Input::from_tty(tty.into()).unwrap();
+        terminal
+            .write_all(b"\r\x1b[200~\x03\x1b[201~\x03\x1b[A")
+            .unwrap();
+        let wait = Duration::from_secs(1);
+        assert_eq!(
+            input.poll_event(wait).unwrap(),
+            Some(Event::Key(KeyCode::Enter.into()))
+        );
+        assert!(input.unread.contains(&3));
+        assert!(
+            input
+                .read_reply(&Reply::Osc52, Instant::now())
+                .unwrap()
+                .is_empty()
+        );
+        assert!(input.reply_tail.clipboard_expected_until.is_some());
+        assert_eq!(
+            input.poll_event(wait).unwrap(),
+            Some(Event::Paste("\x03".to_owned()))
+        );
+        assert_eq!(
+            input.poll_event(wait).unwrap(),
+            Some(Event::Key(KeyCode::Up.into()))
+        );
+    }
+
+    #[test]
     fn raw_capture_filters_split_clipboard_replies_and_preserves_ordinary_input() {
         for header in CLIPBOARD_REPLY_HEADERS {
             for until in [Instant::now() + Duration::from_secs(2), Instant::now()] {
@@ -942,11 +1056,15 @@ mod tests {
         for header in CLIPBOARD_REPLY_HEADERS {
             for split in 1..header.len() {
                 let (prefix, rest) = header.split_at(split);
-                if prefix == b"\x1b" {
-                    continue;
-                }
                 let (mut terminal, tty) = UnixStream::pair().unwrap();
                 let mut input = Input::from_tty(tty.into()).unwrap();
+                terminal.write_all(b"\x03").unwrap();
+                assert!(
+                    input
+                        .read_reply(&Reply::Osc52, Instant::now() + Duration::from_secs(1))
+                        .unwrap()
+                        .is_empty()
+                );
                 input.reply_tail.clipboard_expected_until = Some(Instant::now());
 
                 terminal.write_all(prefix).unwrap();
@@ -966,6 +1084,30 @@ mod tests {
     }
 
     #[test]
+    fn raw_capture_preserves_complete_and_incomplete_clipboard_bytes_in_paste() {
+        for start in [PASTE_START, b"\x9b200~"] {
+            for end in [PASTE_END, b"\x9b201~"] {
+                let bytes = [start, b"\x1b]52;c;qqqq\x07\x9d52;c:q\x1b]52", end].concat();
+                let mut capture = ClipboardCapture::default();
+                let mut tail = ReplyTail::default();
+                let mut captured = Vec::new();
+                for &byte in &bytes {
+                    capture.append(&mut tail, &[byte], &mut captured).unwrap();
+                    assert!(!tail.is_pending());
+                    assert!(capture.prefix_deadline.is_none() || captured.is_empty());
+                }
+                assert_eq!(captured, bytes);
+                assert!(!capture.paste.active);
+
+                capture
+                    .append(&mut tail, b"\x1b]52;c;late\x07q", &mut captured)
+                    .unwrap();
+                assert_eq!(&captured[bytes.len()..], b"q");
+            }
+        }
+    }
+
+    #[test]
     fn raw_capture_releases_an_idle_escape_without_a_clipboard_expectation() {
         let mut capture = ClipboardCapture::default();
         let mut tail = ReplyTail::default();
@@ -975,7 +1117,7 @@ mod tests {
         assert!(capture.prefix_deadline.is_some());
 
         capture.prefix_deadline = Some(Instant::now());
-        capture.flush_idle_key(&tail, &mut captured);
+        capture.flush_idle_key(&mut captured);
         assert_eq!(captured, b"\x1b");
     }
 
