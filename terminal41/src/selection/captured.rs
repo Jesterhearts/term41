@@ -6,6 +6,7 @@ use super::SelectionMode;
 use super::SelectionPoint;
 use super::endpoints::extend_to_hit;
 use super::endpoints::start_at_hit;
+use super::rendered::rendered_row_ref;
 use super::text::append_selected_row;
 use crate::Row;
 use crate::RowSnapshot;
@@ -47,6 +48,19 @@ impl CapturedRow {
             wrap_end: self.wrap_end,
             ..Row::default()
         }
+    }
+
+    fn matches_live_row(
+        &self,
+        snapshot: &RowSnapshot,
+        live: &Row,
+    ) -> bool {
+        self.spaces == live.spaces
+            && self.wrapped == live.wrapped
+            && self.wrap_end == live.wrap_end
+            && snapshot.cells.get(..live.cells.len()) == Some(live.cells.as_slice())
+            && snapshot.line_attr == live.line_attr
+            && snapshot.sized_text == live.sized_text
     }
 }
 
@@ -108,6 +122,53 @@ impl CapturedSelection {
         let origin = document_row(&snapshot, selection.origin.row)?;
         let selection = extend_to_hit(&selection, &origin, (point, &row));
         Self::new(snapshot, selection)
+    }
+
+    /// Extend a retained document drag to a displayed hit after autoscroll
+    /// has moved the origin out of view. Validate the displayed portion against
+    /// live rows; the snapshot has no text for the offscreen part.
+    pub fn extend_live_from_offscreen_origin(
+        snapshot: &TermSnapshot,
+        terminal: &crate::Terminal,
+        screen_row: u32,
+        col: u32,
+    ) -> Option<Selection> {
+        let selection = terminal.selection()?;
+        if !selection.rendered
+            || selection.is_empty()
+            || snapshot.on_alt_screen
+            || terminal.on_alt_screen()
+            || snapshot.viewport_cols != terminal.viewport().cols
+            || snapshot.rows.iter().any(|row| {
+                row.selection_row
+                    .as_ref()
+                    .is_some_and(|row| row.row == selection.origin.row)
+            })
+        {
+            return None;
+        }
+        let (point, row) = hit(snapshot, screen_row, col)?;
+        let screen = terminal.active();
+        let origin = rendered_row_ref(screen, selection.origin.row)?;
+        let extended = extend_to_hit(selection, origin, (point, &row));
+        let (first, last) = extended.ordered();
+        for row in &snapshot.rows {
+            let Some(metadata) = &row.selection_row else {
+                continue;
+            };
+            if row.screen_row != screen_row && !(first.row..=last.row).contains(&metadata.row) {
+                continue;
+            }
+            let live = rendered_row_ref(screen, metadata.row);
+            let matches = match live {
+                Some(live) => metadata.matches_live_row(row, live),
+                None => row.block_separator,
+            };
+            if !matches {
+                return None;
+            }
+        }
+        Some(extended)
     }
 
     fn new(

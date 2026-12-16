@@ -761,7 +761,11 @@ fn handle_search_mouse_input(
             MouseButton::Middle => Some(ClipboardKind::Primary),
             _ => None,
         };
-        if let Some(kind) = kind {
+        if let Some(kind) = kind
+            && host.input.endpoints.get(&tab_id).is_some_and(|target| {
+                terminal41::selection::search_active(&target.terminal.lock().search)
+            })
+        {
             super::request_local_paste(host, tab_id, kind, LocalPasteDestination::Search);
         }
     } else if button == MouseButton::Left && host.mouse.left_drag_active {
@@ -773,22 +777,30 @@ fn handle_search_mouse_input(
 fn search_bar_tab_at_pointer(host: &WindowHost) -> Option<TabId> {
     let tab_id = host.input.active_tab?;
     let target = host.input.endpoints.get(&tab_id)?;
-    let rows = {
-        let terminal = target.terminal.lock();
-        if terminal_scene_is_frozen(target, &terminal) {
-            let presented = target.route.presented.lock();
-            let snapshot = &presented.as_ref()?.snapshot;
-            if !snapshot.search_active {
-                return None;
-            }
-            snapshot.total_rows
-        } else {
-            if !terminal41::selection::search_active(&terminal.search) {
-                return None;
-            }
-            terminal41::view::total_rows(terminal.active(), terminal.viewport())
-        }
-    };
+    let presented_rows = target
+        .route
+        .presented
+        .lock()
+        .as_ref()
+        .filter(|scene| scene.snapshot.search_active)
+        .map(|scene| scene.snapshot.total_rows);
+    if presented_rows.is_some_and(|rows| search_bar_contains_pointer(host, rows)) {
+        return Some(tab_id);
+    }
+    let terminal = target.terminal.lock();
+    (!terminal_scene_is_frozen(target, &terminal)
+        && terminal41::selection::search_active(&terminal.search)
+        && search_bar_contains_pointer(
+            host,
+            view::total_rows(terminal.active(), terminal.viewport()),
+        ))
+    .then_some(tab_id)
+}
+
+fn search_bar_contains_pointer(
+    host: &WindowHost,
+    rows: u32,
+) -> bool {
     let (_, cell_h, _, tab_count) = layout_snapshot(&host.render);
     let tab_bar = if tab_count > 0 {
         renderer41::layout::tab_bar_height(cell_h)
@@ -798,9 +810,8 @@ fn search_bar_tab_at_pointer(host: &WindowHost) -> Option<TabId> {
     let available_h = host.metrics.window_size.1.saturating_sub(tab_bar);
     let pitch = renderer41::layout::terminal_cell_pitch(available_h, cell_h, rows, true);
     let bounds = renderer41::overlay::search_bar_y(rows, pitch, tab_bar as f32);
-    ((0.0..f64::from(host.metrics.window_size.0)).contains(&host.mouse.pos.0)
-        && (f64::from(bounds.start)..f64::from(bounds.end)).contains(&host.mouse.pos.1))
-    .then_some(tab_id)
+    (0.0..f64::from(host.metrics.window_size.0)).contains(&host.mouse.pos.0)
+        && (f64::from(bounds.start)..f64::from(bounds.end)).contains(&host.mouse.pos.1)
 }
 
 fn handle_editor_mouse_input(
@@ -2662,6 +2673,64 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn closed_find_row_consumes_clicks_until_the_next_presentation() {
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.clipboard.set(ClipboardKind::Primary, "primary text");
+        term.update_search(view::SearchAction::Open);
+        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let displayed = crate::session::PresentedTerminalScene {
+            snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
+            images: Default::default(),
+            blink_sampled_at: Instant::now(),
+        };
+        assert!(displayed.snapshot.search_active);
+        endpoint.route.commit_presentation(displayed.clone());
+        let closed = {
+            let mut terminal = endpoint.terminal.lock();
+            terminal.update_search(view::SearchAction::Close);
+            let (_, snapshots) = terminal41::terminal_snapshot_buffer(&mut terminal);
+            crate::session::PresentedTerminalScene {
+                snapshot: snapshots.output_buffer().clone(),
+                ..displayed
+            }
+        };
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut layout = host.render.input_state.lock();
+            layout.cell_width = 8;
+            layout.cell_height = 16;
+            layout.tab_count = 1;
+            layout.last_presented_tab = Some(tab);
+        }
+        let find_top = f64::from(renderer41::layout::tab_bar_height(16) + 4 * 16);
+        host.metrics.window_size = (160, find_top as u32 + 16);
+        handle_cursor_moved(&mut host, 40.0, find_top + 2.0, false);
+        for button in [MouseButton::Middle, MouseButton::Right] {
+            handle_mouse_input(&mut host, true, button, false);
+            handle_mouse_input(&mut host, false, button, false);
+            assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
+        }
+
+        host.input.endpoints[&tab].route.commit_presentation(closed);
+        handle_mouse_input(&mut host, true, MouseButton::Middle, false);
+        assert!(matches!(
+            host.input.endpoints[&tab]
+                .pending_local_paste
+                .as_ref()
+                .map(|paste| paste.destination()),
+            Some(LocalPasteDestination::Terminal)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn single_content_row_hits_output_instead_of_the_pinned_prompt() {
         use crate::window_host::test_support::headless_host;
         use crate::window_host::test_support::test_pty;
@@ -3430,6 +3499,62 @@ mod displayed_selection_tests {
 
     #[cfg(unix)]
     #[test]
+    fn synchronized_output_clearing_a_displayed_selection_does_not_enable_right_click_paste() {
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.clipboard.set(ClipboardKind::Clipboard, "do not paste");
+        term.process(b"visible text");
+        let selection = start_document_selection(term.active(), 0, 0, SelectionMode::Word);
+        term.set_selection(selection);
+        assert!(term.has_selection());
+        term.process(b"\x1b[?2026h\x1b[2J");
+        assert!(!term.has_selection());
+        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let (scene, _) = crate::session::scene_for_synchronized_update(
+            endpoint.snapshot_output.lock().output_buffer(),
+            None,
+        );
+        let scene = scene.unwrap();
+        assert!(
+            scene
+                .snapshot
+                .rows
+                .iter()
+                .any(|row| row.selected.contains(&true))
+        );
+        endpoint.route.commit_presentation(scene);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut layout = host.render.input_state.lock();
+            layout.cell_width = 8;
+            layout.cell_height = 16;
+            layout.tab_count = 1;
+            layout.last_presented_tab = Some(tab);
+        }
+        let bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (640, bar + 384);
+        handle_cursor_moved(&mut host, 20.0, f64::from(bar + 8), false);
+        handle_mouse_input(&mut host, true, MouseButton::Right, false);
+        handle_mouse_input(&mut host, false, MouseButton::Right, false);
+
+        let endpoint = &host.input.endpoints[&tab];
+        assert!(endpoint.pending_local_paste.is_none());
+        assert_eq!(
+            endpoint
+                .terminal
+                .lock()
+                .clipboard
+                .get(ClipboardKind::Clipboard)
+                .as_deref(),
+            Some("do not paste")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn ordinary_presentation_lag_selects_only_displayed_text() {
         for (update, keep_highlight) in [
             (b"\x1b[2;1Hupdated".as_slice(), true),
@@ -3605,6 +3730,76 @@ mod displayed_selection_tests {
                 .get(ClipboardKind::Primary)
                 .as_deref(),
             Some("line 0\nline 1\nline 2")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn autoscrolled_drag_can_return_inside_with_its_origin_offscreen() {
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(20, 3, 100, 16, 8);
+        term.clipboard = clip41::Clipboard::in_memory();
+        let lines = (0..10)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\r\n");
+        term.process(lines.as_bytes());
+        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let scene = crate::session::PresentedTerminalScene {
+            snapshot: endpoint.snapshot_output.lock().output_buffer().clone(),
+            images: Default::default(),
+            blink_sampled_at: Instant::now(),
+        };
+        endpoint.route.commit_presentation(scene.clone());
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut layout = host.render.input_state.lock();
+            layout.cell_width = 8;
+            layout.cell_height = 16;
+            layout.tab_count = 1;
+            layout.last_presented_tab = Some(tab);
+        }
+        let bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (160, bar + 48);
+        handle_cursor_moved(&mut host, 41.0, f64::from(bar + 24), false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_cursor_moved(&mut host, 1.0, f64::from(bar + 4), false);
+        for _ in 0..4 {
+            host.mouse.selection_autoscroll_next = Some(Instant::now());
+            host.tick();
+        }
+
+        let endpoint = &host.input.endpoints[&tab];
+        let snapshot = {
+            let mut terminal = endpoint.terminal.lock();
+            assert_eq!(view::viewport_offset(terminal.active()), 4);
+            let (_, snapshots) = terminal41::terminal_snapshot_buffer(&mut terminal);
+            snapshots.output_buffer().clone()
+        };
+        endpoint
+            .route
+            .commit_presentation(crate::session::PresentedTerminalScene { snapshot, ..scene });
+        host.mouse.selection_autoscroll_next = Some(Instant::now());
+        host.tick();
+        assert_eq!(
+            view::viewport_offset(host.input.endpoints[&tab].terminal.lock().active()),
+            5
+        );
+
+        // The middle row still displays line 4 even though live has scrolled
+        // one more row. Move inside it and release before another frame.
+        handle_cursor_moved(&mut host, 41.0, f64::from(bar + 24), false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert_eq!(
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .clipboard
+                .get(ClipboardKind::Primary)
+                .as_deref(),
+            Some("4\nline 5\nline 6\nline 7\nline 8")
         );
     }
 

@@ -76,8 +76,17 @@ pub(crate) fn copy_active_selection_to_clipboard(
     let target = host.input.endpoints.get_mut(&tab_id)?;
     let mut terminal = target.terminal.lock();
     let captured = target.route.captured_selection.lock().clone();
-    let terminal_has_selection =
-        captured.as_ref().is_some_and(|s| s.text().is_some()) || terminal.has_selection();
+    let terminal_has_selection = captured.as_ref().is_some_and(|s| s.text().is_some())
+        || terminal.has_selection()
+        || target.route.presented.lock().as_ref().is_some_and(|scene| {
+            // Output can clear the selection before its highlight disappears.
+            // A copy with no recoverable text must still consume a right click.
+            scene
+                .snapshot
+                .rows
+                .iter()
+                .any(|row| row.selected.contains(&true))
+        });
     let editor_selection = selected_text(&target.command_editor);
     let source = selection_copy_source(
         terminal_has_selection,
@@ -255,9 +264,7 @@ pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
     if super::mouse::terminal_scene_is_frozen(target, terminal) {
         return false;
     }
-    let Some(new_sel) = extend_mouse_selection(target, terminal, cell, false) else {
-        return false;
-    };
+    let mut new_sel = extend_mouse_selection(target, terminal, cell, false);
     let scene = target.route.presented.lock();
     if let Some(scene) = scene.as_ref()
         && !terminal.matches_render_snapshot(&scene.snapshot)
@@ -276,19 +283,30 @@ pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
             live_capture = CapturedSelection::from_live(snapshot.clone(), terminal);
             live_capture.as_ref()
         };
-        let Some(selection) = selection else {
-            return false;
-        };
-        let Some(extended) = extend_presented_selection(host, selection, snapshot) else {
-            return false;
-        };
-        let live_text = selection_text(Some(&new_sel), terminal.active());
-        if extended.text() != live_text.as_deref() {
-            terminal.clear_selection();
-            *target.route.captured_selection.lock() = Some(Arc::new(extended));
-            return true;
+        if let Some(extended) =
+            selection.and_then(|selection| extend_presented_selection(host, selection, snapshot))
+        {
+            let live_text = selection_text(new_sel.as_ref(), terminal.active());
+            if extended.text() != live_text.as_deref() {
+                terminal.clear_selection();
+                *target.route.captured_selection.lock() = Some(Arc::new(extended));
+                return true;
+            }
+        } else {
+            let Some((col, _, row)) = super::mouse::captured_selection_cell(host, snapshot) else {
+                return false;
+            };
+            let Some(extended) =
+                CapturedSelection::extend_live_from_offscreen_origin(snapshot, terminal, row, col)
+            else {
+                return false;
+            };
+            new_sel = Some(extended);
         }
     }
+    let Some(new_sel) = new_sel else {
+        return false;
+    };
     drop(scene);
     terminal.set_selection(Some(new_sel));
     drop(guard);
