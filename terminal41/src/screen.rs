@@ -1671,6 +1671,19 @@ mod integration_tests {
     }
 
     #[test]
+    fn rectangle_fill_replaces_a_clipped_wide_cell_before_widening() {
+        let mut term = TestTerm::new(4, 4, 10, 16, 8);
+        term.process("界".as_bytes());
+        term.resize(1, 4);
+        assert!(term.visible_row(0).clipped_wide);
+        term.process(b"\x1b[88;1;1;1;1$x");
+
+        term.resize(4, 4);
+
+        assert_eq!(term.visible_row(0).cells(), &["X", " ", " ", " "]);
+    }
+
+    #[test]
     fn resizing_with_erase_color_keeps_visible_lines_and_full_scrollback() {
         for scrollback in [0, 1] {
             let mut term = TestTerm::new(4, 2, scrollback, 16, 8);

@@ -753,21 +753,28 @@ pub fn command_text_for_prompt(
         return Some(text);
     }
     if let Some(prompt_abs) = prompt.active_abs_row
-        && command_metas.get(&prompt_abs).is_some_and(|meta| {
-            meta.command_col.is_some_and(|col| {
-                col > 0
-                    || meta
-                        .command_row
-                        .and_then(|row| selection::absolute_row_to_local(screen, row))
-                        .and_then(|local| screen.grid.rows.get(local))
-                        .is_some_and(|row| !row.prompt_start || row.content_len() == 0)
-            })
-        })
+        && has_valid_command_start(command_metas.get(&prompt_abs), screen)
         && let Some(text) = command_text_at(prompt_abs, command_metas, screen)
     {
         return Some(text);
     }
     None
+}
+
+fn has_valid_command_start(
+    meta: Option<&CommandMeta>,
+    screen: &Screen,
+) -> bool {
+    meta.is_some_and(|meta| {
+        meta.command_col.is_some_and(|col| {
+            col > 0
+                || meta
+                    .command_row
+                    .and_then(|row| selection::absolute_row_to_local(screen, row))
+                    .and_then(|local| screen.grid.rows.get(local))
+                    .is_some_and(|row| !row.prompt_start || row.content_len() == 0)
+        })
+    })
 }
 
 fn rendered_command_text(
@@ -1155,7 +1162,9 @@ pub fn select_command_for_prompt(
     if select_rendered_command_for_prompt(selection, prompt, command_metas, screen) {
         return;
     }
-    if let Some(prompt_abs) = prompt.active_abs_row {
+    if let Some(prompt_abs) = prompt.active_abs_row
+        && has_valid_command_start(command_metas.get(&prompt_abs), screen)
+    {
         select_command_at(selection, prompt_abs, command_metas, screen);
     }
 }
@@ -1627,6 +1636,27 @@ mod tests {
     }
 
     #[test]
+    fn select_command_for_prompt_requires_a_valid_command_start_marker() {
+        for marker in ["", "\x1b]133;B\x07"] {
+            let mut term = TestTerm::new(20, 4, 100, 16, 8);
+            term.process(b"\x1b]133;A\x07");
+            term.process(marker.as_bytes());
+            term.process(b"$ prompt\x1b]133;C\x07output");
+            let document = command_block_document(&term.active, &term.metadata.command_metas);
+
+            let mut selected = None;
+            select_command_for_prompt(
+                &mut selected,
+                document.blocks[0].prompt,
+                &term.metadata.command_metas,
+                &term.active,
+            );
+
+            assert!(selected.is_none());
+        }
+    }
+
+    #[test]
     fn command_block_view_prefers_observed_command_text() {
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
         term.process(b"\x1b]633;A\x07");
@@ -1835,6 +1865,17 @@ mod tests {
         assert_eq!(
             command_text_for_prompt(prompt, &term.metadata.command_metas, &term.active).as_deref(),
             Some("abc"),
+        );
+        let mut selected = None;
+        select_command_for_prompt(
+            &mut selected,
+            prompt,
+            &term.metadata.command_metas,
+            &term.active,
+        );
+        assert_eq!(
+            selection::selection_text(selected.as_ref(), &term.active).as_deref(),
+            Some("abc")
         );
         assert_eq!(
             super::command_duration_for_prompt(prompt, &term.metadata.command_metas),

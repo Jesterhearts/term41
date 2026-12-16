@@ -32,6 +32,7 @@ pub(crate) fn reflow_rows(
         return;
     }
 
+    discard_hidden_cells(grid);
     if grid
         .rows
         .iter()
@@ -46,6 +47,33 @@ pub(crate) fn reflow_rows(
     if let Some(last) = grid.rows.back_mut() {
         last.wrapped = false;
         last.wrap_end = None;
+    }
+}
+
+fn discard_hidden_cells(grid: &mut Grid) {
+    for row in &mut grid.rows {
+        let len = row.len() as usize;
+        let visible_end = row.line_attr.display_cols(row.len()) as usize;
+        if visible_end >= len {
+            continue;
+        }
+        // Rectangle edits address the backing grid. Hidden cells are not part
+        // of the logical line, but a visible wide anchor may need its second
+        // cell.
+        let content_end = row
+            .grapheme_span_at(visible_end)
+            .filter(|span| span.start < visible_end)
+            .map_or(visible_end, |span| span.end);
+        row.clear_expanded_range(
+            content_end..len,
+            grid.default_fg,
+            grid.default_fg_source,
+            grid.default_bg,
+            grid.default_bg_source,
+        );
+        if row.wrapped {
+            row.wrap_end = Some(row.wrap_end.unwrap_or(content_end).min(content_end));
+        }
     }
 }
 

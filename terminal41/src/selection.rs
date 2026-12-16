@@ -107,6 +107,51 @@ mod integration_tests {
     }
 
     #[test]
+    fn narrowing_does_not_reflow_inaccessible_double_width_cells() {
+        let mut term = TestTerm::new(9, 3, 100, 16, 8);
+        term.process(b"\x1b#6ABCD\r\nE\x1b[88;1;5;1;5$x");
+        assert_eq!(term.cell_char(0, 4), 'X');
+
+        term.resize(4, 3);
+
+        let anchor = SelectionPoint { row: 0, col: 0 };
+        let selection = Selection {
+            anchor,
+            head: SelectionPoint { row: 2, col: 0 },
+            mode: SelectionMode::Char,
+            rendered: false,
+            origin: anchor,
+        };
+        assert_eq!(
+            selection_text(Some(&selection), &term.active).as_deref(),
+            Some("ABCD\nE")
+        );
+    }
+
+    #[test]
+    fn erase_to_start_breaks_a_wrap_from_scrollback() {
+        for cursor in [b"\x1b[1;4H", b"\x1b[2;4H"] {
+            let mut term = TestTerm::new(4, 2, 100, 16, 8);
+            term.process(b"ABCDE\r\nX");
+            term.process(cursor);
+            term.process(b"\x1b[1J\x1b[HNEW");
+
+            let anchor = SelectionPoint { row: 0, col: 0 };
+            let selection = Selection {
+                anchor,
+                head: SelectionPoint { row: 1, col: 2 },
+                mode: SelectionMode::Char,
+                rendered: false,
+                origin: anchor,
+            };
+            assert_eq!(
+                selection_text(Some(&selection), &term.active).as_deref(),
+                Some("ABCD\nNEW")
+            );
+        }
+    }
+
+    #[test]
     fn repeated_width_changes_preserve_the_full_logical_line() {
         let mut term = TestTerm::new(8, 9, 100, 16, 8);
         let text = "abcdefghijklmnopqrstu";

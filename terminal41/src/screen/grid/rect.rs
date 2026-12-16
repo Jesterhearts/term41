@@ -43,6 +43,9 @@ pub(crate) fn fill_rect(
         grid.track_selection_row(abs);
         erase_wide_at_rect_edges(grid, abs, left, right_excl);
         let row = &mut grid.rows[abs];
+        if left == 0 && right_excl > 0 {
+            row.clipped_wide = false;
+        }
         row.extend_wrap_end(right_excl);
         row.invalidate_kitty_placeholders();
         row.may_have_kitty_placeholder |= ch.starts_with(crate::image::KITTY_UNICODE_PLACEHOLDER);

@@ -111,6 +111,15 @@ pub(crate) fn erase_in_display(
             clear_anchored_cells(images, active + 1, visible_end, 0, cols);
         }
         1 => {
+            let active_row = &grid.rows[active];
+            let clears_active_row =
+                col + 1 >= active_row.line_attr.display_cols(active_row.len()) as usize;
+            if active > first_visible || clears_active_row {
+                grid.clear_predecessor_wrap(first_visible);
+            }
+            if clears_active_row {
+                grid.clear_predecessor_wrap(active + 1);
+            }
             clear_display_rows(grid, first_visible..active);
             clear_row_range(grid, active, 0..col + 1);
             clear_anchored_cells(images, first_visible, active, 0, cols);
