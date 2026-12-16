@@ -427,11 +427,11 @@ struct ReplyTail {
 }
 
 impl ReplyTail {
-    fn cancel_clipboard(
+    fn recover_clipboard(
         &mut self,
         frame: Option<StringReplyFrame>,
     ) {
-        // The reply may resume after cancellation returns to the UI.
+        // The reply may arrive after the query stops waiting.
         if let Some(frame) = frame {
             self.start(frame.kind, frame.end);
         } else {
@@ -468,6 +468,7 @@ impl ReplyTail {
 
     fn finish_read(
         &mut self,
+        reply: &Reply,
         deadline: Instant,
         frame: Option<StringReplyFrame>,
     ) -> io::Result<()> {
@@ -477,6 +478,8 @@ impl ReplyTail {
                 return Err(incomplete_clipboard_reply());
             }
             self.start(frame.kind, frame.end);
+        } else if matches!(reply, Reply::Osc52) {
+            self.recover_clipboard(None);
         }
         Ok(())
     }
@@ -873,7 +876,7 @@ fn read_terminal_reply_from_fd(
             continue;
         }
         if matches!(reply, Reply::Osc52) && byte[0] == 3 {
-            reply_tail.cancel_clipboard(frame);
+            reply_tail.recover_clipboard(frame);
             unread.extend(bytes);
             return Ok(Vec::new());
         }
@@ -898,7 +901,7 @@ fn read_terminal_reply_from_fd(
             return Ok(bytes[range].to_vec());
         }
     }
-    reply_tail.finish_read(deadline, frame)?;
+    reply_tail.finish_read(reply, deadline, frame)?;
     unread.extend(bytes);
     Ok(Vec::new())
 }
@@ -1106,7 +1109,7 @@ fn read_terminal_reply_from_events(
                     && key.kind != event::KeyEventKind::Release
                     && key.modifiers.contains(event::KeyModifiers::CONTROL))
         {
-            reply_tail.cancel_clipboard(frame);
+            reply_tail.recover_clipboard(frame);
             for (_, event) in input {
                 reply_tail.retain_console_event(event, pending);
             }
@@ -1143,14 +1146,17 @@ fn read_terminal_reply_from_events(
             break;
         }
     }
-    reply_tail.finish_read(deadline, frame)?;
-    pending.extend(input.into_iter().filter_map(|(event_bytes, event)| {
+    reply_tail.finish_read(reply, deadline, frame)?;
+    let retained = input.into_iter().filter_map(|(event_bytes, event)| {
         (event_bytes.is_empty()
             || range.as_ref().is_none_or(|reply| {
                 event_bytes.end <= reply.start || event_bytes.start >= reply.end
             }))
         .then_some(event)
-    }));
+    });
+    for event in retained.chain(buffered) {
+        reply_tail.retain_console_event(event, pending);
+    }
     Ok(range.map_or_else(Vec::new, |range| bytes[range].to_vec()))
 }
 
@@ -1319,9 +1325,47 @@ fn clipboard_event_cancellation_before_header_discards_delayed_reply() {
 }
 
 #[test]
+fn clipboard_event_timeout_preserves_keys_and_discards_a_split_reply() {
+    let key = |code: KeyCode| Event::Key(code.into());
+    let mut events = [
+        key(KeyCode::Char('j')),
+        key(KeyCode::Esc),
+        key(KeyCode::Char(']')),
+    ]
+    .into_iter();
+    let mut pending = VecDeque::new();
+    let mut tail = ReplyTail::default();
+    let reply = read_terminal_reply_from_events(
+        &Reply::Osc52,
+        Instant::now() + Duration::from_secs(1),
+        &mut pending,
+        &mut tail,
+        |_| Ok(events.next()),
+    )
+    .unwrap();
+    assert!(reply.is_empty());
+    assert_eq!(pending, [key(KeyCode::Char('j'))]);
+
+    let mut late = "52;c;cQ=="
+        .chars()
+        .map(KeyCode::Char)
+        .chain([KeyCode::Esc, KeyCode::Char('\\'), KeyCode::Char('k')])
+        .map(key);
+    let deadline = Instant::now() + Duration::from_secs(1);
+    assert_eq!(
+        next_console_event(&mut tail, &mut pending, deadline, |_| unreachable!()).unwrap(),
+        Some(key(KeyCode::Char('j')))
+    );
+    assert_eq!(
+        next_console_event(&mut tail, &mut pending, deadline, |_| Ok(late.next())).unwrap(),
+        Some(key(KeyCode::Char('k')))
+    );
+}
+
+#[test]
 fn console_clipboard_recovery_replays_a_nonmatching_prefix() {
     let mut tail = ReplyTail::default();
-    tail.cancel_clipboard(None);
+    tail.recover_clipboard(None);
     let mut pending = VecDeque::new();
     let mut prefix = [Event::Key(KeyCode::Esc.into()), Event::Resize(80, 24)].into_iter();
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -1349,7 +1393,7 @@ fn console_clipboard_recovery_replays_a_nonmatching_prefix() {
 #[test]
 fn console_clipboard_recovery_replays_lone_escape_at_expiry() {
     let mut tail = ReplyTail::default();
-    tail.cancel_clipboard(None);
+    tail.recover_clipboard(None);
     let mut pending = VecDeque::new();
     let escape = Event::Key(KeyCode::Esc.into());
     let mut input = Some(escape.clone());
@@ -1450,8 +1494,13 @@ fn capture_demo_input<W: Write>(
     loop {
         #[cfg(unix)]
         let chunk = {
-            let bytes = input.capture_bytes(Instant::now() + Duration::from_millis(250))?;
-            if let Some(consumed) = demo_input.quit_key_end(&bytes) {
+            let deadline = Instant::now() + Duration::from_millis(250);
+            let deadline = demo_input
+                .paste
+                .as_ref()
+                .map_or(deadline, |paste| deadline.min(paste.idle_until));
+            let bytes = input.capture_bytes(deadline)?;
+            if let Some(consumed) = demo_input.quit_key_end(&bytes, Instant::now()) {
                 input.retain_captured_tail(&bytes[consumed..]);
                 return Ok(());
             }
@@ -1490,6 +1539,15 @@ fn demo_event(event: Event) -> DemoEvent {
         Event::Resize(..) => DemoEvent::Ignore,
         event => DemoEvent::Display(format!("{event:?}")),
     }
+}
+
+#[cfg(unix)]
+const PASTE_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[cfg(unix)]
+struct PendingPaste {
+    end: PasteEnd,
+    idle_until: Instant,
 }
 
 #[cfg(unix)]
@@ -1535,7 +1593,7 @@ impl PasteEnd {
 struct DemoInput {
     parser: vtepp::Parser,
     utf8: Utf8Boundary,
-    paste_end: Option<PasteEnd>,
+    paste: Option<PendingPaste>,
     prefix: DemoPrefix,
 }
 
@@ -1555,16 +1613,26 @@ impl DemoInput {
     fn quit_key_end(
         &mut self,
         bytes: &[u8],
+        now: Instant,
     ) -> Option<usize> {
-        if bytes.is_empty() && self.paste_end.is_none() {
-            // An idle capture gives up on incomplete escape sequences, but
-            // a bracketed paste can still contain quit keys after a pause.
+        if bytes.is_empty()
+            && self
+                .paste
+                .as_ref()
+                .is_none_or(|paste| now >= paste.idle_until)
+        {
+            // Give a paste longer than other sequences to resume after a pause.
             *self = Self::default();
         }
+        if let Some(paste) = &mut self.paste
+            && !bytes.is_empty()
+        {
+            paste.idle_until = now + PASTE_IDLE_TIMEOUT;
+        }
         for (index, &byte) in bytes.iter().enumerate() {
-            if let Some(end) = &mut self.paste_end {
-                if end.push(byte).is_some() {
-                    self.paste_end = None;
+            if let Some(paste) = &mut self.paste {
+                if paste.end.push(byte).is_some() {
+                    self.paste = None;
                 }
                 continue;
             }
@@ -1606,7 +1674,10 @@ impl DemoInput {
                         intermediates,
                         action: '~',
                     } if intermediates.as_slice().is_empty() && params.iter().eq([&[200][..]]) => {
-                        self.paste_end = Some(PasteEnd::default());
+                        self.paste = Some(PendingPaste {
+                            end: PasteEnd::default(),
+                            idle_until: now + PASTE_IDLE_TIMEOUT,
+                        });
                     }
                     vtepp::Action::PrintAscii(b"q" | b"Q") if !ss3_final => return Some(index + 1),
                     _ => {}
@@ -1621,10 +1692,11 @@ impl DemoInput {
 #[test]
 fn quit_key_between_mouse_events_is_distinct_from_paste_text() {
     let mut input = DemoInput::default();
-    assert_eq!(input.quit_key_end(b"\x1b[20"), None);
-    assert_eq!(input.quit_key_end(b"0~q\x1b[201~"), None);
+    let now = Instant::now();
+    assert_eq!(input.quit_key_end(b"\x1b[20", now), None);
+    assert_eq!(input.quit_key_end(b"0~q\x1b[201~", now), None);
     let bytes = b"\x1b[<0;2;3Mq\x1b[B";
-    let consumed = input.quit_key_end(bytes).unwrap();
+    let consumed = input.quit_key_end(bytes, now).unwrap();
     assert_eq!(&bytes[consumed..], b"\x1b[B");
 }
 
@@ -1632,80 +1704,108 @@ fn quit_key_between_mouse_events_is_distinct_from_paste_text() {
 #[test]
 fn raw_demo_accepts_quit_after_alt_right_bracket() {
     let mut input = DemoInput::default();
-    assert_eq!(input.quit_key_end(b"\x1b"), None);
-    assert_eq!(input.quit_key_end(b"]52"), None);
-    assert_eq!(input.quit_key_end(b"q\x1b[B"), Some(1));
+    let now = Instant::now();
+    assert_eq!(input.quit_key_end(b"\x1b", now), None);
+    assert_eq!(input.quit_key_end(b"]52", now), None);
+    assert_eq!(input.quit_key_end(b"q\x1b[B", now), Some(1));
 }
 
 #[cfg(all(test, unix))]
 #[test]
 fn raw_demo_ignores_quit_inside_an_osc_reply() {
     let mut input = DemoInput::default();
-    assert_eq!(input.quit_key_end(b"\x1b]52"), None);
-    assert_eq!(input.quit_key_end(b";c;q"), None);
-    assert_eq!(input.quit_key_end(b"\x07Q"), Some(2));
+    let now = Instant::now();
+    assert_eq!(input.quit_key_end(b"\x1b]52", now), None);
+    assert_eq!(input.quit_key_end(b";c;q", now), None);
+    assert_eq!(input.quit_key_end(b"\x07Q", now), Some(2));
 }
 
 #[cfg(all(test, unix))]
 #[test]
 fn raw_demo_distinguishes_alt_shift_p_from_a_dcs_reply() {
     let mut input = DemoInput::default();
-    assert_eq!(input.quit_key_end(b"\x1b"), None);
-    assert_eq!(input.quit_key_end(b"P"), None);
-    assert_eq!(input.quit_key_end(b"q\x1b[B"), Some(1));
+    let now = Instant::now();
+    assert_eq!(input.quit_key_end(b"\x1b", now), None);
+    assert_eq!(input.quit_key_end(b"P", now), None);
+    assert_eq!(input.quit_key_end(b"q\x1b[B", now), Some(1));
 
-    assert_eq!(input.quit_key_end(b"\x1bP"), None);
-    assert_eq!(input.quit_key_end(b"1$rq"), None);
-    assert_eq!(input.quit_key_end(b"\x1b\\Q"), Some(3));
+    assert_eq!(input.quit_key_end(b"\x1bP", now), None);
+    assert_eq!(input.quit_key_end(b"1$rq", now), None);
+    assert_eq!(input.quit_key_end(b"\x1b\\Q", now), Some(3));
 }
 
 #[cfg(all(test, unix))]
 #[test]
 fn raw_demo_ignores_ss3_keys_with_a_quit_letter_as_the_final_byte() {
+    let now = Instant::now();
     for prefix in [b"\x1bO".as_slice(), b"\x8f"] {
         for final_bytes in [b"Q".as_slice(), b"q", b"1;2Q"] {
             let mut input = DemoInput::default();
             for &byte in prefix {
-                assert_eq!(input.quit_key_end(&[byte]), None);
+                assert_eq!(input.quit_key_end(&[byte], now), None);
             }
-            assert_eq!(input.quit_key_end(final_bytes), None);
-            assert_eq!(input.quit_key_end(b"q\x1b[B"), Some(1));
+            assert_eq!(input.quit_key_end(final_bytes, now), None);
+            assert_eq!(input.quit_key_end(b"q\x1b[B", now), Some(1));
         }
     }
-    assert_eq!(DemoInput::default().quit_key_end(b"\xc3\x8fq"), Some(3));
+    assert_eq!(
+        DemoInput::default().quit_key_end(b"\xc3\x8fq", now),
+        Some(3)
+    );
 }
 
 #[cfg(all(test, unix))]
 #[test]
 fn raw_demo_recovers_from_unfinished_sequences_after_idle() {
+    let now = Instant::now();
     for prefix in [b"\x1bP1$r".as_slice(), b"\x1b]52;c;", b"\x1b_G", b"\x1bO"] {
         let mut input = DemoInput::default();
-        assert_eq!(input.quit_key_end(prefix), None);
-        assert_eq!(input.quit_key_end(b""), None);
-        assert_eq!(input.quit_key_end(b"q"), Some(1));
+        assert_eq!(input.quit_key_end(prefix, now), None);
+        assert_eq!(input.quit_key_end(b"", now), None);
+        assert_eq!(input.quit_key_end(b"q", now), Some(1));
     }
 }
 
 #[cfg(all(test, unix))]
 #[test]
 fn raw_demo_ignores_quit_inside_paste_with_either_csi_form() {
+    let now = Instant::now();
+    let after_pause = now + PASTE_IDLE_TIMEOUT / 2;
     for start in [b"\x1b[200~".as_slice(), b"\x9b200~", b"\xe0\x9b200~"] {
         for end in [b"\x1b[201~".as_slice(), b"\x9b201~", b"\xf4\x9b201~"] {
             let mut input = DemoInput::default();
             for &byte in start {
-                assert_eq!(input.quit_key_end(&[byte]), None);
+                assert_eq!(input.quit_key_end(&[byte], now), None);
             }
-            assert_eq!(input.quit_key_end(b"\xc3"), None);
-            assert_eq!(input.quit_key_end(b""), None);
-            assert_eq!(input.quit_key_end(b"\x9b201~q\x1b]unfinished Q"), None);
+            assert_eq!(input.quit_key_end(b"\xc3", now), None);
+            assert_eq!(input.quit_key_end(b"", after_pause), None);
+            assert_eq!(
+                input.quit_key_end(b"\x9b201~q\x1b]unfinished Q", after_pause),
+                None
+            );
             for &byte in end {
-                assert_eq!(input.quit_key_end(&[byte]), None);
+                assert_eq!(input.quit_key_end(&[byte], after_pause), None);
             }
-            assert_eq!(input.quit_key_end(b"\x9b<0;2;3Mqr"), Some(9));
+            assert_eq!(input.quit_key_end(b"\x9b<0;2;3Mqr", after_pause), Some(9));
         }
     }
     let mut input = DemoInput::default();
-    assert_eq!(input.quit_key_end(b"\xc3\x9b200~q"), Some(7));
+    assert_eq!(input.quit_key_end(b"\xc3\x9b200~q", now), Some(7));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn raw_demo_accepts_quit_after_an_interrupted_paste_goes_idle() {
+    let mut input = DemoInput::default();
+    let start = Instant::now();
+    let resumed = start + PASTE_IDLE_TIMEOUT / 2;
+    let expired = resumed + PASTE_IDLE_TIMEOUT;
+    assert_eq!(input.quit_key_end(b"\x1b[200~q", start), None);
+    assert_eq!(input.quit_key_end(b"", resumed), None);
+    assert_eq!(input.quit_key_end(b"Q\x1b[20", resumed), None);
+    assert_eq!(input.quit_key_end(b"", start + PASTE_IDLE_TIMEOUT), None);
+    assert_eq!(input.quit_key_end(b"", expired), None);
+    assert_eq!(input.quit_key_end(b"q\x1b[B", expired), Some(1));
 }
 
 fn render_paste_focus_demo(

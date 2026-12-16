@@ -334,7 +334,7 @@ main() {
                 ;;
             --data-home)
                 shift
-                [ "$#" -gt 0 ] || die "--data-home requires a directory"
+                [ "$#" -gt 0 ] && [ -n "$1" ] || die "--data-home requires a directory"
                 data_home=$1
                 ;;
             --uninstall)

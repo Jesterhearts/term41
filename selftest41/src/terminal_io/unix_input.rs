@@ -17,7 +17,9 @@ use signal_hook::SigId;
 
 use super::CLIPBOARD_REPLY_HEADERS;
 use super::DCS_REPLY_PREFIXES;
+use super::PASTE_IDLE_TIMEOUT;
 use super::PasteEnd;
+use super::PendingPaste;
 use super::Reply;
 use super::ReplyTail;
 use super::StringEnd;
@@ -33,7 +35,6 @@ const ESCAPE_DELAY: Duration = Duration::from_millis(25);
 const MAX_CSI_BYTES: usize = 1024;
 const PASTE_START: &[u8] = b"\x1b[200~";
 const MAX_PASTE_BYTES: usize = 1024 * 1024;
-const PASTE_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 // Leave room for the longest terminator and one byte to detect overflow.
 const MAX_PASTE_FRAME_BYTES: usize = MAX_PASTE_BYTES + b"\x1b[201~".len() + 1;
 
@@ -310,11 +311,6 @@ struct EventDecoder {
     clipboard_prefix_deadline: Option<Instant>,
     discard_csi: bool,
     paste: Option<PendingPaste>,
-}
-
-struct PendingPaste {
-    end: PasteEnd,
-    idle_until: Instant,
 }
 
 impl EventDecoder {
@@ -688,6 +684,35 @@ mod tests {
             );
             assert_eq!(decoder.clipboard_prefix_deadline, expectation);
             assert!(decoder.finish_escape(Instant::now()).is_none());
+        }
+    }
+
+    #[test]
+    fn timed_out_clipboard_query_discards_a_split_reply_before_polling_keys() {
+        use std::io::Write;
+
+        for prefix_read_by_query in [false, true] {
+            let (mut terminal, tty) = UnixStream::pair().unwrap();
+            let mut input = Input::from_tty(tty.into()).unwrap();
+            if prefix_read_by_query {
+                terminal.write_all(b"\x1b").unwrap();
+            }
+            assert!(
+                input
+                    .read_reply(&Reply::Osc52, Instant::now() + Duration::from_millis(50))
+                    .unwrap()
+                    .is_empty()
+            );
+            if !prefix_read_by_query {
+                terminal.write_all(b"\x1b").unwrap();
+            }
+            assert_eq!(input.poll_event(ESCAPE_DELAY * 2).unwrap(), None);
+
+            terminal.write_all(b"]52;c;cQ==\x07j").unwrap();
+            assert_eq!(
+                input.poll_event(Duration::from_secs(1)).unwrap(),
+                Some(Event::Key(KeyCode::Char('j').into()))
+            );
         }
     }
 

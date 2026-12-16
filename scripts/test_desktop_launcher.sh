@@ -147,6 +147,14 @@ lock_name=.term41-desktop-assets.lock
         test -f "$fallback/$file"
     done
 
+    if install_with_cargo_paths --data-home '' --uninstall; then
+        echo 'The installer accepted an empty uninstall directory' >&2
+        exit 1
+    fi
+    for file in applications/com.jesterhearts.term41.desktop applications/term41.desktop "$svg" "$png"; do
+        test -f "$fallback/$file"
+    done
+
     install_with_cargo_paths --data-home "$XDG_DATA_HOME" --exec '/bin/true'
     fallback_lock="$fallback/$lock_name"
     lock_inode=$(stat -c '%d:%i' "$fallback_lock")
