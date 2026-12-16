@@ -24,6 +24,7 @@ pub(super) use self::document::completed_document_blocks;
 pub(super) use self::document::document_row_for_local_row;
 pub(super) use self::document::local_row_for_document_row;
 pub(super) use self::page_memory::PageMemory;
+pub(super) use self::page_memory::available_page_count;
 pub(super) use self::page_memory::deactivate_page_memory;
 pub(super) use self::page_memory::ensure_page_memory;
 pub(super) use self::page_memory::page_memory_active;
@@ -1042,6 +1043,7 @@ pub(super) fn clear_visible(
 }
 
 fn reset_alt_entry_state(screen: &mut Screen) {
+    screen.active_display = ActiveDisplay::Main;
     screen.cursor = Cursor::default();
     screen.fg = screen.grid.default_fg;
     screen.fg_index = screen.grid.default_fg_source;
@@ -2955,6 +2957,20 @@ mod integration_tests {
         assert_eq!(term.active.attrs, font41::attrs::CellAttrs::default());
         assert_eq!(term.active.underline_color, None);
         assert!(term.active.cursor_visible);
+    }
+
+    #[test]
+    fn alt_screen_1049_reentry_routes_output_to_the_main_display() {
+        let mut term = TestTerm::new(8, 4, 100, 16, 8);
+        term.process(b"\x1b[?1049h\x1b[2$~\x1b[1$}OLD");
+        assert_eq!(status_line_text(&term).unwrap().trim_end(), "OLD");
+
+        term.process(b"\x1b[?1049l\x1b[?1049hMAIN");
+        assert_eq!(term.row_text(0), "MAIN    ");
+        assert_eq!(status_line_text(&term).unwrap().trim_end(), "");
+
+        term.process(b"\x1b[1$}NEW");
+        assert_eq!(status_line_text(&term).unwrap().trim_end(), "NEW");
     }
 
     #[test]

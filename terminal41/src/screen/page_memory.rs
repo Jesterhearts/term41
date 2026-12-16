@@ -34,6 +34,17 @@ fn page_count_for_lines(lines_per_page: u32) -> u32 {
     (144 / lines_per_page.max(1)).max(1)
 }
 
+/// Return the current or initial page count without activating page memory.
+pub(crate) fn available_page_count(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> u32 {
+    screen.page_memory.as_ref().map_or_else(
+        || page_count_for_lines(viewport.rows),
+        PageMemory::page_count,
+    )
+}
+
 pub(crate) fn page_memory_active(screen: &Screen) -> bool {
     screen.page_memory.is_some()
 }

@@ -159,7 +159,12 @@ pub(super) fn apply(
             source_page,
             destination,
         } => {
-            if *source_page > 1 || destination.page > 1 {
+            let last_page = (*source_page).max(destination.page);
+            // Activation leaves scrollback, so check both pages first.
+            if u32::from(last_page) > screen::available_page_count(screen, viewport) {
+                return;
+            }
+            if last_page > 1 {
                 screen::ensure_page_memory(screen, viewport);
             }
             *source_page
@@ -283,6 +288,28 @@ mod tests {
         assert_eq!(term.cell_char(0, 0), 'Z', "page 1 receives the copy");
         term.process(b"\x1b[1U");
         assert_eq!(term.cell_char(0, 0), 'Z', "page 2 keeps the source cell");
+    }
+
+    #[test]
+    fn deccra_rejects_unavailable_pages_without_leaving_scrollback() {
+        let mut term = TestTerm::new_80x24();
+        for _ in 0..25 {
+            term.process(b"X\r\n");
+        }
+        assert_eq!(term.scroll_viewport_up(1), 1);
+
+        for command in [b"\x1b[1;1;1;1;7;1;1;1$v", b"\x1b[1;1;1;1;1;1;1;7$v"] {
+            term.process(command);
+            assert!(term.active.page_memory.is_none());
+            assert_eq!(term.active.offset, 1);
+        }
+    }
+
+    #[test]
+    fn deccra_can_initialize_page_memory_to_copy_to_the_last_available_page() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"X\x1b[1;1;1;1;1;1;1;6$v\x1b[6 P");
+        assert_eq!(term.cell_char(0, 0), 'X');
     }
 
     #[test]

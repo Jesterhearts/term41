@@ -42,14 +42,18 @@ pub(super) fn apply_private_modes(
         .filter_map(|group| group.first())
         .filter_map(|&value| PrivateMode::try_from(value).ok());
     for mode in modes {
-        let enable = match operation {
-            PrivateModeOperation::Set(enable) => enable,
-            PrivateModeOperation::Save => {
+        let enable = match (&operation, mode) {
+            (PrivateModeOperation::Set(enable), _) => *enable,
+            // Like xterm, ?1048s and ?1048r directly save and restore the
+            // cursor using the same slot as ?1048h and ?1048l.
+            (PrivateModeOperation::Save, PrivateMode::SaveCursor) => true,
+            (PrivateModeOperation::Restore, PrivateMode::SaveCursor) => false,
+            (PrivateModeOperation::Save, _) => {
                 let enabled = private_mode_enabled(&state, mode);
                 state.saved_modes.insert(mode, enabled);
                 continue;
             }
-            PrivateModeOperation::Restore => {
+            (PrivateModeOperation::Restore, _) => {
                 let Some(enable) = private_mode_to_restore(&state, mode) else {
                     continue;
                 };

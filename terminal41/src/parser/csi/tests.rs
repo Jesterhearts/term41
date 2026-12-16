@@ -580,6 +580,28 @@ fn saved_private_modes_restore_both_set_and_reset_states() {
 }
 
 #[test]
+fn private_mode_1048_save_and_restore_operate_on_the_cursor_slot() {
+    for (save, restore) in [
+        (b"\x1b[?1048s", b"\x1b[?1048l"),
+        (b"\x1b[?1048h", b"\x1b[?1048r"),
+    ] {
+        let mut term = TestTerm::new_80x24();
+        // Save twice to make sure the operation replaces any previous cursor.
+        term.process(b"\x1b[2;3H");
+        term.process(save);
+        term.process(b"\x1b[4;5H");
+        term.process(save);
+        assert_eq!(term.cursor(), (3, 4));
+
+        for _ in 0..2 {
+            term.process(b"\x1b[6;7H");
+            term.process(restore);
+            assert_eq!(term.cursor(), (3, 4));
+        }
+    }
+}
+
+#[test]
 fn private_mode_dispatch_uses_only_the_first_value_in_each_group() {
     let mut t = TestTerm::new_80x24();
     t.process(b"\x1b[?2004:1004;9999:1004h\x1b[??1004h");
