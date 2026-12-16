@@ -62,6 +62,7 @@ use super::copy_active_selection_to_clipboard;
 use super::emit_host_input;
 use super::extend_selection_to_mouse;
 use super::layout_snapshot;
+use super::paste::MAX_EDITOR_PASTE_BYTES;
 use super::refresh_selection_autoscroll_direction;
 use super::request_permission;
 use super::send;
@@ -274,6 +275,10 @@ pub(crate) fn insert_command_editor_text(
         return Ok(false);
     }
 
+    // Count the original bytes so newline normalization also stays bounded.
+    if target.command_editor.len_after_insert(text.len()) > MAX_EDITOR_PASTE_BYTES {
+        return Err("Paste exceeds the command editor size limit");
+    }
     apply_input(
         &mut target.command_editor,
         super::command_editor::editor_paste_input(text),

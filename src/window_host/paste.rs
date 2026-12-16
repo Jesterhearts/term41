@@ -330,6 +330,8 @@ pub(super) fn cancel_rejected_paste_submit(
 // Bound how long later terminal writes can wait for the clipboard.
 const LOCAL_PASTE_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_RAW_PASTE_REVIEW_BYTES: usize = 16 * 1024;
+// The editor rebuilds syntax spans for the whole draft on the window thread.
+pub(super) const MAX_EDITOR_PASTE_BYTES: usize = 64 * 1024;
 // The Find matcher builds a prefix table for the entire query on each edit.
 const MAX_FIND_PASTE_QUERY_BYTES: usize = 16 * 1024;
 const RAW_PASTE_REVIEW_IDLE: Duration = Duration::from_secs(60);
@@ -2099,6 +2101,89 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn editor_paste_cannot_grow_the_draft_past_its_byte_limit() {
+        let mut fixture = EditorPastePty::with_draft();
+        let oversized = "a ".repeat(MAX_EDITOR_PASTE_BYTES / 2 + 1);
+        let at_limit = format!("{}é", "x".repeat(MAX_EDITOR_PASTE_BYTES - "echo é".len()));
+        for (clipboard, expected_draft, expected_input, rejected) in [
+            (oversized.as_str(), "echo ".to_owned(), "|".to_owned(), true),
+            (
+                at_limit.as_str(),
+                format!("echo {at_limit}"),
+                format!("{at_limit}|"),
+                false,
+            ),
+            ("z", format!("echo {at_limit}"), "|".to_owned(), true),
+        ] {
+            fixture.request_paste(clipboard);
+            if rejected {
+                fixture.type_key(Key::Character(" discarded".into()));
+                fixture.type_key(Key::Named(NamedKey::Enter));
+            }
+            fixture.deliver_clipboard_reply();
+            if rejected {
+                fixture.expect_toast(
+                    "Paste exceeds the command editor size limit; queued input canceled",
+                );
+            }
+            assert_eq!(
+                fixture.host.render.input_state.lock().command_editor_views[&fixture.tab].text,
+                expected_draft
+            );
+            assert_eq!(fixture.capture_input(), expected_input.as_bytes());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn oversized_deferred_editor_paste_cancels_the_queued_submit() {
+        let mut fixture = EditorPastePty::with_draft();
+        fixture.request_paste("one");
+        assert_eq!(
+            super::super::insert_command_editor_text(
+                &mut fixture.host,
+                fixture.tab,
+                "a ".repeat(MAX_EDITOR_PASTE_BYTES / 2 + 1),
+            ),
+            Ok(false)
+        );
+        fixture.type_key(Key::Named(NamedKey::Enter));
+        fixture.deliver_clipboard_reply();
+        fixture.expect_toast("Paste exceeds the command editor size limit; queued input canceled");
+        assert_eq!(fixture.capture_input(), b"one|");
+        assert_eq!(
+            fixture.host.render.input_state.lock().command_editor_views[&fixture.tab].text,
+            "echo one"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bracketed_terminal_paste_can_exceed_the_editor_limit() {
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?2004h");
+        term.clipboard = clip41::Clipboard::in_memory();
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let text = "a ".repeat(MAX_EDITOR_PASTE_BYTES / 2 + 1);
+        begin_raw_paste_test(&mut host, tab, &text);
+        let timeout = Duration::from_secs(5);
+        dispatch_local_paste_reply(&mut host, &replies, timeout);
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, timeout),
+            format!("\x1b[200~{text}\x1b[201~|").as_bytes()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn disabling_the_editor_cancels_a_pending_paste_and_dependent_input() {
         let mut fixture = EditorPastePty::with_draft();
         fixture.request_paste("one");
@@ -2275,7 +2360,7 @@ mod tests {
                 term.process(b"\x1b[?2004h");
             }
             term.clipboard = clip41::Clipboard::in_memory();
-            let text = "p".repeat(1024 * 1024);
+            let text = "p".repeat(MAX_EDITOR_PASTE_BYTES);
             term.clipboard.set(ClipboardKind::Clipboard, &text);
             let (endpoint, _pty, mut reader) = test_pty(tab, term.inner, &script);
             let timeout = Duration::from_secs(5);

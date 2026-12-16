@@ -261,6 +261,19 @@ impl CommandEditor {
         self.buffer.is_empty()
     }
 
+    /// Return the byte length after replacing the current selection with an
+    /// insert.
+    pub fn len_after_insert(
+        &self,
+        inserted_bytes: usize,
+    ) -> usize {
+        let replaced_bytes = self.selection.map_or(0, |selection| {
+            let (start, end) = selection.ordered();
+            end - start
+        });
+        (self.buffer.len() - replaced_bytes).saturating_add(inserted_bytes)
+    }
+
     pub fn view(
         &self,
         settings: &EditorSettings,

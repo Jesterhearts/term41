@@ -835,6 +835,11 @@ Notes:
   through term41 while inline editing is active. Path completion understands single- and
   double-quoted arguments and escapes spaces for unquoted paths.
 
+  A paste into the editor may leave at most 64 KiB in the draft. The limit counts the draft bytes
+  that remain after replacing any selection, plus the pasted bytes before newline normalization. If
+  the paste is too large, the draft stays as it was and queued input, including Enter to submit the
+  command, is canceled.
+
   The command palette supports argument-bearing commands whose labels end in `:`. Text after the
   colon is treated as the argument; for example, `Open new window in dir: Documents` launches a new
   window with `Documents` resolved relative to the active session's current directory, and
