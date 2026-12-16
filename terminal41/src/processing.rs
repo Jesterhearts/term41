@@ -295,8 +295,10 @@ impl TerminalProcessor {
         data: &[u8],
         mut budget: Option<&mut BatchBudget<'_>>,
     ) -> (usize, TerminalEffects) {
+        let standalone = matches!(access, TerminalAccess::Exclusive(_));
         let terminal = access.terminal();
         let viewport_before = (terminal.viewport.cols, terminal.viewport.rows);
+        let mut viewport_changed_during_batch = false;
         let mut effects = TerminalEffects::default();
         // Committed host changes precede the commands in this PTY batch,
         // including commands that disable future reports.
@@ -390,7 +392,17 @@ impl TerminalProcessor {
                         {
                             access.terminal().settle_scrollback();
                         }
+                        let check_viewport = !viewport_changed_during_batch
+                            && matches!(
+                                &action,
+                                Action::CsiDispatch { .. } | Action::EscDispatch { .. }
+                            );
                         pending = apply::apply(&mut access, action, &mut effects);
+                        if check_viewport {
+                            let viewport = &access.terminal().viewport;
+                            viewport_changed_during_batch =
+                                viewport_before != (viewport.cols, viewport.rows);
+                        }
                         match pending {
                             dispatch::PendingApplication::ResetTextEncoding => {
                                 parser.reset_text_encoding();
@@ -460,13 +472,15 @@ impl TerminalProcessor {
         terminal.settle_scrollback();
         // A VT command can change the text area even if the host cannot
         // honor the accompanying window-size request.
-        if viewport_before != (terminal.viewport.cols, terminal.viewport.rows) {
+        // Mode 2048 may also have reported an intermediate size even if the
+        // final viewport matches the one at the start of the batch.
+        if viewport_before != (terminal.viewport.cols, terminal.viewport.rows)
+            || (viewport_changed_during_batch && terminal.unreported_text_area_size().is_some())
+        {
             effects.text_area_changed = true;
             // A live session publishes mode 2048 only after the PTY confirms
             // the new size. Standalone parser users have no PTY to synchronize.
-            if budget.is_none()
-                && let Some(size) = terminal.record_text_area_resize()
-            {
+            if standalone && let Some(size) = terminal.record_text_area_resize() {
                 size.write_resize_report(terminal.modes.c1_mode, &mut effects.host_bytes);
             }
         }
@@ -494,9 +508,60 @@ impl TerminalProcessor {
 #[cfg(test)]
 mod tests {
     use config41::ProgramAllowlist;
+    use parking_lot::Mutex;
 
     use super::*;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn in_band_resize_reports_final_size_after_a_round_trip_in_one_batch() {
+        let mut term = TestTerm::new_80x24();
+
+        term.process(b"\x1b[1$~\x1b[?2048h\x1b[0$~");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b[48;23;80;368;640t\x1b[48;24;80;384;640t"
+        );
+
+        term.process(b"\x1b[1$~\x1b[0$~");
+        assert!(term.take_pending_output().is_empty());
+    }
+
+    #[test]
+    fn in_band_resize_waits_for_pty_confirmation_after_a_round_trip_in_one_batch() {
+        let terminal = Mutex::new(TestTerm::new_80x24().inner);
+        let mut terminal = terminal.lock();
+        let mut processor = TerminalProcessor::new();
+        let start = Instant::now();
+        let mut budget = BatchBudget {
+            deadline: start + std::time::Duration::from_secs(1),
+            now: &|| start,
+            remaining_repeats: 1024,
+        };
+
+        let data = b"\x1b[1$~\x1b[?2048h\x1b[0$~";
+        let (consumed, effects) = processor.process(
+            TerminalAccess::Shared(&mut terminal),
+            data,
+            Some(&mut budget),
+        );
+        assert_eq!(consumed, data.len());
+        assert!(effects.text_area_changed);
+        assert_eq!(effects.host_bytes, b"\x1b[48;23;80;368;640t");
+
+        let (_, effects) = processor.process(
+            TerminalAccess::Shared(&mut terminal),
+            b"x",
+            Some(&mut budget),
+        );
+        assert!(!effects.text_area_changed);
+        assert!(effects.host_bytes.is_empty());
+
+        terminal.queue_resize_report();
+        let mut effects = TerminalEffects::default();
+        drain_host_reports(&mut terminal, &mut effects);
+        assert_eq!(effects.host_bytes, b"\x1b[48;24;80;384;640t");
+    }
 
     #[test]
     fn macro_drains_incomplete_utf8_before_resuming_its_caller() {

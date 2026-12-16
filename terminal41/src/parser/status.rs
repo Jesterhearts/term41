@@ -30,6 +30,7 @@ pub(crate) fn execute_status(
             if let Some(status) = status_line_mut(screen) {
                 let last_col = status.row.len().saturating_sub(1);
                 status.cursor.col = status.cursor.col.min(last_col).saturating_sub(1);
+                status.last_char = None;
             }
         }
         AsciiControlBytes::HorizontalTab => {
@@ -37,6 +38,7 @@ pub(crate) fn execute_status(
             if let Some(status) = status_line_mut(screen) {
                 let cols = status.row.len().max(1);
                 status.cursor.col = next_tab_stop(&tab_stops, status.cursor.col, cols);
+                status.last_char = None;
             }
         }
         AsciiControlBytes::LineFeed
@@ -44,11 +46,13 @@ pub(crate) fn execute_status(
         | AsciiControlBytes::FormFeed => {
             if newline_mode && let Some(status) = status_line_mut(screen) {
                 status.cursor.col = 0;
+                status.last_char = None;
             }
         }
         AsciiControlBytes::CarriageReturn => {
             if let Some(status) = status_line_mut(screen) {
                 status.cursor.col = 0;
+                status.last_char = None;
             }
         }
         AsciiControlBytes::ShiftOut => screen.charset.set_gl(charset::GraphicSetSlot::G1),
@@ -76,6 +80,12 @@ pub(crate) fn apply_status_line_csi(
             | StatusLineCsiAction::EraseChars { .. }
     ) {
         status.cursor.col = status.cursor.col.min(cols - 1);
+    }
+    if !matches!(
+        action,
+        StatusLineCsiAction::SetGraphicsRendition { .. }
+            | StatusLineCsiAction::RepeatLastChar { .. }
+    ) {
         status.last_char = None;
     }
     let cursor = &mut status.cursor;
@@ -210,6 +220,25 @@ mod tests {
                 assert_eq!(line.cursor.col, main.cursor_col(), "{data:?}");
                 assert_eq!(line.row.cells(), main.visible_row(0).cells(), "{data:?}");
             }
+        }
+    }
+
+    #[test]
+    fn status_line_cursor_motion_cancels_repeat() {
+        use crate::test_support::TestTerm;
+
+        for movement in [
+            "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1b[1G", "\x1b[H", "\x1b[d", "\x08", "\t",
+            "\r", "\n",
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.process(format!("\x1b[20h\x1b[2$~\x1b[1$}}AB{movement}\x1b[b").as_bytes());
+            let line = term.active.status_line.as_ref().unwrap();
+            assert_eq!(&line.row.cells()[..3], ["A", "B", " "], "{movement:?}");
+            assert!(
+                line.row.cells()[3..].iter().all(|cell| cell == " "),
+                "{movement:?}"
+            );
         }
     }
 

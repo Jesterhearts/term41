@@ -611,14 +611,16 @@ impl Terminal {
     }
 
     pub(crate) fn record_text_area_resize(&mut self) -> Option<crate::report::TextAreaSize> {
+        let size = self.unreported_text_area_size()?;
+        self.modes.in_band_resize = Some(size);
+        Some(size)
+    }
+
+    pub(crate) fn unreported_text_area_size(&self) -> Option<crate::report::TextAreaSize> {
         let last_size = self.modes.in_band_resize?;
         let size =
             crate::report::TextAreaSize::new(&self.viewport, (self.cell_width, self.cell_height));
-        if size == last_size {
-            return None;
-        }
-        self.modes.in_band_resize = Some(size);
-        Some(size)
+        (size != last_size).then_some(size)
     }
 
     /// Mark every cached terminal row dirty. UI code should call this after

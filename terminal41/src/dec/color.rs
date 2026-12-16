@@ -17,6 +17,8 @@ pub const DEC_COLOR_TABLE_SIZE: usize = 256;
 pub const DEC_ALT_TEXT_COMBINATIONS: usize = 16;
 const DEC_COLOR_SPACE_HLS: u16 = 1;
 const DEC_COLOR_SPACE_RGB: u16 = 2;
+// DEC places blue at 0 degrees and red at 120. HSL places red at 0.
+const DEC_HUE_OFFSET: f32 = 120.0;
 pub(crate) const DEFAULT_TEXT_FG_INDEX: u8 = 7;
 pub(crate) const DEFAULT_TEXT_BG_INDEX: u8 = 0;
 
@@ -386,7 +388,7 @@ fn restore_color(
             if x > 360 || y > 100 || z > 100 {
                 return None;
             }
-            let hue = RgbHue::from_degrees(x as f32);
+            let hue = RgbHue::from_degrees(x as f32 - DEC_HUE_OFFSET);
             let lightness = y as f32 / 100.0;
             let saturation = z as f32 / 100.0;
             let hsl = Hsl::new(hue, saturation, lightness);
@@ -398,9 +400,15 @@ fn restore_color(
 
 fn rgb_to_hls(color: Srgb<u8>) -> (u16, u16, u16) {
     let hsl = Hsl::from_color(color.into_format::<f32>());
-    let hue = hsl.hue.into_degrees().rem_euclid(360.0).round() as u16;
     let lightness = (hsl.lightness * 100.0).round().clamp(0.0, 100.0) as u16;
     let saturation = (hsl.saturation * 100.0).round().clamp(0.0, 100.0) as u16;
+    let hue = if saturation == 0 {
+        0
+    } else {
+        (hsl.hue.into_degrees() + DEC_HUE_OFFSET)
+            .round()
+            .rem_euclid(360.0) as u16
+    };
     (hue, lightness, saturation)
 }
 

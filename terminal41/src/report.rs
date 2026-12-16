@@ -1059,12 +1059,26 @@ mod integration_tests {
     #[test]
     fn decctr_reports_current_color_table_in_hls() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.process(b"\x1b[2;1$u");
-        let expected = format!(
-            "\x1bP2$s{}\x1b\\",
-            report_color_table(&term.dec_color, DecColorSpace::Hls)
+        term.process(b"\x1bP2$p16;2;0;0;100/17;2;100;0;0/18;2;0;100;0\x1b\\\x1b[2;1$u");
+        let report = term.take_pending_output();
+        let payload = report
+            .strip_prefix(b"\x1bP2$s")
+            .unwrap()
+            .strip_suffix(b"\x1b\\")
+            .unwrap();
+        let entries: Vec<_> = payload
+            .split(|&byte| byte == b'/')
+            .skip(16)
+            .take(3)
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                b"16;1;0;50;100".as_slice(),
+                b"17;1;120;50;100",
+                b"18;1;240;50;100"
+            ]
         );
-        assert_eq!(term.take_pending_output(), expected.as_bytes());
     }
 
     #[test]
@@ -1163,8 +1177,17 @@ mod integration_tests {
     #[test]
     fn decctr_restore_accepts_hls_entries() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
-        term.process(b"\x1bP2$p4;1;240;40;0\x1b\\");
-        assert_eq!(term.dec_color.table[4], Srgb::new(102, 102, 102));
+        term.process(b"\x1bP2$p16;1;0;50;100/17;1;120;50;100/18;1;240;50;100/19;1;360;50;100/20;1;240;40;0\x1b\\");
+        assert_eq!(
+            term.dec_color.table[16..=20],
+            [
+                Srgb::new(0, 0, 255),
+                Srgb::new(255, 0, 0),
+                Srgb::new(0, 255, 0),
+                Srgb::new(0, 0, 255),
+                Srgb::new(102, 102, 102),
+            ]
+        );
     }
 
     #[test]
@@ -1290,8 +1313,9 @@ mod integration_tests {
             term.process(download);
             term.process(restore);
             term.process(b"#\x0e#");
-            let actual: Vec<_> = term.row_text(0).chars().take(2).collect();
-            assert_eq!(actual, [soft94, expected_96]);
+            let cells = &term.visible_row(0).cells()[..2];
+            assert_eq!(cells[0].chars().next(), Some(soft94));
+            assert_eq!(cells[1].chars().next(), Some(expected_96));
         }
     }
 
