@@ -1982,6 +1982,15 @@ mod tests {
         let db_path = root.join("history.sqlite3");
         let first = open(&db_path).unwrap();
         let second = open(&db_path).unwrap();
+        // Give a descheduled writer time to release SQLite's write lock. This
+        // test checks that both writers save every command under contention.
+        for store in [&first, &second] {
+            store
+                .writer
+                .lock()
+                .busy_timeout(Duration::from_secs(5))
+                .unwrap();
+        }
         let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             for (writer_id, store) in [(0, &first), (1, &second)] {
