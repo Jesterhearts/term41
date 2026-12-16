@@ -261,17 +261,20 @@ pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
     };
     let mut guard = target.terminal.lock();
     let terminal = &mut *guard;
-    if super::mouse::terminal_scene_is_frozen(target, terminal) {
-        return false;
-    }
-    let mut new_sel = extend_mouse_selection(target, terminal, cell, false);
+    let frozen = super::mouse::terminal_scene_is_frozen(target, terminal);
+    let mut new_sel = if frozen {
+        None
+    } else {
+        extend_mouse_selection(target, terminal, cell, false)
+    };
     let scene = target.route.presented.lock();
     if let Some(scene) = scene.as_ref()
-        && !terminal.matches_render_snapshot(&scene.snapshot)
+        && (frozen || !terminal.matches_render_snapshot(&scene.snapshot))
     {
-        // Moving the live highlight also dirties the snapshot. Compare the
-        // proposed text so highlight-only lag can keep using the live
-        // selection.
+        // Synchronized output can change or clear the live selection while
+        // the same text is still on screen. Keep extending the presented drag.
+        // For ordinary lag, compare text so highlight changes alone do not
+        // force a switch away from the live selection.
         let snapshot = &scene.snapshot;
         let live_capture;
         let selection = if terminal
@@ -281,18 +284,20 @@ pub(crate) fn extend_selection_to_mouse(host: &mut WindowHost) -> bool {
             host.mouse.live_drag_anchor.as_ref()
         } else {
             live_capture = CapturedSelection::from_live(snapshot.clone(), terminal);
-            live_capture.as_ref()
+            live_capture
+                .as_ref()
+                .or(host.mouse.live_drag_anchor.as_ref().filter(|_| frozen))
         };
         if let Some(extended) =
             selection.and_then(|selection| extend_presented_selection(host, selection, snapshot))
         {
             let live_text = selection_text(new_sel.as_ref(), terminal.active());
-            if extended.text() != live_text.as_deref() {
+            if frozen || extended.text() != live_text.as_deref() {
                 terminal.clear_selection();
                 *target.route.captured_selection.lock() = Some(Arc::new(extended));
                 return true;
             }
-        } else {
+        } else if !frozen {
             let Some((col, _, row)) = super::mouse::captured_selection_cell(host, snapshot) else {
                 return false;
             };

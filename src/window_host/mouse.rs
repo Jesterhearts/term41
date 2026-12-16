@@ -718,7 +718,10 @@ fn handle_popup_mouse_input(
     if tab_open || (left_press && gutter_open) || opened {
         host.notify_interaction_changed();
     }
-    if in_gutter || (left_press && (tab_open || gutter_open)) {
+    if in_gutter
+        || left_press && gutter_open
+        || tab_open && (left_press || button == MouseButton::Right)
+    {
         MouseHandling::Handled
     } else {
         MouseHandling::Unhandled
@@ -1124,6 +1127,9 @@ pub(super) fn handle_terminal_mouse_input(
                     extend_mouse_selection(target, &terminal, (col, viewport_row), true)
             {
                 terminal.set_selection(Some(selection));
+                host.mouse.live_drag_anchor = snapshot.and_then(|snapshot| {
+                    terminal41::selection::CapturedSelection::from_live(snapshot, &terminal)
+                });
                 drop(terminal);
                 begin_selection_drag(
                     host,
@@ -1147,16 +1153,13 @@ pub(super) fn handle_terminal_mouse_input(
                     mode,
                 )
             };
-            host.mouse.live_drag_anchor = snapshot
-                .filter(|_| {
-                    selection
-                        .as_ref()
-                        .is_some_and(|selection| selection.is_empty())
-                })
-                .and_then(|snapshot| {
-                    let (col, _, row) = captured_selection_cell(host, &snapshot)?;
-                    terminal41::selection::CapturedSelection::start(snapshot, row, col, mode)
-                });
+            host.mouse.live_drag_anchor =
+                snapshot
+                    .filter(|_| selection.is_some())
+                    .and_then(|snapshot| {
+                        let (col, _, row) = captured_selection_cell(host, &snapshot)?;
+                        terminal41::selection::CapturedSelection::start(snapshot, row, col, mode)
+                    });
             terminal.set_selection(selection);
             drop(terminal);
             begin_selection_drag(
@@ -3368,6 +3371,42 @@ mod displayed_selection_tests {
     use crate::window_host::test_support::headless_host;
     use crate::window_host::test_support::test_pty;
 
+    #[test]
+    fn right_click_outside_tab_context_menu_dismisses_it_without_pasting() {
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
+        let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_order = vec![tab];
+            state.tab_count = 1;
+            state.last_presented_tab = Some(tab);
+        }
+        host.metrics.window_size = (640, 408);
+        let right_click = |host: &mut WindowHost| {
+            handle_mouse_input(host, true, MouseButton::Right, false);
+            handle_mouse_input(host, false, MouseButton::Right, false);
+        };
+        handle_cursor_moved(&mut host, 20.0, 10.0, false);
+        right_click(&mut host);
+        assert!(host.render.input_state.lock().tab_context_menu.is_some());
+
+        handle_cursor_moved(&mut host, 400.0, 200.0, false);
+        right_click(&mut host);
+        assert!(host.render.input_state.lock().tab_context_menu.is_none());
+        assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
+
+        right_click(&mut host);
+        assert!(host.input.endpoints[&tab].pending_local_paste.is_some());
+    }
+
     fn tracking_exit_during_presentation_lag(
         synchronized: bool,
         resumes_editor: bool,
@@ -4005,9 +4044,17 @@ mod displayed_selection_tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn drag_started_live_copies_the_displayed_row_after_output_changes() {
+        drag_started_live_copies_the_displayed_row(false);
+    }
+
+    #[test]
+    fn drag_started_live_extends_on_the_displayed_scene_during_synchronized_output() {
+        drag_started_live_copies_the_displayed_row(true);
+    }
+
+    fn drag_started_live_copies_the_displayed_row(synchronized: bool) {
         for drag_before_update in [false, true] {
             let (mut host, _) = headless_host();
             let tab = TabId(1);
@@ -4052,8 +4099,14 @@ mod displayed_selection_tests {
             }
             let endpoint = &host.input.endpoints[&tab];
             assert!(endpoint.route.captured_selection.lock().is_none());
-            terminal41::TerminalProcessor::new()
-                .process_bytes(&mut endpoint.terminal.lock(), b"\x1b[2;1Hsecret");
+            {
+                let mut terminal = endpoint.terminal.lock();
+                let mut processor = terminal41::TerminalProcessor::new();
+                if synchronized {
+                    processor.process_bytes(&mut terminal, b"\x1b[?2026h\x1b[1;1Hhidden");
+                }
+                processor.process_bytes(&mut terminal, b"\x1b[2;1Hsecret");
+            }
 
             handle_cursor_moved(&mut host, 41.0, first_row_y + 16.0, false);
             handle_mouse_input(&mut host, false, MouseButton::Left, false);

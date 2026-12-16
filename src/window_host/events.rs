@@ -1141,6 +1141,10 @@ impl WindowHost {
                 if !f {
                     super::paste::note_input_after_paste(self);
                     self.cancel_overlay_mouse_press();
+                    self.cancel_stale_ime_owner(ImeOwner::Canceled);
+                    // A new preedit can start after refocus even if the backend
+                    // never sent an empty preedit or Ime::Disabled.
+                    self.keyboard.ime_preedit_active = false;
                     self.cancel_pending_tab_input(
                         "Queued input canceled when the window lost focus",
                     );
@@ -1980,6 +1984,40 @@ mod ime_tests {
             capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
             b"|"
         );
+    }
+
+    #[test]
+    fn focus_loss_cancels_active_tab_composition_without_ime_disabled() {
+        for delayed_commit in [false, true] {
+            let (mut host, _) = headless_host();
+            let tab = TabId(1);
+            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            host.handle_window_event(WindowEvent::Focused(true), false);
+            host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
+            assert!(host.render.input_state.lock().preedit.is_some());
+
+            host.handle_window_event(WindowEvent::Focused(false), false);
+            assert!(host.render.input_state.lock().preedit.is_none());
+            host.handle_window_event(WindowEvent::Focused(true), false);
+            if delayed_commit {
+                host.handle_window_event(
+                    WindowEvent::Ime(Ime::Preedit(String::new(), None)),
+                    false,
+                );
+                host.handle_window_event(WindowEvent::Ime(Ime::Commit("stale".into())), false);
+            }
+            host.handle_window_event(WindowEvent::Ime(Ime::Preedit("fresh".into(), None)), false);
+            assert!(host.render.input_state.lock().preedit.is_some());
+            host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
+
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(
+                capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+                b"fresh|"
+            );
+        }
     }
 
     #[test]
