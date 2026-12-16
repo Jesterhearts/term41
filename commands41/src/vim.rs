@@ -478,11 +478,11 @@ fn vim_paste(
     begin_text_edit(editor);
     editor.cursor = cursor;
     replace_selection_or_insert(editor, &text);
-    place_vim_paste_cursor(editor);
+    place_vim_cursor_on_inserted_text(editor);
     EditOutcome::Updated
 }
 
-pub(super) fn place_vim_paste_cursor(editor: &mut CommandEditor) {
+pub(super) fn place_vim_cursor_on_inserted_text(editor: &mut CommandEditor) {
     editor.cursor = previous_grapheme_boundary(&editor.buffer, editor.cursor).unwrap_or(0);
     normalize_vim_normal_cursor(editor);
 }
@@ -1115,6 +1115,36 @@ mod tests {
             assert_eq!(vim_text(&mut editor, "x"), EditOutcome::Updated);
             assert_eq!(editor.view(&settings).text, remainder);
         }
+    }
+
+    #[test]
+    fn vim_delete_after_ime_commit_removes_the_final_committed_grapheme() {
+        let settings = EditorSettings {
+            vim_mode: true,
+            ..EditorSettings::default()
+        };
+        let mut editor = CommandEditor::new();
+        let text = "界a\u{301}";
+
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::Insert(text.into()), &settings),
+            EditOutcome::Updated
+        );
+        let view = editor.view(&settings);
+        assert_eq!(view.text, text);
+        assert_eq!(view.cursor, "界".len());
+        assert_eq!(vim_text(&mut editor, "x"), EditOutcome::Updated);
+        assert_eq!(editor.view(&settings).text, "界");
+
+        assert_eq!(vim_text(&mut editor, "A"), EditOutcome::Updated);
+        assert!(editor.is_vim_insert_mode());
+        assert_eq!(
+            apply_input(&mut editor, EditorInput::Insert(text.into()), &settings),
+            EditOutcome::Updated
+        );
+        let view = editor.view(&settings);
+        assert_eq!(view.text, format!("界{text}"));
+        assert_eq!(view.cursor, view.text.len());
     }
 
     #[test]

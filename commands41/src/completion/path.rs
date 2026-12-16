@@ -14,8 +14,8 @@ use crate::shell_words::double_quoted_char_needs_escape;
 use crate::shell_words::double_quoted_escape_consumes;
 use crate::shell_words::fish_single_quoted_escape;
 use crate::shell_words::is_path_separator;
-use crate::shell_words::is_shell_assignment_name;
 use crate::shell_words::powershell_single_quote;
+use crate::shell_words::shell_assignment_value;
 use crate::shell_words::shell_segment_words_before;
 
 const POSIX_SINGLE_QUOTED_APOSTROPHE: &str = "'\\''";
@@ -340,17 +340,15 @@ fn has_unescaped_char(
 }
 
 fn bash_assignment_has_active_tilde(raw: &str) -> bool {
-    let Some((name, value)) = raw.split_once('=') else {
+    let Some(value) = shell_assignment_value(raw, PathCompletionSyntax::ShellEscapes) else {
         return false;
     };
-    let name = name.strip_suffix('+').unwrap_or(name);
     // Bash expands a tilde after the equals sign or a colon in an
     // assignment-like argument, even after the command name.
-    is_shell_assignment_name(name)
-        && (value.starts_with('~')
-            || has_unescaped_char(value, Some('\\'), |index, ch| {
-                ch == ':' && value[index + 1..].starts_with('~')
-            }))
+    value.starts_with('~')
+        || has_unescaped_char(value, Some('\\'), |index, ch| {
+            ch == ':' && value[index + 1..].starts_with('~')
+        })
 }
 
 fn decode_path_spelling(
@@ -364,7 +362,7 @@ fn decode_path_spelling(
         None => syntax != PathCompletionSyntax::Nushell,
     };
     let powershell = syntax == PathCompletionSyntax::ShellEscapes && escape_character == '`';
-    let history_expansion = syntax == PathCompletionSyntax::ShellEscapes
+    let bash_expansions = syntax == PathCompletionSyntax::ShellEscapes
         && escape_character == '\\'
         && quote != Some('\'');
     let mut out = String::new();
@@ -390,9 +388,10 @@ fn decode_path_spelling(
             }
         }
         // A suffix can activate a trailing dollar or bang. The path preview
-        // cannot escape characters already in the buffer.
+        // cannot escape characters already in the buffer, including backticks
+        // that start Bash command substitution.
         if (ch == '$' && quote != Some('\'') && syntax != PathCompletionSyntax::Nushell)
-            || (ch == '!' && history_expansion)
+            || (matches!(ch, '!' | '`') && bash_expansions)
         {
             return None;
         }
@@ -400,7 +399,7 @@ fn decode_path_spelling(
             let &(_, next) = chars.peek()?;
             let escapes_next =
                 quote != Some('"') || double_quoted_escape_consumes(next, ch, syntax);
-            if quote == Some('"') && history_expansion && next == '!' {
+            if quote == Some('"') && bash_expansions && next == '!' {
                 // Bash suppresses history expansion here but keeps the
                 // backslash.
                 out.push(ch);
@@ -1600,6 +1599,43 @@ mod tests {
             ("cat \"./report\\$", Some("final.txt")),
             ("cat './report$", Some("final.txt")),
             ("cat ./dir\\$final/f", Some("ile.txt")),
+        ] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+            assert_eq!(
+                editor.displayed_view(&settings).completion.as_deref(),
+                suffix,
+                "{typed}"
+            );
+            if suffix.is_none() {
+                assert_eq!(
+                    apply_input(&mut editor, EditorInput::Complete, &settings),
+                    EditOutcome::NoCompletion
+                );
+                assert_eq!(editor.view(&settings).text, typed);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bash_path_completion_requires_literal_backticks_in_the_typed_prefix() {
+        let root = unique_test_dir("backtick-path");
+        fs::create_dir_all(root.join("dir`name`")).unwrap();
+        fs::write(root.join("dir`name`/file.txt"), []).unwrap();
+        fs::write(root.join("report`name`.txt"), []).unwrap();
+        let settings = path_settings(root.clone());
+
+        for (typed, suffix) in [
+            ("cat ./report`", None),
+            ("cat \"./report`", None),
+            ("cat ./report`name`", None),
+            ("cat ./dir`name`/f", None),
+            ("cat ./report", Some("\\`name\\`.txt")),
+            ("cat ./report\\`", Some("name\\`.txt")),
+            ("cat \"./report\\`", Some("name\\`.txt")),
+            ("cat './report`", Some("name`.txt")),
+            ("cat ./dir\\`name\\`/f", Some("ile.txt")),
         ] {
             let mut editor = CommandEditor::new();
             apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);

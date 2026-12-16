@@ -148,7 +148,7 @@ pub(crate) fn first_command_word(
             remaining = &target[word.len()..];
         } else {
             let word = first_shell_word(remaining, escape_character, syntax)?;
-            if !is_shell_assignment(word) {
+            if shell_assignment_value(word, syntax).is_none() {
                 return Some(word);
             }
             remaining = &remaining[word.len()..];
@@ -252,7 +252,7 @@ pub(crate) fn shell_segment_words_before(
 
     let posix = is_posix_shell(escape_character, syntax);
     let supports_comments = supports_word_comments(escape_character, syntax);
-    let skip_assignments = supports_shell_assignments(escape_character, syntax);
+    let assignment_syntax = supports_shell_assignments(escape_character, syntax).then_some(syntax);
     let mut raw_start = 0;
     let mut chars = prefix.char_indices().peekable();
     while let Some((offset, ch)) = chars.next() {
@@ -320,7 +320,7 @@ pub(crate) fn shell_segment_words_before(
                     if redirect_fd {
                         word.clear();
                     } else {
-                        push_shell_word(&mut segment, &mut word, raw_word, skip_assignments);
+                        push_shell_word(&mut segment, &mut word, raw_word, assignment_syntax);
                     }
                     segment.redirect_target = true;
                     raw_start = offset + operator.len();
@@ -336,7 +336,7 @@ pub(crate) fn shell_segment_words_before(
                         &mut segment,
                         &mut word,
                         &prefix[raw_start..offset],
-                        skip_assignments,
+                        assignment_syntax,
                     );
                     raw_start = offset + ch.len_utf8();
                 } else if is_operator_char(ch) {
@@ -344,7 +344,7 @@ pub(crate) fn shell_segment_words_before(
                         &mut segment,
                         &mut word,
                         &prefix[raw_start..offset],
-                        skip_assignments,
+                        assignment_syntax,
                     );
                     segment.words.push(ch.to_string());
                     raw_start = offset + ch.len_utf8();
@@ -358,7 +358,7 @@ pub(crate) fn shell_segment_words_before(
         &mut segment,
         &mut word,
         &prefix[raw_start..],
-        skip_assignments,
+        assignment_syntax,
     );
     segment
 }
@@ -385,12 +385,14 @@ fn push_shell_word(
     segment: &mut ShellSegment,
     word: &mut String,
     raw_word: &str,
-    skip_assignments: bool,
+    assignment_syntax: Option<PathCompletionSyntax>,
 ) {
     if word.is_empty() && !raw_word.starts_with(['\'', '"']) {
         return;
     }
-    let assignment = skip_assignments && segment.words.is_empty() && is_shell_assignment(raw_word);
+    let assignment = segment.words.is_empty()
+        && assignment_syntax
+            .is_some_and(|syntax| shell_assignment_value(raw_word, syntax).is_some());
     if segment.redirect_target || assignment {
         segment.redirect_target = false;
         word.clear();
@@ -406,14 +408,20 @@ pub(crate) fn supports_shell_assignments(
     escape_character == '\\' && syntax != PathCompletionSyntax::Nushell
 }
 
-pub(crate) fn is_shell_assignment(raw_word: &str) -> bool {
-    let Some((name, _)) = raw_word.split_once('=') else {
-        return false;
+pub(crate) fn shell_assignment_value(
+    raw_word: &str,
+    syntax: PathCompletionSyntax,
+) -> Option<&str> {
+    let (name, value) = raw_word.split_once('=')?;
+    let name = if syntax == PathCompletionSyntax::ShellEscapes {
+        name.strip_suffix('+').unwrap_or(name)
+    } else {
+        name
     };
-    is_shell_assignment_name(name)
+    is_shell_assignment_name(name).then_some(value)
 }
 
-pub(crate) fn is_shell_assignment_name(name: &str) -> bool {
+fn is_shell_assignment_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()

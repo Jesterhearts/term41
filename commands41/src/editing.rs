@@ -106,8 +106,8 @@ fn apply_editor_input(
             completion::clear_completion_state(editor);
             replace_history_edit_with_draft(editor);
             replace_selection_or_insert(editor, &text);
-            if paste && settings.vim_mode && !editor.is_vim_insert_mode() {
-                crate::vim::place_vim_paste_cursor(editor);
+            if settings.vim_mode && !editor.is_vim_insert_mode() {
+                crate::vim::place_vim_cursor_on_inserted_text(editor);
             }
             EditOutcome::Updated
         }

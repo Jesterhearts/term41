@@ -1081,6 +1081,7 @@ mod tests {
     fn history_completes_command_words_after_leading_assignments_and_redirections() {
         for (command, prefix, expected) in [
             ("RUST_LOG=debug mytool test", "myt", "mytool"),
+            ("RUSTFLAGS+=-g mytool test", "myt", "mytool"),
             (
                 r#"2>>"my logs" RUST_LOG=debug <input mytool test"#,
                 "myt",

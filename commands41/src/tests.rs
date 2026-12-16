@@ -1261,6 +1261,9 @@ fn structured_command_completion_completes_subcommand() {
 
 #[test]
 fn shell_assignments_do_not_hide_command_or_subcommand_completions() {
+    use PathCompletionSyntax::Fish;
+    use PathCompletionSyntax::ShellEscapes;
+
     let mut settings = command_settings(&["cargo"]);
     settings.command_completions = vec![CommandCompletion {
         command: "cargo".into(),
@@ -1269,12 +1272,20 @@ fn shell_assignments_do_not_hide_command_or_subcommand_completions() {
             arguments: Vec::new(),
         }],
     }];
-    for (text, expected) in [
-        ("RUST_LOG=info car", Some("go")),
-        ("RUST_LOG='debug and info' cargo bu", Some("ild")),
-        ("'RUST_LOG=info' cargo bu", None),
-        ("cargo 'RUST_LOG=info' bu", None),
+    for (syntax, text, expected) in [
+        (ShellEscapes, "RUST_LOG=info car", Some("go")),
+        (
+            ShellEscapes,
+            "RUST_LOG='debug and info' cargo bu",
+            Some("ild"),
+        ),
+        (ShellEscapes, "RUSTFLAGS+=-g cargo bu", Some("ild")),
+        (ShellEscapes, "RUSTFLAGS\\+=-g cargo bu", None),
+        (ShellEscapes, "'RUST_LOG=info' cargo bu", None),
+        (ShellEscapes, "cargo 'RUST_LOG=info' bu", None),
+        (Fish, "RUSTFLAGS+=-g cargo bu", None),
     ] {
+        settings.path_completion_syntax = syntax;
         let mut editor = CommandEditor::new();
         apply_input(&mut editor, EditorInput::Insert(text.into()), &settings);
         assert_eq!(

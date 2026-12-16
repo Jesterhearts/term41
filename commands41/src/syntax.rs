@@ -1,6 +1,6 @@
 use crate::PathCompletionSyntax;
 use crate::shell_words::fish_single_quoted_escape;
-use crate::shell_words::is_shell_assignment;
+use crate::shell_words::shell_assignment_value;
 use crate::shell_words::supports_shell_assignments;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +108,7 @@ pub(crate) fn highlight_shell_with_escape(
         let end = unquoted_word_end(text, i, escape_character);
         let word = &text[i..end];
         if at_word_start && command_position && !redirect_target && skip_assignments {
-            assignment_word = is_shell_assignment(word);
+            assignment_word = shell_assignment_value(word, syntax).is_some();
         }
         let redirect_fd = at_word_start
             && word.bytes().all(|byte| byte.is_ascii_digit())
@@ -370,6 +370,7 @@ mod tests {
     fn leading_assignments_do_not_consume_command_position() {
         for text in [
             "FOO=bar cargo build",
+            "FOO+=bar cargo build",
             "FOO=\"$HOME\"/bin BAR=$PATH:baz cargo build",
             "echo x; FOO=bar cargo build",
         ] {

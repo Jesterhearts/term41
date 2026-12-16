@@ -51,7 +51,8 @@ pub struct EditorSettings {
     pub command_paths: std::sync::Arc<std::collections::BTreeMap<String, String>>,
     pub command_completions: Vec<CommandCompletion>,
     pub history_entries: Vec<HistoryEntry>,
-    /// Keep external pastes on a character in Vim normal mode.
+    /// Keep the cursor on a character after pastes and IME commits in Vim
+    /// normal mode.
     pub vim_mode: bool,
     pub current_dir: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
