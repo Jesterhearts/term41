@@ -28,7 +28,11 @@ pub fn toast(
         return overlay;
     }
     let popup_w = cells.len() as f32 * layout.cell_w + 2.0 * padding;
-    let popup_h = 3.0 * layout.cell_h;
+    let available_h = surface_h - layout.tab_bar_h;
+    let vertical_padding = layout
+        .cell_h
+        .min((available_h - layout.cell_h).max(0.0) * 0.5);
+    let popup_h = layout.cell_h + 2.0 * vertical_padding;
     let popup_x = surface_w - right_gap - popup_w;
     let popup_y = (surface_h - gap - popup_h).max(layout.tab_bar_h);
     overlay.card((popup_x, popup_y, popup_w, popup_h), style);
@@ -36,7 +40,7 @@ pub fn toast(
     overlay.labels.push(super::Label {
         cells,
         x: popup_x + padding,
-        y: popup_y + layout.cell_h,
+        y: popup_y + vertical_padding,
         color: style.text,
         round_y_up: false,
     });

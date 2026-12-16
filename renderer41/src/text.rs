@@ -539,6 +539,7 @@ pub(crate) fn preedit_window(
     cols: usize,
     fonts: &mut FontSystem,
 ) -> (usize, Vec<SmolStr>) {
+    let (start, end) = (start.min(end), start.max(end));
     let mut measure = |g: &str| label_columns(fonts, CellAttrs::empty(), g);
     let prefix = measured_cells(text, cols, &mut measure);
     let prefix_end: usize = prefix.iter().map(|cell| cell.len()).sum();
@@ -546,7 +547,7 @@ pub(crate) fn preedit_window(
         return (0, prefix);
     }
 
-    if !prefix.is_empty() && start.max(end) <= prefix_end {
+    if !prefix.is_empty() && end <= prefix_end {
         return (0, prefix);
     }
 
