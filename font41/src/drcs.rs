@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use smol_str::SmolStr;
+use smol_str::SmolStrBuilder;
+
 use crate::RasterizedGlyph;
 
 /// Sentinel font index used for DRCS glyphs in shaped output.
@@ -8,6 +11,10 @@ pub const FONT_INDEX: usize = usize::MAX - 1;
 /// Number of glyph slots in one DEC DRCS character set.
 pub const GLYPHS_PER_SET: u16 = 128;
 const PUA_BASE: u32 = 0xF0000;
+// An isolated cancel tag is invisible and keeps the slot id in one grapheme.
+// The suffix distinguishes a downloaded slot from an ordinary private-use
+// scalar.
+const CELL_SUFFIX: char = '\u{e007f}';
 
 /// Terminal geometry class used when selecting a DRCS glyph variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,26 +65,22 @@ pub fn fills_cell(
     resolve_glyph(context.glyphs, context.geometry, glyph_id).is_some_and(|glyph| glyph.full_cell)
 }
 
-/// Encode a DRCS glyph id as a private-use Unicode scalar.
+/// Encode the private-use scalar that identifies a slot within a DRCS cell.
+/// Use [`encode_cell`] to construct a cell for shaping.
 pub fn encode_char(glyph_id: u16) -> Option<char> {
     char::from_u32(PUA_BASE + glyph_id as u32)
 }
 
-pub fn encode_single(
-    cell: &str,
-    context: Option<Context<'_>>,
-) -> Option<u16> {
-    let glyph_id = private_use_glyph_id(cell)?;
-    let context = context?;
-    if resolve_glyph(context.glyphs, context.geometry, glyph_id).is_some() {
-        Some(glyph_id)
-    } else {
-        None
-    }
+/// Encode a slot written through a designated downloadable character set.
+pub fn encode_cell(glyph_id: u16) -> Option<SmolStr> {
+    let mut cell = SmolStrBuilder::new();
+    cell.push(encode_char(glyph_id)?);
+    cell.push(CELL_SUFFIX);
+    Some(cell.finish())
 }
 
-fn private_use_glyph_id(cell: &str) -> Option<u16> {
-    let mut chars = cell.chars();
+pub fn decode_cell(cell: &str) -> Option<u16> {
+    let mut chars = cell.strip_suffix(CELL_SUFFIX)?.chars();
     let ch = chars.next()?;
     if chars.next().is_some() {
         return None;
@@ -87,6 +90,22 @@ fn private_use_glyph_id(cell: &str) -> Option<u16> {
         return None;
     }
     Some((cp - PUA_BASE) as u16)
+}
+
+/// Strip the marker from a downloaded cell before copying or searching its
+/// text.
+pub fn cell_text(cell: &str) -> &str {
+    if decode_cell(cell).is_some() {
+        return &cell[..cell.len() - CELL_SUFFIX.len_utf8()];
+    }
+    cell
+}
+
+pub(crate) fn is_defined(
+    context: Context<'_>,
+    glyph_id: u16,
+) -> bool {
+    resolve_glyph(context.glyphs, context.geometry, glyph_id).is_some()
 }
 
 pub fn rasterize(
@@ -228,31 +247,10 @@ mod tests {
     }
 
     #[test]
-    fn encode_single_only_claims_active_drcs_glyphs() {
-        let glyph_id = 1;
-        let ch = encode_char(glyph_id).unwrap();
-
-        assert_eq!(private_use_glyph_id(&ch.to_string()), Some(glyph_id));
-        assert_eq!(encode_single(&ch.to_string(), None), None);
-
-        let glyphs: GlyphMap = Arc::new(HashMap::from([(
-            (GeometryClass::Col80Line24, glyph_id),
-            single_pixel_glyph(glyph_id),
-        )]));
-        let context = Context {
-            geometry: GeometryClass::Col80Line24,
-            glyphs: &glyphs,
-        };
-        assert_eq!(
-            encode_single(&ch.to_string(), Some(context)),
-            Some(glyph_id)
-        );
-        assert_eq!(encode_single(&ch.to_string(), None), None);
-    }
-
-    #[test]
-    fn encode_single_does_not_swallow_undefined_nerd_font_pua() {
-        assert_eq!(encode_single("\u{f0001}", None), None);
+    fn decode_requires_a_tagged_private_use_scalar() {
+        assert_eq!(decode_cell(&encode_cell(1).unwrap()), Some(1));
+        assert_eq!(decode_cell("\u{f0001}"), None);
+        assert_eq!(decode_cell("X\u{e007f}"), None);
     }
 
     #[test]

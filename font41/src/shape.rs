@@ -284,7 +284,13 @@ fn add_synthetic_glyphs(
                 y_offset: 0.0,
             });
             has_glyph[col] = true;
-        } else if let Some(glyph_id) = drcs::encode_single(cell, drcs) {
+        } else if let Some(glyph_id) = drcs::decode_cell(cell) {
+            // An undefined downloaded slot has no glyph, but still occupies a
+            // cell and must not fall through to Unicode font fallback.
+            has_glyph[col] = true;
+            if !drcs.is_some_and(|context| drcs::is_defined(context, glyph_id)) {
+                continue;
+            }
             result.push(ShapedGlyph {
                 glyph_id,
                 font_index: drcs::FONT_INDEX,
@@ -295,7 +301,6 @@ fn add_synthetic_glyphs(
                 x_advance: 0.0,
                 y_offset: 0.0,
             });
-            has_glyph[col] = true;
         }
     }
 }

@@ -1082,7 +1082,7 @@ mod tests {
         let mut definitions = std::collections::HashMap::new();
         for (slot, full_cell) in [true, false].into_iter().enumerate() {
             let glyph_id = slot as u16;
-            row.cells[slot] = SmolStr::new(font41::encode_drcs_char(glyph_id).unwrap().to_string());
+            row.cells[slot] = font41::encode_drcs_cell(glyph_id).unwrap();
             definitions.insert(
                 (geometry, glyph_id),
                 font41::DrcsGlyphDef {

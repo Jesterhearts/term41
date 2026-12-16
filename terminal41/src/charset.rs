@@ -513,7 +513,7 @@ fn translate_supplemental(
     byte: u8,
     dec_mcs: bool,
 ) -> Option<SmolStr> {
-    if byte == b' ' {
+    if dec_mcs && byte == b' ' {
         return None;
     }
     let code = byte as u32 + 0x80;
@@ -685,6 +685,16 @@ fn single_char(ch: char) -> SmolStr {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn latin1_in_gl_translates_space_to_nonbreaking_space() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            let mut term = crate::test_support::TestTerm::new_80x24();
+            term.process(mode);
+            term.process(b"\x1b.A\x1bn \x0f ");
+            assert_eq!(&term.visible_row(0).cells()[..2], &["\u{00a0}", " "]);
+        }
+    }
+
     use crate::test_support::TestTerm;
 
     #[test]

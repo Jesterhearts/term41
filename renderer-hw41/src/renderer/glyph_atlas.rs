@@ -799,9 +799,7 @@ mod tests {
     ) -> Option<GlyphSlot> {
         let geometry = font41::DrcsGeometryClass::Col80Line24;
         let shaped = fonts.shape_row_with_drcs(
-            &[smol_str::SmolStr::new(
-                font41::encode_drcs_char(id).unwrap().to_string(),
-            )],
+            &[font41::encode_drcs_cell(id).unwrap()],
             &[font41::attrs::CellAttrs::default()],
             Some(font41::DrcsContext { geometry, glyphs }),
         );

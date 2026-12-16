@@ -26,7 +26,7 @@ pub fn expand_to_word(
     let mut cell_byte_starts: Vec<usize> = Vec::with_capacity(row.cells.len() + 1);
     for cell in &row.cells {
         cell_byte_starts.push(text.len());
-        text.push_str(cell);
+        text.push_str(font41::drcs_cell_text(cell));
     }
     cell_byte_starts.push(text.len());
 

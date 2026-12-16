@@ -8,7 +8,7 @@ use font41::DRCS_GLYPHS_PER_SET;
 use font41::DrcsGeometryClass;
 use font41::DrcsGlyphDef;
 use font41::DrcsGlyphMap;
-use font41::encode_drcs_char;
+use font41::encode_drcs_cell;
 use smol_str::SmolStr;
 
 use crate::charset::CharacterSet;
@@ -303,8 +303,7 @@ pub fn translate_byte(
             byte - 0x20
         }
     };
-    let ch = encode_drcs_char(glyph_id(buffer_id, table_index as u16))?;
-    Some(SmolStr::new(ch.encode_utf8(&mut [0u8; 4]) as &str))
+    encode_drcs_cell(glyph_id(buffer_id, table_index as u16))
 }
 
 fn glyph_id(
@@ -527,6 +526,74 @@ mod integration_tests {
     }
 
     #[test]
+    fn undefined_soft_charset_slot_does_not_render_as_a_nerd_font_icon() {
+        let mut term = TestTerm::new_80x24();
+        term.process("\x1bP1;1{ @~\x1b\\\x1b( @!\"\x1b(B\u{f0001}".as_bytes());
+        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+
+        for is_defined in [false, true] {
+            let glyphs = term.drcs_render_glyphs();
+            let context = Some(font41::DrcsContext {
+                geometry: DrcsGeometryClass::Col80Line24,
+                glyphs: &glyphs,
+            });
+            let row = term.visible_row(0);
+            assert_eq!(term.cursor_col(), 3);
+            let shaped = fonts.shape_row_with_drcs(&row.cells()[..3], &row.attrs[..3], context);
+            let slot = shaped.iter().find(|glyph| glyph.col == 1);
+            if is_defined {
+                let slot = slot.unwrap();
+                assert_eq!(
+                    (slot.font_index, slot.glyph_id),
+                    (font41::DRCS_FONT_INDEX, 1)
+                );
+                let raster =
+                    fonts.rasterize_glyph_with_drcs(slot.font_index, slot.glyph_id, 1, context);
+                assert!(!raster.bitmap.is_empty());
+            } else {
+                assert!(slot.is_none());
+                term.process(b"\x1bP1;2;1{ @~\x1b\\");
+            }
+            let literal = shaped.iter().find(|glyph| glyph.col == 2).unwrap();
+            assert_ne!(literal.font_index, font41::DRCS_FONT_INDEX);
+        }
+    }
+
+    #[test]
+    fn soft_charset_cells_copy_and_search_without_the_internal_tag() {
+        use crate::selection::SelectionMode;
+        use crate::selection::selection_text;
+        use crate::selection::start_rendered_selection;
+        use crate::view::SearchAction;
+
+        let mut term = TestTerm::new_80x24();
+        term.process("\x1b[?1049h\x1bP1;1{ @~\x1b\\\x1b( @!\u{301}\x1b(BX".as_bytes());
+        let selected = start_rendered_selection(
+            term.active(),
+            term.viewport(),
+            true,
+            0,
+            0,
+            SelectionMode::Line,
+        );
+        assert_eq!(
+            selection_text(selected.as_ref(), term.active()).as_deref(),
+            Some("\u{f0000}X")
+        );
+        term.open_search();
+        term.update_search(SearchAction::Append("\u{f0000}X"));
+        term.refresh_search_matches(None);
+        assert_eq!(term.search.matches.len(), 1);
+        let matched = term.search.matches[0];
+        assert_eq!((matched.start_col, matched.end_col), (0, 1));
+
+        term.open_search();
+        term.update_search(SearchAction::Append("\u{e007f}"));
+        term.refresh_search_matches(None);
+        assert!(term.search.matches.is_empty());
+    }
+
+    #[test]
     fn decdld_empty_patterns_do_not_shift_the_following_glyphs() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1bP1;1;1;6;0;2;16;0{ @~;;@\x1b\\");
@@ -569,9 +636,9 @@ mod integration_tests {
         assert!(!glyphs.contains_key(&(wide_geometry, 0)));
         assert!(glyphs.contains_key(&(geometry, 1)));
         assert!(glyphs.contains_key(&(geometry, second_buffer)));
-        let actual: Vec<_> = term.row_text(0).chars().take(4).collect();
+        let actual = &term.visible_row(0).cells()[..4];
         let expected =
-            [0, second_buffer, second_buffer, 1].map(|id| font41::encode_drcs_char(id).unwrap());
+            [0, second_buffer, second_buffer, 1].map(|id| font41::encode_drcs_cell(id).unwrap());
         assert_eq!(actual, expected);
     }
 
@@ -588,10 +655,10 @@ mod integration_tests {
         assert!(glyphs.contains_key(&(geometry, 1)));
         assert!(!glyphs.contains_key(&(geometry, 2)));
         assert!(glyphs.contains_key(&(geometry, second_buffer)));
-        let actual: Vec<_> = term.row_text(0).chars().take(2).collect();
+        let actual = &term.visible_row(0).cells()[..2];
         assert_eq!(
             actual,
-            [0, second_buffer].map(|id| font41::encode_drcs_char(id).unwrap())
+            [0, second_buffer].map(|id| font41::encode_drcs_cell(id).unwrap())
         );
     }
 
@@ -804,9 +871,8 @@ mod integration_tests {
 
         for &byte in VTREX_GLYPH_BYTES {
             let glyph_id = byte as u16 - b'!' as u16;
-            let cell = font41::encode_drcs_char(glyph_id).unwrap().to_string();
             let shaped = font_system.shape_row_with_drcs(
-                &[smol_str::SmolStr::new(cell)],
+                &[font41::encode_drcs_cell(glyph_id).unwrap()],
                 &[font41::attrs::CellAttrs::default()],
                 Some(context),
             );

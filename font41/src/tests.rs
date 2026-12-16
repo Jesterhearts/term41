@@ -254,7 +254,7 @@ fn drcs_contexts_are_isolated_between_calls() {
     };
     let first = glyph_map(vec![255, 0, 0, 0]);
     let second = glyph_map(vec![0, 0, 0, 255]);
-    let cells = [SmolStr::new(encode_drcs_char(0).unwrap().to_string())];
+    let cells = [encode_drcs_cell(0).unwrap()];
     let attrs = [CellAttrs::default()];
     let render = |fonts: &mut FontSystem, glyphs| {
         let context = Some(DrcsContext { geometry, glyphs });
@@ -700,6 +700,22 @@ fn private_use_skips_system_discovery_and_unrelated_installed_faces() {
     let mut configured = fixture_system(db, Some("Symbols"));
     let glyphs = configured.shape_row(&cells[..1], &[CellAttrs::empty()]);
     assert_eq!((glyphs[0].font_index, glyphs[0].glyph_id), (0, 1));
+}
+
+#[test]
+fn undefined_downloaded_slot_does_not_claim_the_literal_nerd_font_symbol() {
+    let mut fonts = fixture_system(fontdb::Database::new(), None);
+    let cells = [encode_drcs_cell(1).unwrap(), SmolStr::new("\u{f0001}")];
+    let glyphs = DrcsGlyphMap::default();
+    let context = Some(DrcsContext {
+        geometry: DrcsGeometryClass::Col80Line24,
+        glyphs: &glyphs,
+    });
+    let shaped = fonts.shape_row_with_drcs(&cells, &[CellAttrs::empty(); 2], context);
+    assert_eq!(shaped.len(), 1);
+    let literal = &shaped[0];
+    assert_eq!(literal.col, 1);
+    assert_eq!(literal.font_index, fonts.fonts.final_font_index());
 }
 
 #[test]

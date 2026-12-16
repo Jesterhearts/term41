@@ -802,7 +802,7 @@ impl QueryMatcher {
         matches: &mut Vec<MatchSpan>,
     ) {
         for (col, cell) in cells.iter().enumerate() {
-            for &byte in cell.as_bytes() {
+            for &byte in font41::drcs_cell_text(cell).as_bytes() {
                 while !self.matched.is_empty() && byte != query[self.matched.len()] {
                     let remaining = self.prefixes[self.matched.len() - 1];
                     self.matched.drain(..self.matched.len() - remaining);

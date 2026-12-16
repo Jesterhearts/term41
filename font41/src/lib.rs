@@ -81,6 +81,8 @@ pub use self::drcs::GLYPHS_PER_SET as DRCS_GLYPHS_PER_SET;
 pub use self::drcs::GeometryClass as DrcsGeometryClass;
 pub use self::drcs::GlyphDef as DrcsGlyphDef;
 pub use self::drcs::GlyphMap as DrcsGlyphMap;
+pub use self::drcs::cell_text as drcs_cell_text;
+pub use self::drcs::encode_cell as encode_drcs_cell;
 pub use self::drcs::encode_char as encode_drcs_char;
 pub use self::drcs::fills_cell as drcs_fills_cell;
 pub use self::glyph_request::GlyphCacheKey;

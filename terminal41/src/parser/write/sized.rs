@@ -116,13 +116,13 @@ pub(crate) fn put_sized_text(
                     .or_else(|| try_extend_prev_main_cell(screen, viewport, cluster, false));
                 if let Some((text, width)) = extended {
                     set_target_last_char(screen, target, text, width);
+                    screen.grapheme_continuation = true;
                 }
             } else {
                 writer.write(screen, cluster, width);
             }
         }
     }
-    screen.grapheme_continuation = true;
 }
 
 struct SizedWriter<'a> {
@@ -277,6 +277,7 @@ impl SizedWriter<'_> {
                 crate::sized_grapheme_width(last),
             );
         }
+        screen.grapheme_continuation = true;
     }
 }
 
@@ -823,6 +824,19 @@ mod tests {
                 assert!(term.visible_row(row as u32).sized_text().is_empty());
             }
             assert_eq!(term.cursor(), (2, 1));
+        }
+    }
+
+    #[test]
+    fn rejected_sized_text_does_not_resume_graphemes_after_cursor_motion() {
+        for command in [b"\x1b]66;s=2;X\x07".as_slice(), b"\x1b]66;w=2;s=2;X\x07"] {
+            let mut term = TestTerm::new(8, 3, 10, 16, 8);
+            term.process(b"\x1b[?2027hA\x1b[1;2H\x1b#6");
+            term.process(command);
+            term.process("\u{0301}".as_bytes());
+
+            assert_eq!(term.visible_row(0).cells()[0], "A");
+            assert!(term.visible_row(0).sized_text().is_empty());
         }
     }
 

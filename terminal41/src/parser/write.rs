@@ -454,6 +454,7 @@ enum GraphemeExtension<'a> {
     Unicode(Option<&'a mut font41::GraphemeWidths>),
     Flag,
     VariationSelector16,
+    EmojiModifier,
 }
 
 fn extend_grapheme(
@@ -479,12 +480,16 @@ fn extend_grapheme(
     };
     let col = cell_anchor(&row.cells, tail);
     let old_width = cell_width_at(&row.cells, col);
-    if row.sized_text_at(tail).is_some() {
+    if row.sized_text_at(tail).is_some()
+        || font41::drcs_cell_text(&row.cells[col]) != row.cells[col]
+    {
         return false;
     }
     if col + old_width != end
         || (matches!(extension, GraphemeExtension::Flag)
             && !row.cells[col].ends_with(is_regional_indicator))
+        || (matches!(extension, GraphemeExtension::EmojiModifier)
+            && !row.cells[col].ends_with(is_emoji_modifier_base))
     {
         return false;
     }
@@ -495,7 +500,7 @@ fn extend_grapheme(
     builder.push_str(&row.cells[col]);
     builder.push_str(scalar);
     let combined = builder.finish();
-    if combined.graphemes(true).nth(1).is_some() {
+    if combined.graphemes(true).nth(1).is_some() || font41::drcs_cell_text(&combined) != combined {
         return false;
     }
 
@@ -510,7 +515,7 @@ fn extend_grapheme(
                 grapheme_width(&combined, row.attrs[col], widths).max(old_width)
             }
             GraphemeExtension::Flag => 2,
-            GraphemeExtension::VariationSelector16 => {
+            GraphemeExtension::VariationSelector16 | GraphemeExtension::EmojiModifier => {
                 let width = combined.width().min(2);
                 if width <= old_width || width <= row.cells[col].width() {
                     return false;
@@ -657,6 +662,8 @@ fn put_char_impl(
             Some(GraphemeExtension::VariationSelector16)
         } else if is_single_regional_indicator(&s) {
             Some(GraphemeExtension::Flag)
+        } else if is_single_emoji_modifier(&s) {
+            Some(GraphemeExtension::EmojiModifier)
         } else {
             None
         };
@@ -1516,13 +1523,16 @@ fn try_extend_row_cell(
         );
         return None;
     }
+    if font41::drcs_cell_text(prev) != prev.as_str() {
+        return None;
+    }
 
     let mut combined = SmolStrBuilder::new();
     combined.push_str(prev);
     combined.push_str(s);
     let combined = combined.finish();
 
-    if combined.graphemes(true).count() > 1 {
+    if combined.graphemes(true).count() > 1 || font41::drcs_cell_text(&combined) != combined {
         trace!(
             "Combined string {:?} is not a single grapheme, cannot combine",
             combined
@@ -1560,12 +1570,12 @@ fn is_legacy_emoji_zero_width_control(s: &str) -> bool {
 }
 
 fn legacy_emoji_scalar_width_override(s: &str) -> Option<usize> {
+    is_single_emoji_modifier(s).then_some(2)
+}
+
+fn is_single_emoji_modifier(s: &str) -> bool {
     let mut chars = s.chars();
-    let ch = chars.next()?;
-    if chars.next().is_some() {
-        return None;
-    }
-    is_emoji_modifier(ch).then_some(2)
+    chars.next().is_some_and(is_emoji_modifier) && chars.next().is_none()
 }
 
 fn is_zero_width_emoji_control(ch: char) -> bool {
@@ -1882,6 +1892,21 @@ mod tests {
         assert_eq!(row.cells[0].as_str(), "👍🏽");
         assert_eq!(row.cells[1].as_str(), "");
         assert_eq!(term.cursor_col(), 2);
+    }
+
+    #[test]
+    fn put_char_emoji_modifier_widens_a_text_presentation_base() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            let mut term = setup_term();
+            term.process(mode);
+            term.process("\u{261d}".as_bytes());
+            assert_eq!(term.cursor_col(), 1);
+            term.process("\u{1f3fd}X".as_bytes());
+
+            let row = term.visible_row(0);
+            assert_eq!(&row.cells()[..3], &["\u{261d}\u{1f3fd}", "", "X"]);
+            assert_eq!(term.cursor_col(), 3);
+        }
     }
 
     #[test]

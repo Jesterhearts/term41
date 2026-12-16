@@ -400,7 +400,7 @@ impl Row {
                 .fold(text_end, usize::max);
         }
         for cell in &self.cells[columns.start..end] {
-            output.push_str(cell);
+            output.push_str(font41::drcs_cell_text(cell));
         }
     }
 
