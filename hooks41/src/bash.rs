@@ -1,6 +1,5 @@
 use std::ffi::OsStr;
 use std::ffi::OsString;
-use std::fs;
 use std::io;
 use std::path::Path;
 
@@ -262,7 +261,8 @@ __term41_prompt_command_end'
   unset __term41_prompt_decl
 
   __term41_update_ps0
-  # Query at top level so Bash does not hide a user's existing DEBUG trap.
+  # Query in the same startup file that loaded the profiles. Sourcing another
+  # file can hide their DEBUG trap here when functrace is off.
   if [[ $- == *i* ]] || ! __term41_bash_supports_ps0; then
     __term41_install_debug "$(builtin trap -p DEBUG)"
   fi
@@ -280,8 +280,6 @@ pub(super) fn install(
     prompt_token: &str,
     environment: &HookEnvironment<'_>,
 ) -> io::Result<HookedCommand> {
-    let hook_path = write_hook(temp_dir, "term41.bash", BASH_HOOK, prompt_token)?;
-    let rc_path = temp_dir.join("bashrc");
     let bootstrap = if cfg!(unix) {
         // Bash ignores --rcfile in login shells, but POSIX startup reads ENV.
         // Switch back before running the normal Bash login profiles.
@@ -299,10 +297,8 @@ unset __TERM41_BASH_INIT __TERM41_BASH_ENV_SET __TERM41_BASH_ENV_VALUE __TERM41_
     } else {
         ""
     };
-    fs::write(
-        &rc_path,
-        format!(
-            r#"{bootstrap}if [ -r /etc/profile ]; then
+    let rc = format!(
+        r#"{bootstrap}if [ -r /etc/profile ]; then
   . /etc/profile
 fi
 for __term41_profile in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profile"; do
@@ -312,11 +308,10 @@ for __term41_profile in "$HOME/.bash_profile" "$HOME/.bash_login" "$HOME/.profil
   fi
 done
 unset __term41_profile
-. {}
+{BASH_HOOK}
 "#,
-            shell_quote(&hook_path)
-        ),
-    )?;
+    );
+    let rc_path = write_hook(temp_dir, "bashrc", &rc, prompt_token)?;
     if cfg!(unix) {
         let (present, value) = environment
             .bash_env
@@ -367,12 +362,10 @@ fn bash_option_requested(
     })
 }
 
-fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', r#"'\''"#))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     #[cfg(unix)]
     use crate::create_temp_dir;
@@ -400,7 +393,7 @@ mod tests {
         let rc = fs::read_to_string(installed.temp_dir.as_ref().unwrap().join("bashrc")).unwrap();
         assert!(rc.contains("/etc/profile"));
         assert!(rc.contains(".bash_profile"));
-        assert!(rc.contains("term41.bash"));
+        assert!(rc.contains("__term41_install_debug"));
     }
 
     #[cfg(unix)]
@@ -452,6 +445,54 @@ set -e
             .expect("run bash login hook test");
         assert!(output.status.success(), "{:?}", output);
         assert!(output.stdout.ends_with(b"1\noriginal $ENV\nfunction\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
+    fn hooked_bash_preserves_the_login_profiles_debug_trap() {
+        let installed = install_shell_hooks_with_environment(
+            detect_shell_path(Some(OsStr::new("bash"))),
+            HookEnvironment::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let home = installed.temp_dir.as_ref().unwrap();
+        fs::write(
+            home.join(".bash_profile"),
+            r#"shopt -u promptvars
+set +o history
+PS1='term41-test> '
+trap 'if [[ $BASH_COMMAND == false ]]; then printf "profile DEBUG ran\n"; fi' DEBUG
+"#,
+        )
+        .unwrap();
+        let input = home.join("commands");
+        fs::write(&input, "false\nexit 0\n").unwrap();
+        let command = installed.command();
+        let output = std::process::Command::new(&command.program)
+            .args(&command.args)
+            .stdin(fs::File::open(input).unwrap())
+            .env("HOME", home)
+            .env_remove("POSIXLY_CORRECT")
+            .env_remove("SHELLOPTS")
+            .env_remove("BASHOPTS")
+            .env_remove("PROMPT_COMMAND")
+            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+            .envs(command.env.iter().map(|(key, value)| (key, value)))
+            .output()
+            .expect("run bash login hook test");
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            stdout.matches("profile DEBUG ran\n").count(),
+            1,
+            "{stdout:?}"
+        );
+        let token = installed.prompt_token().unwrap();
+        let start = format!("C;term41={token};bash-history-unknown");
+        let end = format!("D;1;term41={token}");
+        assert_eq!(osc133_markers(&stdout), [start.as_str(), &end, &start]);
     }
 
     #[cfg(unix)]
@@ -1141,12 +1182,12 @@ type -t __term41_prompt_command"#,
     fn bash_reports_quoted_multiline_history_as_unframed_with_lithist_off() {
         let root = create_temp_dir().unwrap();
         let history = root.join("history");
+        let quoted_history = history.to_string_lossy().replace('\'', r#"'\''"#);
         let output = run_interactive_bash(
             &format!(
                 "unset HISTTIMEFORMAT HISTCONTROL \
-                 HISTIGNORE\nHISTFILE={}\nHISTSIZE=100\nHISTFILESIZE=100\nset -o history\nshopt \
-                 -s cmdhist\nshopt -u lithist",
-                shell_quote(&history),
+                 HISTIGNORE\nHISTFILE='{quoted_history}'\nHISTSIZE=100\nHISTFILESIZE=100\nset -o \
+                 history\nshopt -s cmdhist\nshopt -u lithist",
             ),
             "printf '%s\\n' 'first\necho quoted fragment\nlast'\nexit 0\n",
         );

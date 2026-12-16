@@ -750,12 +750,12 @@ Notes:
   and on disk, even if Bash saves some of those commands. Term41 also skips recording when Bash
   cannot report this setting at execution time (for example, with `promptvars` disabled).
 
-  For Zsh, term41 skips all new editor history entries if it detects a nonempty `HISTORY_IGNORE`, a
-  `zshaddhistory` function, or a nonempty `zshaddhistory_functions` list at the prompt or before the
-  command executes. It also skips recording if the Zsh integration cannot confirm that recording is
-  allowed. Zsh applies the pattern and runs its history hooks as usual. Term41 cannot tell which
-  commands a custom hook rejected or kept only in memory, so it skips all commands while the hook is
-  configured.
+  For Zsh, term41 skips all new editor history entries if it detects `HIST_IGNORE_SPACE`,
+  `HIST_NO_FUNCTIONS`, or `HIST_NO_STORE` at the prompt or before the command executes. The same
+  applies to a nonempty `HISTORY_IGNORE`, a `zshaddhistory` function, or a nonempty
+  `zshaddhistory_functions` list. Zsh applies its options, patterns, and hooks as usual. Term41
+  cannot tell which commands Zsh rejected or kept only in memory, so it skips recording when it
+  cannot confirm that recording is allowed.
 
   For PowerShell, term41 does not record new editor history entries, even for ordinary commands.
   PSReadLine does not report a per-command history decision to the integration hook, so term41

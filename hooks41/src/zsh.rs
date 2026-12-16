@@ -79,9 +79,10 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   }
 
   __term41_has_history_filter() {
-    # Zsh does not expose the history hook's decision to preexec. Leave
-    # custom hooks to Zsh, since they may reject a line or keep it only in memory.
-    [[ -n ${HISTORY_IGNORE:-} || -n ${zshaddhistory_functions[*]:-} ]] ||
+    # Preexec cannot tell which lines Zsh will save. For example, a leading
+    # space from an alias can exclude a command that was typed without one.
+    [[ -o hist_ignore_space || -o hist_no_functions || -o hist_no_store ||
+       -n ${HISTORY_IGNORE:-} || -n ${zshaddhistory_functions[*]:-} ]] ||
       'builtin' 'functions' zshaddhistory >/dev/null
   }
 
@@ -548,6 +549,87 @@ history_filter() {{
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Zsh on PATH; run the shell integration tests explicitly"]
+    fn hooked_zsh_respects_native_history_exclusion_options() {
+        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
+        let installed = install_shell_hooks_with_environment(
+            ShellDetection::Supported {
+                shell: Shell::Zsh,
+                path: program,
+            },
+            HookEnvironment::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let fixtures = installed.temp_dir.as_ref().unwrap();
+        let command = installed.command();
+        let token = installed.prompt_token().unwrap();
+        for (option, excluded) in [
+            ("hist_ignore_space", "private-alias"),
+            ("hist_no_functions", "private_function() { :; }"),
+            ("hist_no_store", "fc -l"),
+        ] {
+            let home = fixtures.join(option);
+            fs::create_dir(&home).unwrap();
+            fs::write(
+                home.join(".zshrc"),
+                format!(
+                    r#"HISTFILE=$HOME/history
+HISTSIZE=100
+SAVEHIST=100
+setopt inc_append_history {option}
+unset HISTORY_IGNORE
+alias private-alias=' print -r -- expanded-private-alias'
+"#
+                ),
+            )
+            .unwrap();
+            let input = home.join("commands");
+            fs::write(
+                &input,
+                format!(
+                    "true initial-history\n{excluded}\nunsetopt {option}\ntrue \
+                     ordinary-history\nexit 0\n"
+                ),
+            )
+            .unwrap();
+            let output = std::process::Command::new(&command.program)
+                .args(&command.args)
+                .arg("-di")
+                .stdin(fs::File::open(input).unwrap())
+                .current_dir(&home)
+                .env("TERM", "dumb")
+                .env("HOME", &home)
+                .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+                .envs(command.env.iter().map(|(key, value)| (key, value)))
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{option}: {output:?}");
+            let history = fs::read_to_string(home.join("history")).unwrap();
+            assert_eq!(
+                history,
+                format!("true initial-history\nunsetopt {option}\ntrue ordinary-history\nexit 0\n"),
+                "{option}"
+            );
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            if option == "hist_ignore_space" {
+                assert!(stdout.contains("expanded-private-alias\n"), "{stdout:?}");
+            }
+            let markers: Vec<_> = osc133_markers(&stdout)
+                .into_iter()
+                .filter(|marker| marker.starts_with("C;"))
+                .collect();
+            let filtered = format!("C;term41={token};zsh-history-filtered");
+            let ordinary = format!("C;term41={token};zsh-history");
+            assert_eq!(
+                markers,
+                [&filtered, &filtered, &filtered, &ordinary, &ordinary],
+                "{option}: {stdout:?}"
+            );
         }
     }
 
