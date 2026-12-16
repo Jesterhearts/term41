@@ -53,13 +53,23 @@ pub(crate) fn apply_script_status_line(
             let base_generation = existing
                 .as_ref()
                 .map_or(snap.generation, |row| row.generation);
-            let row = local_status_line_row(
+            let mut row = local_status_line_row(
                 text,
                 snap.viewport_cols,
                 screen_row,
-                script_status_row_generation(generation, base_generation),
+                base_generation,
                 &snap.palette,
             );
+            // A frozen scene may already contain the replacement. Preserve its
+            // generation when repainting it would produce exactly the same row.
+            if base_generation & SCRIPT_STATUS_GENERATION_BIT != 0
+                && existing
+                    .as_ref()
+                    .is_some_and(|existing| existing.as_ref() == &row)
+            {
+                return;
+            }
+            row.generation = script_status_row_generation(generation, base_generation);
             if let Some(existing) = existing {
                 *existing = row.into();
             } else {
@@ -144,6 +154,22 @@ mod tests {
             before.rows.last().expect("before status row").generation,
             after.rows.last().expect("after status row").generation
         );
+    }
+
+    #[test]
+    fn replacing_a_previously_painted_status_keeps_its_generation_until_it_changes() {
+        let mut snap = snapshot_with_status_row(1);
+        let status = StatusText::Replace("ok".to_owned());
+        apply_script_status_line(&mut snap, Some(&status), 1);
+        let painted_generation = snap.rows[0].generation;
+
+        apply_script_status_line(&mut snap, Some(&status), 1);
+        assert_eq!(snap.rows[0].generation, painted_generation);
+
+        let status = StatusText::Replace("changed".to_owned());
+        apply_script_status_line(&mut snap, Some(&status), 2);
+        assert_eq!(snap.rows[0].cells.concat(), "changed ");
+        assert_ne!(snap.rows[0].generation, painted_generation);
     }
 
     #[cfg(unix)]

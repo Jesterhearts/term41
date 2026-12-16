@@ -384,9 +384,12 @@ impl PreparedTerminalFrame {
         if presented
             && matches!(
                 self.source,
-                TerminalFrameSource::Live | TerminalFrameSource::NewCapture
+                TerminalFrameSource::Live
+                    | TerminalFrameSource::NewCapture
+                    | TerminalFrameSource::PreviousPresentation
             )
         {
+            // A reused scene can still contain a freshly painted status row.
             route.commit_presentation(self.scene.clone());
         }
     }
@@ -541,11 +544,25 @@ fn synchronized_status_refresh_preserves_host_text_and_does_not_repeat_script_te
     assert_eq!(status_text(&resized), original_status);
 
     let host_writable = prepare(&publish(b"\x1b[2$~\x1b[1$}host status\x1b[0$}", 80));
+    assert!(host_writable.source == TerminalFrameSource::PreviousPresentation);
     assert_eq!(
         host_writable.scene.snapshot.status_display,
         StatusDisplayKind::HostWritable
     );
     assert_eq!(status_text(&host_writable).trim_end(), "host status");
+    host_writable.commit_if_presented(&tab.route, true);
+
+    let failed = prepare(&publish(b"\x1b[1$}\rfailed draw\x1b[0$}", 80));
+    assert_eq!(status_text(&failed).trim_end(), "failed draw");
+    failed.commit_if_presented(&tab.route, false);
+
+    let resized = prepare(&publish(b"", 100));
+    assert!(resized.source == TerminalFrameSource::PreviousPresentation);
+    assert_eq!(
+        resized.scene.snapshot.status_display,
+        StatusDisplayKind::HostWritable
+    );
+    assert_eq!(status_text(&resized).trim_end(), "host status");
 }
 
 #[cfg(all(test, unix))]

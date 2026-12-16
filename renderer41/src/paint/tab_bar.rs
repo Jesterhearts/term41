@@ -21,6 +21,7 @@ use crate::text::measured_cells;
 use crate::text::truncate_label;
 
 const MAX_TAB_WIDTH: f32 = 30.0;
+const NEW_TAB_BUTTON_CELLS: f32 = 4.0;
 
 pub struct TabBarPlan {
     base_bg: Srgb<u8>,
@@ -734,8 +735,8 @@ pub fn build_tab_bar_layout(
     let buttons_region_w = (cell_w * BUTTONS_REGION_CELLS).min(surface_w);
     let min_drag_region_w = cell_w * MIN_TITLEBAR_DRAG_CELLS;
     let tabs_region_w = (surface_w - buttons_region_w - min_drag_region_w).max(0.0);
-    let new_tab_button_w = if tabs_region_w >= 4.0 * cell_w {
-        4.0 * cell_w
+    let new_tab_button_w = if tabs_region_w >= (tab_count as f32 + NEW_TAB_BUTTON_CELLS) * cell_w {
+        NEW_TAB_BUTTON_CELLS * cell_w
     } else {
         0.0
     };
@@ -1002,6 +1003,32 @@ mod tests {
                     let center = region.x + region.width * 0.5;
                     assert!((0.0..width).contains(&center));
                     assert_eq!(layout.hover_at(center), region.button);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn widening_past_the_new_tab_threshold_keeps_existing_tabs_clickable() {
+        let cell_w = 8.0;
+        for tab_count in [1, 2, 5] {
+            let button_threshold = 16 + tab_count;
+            for cells in 15..=button_threshold {
+                let layout = build_tab_bar_layout(tab_count, cells as f32 * cell_w, cell_w);
+                for (i, tab) in layout.tabs.iter().enumerate() {
+                    assert_eq!(
+                        layout.hover_at(tab.x + tab.width * 0.5),
+                        Some(TabBarHover::Tab(i))
+                    );
+                }
+                let button = layout.new_tab_button;
+                if cells == button_threshold {
+                    assert_eq!(
+                        layout.hover_at(button.x + button.width * 0.5),
+                        Some(TabBarHover::NewTab)
+                    );
+                } else {
+                    assert_eq!(button.width, 0.0);
                 }
             }
         }
@@ -1339,7 +1366,10 @@ mod tests {
             activity: None,
             drag_left: None,
         })];
-        for (width, visible) in [(160.0, false), (170.0, true)] {
+        for (width, label_budget, tooltip_visible) in
+            [(120.0, 0, false), (160.0, 2, true), (170.0, 0, true)]
+        {
+            let mut fonts = test_fonts();
             let plan = build_tab_bar_plan(
                 &tabs,
                 &ColorPalette::default(),
@@ -1347,10 +1377,15 @@ mod tests {
                 Some(TabBarHover::Tab(0)),
                 false,
                 width,
-                &mut test_fonts(),
+                &mut fonts,
             );
-            assert!(plan.tabs[0].label.is_empty());
-            assert_eq!(plan.tooltip.is_some(), visible);
+            let label_width: usize = plan.tabs[0]
+                .label
+                .graphemes(true)
+                .map(|grapheme| label_columns(&mut fonts, CellAttrs::empty(), grapheme))
+                .sum();
+            assert!(label_width <= label_budget);
+            assert_eq!(plan.tooltip.is_some(), tooltip_visible);
         }
     }
 }
