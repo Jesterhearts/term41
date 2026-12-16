@@ -153,12 +153,7 @@ pub(crate) fn apply_terminal_effects(
         enqueue_persistent_command_history(host, request, key);
     }
     if let Err(error) = reply_result {
-        let message = if error.kind() == std::io::ErrorKind::WouldBlock {
-            "Terminal replies were dropped: the input queue is full"
-        } else {
-            "Terminal replies were dropped: the writer is closed"
-        };
-        show_toast(host, message);
+        show_pty_reply_error(host, error);
     }
     if let Some((cols, rows)) = resize_request
         && host.input.active_tab == Some(tab_id)
@@ -185,6 +180,18 @@ pub(crate) fn apply_terminal_effects(
     if host.input.active_tab == Some(tab_id) || has_cached_editor_view {
         refresh_command_editor_view_for_tab(host, tab_id);
     }
+}
+
+pub(super) fn show_pty_reply_error(
+    host: &mut WindowHost,
+    error: std::io::Error,
+) {
+    let message = if error.kind() == std::io::ErrorKind::WouldBlock {
+        "Terminal replies were dropped: the input queue is full"
+    } else {
+        "Terminal replies were dropped: the writer is closed"
+    };
+    show_toast(host, message);
 }
 
 pub(crate) fn report_terminal_focus(

@@ -1475,6 +1475,9 @@ mod tests {
         transfer.stop_target_renderer(target_renderer);
         transfer.finish_restoration(MOVED);
         let source = transfer.app.windows.get_mut(&transfer.origin.id).unwrap();
+        let effects = terminal41::TerminalProcessor::new()
+            .process_bytes(&mut source.input.endpoints[&MOVED].terminal.lock(), b"");
+        source.handle_tab_message(MOVED, TabMessage::TerminalEffects(effects));
         source
             .input
             .endpoints

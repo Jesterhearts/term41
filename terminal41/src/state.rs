@@ -73,6 +73,9 @@ pub struct Terminal {
     /// A burst of resizes can replace this report before the thread wakes.
     pub(crate) pending_resize_report: Vec<u8>,
 
+    /// Permission replies awaiting delivery by the terminal thread.
+    pub(crate) pending_host_replies: Vec<u8>,
+
     /// Configured palette change reports awaiting delivery by the terminal
     /// thread.
     pub(crate) pending_color_scheme_reports: Vec<u8>,
@@ -266,6 +269,7 @@ impl Terminal {
             pending_clipboard_read: Default::default(),
             modes: TerminalModes::new(),
             pending_resize_report: Vec::new(),
+            pending_host_replies: Vec::new(),
             pending_color_scheme_reports: Vec::new(),
             view_hidden: false,
             pending_visibility_reports: Vec::new(),

@@ -14,7 +14,9 @@ use super::PermissionRequest;
 use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
+use super::WindowMessage;
 use super::close_gutter_popup;
+use super::input::show_pty_reply_error;
 use super::paste::resolve_raw_paste;
 use super::show_toast;
 use super::stop_selection_drag;
@@ -184,7 +186,7 @@ fn resolve_permission_request(
         }
         PermissionRequest::SaveDownloadCopy { .. } => {}
         PermissionRequest::OpenLink(url) if decision == PermissionDecision::Allow => {
-            drop(open::that_in_background(&url));
+            launch_browser(host, move || open::that(url));
         }
         PermissionRequest::OpenLink(_) => {}
         PermissionRequest::RawPaste {
@@ -192,6 +194,25 @@ fn resolve_permission_request(
             target,
             text,
         } => resolve_raw_paste(host, tab_id, requested_at, target, &text, decision),
+    }
+}
+
+fn launch_browser(
+    host: &mut WindowHost,
+    open: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+) {
+    let proxy = host.render.event_proxy.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("open-link".to_owned())
+        .spawn(move || {
+            if let Err(error) = open() {
+                proxy.send_event(WindowMessage::ShowToast(format!(
+                    "Could not open link in browser: {error}"
+                )));
+            }
+        })
+    {
+        show_toast(host, format!("Could not open link in browser: {error}"));
     }
 }
 
@@ -229,7 +250,7 @@ fn resolve_kitty_file_request(
     request: KittyFileRequest,
     decision: PermissionDecision,
 ) {
-    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
+    let Some(target) = host.input.endpoints.get(&tab_id) else {
         return;
     };
     if decision == PermissionDecision::Allow && request.allowed_by(&target.terminal.lock()) {
@@ -260,9 +281,7 @@ fn resolve_kitty_file_request(
         }
         warn!("Kitty image file worker is busy");
     }
-    let effects = target.terminal.lock().deny_kitty_file_request(request);
-    unpark_thread_if_started(&target.terminal_thread);
-    let _ = target.writer.write_reply(&effects.host_bytes);
+    finish_kitty_file_request(host, tab_id, request.reject());
 }
 
 fn queue_kitty_file_job(job: impl FnOnce() + Send + 'static) -> bool {
@@ -284,20 +303,26 @@ fn queue_kitty_file_job(job: impl FnOnce() + Send + 'static) -> bool {
     .is_some_and(|sender| sender.try_send(Box::new(job)).is_ok())
 }
 
-pub(super) fn apply_approved_kitty_file(
+pub(super) fn finish_kitty_file_request(
     host: &mut WindowHost,
     tab_id: TabId,
     file: PreparedKittyFile,
 ) {
-    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
+    let Some(target) = host.input.endpoints.get(&tab_id) else {
         return;
     };
     if target.route.exited.load(Ordering::Acquire) {
         return;
     }
-    let effects = target.terminal.lock().apply_prepared_kitty_file(file);
+    let queued = {
+        let mut terminal = target.terminal.lock();
+        let effects = terminal.apply_prepared_kitty_file(file);
+        terminal.queue_host_reply(&effects.host_bytes)
+    };
     unpark_thread_if_started(&target.terminal_thread);
-    let _ = target.writer.write_reply(&effects.host_bytes);
+    if let Err(error) = queued {
+        show_pty_reply_error(host, error);
+    }
 }
 
 pub(crate) fn request_permission(
@@ -535,12 +560,28 @@ pub(crate) fn discard_tab_permissions(
 #[cfg(test)]
 mod tests {
     use config41::PermissionPolicy;
+    #[cfg(unix)]
+    use terminal41::TerminalProcessor;
     use terminal41::test_support::TestTerm;
 
     use super::super::test_support::headless_host;
     #[cfg(unix)]
     use super::super::test_support::test_pty;
     use super::*;
+
+    #[cfg(unix)]
+    const KITTY_FILE_QUERY: &[u8] = b"\x1b_Ga=q,t=f,f=32,s=1,v=1,i=7;L3RtcC9pbWFnZS5yZ2Jh\x1b\\";
+
+    #[cfg(unix)]
+    fn drain_terminal_replies(
+        host: &mut WindowHost,
+        tab_id: TabId,
+        processor: &mut TerminalProcessor,
+    ) {
+        let effects =
+            processor.process_bytes(&mut host.input.endpoints[&tab_id].terminal.lock(), b"");
+        host.handle_tab_message(tab_id, TabMessage::TerminalEffects(effects));
+    }
 
     fn clipboard_approvals(bytes: &[u8]) -> Vec<ClipboardApproval> {
         let mut term = TestTerm::new_80x24();
@@ -617,6 +658,100 @@ mod tests {
         );
     }
 
+    #[test]
+    fn browser_launch_failure_reaches_the_window() {
+        let (mut host, events) = headless_host();
+        launch_browser(&mut host, || {
+            Err(std::io::Error::other("no browser available"))
+        });
+        let event = events
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let crate::app::AppEvent::Window(_, message @ WindowMessage::ShowToast(_)) = event else {
+            panic!("expected a browser failure toast");
+        };
+        host.handle_message(message).unwrap();
+        assert_eq!(
+            host.render.input_state.lock().toast.as_ref().unwrap().text,
+            "Could not open link in browser: no browser available"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inactive_tab_kitty_denial_follows_status_replies_held_by_a_clipboard_read() {
+        use std::time::Duration;
+
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
+
+        let id = TabId(1);
+        let (mut host, _) = headless_host();
+        host.input.active_tab = Some(TabId(2));
+        let mut term = TestTerm::new_80x24();
+        let mut config = config41::Config::default();
+        config.feature_permissions.clipboard.read = PermissionPolicy::Ask;
+        term.apply_settings((&config).into());
+        let (endpoint, _pty, mut reader) = ready_echo_pty(id, term.inner);
+        let mut processor = TerminalProcessor::new();
+        let mut batch = b"\x1b[5n\x1b]52;c;?\x07\x1b[6n".to_vec();
+        batch.extend_from_slice(KITTY_FILE_QUERY);
+        let mut effects = processor.process_bytes(&mut endpoint.terminal.lock(), &batch);
+        assert_eq!(effects.host_bytes, b"\x1b[0n");
+        {
+            let mut pending = endpoint.route.pending_permissions.lock();
+            pending.clipboard = std::mem::take(&mut effects.clipboard_requests)
+                .into_iter()
+                .map(|request| (request, Some(3)))
+                .collect();
+            pending.files.kitty_file_requests = std::mem::take(&mut effects.kitty_file_requests);
+        }
+        host.input.endpoints.insert(id, endpoint);
+
+        // A previous notification can observe coalesced requests before their
+        // effect batch reaches the window.
+        host.handle_tab_message(id, TabMessage::PermissionRequestsReady);
+        host.handle_tab_message(id, TabMessage::TerminalEffects(effects));
+        drain_terminal_replies(&mut host, id, &mut processor);
+        assert_eq!(
+            read_pty_until(&mut reader, b"EPERM\x1b\\", Duration::from_secs(5)),
+            b"\x1b[0n\x1b[1;1R\x1b_Gi=7;EPERM\x1b\\"
+        );
+        assert!(host.modals.permission_modal.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kitty_file_permissions_report_a_full_pty_reply_queue() {
+        use super::super::test_support::reserve_remaining_input;
+
+        for worker_result in [false, true] {
+            let id = TabId(1);
+            let (mut host, _) = headless_host();
+            let mut term = TestTerm::new_80x24();
+            term.process(KITTY_FILE_QUERY);
+            let request = term.effects.kitty_file_requests.pop().unwrap();
+            let (mut endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
+            let _reservations = reserve_remaining_input(&mut endpoint.writer);
+            host.input.endpoints.insert(id, endpoint);
+
+            if worker_result {
+                host.handle_tab_message(id, TabMessage::KittyFileReady(Box::new(request.reject())));
+            } else {
+                request_permission(
+                    &mut host,
+                    id,
+                    PermissionRequest::KittyFile(Box::new(request)),
+                );
+            }
+            drain_terminal_replies(&mut host, id, &mut TerminalProcessor::new());
+            assert_eq!(
+                host.render.input_state.lock().toast.as_ref().unwrap().text,
+                "Terminal replies were dropped: the input queue is full",
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn kitty_file_reply_is_only_written_for_a_live_child() {
@@ -633,13 +768,14 @@ mod tests {
             let mut term = TestTerm::new_80x24();
             // The encoded path is "/tmp/image.rgba". Rejecting the request
             // never opens it.
-            term.process(b"\x1b_Ga=q,t=f,f=32,s=1,v=1,i=7;L3RtcC9pbWFnZS5yZ2Jh\x1b\\");
+            term.process(KITTY_FILE_QUERY);
             let request = term.effects.kitty_file_requests.pop().unwrap();
             let (endpoint, _pty, mut reader) = ready_echo_pty(id, term.inner);
             endpoint.route.exited.store(exited, Ordering::Release);
             host.input.endpoints.insert(id, endpoint);
 
             host.handle_tab_message(id, TabMessage::KittyFileReady(Box::new(request.reject())));
+            drain_terminal_replies(&mut host, id, &mut TerminalProcessor::new());
             host.input
                 .endpoints
                 .get_mut(&id)

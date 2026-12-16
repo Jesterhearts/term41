@@ -21,6 +21,9 @@ pub(crate) fn drain_host_reports(
     let reply_start = effects.host_bytes.len();
     effects
         .host_bytes
+        .append(&mut terminal.pending_host_replies);
+    effects
+        .host_bytes
         .append(&mut terminal.pending_resize_report);
     effects
         .host_bytes

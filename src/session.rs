@@ -556,16 +556,17 @@ pub(crate) fn spawn_session(
                 let process_group = (!effects.clipboard_requests.is_empty())
                     .then(|| worker_foreground.process_group())
                     .flatten();
-                if queue_permission_requests(
+                let notify_permissions = queue_permission_requests(
                     &effects_route.pending_permissions,
                     &resize_terminal,
                     &mut effects,
                     process_group,
-                ) {
-                    events.send(AppEvent::Tab(id, TabMessage::PermissionRequestsReady));
-                }
+                );
                 if !effects.is_empty() {
                     events.send(AppEvent::Tab(id, TabMessage::TerminalEffects(effects)));
+                }
+                if notify_permissions {
+                    events.send(AppEvent::Tab(id, TabMessage::PermissionRequestsReady));
                 }
             }),
             Box::new(move |end| {
