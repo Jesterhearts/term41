@@ -1,6 +1,7 @@
 use crate::PathCompletionSyntax;
 use crate::syntax::is_command_separator_char;
 use crate::syntax::is_operator_char;
+use crate::syntax::shell_operator;
 
 pub(crate) fn powershell_single_quote(ch: char) -> bool {
     matches!(ch, '\'' | '\u{2018}'..='\u{201b}')
@@ -29,15 +30,23 @@ pub(crate) fn double_quoted_escape_consumes(
     }
 }
 
+pub(crate) fn fish_single_quoted_escape(text: &str) -> Option<char> {
+    text.strip_prefix('\\')?
+        .chars()
+        .next()
+        .filter(|ch| matches!(ch, '\\' | '\''))
+}
+
 pub(crate) fn current_completion_word(
     buffer: &str,
     cursor: usize,
     escape_character: char,
+    syntax: PathCompletionSyntax,
 ) -> Option<(usize, &str)> {
     if cursor > buffer.len() || !buffer.is_char_boundary(cursor) {
         return None;
     }
-    let scan = scan_completion_word(buffer, cursor, escape_character);
+    let scan = scan_completion_word(buffer, cursor, escape_character, syntax);
     if !cursor_at_completion_word_end(buffer, cursor, scan, escape_character) {
         return None;
     }
@@ -57,12 +66,16 @@ impl CompletionWordScan {
         &mut self,
         ch: char,
         escape_character: char,
+        syntax: PathCompletionSyntax,
     ) -> bool {
         if self.escaping_next {
             self.escaping_next = false;
             return false;
         }
         match self.quote {
+            Some('\'') if syntax == PathCompletionSyntax::Fish && ch == '\\' => {
+                self.escaping_next = true;
+            }
             Some('"') if ch == escape_character => self.escaping_next = true,
             Some(quote) if ch == quote => self.quote = None,
             Some(_) => {}
@@ -78,12 +91,13 @@ impl CompletionWordScan {
 pub(crate) fn first_shell_word(
     command: &str,
     escape_character: char,
+    syntax: PathCompletionSyntax,
 ) -> Option<&str> {
     let command = command.trim_start_matches(|ch| shell_whitespace(ch, escape_character));
     let mut scan = CompletionWordScan::default();
     let end = command
         .char_indices()
-        .find_map(|(index, ch)| scan.consume(ch, escape_character).then_some(index))
+        .find_map(|(index, ch)| scan.consume(ch, escape_character, syntax).then_some(index))
         .unwrap_or(command.len());
     (end > 0 && scan.quote.is_none() && !scan.escaping_next).then(|| &command[..end])
 }
@@ -92,10 +106,11 @@ fn scan_completion_word(
     buffer: &str,
     cursor: usize,
     escape_character: char,
+    syntax: PathCompletionSyntax,
 ) -> CompletionWordScan {
     let mut scan = CompletionWordScan::default();
     for (idx, ch) in buffer[..cursor].char_indices() {
-        if scan.consume(ch, escape_character) {
+        if scan.consume(ch, escape_character, syntax) {
             scan.start = idx + ch.len_utf8();
         }
     }
@@ -108,18 +123,24 @@ fn cursor_at_completion_word_end(
     scan: CompletionWordScan,
     escape_character: char,
 ) -> bool {
-    let Some(ch) = buffer[cursor..].chars().next() else {
+    let mut suffix = buffer[cursor..].chars();
+    let Some(ch) = suffix.next() else {
         return true;
     };
     if scan.escaping_next {
         return false;
     }
+    let is_boundary = |ch| shell_whitespace(ch, escape_character) || is_operator_char(ch);
     match scan.quote {
-        Some('\'') => ch == '\'',
-        Some('"') => ch == '"',
-        Some(_) => false,
-        None => shell_whitespace(ch, escape_character) || is_operator_char(ch),
+        Some(quote) => ch == quote && suffix.next().is_none_or(is_boundary),
+        None => is_boundary(ch),
     }
+}
+
+#[derive(Default)]
+pub(crate) struct ShellSegment {
+    pub(crate) words: Vec<String>,
+    pub(crate) redirect_target: bool,
 }
 
 pub(crate) fn shell_segment_words_before(
@@ -127,16 +148,17 @@ pub(crate) fn shell_segment_words_before(
     word_start: usize,
     escape_character: char,
     syntax: PathCompletionSyntax,
-) -> Vec<String> {
+) -> ShellSegment {
     let Some(prefix) = buffer.get(..word_start) else {
-        return Vec::new();
+        return ShellSegment::default();
     };
-    let mut words = Vec::new();
+    let mut segment = ShellSegment::default();
     let mut word = String::new();
     let mut quote = None;
     let mut escaped = false;
 
-    let skip_assignments = escape_character == '\\' && syntax == PathCompletionSyntax::ShellEscapes;
+    let posix = escape_character == '\\' && syntax == PathCompletionSyntax::ShellEscapes;
+    let skip_assignments = escape_character == '\\' && syntax != PathCompletionSyntax::Nushell;
     let mut raw_start = 0;
     let mut chars = prefix.char_indices().peekable();
     while let Some((offset, ch)) = chars.next() {
@@ -150,7 +172,12 @@ pub(crate) fn shell_segment_words_before(
 
         match quote {
             Some('\'') => {
-                if escape_character == '`'
+                if syntax == PathCompletionSyntax::Fish
+                    && let Some(literal) = fish_single_quoted_escape(&prefix[offset..])
+                {
+                    chars.next();
+                    word.push(literal);
+                } else if escape_character == '`'
                     && powershell_single_quote(ch)
                     && chars
                         .peek()
@@ -183,13 +210,30 @@ pub(crate) fn shell_segment_words_before(
                     escaped = true;
                 } else if ch == '\'' || ch == '"' {
                     quote = Some(ch);
+                } else if posix
+                    && is_operator_char(ch)
+                    && let (operator, true) = shell_operator(&prefix[offset..])
+                {
+                    let raw_word = &prefix[raw_start..offset];
+                    let redirect_fd = operator.starts_with(['<', '>'])
+                        && raw_word.bytes().all(|byte| byte.is_ascii_digit());
+                    if redirect_fd {
+                        word.clear();
+                    } else {
+                        push_shell_word(&mut segment, &mut word, raw_word, skip_assignments);
+                    }
+                    segment.redirect_target = true;
+                    raw_start = offset + operator.len();
+                    while chars.peek().is_some_and(|&(next, _)| next < raw_start) {
+                        chars.next();
+                    }
                 } else if ch == '\n' || is_command_separator_char(ch) {
                     word.clear();
-                    words.clear();
+                    segment = ShellSegment::default();
                     raw_start = offset + ch.len_utf8();
                 } else if shell_whitespace(ch, escape_character) {
                     push_shell_word(
-                        &mut words,
+                        &mut segment,
                         &mut word,
                         &prefix[raw_start..offset],
                         skip_assignments,
@@ -197,12 +241,12 @@ pub(crate) fn shell_segment_words_before(
                     raw_start = offset + ch.len_utf8();
                 } else if is_operator_char(ch) {
                     push_shell_word(
-                        &mut words,
+                        &mut segment,
                         &mut word,
                         &prefix[raw_start..offset],
                         skip_assignments,
                     );
-                    words.push(ch.to_string());
+                    segment.words.push(ch.to_string());
                     raw_start = offset + ch.len_utf8();
                 } else {
                     word.push(ch);
@@ -211,24 +255,29 @@ pub(crate) fn shell_segment_words_before(
         }
     }
     push_shell_word(
-        &mut words,
+        &mut segment,
         &mut word,
         &prefix[raw_start..],
         skip_assignments,
     );
-    words
+    segment
 }
 
 fn push_shell_word(
-    words: &mut Vec<String>,
+    segment: &mut ShellSegment,
     word: &mut String,
     raw_word: &str,
     skip_assignments: bool,
 ) {
-    if skip_assignments && words.is_empty() && is_shell_assignment(raw_word) {
+    if word.is_empty() && !raw_word.starts_with(['\'', '"']) {
+        return;
+    }
+    let assignment = skip_assignments && segment.words.is_empty() && is_shell_assignment(raw_word);
+    if segment.redirect_target || assignment {
+        segment.redirect_target = false;
         word.clear();
-    } else if !word.is_empty() || raw_word.starts_with(['\'', '"']) {
-        words.push(std::mem::take(word));
+    } else {
+        segment.words.push(std::mem::take(word));
     }
 }
 
@@ -277,6 +326,7 @@ mod tests {
                     '\\',
                     PathCompletionSyntax::ShellEscapes,
                 )
+                .words
                 .is_empty(),
                 expected
             );

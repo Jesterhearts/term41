@@ -325,6 +325,7 @@ pub(crate) fn session_completion_home(target: &super::InputEndpoint) -> Option<P
 
 fn path_completion_syntax(shell: Option<hooks41::Shell>) -> commands41::PathCompletionSyntax {
     match shell {
+        Some(hooks41::Shell::Fish) => commands41::PathCompletionSyntax::Fish,
         Some(hooks41::Shell::Nushell) => commands41::PathCompletionSyntax::Nushell,
         _ => commands41::PathCompletionSyntax::ShellEscapes,
     }
@@ -346,6 +347,53 @@ fn path_completion_request(
         ..EditorSettings::default()
     };
     target.command_editor.path_completion_request(&settings)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn fish_path_completion_uses_the_same_quoting_for_the_scan_and_editor() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join(r"file-\\name"), b"").unwrap();
+    let mut term = terminal41::test_support::TestTerm::new_80x24();
+    term.set_shell_prompt_token(Some("path-test"));
+    term.process(
+        format!(
+            "\x1b]7;file://localhost{0}\x07\x1b]133;P;term41=path-test;file://localhost{0}\x07\
+             \x1b]133;A\x07\x1b]133;B;term41=path-test\x07",
+            root.path().display()
+        )
+        .as_bytes(),
+    );
+    let context = command_editor_view_context(&term.inner).unwrap();
+    let (mut host, _events) = super::test_support::headless_host();
+    let id = TabId(1);
+    let (mut endpoint, _pty, _reader) = super::test_support::test_pty(id, term.inner, "exec cat");
+    endpoint.hooked_shell = Some(hooks41::Shell::Fish);
+    commands41::apply_input(
+        &mut endpoint.command_editor,
+        commands41::EditorInput::Insert("cat 'file-".into()),
+        &EditorSettings::default(),
+    );
+    host.input.endpoints.insert(id, endpoint);
+
+    let request = path_completion_request(&host, id).unwrap();
+    let mut settings = prepare_command_editor_settings(
+        &mut host,
+        id,
+        &CommandEditorConfig::default(),
+        context,
+        false,
+    )
+    .unwrap();
+    settings.path_completion = PathCompletionSource::Background(Some(Arc::new(request.scan())));
+    assert_eq!(
+        host.input.endpoints[&id]
+            .command_editor
+            .view(&settings)
+            .completion
+            .as_deref(),
+        Some(r"\\\\name")
+    );
 }
 
 #[cfg(all(test, unix))]

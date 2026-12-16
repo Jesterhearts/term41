@@ -280,22 +280,28 @@ fn word_matches(
 ) -> (Option<CompletionMatches>, bool) {
     let buffer = &editor.buffer;
     let cursor = editor.cursor;
-    let Some((word_start, prefix)) =
-        current_completion_word(buffer, cursor, settings.escape_character)
-    else {
+    let Some((word_start, prefix)) = current_completion_word(
+        buffer,
+        cursor,
+        settings.escape_character,
+        settings.path_completion_syntax,
+    ) else {
         return (None, false);
     };
     if prefix.is_empty() {
         return (None, false);
     }
     let mut structured = false;
-    let words = shell_segment_words_before(
+    let segment = shell_segment_words_before(
         buffer,
         word_start,
         settings.escape_character,
         settings.path_completion_syntax,
     );
-    let candidates = if words.is_empty() {
+    let words = segment.words;
+    let candidates = if segment.redirect_target {
+        prefix_completion_candidates(prefix, &settings.completion_words)
+    } else if words.is_empty() {
         let explicit_call = settings.escape_character == '`'
             && buffer[..word_start]
                 .trim_end_matches([' ', '\t'])
@@ -381,7 +387,13 @@ fn command_words<'a>(
 ) -> Vec<CommandWord<'a>> {
     let mut seen = std::collections::HashSet::new();
     history::eligible_candidates(entries, settings.allow_multiline_history)
-        .filter_map(|entry| first_shell_word(&entry.command, settings.escape_character))
+        .filter_map(|entry| {
+            first_shell_word(
+                &entry.command,
+                settings.escape_character,
+                settings.path_completion_syntax,
+            )
+        })
         .chain(settings.completion_words.iter().map(String::as_str))
         .chain(
             settings

@@ -38,6 +38,8 @@ pub enum PathCompletionSyntax {
     /// Use the configured shell escape character for path completions.
     #[default]
     ShellEscapes,
+    /// Use Fish's backslash escapes inside single quotes.
+    Fish,
     /// Require an open quote when a bare path would be expanded as a glob.
     Nushell,
 }

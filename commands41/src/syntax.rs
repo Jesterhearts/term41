@@ -118,7 +118,7 @@ pub(crate) fn highlight_shell_with_escape(
     spans
 }
 
-fn shell_operator(text: &str) -> (&str, bool) {
+pub(crate) fn shell_operator(text: &str) -> (&str, bool) {
     for operator in [
         "<<<", "<<-", "&>>", "<<", ">>", "<>", "<&", ">&", ">|", "&>", "<", ">",
     ] {

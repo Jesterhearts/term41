@@ -12,6 +12,7 @@ use crate::PathCompletionSyntax;
 use crate::shell_words::current_completion_word;
 use crate::shell_words::double_quoted_char_needs_escape;
 use crate::shell_words::double_quoted_escape_consumes;
+use crate::shell_words::fish_single_quoted_escape;
 use crate::shell_words::is_path_separator;
 use crate::shell_words::powershell_single_quote;
 use crate::shell_words::shell_segment_words_before;
@@ -273,7 +274,7 @@ fn current_path_completion_word(
 ) -> Option<PathCompletionWord> {
     let escape_character = settings.escape_character;
     let syntax = settings.path_completion_syntax;
-    let (start, raw) = current_completion_word(buffer, cursor, escape_character)?;
+    let (start, raw) = current_completion_word(buffer, cursor, escape_character, syntax)?;
     if let Some(quote) = raw.chars().next().filter(|ch| *ch == '\'' || *ch == '"') {
         let quote_len = quote.len_utf8();
         let inner = &raw[quote_len..];
@@ -294,7 +295,7 @@ fn current_path_completion_word(
         });
     }
 
-    let escape = (syntax == PathCompletionSyntax::ShellEscapes).then_some(escape_character);
+    let escape = (syntax != PathCompletionSyntax::Nushell).then_some(escape_character);
     if has_unescaped_char(raw, escape, |ch| matches!(ch, '\'' | '"')) {
         return None;
     }
@@ -334,7 +335,7 @@ fn decode_path_spelling(
 ) -> Option<(String, usize)> {
     let escapes = match quote {
         Some(quote) => quote == '"',
-        None => syntax == PathCompletionSyntax::ShellEscapes,
+        None => syntax != PathCompletionSyntax::Nushell,
     };
     let powershell = syntax == PathCompletionSyntax::ShellEscapes && escape_character == '`';
     let mut out = String::new();
@@ -348,6 +349,9 @@ fn decode_path_spelling(
                 let end = offset + len;
                 while chars.peek().is_some_and(|&(next, _)| next < end) {
                     chars.next();
+                }
+                if is_path_separator(literal) {
+                    raw_dir_end = end;
                 }
                 out.push(literal);
                 continue;
@@ -381,8 +385,11 @@ fn quoted_literal_escape(
     escape_character: char,
     syntax: PathCompletionSyntax,
 ) -> Option<(char, usize)> {
-    if syntax != PathCompletionSyntax::ShellEscapes {
+    if syntax == PathCompletionSyntax::Nushell {
         return None;
+    }
+    if syntax == PathCompletionSyntax::Fish && quote == '\'' {
+        return fish_single_quoted_escape(text).map(|literal| (literal, 2));
     }
     match (quote, escape_character) {
         ('\'', '\\') if text.starts_with(POSIX_SINGLE_QUOTED_APOSTROPHE) => {
@@ -424,9 +431,11 @@ fn path_completion_allowed(
     escape_character: char,
     syntax: PathCompletionSyntax,
 ) -> bool {
-    quote.is_some()
-        || is_explicit_path(word)
-        || !shell_segment_words_before(buffer, word_start, escape_character, syntax).is_empty()
+    if quote.is_some() || is_explicit_path(word) {
+        return true;
+    }
+    let segment = shell_segment_words_before(buffer, word_start, escape_character, syntax);
+    segment.redirect_target || !segment.words.is_empty()
 }
 
 fn is_explicit_path(word: &str) -> bool {
@@ -454,7 +463,7 @@ fn path_completion_request(
             .is_some_and(|rest| rest.starts_with(is_path_separator));
     // An unquoted ~name can expand to a home directory. A suffix cannot
     // make a leading tilde already typed by the user literal.
-    if word.syntax == PathCompletionSyntax::ShellEscapes
+    if word.syntax != PathCompletionSyntax::Nushell
         && word.escape_character == '\\'
         && word.quote.is_none()
         && word.raw.starts_with('~')
@@ -493,8 +502,7 @@ fn path_has_active_glob(word: &PathCompletionWord) -> bool {
     if word.quote.is_some() {
         return false;
     }
-    let escape =
-        (word.syntax == PathCompletionSyntax::ShellEscapes).then_some(word.escape_character);
+    let escape = (word.syntax != PathCompletionSyntax::Nushell).then_some(word.escape_character);
     has_unescaped_char(&word.raw, escape, is_glob_char)
 }
 
@@ -607,6 +615,21 @@ fn encode_path_completion_text(
     }
     Some(match request.quote {
         Some('"') => escape_double_quoted_path_text(text, escape_character),
+        Some('\'') if request.syntax == PathCompletionSyntax::Fish => {
+            let mut encoded = text.replace('\\', "\\\\").replace('\'', "\\'");
+            let trailing_backslashes = request
+                .word
+                .bytes()
+                .rev()
+                .take_while(|&byte| byte == b'\\')
+                .count();
+            // A lone backslash at the end of an open quote is literal. Pair
+            // it before appending more text so it cannot escape the suffix.
+            if !trailing_backslashes.is_multiple_of(2) {
+                encoded.insert(0, '\\');
+            }
+            encoded
+        }
         Some('\'') if escape_character == '`' => super::escape_powershell_single_quoted(text),
         Some('\'') => text.replace('\'', POSIX_SINGLE_QUOTED_APOSTROPHE),
         None if escape_character == '\\' => {
@@ -1168,6 +1191,108 @@ mod tests {
         assert_eq!(editor.view(&settings).text, "cat 'foo bar.txt");
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn leading_redirection_still_completes_the_target_as_a_path() {
+        let root = unique_test_dir("leading-redirection-target");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("output"), []).unwrap();
+        let settings = path_settings(root.clone());
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert(">out".into()), &settings);
+        assert_eq!(
+            editor.displayed_view(&settings).completion.as_deref(),
+            Some("put")
+        );
+        apply_input(&mut editor, EditorInput::Complete, &settings);
+        assert_eq!(editor.view(&settings).text, ">output");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fish_single_quoted_completion_preserves_literal_backslashes() {
+        let root = unique_test_dir("fish-quoted-path");
+        let dir = root.join(r"foo\\b'ar");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("file.txt"), []).unwrap();
+        let settings = EditorSettings {
+            path_completion_syntax: PathCompletionSyntax::Fish,
+            ..path_settings(root.clone())
+        };
+        let completed_dir = r"cat 'foo\\\\b\'ar/";
+        for (prefix, tail) in [
+            ("cat 'foo", "' tail"),
+            (r"cat 'foo\\\\b", "' tail"),
+            (r"cat 'foo\", ""),
+        ] {
+            let mut editor = CommandEditor::new();
+            apply_input(
+                &mut editor,
+                EditorInput::Insert(format!("{prefix}{tail}")),
+                &settings,
+            );
+            set_cursor(&mut editor, prefix.len());
+            assert_eq!(
+                editor.displayed_view(&settings).completion.as_deref(),
+                completed_dir.strip_prefix(prefix)
+            );
+            apply_input(&mut editor, EditorInput::MoveRight, &settings);
+            assert_eq!(
+                editor.view(&settings).text,
+                format!("{completed_dir}{tail}")
+            );
+            assert_eq!(
+                editor.displayed_view(&settings).completion.as_deref(),
+                Some("file.txt")
+            );
+            apply_input(&mut editor, EditorInput::MoveRight, &settings);
+            assert_eq!(
+                editor.view(&settings).text,
+                format!("{completed_dir}file.txt{tail}")
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn path_completion_requires_the_closing_quote_to_end_the_word() {
+        let root = unique_test_dir("contiguous-quoted-path");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("food"), []).unwrap();
+        for settings in [
+            path_settings(root.clone()),
+            powershell_path_settings(root.clone()),
+        ] {
+            for quote in ['\'', '"'] {
+                let prefix = format!("cat {quote}fo");
+                for (tail, preview) in [
+                    ("bar", None),
+                    ("'bar'", None),
+                    (" bar", Some("od")),
+                    ("", Some("od")),
+                ] {
+                    let mut editor = CommandEditor::new();
+                    let input = format!("{prefix}{quote}{tail}");
+                    apply_input(&mut editor, EditorInput::Insert(input.clone()), &settings);
+                    set_cursor(&mut editor, prefix.len());
+                    assert_eq!(
+                        editor.displayed_view(&settings).completion.as_deref(),
+                        preview,
+                        "{input}"
+                    );
+                    if preview.is_none() {
+                        assert_eq!(
+                            apply_input(&mut editor, EditorInput::Complete, &settings),
+                            EditOutcome::NoCompletion
+                        );
+                        assert_eq!(editor.view(&settings).text, input);
+                    }
+                }
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

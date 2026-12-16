@@ -76,6 +76,37 @@ fn imported_history_completes_commands_but_not_arguments() {
 }
 
 #[test]
+fn bash_completes_commands_after_leading_redirections() {
+    let settings = command_settings(&["cargo"]);
+    for prefix in [
+        ">output ",
+        "2>>\"$dir\"output ",
+        "VAR=1 2>&1 &>output <input OTHER=2 ",
+        "echo x | >|output ",
+    ] {
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert(format!("{prefix}car")),
+            &settings,
+        );
+        assert_eq!(
+            editor.displayed_view(&settings).completion.as_deref(),
+            Some("go"),
+            "{prefix}"
+        );
+        apply_input(&mut editor, EditorInput::Complete, &settings);
+        assert_eq!(editor.buffer, format!("{prefix}cargo"));
+    }
+
+    for input in [">car", "2>> car", "echo >output car", "2 >output car"] {
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert(input.into()), &settings);
+        assert!(editor.view(&settings).candidates.is_empty(), "{input}");
+    }
+}
+
+#[test]
 fn a_configured_executable_completes_to_its_quoted_path() {
     let mut settings = command_settings(&["outside"]);
     settings.command_paths =
