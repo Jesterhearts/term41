@@ -8,6 +8,7 @@ use icu_properties::props::EastAsianWidth;
 use icu_properties::props::EmojiModifier;
 use icu_properties::props::EmojiModifierBase;
 use icu_properties::props::GeneralCategory;
+use icu_properties::props::GraphemeClusterBreak;
 use icu_properties::props::RegionalIndicator;
 use smol_str::SmolStr;
 use unicode_width::UnicodeWidthChar;
@@ -179,6 +180,12 @@ pub fn sized_grapheme_width(cluster: &str) -> usize {
                     && emoji.contains_str(&cluster[previous_offset..offset + ch.len_utf8()]) =>
             {
                 width = 2;
+            }
+            _ if width == 0
+                && CodePointMapData::<GraphemeClusterBreak>::new().get(previous)
+                    == GraphemeClusterBreak::Prepend =>
+            {
+                width = scalar_width(ch, emoji);
             }
             _ => {}
         }

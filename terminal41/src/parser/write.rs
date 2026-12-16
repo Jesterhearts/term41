@@ -402,7 +402,7 @@ pub(crate) fn put_grapheme_text(
             screen.charset.single_shift = None;
             None
         };
-        if let Some(mapped) = mapped {
+        if let Some(mapped) = mapped.filter(|mapped| mapped.as_str() != scalar) {
             put_char_to_target(screen, viewport, target, mapped, insert_mode, Some(1));
             screen.grapheme_continuation = false;
         } else if screen.grapheme_continuation
@@ -1682,6 +1682,20 @@ mod tests {
         let row = term.visible_row(term.cursor_row());
         assert_eq!(row.cells[0].as_str(), "e\u{0301}");
         assert_eq!(term.cursor_col(), 1);
+    }
+
+    #[test]
+    fn grapheme_mode_combines_after_unchanged_dec_graphics_translation() {
+        let mut term = setup_term();
+        term.process(b"\x1b[?2027h\x1b(0A");
+        term.process("\u{0301}".as_bytes());
+        term.process(b"\x1b[bq");
+
+        assert_eq!(
+            &term.visible_row(0).cells()[..3],
+            &["A\u{0301}", "A\u{0301}", "\u{2500}"]
+        );
+        assert_eq!(term.cursor_col(), 3);
     }
 
     #[test]

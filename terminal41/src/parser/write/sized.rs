@@ -112,12 +112,10 @@ pub(crate) fn put_sized_text(
                 let target = WriteTarget::Main {
                     preserve_top_origin_scrollback: preserve_scrollback,
                 };
-                if let Some((text, width)) =
-                    extend_sized_predecessor(screen, viewport, target, cluster)
-                {
+                let extended = extend_sized_predecessor(screen, viewport, target, cluster)
+                    .or_else(|| try_extend_prev_main_cell(screen, viewport, cluster, false));
+                if let Some((text, width)) = extended {
                     set_target_last_char(screen, target, text, width);
-                } else {
-                    try_extend_prev_main_cell(screen, viewport, cluster, false);
                 }
             } else {
                 writer.write(screen, cluster, width);
@@ -176,27 +174,45 @@ impl SizedWriter<'_> {
             viewport.rows - 1
         };
         let extra = (screen.cursor.row + height).saturating_sub(bottom + 1);
-        if extra > 0 {
-            if bottom == screen.scroll_bottom && screen::cursor_within_horizontal_margins(screen) {
-                let region = scroll::margin_scroll_region(screen, viewport);
-                scroll::scroll_up(screen, viewport, region, extra, self.preserve_scrollback);
+        let scroll_region = (extra > 0
+            && bottom == screen.scroll_bottom
+            && screen::cursor_within_horizontal_margins(screen))
+        .then(|| scroll::margin_scroll_region(screen, viewport));
+
+        // Check the rows that will carry their line attributes into the write.
+        // A rectangular scroll moves only cells. A whole-row scroll moves the
+        // attributes too, and any newly created rows have normal attributes.
+        let first_visible = screen::visible_row_index(screen, viewport, 0);
+        let target_row = screen.cursor.row - extra;
+        let (source_start, source_end) = match scroll_region {
+            Some(ScrollRegion::Rows { .. }) => (screen.cursor.row, bottom + 1),
+            Some(ScrollRegion::Viewport) => {
+                let exposed = screen.page_memory.as_ref().map_or(0, |page| {
+                    let max_top = page.lines_per_page.saturating_sub(viewport.rows);
+                    extra.min(max_top.saturating_sub(page.display_top))
+                });
+                (screen.cursor.row, bottom + 1 + exposed)
             }
-            screen.cursor.row -= extra;
+            _ => (target_row, target_row + height),
+        };
+        if (source_start..source_end).any(|row| {
+            screen
+                .grid
+                .rows
+                .get(first_visible + row as usize)
+                .is_some_and(|row| row.line_attr != LineAttr::Normal)
+        }) {
+            return;
         }
 
+        if let Some(region) = scroll_region {
+            scroll::scroll_up(screen, viewport, region, extra, self.preserve_scrollback);
+        }
+        screen.cursor.row = target_row;
         let view = screen::screen_viewport(screen, viewport);
         let top = screen::active_row_index(screen, &view);
         let end = top + height as usize;
         screen.grid.ensure_row_count(end, view.cols);
-        // DEC's line-wide addressing is independent of OSC 66's grid.
-        if screen
-            .grid
-            .rows
-            .range(top..end)
-            .any(|row| row.line_attr != LineAttr::Normal)
-        {
-            return;
-        }
         let col = screen.cursor.col as usize;
         let columns = col..col + width;
         if self.insert_mode {
@@ -382,6 +398,18 @@ mod tests {
     }
 
     #[test]
+    fn natural_width_keeps_a_prepend_mark_with_its_visible_base() {
+        let mut term = TestTerm::new_80x24();
+        term.process("\x1b]66;s=2;\u{0600}1\x07".as_bytes());
+
+        let slices = term.visible_row(0).sized_text();
+        assert_eq!(slices.len(), 1);
+        assert_eq!(slices[0].text, "\u{0600}1");
+        assert_eq!(slices[0].columns(), 0..2);
+        assert_eq!(term.cursor_col(), 2);
+    }
+
+    #[test]
     fn a_combining_write_updates_every_slice_of_an_explicit_block() {
         let mut term = TestTerm::new_80x24();
         term.process("\x1b]66;s=2:w=1;CA\x07\u{301}".as_bytes());
@@ -413,6 +441,21 @@ mod tests {
             assert_eq!(row.sized_text()[0].text, "CA\u{301}");
             assert_eq!(&row.cells()[2..4], &["A\u{301}", " "]);
             assert_eq!(term.cursor(), (0, 3));
+        }
+    }
+
+    #[test]
+    fn repeat_after_a_sized_accent_uses_the_accented_ordinary_cell() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(mode);
+            term.process("A\x1b]66;s=2;\u{0301}\x07\x1b[b".as_bytes());
+
+            assert_eq!(
+                &term.visible_row(0).cells()[..2],
+                &["A\u{0301}", "A\u{0301}"]
+            );
+            assert_eq!(term.cursor(), (0, 2));
         }
     }
 
@@ -576,6 +619,41 @@ mod tests {
                 .iter()
                 .all(|row| row.sized_text().is_empty())
         );
+    }
+
+    #[test]
+    fn rejected_sized_text_on_a_double_width_row_does_not_scroll() {
+        for margins in [b"".as_slice(), b"\x1b[?69h\x1b[2;7s"] {
+            let mut term = TestTerm::new(8, 3, 10, 16, 8);
+            term.process(b"first\r\nsecond\r\n\x1b#6last");
+            term.process(margins);
+            term.process(b"\x1b[3;2H");
+            let before: Vec<_> = (0..3).map(|row| term.row_text(row)).collect();
+
+            term.process(b"\x1b]66;s=2;A\x07");
+
+            for (row, text) in before.iter().enumerate() {
+                assert_eq!(&term.row_text(row as u32), text);
+                assert!(term.visible_row(row as u32).sized_text().is_empty());
+            }
+            assert_eq!(term.cursor(), (2, 1));
+        }
+    }
+
+    #[test]
+    fn rejected_sized_text_does_not_advance_the_view_into_a_double_width_page_row() {
+        let mut term = TestTerm::new(8, 3, 10, 16, 8);
+        let viewport = term.inner.viewport;
+        crate::screen::resize_page_memory(&mut term.inner.active, &viewport, 4);
+        term.process(b"first\r\nsecond\r\nthird\x1b[3;2H");
+        term.grid_row_mut(3).line_attr = crate::LineAttr::DoubleWidth;
+
+        term.process(b"\x1b]66;s=2;A\x07");
+
+        assert_eq!(term.row_text(0), "first   ");
+        assert_eq!(term.row_text(2), "third   ");
+        assert!(term.visible_row(2).sized_text().is_empty());
+        assert_eq!(term.cursor(), (2, 1));
     }
 
     #[test]
