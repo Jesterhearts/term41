@@ -28,6 +28,7 @@ pub(super) fn valid_page_lines(lines: u16) -> Option<u32> {
 pub(super) fn apply(
     action: ResizeCsiAction,
     mut screens: ScreenBuffers<'_>,
+    modes: &mut TerminalModes,
     palette: &ColorPalette,
     metadata: &mut TerminalMetadata,
     allow_host_resize: bool,
@@ -57,8 +58,21 @@ pub(super) fn apply(
             None
         }
         _ if !allow_host_resize => None,
-        ResizeCsiAction::Columns(cols @ (80 | 132)) if u32::from(cols) != screens.viewport.cols => {
+        ResizeCsiAction::Columns(cols @ (80 | 132)) => {
             let cols = u32::from(cols);
+            let old_cols = screens.viewport.cols;
+            // DECSCPP selects the column mode without DECCOLM's screen clear.
+            if cols == 132 {
+                // If the host already chose 132 columns, reset to the DEC
+                // default.
+                let reset_cols = if old_cols == 132 { 80 } else { old_cols };
+                modes.deccolm_saved_cols.get_or_insert(reset_cols);
+            } else {
+                modes.deccolm_saved_cols = None;
+            }
+            if cols == old_cols {
+                return None;
+            }
             let size = resize_host_columns(&mut screens, metadata, cols, PageMemoryResize::Fit);
             screens.active.right_margin = cols - 1;
             screens.active.cursor.col = screens.active.cursor.col.min(cols - 1);
@@ -145,14 +159,21 @@ fn resize_screen_lines(
     let new_total_rows = rows + screen::configured_status_line_rows(active);
     for (screen, primary) in [(active, !*on_alt_screen), (stash, *on_alt_screen)] {
         let (old_rows, new_rows) = screen::fit_resize_rows(screen, old_total_rows, new_total_rows);
+        // Without page memory, the old viewport locates the first row of
+        // page one. For existing pages, the new height limits display_top.
+        let page_view_rows = if screen::page_memory_active(screen) {
+            new_rows
+        } else {
+            old_rows
+        };
         screen::resize_page_memory_with_metadata(
             screen,
             &Viewport {
-                rows: new_rows,
+                rows: page_view_rows,
                 cols,
                 top: 0,
             },
-            page_rows,
+            page_rows.max(new_rows),
             primary.then_some(&mut *metadata),
         );
         screen::resize_screen(screen, cols, old_rows, cols, new_rows, None);
@@ -365,6 +386,22 @@ mod tests {
     }
 
     #[test]
+    fn decsnls_preserves_page_rows_when_first_shrinking_the_viewport() {
+        let mut term = TestTerm::new(80, 48, 100, 16, 8);
+        term.allow_host_resize();
+        term.process(b"history\x1b[48;1H\r\n\x1b[1;1Hfirst\x1b[25;1Hlater");
+
+        term.process(b"\x1b[24*|");
+        assert_eq!(term.viewport.rows, 24);
+        assert_eq!(term.row_text(0).trim_end(), "first");
+
+        term.process(b"\x1b[48*|");
+        assert_eq!(term.viewport.rows, 48);
+        assert_eq!(term.row_text(0).trim_end(), "first");
+        assert_eq!(term.row_text(24).trim_end(), "later");
+    }
+
+    #[test]
     fn decsnls_keeps_alternate_pages_separate_with_primary_status_line() {
         let mut term = TestTerm::new_80x24();
         term.allow_host_resize();
@@ -407,6 +444,38 @@ mod tests {
         term.process(b"\x1b[132$|");
         assert_eq!(term.viewport.cols, 132);
         assert_eq!(term.active.right_margin, 131);
+    }
+
+    #[test]
+    fn decscpp_updates_deccolm_mode_and_preserves_text() {
+        let mut term = TestTerm::new_80x24();
+        term.allow_host_resize();
+        term.process(b"\x1b[?40h\x1b[?3h\x1b[80$|\x1b[?3$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?3;2$y");
+        assert_eq!(term.take_pending_host_resize(), Some((80, 24)));
+
+        term.process(b"\x1b[?3h");
+        assert_eq!(term.take_pending_host_resize(), Some((132, 24)));
+        assert_eq!(term.viewport.cols, 132);
+
+        term.process(b"\x1b[?3ltext\x1b[132$|\x1b[?3$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?3;1$y");
+        assert_eq!(term.row_text(0).trim_end(), "text");
+
+        term.process(b"\x1b[?3l");
+        assert_eq!(term.viewport.cols, 80);
+    }
+
+    #[test]
+    fn decscpp_updates_deccolm_mode_at_the_same_width() {
+        let mut term = TestTerm::new(132, 24, 100, 16, 8);
+        term.allow_host_resize();
+        term.process(b"\x1b[?40h\x1b[132$|\x1b[?3$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?3;1$y");
+        assert_eq!(term.take_pending_host_resize(), None);
+
+        term.process(b"\x1b[?3l");
+        assert_eq!(term.take_pending_host_resize(), Some((80, 24)));
     }
 
     #[test]

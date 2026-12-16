@@ -1224,6 +1224,7 @@ pub(crate) fn csi_apply(
             if let Some(size) = resize::apply(
                 action,
                 state.screens,
+                modes,
                 palette,
                 state.metadata,
                 feature_permissions.host_resize,
