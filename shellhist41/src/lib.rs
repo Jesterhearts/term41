@@ -813,8 +813,14 @@ fn parse_bash_history(
             push(strip_line_ending(line));
         }
     }
+    // The final newline can land before the rest of a multiline command.
     if record_lines == 1 && complete_line && format != BashHistoryFormat::Unframed {
-        push(&record);
+        if format == BashHistoryFormat::Lines {
+            context.scan_line(&record);
+        }
+        if context.tail_is_complete() {
+            push(&record);
+        }
     }
     out
 }
@@ -1176,6 +1182,10 @@ mod tests {
         for heredoc in [
             "cat <<'EOF'\n#123\necho example\n#456\nEOF",
             "cat <<'EOF'\n#1700000000\necho example\n#1700000001\nEOF",
+            "cat <<$'EOF'\n#1700000000\necho example\n#1700000001\nEOF",
+            "cat <<-$'\\x45\\117'\"F\"\n\t#1700000000\necho example\n#1700000001\n\tEOF",
+            "cat <<$'EO\\u0046'\ncontinued\\\nEOF",
+            "cat <<$'EOF\\0ignored'X\n#1700000000\necho example\n#1700000001\nEOFX",
             "cat <<-\"EO\"F\n\t#1700000000\n#1700000000\necho example\n#1700000001\n\tEOF",
             "cat <<\\A <<'B'\n#1700000000\nA\n#1700000001\necho example\n#1700000002\nB",
             "cat <<EOF\ncontinued\\\nEOF\n#1700000000\necho example\n#1700000001\nEO\\\nF",
@@ -1208,6 +1218,76 @@ mod tests {
             ),
             ["echo earlier", "echo final"]
         );
+    }
+
+    #[test]
+    fn bash_numeric_lines_inside_command_substitutions_are_not_timestamps() {
+        for command in [
+            r#"printf '%s\n' "$(printf '%s' "first
+#1700000000
+echo payload
+#1700000001
+last")""#,
+            r#"printf '%s\n' "$(printf '%s' "$(printf '%s' 'first
+#1700000000
+echo payload
+#1700000001
+last')")""#,
+            r#"printf '%s\n' "$( (cat <<$'EOF'
+#1700000000
+echo payload
+#1700000001
+EOF
+); printf '%s' "last")""#,
+            "printf '%s\\n' $(\n#1700000000\necho payload\n#1700000001\n)",
+        ] {
+            let raw =
+                format!("#1700000002\n{command}\n#1700000003\necho next\n#1700000004\necho last\n");
+            assert_eq!(
+                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Timestamped),
+                [command, "echo next", "echo last"]
+            );
+            assert_eq!(
+                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Unframed),
+                [command, "echo next"]
+            );
+        }
+    }
+
+    #[test]
+    fn bash_history_skips_lexically_incomplete_stamped_tails() {
+        for format in [BashHistoryFormat::Timestamped, BashHistoryFormat::Lines] {
+            for incomplete in [
+                "cat <<EOF",
+                "cat <<$'EOF'",
+                "cat <<",
+                "printf 'first",
+                "printf \"first",
+                "printf '%s' \"$(echo first",
+                "echo first\\",
+            ] {
+                let raw = format!("#1710000000\necho earlier\n#1710000001\n{incomplete}\n");
+                assert_eq!(
+                    parse_bash_history(raw.as_bytes(), b'#', format),
+                    ["echo earlier"],
+                    "{incomplete}"
+                );
+            }
+            for complete in [
+                r#"printf '%s' "$(printf '%s' "first")""#,
+                r"printf '%s' '$('",
+                r"echo \$\(first",
+                "echo $((1 << 3))",
+                "echo ok # cat <<EOF",
+                "cat <<<EOF",
+            ] {
+                let raw = format!("#1710000000\necho earlier\n#1710000001\n{complete}\n");
+                assert_eq!(
+                    parse_bash_history(raw.as_bytes(), b'#', format),
+                    ["echo earlier", complete]
+                );
+            }
+        }
     }
 
     #[test]
@@ -1741,6 +1821,8 @@ last'";
             ("printf '%s\\n' '", "last'"),
             (r"printf $'it\'s", "last'"),
             ("cat <<'EOF'\n", "EOF"),
+            ("cat <<$'EOF'\n", "EOF"),
+            (r#"printf '%s\n' "$(printf '%s' "first"#, r#"last")""#),
         ] {
             let mut raw = start.as_bytes().to_vec();
             raw.extend(std::iter::repeat_n(b'x', MAX_HISTORY_BYTES as usize));

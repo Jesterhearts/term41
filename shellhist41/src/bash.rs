@@ -14,28 +14,42 @@ use super::strip_line_ending;
 const MAX_PREFIX_SCAN_BYTES: u64 = 16 * MAX_HISTORY_BYTES;
 // Bash's parser has 16 pending heredoc slots per command.
 const MAX_PENDING_HEREDOCS: usize = 16;
+// Keep lexical state bounded even when a damaged file never closes a
+// substitution.
+const MAX_COMMAND_SUBSTITUTIONS: usize = 1024;
 
 #[derive(Default)]
 pub(super) struct LineContext {
-    quote: Option<Quote>,
+    command: CommandContext,
+    outer_commands: Vec<CommandContext>,
     continued: bool,
+    uncertain: bool,
+}
+
+#[derive(Default)]
+struct CommandContext {
+    quote: Option<Quote>,
+    paren_depth: usize,
     arithmetic_depth: usize,
     heredocs: VecDeque<Heredoc>,
     in_heredoc: bool,
-    uncertain: bool,
+    missing_heredoc_delimiter: bool,
 }
 
 #[derive(Clone, Copy)]
 enum Quote {
     Single,
-    Escaped(u8),
+    Double,
+    AnsiC,
+    Backtick,
 }
 
 impl Quote {
     fn delimiter(self) -> u8 {
         match self {
-            Self::Single => b'\'',
-            Self::Escaped(delimiter) => delimiter,
+            Self::Single | Self::AnsiC => b'\'',
+            Self::Double => b'"',
+            Self::Backtick => b'`',
         }
     }
 }
@@ -79,6 +93,15 @@ impl Heredoc {
 }
 
 impl LineContext {
+    fn can_accept_timestamp(&self) -> bool {
+        !self.uncertain
+            && self.outer_commands.is_empty()
+            && !self.continued
+            && self.command.quote.is_none()
+            && self.command.arithmetic_depth == 0
+            && self.command.heredocs.is_empty()
+    }
+
     pub(super) fn timestamp(
         &mut self,
         raw_line: &[u8],
@@ -88,30 +111,26 @@ impl LineContext {
         if self.uncertain {
             return false;
         }
-        if self.quote.is_none()
-            && !self.continued
-            && self.arithmetic_depth == 0
-            && self.heredocs.is_empty()
-            && is_bash_timestamp(raw_line, marker, format)
-        {
+        if self.can_accept_timestamp() && is_bash_timestamp(raw_line, marker, format) {
             return true;
         }
-        let line = strip_line_ending(raw_line);
-        if self.in_heredoc {
-            self.scan_heredoc_body(line);
-        } else {
-            self.scan_command_line(line);
-        }
+        self.scan_line(strip_line_ending(raw_line));
         false
     }
 
-    fn scan_heredoc_body(
+    pub(super) fn tail_is_complete(&self) -> bool {
+        self.can_accept_timestamp() && !self.command.missing_heredoc_delimiter
+    }
+
+    pub(super) fn scan_line(
         &mut self,
         line: &[u8],
     ) {
-        if self.heredocs[0].ends_at(line) {
-            self.heredocs.pop_front();
-            self.in_heredoc = !self.heredocs.is_empty();
+        if !self.command.in_heredoc {
+            self.scan_command_line(line);
+        } else if self.command.heredocs[0].ends_at(line) {
+            self.command.heredocs.pop_front();
+            self.command.in_heredoc = !self.command.heredocs.is_empty();
         }
     }
 
@@ -122,21 +141,40 @@ impl LineContext {
         mut line: &[u8],
     ) {
         self.continued = false;
+        self.command.missing_heredoc_delimiter = false;
         let mut word_start = true;
         while let Some((&byte, rest)) = line.split_first() {
             line = rest;
-            if let Some(quote) = self.quote {
-                if byte == quote.delimiter() {
-                    self.quote = None;
-                } else if byte == b'\\' && matches!(quote, Quote::Escaped(_)) {
-                    line = line.get(1..).unwrap_or_default();
+            if byte == b'$'
+                && line.starts_with(b"(")
+                && !line.starts_with(b"((")
+                && matches!(self.command.quote, None | Some(Quote::Double))
+                && self.command.arithmetic_depth == 0
+            {
+                if self.outer_commands.len() == MAX_COMMAND_SUBSTITUTIONS {
+                    self.uncertain = true;
+                    return;
                 }
+                // The substitution parses commands with its own quotes. Its
+                // closing parenthesis returns to the outer word or quote.
+                self.outer_commands.push(std::mem::take(&mut self.command));
+                line = &line[1..];
+                word_start = true;
                 continue;
             }
-            if self.arithmetic_depth != 0 {
+            if let Some(quote) = self.command.quote {
+                if byte == quote.delimiter() {
+                    self.command.quote = None;
+                } else if byte == b'\\' && !matches!(quote, Quote::Single) {
+                    line = line.get(1..).unwrap_or_default();
+                }
+                word_start = false;
+                continue;
+            }
+            if self.command.arithmetic_depth != 0 {
                 match byte {
-                    b'(' => self.arithmetic_depth += 1,
-                    b')' => self.arithmetic_depth -= 1,
+                    b'(' => self.command.arithmetic_depth += 1,
+                    b')' => self.command.arithmetic_depth -= 1,
                     _ => {}
                 }
                 continue;
@@ -149,29 +187,39 @@ impl LineContext {
                 }
                 b'$' if line.starts_with(b"'") => {
                     line = &line[1..];
-                    self.quote = Some(Quote::Escaped(b'\''));
+                    self.command.quote = Some(Quote::AnsiC);
                 }
-                b'\'' => self.quote = Some(Quote::Single),
-                b'"' | b'`' => self.quote = Some(Quote::Escaped(byte)),
+                b'\'' => self.command.quote = Some(Quote::Single),
+                b'"' => self.command.quote = Some(Quote::Double),
+                b'`' => self.command.quote = Some(Quote::Backtick),
                 b'(' if line.starts_with(b"(") => {
                     line = &line[1..];
-                    self.arithmetic_depth = 2;
+                    self.command.arithmetic_depth = 2;
+                }
+                b'(' if !self.outer_commands.is_empty() => self.command.paren_depth += 1,
+                b')' if self.command.paren_depth != 0 => self.command.paren_depth -= 1,
+                b')' if !self.outer_commands.is_empty() => {
+                    self.command = self.outer_commands.pop().unwrap();
+                    word_start = false;
+                    continue;
                 }
                 b'<' if line.starts_with(b"<<") => line = &line[2..], // Here-string.
                 b'<' if line.starts_with(b"<") => {
                     let (heredoc, rest) = heredoc_delimiter(&line[1..]);
-                    if heredoc.is_some() && self.heredocs.len() == MAX_PENDING_HEREDOCS {
+                    if heredoc.is_some() && self.command.heredocs.len() == MAX_PENDING_HEREDOCS {
                         self.uncertain = true;
                         return;
                     }
-                    self.heredocs.extend(heredoc);
+                    self.command.missing_heredoc_delimiter |= heredoc.is_none();
+                    self.command.heredocs.extend(heredoc);
                     line = rest;
                 }
                 _ => {}
             }
             word_start = is_word_boundary(byte);
         }
-        self.in_heredoc = !self.heredocs.is_empty() && self.quote.is_none() && !self.continued;
+        self.command.in_heredoc =
+            !self.command.heredocs.is_empty() && self.command.quote.is_none() && !self.continued;
     }
 }
 
@@ -202,6 +250,10 @@ fn heredoc_delimiter(mut line: &[u8]) -> (Option<Heredoc>, &[u8]) {
         line = rest;
         has_word = true;
         match (quote, byte) {
+            (None, b'$') if line.starts_with(b"'") => {
+                quoted = true;
+                line = append_ansi_c_quote(&mut delimiter, &line[1..]);
+            }
             (None, b'\'' | b'"') => {
                 quote = Some(byte);
                 quoted = true;
@@ -231,6 +283,119 @@ fn heredoc_delimiter(mut line: &[u8]) -> (Option<Heredoc>, &[u8]) {
         }),
         line,
     )
+}
+
+fn append_ansi_c_quote<'a>(
+    delimiter: &mut Vec<u8>,
+    line: &'a [u8],
+) -> &'a [u8] {
+    let mut end = 0;
+    while let Some(&byte) = line.get(end) {
+        if byte == b'\'' {
+            break;
+        }
+        end += if byte == b'\\' && end + 1 < line.len() {
+            2
+        } else {
+            1
+        };
+    }
+    let (mut quoted, rest) = line.split_at(end);
+    let start = delimiter.len();
+    while let Some((&byte, remaining)) = quoted.split_first() {
+        quoted = remaining;
+        if byte == b'\\' {
+            quoted = append_ansi_c_escape(delimiter, quoted);
+        } else {
+            delimiter.push(byte);
+        }
+    }
+    // Bash cannot store NUL in a word. It drops the rest of this quoted
+    // segment but keeps any following segments of the delimiter.
+    if let Some(nul) = delimiter[start..].iter().position(|&byte| byte == 0) {
+        delimiter.truncate(start + nul);
+    }
+    rest.strip_prefix(b"'").unwrap_or(rest)
+}
+
+fn append_ansi_c_escape<'a>(
+    delimiter: &mut Vec<u8>,
+    line: &'a [u8],
+) -> &'a [u8] {
+    let Some((&escape, rest)) = line.split_first() else {
+        delimiter.push(b'\\');
+        return line;
+    };
+    let decoded = match escape {
+        b'a' => 7,
+        b'b' => 8,
+        b'e' | b'E' => 27,
+        b'f' => 12,
+        b'n' => b'\n',
+        b'r' => b'\r',
+        b't' => b'\t',
+        b'v' => 11,
+        b'\\' | b'\'' | b'"' | b'?' => escape,
+        b'c' if rest.first().is_some_and(u8::is_ascii) => {
+            let control = rest[0];
+            delimiter.push(if control == b'?' {
+                127
+            } else {
+                control.to_ascii_uppercase() & 31
+            });
+            return &rest[if rest.starts_with(b"\\\\") { 2 } else { 1 }..];
+        }
+        b'0'..=b'7' => {
+            let (value, rest) = escape_digits(line, 8, 3);
+            delimiter.push(value as u8);
+            return rest;
+        }
+        b'x' | b'u' | b'U' => {
+            let max_digits = match escape {
+                b'x' => 2,
+                b'u' => 4,
+                _ => 8,
+            };
+            let (value, remaining) = escape_digits(rest, 16, max_digits);
+            if remaining.len() != rest.len() {
+                if escape == b'x' {
+                    delimiter.push(value as u8);
+                    return remaining;
+                }
+                if let Some(character) = char::from_u32(value) {
+                    delimiter.extend_from_slice(character.encode_utf8(&mut [0; 4]).as_bytes());
+                    return remaining;
+                }
+            }
+            delimiter.push(b'\\');
+            return line;
+        }
+        _ => {
+            delimiter.push(b'\\');
+            return line;
+        }
+    };
+    delimiter.push(decoded);
+    rest
+}
+
+fn escape_digits(
+    mut line: &[u8],
+    radix: u32,
+    max_digits: usize,
+) -> (u32, &[u8]) {
+    let mut value = 0;
+    for _ in 0..max_digits {
+        let Some((&byte, rest)) = line.split_first() else {
+            break;
+        };
+        let Some(digit) = char::from(byte).to_digit(radix) else {
+            break;
+        };
+        value = value * radix + digit;
+        line = rest;
+    }
+    (value, line)
 }
 
 pub(super) fn timestamped_tail_start(
