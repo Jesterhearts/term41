@@ -959,15 +959,15 @@ pub(super) fn restore_cursor_slot(
                         }
                     });
             }
-            let pending_wrap = saved.autowrap
-                && saved_at_margin_end
-                && (right + 1 == cols || saved.pending_margin_wrap);
-            screen.cursor.col = if saved.origin_mode {
-                if pending_wrap {
-                    saved.cursor.col
-                } else {
-                    saved.cursor.col.clamp(screen.left_margin.min(right), right)
-                }
+            let pending_margin_wrap =
+                saved_at_margin_end && (right + 1 == cols || saved.pending_margin_wrap);
+            let pending_screen_wrap = !saved.origin_mode && saved.cursor.col == cols;
+            let pending_wrap = saved.autowrap && (pending_margin_wrap || pending_screen_wrap);
+            screen.cursor.col = if pending_wrap {
+                // The saved insertion point survives changes to the row's text.
+                saved.cursor.col
+            } else if saved.origin_mode {
+                saved.cursor.col.clamp(screen.left_margin.min(right), right)
             } else {
                 insertion_column(saved.cursor.col, cols, row)
             };
@@ -1244,6 +1244,18 @@ mod integration_tests {
 
         assert_eq!(term.cell_char(0, 3), 'd');
         assert_eq!(term.cell_char(1, 0), 'X');
+    }
+
+    #[test]
+    fn absolute_cursor_restore_wraps_even_after_erasing_the_saved_row() {
+        for setup in [b"abcd".as_slice(), b"\x1b[?69h\x1b[1;2s\x1b[1;4Hd"] {
+            let mut term = TestTerm::new(4, 4, 10, 16, 8);
+            term.process(setup);
+            term.process(b"\x1b7\r\x1b[2K\x1b8X");
+
+            assert_eq!(term.cell_char(0, 3), ' ');
+            assert_eq!(term.cell_char(1, 0), 'X');
+        }
     }
 
     #[test]

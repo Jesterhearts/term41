@@ -264,11 +264,38 @@ mod tests {
     use crate::test_support::place_test_image;
 
     #[test]
+    fn narrowing_archived_output_keeps_only_the_new_width_in_cell_storage() {
+        let mut term = TestTerm::new(200, 4, 10_000, 16, 8);
+        let source_rows = 32;
+        let line = "ab".repeat(100);
+        for _ in 0..source_rows {
+            term.process(line.as_bytes());
+            term.process(b"\r\n");
+        }
+        term.process(b"\x1b]133;A\x07");
+
+        term.resize(2, 4);
+
+        let rows = &term.active.archive.blocks()[0].grid.rows;
+        let text_rows = source_rows * 100;
+        assert_eq!(rows.len(), text_rows + 1);
+        assert!(
+            rows.iter()
+                .take(text_rows)
+                .all(|row| row.cells == ["a", "b"])
+        );
+        assert_eq!(rows[text_rows].cells, [" ", " "]);
+        let cell_slots = rows.iter().map(|row| row.cells.capacity()).sum::<usize>();
+        assert!(cell_slots <= 2 * rows.len());
+    }
+
+    #[test]
     fn resize_maps_saved_cursor_and_preserves_blank_row_with_image() {
         let mut term = TestTerm::new(8, 6, 0, 16, 8);
         term.process(b"abcdefgh\x1b[1;6H\x1b7\x1b[1;3H");
-        let text_image = place_test_image(&mut term, 0, 6, 16);
+        // Add the lower image first to test out-of-order positions.
         let tail_image = place_test_image(&mut term, 4, 1, 16);
+        let text_image = place_test_image(&mut term, 0, 6, 16);
 
         term.resize(4, 6);
 

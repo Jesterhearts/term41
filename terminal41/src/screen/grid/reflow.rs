@@ -1,7 +1,10 @@
+use std::iter::Peekable;
+use std::ops::Range;
+use std::vec::IntoIter;
+
 use crate::screen::grid::Grid;
 use crate::screen::row::LineAttr;
 use crate::screen::row::Row;
-use crate::screen::row::cells_contain_wide;
 
 mod multiline;
 
@@ -266,161 +269,192 @@ fn shrink(
     positions: &mut [Position],
     max_rows: usize,
 ) {
-    let mut source = std::mem::take(&mut grid.rows);
-    let mut row = 0;
-    while let Some(mut line) = source.pop_front() {
+    let source_rows = grid.rows.len();
+    let mut source = std::mem::take(&mut grid.rows)
+        .into_iter()
+        .enumerate()
+        .peekable();
+    let mut positions = ShrinkPositions::new(positions);
+    let mut dst_row = 0;
+    let mut start = 0;
+    while let Some((src_row, mut line)) = source.next() {
         let content = line.reflow_len();
-        let target_cols = line.line_attr.display_cols(new_width) as usize;
-        if line.len() > new_width {
-            if content > target_cols {
-                let boundary = line.block_boundary(target_cols);
-                // A wide glyph in a one-column terminal keeps its anchor,
-                // as it does when printed directly at that width.
-                let split = if boundary == 0 { 2 } else { boundary };
-                let wrap_end = (split < new_width as usize).then_some(split);
-                if split > target_cols && content == split {
-                    line.truncate(new_width);
-                    line.wrap_end = wrap_end.filter(|_| line.wrapped);
-                    line.has_wide_cells = cells_contain_wide(&line.cells);
-                    for p in positions.iter_mut().filter(|p| p.row == row) {
-                        p.col = usize::from(p.col >= split);
-                    }
-                    push_reflowed_row(grid, line, max_rows);
-                    row += 1;
-                    continue;
-                }
-                for p in positions.iter_mut() {
-                    if p.row == row && p.col >= split {
-                        p.row += 1;
-                        p.col -= split;
-                    } else if p.row > row {
-                        p.row += 1;
-                    } else if p.row == row && split > target_cols {
-                        p.col = 0;
-                    }
-                }
-                let cells = line.cells.split_off(split);
-                let has_wide_cells = cells_contain_wide(&cells);
-                let first_slice = line.sized_text.partition_point(|slice| slice.col < split);
-                let mut overflow = Row {
-                    cells,
-                    spaces: line.spaces.split_off(split),
-                    fg: line.fg.split_off(split),
-                    fg_index: line.fg_index.split_off(split),
-                    bg: line.bg.split_off(split),
-                    bg_index: line.bg_index.split_off(split),
-                    attrs: line.attrs.split_off(split),
-                    underline_color: line.underline_color.split_off(split),
-                    underline_index: line.underline_index.split_off(split),
-                    links: line.links.split_off(split),
-                    wrapped: line.wrapped,
-                    wrap_end: line.wrapped.then_some(content - split),
-                    prompt_start: false,
-                    command_start_col: None,
-                    output_start: false,
-                    output_start_col: None,
-                    exit_status: None,
-                    line_attr: LineAttr::Normal,
-                    sized_text: line.sized_text.split_off(first_slice),
-                    has_wide_cells,
-                    clipped_wide: false,
-                    may_have_kitty_placeholder: line.may_have_kitty_placeholder,
-                    kitty_placeholders: parking_lot::Mutex::new(None),
-                };
-                shift_sized_text_left(&mut overflow, split);
-                move_markers_after_split(&mut line, &mut overflow, split as u32);
-
-                line.wrapped = true;
-                line.wrap_end = wrap_end;
-                line.resize_styled(
-                    new_width,
-                    grid.default_fg,
-                    grid.default_fg_source,
-                    grid.default_bg,
-                    grid.default_bg_source,
-                );
-                line.has_wide_cells = cells_contain_wide(&line.cells);
-                line.invalidate_kitty_placeholders();
-                push_reflowed_row(grid, line, max_rows);
-                source.push_front(overflow);
-                row += 1;
-                continue;
+        let len = line.len() as usize;
+        // Keep the source rows in place. Each output row owns only its chunk,
+        // and no split copies or allocates space for the remaining suffix.
+        while len - start > new_width as usize {
+            let target_cols = line.line_attr.display_cols(new_width) as usize;
+            if content - start <= target_cols {
+                break;
             }
-            if line.wrap_end.is_none() {
-                line.wrapped = false;
-                line.truncate(new_width);
-                push_reflowed_row(grid, line, max_rows);
-                row += 1;
-                continue;
+            let boundary = line.block_boundary(start + target_cols);
+            let clipped_wide = boundary == start;
+            // At one writable column, keep the wide glyph's anchor.
+            let end = if clipped_wide { start + 2 } else { boundary };
+            if clipped_wide && end == content {
+                break;
             }
+            let mut piece = shrink_piece(grid, &mut line, start..end, new_width);
+            piece.wrapped = true;
+            piece.wrap_end = (end - start < new_width as usize).then_some(end - start);
+            move_markers_after_split(&mut piece, &mut line, (end - start) as u32);
+            positions.map(src_row, end - 1, dst_row, |col| {
+                if end - start > target_cols {
+                    0
+                } else {
+                    col - start
+                }
+            });
+            push_reflowed_row(grid, piece, max_rows);
+            line.line_attr = LineAttr::Normal;
+            start = end;
+            dst_row += 1;
         }
+
+        let target_cols = line.line_attr.display_cols(new_width) as usize;
+        let clipped_last = len - start > new_width as usize && content - start > target_cols;
+        // Only an explicit short wrap (or a shortened fragment) can have room
+        // to pull text from the next source row.
+        let can_pull =
+            !clipped_last && (len - start <= new_width as usize || line.wrap_end.is_some());
+        let mut filled = line.wrap_end.unwrap_or(len) - start;
+        let mut piece = shrink_piece(grid, &mut line, start..len, new_width);
+        piece.wrapped = line.wrapped && (can_pull || clipped_last);
+        positions.map(src_row, usize::MAX, dst_row, |col| {
+            if clipped_last {
+                usize::from(col >= start + 2)
+            } else {
+                col - start
+            }
+        });
+
+        start = 0;
+        while can_pull
+            && piece.wrapped
+            && filled < target_cols
+            && let Some((next, continuation)) = source.peek_mut()
         {
-            let mut content = line.wrap_end.unwrap_or(line.len() as usize);
-            line.resize_styled(
-                new_width,
-                grid.default_fg,
-                grid.default_fg_source,
-                grid.default_bg,
-                grid.default_bg_source,
-            );
-
-            while line.wrapped
-                && let Some(continuation) = source.front_mut()
-            {
-                let room = target_cols.saturating_sub(content);
-                if room == 0 {
-                    break;
-                }
-
-                let next = row + 1;
-                let next_content = continuation.reflow_len();
-                let to_copy = continuation.block_boundary(room.min(next_content));
-                move_positions_in_copied_range(
-                    positions,
-                    next,
+            let next_content = continuation.reflow_len();
+            let to_copy = continuation.block_boundary((target_cols - filled).min(next_content));
+            let consumed = to_copy >= next_content;
+            if consumed || to_copy > 0 {
+                let last = if consumed { usize::MAX } else { to_copy - 1 };
+                positions.map(*next, last, dst_row, |col| filled + col);
+            }
+            if to_copy > 0 {
+                piece.copy_cells_from(continuation, 0..to_copy, filled);
+                move_markers_in_copied_range(
+                    &mut piece,
+                    continuation,
                     0,
                     to_copy,
-                    row,
-                    content,
-                    next_content,
+                    filled,
+                    consumed,
                 );
-
-                if to_copy > 0 {
-                    line.copy_cells_from(continuation, 0..to_copy, content);
-                    move_markers_in_copied_range(
-                        &mut line,
-                        continuation,
-                        0,
-                        to_copy,
-                        content,
-                        to_copy >= next_content,
-                    );
-                }
-
-                content += to_copy;
-                if to_copy >= next_content {
-                    line.wrapped = continuation.wrapped;
-                    source.pop_front();
-                    for p in positions.iter_mut().filter(|p| p.row > next) {
-                        p.row -= 1;
-                    }
-                } else {
-                    for p in positions.iter_mut().filter(|p| p.row == next) {
-                        p.col -= to_copy;
-                    }
-                    continuation.copy_within(to_copy.., 0);
-                    shift_sized_text_left(continuation, to_copy);
-                    shift_markers_left(continuation, to_copy);
-                    let remaining = continuation.len() as usize - to_copy;
-                    continuation.truncate(remaining as u32);
-                    continuation.wrap_end = continuation.wrapped.then_some(next_content - to_copy);
-                    break;
-                }
             }
-            line.wrap_end = (line.wrapped && content < new_width as usize).then_some(content);
+            filled += to_copy;
+            if consumed {
+                piece.wrapped = continuation.wrapped;
+                source.next();
+            } else {
+                start = to_copy;
+                shift_markers_left(continuation, start);
+                continuation.wrap_end = continuation.wrapped.then_some(next_content);
+                break;
+            }
         }
-        push_reflowed_row(grid, line, max_rows);
-        row += 1;
+
+        if clipped_last {
+            filled = 2;
+        }
+        piece.wrap_end = (piece.wrapped && filled < new_width as usize).then_some(filled);
+        push_reflowed_row(grid, piece, max_rows);
+        dst_row += 1;
+    }
+    positions.rebase_after_source(source_rows, dst_row);
+}
+
+fn shrink_piece(
+    grid: &Grid,
+    line: &mut Row,
+    columns: Range<usize>,
+    new_width: u32,
+) -> Row {
+    // Copy the continuation cell too so truncate can detect a clipped glyph.
+    let end = columns.end.min(columns.start + (new_width as usize).max(2));
+    let mut piece = line.snap_range(columns.start, end);
+    let first = line
+        .sized_text
+        .partition_point(|slice| slice.col < columns.start);
+    piece.sized_text.extend(
+        line.sized_text[first..]
+            .iter()
+            .take_while(|slice| slice.col < columns.end.min(columns.start + new_width as usize))
+            .cloned()
+            .map(|mut slice| {
+                slice.col -= columns.start;
+                slice
+            }),
+    );
+    piece.line_attr = line.line_attr;
+    piece.prompt_start = std::mem::take(&mut line.prompt_start);
+    piece.exit_status = line.exit_status.take();
+    piece.command_start_col = line.command_start_col.take();
+    piece.output_start = std::mem::take(&mut line.output_start);
+    piece.output_start_col = line.output_start_col.take();
+    if piece.len() > new_width {
+        piece.truncate(new_width);
+    } else if piece.len() < new_width {
+        piece.resize_styled(
+            new_width,
+            grid.default_fg,
+            grid.default_fg_source,
+            grid.default_bg,
+            grid.default_bg_source,
+        );
+    }
+    piece
+}
+
+struct ShrinkPositions<'a> {
+    remaining: Peekable<IntoIter<&'a mut Position>>,
+}
+
+impl<'a> ShrinkPositions<'a> {
+    fn new(positions: &'a mut [Position]) -> Self {
+        // Consume positions in source order while preserving the callers'
+        // indices into the original slice.
+        let mut ordered: Vec<_> = positions.iter_mut().collect();
+        ordered.sort_unstable_by_key(|p| (p.row, p.col));
+        Self {
+            remaining: ordered.into_iter().peekable(),
+        }
+    }
+
+    fn map(
+        &mut self,
+        src_row: usize,
+        last_col: usize,
+        dst_row: usize,
+        map_col: impl Fn(usize) -> usize,
+    ) {
+        while let Some(p) = self
+            .remaining
+            .next_if(|p| p.row == src_row && p.col <= last_col)
+        {
+            p.row = dst_row;
+            p.col = map_col(p.col);
+        }
+    }
+
+    fn rebase_after_source(
+        self,
+        source_rows: usize,
+        dst_rows: usize,
+    ) {
+        for p in self.remaining {
+            p.row = dst_rows + (p.row - source_rows);
+        }
     }
 }
 
