@@ -236,12 +236,22 @@ impl FrameLayout {
         image: &VisibleImage,
     ) -> ImageGeometry {
         let crop = image.clipped_top_px as f32;
+        let unfitted = (
+            image.cell_x_offset as f32,
+            image.cell_y_offset as f32,
+            image.display_width as f32,
+            image.display_height as f32 + crop,
+            crop,
+        );
         let (x, y, width, height, crop) = match image.cell_fit {
-            Some(ImageCellFit::Iterm(fit))
-                if self.cell_h < fit.nominal_cell_height as f32
-                    || (fit.rows.is_some() && self.cell_h > fit.nominal_cell_height as f32) =>
-            {
-                self.fit_iterm_image(image, fit)
+            Some(ImageCellFit::Iterm(fit)) => {
+                let [_, _, source_w, source_h] = image.source_bounds();
+                fit.resized_rect(
+                    (source_w, source_h),
+                    (image.cell_y_offset, image.display_height),
+                    self.cell_h,
+                )
+                .unwrap_or(unfitted)
             }
             Some(fit @ ImageCellFit::Kitty { .. }) => {
                 let [_, _, source_w, source_h] = image.source_bounds();
@@ -250,13 +260,7 @@ impl FrameLayout {
                     .unwrap();
                 (x, y.max(0.0), w, h, (-y).max(0.0))
             }
-            _ => (
-                image.cell_x_offset as f32,
-                image.cell_y_offset as f32,
-                image.display_width as f32,
-                image.display_height as f32 + crop,
-                crop,
-            ),
+            _ => unfitted,
         };
         ImageGeometry {
             x: image.screen_col as f32 * self.cell_w + self.gutter_px + x,
@@ -266,54 +270,6 @@ impl FrameLayout {
             height,
             crop,
         }
-    }
-
-    fn fit_iterm_image(
-        &self,
-        image: &VisibleImage,
-        fit: ItermCellFit,
-    ) -> (f32, f32, f32, f32, f32) {
-        let box_h = fit.rows.map(|rows| rows as f32 * self.cell_h);
-        let [_, _, source_w, source_h] = image.source_bounds();
-        let source_w = source_w.max(1) as f32;
-        let aspect = source_w / source_h.max(1) as f32;
-        let natural_w = box_h
-            .filter(|_| fit.preserve_aspect)
-            .map_or(source_w, |h| h * aspect);
-        let box_w = fit
-            .width
-            .map_or(natural_w, |width| width as f32)
-            .min(fit.available_width as f32);
-        let crop_fraction = fit
-            .crop
-            .map_or(0.0, |(clipped, full)| clipped as f32 / full as f32);
-        let occupied_rows = (u64::from(image.cell_y_offset) + u64::from(image.display_height))
-            .div_ceil(u64::from(fit.nominal_cell_height));
-        let retained_h = occupied_rows as f32 * self.cell_h;
-        let height_limit = box_h
-            .unwrap_or(f32::INFINITY)
-            .min(retained_h / (1.0 - crop_fraction));
-        let (width, height) = if fit.preserve_aspect {
-            (
-                box_w.min(height_limit * aspect),
-                height_limit.min(box_w / aspect),
-            )
-        } else {
-            (box_w, height_limit)
-        };
-        let x = if fit.width.is_some() {
-            (box_w - width) * 0.5
-        } else {
-            0.0
-        };
-        let crop = height * crop_fraction;
-        let y = if fit.crop.is_some() {
-            0.0
-        } else {
-            ((box_h.unwrap_or(height) - height) * 0.5 - fit.trimmed_rows as f32 * self.cell_h)
-                .clamp(0.0, (retained_h - height).max(0.0))
-        };
-        (x, y, width, height, crop)
     }
 
     pub fn snapshot_row_pitch(

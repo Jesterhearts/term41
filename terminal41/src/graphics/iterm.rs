@@ -273,6 +273,67 @@ mod tests {
     }
 
     #[test]
+    fn iterm_animation_is_omitted_when_centered_below_the_viewport() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let mut term = TestTerm::new(10, 5, 0, 16, 8);
+        term.process(b"\x1b[5;1H");
+        let cmd = image41::iterm::parse_file(
+            b"File=inline=1;width=1;height=5;doNotMoveCursor=1:AAAA",
+            usize::MAX,
+        )
+        .unwrap();
+        let delay = Duration::from_secs(1);
+        let image = image41::DecodedImage {
+            width: 1,
+            height: 1,
+            frames: Arc::from([
+                image41::Frame {
+                    pixels: vec![255, 0, 0, 255],
+                    delay,
+                },
+                image41::Frame {
+                    pixels: vec![0, 255, 0, 255],
+                    delay,
+                },
+            ]),
+            play_count: None,
+        };
+        let terminal = &mut term.inner;
+        super::place_iterm_image(
+            cmd,
+            image,
+            &mut terminal.active,
+            &terminal.viewport,
+            &mut terminal.images.next_image_id,
+            terminal.cell_height,
+            terminal.cell_width,
+            terminal.protocol.limits.inline_graphics_decoded_bytes,
+        );
+        assert!(visible_images(&term).is_empty());
+        assert!(
+            crate::view::visible_image_sources_at_pitch(
+                term.active(),
+                term.viewport(),
+                term.cell_height(),
+                term.cell_width(),
+                8.0,
+                term.kitty_images(),
+                term.palette(),
+                std::time::Instant::now(),
+            )
+            .next()
+            .is_none()
+        );
+
+        term.process(b"\n\n");
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert!(images[0].next_frame_in.is_some());
+    }
+
+    #[test]
     fn iterm_automatic_width_fits_remaining_columns_before_enforcing_placement_limits() {
         let mut png = Vec::new();
         {

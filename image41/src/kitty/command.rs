@@ -74,6 +74,8 @@ pub struct KittyCommand {
     pub relative_row_offset: i32,
     /// `d` - delete specifier character.
     pub delete: u8,
+    /// An explicit delete selector field was malformed.
+    pub malformed_delete_selector: bool,
     /// Raw base64 payload (not yet decoded).
     pub payload: Vec<u8>,
 }
@@ -113,6 +115,7 @@ impl Default for KittyCommand {
             relative_col_offset: 0,
             relative_row_offset: 0,
             delete: 0,
+            malformed_delete_selector: false,
             payload: Vec::new(),
         }
     }
@@ -146,7 +149,34 @@ pub fn parse_command(payload: &[u8]) -> KittyCommand {
         }
     }
 
+    if cmd.action == b'd' {
+        cmd.malformed_delete_selector = control.split(|&byte| byte == b',').any(|field| {
+            let mut parts = field.splitn(2, |&byte| byte == b'=');
+            let Some(&[key]) = parts.next() else {
+                return false;
+            };
+            malformed_delete_field(key, parts.next().unwrap_or_default())
+        });
+    }
     cmd
+}
+
+fn malformed_delete_field(
+    key: u8,
+    value: &[u8],
+) -> bool {
+    match key {
+        b'd' => !matches!(value, [selector] if selector.is_ascii_alphabetic()),
+        b'i' | b'I' | b'p' | b'r' | b'x' | b'y' => {
+            !value.iter().all(u8::is_ascii_digit)
+                || str::from_utf8(value).map_or(true, |value| value.parse::<u32>().is_err())
+        }
+        b'z' => {
+            value.starts_with(b"+")
+                || str::from_utf8(value).map_or(true, |value| value.parse::<i32>().is_err())
+        }
+        _ => false,
+    }
 }
 
 fn parse_u32(val: &[u8]) -> u32 {
@@ -352,6 +382,27 @@ mod tests {
         assert_eq!(cmd.action, b'd');
         assert_eq!(cmd.delete, b'i');
         assert_eq!(cmd.image_id, 7);
+    }
+
+    #[test]
+    fn delete_selectors_require_complete_numbers_in_range() {
+        for command in [
+            b"p=1suffix,a=d,d=I,i=7".as_slice(),
+            b"a=d,d=R,x=1,y=4294967296",
+            b"a=d,d=Z,z=-2147483649",
+            b"a=d,d=Z,z=+1",
+        ] {
+            assert!(parse_command(command).malformed_delete_selector);
+        }
+        for command in [
+            b"a=d,d=I,i=7,p=4294967295".as_slice(),
+            b"a=d,d=Z,z=-2147483648",
+            b"a=d,d=Z,z=2147483647",
+            b"a=d",
+            b"a=f,r=1suffix",
+        ] {
+            assert!(!parse_command(command).malformed_delete_selector);
+        }
     }
 
     #[test]

@@ -490,10 +490,7 @@ fn append_visible_physical_images<'a>(
         let clip_bottom = block_bottom
             .filter(|_| img.relative_to.is_none())
             .into_iter()
-            .chain(
-                img.iterm_clip_rows()
-                    .map(|rows| rendered_base + img.row + rows),
-            )
+            .chain(img.clip_rows().map(|rows| rendered_base + img.row + rows))
             .min();
         if rendered_row >= viewport_bottom as i64
             || clip_bottom
@@ -503,27 +500,22 @@ fn append_visible_physical_images<'a>(
         }
         let screen_row = rendered_row - viewport_top as i64;
         let col = screen_column(row, col);
-        let reaches_viewport = if img.is_kitty {
-            let bottom = clip_bottom.unwrap_or(viewport_bottom).min(viewport_bottom);
-            kitty_image_reaches_viewport(
-                img,
-                (screen_row, col),
-                cell_size.0,
-                row_pitch,
-                (viewport_width, (bottom - viewport_top) as f32 * row_pitch),
-            )
-        } else {
-            screen_row + img.rows_from_anchor(cell_size.1) as i64 > 0
-                || image_reaches_viewport_at_reduced_pitch(img, screen_row, cell_size, row_pitch)
-        };
-        if !reaches_viewport {
-            continue;
-        }
         let cell_fit = img
             .iterm_geometry
             .and_then(|geometry| geometry.render_fit(cell_size))
             .map(crate::ImageCellFit::Iterm)
             .or_else(|| img.kitty_geometry?.render_fit());
+        let bottom = clip_bottom.unwrap_or(viewport_bottom).min(viewport_bottom);
+        if !physical_image_reaches_viewport(
+            img,
+            cell_fit,
+            (screen_row, col),
+            cell_size.0,
+            row_pitch,
+            (viewport_width, (bottom - viewport_top) as f32 * row_pitch),
+        ) {
+            continue;
+        }
         let (image, source_rect, id, kitty_pixel_revision, frame_index, next_frame_in) = match &img
             .image
         {
@@ -587,31 +579,29 @@ fn append_visible_physical_images<'a>(
     }
 }
 
-fn image_reaches_viewport_at_reduced_pitch(
-    img: &PlacedImage,
-    screen_row: i64,
-    (cell_width, cell_height): (u32, u32),
-    row_pitch: f32,
-) -> bool {
-    if !(row_pitch > 0.0 && row_pitch < cell_height as f32)
-        || img
-            .iterm_geometry
-            .is_some_and(|geometry| geometry.render_fit((cell_width, cell_height)).is_some())
-    {
-        return false;
-    }
-    let bottom = img.cell_y_offset as f32 + img.display_height as f32;
-    screen_row as f32 * row_pitch + bottom > 0.0
-}
-
-fn kitty_image_reaches_viewport(
+fn physical_image_reaches_viewport(
     image: &PlacedImage,
+    cell_fit: Option<crate::ImageCellFit>,
     (screen_row, screen_col): (i64, i64),
     cell_width: u32,
     row_pitch: f32,
     (viewport_width, viewport_bottom): (f32, f32),
 ) -> bool {
-    let (x, y, width, height) = image.kitty_rect(cell_width, row_pitch).unwrap_or((
+    let fitted = match (cell_fit, &image.image) {
+        (
+            Some(crate::ImageCellFit::Iterm(fit)),
+            crate::PlacedImageData::Iterm { image: source, .. },
+        ) => fit
+            .resized_rect(
+                (source.image.width, source.image.height),
+                (image.cell_y_offset, image.display_height),
+                row_pitch,
+            )
+            .map(|(x, y, width, height, crop)| (x, y, width, height - crop)),
+        (Some(crate::ImageCellFit::Kitty { .. }), _) => image.kitty_rect(cell_width, row_pitch),
+        _ => None,
+    };
+    let (x, y, width, height) = fitted.unwrap_or((
         image.cell_x_offset as f32,
         image.cell_y_offset as f32,
         image.display_width as f32,

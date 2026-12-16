@@ -228,6 +228,7 @@ pub struct PlacedImage {
 pub(crate) struct SixelPlacementGeometry {
     pub(crate) cell_height: u32,
     pub(crate) clipped_top_px: u32,
+    pub(crate) clip_rows: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -693,7 +694,13 @@ impl PlacedImage {
                 }
             }
             *cell_height
-        } else if let Some(geometry) = self.sixel_geometry {
+        } else if let Some(geometry) = &mut self.sixel_geometry {
+            if let Some(kept) = &mut geometry.clip_rows {
+                *kept = kept.saturating_sub(rows as usize);
+                if *kept == 0 {
+                    return false;
+                }
+            }
             geometry.cell_height
         } else {
             return false;
@@ -855,13 +862,13 @@ impl PlacedImage {
         let rows = (u64::from(self.cell_y_offset) + u64::from(self.display_height))
             .div_ceil(u64::from(cell_height))
             .max(1) as usize;
-        rows.min(self.iterm_clip_rows().unwrap_or(usize::MAX))
+        rows.min(self.clip_rows().unwrap_or(usize::MAX))
     }
 
-    pub(crate) fn iterm_clip_rows(&self) -> Option<usize> {
+    pub(crate) fn clip_rows(&self) -> Option<usize> {
         match self.image {
             PlacedImageData::Iterm { clip_rows, .. } => clip_rows,
-            _ => None,
+            _ => self.sixel_geometry?.clip_rows,
         }
     }
 }
@@ -1124,6 +1131,62 @@ pub struct ItermCellFit {
     pub preserve_aspect: bool,
     pub trimmed_rows: u32,
     pub crop: Option<(u32, u32)>,
+}
+
+impl ItermCellFit {
+    /// Returns the fitted pixel rectangle and top crop when the row pitch
+    /// changes the iTerm layout.
+    pub fn resized_rect(
+        self,
+        (source_width, source_height): (u32, u32),
+        (y_offset, display_height): (u32, u32),
+        row_pitch: f32,
+    ) -> Option<(f32, f32, f32, f32, f32)> {
+        let nominal_pitch = self.nominal_cell_height as f32;
+        if !(row_pitch < nominal_pitch || (self.rows.is_some() && row_pitch > nominal_pitch)) {
+            return None;
+        }
+
+        let box_h = self.rows.map(|rows| rows as f32 * row_pitch);
+        let source_width = source_width.max(1) as f32;
+        let aspect = source_width / source_height.max(1) as f32;
+        let natural_w = box_h
+            .filter(|_| self.preserve_aspect)
+            .map_or(source_width, |height| height * aspect);
+        let box_w = self
+            .width
+            .map_or(natural_w, |width| width as f32)
+            .min(self.available_width as f32);
+        let crop_fraction = self
+            .crop
+            .map_or(0.0, |(clipped, full)| clipped as f32 / full as f32);
+        let occupied_rows = (u64::from(y_offset) + u64::from(display_height))
+            .div_ceil(u64::from(self.nominal_cell_height));
+        let retained_h = occupied_rows as f32 * row_pitch;
+        let height_limit = box_h
+            .unwrap_or(f32::INFINITY)
+            .min(retained_h / (1.0 - crop_fraction));
+        let (width, height) = if self.preserve_aspect {
+            (
+                box_w.min(height_limit * aspect),
+                height_limit.min(box_w / aspect),
+            )
+        } else {
+            (box_w, height_limit)
+        };
+        let x = if self.width.is_some() {
+            (box_w - width) * 0.5
+        } else {
+            0.0
+        };
+        let y = if self.crop.is_some() {
+            0.0
+        } else {
+            ((box_h.unwrap_or(height) - height) * 0.5 - self.trimmed_rows as f32 * row_pitch)
+                .clamp(0.0, (retained_h - height).max(0.0))
+        };
+        Some((x, y, width, height, height * crop_fraction))
+    }
 }
 
 impl VisibleImage {
@@ -1521,10 +1584,12 @@ pub(super) fn clip_inline_images_above_viewport(
             continue;
         }
         let rows = top_row - image.row;
-        if let Some(geometry) = image.sixel_geometry {
+        if let Some(geometry) = &mut image.sixel_geometry {
             let pixels = rows as u64 * u64::from(geometry.cell_height);
             let height = pixels.saturating_sub(u64::from(image.cell_y_offset));
             image.display_height = u64::from(image.display_height).min(height) as u32;
+            // The erased boundary follows the grid even when row pitch changes.
+            geometry.clip_rows = Some(geometry.clip_rows.map_or(rows, |kept| kept.min(rows)));
         } else if let PlacedImageData::Iterm { clip_rows, .. } = &mut image.image {
             *clip_rows = Some(clip_rows.map_or(rows, |kept| kept.min(rows)));
         }

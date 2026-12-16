@@ -267,12 +267,16 @@ fn delete_visible_kitty_placements(
     let view = screen::screen_viewport(screen, viewport);
     let top = view.top_index(screen.grid.rows.len()) as i64;
     let bottom = top + i64::from(view.rows);
+    let columns = 0..i64::from(view.cols);
     remove_positioned_kitty(
         screen,
         store,
         virtual_anchors,
         rendered_base,
-        |image, (row, _)| placement_intersects_rows(image, row, top..bottom, cell_size),
+        |image, (row, col)| {
+            placement_intersects_rows(image, row, top..bottom, cell_size)
+                && placement_intersects_col(image, col, &columns, cell_size)
+        },
     );
 }
 
@@ -431,6 +435,55 @@ mod tests {
             assert!(visible_images(&term).is_empty(), "{erase:?}");
             assert!(term.kitty_images().get(7).is_some());
         }
+    }
+
+    #[test]
+    fn kitty_bulk_delete_preserves_images_outside_the_right_edge() {
+        let mut term = TestTerm::new(10, 4, 20, 16, 8);
+        term.process(b"\x1b[1;10H\x1b_Ga=T,f=32,s=1,v=1,i=7,c=6,r=1,C=1;/wAA/w==\x1b\\");
+        term.process(b"\x1b[2;10H\x1b_Ga=T,f=32,s=1,v=1,i=8,c=3,r=1,C=1;/wAA/w==\x1b\\");
+        assert_eq!(visible_images(&term).len(), 1);
+
+        term.process(b"\x1b_Ga=d,d=a\x1b\\");
+        assert!(visible_images(&term).is_empty());
+        term.resize(16, 4);
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].kitty_image_id, Some(7));
+    }
+
+    #[test]
+    fn malformed_kitty_delete_selectors_preserve_placements_and_pixels() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,p=1,C=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b[2;1H\x1b_Ga=p,i=7,p=2,C=1,q=2\x1b\\");
+
+        for selector in [
+            "d=I,i=7,p=invalid",
+            "d=I,i=7,p",
+            "p=,d=I,i=7",
+            "d=I,i=7,p=1suffix",
+            "d=I,i=7,p=4294967296",
+            "d=I,i=7suffix",
+            "d=",
+            "d=All",
+            "d=P,x=1,y=invalid",
+            "d=Z,z=invalid",
+        ] {
+            term.process(format!("\x1b_Ga=d,{selector}\x1b\\").as_bytes());
+            assert_eq!(visible_images(&term).len(), 2, "{selector}");
+            assert!(term.kitty_images().get(7).is_some(), "{selector}");
+        }
+        assert!(
+            term.take_pending_output()
+                .starts_with(b"\x1b_Gi=7;EINVAL\x1b\\")
+        );
+
+        term.process(b"\x1b_Ga=d,d=I,i=7,p=1\x1b\\");
+        assert_eq!(visible_images(&term).len(), 1);
+        term.process(b"\x1b_Ga=d,d=I,i=7\x1b\\");
+        assert!(visible_images(&term).is_empty());
+        assert!(term.kitty_images().get(7).is_none());
     }
 
     #[test]

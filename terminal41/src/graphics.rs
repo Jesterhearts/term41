@@ -103,6 +103,17 @@ pub(crate) fn handle_kitty_graphics(
     let chunked = &mut terminal.images.kitty_chunked;
     let c1_mode = terminal.modes.c1_mode;
     let pending_output = &mut effects.host_bytes;
+    if parsed.action == b'd' && parsed.malformed_delete_selector {
+        send_kitty_response(
+            &parsed,
+            response_image_id(&parsed),
+            false,
+            "EINVAL",
+            c1_mode,
+            pending_output,
+        );
+        return;
+    }
     if parsed.action == b'q'
         && let Some(action) = parsed.feature_query
     {
@@ -1321,6 +1332,20 @@ mod tests {
 
         term.process(b"\x1b[2J");
         assert!(visible_images(&term).is_empty());
+        let images_at_half_pitch = |term: &TestTerm| {
+            crate::view::visible_image_sources_at_pitch(
+                term.active(),
+                term.viewport(),
+                term.cell_height(),
+                term.cell_width(),
+                8.0,
+                term.kitty_images(),
+                term.palette(),
+                Instant::now(),
+            )
+            .collect::<Vec<_>>()
+        };
+        assert!(images_at_half_pitch(&term).is_empty());
 
         assert_eq!(term.scroll_viewport_up(1), 1);
         let images = visible_images(&term);
@@ -1328,6 +1353,9 @@ mod tests {
         assert_eq!(images[0].id, original.id);
         assert_eq!((images[0].screen_row, images[0].display_height), (0, 16));
         assert_eq!(images[0].source_bounds(), [0, 0, 4, 16]);
+        let images = images_at_half_pitch(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].clip_bottom_row, Some(1));
         assert_eq!(term.scroll_viewport_down(1), 1);
 
         term.process(b"\x1b[3J");
