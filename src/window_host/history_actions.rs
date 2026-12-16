@@ -127,7 +127,6 @@ fn forwarded_sessions_offer_only_their_own_shell_history() {
                 id: tab_id,
                 cols: 80,
                 rows: 24,
-                scrollback_lines: 100,
                 cwd: Some(cwd.clone()),
                 command: Some(pty_pipe41::LaunchCommand::Argv(vec!["/bin/cat".into()])),
                 environment: Some(

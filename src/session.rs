@@ -130,7 +130,6 @@ pub(crate) struct SessionRequest {
     /// Terminal grid height in cells, including the status row when visible.
     /// The PTY is sized to the main area only.
     pub(crate) rows: u32,
-    pub(crate) scrollback_lines: u32,
     /// Working directory for the child process. `None` inherits ours.
     pub(crate) cwd: Option<PathBuf>,
     /// Program to run in place of the user's shell, from the command line.
@@ -264,7 +263,7 @@ impl PendingPermissions {
         for request in std::mem::take(&mut requests.clipboard_requests) {
             let request = (request, group);
             if self.clipboard.len() < terminal41::MAX_PERMISSION_REQUESTS
-                && !self.clipboard.contains(&request)
+                && self.clipboard.last() != Some(&request)
             {
                 self.clipboard.push(request);
             }
@@ -361,7 +360,6 @@ pub(crate) fn spawn_session(
         id,
         cols,
         rows,
-        scrollback_lines,
         cwd,
         command,
         environment,
@@ -373,7 +371,7 @@ pub(crate) fn spawn_session(
     let mut terminal = Terminal::new(
         cols,
         rows,
-        scrollback_lines,
+        config.scrollback_lines,
         config.status_line,
         config.feature_permissions.clone(),
         config.limits,
@@ -603,7 +601,7 @@ mod tests {
             c1_mode: terminal41::C1Mode::SevenBit,
         };
         let mut pending = PendingPermissions::default();
-        for group in [3, 3, 9, 9] {
+        for group in [3, 3, 9, 9, 3] {
             pending.extend(
                 TerminalEffects {
                     clipboard_requests: vec![request.clone()],
@@ -614,7 +612,11 @@ mod tests {
         }
         assert_eq!(
             pending.clipboard,
-            [(request.clone(), Some(3)), (request, Some(9))]
+            [
+                (request.clone(), Some(3)),
+                (request.clone(), Some(9)),
+                (request, Some(3)),
+            ]
         );
     }
 }

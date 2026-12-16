@@ -216,7 +216,6 @@ impl RenderHost {
                         id,
                         cols,
                         rows,
-                        scrollback_lines: session_config.scrollback_lines,
                         cwd: launch.cwd.or(launch_directory),
                         command: None,
                         environment: launch.environment,

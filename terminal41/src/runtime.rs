@@ -63,7 +63,7 @@ pub(crate) fn run_terminal_thread(
     output_prefix: &Mutex<VecDeque<OutputPrefixRequest>>,
     prefix: &mut Option<OutputPrefix>,
     output_drained: &mut Option<Box<dyn FnOnce(TerminalOutputEnd) + Send>>,
-    batch_now: impl Fn() -> Instant,
+    now: impl Fn() -> Instant,
 ) {
     let consumer_started = std::time::Instant::now();
     let mut last_output = consumer_started;
@@ -71,6 +71,7 @@ pub(crate) fn run_terminal_thread(
     let mut buf = [0u8; MAX_READ_CHUNK];
     let mut read = 0;
     let mut offset = 0;
+    let mut exit_drain_cutoff = None;
 
     while !stop.load(Ordering::Acquire) {
         pty_reader.clear_pending();
@@ -78,8 +79,8 @@ pub(crate) fn run_terminal_thread(
         let mut drained = None;
         let mut batch_effects = TerminalEffects::default();
         let mut budget = BatchBudget {
-            deadline: batch_now() + TERMINAL_BATCH_TIME_BUDGET,
-            now: &batch_now,
+            deadline: now() + TERMINAL_BATCH_TIME_BUDGET,
+            now: &now,
             remaining_repeats: 4096,
         };
         while !stop.load(Ordering::Acquire) {
@@ -94,7 +95,7 @@ pub(crate) fn run_terminal_thread(
             let end = prefix
                 .as_ref()
                 .filter(|prefix| prefix.remaining == 0)
-                .and_then(|_| pty_reader.output_end());
+                .and_then(|_| pty_reader.output_end().or(exit_drain_cutoff));
             if finish_output_prefix(prefix, end) {
                 // Give the next request a chance to set its own read limit.
                 continue;
@@ -103,6 +104,8 @@ pub(crate) fn run_terminal_thread(
                 if read != 0 {
                     last_output = std::time::Instant::now();
                 }
+                // An empty read only proves the output is drained if the pump
+                // had already ended before the read.
                 let end = pty_reader.output_end();
                 let read_limit = prefix
                     .as_ref()
@@ -115,11 +118,15 @@ pub(crate) fn run_terminal_thread(
                         consumer_started,
                         last_output,
                         read == 0,
-                        std::time::Instant::now(),
+                        now(),
                     )
-                    && read == 0
                 {
-                    continue;
+                    // The pump may still be committing staged bytes. A prefix
+                    // that finishes in the meantime must report the cutoff.
+                    exit_drain_cutoff = Some(PtyOutputEnd::DrainTimeout);
+                    if read == 0 {
+                        continue;
+                    }
                 }
                 if read == 0 {
                     if finish_output_prefix(prefix, end) {
@@ -136,7 +143,7 @@ pub(crate) fn run_terminal_thread(
                 let end = prefix
                     .as_ref()
                     .filter(|prefix| prefix.remaining == 0)
-                    .and(end);
+                    .and_then(|_| pty_reader.output_end().or(exit_drain_cutoff));
                 finish_output_prefix(prefix, end);
             }
 
@@ -556,6 +563,78 @@ mod tests {
                 (request, Ok(()), b"prefix".to_vec())
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn last_prefix_read_reports_the_exit_drain_cutoff() {
+        use std::collections::VecDeque;
+        use std::sync::Arc;
+        use std::sync::OnceLock;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc;
+        use std::thread;
+
+        use pty_pipe41::PtyOutputEnd;
+
+        use super::OutputPrefixRequest;
+        use super::TerminalOutputEnd;
+        use super::run_terminal_thread;
+
+        let (_pty, _writer, mut reader) = spawn_shell(
+            TEST_GEOMETRY,
+            "trap '' HUP; /bin/sleep 8 & printf prefix",
+            Arc::new(OnceLock::from(thread::current())),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while reader.buffered_output_len() < b"prefix".len()
+            || reader
+                .next_exit_drain_deadline(Instant::now(), Instant::now())
+                .is_none()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "PTY did not buffer the exit prefix"
+            );
+            thread::park_timeout(Duration::from_millis(1));
+        }
+        assert_eq!(reader.output_end(), None);
+
+        let start = Instant::now();
+        // Reach the hard cutoff while the worker still has the prefix to read.
+        let now = || start + Duration::from_secs(60);
+        let (done, completed) = mpsc::channel();
+        let requests = Mutex::new(VecDeque::from([OutputPrefixRequest {
+            deadline: start + Duration::from_secs(5),
+            finish: Box::new(move |result| done.send(result).unwrap()),
+        }]));
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_after_drain = stop.clone();
+        let (tee, bytes) = mpsc::channel();
+        run_terminal_thread(
+            Arc::new(Mutex::new(terminal)),
+            reader,
+            stop,
+            publisher,
+            &|| {},
+            Box::new(move |chunk| tee.send(chunk.to_vec()).unwrap()),
+            Box::new(|_| {}),
+            &requests,
+            &mut None,
+            &mut Some(Box::new(move |end| {
+                assert_eq!(end, TerminalOutputEnd::Pty(PtyOutputEnd::DrainTimeout));
+                stop_after_drain.store(true, Ordering::Release);
+            })),
+            now,
+        );
+        assert_eq!(bytes.into_iter().flatten().collect::<Vec<_>>(), b"prefix");
+        assert_eq!(
+            completed.try_recv().unwrap(),
+            Err(PtyOutputEnd::DrainTimeout)
+        );
     }
 
     #[cfg(unix)]

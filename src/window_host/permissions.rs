@@ -372,12 +372,20 @@ fn queue_permission_request(
         )
     {
         let pending = &mut host.modals.queued_permission_requests;
-        if modal
-            .is_some_and(|modal| modal.tab_id == tab_id && modal.request.coalesces_with(&request))
-            || pending
-                .iter()
-                .any(|(tab, queued)| *tab == tab_id && queued.coalesces_with(&request))
-        {
+        let mut outstanding = pending
+            .iter()
+            .rev()
+            .map(|(tab, queued)| (*tab, queued))
+            .chain(modal.map(|modal| (modal.tab_id, &modal.request)))
+            .filter_map(|(tab, queued)| (tab == tab_id).then_some(queued));
+        let duplicate = if matches!(request, PermissionRequest::Clipboard(..)) {
+            outstanding
+                .find(|queued| matches!(queued, PermissionRequest::Clipboard(..)))
+                .is_some_and(|queued| queued.coalesces_with(&request))
+        } else {
+            outstanding.any(|queued| queued.coalesces_with(&request))
+        };
+        if duplicate {
             return false;
         }
         if pending.len() >= 3 {
@@ -570,6 +578,37 @@ mod tests {
             host.render.input_state.lock().toast.as_ref().unwrap().text,
             UNVERIFIED_CLIPBOARD_READ,
         );
+    }
+
+    #[test]
+    fn clipboard_reads_stay_on_both_sides_of_a_write() {
+        let (mut host, _) = headless_host();
+        let id = TabId(1);
+        host.input.active_tab = Some(id);
+        let read = ClipboardRequest::Read {
+            kind: ClipboardKind::Clipboard,
+            response_selector: b"c".to_vec(),
+            c1_mode: terminal41::C1Mode::SevenBit,
+        };
+        let write = ClipboardRequest::Write {
+            kinds: vec![ClipboardKind::Clipboard],
+            text: "updated".into(),
+        };
+        for request in [&read, &read, &write, &read, &read] {
+            request_permission(
+                &mut host,
+                id,
+                PermissionRequest::Clipboard(request.clone(), Some(3)),
+            );
+        }
+        for expected in [&read, &write, &read] {
+            assert!(matches!(
+                &host.modals.permission_modal.as_ref().unwrap().request,
+                PermissionRequest::Clipboard(request, Some(3)) if request == expected
+            ));
+            settle_permission_modal(&mut host, PermissionDecision::Deny);
+        }
+        assert!(host.modals.permission_modal.is_none());
     }
 
     #[cfg(unix)]

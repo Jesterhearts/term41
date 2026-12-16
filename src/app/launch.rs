@@ -732,7 +732,6 @@ fn session_request(
         id: prepared.tab_id,
         cols,
         rows,
-        scrollback_lines: prepared.config.scrollback_lines,
         cwd: prepared.cwd.clone(),
         command,
         environment: prepared.environment.clone(),

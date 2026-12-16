@@ -14,7 +14,7 @@ pub(crate) fn push_permission<T: PartialEq>(
     pending: &mut Vec<T>,
     request: T,
 ) {
-    if pending.len() < MAX_PERMISSION_REQUESTS && !pending.contains(&request) {
+    if pending.len() < MAX_PERMISSION_REQUESTS && pending.last() != Some(&request) {
         pending.push(request);
     }
 }
@@ -116,4 +116,26 @@ impl TerminalEffects {
         self.iterm_downloads
             .extend(other.iterm_downloads.into_iter().take(available));
     }
+}
+
+#[test]
+fn clipboard_writes_coalesce_only_without_an_intervening_operation() {
+    use config41::PermissionPolicy;
+
+    use crate::test_support::TestTerm;
+
+    let mut term = TestTerm::new_80x24();
+    term.inner.protocol.feature_permissions.clipboard.write = PermissionPolicy::Ask;
+    term.process(b"\x1b]52;c;QQ==\x07\x1b]52;c;QQ==\x07\x1b]52;c;Qg==\x07\x1b]52;c;QQ==\x07");
+    term.process(b"\x1b]52;c;QQ==\x07\x1b]52;c;Qg==\x07");
+    let texts: Vec<_> = term
+        .effects
+        .clipboard_requests
+        .iter()
+        .map(|request| match request {
+            ClipboardRequest::Write { text, .. } => text.as_str(),
+            _ => panic!("expected a clipboard write"),
+        })
+        .collect();
+    assert_eq!(texts, ["A", "B", "A", "B"]);
 }

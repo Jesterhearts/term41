@@ -3109,7 +3109,6 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
                 id,
                 cols: 80,
                 rows: 24,
-                scrollback_lines: 100,
                 cwd: Some(dir.path().into()),
                 command: None,
                 environment: Some(Arc::from([
