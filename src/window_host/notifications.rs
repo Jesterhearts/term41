@@ -137,21 +137,20 @@ impl JobWatch {
         now: Instant,
         enabled: bool,
         sample: impl FnOnce() -> Option<bool>,
-    ) -> bool {
+    ) -> Option<&'static str> {
         if !enabled {
             *self = Self::default();
-            return false;
+            return None;
         }
         if self.next.is_some_and(|next| now < next) {
-            return false;
+            return None;
         }
         self.next = Some(now + std::time::Duration::from_millis(500));
-        let Some(running) = sample() else {
-            return false;
-        };
-        let finished = self.running && !running;
+        let running = sample()?;
+        let shell_regained_foreground = self.running && !running;
         self.running = running;
-        finished
+        // A job can stop or move to the background without exiting.
+        shell_regained_foreground.then_some("Shell regained the foreground")
     }
 }
 
@@ -174,8 +173,9 @@ pub(super) fn tick(host: &mut WindowHost) -> Option<Instant> {
                 .route
                 .exited
                 .load(std::sync::atomic::Ordering::Acquire);
-        if watch.poll(now, live, || endpoint.foreground.foreground_job_active()) {
-            send("Command finished".into());
+        if let Some(message) = watch.poll(now, live, || endpoint.foreground.foreground_job_active())
+        {
+            send(message.into());
         }
         deadline = deadline.into_iter().chain(watch.next).min();
     }
@@ -265,6 +265,53 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn suspended_job_only_reports_that_the_shell_regained_the_foreground() {
+        use terminal41::test_support::TestTerm;
+
+        use super::super::test_support::BASH_PTY_PROMPT;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_bash_pty;
+
+        let root = tempfile::tempdir().unwrap();
+        let (mut endpoint, _pty, mut reader) =
+            ready_bash_pty(TabId(1), TestTerm::new_80x24().inner, root.path(), "C");
+        let timeout = Duration::from_secs(5);
+        endpoint
+            .writer
+            .write(
+                b"sh -c 'printf job%s ready; read answer; kill -STOP $$; printf job%s resumed'\r",
+            )
+            .unwrap();
+        assert!(read_pty_until(&mut reader, b"jobready", timeout).ends_with(b"jobready"));
+
+        let mut watch = JobWatch::default();
+        let now = Instant::now();
+        assert_eq!(
+            watch.poll(now, true, || endpoint.foreground.foreground_job_active()),
+            None
+        );
+
+        endpoint.writer.write(b"stop\r").unwrap();
+        let stopped = read_pty_until(&mut reader, BASH_PTY_PROMPT.as_bytes(), timeout);
+        assert!(stopped.ends_with(BASH_PTY_PROMPT.as_bytes()));
+        assert_eq!(
+            watch.poll(now + Duration::from_secs(1), true, || {
+                endpoint.foreground.foreground_job_active()
+            }),
+            Some("Shell regained the foreground")
+        );
+
+        endpoint.writer.write(b"fg\r").unwrap();
+        let resumed = read_pty_until(&mut reader, BASH_PTY_PROMPT.as_bytes(), timeout);
+        assert!(
+            resumed
+                .windows(b"jobresumed".len())
+                .any(|w| w == b"jobresumed")
+        );
+    }
+
     #[test]
     fn notify_once_when_the_shell_regains_the_foreground_while_away() {
         let mut watch = JobWatch::default();
@@ -273,13 +320,16 @@ mod tests {
             now += Duration::from_secs(1);
             watch.poll(now, away, || running)
         };
-        assert!(!poll(true, Some(false)));
-        assert!(!poll(true, Some(true)));
-        assert!(!poll(true, None));
-        assert!(poll(true, Some(false)));
-        assert!(!poll(true, Some(false)));
-        assert!(!poll(true, Some(true)));
-        assert!(!poll(false, Some(false)));
-        assert!(!poll(true, Some(false)));
+        assert_eq!(poll(true, Some(false)), None);
+        assert_eq!(poll(true, Some(true)), None);
+        assert_eq!(poll(true, None), None);
+        assert_eq!(
+            poll(true, Some(false)),
+            Some("Shell regained the foreground")
+        );
+        assert_eq!(poll(true, Some(false)), None);
+        assert_eq!(poll(true, Some(true)), None);
+        assert_eq!(poll(false, Some(false)), None);
+        assert_eq!(poll(true, Some(false)), None);
     }
 }

@@ -143,12 +143,22 @@ pub(crate) fn apply_terminal_effects(
         iterm_downloads,
         dropped_iterm_downloads,
     } = effects;
-    let _ = target.writer.write_reply(&host_bytes);
-    for reply in clipboard_replies {
-        let _ = reply.enqueue(&mut target.writer);
-    }
+    // Stop at the first rejected reply so a later response cannot overtake it.
+    let reply_result = target.writer.write_reply(&host_bytes).and_then(|()| {
+        clipboard_replies
+            .into_iter()
+            .try_for_each(|reply| reply.enqueue(&mut target.writer))
+    });
     if let Some((request, key)) = super::shell_editing::confirm_shell_submission(target) {
         enqueue_persistent_command_history(host, request, key);
+    }
+    if let Err(error) = reply_result {
+        let message = if error.kind() == std::io::ErrorKind::WouldBlock {
+            "Terminal replies were dropped: the input queue is full"
+        } else {
+            "Terminal replies were dropped: the writer is closed"
+        };
+        show_toast(host, message);
     }
     if let Some((cols, rows)) = resize_request
         && host.input.active_tab == Some(tab_id)
@@ -1438,6 +1448,59 @@ mod tests {
         assert_eq!(
             capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5)),
             "\u{44c}|".as_bytes()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejected_clipboard_reply_reports_failure_and_stops_the_reply_batch() {
+        use super::super::test_support::PTY_MARKER;
+        use super::super::test_support::capture_pty_input;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+        use super::super::test_support::reserve_remaining_input;
+
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        let mut config = config41::Config::default();
+        config.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
+        term.apply_settings((&config).into());
+        term.clipboard = clip41::Clipboard::in_memory();
+        term.clipboard
+            .set(ClipboardKind::Clipboard, &"x".repeat(30));
+        term.process(b"\x1b[5n\x1b]52;p;?\x07\x1b]52;c;?\x07");
+
+        let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
+        let foreground = endpoint.foreground.clone();
+        let group = foreground.process_group().unwrap();
+        for approval in std::mem::take(&mut term.effects.clipboard_requests) {
+            approval
+                .approve(Some((foreground.clone(), group)), |_| {})
+                .unwrap();
+        }
+        term.process(b"\x1b[6n");
+        assert_eq!(term.effects.clipboard_replies.len(), 3);
+
+        // Leave room for the leading replies and cursor report, but not the
+        // larger clipboard reply, even if the leading replies drain quickly.
+        let headroom = endpoint.writer.reserve_write(24).unwrap();
+        let reservations = reserve_remaining_input(&mut endpoint.writer);
+        drop(headroom);
+        let (mut host, _) = headless_host();
+        host.input.endpoints.insert(tab, endpoint);
+
+        host.handle_tab_message(tab, TabMessage::TerminalEffects(term.effects));
+        assert_eq!(
+            host.render.input_state.lock().toast.as_ref().unwrap().text,
+            "Terminal replies were dropped: the input queue is full"
+        );
+
+        drop(reservations);
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        let output = capture_pty_input(writer, &mut reader, Duration::from_secs(5));
+        assert_eq!(
+            output,
+            [b"\x1b[0n\x1b]52;p;\x1b\\".as_slice(), PTY_MARKER].concat()
         );
     }
 
