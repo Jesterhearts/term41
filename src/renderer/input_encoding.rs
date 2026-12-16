@@ -219,7 +219,7 @@ fn kitty_encode_event(
         Key::Unidentified(_)
             if disambiguate && input.physical == PhysicalKey::Code(KeyCode::Numpad5) =>
         {
-            (KittyKeyIdentity::csi_u(57427), false)
+            (KittyKeyIdentity(KittyKeyForm::Letter('E')), false)
         }
         _ => return None,
     };
@@ -413,9 +413,10 @@ fn kitty_named_identity(
     let all_as_escape = flags.contains(KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES);
     let disambiguate = all_as_escape || flags.contains(KittyFlags::DISAMBIGUATE_ESCAPE_CODES);
     let report_events = flags.contains(KittyFlags::REPORT_EVENT_TYPES);
+    let numpad_form = kitty_named_numpad_form(named, location, physical);
 
-    if disambiguate && let Some(code) = kitty_numpad_code(&Key::Named(named), location, physical) {
-        return Some((KittyKeyIdentity::csi_u(code), false));
+    if disambiguate && let Some(form) = numpad_form {
+        return Some((KittyKeyIdentity(form), false));
     }
 
     let direct_code = match named {
@@ -479,9 +480,8 @@ fn kitty_named_identity(
     if is_modifier_key(named) && !all_as_escape {
         return None;
     }
-    let code = kitty_named_code(named, location, physical)?;
-    (all_as_escape || report_events || disambiguate)
-        .then_some((KittyKeyIdentity::csi_u(code), false))
+    let form = numpad_form.or_else(|| kitty_named_code(named, location).map(KittyKeyForm::CsiU))?;
+    (all_as_escape || report_events || disambiguate).then_some((KittyKeyIdentity(form), false))
 }
 
 fn is_modifier_key(named: NamedKey) -> bool {
@@ -601,30 +601,30 @@ fn kitty_base_layout_code(physical: PhysicalKey) -> Option<u32> {
     Some(ch as u32)
 }
 
-fn kitty_numpad_code(
-    key: &Key,
+fn kitty_named_numpad_form(
+    named: NamedKey,
     location: KeyLocation,
     physical: PhysicalKey,
-) -> Option<u32> {
+) -> Option<KittyKeyForm> {
     let physical_code = kitty_numpad_physical_code(physical);
     if location != KeyLocation::Numpad && physical_code.is_none() {
         return None;
     }
-    let navigation = match key {
-        Key::Named(NamedKey::ArrowLeft) => Some(57417),
-        Key::Named(NamedKey::ArrowRight) => Some(57418),
-        Key::Named(NamedKey::ArrowUp) => Some(57419),
-        Key::Named(NamedKey::ArrowDown) => Some(57420),
-        Key::Named(NamedKey::PageUp) => Some(57421),
-        Key::Named(NamedKey::PageDown) => Some(57422),
-        Key::Named(NamedKey::Home) => Some(57423),
-        Key::Named(NamedKey::End) => Some(57424),
-        Key::Named(NamedKey::Insert) => Some(57425),
-        Key::Named(NamedKey::Delete) => Some(57426),
-        Key::Named(NamedKey::Clear) => Some(57427),
-        _ => None,
+    let code = match named {
+        NamedKey::ArrowLeft => 57417,
+        NamedKey::ArrowRight => 57418,
+        NamedKey::ArrowUp => 57419,
+        NamedKey::ArrowDown => 57420,
+        NamedKey::PageUp => 57421,
+        NamedKey::PageDown => 57422,
+        NamedKey::Home => 57423,
+        NamedKey::End => 57424,
+        NamedKey::Insert => 57425,
+        NamedKey::Delete => 57426,
+        NamedKey::Clear => return Some(KittyKeyForm::Letter('E')),
+        _ => physical_code?,
     };
-    navigation.or(physical_code)
+    Some(KittyKeyForm::CsiU(code))
 }
 
 fn kitty_numpad_physical_code(physical: PhysicalKey) -> Option<u32> {
@@ -657,11 +657,7 @@ fn kitty_numpad_physical_code(physical: PhysicalKey) -> Option<u32> {
 fn kitty_named_code(
     named: NamedKey,
     location: KeyLocation,
-    physical: PhysicalKey,
 ) -> Option<u32> {
-    if let Some(code) = kitty_numpad_code(&Key::Named(named), location, physical) {
-        return Some(code);
-    }
     Some(match named {
         NamedKey::CapsLock => 57358,
         NamedKey::ScrollLock => 57359,
@@ -1559,6 +1555,61 @@ mod kitty_encode_tests {
         )
         .expect("numpad key encoded");
         assert_eq!(bytes, b"\x1b[57417;1u");
+    }
+
+    #[test]
+    fn kitty_keypad_begin_uses_csi_e_for_named_and_unidentified_keys() {
+        let disambiguate = KittyFlags::DISAMBIGUATE_ESCAPE_CODES;
+        let report_events = KittyFlags::REPORT_EVENT_TYPES;
+        let mode = C1Mode::SevenBit;
+        for (key, flags) in [
+            (Key::Named(NamedKey::Clear), disambiguate | report_events),
+            (
+                Key::Unidentified(winit::keyboard::NativeKey::Unidentified),
+                disambiguate | report_events,
+            ),
+            (Key::Named(NamedKey::Clear), report_events),
+        ] {
+            let input = |event_type, modifiers| KittyInput {
+                key: &key,
+                key_without_modifiers: &key,
+                text: None,
+                location: KeyLocation::Numpad,
+                physical: PhysicalKey::Code(KeyCode::Numpad5),
+                modifiers,
+                lock_keys: KittyKeys::empty(),
+                event_type,
+            };
+            assert_eq!(
+                kitty_encode_input(
+                    input(KittyKeyEventType::Press, ModifiersState::empty()),
+                    disambiguate,
+                    mode,
+                )
+                .as_deref(),
+                Some(b"\x1b[E".as_slice())
+            );
+            let (press, identity) = kitty_encode_press(
+                input(KittyKeyEventType::Press, ModifiersState::SHIFT),
+                flags,
+                mode,
+            )
+            .unwrap();
+            let identity = identity.unwrap();
+            assert_eq!(press, b"\x1b[1;2:1E");
+            assert_eq!(
+                identity.repeat(
+                    input(KittyKeyEventType::Repeat, ModifiersState::SHIFT),
+                    flags,
+                    mode,
+                ),
+                b"\x1b[1;2:2E"
+            );
+            assert_eq!(
+                identity.release(ModifiersState::empty(), KittyKeys::empty(), mode),
+                b"\x1b[1;1:3E"
+            );
+        }
     }
 
     #[test]
