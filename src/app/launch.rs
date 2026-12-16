@@ -359,7 +359,9 @@ impl WindowConfiguration {
         };
         // Only slow scans need another wakeup. Keep processing window events
         // and share the configuration deadline rather than starting a new wait.
-        if !self.prepared.font_system.sync_loaded_fonts() {
+        let fonts = &mut self.prepared.font_system;
+        fonts.sync_loaded_fonts();
+        if !fonts.has_loaded_fonts() {
             self.settle_at = (now + Duration::from_millis(5)).min(self.settle_by);
             return now >= self.settle_by;
         }
@@ -405,8 +407,10 @@ impl WindowConfiguration {
     ) {
         let prepared = &mut self.prepared;
         let fonts_changed = prepared.reconcile_window_config(config, self.scale_factor);
-        size.can_fit_fonts &=
-            matches!(self.sizing, InitialSizing::WaitingForFonts) && !fonts_changed;
+        // A cached set can settle the initial window while discovery continues.
+        size.can_fit_fonts &= prepared.command.is_some()
+            && prepared.font_system.font_discovery_pending()
+            && !fonts_changed;
         // If discovery can still fit the window, leave the result for the
         // renderer to install so it can observe the pitch change.
         if !size.can_fit_fonts {
@@ -718,9 +722,9 @@ fn create_pending_surface(
     prepared.reconcile_config(config41::config());
     let config = &prepared.config;
     let render_settings = RenderRestartSettings::from_config(config);
-    let fonts_ready = prepared.font_system.sync_loaded_fonts();
+    prepared.font_system.sync_loaded_fonts();
     let requested = requested_window_size(&prepared, None);
-    let sizing = if !fonts_ready && prepared.command.is_some() {
+    let sizing = if !prepared.font_system.has_loaded_fonts() && prepared.command.is_some() {
         InitialSizing::WaitingForFonts
     } else {
         InitialSizing::Complete
@@ -2635,7 +2639,9 @@ mod tests {
         configuration.settle_fonts(&mut size, config.clone());
         assert!(!size.can_fit_fonts);
 
-        configuration.sizing = InitialSizing::WaitingForFonts;
+        // A new PTY window can still fit the final metrics after it settles.
+        let mut configuration = test_configuration(Instant::now());
+        configuration.prepared.command = Some(None);
         let mut size = StartupSize::new(dimensions, dimensions);
         configuration.settle_fonts(&mut size, config.clone());
         assert!(size.can_fit_fonts);

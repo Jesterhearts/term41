@@ -230,7 +230,7 @@ pub struct RenderHost {
     /// Monotonic counter for real window/grid changes. Tabs record the last
     /// epoch they were resized to so activation can reconcile stale tabs.
     window_resize_epoch: u64,
-    initial_font_sync: bool,
+    initial_font_pitch: Option<(u32, u32)>,
 
     /// Window handle, persisted after the first frame so IME requests
     /// (`set_ime_cursor_area`) can be issued from event handlers.
@@ -723,7 +723,7 @@ impl RenderHost {
             last_visible_images: Arc::new([]),
             window_size: (0, 0),
             window_resize_epoch: 0,
-            initial_font_sync: false,
+            initial_font_pitch: None,
             window: None,
             render_thread_handle,
             #[cfg(feature = "hardware-accelerated")]
@@ -752,8 +752,6 @@ impl RenderHost {
         fit_initial_fonts: bool,
     ) -> Result<(), &'static str> {
         self.window = Some(window.clone());
-        self.initial_font_sync = fit_initial_fonts;
-
         // Apply DPI scale factor: honour the config override if set,
         // otherwise use the monitor's native scale.
         let scale = self
@@ -761,6 +759,8 @@ impl RenderHost {
             .dpi_scale
             .unwrap_or_else(|| window.scale_factor() as f32);
         self.font_system.set_scale_factor(scale);
+        self.initial_font_pitch = fit_initial_fonts
+            .then_some((self.font_system.cell_width, self.font_system.cell_height));
         self.sync_input_state();
 
         let initial_size = window.inner_size();
@@ -1216,8 +1216,22 @@ impl RenderHost {
 
     fn sync_loaded_font_metrics(&mut self) {
         let generation = self.font_system.font_generation();
-        let old_pitch = (self.font_system.cell_width, self.font_system.cell_height);
-        if !self.font_system.sync_loaded_fonts() {
+        let changed = self.font_system.sync_loaded_fonts();
+        let cell_width = self.font_system.cell_width;
+        let cell_height = self.font_system.cell_height;
+        // A cached set can change the pitch before discovery finishes. Compare
+        // the final pitch to the one used to size the window.
+        if !self.font_system.font_discovery_pending()
+            && let Some(initial_pitch) = self.initial_font_pitch.take()
+            && initial_pitch != (cell_width, cell_height)
+        {
+            self.proxy.send_event(WindowMessage::InitialFontMetrics {
+                cell_width,
+                cell_height,
+                gutter: self.config.gutter,
+            });
+        }
+        if !changed {
             return;
         }
         if generation == self.font_system.font_generation() {
@@ -1228,16 +1242,6 @@ impl RenderHost {
             }
             return;
         }
-        let cell_width = self.font_system.cell_width;
-        let cell_height = self.font_system.cell_height;
-        if std::mem::take(&mut self.initial_font_sync) && old_pitch != (cell_width, cell_height) {
-            self.proxy.send_event(WindowMessage::InitialFontMetrics {
-                cell_width,
-                cell_height,
-                gutter: self.config.gutter,
-            });
-        }
-
         self.reset_glyph_atlas();
         self.sync_tab_font_dimensions();
         self.sync_software_layout();
@@ -1811,7 +1815,7 @@ impl RenderHost {
         // Resize once with both changes: a narrower intermediate grid can
         // reflow and evict scrollback even if the final grid is wider.
         if font_layout_changed {
-            self.initial_font_sync = false;
+            self.initial_font_pitch = None;
             self.font_system
                 .reload(cfg.fonts.clone(), cfg.font_size, cfg.font_supersampling);
             self.reset_glyph_atlas();
@@ -2890,13 +2894,63 @@ fn reloading_after_script_removal_restores_the_default_window_title() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn final_discovery_fits_to_the_window_startup_pitch() {
+    use self::test_support::connect_renderer;
+    use crate::app::AppEvent;
+    use crate::window_host::headless_host;
+
+    let (mut window, messages) = headless_host();
+    let mut renderer = connect_renderer(&mut window, TabId(1));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    renderer
+        .font_system
+        .wake_when_fonts_ready(std::thread::current());
+    loop {
+        renderer.font_system.sync_loaded_fonts();
+        if !renderer.font_system.font_discovery_pending() {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(!remaining.is_zero(), "font discovery did not finish");
+        std::thread::park_timeout(remaining);
+    }
+    let cell_width = renderer.font_system.cell_width;
+    let cell_height = renderer.font_system.cell_height;
+    // The installed pitch can match the last provisional pitch even when it
+    // differs from the pitch that sized the window.
+    renderer.initial_font_pitch = Some((cell_width + 1, cell_height));
+    renderer.sync_loaded_font_metrics();
+    renderer.sync_loaded_font_metrics();
+
+    let fits: Vec<_> = messages
+        .try_iter()
+        .filter_map(|message| match message {
+            AppEvent::Window(
+                _,
+                WindowMessage::InitialFontMetrics {
+                    cell_width,
+                    cell_height,
+                    gutter,
+                },
+            ) => Some((cell_width, cell_height, gutter)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fits, [(cell_width, cell_height, renderer.config.gutter)]);
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn font_reload_cancels_a_pending_initial_fit() {
     use self::test_support::connect_renderer;
     use crate::window_host::headless_host;
 
     let (mut window, _) = headless_host();
     let mut renderer = connect_renderer(&mut window, TabId(1));
-    renderer.initial_font_sync = true;
+    renderer.initial_font_pitch = Some((
+        renderer.font_system.cell_width,
+        renderer.font_system.cell_height,
+    ));
     let config = renderer.config.clone();
     let width = renderer.font_system.cell_width;
     renderer.apply_config(Config {
@@ -2905,7 +2959,7 @@ fn font_reload_cancels_a_pending_initial_fit() {
     });
 
     assert!(renderer.font_system.cell_width < width);
-    assert!(!renderer.initial_font_sync);
+    assert_eq!(renderer.initial_font_pitch, None);
 }
 
 #[cfg(all(test, unix))]

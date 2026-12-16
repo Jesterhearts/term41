@@ -890,6 +890,8 @@ mod tests {
         let (mut old, pending) = launch();
         load_fonts(&pending, &cache, Some(config), false, || start, || initial);
         assert!(old.sync_loaded_fonts());
+        assert!(!old.font_discovery_pending());
+        assert!(old.has_loaded_fonts());
         assert_eq!(indices(&mut old), [1, MISSING_FONT_INDEX]);
 
         let (mut recent, pending) = launch();
@@ -902,13 +904,17 @@ mod tests {
             || panic!("fresh database must not be scanned again"),
         );
         assert!(recent.sync_loaded_fonts());
+        assert!(!recent.font_discovery_pending());
         assert!(Arc::ptr_eq(&old.fonts, &recent.fonts));
         assert_eq!(indices(&mut recent), [1, MISSING_FONT_INDEX]);
 
         let (mut new, pending) = launch();
         let refresh_time = || start + DATABASE_MAX_AGE;
         load_fonts(&pending, &cache, Some(config), false, refresh_time, || {
+            assert!(!new.has_loaded_fonts());
             assert!(new.sync_loaded_fonts());
+            assert!(new.has_loaded_fonts());
+            assert!(new.font_discovery_pending());
             assert!(Arc::ptr_eq(&old.fonts, &new.fonts));
             assert_eq!(indices(&mut new), [1, MISSING_FONT_INDEX]);
             assert!(!new.sync_loaded_fonts());
@@ -916,6 +922,8 @@ mod tests {
         });
         let metrics = (new.cell_width, new.cell_height);
         assert!(new.sync_loaded_fonts());
+        assert!(!new.font_discovery_pending());
+        assert!(new.has_loaded_fonts());
         assert!(!Arc::ptr_eq(&old.fonts, &new.fonts));
         assert_eq!(indices(&mut new), [1, 3]);
         assert_eq!((new.cell_width, new.cell_height), metrics);

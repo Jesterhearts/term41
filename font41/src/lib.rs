@@ -294,8 +294,8 @@ impl FontSystem {
 
     /// Create a font system and start asynchronous system-font loading.
     ///
-    /// Until loading completes, shaping falls through to the embedded Fairfax
-    /// HD fallback.
+    /// Until a font set is installed, shaping uses the embedded Fairfax HD
+    /// fallback.
     pub fn new(
         fonts_config: Option<String>,
         font_size: f32,
@@ -460,6 +460,24 @@ impl FontSystem {
         misses: u64,
     ) -> FallbackDependency {
         FallbackDependency((misses != self.fallback_misses).then_some(self.fallback_revision))
+    }
+
+    /// Whether the final result of system font discovery still needs to be
+    /// installed in this context. A cached set can be in use while this is
+    /// true.
+    pub fn font_discovery_pending(&self) -> bool {
+        self.pending_fonts.is_some()
+    }
+
+    /// Whether this context has installed a font set from the loader. A cached
+    /// set is enough to begin laying out the window during a background scan.
+    pub fn has_loaded_fonts(&self) -> bool {
+        self.pending_fonts.as_ref().is_none_or(|pending| {
+            pending
+                .cached_fonts
+                .get()
+                .is_some_and(|cached| Arc::ptr_eq(cached, &self.fonts))
+        })
     }
 
     /// Install discovered fonts and fallback results at a frame boundary.
