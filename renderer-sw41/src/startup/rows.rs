@@ -6,6 +6,7 @@ use renderer41::layout::FrameLayout;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
 use renderer41::layout::snapshot_row_y_edges;
+use renderer41::paint::ImageCoverage;
 use renderer41::paint::TextCursor;
 use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::cell_background_spans;
@@ -35,7 +36,7 @@ pub(super) struct RowPaint<'a> {
     pub(super) layout: &'a FrameLayout,
     pub(super) width: usize,
     pub(super) height: usize,
-    pub(super) has_background_image: bool,
+    pub(super) has_wallpaper: bool,
 }
 
 pub(super) struct VisibleCursor {
@@ -114,13 +115,14 @@ pub(super) fn paint_backgrounds(
     buffer: &mut [u32],
     paint: &RowPaint<'_>,
     cursor: Option<&VisibleCursor>,
+    deep_image_coverage: &ImageCoverage,
 ) {
     let RowPaint {
         snap,
         layout,
         width,
         height,
-        has_background_image,
+        has_wallpaper,
     } = *paint;
     let gutter_w = layout.gutter_px;
     for drawable in drawable_rows(paint, cursor).filter(|drawable| !drawable.row.block_separator) {
@@ -134,17 +136,16 @@ pub(super) fn paint_backgrounds(
             ..
         } = drawable;
         let index = row.screen_row;
+        let coverage = deep_image_coverage.for_row(top, bottom);
         for col in 0..visible_cols {
             let cell_x = layout.gutter_px + col as f32 * cell_w;
-            let painted =
-                resolve_painted_cell(snap, row, index, col, block_cursor, has_background_image);
+            let painted = resolve_painted_cell(snap, row, index, col, block_cursor, has_wallpaper);
             if col == 0
                 && gutter_w > 0.0
                 && let Some(gutter_bg) =
-                    gutter_fill_bg_for_col0(snap, row, index, block_cursor, has_background_image)
+                    gutter_fill_bg_for_col0(snap, row, index, block_cursor, has_wallpaper)
             {
-                let fill =
-                    renderer41::paint::background_paint(gutter_bg, 255, has_background_image);
+                let fill = renderer41::paint::background_paint(gutter_bg, 255, has_wallpaper);
                 fill_rect_rgba(
                     buffer,
                     width,
@@ -160,19 +161,19 @@ pub(super) fn paint_backgrounds(
                 index,
                 col,
                 &painted,
-                has_background_image,
+                has_wallpaper,
                 (cell_x, cell_w, width as f32),
             ) {
-                let fill =
-                    renderer41::paint::background_paint(span.color, 255, has_background_image);
-                fill_rect_rgba(
-                    buffer,
-                    width,
-                    height,
-                    rect_from_edges(span.left, top, span.right, bottom),
-                    fill.color,
-                    fill.alpha,
-                );
+                span.paint_rects((top, bottom), 255, has_wallpaper, coverage, |rect, fill| {
+                    fill_rect_rgba(
+                        buffer,
+                        width,
+                        height,
+                        rect_from_edges(rect.left, rect.top, rect.right, rect.bottom),
+                        fill.color,
+                        fill.alpha,
+                    );
+                });
             }
         }
     }
@@ -186,14 +187,13 @@ pub(super) fn paint_content(
     glyph_cache: &mut GlyphCache,
     blink_off: bool,
     rapid_blink_off: bool,
-    has_wallpaper: bool,
 ) {
     let RowPaint {
         snap,
         layout,
         width,
         height,
-        ..
+        has_wallpaper,
     } = *paint;
     let baseline = font_system.baseline_offset();
     let drcs = drcs_geometry_class(snap).map(|geometry| font41::DrcsContext {
@@ -298,7 +298,7 @@ fn paint_decorations(
         layout,
         width,
         height,
-        has_background_image,
+        has_wallpaper,
     } = *paint;
     let DrawableRow {
         row,
@@ -318,14 +318,8 @@ fn paint_decorations(
             continue;
         }
         let cell_x = layout.gutter_px + col as f32 * cell_w;
-        let painted = resolve_painted_cell(
-            snap,
-            row,
-            row.screen_row,
-            col,
-            block_cursor,
-            has_background_image,
-        );
+        let painted =
+            resolve_painted_cell(snap, row, row.screen_row, col, block_cursor, has_wallpaper);
         renderer41::decorations::cell_decoration_spans(
             snap,
             row,
@@ -444,7 +438,7 @@ mod tests {
             layout: &layout,
             width: 24,
             height: 16,
-            has_background_image: false,
+            has_wallpaper: false,
         };
         let mut fonts = FontSystem::new(None, 16.0, 1);
         let mut glyph_cache = GlyphCache::new();
@@ -458,7 +452,6 @@ mod tests {
                 &mut glyph_cache,
                 slow_off,
                 rapid_off,
-                false,
             );
             for line in [0, 7, 15] {
                 for (col, off) in [slow_off, rapid_off, false].into_iter().enumerate() {
@@ -494,19 +487,18 @@ mod tests {
             layout: &layout,
             width: WIDTH,
             height: HEIGHT,
-            has_background_image: false,
+            has_wallpaper: false,
         };
         let mut fonts = FontSystem::new(None, 16.0, 1);
         let mut glyph_cache = GlyphCache::new();
         let mut pixels = [0; WIDTH * HEIGHT];
-        paint_backgrounds(&mut pixels, &paint, None);
+        paint_backgrounds(&mut pixels, &paint, None, &ImageCoverage::default());
         paint_content(
             &mut pixels,
             &paint,
             None,
             &mut fonts,
             &mut glyph_cache,
-            false,
             false,
             false,
         );
@@ -539,9 +531,9 @@ mod tests {
                 layout: &layout,
                 width: 2,
                 height: 1,
-                has_background_image,
+                has_wallpaper: has_background_image,
             };
-            paint_backgrounds(&mut buffer, &paint, None);
+            paint_backgrounds(&mut buffer, &paint, None, &ImageCoverage::default());
             assert_eq!(buffer, expected);
         }
     }
@@ -574,10 +566,15 @@ mod tests {
                 layout: &layout,
                 width: 10,
                 height: 1,
-                has_background_image,
+                has_wallpaper: has_background_image,
             };
             let cursor = visible_cursor(&snap, CursorShape::Block);
-            paint_backgrounds(&mut buffer, &paint, Some(&cursor));
+            paint_backgrounds(
+                &mut buffer,
+                &paint,
+                Some(&cursor),
+                &ImageCoverage::default(),
+            );
             assert_eq!(&buffer[4..8], &[0xff0000; 4]);
             assert_eq!(&buffer[8..10], &[right_color; 2]);
         }
@@ -597,9 +594,9 @@ mod tests {
                 layout: &layout,
                 width,
                 height: 1,
-                has_background_image: false,
+                has_wallpaper: false,
             };
-            paint_backgrounds(&mut buffer, &paint, None);
+            paint_backgrounds(&mut buffer, &paint, None, &ImageCoverage::default());
             assert_eq!(&buffer[..4], &[0xff0000; 4]);
             assert!(buffer[4..].iter().all(|pixel| *pixel == 0x0000ff));
         }
@@ -621,7 +618,7 @@ mod tests {
                 layout: &layout,
                 width: 32,
                 height: 16,
-                has_background_image: false,
+                has_wallpaper: false,
             };
             let cursor = visible_cursor(snap, shape);
             paint_cursor_overlay(buffer, &paint, Some(&cursor));
@@ -651,7 +648,7 @@ mod tests {
             layout: &layout,
             width: WIDTH,
             height: HEIGHT,
-            has_background_image: false,
+            has_wallpaper: false,
         };
         let background = pack_rgb(snap.palette.bg);
 
@@ -662,7 +659,12 @@ mod tests {
         ] {
             let cursor = visible_cursor(&snap, shape);
             let mut pixels = [background; WIDTH * HEIGHT];
-            paint_backgrounds(&mut pixels, &paint, Some(&cursor));
+            paint_backgrounds(
+                &mut pixels,
+                &paint,
+                Some(&cursor),
+                &ImageCoverage::default(),
+            );
             paint_cursor_overlay(&mut pixels, &paint, Some(&cursor));
 
             for (line, scanline) in pixels.as_chunks::<WIDTH>().0.iter().enumerate() {
@@ -693,7 +695,7 @@ mod tests {
             layout: &layout,
             width: 8,
             height: 16,
-            has_background_image: false,
+            has_wallpaper: false,
         };
         for shape in [CursorShape::Beam, CursorShape::Underline] {
             let off = [0xff0000; 8 * 16];

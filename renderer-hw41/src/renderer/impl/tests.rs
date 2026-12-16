@@ -116,6 +116,7 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
             &Overlays::default().resolve(),
             None,
             &layout,
+            &Default::default(),
             false,
             started,
         );
@@ -158,9 +159,21 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
 #[cfg(target_os = "linux")]
 fn read_terminal_coverage(
     renderer: &Renderer,
-    mut encoder: wgpu::CommandEncoder,
+    encoder: wgpu::CommandEncoder,
     target: &wgpu::Texture,
 ) -> Vec<Vec<bool>> {
+    read_terminal_pixels(renderer, encoder, target)
+        .into_iter()
+        .map(|row| row.into_iter().map(|pixel| pixel[..3] != [0; 3]).collect())
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn read_terminal_pixels(
+    renderer: &Renderer,
+    mut encoder: wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+) -> Vec<Vec<[u8; 4]>> {
     let stride = (4 * target.width()).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let output = renderer.device.create_buffer(&wgpu::BufferDescriptor {
         label: None,
@@ -194,9 +207,7 @@ fn read_terminal_coverage(
             row[..4 * target.width() as usize]
                 .as_chunks::<4>()
                 .0
-                .iter()
-                .map(|pixel| pixel[..3] != [0; 3])
-                .collect()
+                .to_vec()
         })
         .collect()
 }
@@ -419,6 +430,65 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
 
     render_frame(&mut renderer, snap, 1006, &[]);
     assert!(!renderer.uploads.under_image.is_drawable());
+
+    term.process(
+        b"\x1b[?25l\x1b]11;#ff0000\x07\
+          \x1b]21;transparent_background_color1=blue@0.5\x07\
+          \x1b[H\x1b[48;2;0;0;255m \x1b[49m",
+    );
+    terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+    let snap = output.read();
+    renderer.bg_alpha = 255;
+    let format = renderer.surface_view_format;
+    let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: renderer.surface_config.width,
+            height: renderer.surface_config.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        texture_binding_view_dimension: None,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let cell_w = cell_w as u32;
+    let mut green = VisibleImage {
+        image: image41::DecodedImage::single_frame(1, 1, vec![0, 255, 0, 255]),
+        kitty_pixel_revision: Some(2),
+        display_width: cell_w,
+        ..deep_image
+    };
+    for (ms, offset) in [(1007, cell_w), (1008, cell_w / 2), (1009, cell_w)] {
+        green.cell_x_offset = offset;
+        render_frame(&mut renderer, snap, ms, std::slice::from_ref(&green));
+        let mut encoder = renderer.device.create_command_encoder(&Default::default());
+        frame::encode_terminal_scene(
+            &mut encoder,
+            &view,
+            &frame::TerminalScene::from_renderer(&renderer),
+        );
+        let pixels = read_terminal_pixels(&renderer, encoder, &target);
+        for (x, &pixel) in pixels[0].iter().enumerate().take((2 * cell_w) as usize) {
+            let mut rgba = match (
+                x < cell_w as usize,
+                (offset..offset + cell_w).contains(&(x as u32)),
+            ) {
+                (true, true) => [0, 127, 128, 255],
+                (true, false) => [0, 0, 128, 255],
+                (false, true) => [0, 255, 0, 255],
+                (false, false) => [255, 0, 0, 255],
+            };
+            if format == wgpu::TextureFormat::Bgra8Unorm {
+                rgba.swap(0, 2);
+            }
+            assert_eq!(pixel, rgba, "image offset {offset}, pixel {x}");
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -504,6 +574,7 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
                 &Overlays::default().resolve(),
                 editor,
                 &layout,
+                &Default::default(),
                 false,
                 started,
             );
@@ -921,6 +992,7 @@ mod geometry_tests {
                 &Overlays::default().resolve(),
                 None,
                 &layout,
+                &Default::default(),
                 false,
                 sampled_at,
             );

@@ -877,6 +877,7 @@ mod tests {
                 layers.behind_background,
                 &layout,
                 subpixel_clip,
+                None,
             );
             assert_eq!(!geometry.batches.is_empty(), visible);
         }
@@ -889,6 +890,7 @@ mod tests {
                 images,
                 &layout,
                 clip,
+                None,
             )
         };
         let deep = image_geometry(layers.behind_background);

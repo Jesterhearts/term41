@@ -77,7 +77,6 @@ pub(super) fn paint_scaled_wallpaper(
     true
 }
 
-/// Return whether at least one image covered a pixel after clipping.
 pub(super) fn paint_visible_images(
     buffer: &mut [u32],
     width: usize,
@@ -85,8 +84,27 @@ pub(super) fn paint_visible_images(
     visible_images: &[VisibleImage],
     layout: &FrameLayout,
     content_clip: ClipRect,
-) -> bool {
-    let mut painted = false;
+) {
+    paint_images(
+        buffer,
+        width,
+        height,
+        visible_images,
+        layout,
+        content_clip,
+        None,
+    );
+}
+
+pub(super) fn paint_images(
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    visible_images: &[VisibleImage],
+    layout: &FrameLayout,
+    content_clip: ClipRect,
+    mut coverage: Option<&mut Vec<ClipRect>>,
+) {
     for image in visible_images {
         let Some(frame) = image.image.frames.get(image.frame_index) else {
             continue;
@@ -101,7 +119,7 @@ pub(super) fn paint_visible_images(
 
         let (dst_x, dst_y, dst_w, dst_h) = layout.image_rect(image);
         let clip = content_clip.for_image(image, layout);
-        painted |= blit_scaled_rgba(
+        let painted = blit_scaled_rgba(
             buffer,
             width,
             height,
@@ -116,8 +134,10 @@ pub(super) fn paint_visible_images(
             &frame.pixels,
             1.0,
         );
+        if let (Some(rect), Some(coverage)) = (painted, coverage.as_deref_mut()) {
+            coverage.push(rect);
+        }
     }
-    painted
 }
 
 fn blit_scaled_rgba(
@@ -134,9 +154,9 @@ fn blit_scaled_rgba(
     [source_x, source_y, src_w, src_h]: [usize; 4],
     pixels: &[u8],
     dim: f32,
-) -> bool {
+) -> Option<ClipRect> {
     if dst_w <= 0.0 || dst_h <= 0.0 {
-        return false;
+        return None;
     }
     let expected = stride.saturating_mul(rows).saturating_mul(4);
     if src_w == 0
@@ -145,7 +165,7 @@ fn blit_scaled_rgba(
         || source_x.saturating_add(src_w) > stride
         || source_y.saturating_add(src_h) > rows
     {
-        return false;
+        return None;
     }
     let pixels = &pixels[(source_y * stride + source_x) * 4..];
 
@@ -156,7 +176,7 @@ fn blit_scaled_rgba(
     let max_x = first_pixel((dst_x + dst_w).min(clip_right)).min(width);
     let max_y = first_pixel((dst_y + dst_h).min(clip_bottom)).min(height);
     if min_x >= max_x || min_y >= max_y {
-        return false;
+        return None;
     }
 
     let scale_x = src_w as f32 / dst_w;
@@ -201,7 +221,12 @@ fn blit_scaled_rgba(
             );
         }
     }
-    true
+    Some(ClipRect {
+        left: min_x as f32,
+        top: min_y as f32,
+        right: max_x as f32,
+        bottom: max_y as f32,
+    })
 }
 
 fn sample_area_rgba(

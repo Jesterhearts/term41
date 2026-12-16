@@ -124,7 +124,6 @@ pub struct Renderer {
     device: wgpu::Device,
     device_lost: Arc<DeviceFailure>,
     surface_failed: bool,
-    under_text_images_visible: bool,
     queue: wgpu::Queue,
     surface: wgpu::Surface<'static>,
     surface_config: wgpu::SurfaceConfiguration,
@@ -652,7 +651,6 @@ impl Renderer {
             app_started,
             device_lost,
             surface_failed: false,
-            under_text_images_visible: false,
             device,
             queue,
             surface,
@@ -1105,6 +1103,8 @@ impl Renderer {
         );
         let mut ordered_images: Vec<_> = visible_images.iter().collect();
         let images = order_image_layers(&mut ordered_images, &layout);
+        let mut deep_image_rects = Vec::new();
+        let has_wallpaper = self.has_wallpaper();
         let under_text_image_geometry = frame::build_image_geometry(
             &self.device,
             &self.queue,
@@ -1113,7 +1113,9 @@ impl Renderer {
             images.behind_background,
             &layout,
             image_clip,
+            (!has_wallpaper).then_some(&mut deep_image_rects),
         );
+        let deep_image_coverage = renderer41::paint::ImageCoverage::new(deep_image_rects);
         let middle_image_geometry = frame::build_image_geometry(
             &self.device,
             &self.queue,
@@ -1122,6 +1124,7 @@ impl Renderer {
             images.between_background_and_text,
             &layout,
             image_clip,
+            None,
         );
         if !suspend_terminal_area
             && !middle_image_geometry.batches.is_empty()
@@ -1141,8 +1144,8 @@ impl Renderer {
             images.above_text,
             &layout,
             image_clip,
+            None,
         );
-        self.under_text_images_visible = !under_text_image_geometry.batches.is_empty();
         let (geometry, ime_anchor, dialog_text_complete) = frame::build_render_geometry(
             self,
             font_system,
@@ -1156,6 +1159,7 @@ impl Renderer {
             &overlays,
             command_editor,
             &layout,
+            &deep_image_coverage,
             suspend_terminal_area,
             blink_sampled_at,
         );

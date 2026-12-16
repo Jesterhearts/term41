@@ -10,13 +10,17 @@ use terminal41::DecColorLookupTable;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 
+use crate::layout::ClipRect;
 use crate::layout::FrameLayout;
 use crate::layout::snapshot_row_y;
 use crate::text::blend;
 use crate::text::resolve_cell_colors;
 
+mod image_coverage;
 mod tab_bar;
 
+pub use image_coverage::ImageCoverage;
+pub use image_coverage::ImageCoverageBand;
 pub use tab_bar::ChromeRect;
 pub use tab_bar::TAB_SPARK_INTERVAL;
 pub use tab_bar::TabBarButtonVisual;
@@ -45,6 +49,7 @@ pub struct PaintedCell {
     pub base_fg: Srgb<u8>,
     pub fill_bg: Option<BackgroundColor>,
     pub fill_is_block_cursor: bool,
+    pub fill_yields_to_image: bool,
 }
 
 pub fn blink_animation_enabled(
@@ -184,6 +189,39 @@ pub struct CellBackgroundSpan {
     pub right: f32,
     pub color: BackgroundColor,
     pub is_block_cursor: bool,
+    pub yields_to_image: bool,
+}
+
+impl CellBackgroundSpan {
+    /// Keep the normal backing outside deep image quads, even when part of
+    /// the same cell composites over an image.
+    pub fn paint_rects(
+        &self,
+        (top, bottom): (f32, f32),
+        window_alpha: u8,
+        has_wallpaper: bool,
+        coverage: &[ImageCoverageBand],
+        mut paint: impl FnMut(ClipRect, Srgba<u8>),
+    ) {
+        let rect = ClipRect {
+            left: self.left,
+            top,
+            right: self.right,
+            bottom,
+        };
+        let uncovered = background_paint(self.color, window_alpha, has_wallpaper);
+        let covered =
+            (!self.yields_to_image).then(|| background_paint(self.color, window_alpha, true));
+        if coverage.is_empty() || covered == Some(uncovered) {
+            paint(rect, uncovered);
+            return;
+        }
+        image_coverage::partition_rect(rect, coverage, |part, has_image| {
+            if let Some(fill) = if has_image { covered } else { Some(uncovered) } {
+                paint(part, fill);
+            }
+        });
+    }
 }
 
 /// The right margin inherits the cell background but lies outside the cursor.
@@ -207,6 +245,7 @@ pub fn cell_background_spans(
                 right,
                 color,
                 is_block_cursor: false,
+                yields_to_image: underlying.fill_yields_to_image,
             }),
         )
     } else {
@@ -217,6 +256,7 @@ pub fn cell_background_spans(
         right: cell_right,
         color,
         is_block_cursor: painted.fill_is_block_cursor,
+        yields_to_image: painted.fill_yields_to_image,
     });
     [cell, margin].into_iter().flatten()
 }
@@ -361,6 +401,7 @@ pub fn resolve_painted_cell(
     );
     let p = &snap.palette;
     let c = &snap.runtime_colors;
+    let mut fill_yields_to_image = false;
     let (mut fg, fill_bg) = if active_match {
         (
             base_fg,
@@ -390,15 +431,13 @@ pub fn resolve_painted_cell(
         (fg, bg.map(BackgroundColor::Explicit))
     } else if matched {
         (base_bg, Some(background(snap, base_fg)))
-    } else if has_background_image
-        && base_bg.alpha == 255
-        && c.transparent_match(base_bg.color).is_none()
-        && background_source == ColorSource::Default
-        && base_bg.color == p.bg
-    {
-        (base_fg, None)
     } else {
-        (base_fg, Some(background(snap, base_bg)))
+        fill_yields_to_image = base_bg.alpha == 255
+            && background_source == ColorSource::Default
+            && base_bg.color == p.bg
+            && c.transparent_match(base_bg.color).is_none();
+        let fill = !(has_background_image && fill_yields_to_image);
+        (base_fg, fill.then(|| background(snap, base_bg)))
     };
     if cell_attrs.contains(CellAttrs::HIDDEN) {
         fg.alpha = 0;
@@ -408,6 +447,7 @@ pub fn resolve_painted_cell(
         base_fg: base_fg.color,
         fill_bg,
         fill_is_block_cursor: block_cursor_here && !active_match && !selected,
+        fill_yields_to_image,
     }
 }
 

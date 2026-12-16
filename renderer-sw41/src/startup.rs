@@ -668,14 +668,17 @@ fn paint_frame(
         maximized,
         tab_sampled_at.duration_since(app_started),
     );
-    let has_deep_images = paint_visible_images(
+    let mut deep_image_rects = Vec::new();
+    images::paint_images(
         buffer,
         width,
         height,
         images.behind_background,
         &layout,
         image_clip,
+        (!has_wallpaper).then_some(&mut deep_image_rects),
     );
+    let deep_image_coverage = renderer41::paint::ImageCoverage::new(deep_image_rects);
     let cursor = terminal_cursor(snap, chrome.command_editor, frame.cursor_blink_off)
         .map(|cursor| rows::VisibleCursor::new(snap, cursor));
     let row_paint = RowPaint {
@@ -683,9 +686,9 @@ fn paint_frame(
         layout: &layout,
         width,
         height,
-        has_background_image: has_wallpaper || has_deep_images,
+        has_wallpaper,
     };
-    rows::paint_backgrounds(buffer, &row_paint, cursor.as_ref());
+    rows::paint_backgrounds(buffer, &row_paint, cursor.as_ref(), &deep_image_coverage);
     paint_visible_images(
         buffer,
         width,
@@ -702,7 +705,6 @@ fn paint_frame(
         glyph_cache,
         frame.blink_off,
         frame.rapid_blink_off,
-        has_wallpaper,
     );
 
     if gutter_w > 0 {
@@ -1856,8 +1858,8 @@ mod tests {
     }
 
     #[test]
-    fn clipped_deep_kitty_images_do_not_change_cell_background_blending() {
-        let mut term = terminal41::test_support::TestTerm::new(1, 1, 0, 8, 8);
+    fn deep_kitty_images_change_blending_only_within_their_clipped_coverage() {
+        let mut term = terminal41::test_support::TestTerm::new(2, 1, 0, 8, 8);
         term.process(
             b"\x1b]11;#ff0000\x07\
               \x1b]21;transparent_background_color1=blue@0.5\x07\
@@ -1881,14 +1883,22 @@ mod tests {
         let mut fonts = FontSystem::new(None, 16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 8;
-        for (screen_col, expected) in [(0, 0x007f80), (1, 0x000080)] {
+        for (screen_col, x_offset, y_offset, image_height) in
+            [(0, 0, 0, 8), (1, 0, 0, 8), (0, 4, 2, 4), (2, 0, 0, 8)]
+        {
             let mut image = image.clone();
             image.screen_col = screen_col;
-            let frame = build_startup_frame(snap.clone(), vec![image], 0, Duration::ZERO);
-            let mut pixels = [0; 8 * 8];
+            image.cell_fit = None;
+            image.cell_x_offset = x_offset;
+            image.cell_y_offset = y_offset;
+            image.display_width = 8;
+            image.display_height = image_height;
+            let frame =
+                build_startup_frame(snap.clone(), vec![image.clone(), image], 0, Duration::ZERO);
+            let mut pixels = [0; 16 * 8];
             paint_frame(
                 &mut pixels,
-                winit::dpi::PhysicalSize::new(8, 8),
+                winit::dpi::PhysicalSize::new(16, 8),
                 &mut fonts,
                 &mut GlyphCache::new(),
                 frame,
@@ -1900,7 +1910,24 @@ mod tests {
                 &Overlays::default().resolve(),
                 StartupChrome::default(),
             );
-            assert_eq!(pixels, [expected; 8 * 8], "image column {screen_col}");
+            let left = screen_col as usize * 8 + x_offset as usize;
+            let top = y_offset as usize;
+            for (y, scanline) in pixels.as_chunks::<16>().0.iter().enumerate() {
+                for (x, &pixel) in scanline.iter().enumerate() {
+                    let covered = (left..left + 8).contains(&x)
+                        && (top..top + image_height as usize).contains(&y);
+                    let expected = match (x < 8, covered) {
+                        (true, true) => 0x007f80,
+                        (true, false) => 0x000080,
+                        (false, true) => 0x00ff00,
+                        (false, false) => 0xff0000,
+                    };
+                    assert_eq!(
+                        pixel, expected,
+                        "image at ({left}, {top}), pixel ({x}, {y})"
+                    );
+                }
+            }
         }
     }
 

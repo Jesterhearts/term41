@@ -12,7 +12,10 @@ use renderer41::frame_state::blink_phase_off;
 use renderer41::frame_state::cursor_blink_phase;
 use renderer41::frame_state::next_text_blink_deadline;
 use renderer41::frame_state::terminal_cursor;
+use renderer41::layout::ClipRect;
 use renderer41::layout::snapshot_row_y_edges;
+use renderer41::paint::ImageCoverage;
+use renderer41::paint::ImageCoverageBand;
 use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::cell_background_spans;
 use renderer41::paint::row_blink_attrs;
@@ -97,6 +100,7 @@ pub(super) fn render_terminal_rows(
     snap: &TermSnapshot,
     rows: &[Arc<RowSnapshot>],
     layout: &FrameLayout,
+    deep_image_coverage: &ImageCoverage,
     command_editor: Option<&commands41::CommandLineView>,
     suspend_terminal_area: bool,
     frame_time: Instant,
@@ -188,9 +192,12 @@ pub(super) fn render_terminal_rows(
             font_generation,
             layout,
         );
+        let (top, bottom) = snapshot_row_y_edges(row, snap, layout);
+        let coverage = deep_image_coverage.for_row(top, bottom);
         if let Some(cached) = cached
             && !cached.retry_glyphs
             && cached.key == cache_key
+            && cached.deep_image_coverage == coverage
             && cached.fallback.is_current(font_system)
         {
             continue;
@@ -216,6 +223,7 @@ pub(super) fn render_terminal_rows(
             blink_key.blink_off,
             blink_key.rapid_blink_off,
             layout,
+            coverage,
             &mut row_geometry,
         );
         renderer.terminal_layer.cell_background_rects[row as usize] = cell_background_rect;
@@ -227,6 +235,7 @@ pub(super) fn render_terminal_rows(
         }
         renderer.row_geometry_cache[row as usize] = Some(CachedRowKey {
             key: cache_key,
+            deep_image_coverage: coverage.to_vec(),
             fallback: font_system.fallback_since(misses),
             retry_glyphs: row_geometry.retry_glyphs,
         });
@@ -283,7 +292,7 @@ fn row_render_key(
             exit_status: snap_row.exit_status,
             block_separator: snap_row.block_separator,
         },
-        background_present: renderer.has_wallpaper() || renderer.under_text_images_visible,
+        wallpaper_present: renderer.has_wallpaper(),
         screen_reverse: snap.screen_reverse,
         bg_alpha: renderer.bg_alpha,
         viewport_cols: snap.viewport_cols,
@@ -297,6 +306,7 @@ fn row_render_key(
 /// A cache hit holds no atlas references and does not need frame pins.
 pub(super) struct CachedRowKey {
     key: RowRenderKey,
+    deep_image_coverage: Vec<ImageCoverageBand>,
     fallback: font41::FallbackDependency,
     retry_glyphs: bool,
 }
@@ -307,7 +317,7 @@ struct RowRenderKey {
     cursor: CursorRenderState,
     blink: RowBlinkKey,
     gutter_marker: RowGutterMarkerKey,
-    background_present: bool,
+    wallpaper_present: bool,
     screen_reverse: bool,
     bg_alpha: u8,
     viewport_cols: u32,
@@ -374,6 +384,7 @@ fn append_row_geometry(
     blink_off: bool,
     rapid_blink_off: bool,
     layout: &FrameLayout,
+    deep_image_coverage: &[ImageCoverageBand],
     geometry: &mut RowGeometry,
 ) -> Vec<LayerRect> {
     let (y, nominal_bottom) = snapshot_row_y_edges(row, snap, layout);
@@ -383,37 +394,32 @@ fn append_row_geometry(
     }
     let effective_cell_w =
         layout.cell_w * f32::from(snap_row.line_attr.text_layout().0.columns_per_cell());
-    let show_behind_cells = renderer.has_wallpaper() || renderer.under_text_images_visible;
+    let has_wallpaper = renderer.has_wallpaper();
     let visible_cols = visible_row_cols(snap, snap_row);
     let mut cutouts: Vec<LayerRect> = Vec::new();
 
     for col in 0..visible_cols {
         let x = col as f32 * effective_cell_w + layout.gutter_px;
         let block_cursor = cursor_state.block_cursor();
-        let painted =
-            resolve_painted_cell(snap, snap_row, row, col, block_cursor, show_behind_cells);
-        let mut left = x;
+        let painted = resolve_painted_cell(snap, snap_row, row, col, block_cursor, has_wallpaper);
         if col == 0
             && layout.gutter_px > 0.0
             && let Some(gutter_bg) =
-                gutter_fill_bg_for_col0(snap, snap_row, row, block_cursor, show_behind_cells)
+                gutter_fill_bg_for_col0(snap, snap_row, row, block_cursor, has_wallpaper)
         {
-            let gutter = renderer41::paint::background_paint(
-                gutter_bg,
-                renderer.bg_alpha,
-                show_behind_cells,
-            );
-            if renderer.bg_alpha < 255 || gutter.alpha == 255 {
-                left = 0.0;
-            }
-            push_rect(
-                0.0,
-                y,
-                layout.gutter_px,
-                layout.cell_h,
-                pack_color(&gutter.color, gutter.alpha),
-                &mut geometry.bg.vertices,
-                &mut geometry.bg.indices,
+            let gutter =
+                renderer41::paint::background_paint(gutter_bg, renderer.bg_alpha, has_wallpaper);
+            append_background_rect(
+                ClipRect {
+                    left: 0.0,
+                    top: y,
+                    right: layout.gutter_px,
+                    bottom: nominal_bottom,
+                },
+                gutter,
+                renderer.bg_alpha < 255,
+                geometry,
+                &mut cutouts,
             );
         }
         for span in cell_background_spans(
@@ -422,34 +428,21 @@ fn append_row_geometry(
             row,
             col,
             &painted,
-            show_behind_cells,
+            has_wallpaper,
             (x, effective_cell_w, renderer.surface_config.width as f32),
         ) {
-            let fill = renderer41::paint::background_paint(
-                span.color,
+            span.paint_rects(
+                (y, nominal_bottom),
                 renderer.bg_alpha,
-                show_behind_cells,
-            );
-            if (renderer.bg_alpha < 255 || fill.alpha == 255)
-                && let Some(cutout) = cell_background_cutout(left, span.right, y, layout.cell_h)
-            {
-                if let Some(previous) = cutouts.last_mut()
-                    && previous.x + previous.w >= left
-                {
-                    previous.w = span.right - previous.x;
-                } else {
-                    cutouts.push(cutout);
-                }
-            }
-            left = span.right;
-            push_rect(
-                span.left,
-                y,
-                span.right - span.left,
-                layout.cell_h,
-                pack_color(&fill.color, fill.alpha),
-                &mut geometry.bg.vertices,
-                &mut geometry.bg.indices,
+                has_wallpaper,
+                deep_image_coverage,
+                |rect, fill| {
+                    // Default fills yield where images draw. Their opaque
+                    // fragments already replace the base in uncovered areas.
+                    let cutout =
+                        renderer.bg_alpha < 255 || (fill.alpha == 255 && !span.yields_to_image);
+                    append_background_rect(rect, fill, cutout, geometry, &mut cutouts);
+                },
             );
         }
 
@@ -484,6 +477,39 @@ fn append_row_geometry(
         geometry,
     );
     cutouts
+}
+
+fn append_background_rect(
+    rect: ClipRect,
+    fill: Srgba<u8>,
+    cut_out_surface: bool,
+    geometry: &mut RowGeometry,
+    cutouts: &mut Vec<LayerRect>,
+) {
+    let height = rect.bottom - rect.top;
+    let Some(rect) = cell_background_cutout(rect.left, rect.right, rect.top, height) else {
+        return;
+    };
+    if cut_out_surface {
+        if let Some(previous) = cutouts.last_mut()
+            && previous.y == rect.y
+            && previous.h == rect.h
+            && previous.x + previous.w >= rect.x
+        {
+            previous.w = rect.x + rect.w - previous.x;
+        } else {
+            cutouts.push(rect);
+        }
+    }
+    push_rect(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        pack_color(&fill.color, fill.alpha),
+        &mut geometry.bg.vertices,
+        &mut geometry.bg.indices,
+    );
 }
 
 fn append_cell_decorations(

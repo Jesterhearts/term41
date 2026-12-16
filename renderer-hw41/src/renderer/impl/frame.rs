@@ -7,6 +7,7 @@ use renderer41::ResolvedOverlays;
 use renderer41::TabId;
 use renderer41::card::CardStyle;
 use renderer41::overlay::ImeAnchor;
+use renderer41::paint::ImageCoverage;
 use smol_str::SmolStr;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
@@ -69,6 +70,7 @@ pub(super) fn build_image_geometry(
     ordered_images: &[&VisibleImage],
     layout: &FrameLayout,
     content_clip: ClipRect,
+    mut coverage: Option<&mut Vec<ClipRect>>,
 ) -> ImageGeometry {
     let mut geometry = ImageGeometry::default();
 
@@ -98,6 +100,7 @@ pub(super) fn build_image_geometry(
         let target_x = |x| base_x + x as f32 * scale_x;
         let target_y = |y| base_y + y as f32 * scale_y;
 
+        let mut drew_image = false;
         for region in pixels.regions() {
             let tile_clip = ClipRect {
                 left: clip.left.max(target_x(region.src_x)),
@@ -132,17 +135,19 @@ pub(super) fn build_image_geometry(
                 continue;
             };
             push_page_quad(&mut geometry, tile.page_index, &vertices);
+            drew_image = true;
+        }
+        if drew_image && let Some(coverage) = coverage.as_deref_mut() {
+            coverage.push(clip);
         }
     }
     geometry
 }
 
 fn covers_pixel_centers(clip: ClipRect) -> bool {
-    // An image batch changes terminal compositing, so emit one only if it can
-    // draw a pixel.
     // The rasterizer includes centers on the top and left edges and excludes
     // those on the bottom and right edges.
-    let pixel_start = |edge: f32| (edge - 0.5).ceil();
+    let pixel_start = renderer41::paint::pixel_edge;
     pixel_start(clip.left) < pixel_start(clip.right)
         && pixel_start(clip.top) < pixel_start(clip.bottom)
 }
@@ -178,6 +183,7 @@ pub(super) fn build_render_geometry(
     overlays: &ResolvedOverlays<'_>,
     command_editor: Option<&commands41::CommandLineView>,
     layout: &FrameLayout,
+    deep_image_coverage: &ImageCoverage,
     suspend_terminal_area: bool,
     blink_sampled_at: Instant,
 ) -> (RenderGeometry, Option<ImeAnchor>, bool) {
@@ -225,6 +231,7 @@ pub(super) fn build_render_geometry(
         snap,
         rows,
         layout,
+        deep_image_coverage,
         chrome.command_editor,
         suspend_terminal_area,
         blink_sampled_at,
@@ -606,27 +613,7 @@ pub(super) fn submit_render_passes(
 
     update_terminal_layer(renderer, &mut encoder);
 
-    encode_terminal_scene(
-        &mut encoder,
-        &view,
-        &TerminalScene {
-            device: &renderer.device,
-            queue: &renderer.queue,
-            screen: &renderer.screen_size_bind_group,
-            background_pipeline: &renderer.bg_pipeline,
-            layer_pipeline: &renderer.layer_pipeline,
-            glyph_pipeline: &renderer.fg_pipeline,
-            image_pipeline: &renderer.image_pipeline,
-            glyph_atlas: &renderer.glyph_atlas,
-            image_atlas: &renderer.image_atlas,
-            layer: &renderer.terminal_layer,
-            uploads: &renderer.uploads,
-            wallpaper: renderer
-                .background
-                .as_ref()
-                .map(|background| (&renderer.bg_image_pipeline, background, renderer.bg_alpha)),
-        },
-    );
+    encode_terminal_scene(&mut encoder, &view, &TerminalScene::from_renderer(renderer));
 
     // Finish drawing each layer's text before the next layer's backgrounds
     // so an opaque popup can cover a terminal overlay completely.
@@ -682,6 +669,28 @@ pub(super) struct TerminalScene<'a> {
     pub(super) layer: &'a TerminalLayer,
     pub(super) uploads: &'a RendererUploads,
     pub(super) wallpaper: Option<(&'a wgpu::RenderPipeline, &'a Background, u8)>,
+}
+
+impl<'a> TerminalScene<'a> {
+    pub(super) fn from_renderer(renderer: &'a Renderer) -> Self {
+        Self {
+            device: &renderer.device,
+            queue: &renderer.queue,
+            screen: &renderer.screen_size_bind_group,
+            background_pipeline: &renderer.bg_pipeline,
+            layer_pipeline: &renderer.layer_pipeline,
+            glyph_pipeline: &renderer.fg_pipeline,
+            image_pipeline: &renderer.image_pipeline,
+            glyph_atlas: &renderer.glyph_atlas,
+            image_atlas: &renderer.image_atlas,
+            layer: &renderer.terminal_layer,
+            uploads: &renderer.uploads,
+            wallpaper: renderer
+                .background
+                .as_ref()
+                .map(|background| (&renderer.bg_image_pipeline, background, renderer.bg_alpha)),
+        }
+    }
 }
 
 pub(super) fn encode_terminal_scene(
