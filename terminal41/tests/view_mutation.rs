@@ -613,8 +613,20 @@ fn clearing_scrollback_keeps_only_search_selections_in_live_rows() {
         term.process(b"\x1b]133;D;0\x07\x1b]133;A\x07$ active\r\nout0\r\nout1\r\nlive");
         term.update_search(SearchAction::Open);
         term.update_search(SearchAction::Append(query));
+
+        // A scan slice can expire before reaching this fixture's match.
+        let (mut publisher, mut output) = terminal_snapshot_buffer(&mut term);
+        output.update();
+        while output.read().search.as_ref().unwrap().pending {
+            publish_terminal_snapshot(&mut term, &mut publisher);
+            output.update();
+        }
+
         term.update_search(SearchAction::Close);
-        assert!(term.has_selection());
+        assert_eq!(
+            selection_text(term.selection(), term.active()).as_deref(),
+            Some(query),
+        );
         term.process(b"\x1b[3J");
         assert_eq!(
             terminal41::selection::selection_text(term.selection(), term.active()).as_deref(),
