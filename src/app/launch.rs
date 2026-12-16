@@ -433,7 +433,9 @@ impl WindowLaunchPhase {
     }
 }
 
-fn is_startup_input(event: &WindowEvent) -> bool {
+fn can_replay_startup_input(event: &WindowEvent) -> bool {
+    // The pending surface only paints a background. Replaying clicks or
+    // scrolling would target controls or terminal content that was not visible.
     matches!(
         event,
         WindowEvent::Focused(_)
@@ -443,8 +445,6 @@ fn is_startup_input(event: &WindowEvent) -> bool {
             | WindowEvent::Occluded(_)
             | WindowEvent::CursorMoved { .. }
             | WindowEvent::CursorLeft { .. }
-            | WindowEvent::MouseInput { .. }
-            | WindowEvent::MouseWheel { .. }
     )
 }
 
@@ -459,9 +459,7 @@ impl PendingWindow {
         now: Instant,
     ) {
         match event.event {
-            // Replay pointer movement along with input so each click and wheel
-            // event uses the pointer position it had when it arrived.
-            _ if is_startup_input(&event.event) => self.surface.input_events.push(event),
+            _ if can_replay_startup_input(&event.event) => self.surface.input_events.push(event),
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
                 inner_size_writer: ref writer,
@@ -2204,9 +2202,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn startup_click_cannot_activate_the_newly_visible_close_button() {
+        use config41::keybindings::Action;
+        use winit::dpi::PhysicalPosition;
+        use winit::event::DeviceId;
+        use winit::event::ElementState;
+        use winit::event::MouseButton;
+
+        let (mut host, _) = crate::window_host::headless_host();
+        let (tx, rx) = mpsc::channel();
+        host.render.event_tx = tx;
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+        }
+        let layout = renderer41::build_tab_bar_layout(0, host.metrics.window_size.0 as f32, 8.0);
+        let close = layout.buttons[2];
+        let position = PhysicalPosition::new(f64::from(close.x + close.width / 2.0), 8.0);
+        let device_id = DeviceId::dummy();
+        let click = |state| WindowEvent::MouseInput {
+            device_id,
+            state,
+            button: MouseButton::Left,
+        };
+
+        for event in [
+            WindowEvent::CursorMoved {
+                device_id,
+                position,
+            },
+            click(ElementState::Pressed),
+            click(ElementState::Released),
+        ]
+        .into_iter()
+        .filter(can_replay_startup_input)
+        {
+            CapturedWindowEvent::capture(event, |_| None).deliver(&mut host, false);
+        }
+        assert!(host.mouse.position_known);
+        assert_eq!(host.mouse.pos, (position.x, position.y));
+        let is_close = |event| matches!(event, RenderEvent::Action(Action::CloseWindow));
+        assert!(!rx.try_iter().any(is_close));
+
+        CapturedWindowEvent::capture(click(ElementState::Pressed), |_| None)
+            .deliver(&mut host, false);
+        assert!(rx.try_iter().any(is_close));
+    }
+
     #[cfg(unix)]
     #[test]
-    fn buffered_mouse_and_text_input_replay_in_order_at_their_original_positions() {
+    fn startup_replays_text_and_pointer_position_without_mouse_actions() {
         use winit::dpi::PhysicalPosition;
         use winit::event::DeviceId;
         use winit::event::ElementState;
@@ -2267,14 +2314,14 @@ mod tests {
             },
             WindowEvent::Ime(Ime::Commit("text".into())),
             WindowEvent::CursorLeft { device_id },
-            right_click(ElementState::Pressed),
         ]
         .into_iter()
-        .filter(is_startup_input)
+        .filter(can_replay_startup_input)
         {
             CapturedWindowEvent::capture(event, |_| None).deliver(&mut host, false);
         }
         assert!(!host.mouse.position_known);
+        assert_eq!(host.mouse.pos, (28.0, y));
         assert!(host.input.endpoints[&tab].pending_local_paste.is_none());
         host.input
             .endpoints
@@ -2285,7 +2332,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             crate::window_host::read_pty_until(&mut reader, b"|", timeout),
-            b"\x1b[<2;2;1M\x1b[<2;2;1m\x1b[<64;4;1Mtext|"
+            b"text|"
         );
     }
 
