@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
@@ -34,8 +35,10 @@ pub(super) struct Discovery {
 
 struct Scan {
     id: u64,
-    directory_to_list: Option<PathBuf>,
-    listed: bool,
+    directory: PathBuf,
+    revision: u64,
+    listed_revision: Option<u64>,
+    listing_requested: bool,
     unread: VecDeque<ScriptFile>,
     busy: VecDeque<ScriptFile>,
     permissions: BTreeMap<String, ScriptPermissions>,
@@ -44,11 +47,14 @@ struct Scan {
 
 struct Listing {
     scan_id: u64,
+    revision: u64,
     entries: mpsc::Receiver<io::Result<Vec<ScriptFile>>>,
 }
 
 struct SourceRead {
-    scan_id: u64,
+    scan_id: Option<u64>,
+    revision: u64,
+    rechecking: bool,
     file: ScriptFile,
     result: mpsc::Receiver<SourceResult>,
 }
@@ -88,16 +94,31 @@ impl Discovery {
         permissions: &BTreeMap<String, ScriptPermissions>,
         render_thread: Arc<OnceLock<Thread>>,
     ) {
-        self.next_id = self.next_id.wrapping_add(1);
-        self.current = directory.map(|directory| Scan {
-            id: self.next_id,
-            directory_to_list: Some(directory),
-            listed: false,
-            unread: VecDeque::new(),
-            busy: VecDeque::new(),
-            permissions: permissions.clone(),
-            render_thread,
-        });
+        let Some(directory) = directory else {
+            self.current = None;
+            return;
+        };
+        if let Some(scan) = &mut self.current
+            && scan.directory == directory
+        {
+            scan.revision += 1;
+            scan.listing_requested = true;
+            scan.permissions.clone_from(permissions);
+            scan.render_thread = render_thread;
+        } else {
+            self.next_id = self.next_id.wrapping_add(1);
+            self.current = Some(Scan {
+                id: self.next_id,
+                directory,
+                revision: 0,
+                listed_revision: None,
+                listing_requested: true,
+                unread: VecDeque::new(),
+                busy: VecDeque::new(),
+                permissions: permissions.clone(),
+                render_thread,
+            });
+        }
         self.start_listing();
     }
 
@@ -112,14 +133,17 @@ impl Discovery {
         let Some(scan) = &mut self.current else {
             return;
         };
-        let Some(directory) = scan.directory_to_list.take() else {
+        if !scan.listing_requested {
             return;
-        };
+        }
+        scan.listing_requested = false;
+        let directory = scan.directory.clone();
         match spawn_io("lua-discovery", scan.render_thread.clone(), move || {
             list_script_files(&directory)
         }) {
             Ok(entries) => self.listings.push(Listing {
                 scan_id: scan.id,
+                revision: scan.revision,
                 entries,
             }),
             Err(error) => log::warn!("could not start Lua script discovery: {error}"),
@@ -131,54 +155,71 @@ impl Discovery {
         read_source: impl Fn(&Path) -> io::Result<Option<String>> + Clone + Send + 'static,
     ) -> DiscoveryUpdate {
         let mut update = DiscoveryUpdate::default();
-        self.listings
-            .retain(|listing| match listing.entries.try_recv() {
-                Ok(result) => {
-                    if let Some(scan) = &mut self.current
-                        && scan.id == listing.scan_id
-                    {
-                        match result {
-                            Ok(files) => {
-                                scan.listed = true;
-                                scan.unread = files.iter().cloned().collect();
-                                update.files = Some(files);
-                            }
-                            Err(error) => {
-                                log::warn!("could not scan Lua script directory: {error}")
-                            }
-                        }
-                    }
-                    false
-                }
-                Err(error) => error == mpsc::TryRecvError::Empty,
-            });
-        self.poll_reads(&mut update);
+        self.poll_listings(&mut update);
+        self.poll_reads(&read_source, &mut update);
         self.retry_busy_reads();
         self.start_listing();
         self.start_reads(read_source, &mut update);
         if let Some(scan) = &self.current
-            && scan.directory_to_list.is_none()
+            && !scan.listing_requested
             && scan.unread.is_empty()
             && scan.busy.is_empty()
             && !self
                 .listings
                 .iter()
-                .any(|listing| listing.scan_id == scan.id)
-            && !self.reads.iter().any(|read| read.scan_id == scan.id)
+                .any(|listing| scan.needs_listing(listing))
+            && !self.reads.iter().any(|read| read.scan_id == Some(scan.id))
         {
             self.current = None;
         }
         update
     }
 
-    fn poll_reads(
+    fn poll_listings(
         &mut self,
         update: &mut DiscoveryUpdate,
     ) {
-        if self.current.as_ref().is_some_and(|scan| !scan.listed) {
-            // Wait for the newest listing before using a completed read.
-            return;
+        let scan = self.current.as_mut();
+        let mut newest = None;
+        self.listings.retain(|listing| {
+            let result = match listing.entries.try_recv() {
+                Ok(result) => result,
+                Err(error) => return error == mpsc::TryRecvError::Empty,
+            };
+            if !scan
+                .as_ref()
+                .is_some_and(|scan| scan.needs_listing(listing))
+            {
+                return false;
+            }
+            match result {
+                Ok(files) => {
+                    if newest
+                        .as_ref()
+                        .is_none_or(|(revision, _)| listing.revision > *revision)
+                    {
+                        newest = Some((listing.revision, files));
+                    }
+                }
+                Err(error) => log::warn!("could not scan Lua script directory: {error}"),
+            }
+            false
+        });
+        // Pending reloads do not invalidate a listing. Once a newer listing
+        // has been applied, an older one cannot restore its directory view.
+        if let Some(scan) = scan
+            && let Some((revision, files)) = newest
+        {
+            scan.accept_listing(&files, revision, &mut self.reads);
+            update.files = Some(files);
         }
+    }
+
+    fn poll_reads(
+        &mut self,
+        read_source: &(impl Fn(&Path) -> io::Result<Option<String>> + Clone + Send + 'static),
+        update: &mut DiscoveryUpdate,
+    ) {
         self.reads.retain_mut(|read| {
             let result = match read.result.try_recv() {
                 Ok(result) => result,
@@ -187,30 +228,28 @@ impl Discovery {
             let Some(scan) = &mut self.current else {
                 return false;
             };
-            if read.scan_id == scan.id {
+            if read.scan_id != Some(scan.id) {
+                return false;
+            }
+            // A recheck finishes for the reloads it covered. A later listing
+            // can queue another read, but cannot restart this one.
+            if read.rechecking || read.revision == scan.revision || is_busy(&result.source) {
                 scan.finish_read(&read.file, result.source, update);
                 return false;
             }
-            if result.generation.is_none() {
-                return false;
-            }
-            let Some(index) = scan
-                .unread
-                .iter()
-                .position(|file| file.path == read.file.path)
-            else {
-                return false;
-            };
-            scan.unread.remove(index);
-            // Check only metadata on rescans. Restarting the source read here
-            // could starve an unchanged file when reads are slower than
-            // rescans.
+            scan.unread.retain(|file| file.path != read.file.path);
             let path = read.file.path.clone();
+            let read_source = read_source.clone();
             match spawn_io("lua-source-check", scan.render_thread.clone(), move || {
-                result.check(&path)
+                if result.generation.is_some() {
+                    result.check(&path)
+                } else {
+                    read_script_source(&path, read_source)
+                }
             }) {
                 Ok(result) => {
-                    read.scan_id = scan.id;
+                    read.revision = scan.revision;
+                    read.rechecking = true;
                     read.result = result;
                     true
                 }
@@ -269,12 +308,12 @@ impl Discovery {
             let path = file.path.clone();
             let read_source = read_source.clone();
             match spawn_io("lua-source", scan.render_thread.clone(), move || {
-                let generation = source_generation(&path);
-                let source = read_source(&path);
-                SourceResult { generation, source }.check(&path)
+                read_script_source(&path, read_source)
             }) {
                 Ok(result) => self.reads.push(SourceRead {
-                    scan_id: scan.id,
+                    scan_id: Some(scan.id),
+                    revision: scan.revision,
+                    rechecking: false,
                     file,
                     result,
                 }),
@@ -285,16 +324,59 @@ impl Discovery {
 }
 
 impl Scan {
+    fn needs_listing(
+        &self,
+        listing: &Listing,
+    ) -> bool {
+        listing.scan_id == self.id
+            && self
+                .listed_revision
+                .is_none_or(|revision| listing.revision > revision)
+    }
+
+    fn accept_listing(
+        &mut self,
+        files: &[ScriptFile],
+        revision: u64,
+        reads: &mut [SourceRead],
+    ) {
+        self.listed_revision = Some(revision);
+        let paths: BTreeSet<_> = files.iter().map(|file| &file.path).collect();
+        self.unread.retain(|file| paths.contains(&file.path));
+        self.busy.retain(|file| paths.contains(&file.path));
+        // Keep the place of unprocessed paths so frequent listings cannot
+        // put an already processed path ahead of them.
+        let mut covered: BTreeSet<_> = self
+            .unread
+            .iter()
+            .chain(&self.busy)
+            .map(|file| &file.path)
+            .collect();
+        for read in reads {
+            if read.scan_id == Some(self.id) {
+                if !paths.contains(&read.file.path) {
+                    read.scan_id = None;
+                } else if read.revision >= revision {
+                    covered.insert(&read.file.path);
+                }
+            }
+        }
+        let newly_unread: Vec<_> = files
+            .iter()
+            .filter(|file| !covered.contains(&file.path))
+            .cloned()
+            .collect();
+        self.unread.extend(newly_unread);
+    }
+
     fn finish_read(
         &mut self,
         file: &ScriptFile,
         source: io::Result<Option<String>>,
         update: &mut DiscoveryUpdate,
     ) {
-        if source
-            .as_ref()
-            .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
-        {
+        if is_busy(&source) {
+            self.unread.retain(|queued| queued.path != file.path);
             self.busy.push_back(file.clone());
         } else {
             update
@@ -338,6 +420,21 @@ impl SourceResult {
             )),
         }
     }
+}
+
+fn is_busy(source: &io::Result<Option<String>>) -> bool {
+    source
+        .as_ref()
+        .is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock)
+}
+
+fn read_script_source(
+    path: &Path,
+    read_source: impl FnOnce(&Path) -> io::Result<Option<String>>,
+) -> SourceResult {
+    let generation = source_generation(path);
+    let source = read_source(path);
+    SourceResult { generation, source }.check(path)
 }
 
 #[cfg(unix)]
@@ -453,38 +550,102 @@ mod tests {
 
     use super::*;
 
+    fn hold_listing(
+        discovery: &mut Discovery
+    ) -> (mpsc::Sender<io::Result<Vec<ScriptFile>>>, Vec<ScriptFile>) {
+        let listing = discovery.listings.last_mut().unwrap();
+        let files = listing
+            .entries
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let (complete, entries) = mpsc::channel();
+        listing.entries = entries;
+        (complete, files)
+    }
+
+    fn hold_read(discovery: &mut Discovery) -> (mpsc::Sender<SourceResult>, SourceResult) {
+        let [read] = &mut discovery.reads[..] else {
+            panic!("expected one source read");
+        };
+        let source = read.result.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (complete, result) = mpsc::channel();
+        read.result = result;
+        (complete, source)
+    }
+
+    #[test]
+    fn repeated_reloads_leave_a_listing_and_its_reads_room_to_finish() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("script.lua");
+        let mut discovery = Discovery::default();
+        let mut permissions = BTreeMap::new();
+        let directory = Some(root.path().to_owned());
+        discovery.request(directory.clone(), &permissions, Arc::default());
+        let (older, stale_files) = hold_listing(&mut discovery);
+        fs::write(&path, "return 1").unwrap();
+        discovery.request(directory.clone(), &permissions, Arc::default());
+        let (complete, files) = hold_listing(&mut discovery);
+
+        for _ in 0..5 {
+            discovery.request(directory.clone(), &permissions, Arc::default());
+            assert!(discovery.poll(read_source).files.is_none());
+        }
+        complete.send(Ok(files)).unwrap();
+        assert_eq!(discovery.poll(read_source).files.unwrap()[0].path, path);
+
+        let (follow_up, files) = hold_listing(&mut discovery);
+        let (complete, source) = hold_read(&mut discovery);
+        let latest_permissions = ScriptPermissions {
+            filesystem: true,
+            ..ScriptPermissions::default()
+        };
+        permissions.insert("script".into(), latest_permissions);
+        discovery.request(directory.clone(), &permissions, Arc::default());
+        complete.send(source).unwrap();
+        assert!(discovery.poll(read_source).sources.is_empty());
+
+        let (complete, result) = hold_read(&mut discovery);
+        discovery.request(directory.clone(), &permissions, Arc::default());
+        follow_up.send(Ok(files)).unwrap();
+        assert!(discovery.poll(read_source).files.is_some());
+        let (newest, files) = hold_listing(&mut discovery);
+        discovery.request(directory, &permissions, Arc::default());
+        newest.send(Ok(files)).unwrap();
+        assert!(discovery.poll(read_source).files.is_some());
+        let (_latest, _) = hold_listing(&mut discovery);
+        // An older listing can finish late but must not overwrite the latest
+        // accepted view or invalidate the checked script.
+        older.send(Ok(stale_files)).unwrap();
+        complete.send(result).unwrap();
+        let update = discovery.poll(read_source);
+        assert!(update.files.is_none());
+        let [script] = &update.sources[..] else {
+            panic!("the completed recheck must not wait for the next listing");
+        };
+        assert_eq!(script.source.as_ref().unwrap().as_deref(), Some("return 1"));
+        assert_eq!(script.permissions, latest_permissions);
+    }
+
     #[test]
     fn a_completed_read_is_rechecked_after_a_replacement() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("script.lua");
         fs::write(&path, "return 1").unwrap();
-        let (complete, result) = mpsc::channel();
-        complete
-            .send(SourceResult {
-                generation: Some(source_generation(&path).unwrap()),
-                source: read_source(&path),
-            })
-            .unwrap();
-        let mut discovery = Discovery {
-            reads: vec![SourceRead {
-                scan_id: 0,
-                file: ScriptFile {
-                    name: "script".into(),
-                    path: path.clone(),
-                },
-                result,
-            }],
-            ..Discovery::default()
-        };
+        let mut discovery = Discovery::default();
+        let directory = Some(root.path().to_owned());
+        let permissions = BTreeMap::new();
+        discovery.request(directory.clone(), &permissions, Arc::default());
+        let (complete, files) = hold_listing(&mut discovery);
+        complete.send(Ok(files)).unwrap();
+        assert!(discovery.poll(read_source).files.is_some());
+        let (complete, source) = hold_read(&mut discovery);
 
         let replacement = root.path().join("replacement");
         fs::write(&replacement, "return 2").unwrap();
         fs::rename(replacement, &path).unwrap();
-        discovery.request(
-            Some(root.path().to_owned()),
-            &BTreeMap::new(),
-            Arc::default(),
-        );
+        discovery.request(directory, &permissions, Arc::default());
+        complete.send(source).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while discovery.is_pending() {
@@ -496,5 +657,37 @@ mod tests {
             thread::park_timeout(Duration::from_millis(1));
         }
         panic!("Lua discovery did not publish the replacement");
+    }
+
+    #[test]
+    fn a_new_listing_can_remove_a_path_while_its_recheck_is_pending() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("script.lua");
+        fs::write(&path, "return 1").unwrap();
+        let mut discovery = Discovery::default();
+        let directory = Some(root.path().to_owned());
+        let permissions = BTreeMap::new();
+        discovery.request(directory.clone(), &permissions, Arc::default());
+        let (complete, files) = hold_listing(&mut discovery);
+        complete.send(Ok(files)).unwrap();
+        assert!(discovery.poll(read_source).files.is_some());
+        let (complete, source) = hold_read(&mut discovery);
+
+        discovery.request(directory.clone(), &permissions, Arc::default());
+        let (listed, files) = hold_listing(&mut discovery);
+        listed.send(Ok(files)).unwrap();
+        complete.send(source).unwrap();
+        assert!(discovery.poll(read_source).sources.is_empty());
+        let (complete, checked) = hold_read(&mut discovery);
+
+        fs::remove_file(path).unwrap();
+        discovery.request(directory, &permissions, Arc::default());
+        let (listed, files) = hold_listing(&mut discovery);
+        listed.send(Ok(files)).unwrap();
+        complete.send(checked).unwrap();
+        let update = discovery.poll(read_source);
+        assert!(update.files.unwrap().is_empty());
+        assert!(update.sources.is_empty());
+        assert!(!discovery.is_pending());
     }
 }
