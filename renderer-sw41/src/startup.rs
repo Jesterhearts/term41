@@ -68,6 +68,7 @@ use renderer41::layout::window_grid_dimensions;
 use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::command_completion;
 use renderer41::paint::direct_color_row;
+use renderer41::paint::gutter_marker_rect;
 use renderer41::paint::gutter_marker_rgb;
 use renderer41::paint::row_blink_attrs;
 use renderer41::paint::status_line_label_row;
@@ -1211,13 +1212,6 @@ fn paint_gutter_markers(
     snap: &TermSnapshot,
     layout: &FrameLayout,
 ) {
-    let gutter_w = layout.gutter_px.round() as i32;
-    let cell_h = layout.cell_h.round() as i32;
-    let bar_w = ((gutter_w as f32) * 0.6).max(3.0).round() as i32;
-    let bar_x = (gutter_w - bar_w) / 2;
-    let bar_h = ((cell_h as f32) * 0.9).round() as i32;
-    let bar_y = (cell_h - bar_h) / 2;
-
     for row in &snap.rows {
         if !row.prompt_start {
             continue;
@@ -1225,17 +1219,16 @@ fn paint_gutter_markers(
         if row_hidden_by_sticky_prompt(row, snap, layout) {
             continue;
         }
-        let color = gutter_marker_rgb(row.exit_status);
-        let y = snapshot_row_y(row.screen_row, snap, layout).round() as i32;
-        fill_rect(
+        let [r, g, b] = gutter_marker_rgb(row.exit_status);
+        let row_top = snapshot_row_y(row.screen_row, snap, layout);
+        let (x, y, w, h) = gutter_marker_rect(layout.gutter_px, layout.cell_h, row_top);
+        fill_rect_rgba(
             buffer,
             width,
             height,
-            bar_x,
-            y + bar_y,
-            bar_w,
-            bar_h,
-            pack_rgb(Srgb::new(color[0], color[1], color[2])),
+            rect_i32(x, y, w, h),
+            Srgb::new(r, g, b),
+            255,
         );
     }
 }
@@ -2000,6 +1993,58 @@ mod tests {
         {
             assert_eq!(scanline, &[expected; WIDTH], "scanline {y}");
         }
+    }
+
+    #[test]
+    fn fractional_row_cell_graphics_and_gutter_use_pixel_center_coverage() {
+        const WIDTH: usize = 28;
+        const HEIGHT: usize = 396;
+        const ROWS: u32 = 24;
+
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        fonts.cell_width = 8;
+        fonts.cell_height = 16;
+        let mut snap = test_snapshot(2, ROWS, &(0..ROWS).collect::<Vec<_>>());
+        snap.cursor = None;
+        snap.palette.bg = Srgb::new(0, 0, 0);
+        let row = Arc::make_mut(&mut snap.rows[1]);
+        row.prompt_start = true;
+        row.exit_status = Some(0);
+        row.cells[0] = "\u{2580}".into();
+        row.cells[1] = "\u{2584}".into();
+        row.fg.fill(Srgb::new(255, 0, 0));
+        row.fg_source.fill(terminal41::ColorSource::Direct);
+
+        let mut pixels = vec![0; WIDTH * HEIGHT];
+        let painted = paint_frame(
+            &mut pixels,
+            winit::dpi::PhysicalSize::new(WIDTH as u32, HEIGHT as u32),
+            &mut fonts,
+            &mut GlyphCache::new(),
+            build_startup_frame(snap, Vec::new(), 0, Duration::ZERO),
+            TerminalFrameMode::Live,
+            Instant::now(),
+            true,
+            None,
+            None,
+            &Overlays::default().resolve(),
+            StartupChrome::default(),
+        );
+        assert_eq!(painted.gutter_px, 12.0);
+        for (y, scanline) in pixels.as_chunks::<WIDTH>().0.iter().enumerate() {
+            let upper_block = if (16..24).contains(&y) { 0xff0000 } else { 0 };
+            let lower_block = if (24..33).contains(&y) { 0xff0000 } else { 0 };
+            assert_eq!(scanline[12..20], [upper_block; 8], "upper block at {y}");
+            assert_eq!(scanline[20..28], [lower_block; 8], "lower block at {y}");
+        }
+        let scanline = &pixels[20 * WIDTH..21 * WIDTH];
+        assert_eq!(
+            scanline[..12],
+            [
+                0, 0, 0x50c878, 0x50c878, 0x50c878, 0x50c878, 0x50c878, 0x50c878, 0x50c878,
+                0x50c878, 0, 0
+            ],
+        );
     }
 
     #[test]

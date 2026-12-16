@@ -12,6 +12,7 @@ use renderer41::frame_state::blink_phase_off;
 use renderer41::frame_state::cursor_blink_phase;
 use renderer41::frame_state::next_text_blink_deadline;
 use renderer41::frame_state::terminal_cursor;
+use renderer41::layout::snapshot_row_y_edges;
 use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::cell_background_spans;
 use renderer41::paint::row_blink_attrs;
@@ -375,7 +376,7 @@ fn append_row_geometry(
     layout: &FrameLayout,
     geometry: &mut RowGeometry,
 ) -> Vec<LayerRect> {
-    let y = snapshot_row_y(row, snap, layout);
+    let (y, nominal_bottom) = snapshot_row_y_edges(row, snap, layout);
     if snap_row.block_separator {
         append_block_separator_row(snap, y, layout, renderer.has_wallpaper(), geometry);
         return Vec::new();
@@ -473,7 +474,7 @@ fn append_row_geometry(
         snap,
         snap_row,
         row,
-        y,
+        (y, nominal_bottom),
         effective_cell_w,
         visible_cols,
         cursor_state,
@@ -588,7 +589,7 @@ fn append_row_glyphs(
     snap: &TermSnapshot,
     snap_row: &RowSnapshot,
     row: u32,
-    y: f32,
+    row_edges: (f32, f32),
     effective_cell_w: f32,
     visible_cols: u32,
     cursor_state: CursorRenderState,
@@ -656,10 +657,11 @@ fn append_row_glyphs(
 
         let glyph_offset =
             layout.baseline - slot.bearing_y as f32 / raster_scale[1] - glyph.y_offset;
+        let (glyph_top, glyph_cell_h) = glyph.row_band(row_edges, layout.cell_h);
         let Some((glyph_y, atlas_y)) = raster_terminal_glyph_y(
             glyph.fills_cell,
-            y,
-            layout.cell_h,
+            glyph_top,
+            glyph_cell_h,
             glyph.layout,
             glyph_offset,
             sy as f32..(sy + sh) as f32,
@@ -674,7 +676,9 @@ fn append_row_glyphs(
             continue;
         };
 
-        let baseline_y = glyph.layout.baseline_y(y, layout.cell_h, layout.baseline);
+        let baseline_y = glyph
+            .layout
+            .baseline_y(glyph_top, glyph_cell_h, layout.baseline);
         let shear = renderer41::text::italic_shear(glyph.synth_italic, glyph.layout);
         let shear_at = |vy: f32| -> f32 { shear * (baseline_y - vy) };
         let fg_color = pack_color(&glyph.fg.color, glyph.fg.alpha);

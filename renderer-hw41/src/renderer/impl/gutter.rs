@@ -1,3 +1,4 @@
+use renderer41::paint::gutter_marker_rect;
 use renderer41::paint::gutter_marker_rgb;
 use terminal41::RowSnapshot;
 
@@ -24,27 +25,21 @@ pub(super) fn append_gutter_marker(
     row: &RowSnapshot,
     gutter_px: f32,
     cell_h: f32,
-    y: f32,
+    row_top: f32,
     geometry: &mut RowGeometry,
 ) {
     if gutter_px <= 0.0 || !row.prompt_start {
         return;
     }
 
-    // Leave a small horizontal margin on both sides so the bar doesn't
-    // touch either the window edge or the first text column.
-    let bar_w = (gutter_px * 0.6).max(3.0);
-    let bar_x = (gutter_px - bar_w) * 0.5;
-    let bar_h = cell_h * 0.9;
-    let bar_y = (cell_h - bar_h) * 0.5;
+    let (x, y, w, h) = gutter_marker_rect(gutter_px, cell_h, row_top);
     let color = gutter_marker_color(row.exit_status);
-    let y0 = y + bar_y;
 
     push_rect(
-        bar_x,
-        y0,
-        bar_w,
-        bar_h,
+        x,
+        y,
+        w,
+        h,
         color,
         &mut geometry.bg.vertices,
         &mut geometry.bg.indices,

@@ -12,6 +12,7 @@ use utils41::lerp_u8;
 
 use crate::paint::blink_animation_enabled;
 use crate::paint::bold_glyph_enabled;
+use crate::paint::pixel_edge;
 use crate::paint::resolve_painted_cell;
 use crate::paint::row_paintable_cols;
 
@@ -86,6 +87,21 @@ pub struct CollectedGlyph {
 }
 
 impl CollectedGlyph {
+    /// Fit cell graphics to the pixel rows owned by this cell before clipping.
+    /// Ordinary and explicitly sized text keep their fractional layout.
+    pub fn row_band(
+        &self,
+        (top, bottom): (f32, f32),
+        cell_h: f32,
+    ) -> (f32, f32) {
+        if self.fills_cell && self.layout.columns.is_none() {
+            let pixel_top = pixel_edge(top);
+            (pixel_top as f32, (pixel_edge(bottom) - pixel_top) as f32)
+        } else {
+            (top, cell_h)
+        }
+    }
+
     pub fn raster_request<'a>(
         &self,
         drcs: Option<font41::DrcsContext<'a>>,

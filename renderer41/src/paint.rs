@@ -410,6 +410,24 @@ pub fn resolve_painted_cell(
     }
 }
 
+/// Convert an edge to the first pixel whose center is on or after it.
+pub fn pixel_edge(position: f32) -> i32 {
+    (position - 0.5).ceil() as i32
+}
+
+/// Center the marker in the gutter and its row before rasterization.
+pub fn gutter_marker_rect(
+    gutter_width: f32,
+    row_height: f32,
+    row_top: f32,
+) -> (f32, f32, f32, f32) {
+    let width = (gutter_width * 0.6).max(3.0);
+    let height = row_height * 0.9;
+    let left = (gutter_width - width) * 0.5;
+    let top = row_top + (row_height - height) * 0.5;
+    (left, top, width, height)
+}
+
 /// Gutter marker color for a successful, failed, or unfinished command.
 pub fn gutter_marker_rgb(exit_status: Option<i32>) -> [u8; 3] {
     match exit_status {

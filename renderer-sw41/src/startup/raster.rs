@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use font41::RasterizedGlyph;
 use palette::Srgb;
+use renderer41::paint::pixel_edge;
 
 /// Match the GPU's coverage rule: a pixel belongs to the span containing its
 /// center.
@@ -12,10 +13,6 @@ pub(super) fn pixel_span(
     let first = pixel_edge(start);
     let limit = pixel_edge(end);
     (first, limit - first)
-}
-
-pub(super) fn pixel_edge(position: f32) -> i32 {
-    (position - 0.5).ceil() as i32
 }
 
 pub(super) fn blend_rgba_over(

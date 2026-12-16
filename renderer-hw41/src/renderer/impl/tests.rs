@@ -50,9 +50,155 @@ fn wayland_frames() {
     consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes(&event_loop);
     open_menus_emit_no_completion_foreground_or_background_geometry(&event_loop);
     geometry_tests::visible_blinking_text_schedules_its_next_phase(&event_loop);
+    fractional_cell_graphics_fit_the_row_pixel_band(&event_loop);
     permission_approval_waits_for_dialog_glyphs(&event_loop);
     frozen_terminal_retries_incomplete_rows(&event_loop);
     terminal_rows_reuse_pixels_after_an_oversized_glyph(&event_loop);
+}
+
+#[cfg(target_os = "linux")]
+fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loop::EventLoop<()>) {
+    let started = Instant::now();
+    let size = PhysicalSize::new(28, 396);
+    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    fonts.cell_width = 8;
+    fonts.cell_height = 16;
+    let mut snap = snapshot(2, 24);
+    snap.cursor = None;
+    snap.palette.bg = palette::Srgb::new(0, 0, 0);
+    let row = Arc::make_mut(&mut snap.rows[1]);
+    row.prompt_start = true;
+    row.exit_status = Some(0);
+    row.cells[0] = "\u{2580}".into();
+    row.cells[1] = "\u{2584}".into();
+    row.fg.fill(palette::Srgb::new(255, 255, 255));
+    row.fg_source.fill(terminal41::ColorSource::Direct);
+    let layout = frame::frame_layout(&renderer, &fonts, &[], &snap);
+    assert_eq!(layout.cell_h, 16.5);
+    assert_eq!(layout.gutter_px, 12.0);
+
+    let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: size.width,
+            height: size.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: renderer.terminal_layer.format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    // Only the test texture needs COPY_SRC for readback.
+    renderer.terminal_layer.background.view = target.create_view(&Default::default());
+
+    let mut paint = |snap: &TermSnapshot| {
+        row_cache::apply_terminal_snapshot_rows(&mut renderer, TabId(1), snap, 0);
+        renderer.glyph_atlas.begin_frame(snap.drcs_generation);
+        let (geometry, _, _) = frame::build_render_geometry(
+            &mut renderer,
+            &mut fonts,
+            snap,
+            &snap.rows,
+            &[],
+            SmolStr::default(),
+            &WindowControls {
+                hovered: None,
+                maximized: false,
+                tab_menu: None,
+            },
+            &[],
+            None,
+            &Overlays::default().resolve(),
+            None,
+            &layout,
+            false,
+            started,
+        );
+        let no_images = Default::default();
+        frame::upload_render_geometry(&mut renderer, &geometry, &no_images, &no_images, &no_images);
+        let mut encoder = renderer.device.create_command_encoder(&Default::default());
+        frame::update_terminal_layer(&mut renderer, &mut encoder);
+        let pixels = read_terminal_coverage(&renderer, encoder, &target);
+        renderer.glyph_atlas.end_frame();
+        pixels
+    };
+
+    let scanlines = paint(&snap);
+    for (y, scanline) in scanlines.iter().enumerate() {
+        assert_eq!(
+            scanline[12..20],
+            [(16..24).contains(&y); 8],
+            "upper block at {y}"
+        );
+        assert_eq!(
+            scanline[20..28],
+            [(24..33).contains(&y); 8],
+            "lower block at {y}"
+        );
+    }
+    assert_eq!(
+        scanlines[20][..12],
+        [
+            false, false, true, true, true, true, true, true, true, true, false, false
+        ],
+    );
+
+    let row = Arc::make_mut(&mut snap.rows[1]);
+    row.prompt_start = false;
+    row.cells.fill(" ".into());
+    row.generation += 1;
+    assert!(paint(&snap).iter().flatten().all(|&painted| !painted));
+}
+
+#[cfg(target_os = "linux")]
+fn read_terminal_coverage(
+    renderer: &Renderer,
+    mut encoder: wgpu::CommandEncoder,
+    target: &wgpu::Texture,
+) -> Vec<Vec<bool>> {
+    let stride = (4 * target.width()).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let output = renderer.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: u64::from(stride) * u64::from(target.height()),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &output,
+            layout: wgpu::TexelCopyBufferLayout {
+                bytes_per_row: Some(stride),
+                ..Default::default()
+            },
+        },
+        target.size(),
+    );
+    renderer.queue.submit([encoder.finish()]);
+    output.slice(..).map_async(wgpu::MapMode::Read, |result| {
+        result.expect("map terminal pixels")
+    });
+    renderer
+        .device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+    let pixels = output.slice(..).get_mapped_range().unwrap();
+    pixels
+        .chunks_exact(stride as usize)
+        .map(|row| {
+            row[..4 * target.width() as usize]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|pixel| pixel[..3] != [0; 3])
+                .collect()
+        })
+        .collect()
 }
 
 #[cfg(target_os = "linux")]

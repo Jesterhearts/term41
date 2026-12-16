@@ -385,12 +385,37 @@ pub fn snapshot_row_y(
     snap: &TermSnapshot,
     layout: &FrameLayout,
 ) -> f32 {
-    let terminal_offset = if row_is_fixed(row, snap.status_line_row, layout.sticky_prompt_at_top) {
+    terminal_row_y(row, &snapshot_row_layout(row, snap, layout))
+}
+
+/// Nominal row edges before clipping. A fixed row uses its own grid for both
+/// edges, even when the following row belongs to the shifted grid.
+pub fn snapshot_row_y_edges(
+    row: u32,
+    snap: &TermSnapshot,
+    layout: &FrameLayout,
+) -> (f32, f32) {
+    let row_layout = snapshot_row_layout(row, snap, layout);
+    (
+        terminal_row_y(row, &row_layout),
+        terminal_row_y(row + 1, &row_layout),
+    )
+}
+
+fn snapshot_row_layout(
+    row: u32,
+    snap: &TermSnapshot,
+    layout: &FrameLayout,
+) -> FrameLayout {
+    let block_y_offset = if row_is_fixed(row, snap.status_line_row, layout.sticky_prompt_at_top) {
         0.0
     } else {
         layout.block_y_offset
     };
-    row as f32 * layout.cell_h + layout.tab_bar_h + terminal_offset
+    FrameLayout {
+        block_y_offset,
+        ..*layout
+    }
 }
 
 /// Map a stored row to a viewport row, including the bottom alignment of a

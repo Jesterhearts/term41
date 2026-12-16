@@ -5,11 +5,12 @@ use renderer41::frame_state::FrameCursor;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
-use renderer41::layout::terminal_row_y;
+use renderer41::layout::snapshot_row_y_edges;
 use renderer41::paint::TextCursor;
 use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::cell_background_spans;
 use renderer41::paint::gutter_fill_bg_for_col0;
+use renderer41::paint::pixel_edge;
 use renderer41::paint::resolve_painted_cell;
 use renderer41::paint::text_cursor;
 use renderer41::paint::visible_row_cols;
@@ -26,8 +27,6 @@ use super::raster::blit_tinted_glyph_region;
 use super::raster::fill_rect_rgba;
 #[cfg(test)]
 use super::raster::pack_rgb;
-use super::raster::pixel_edge;
-use super::raster::pixel_span;
 use super::raster::rect_from_edges;
 use super::raster::rect_i32;
 
@@ -81,23 +80,13 @@ fn drawable_rows<'a>(
         .status_line_row
         .map_or(surface_bottom, |row| snapshot_row_y(row, snap, layout));
     let block_cursor = cursor.filter(|cursor| cursor.shape == CursorShape::Block);
-    let fixed_layout = FrameLayout {
-        block_y_offset: 0.0,
-        ..*layout
-    };
-
     snap.rows.iter().filter_map(move |row| {
         if row_hidden_by_sticky_prompt(row, snap, layout) {
             return None;
         }
         let index = row.screen_row;
         let is_status = snap.status_line_row == Some(index);
-        let row_layout = if is_status || index == 0 && layout.sticky_prompt_at_top {
-            &fixed_layout
-        } else {
-            layout
-        };
-        let top = terminal_row_y(index, row_layout);
+        let (top, nominal_bottom) = snapshot_row_y_edges(index, snap, layout);
         let clip_bottom = if is_status {
             surface_bottom
         } else {
@@ -107,9 +96,6 @@ fn drawable_rows<'a>(
         if pixel_edge(top) >= pixel_edge(clip_bottom) {
             return None;
         }
-        // Adjacent rows on the same grid must round their shared edge the same
-        // way.
-        let nominal_bottom = terminal_row_y(index + 1, row_layout);
         Some(DrawableRow {
             row,
             top,
@@ -247,8 +233,6 @@ pub(super) fn paint_content(
             blink_off,
             rapid_blink_off,
         );
-        // Fit cell graphics to the rounded grid edges before clipping the blit.
-        let (row_pixel_top, row_pixel_height) = pixel_span(top, nominal_bottom);
         let blit_height = height.min(pixel_edge(bottom).max(0) as usize);
         for glyph in glyphs {
             let request = glyph.raster_request(drcs);
@@ -267,11 +251,7 @@ pub(super) fn paint_content(
             ) else {
                 continue;
             };
-            let (glyph_top, glyph_cell_h) = if glyph.fills_cell && glyph.layout.columns.is_none() {
-                (row_pixel_top as f32, row_pixel_height as f32)
-            } else {
-                (top, layout.cell_h)
-            };
+            let (glyph_top, glyph_cell_h) = glyph.row_band((top, nominal_bottom), layout.cell_h);
             let Some(y) = raster_terminal_glyph_y(
                 glyph.fills_cell,
                 glyph_top,
