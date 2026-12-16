@@ -9,7 +9,6 @@ use super::grid::Viewport;
 use super::insertion_column;
 use super::page_memory::page_rows;
 use super::page_memory::resize_page_grid;
-use super::page_memory::resize_page_memory_with_metadata;
 use super::reading_position;
 use super::rendered_scrollback_len;
 use super::resize_status_line;
@@ -44,6 +43,11 @@ pub(crate) fn resize_screen(
         cols: old_cols,
         top: 0,
     };
+    let new_viewport = Viewport {
+        rows: new_rows,
+        cols: new_cols,
+        top: 0,
+    };
     let top = reading_position(screen, &old_viewport).map(|position| position.top as usize);
     let completed_rows = screen.archive.rendered_rows();
     let mut active_top = top.and_then(|row| row.checked_sub(completed_rows));
@@ -52,34 +56,17 @@ pub(crate) fn resize_screen(
         archived_top = screen.archive.reflow(new_cols, archived_top);
     }
     if let Some(page_rows) = page_rows(screen) {
-        if new_rows != old_rows {
-            resize_page_memory_with_metadata(
-                screen,
-                &Viewport {
-                    rows: new_rows,
-                    cols: old_cols,
-                    top: 0,
-                },
-                page_rows,
-                metadata,
-            );
-        }
-        resize_page_grid(screen, old_cols, new_cols, new_rows);
+        resize_page_grid(screen, &old_viewport, &new_viewport, page_rows, metadata);
     } else {
         active_top = resize_scrolling_grid(
             screen, old_cols, old_rows, new_cols, new_rows, metadata, active_top,
         );
     }
     if top.is_some() {
-        let viewport = Viewport {
-            rows: new_rows,
-            cols: new_cols,
-            top: 0,
-        };
         let mapped_top =
             archived_top.unwrap_or(screen.archive.rendered_rows() + active_top.unwrap_or(0));
         screen.offset =
-            rendered_scrollback_len(screen, &viewport).saturating_sub(mapped_top as u32);
+            rendered_scrollback_len(screen, &new_viewport).saturating_sub(mapped_top as u32);
     }
 
     screen.scroll_top = 0;
@@ -276,6 +263,7 @@ fn trim_to_row_budget(
 mod tests {
     use super::reading_position;
     use super::rendered_scrollback_len;
+    use crate::screen::row::LineAttr;
     use crate::test_support::TestTerm;
     use crate::test_support::place_test_image;
 
@@ -310,6 +298,27 @@ mod tests {
             assert!(term.row_text(1).starts_with('Z'));
             term.process(b"\x1b8");
             assert_eq!(term.cursor(), (0, 3));
+        }
+    }
+
+    #[test]
+    fn resizing_retains_blank_rows_with_dec_line_attributes() {
+        for cols in [6, 8, 10] {
+            for (escape, attr) in [
+                (b"\x1b#3", LineAttr::DoubleHeightTop),
+                (b"\x1b#4", LineAttr::DoubleHeightBottom),
+                (b"\x1b#6", LineAttr::DoubleWidth),
+            ] {
+                let mut term = TestTerm::new(8, 4, 100, 16, 8);
+                term.process(b"\x1b[3;1H");
+                term.process(escape);
+                term.process(b"\x1b[H");
+
+                term.resize(cols, 3);
+
+                assert_eq!(term.cursor(), (0, 0));
+                assert_eq!(term.visible_row(2).line_attr, attr);
+            }
         }
     }
 

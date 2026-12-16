@@ -241,10 +241,32 @@ fn page_cursor_col_limit(
 
 pub(super) fn resize_page_grid(
     screen: &mut Screen,
-    old_cols: u32,
-    new_cols: u32,
-    new_rows: u32,
+    old_viewport: &Viewport,
+    new_viewport: &Viewport,
+    lines_per_page: u32,
+    metadata: Option<&mut TerminalMetadata>,
 ) {
+    let logical_view = |screen: &Screen| {
+        screen
+            .page_memory
+            .as_ref()
+            .map(|page| (page.active_page, page.display_top))
+    };
+    let old_view = logical_view(screen);
+    let old_cols = old_viewport.cols;
+    let new_cols = new_viewport.cols;
+    if new_viewport.rows != old_viewport.rows {
+        resize_page_memory_with_metadata(
+            screen,
+            &Viewport {
+                cols: old_cols,
+                ..*new_viewport
+            },
+            lines_per_page,
+            metadata,
+        );
+    }
+
     // Page starts and cursor rows address fixed slots. Reflowing or trimming
     // the grid as scrollback would shift those slots and could discard pages.
     if new_cols != old_cols {
@@ -279,25 +301,24 @@ pub(super) fn resize_page_grid(
             );
         }
     }
-    screen.cursor.row = screen.cursor.row.min(new_rows.saturating_sub(1));
-    if let Some(saved) = &mut screen.saved_cursor {
-        saved.cursor.row = saved.cursor.row.min(new_rows.saturating_sub(1));
-    }
-    // A height-only resize keeps the pending-wrap column.
-    if new_cols != old_cols {
-        let viewport = Viewport {
-            rows: new_rows,
-            cols: new_cols,
-            top: 0,
-        };
-        let limit = page_cursor_col_limit(screen, &viewport, screen.cursor.row);
-        screen.cursor.col = screen.cursor.col.min(limit);
-        screen.saved_cursor = screen.saved_cursor.map(|mut saved| {
-            let limit = page_cursor_col_limit(screen, &viewport, saved.cursor.row);
-            saved.cursor.col = saved.cursor.col.min(limit);
-            saved
-        });
-    }
+    let view_changed = logical_view(screen) != old_view;
+    let resize_cursor = |mut cursor: grid::Cursor| {
+        let row = cursor.row.min(new_viewport.rows.saturating_sub(1));
+        // A height-only resize preserves pending wrap on the original row.
+        if new_cols != old_cols || view_changed || row != cursor.row {
+            cursor.col = cursor
+                .col
+                .min(page_cursor_col_limit(screen, new_viewport, row));
+        }
+        cursor.row = row;
+        cursor
+    };
+    let cursor = resize_cursor(screen.cursor);
+    screen.saved_cursor = screen.saved_cursor.map(|mut saved| {
+        saved.cursor = resize_cursor(saved.cursor);
+        saved
+    });
+    screen.cursor = cursor;
     screen.offset = 0;
 }
 
@@ -444,6 +465,22 @@ mod tests {
             term.process(b"X");
             assert_eq!(term.row_text(0), "abX   ");
             assert_eq!(term.row_text(1), "      ");
+        }
+    }
+
+    #[test]
+    fn shrinking_a_page_clamps_cursors_moved_to_a_double_width_row() {
+        for col in [5, 8] {
+            let mut term = TestTerm::new(8, 4, 100, 16, 8);
+            term.process(format!("\x1b[V\x1b[3;1H\x1b#6abc\x1b[4;{col}H\x1b7").as_bytes());
+
+            term.resize(8, 3);
+
+            assert_eq!(term.cursor(), (2, 3));
+            term.process(b"\x1b[H\x1b8");
+            assert_eq!(term.cursor(), (2, 3));
+            term.process(b"X");
+            assert_eq!(term.row_text(2), "abcX    ");
         }
     }
 

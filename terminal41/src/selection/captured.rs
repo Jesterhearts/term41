@@ -78,7 +78,7 @@ impl CapturedSelection {
         mode: SelectionMode,
     ) -> Option<Self> {
         let (point, row) = hit(&snapshot, row, col)?;
-        let selection = start_at_hit((point, &row), mode, true);
+        let selection = start_at_hit((point, &row), mode, !snapshot.on_alt_screen);
         Self::new(snapshot, selection)
     }
 
@@ -92,10 +92,7 @@ impl CapturedSelection {
             return None;
         }
         let selection = terminal.selection()?.clone();
-        if !snapshot.on_alt_screen && !selection.rendered {
-            return None;
-        }
-        if selection.is_empty() {
+        if selection.rendered == snapshot.on_alt_screen || selection.is_empty() {
             return None;
         }
         let selected = Self::new(snapshot, selection)?;
@@ -332,4 +329,38 @@ fn hit(
     }
     (col < row.line_attr.display_cols(row.len()))
         .then_some((SelectionPoint { row: index, col }, row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::selection::selection_text;
+    use crate::snapshot::snapshot_terminal;
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn captured_drag_round_trips_to_live_selection_on_both_screens() {
+        for alternate in [false, true] {
+            let mut term = TestTerm::new(8, 3, 100, 16, 8);
+            if alternate {
+                term.process(b"\x1b[?1049h");
+            }
+            term.process(b"one\r\ntwo\r\nthree\r\nfour");
+            let snapshot = Arc::new(snapshot_terminal(&mut term.inner));
+            let drag = CapturedSelection::start(snapshot.clone(), 2, 1, SelectionMode::Char)
+                .unwrap()
+                .extend(snapshot.clone(), 2, 3, false)
+                .unwrap();
+
+            let live = drag.as_live_selection(&snapshot, &term.inner).unwrap();
+            assert_eq!(live.rendered, !alternate);
+            assert_eq!(
+                selection_text(Some(live), term.active()).as_deref(),
+                Some("our")
+            );
+            term.set_selection(Some(live.clone()));
+            let captured = CapturedSelection::from_live(snapshot, &term.inner).unwrap();
+            assert_eq!(captured.text(), Some("our"));
+        }
+    }
 }

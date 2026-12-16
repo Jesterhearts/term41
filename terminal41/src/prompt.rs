@@ -232,6 +232,7 @@ struct RenderedRowInfo<'a> {
     local: usize,
     len: usize,
     archived_finish: Option<TextPoint>,
+    archived_duration: Option<Duration>,
 }
 
 impl<'a> RenderedRowInfo<'a> {
@@ -503,6 +504,7 @@ fn rendered_row_info(
                     row: base + point.row as u64,
                     col: point.col as u32,
                 }),
+                archived_duration: block.duration,
             });
         }
         base += block_rows;
@@ -524,6 +526,7 @@ fn rendered_row_info(
         local,
         len: active_rows,
         archived_finish: None,
+        archived_duration: None,
     })
 }
 
@@ -965,30 +968,37 @@ pub fn command_duration_for_prompt(
 }
 
 /// Build a read-only derived view for the command block associated with a
-/// rendered prompt.
+/// rendered prompt. A stale reference returns an empty view.
 pub fn command_block_view_for_prompt(
     prompt: PromptRef,
     command_metas: &HashMap<u64, CommandMeta>,
     screen: &Screen,
 ) -> CommandBlockView {
+    let Some(info) = rendered_row_info(screen, prompt.rendered_row)
+        .filter(|_| rendered_row_matches_prompt(screen, prompt))
+    else {
+        return CommandBlockView {
+            prompt,
+            command: None,
+            output: None,
+            command_and_output: None,
+            duration: None,
+            exit_status: None,
+            state: CommandBlockState::Editing,
+        };
+    };
     let meta = prompt
         .active_abs_row
         .and_then(|prompt_abs| command_metas.get(&prompt_abs));
     let command = command_block_command_for_prompt(prompt, command_metas, screen);
     let output = output_text_for_prompt(prompt, command_metas, screen);
     let command_and_output = command_and_output_text_for_prompt(prompt, command_metas, screen);
-    let duration = if prompt.active_abs_row.is_some() {
-        command_duration_for_prompt(prompt, command_metas)
-    } else {
-        screen::completed_document_blocks(screen)
-            .find(|(base, block)| {
-                (*base..*base + screen::command_block_rendered_rows_len(block) as u64)
-                    .contains(&prompt.rendered_row)
-            })
-            .and_then(|(_, block)| block.duration)
-    };
-    let exit_status = command_block_exit_status(prompt, screen);
-    let state = command_block_state(meta, exit_status);
+    let archived = prompt.active_abs_row.is_none();
+    let duration = info
+        .archived_duration
+        .or_else(|| command_duration_for_prompt(prompt, command_metas));
+    let exit_status = info.row.exit_status;
+    let state = command_block_state(meta, exit_status, archived);
 
     CommandBlockView {
         prompt,
@@ -1022,18 +1032,10 @@ pub fn command_block_command_for_prompt(
     })
 }
 
-fn command_block_exit_status(
-    prompt: PromptRef,
-    screen: &Screen,
-) -> Option<i32> {
-    rendered_row_info(screen, prompt.rendered_row)?
-        .row
-        .exit_status
-}
-
 fn command_block_state(
     meta: Option<&CommandMeta>,
     exit_status: Option<i32>,
+    archived: bool,
 ) -> CommandBlockState {
     if meta.is_some_and(|meta| meta.started_at.is_some() && meta.finished_at.is_none()) {
         return CommandBlockState::Running;
@@ -1041,7 +1043,9 @@ fn command_block_state(
     match exit_status {
         Some(0) => CommandBlockState::Succeeded,
         Some(_) => CommandBlockState::Failed,
-        None if meta.is_some_and(|meta| meta.finished_at.is_some()) => CommandBlockState::Finished,
+        None if archived || meta.is_some_and(|meta| meta.finished_at.is_some()) => {
+            CommandBlockState::Finished
+        }
         None => CommandBlockState::Editing,
     }
 }
@@ -1850,6 +1854,52 @@ mod tests {
         assert_eq!(view.exit_status, Some(1));
         assert_eq!(view.state, CommandBlockState::Failed);
         assert!(view.duration.is_some());
+    }
+
+    #[test]
+    fn stale_live_prompt_ref_does_not_use_archived_status_or_new_metadata() {
+        let mut term = TestTerm::new(12, 4, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07out");
+        let stale =
+            command_block_document(&term.active, &term.metadata.command_metas).blocks[0].prompt;
+        term.process(b"\r\n\x1b]133;D;9\x07\x1b]133;A\x07$ \x1b]133;B\x07two\r\n\x1b]133;C\x07");
+        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        assert_eq!(document.blocks[0].exit_status, Some(9));
+        assert_eq!(document.blocks[1].state, CommandBlockState::Running);
+        assert_eq!(
+            document.blocks[1].prompt.active_abs_row,
+            stale.active_abs_row
+        );
+
+        let view = command_block_view_for_prompt(stale, &term.metadata.command_metas, &term.active);
+
+        assert_eq!(view.exit_status, None);
+        assert_eq!(view.duration, None);
+        assert_eq!(view.state, CommandBlockState::Editing);
+        assert_eq!(view.command, None);
+        assert_eq!(view.output, None);
+        assert_eq!(view.command_and_output, None);
+    }
+
+    #[test]
+    fn archived_command_without_a_finish_marker_has_unknown_status() {
+        let mut term = TestTerm::new(12, 4, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07out");
+        assert_eq!(
+            command_block_document(&term.active, &term.metadata.command_metas).blocks[0].state,
+            CommandBlockState::Running
+        );
+
+        term.process(b"\r\n\x1b]133;A\x07$ ");
+
+        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        let archived = &document.blocks[0];
+        assert_eq!(archived.prompt.active_abs_row, None);
+        assert_eq!(archived.output.as_deref(), Some("out"));
+        assert_eq!(archived.exit_status, None);
+        assert_eq!(archived.duration, None);
+        assert_eq!(archived.state, CommandBlockState::Finished);
+        assert_eq!(document.blocks[1].state, CommandBlockState::Editing);
     }
 
     #[test]

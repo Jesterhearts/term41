@@ -899,6 +899,7 @@ fn row_has_pty_backed_content(row: &Row) -> bool {
 
 fn row_has_visible_content(row: &Row) -> bool {
     row_has_pty_backed_content(row)
+        || row.line_attr != LineAttr::Normal
         || row.prompt_start
         || row.output_start
         || row.has_visible_paint()
