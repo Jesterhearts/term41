@@ -17,12 +17,27 @@ const MAX_PENDING_HEREDOCS: usize = 16;
 
 #[derive(Default)]
 pub(super) struct LineContext {
-    quote: Option<u8>,
+    quote: Option<Quote>,
     continued: bool,
     arithmetic_depth: usize,
     heredocs: VecDeque<Heredoc>,
     in_heredoc: bool,
     uncertain: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Quote {
+    Single,
+    Escaped(u8),
+}
+
+impl Quote {
+    fn delimiter(self) -> u8 {
+        match self {
+            Self::Single => b'\'',
+            Self::Escaped(delimiter) => delimiter,
+        }
+    }
 }
 
 struct Heredoc {
@@ -64,10 +79,11 @@ impl Heredoc {
 }
 
 impl LineContext {
-    pub(super) fn unframed_timestamp(
+    pub(super) fn timestamp(
         &mut self,
         raw_line: &[u8],
         marker: u8,
+        format: BashHistoryFormat,
     ) -> bool {
         if self.uncertain {
             return false;
@@ -76,7 +92,7 @@ impl LineContext {
             && !self.continued
             && self.arithmetic_depth == 0
             && self.heredocs.is_empty()
-            && is_bash_timestamp(raw_line, marker, BashHistoryFormat::Unframed)
+            && is_bash_timestamp(raw_line, marker, format)
         {
             return true;
         }
@@ -110,10 +126,10 @@ impl LineContext {
         while let Some((&byte, rest)) = line.split_first() {
             line = rest;
             if let Some(quote) = self.quote {
-                if byte == quote {
+                if byte == quote.delimiter() {
                     self.quote = None;
-                } else if byte == b'\\' && quote != b'\'' && !line.is_empty() {
-                    line = &line[1..];
+                } else if byte == b'\\' && matches!(quote, Quote::Escaped(_)) {
+                    line = line.get(1..).unwrap_or_default();
                 }
                 continue;
             }
@@ -131,7 +147,12 @@ impl LineContext {
                     self.continued = line.is_empty();
                     line = line.get(1..).unwrap_or_default();
                 }
-                b'\'' | b'"' | b'`' => self.quote = Some(byte),
+                b'$' if line.starts_with(b"'") => {
+                    line = &line[1..];
+                    self.quote = Some(Quote::Escaped(b'\''));
+                }
+                b'\'' => self.quote = Some(Quote::Single),
+                b'"' | b'`' => self.quote = Some(Quote::Escaped(byte)),
                 b'(' if line.starts_with(b"(") => {
                     line = &line[1..];
                     self.arithmetic_depth = 2;
@@ -212,11 +233,12 @@ fn heredoc_delimiter(mut line: &[u8]) -> (Option<Heredoc>, &[u8]) {
     )
 }
 
-pub(super) fn unframed_tail_start(
+pub(super) fn timestamped_tail_start(
     file: &mut File,
     offset: u64,
     tail: &[u8],
     marker: u8,
+    format: BashHistoryFormat,
 ) -> io::Result<usize> {
     // Without the prefix, the first apparent timestamp could be payload.
     // Decline the import when recovering context would exceed the I/O budget.
@@ -238,7 +260,7 @@ pub(super) fn unframed_tail_start(
         if !line.ends_with(b"\n") {
             return Ok(tail.len());
         }
-        context.unframed_timestamp(&line, marker);
+        context.timestamp(&line, marker, format);
         line.clear();
     }
     if prefix.get_ref().limit() != 0 {
@@ -247,7 +269,7 @@ pub(super) fn unframed_tail_start(
 
     let mut offset = 0;
     for line in tail.split_inclusive(|&byte| byte == b'\n') {
-        if context.unframed_timestamp(line, marker) {
+        if context.timestamp(line, marker, format) {
             break;
         }
         offset += line.len();

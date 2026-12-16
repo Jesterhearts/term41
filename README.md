@@ -799,12 +799,12 @@ Notes:
   timestamp, it skips a multiline tail rather than guessing where commands end. This can omit a
   genuine final multiline entry. A newline-terminated, single-line tail is still eligible when the
   shell reports timestamped or line-based history. When Bash's `HISTTIMEFORMAT` is unset, term41
-  skips unstamped history but can still import older records bounded by two timestamps. It checks
-  for here-documents so lines in their contents that look like timestamps do not split a record.
-  Term41 only offers entries from the last 4 MiB. In this fallback, it scans up to 64 MiB from the
-  start of the file to recover context at the first full line in that tail. It skips the history
-  file, even if it contains timestamped entries, when reaching that line would exceed the scan limit
-  or the scan encounters a line longer than 8 MiB. Set `HISTTIMEFORMAT` in every Bash session that
+  skips unstamped history but can still import older records bounded by two timestamps. In
+  timestamped and unframed Bash files, term41 tracks here-documents and shell quotes so lines in
+  their contents that look like timestamps do not split a record. Term41 only offers entries from
+  the last 4 MiB. To recover context at the first full line of that tail, it scans up to 64 MiB from
+  the start of the file. It skips the file when reaching that line would exceed the scan limit or
+  the scan encounters a line longer than 8 MiB. Set `HISTTIMEFORMAT` in every Bash session that
   writes to the file for consistent timestamp boundaries.
 
   Discovered commands are offered only where a shell command can start, so they do not pollute

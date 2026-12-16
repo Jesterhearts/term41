@@ -445,15 +445,16 @@ fn read_history_tail(
             let mut first_complete =
                 complete_history_start(&bytes, (start - read_from) as usize, continuation);
             if provider == ShellHistorySource::Bash
-                && options.bash_history_format == BashHistoryFormat::Unframed
+                && options.bash_history_format != BashHistoryFormat::Lines
                 && first_complete < bytes.len()
             {
                 let complete_offset = read_from + first_complete as u64;
-                first_complete += bash::unframed_tail_start(
+                first_complete += bash::timestamped_tail_start(
                     &mut file,
                     complete_offset,
                     &bytes[first_complete..],
                     options.bash_timestamp_marker,
+                    options.bash_history_format,
                 )?;
             }
             if provider == ShellHistorySource::Bash
@@ -791,10 +792,10 @@ fn parse_bash_history(
     let mut record_lines = 0;
     let mut complete_line = false;
     for line in raw.split_inclusive(|&byte| byte == b'\n') {
-        let timestamp = if format == BashHistoryFormat::Unframed {
-            context.unframed_timestamp(line, marker)
-        } else {
+        let timestamp = if format == BashHistoryFormat::Lines {
             is_bash_timestamp(line, marker, format)
+        } else {
+            context.timestamp(line, marker, format)
         };
         complete_line = line.ends_with(b"\n");
         if timestamp {
@@ -1171,7 +1172,7 @@ mod tests {
     }
 
     #[test]
-    fn unframed_bash_numeric_payload_lines_are_not_timestamps() {
+    fn bash_numeric_heredoc_payload_lines_are_not_timestamps() {
         for heredoc in [
             "cat <<'EOF'\n#123\necho example\n#456\nEOF",
             "cat <<'EOF'\n#1700000000\necho example\n#1700000001\nEOF",
@@ -1180,15 +1181,18 @@ mod tests {
             "cat <<EOF\ncontinued\\\nEOF\n#1700000000\necho example\n#1700000001\nEO\\\nF",
         ] {
             let raw = format!("{heredoc}\n");
-            assert!(
-                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Unframed).is_empty()
-            );
             let mixed =
                 format!("#1700000000\necho earlier\n#1700000001\n{raw}#1700000002\necho final\n");
-            assert_eq!(
-                parse_bash_history(mixed.as_bytes(), b'#', BashHistoryFormat::Unframed),
-                ["echo earlier", heredoc]
-            );
+            for (format, expected) in [
+                (BashHistoryFormat::Unframed, vec!["echo earlier", heredoc]),
+                (
+                    BashHistoryFormat::Timestamped,
+                    vec!["echo earlier", heredoc, "echo final"],
+                ),
+            ] {
+                assert!(parse_bash_history(raw.as_bytes(), b'#', format).is_empty());
+                assert_eq!(parse_bash_history(mixed.as_bytes(), b'#', format), expected);
+            }
         }
         let mixed = b"cat <<EOF\n#1700000000\necho payload\n#1700000001\nEOF\n\
                       #1700000002\necho real\n#1700000003\necho last\n";
@@ -1203,6 +1207,26 @@ mod tests {
                 BashHistoryFormat::Timestamped,
             ),
             ["echo earlier", "echo final"]
+        );
+    }
+
+    #[test]
+    fn bash_numeric_ansi_c_quote_lines_are_not_timestamps() {
+        let ansi_c = r"printf $'it\'s
+#1700000000
+echo payload
+#1700000001
+last'";
+        let single = r"printf 'literal\'";
+        let raw =
+            format!("#1700000002\n{ansi_c}\n#1700000003\n{single}\n#1700000004\necho final\n");
+        assert_eq!(
+            parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Timestamped),
+            [ansi_c, single, "echo final"]
+        );
+        assert_eq!(
+            parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Unframed),
+            [ansi_c, single]
         );
     }
 
@@ -1697,35 +1721,77 @@ mod tests {
     }
 
     #[test]
-    fn capped_unframed_bash_history_requires_timestamp_boundaries() {
+    fn capped_bash_history_recovers_lexical_context_before_accepting_timestamps() {
         let path = env::temp_dir().join(format!("term41-unframed-history-{}", std::process::id()));
-        let mut raw = b"printf '%s\\n' '".to_vec();
-        raw.extend(std::iter::repeat_n(b'x', MAX_HISTORY_BYTES as usize));
-        raw.extend_from_slice(b"\necho quoted text\nlast'\n");
-        let commands = || {
+        let commands = |format| {
             load_history_file(
                 &path,
                 ShellHistorySource::Bash,
-                &ShellHistoryOptions::default(),
+                &ShellHistoryOptions {
+                    bash_history_format: format,
+                    ..Default::default()
+                },
             )
             .unwrap()
             .into_iter()
             .map(|entry| entry.command)
             .collect::<Vec<_>>()
         };
-        fs::write(&path, &raw).unwrap();
-        assert!(commands().is_empty());
-        raw.extend_from_slice(b"#1700000000\nprintf 'first\nsecond'\n#1700000001\necho final\n");
-        fs::write(&path, raw).unwrap();
-        assert_eq!(commands(), ["printf 'first\nsecond'"]);
-        let mut raw = b"cat <<'EOF'\n".to_vec();
-        raw.extend(std::iter::repeat_n(b'x', MAX_HISTORY_BYTES as usize));
-        raw.extend_from_slice(
-            b"\n#1700000000\necho payload\n#1700000001\nEOF\n\
-              #1700000002\necho real\n#1700000003\necho last\n",
-        );
-        fs::write(&path, raw).unwrap();
-        assert_eq!(commands(), ["echo real"]);
+        for (start, end) in [
+            ("printf '%s\\n' '", "last'"),
+            (r"printf $'it\'s", "last'"),
+            ("cat <<'EOF'\n", "EOF"),
+        ] {
+            let mut raw = start.as_bytes().to_vec();
+            raw.extend(std::iter::repeat_n(b'x', MAX_HISTORY_BYTES as usize));
+            raw.extend_from_slice(b"\n#1700000000\necho payload\n#1700000001\n");
+            raw.extend_from_slice(end.as_bytes());
+            raw.push(b'\n');
+            fs::write(&path, &raw).unwrap();
+            assert!(commands(BashHistoryFormat::Unframed).is_empty());
+            assert!(commands(BashHistoryFormat::Timestamped).is_empty());
+
+            raw.extend_from_slice(b"#1700000002\necho real\n#1700000003\necho last\n");
+            fs::write(&path, raw).unwrap();
+            assert_eq!(commands(BashHistoryFormat::Unframed), ["echo real"]);
+            assert_eq!(
+                commands(BashHistoryFormat::Timestamped),
+                ["echo real", "echo last"]
+            );
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn capped_bash_history_does_not_recover_context_beyond_scan_limits() {
+        let path =
+            env::temp_dir().join(format!("term41-history-scan-limit-{}", std::process::id()));
+        // A sparse prefix makes the first line exceed 8 MiB or puts the
+        // first complete line of the tail beyond the 64 MiB prefix budget.
+        for prefix_len in [2 * MAX_HISTORY_BYTES, 16 * MAX_HISTORY_BYTES] {
+            let mut file = fs::File::create(&path).unwrap();
+            file.seek(SeekFrom::Start(prefix_len)).unwrap();
+            io::Write::write_all(
+                &mut file,
+                b"\n#1700000000\necho real\n#1700000001\necho last\n",
+            )
+            .unwrap();
+            drop(file);
+            for format in [BashHistoryFormat::Unframed, BashHistoryFormat::Timestamped] {
+                assert!(
+                    read_history_tail(
+                        &path,
+                        ShellHistorySource::Bash,
+                        &ShellHistoryOptions {
+                            bash_history_format: format,
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+                    .is_empty()
+                );
+            }
+        }
         fs::remove_file(path).unwrap();
     }
 
