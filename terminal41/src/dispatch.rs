@@ -246,8 +246,8 @@ pub(super) fn apply_basic_action(
             return;
         }
     }
-    // DEL only interrupts a grapheme if the GL set maps it to a character.
-    if !matches!(action, BasicAction::Print8Bit(0x7f)) {
+    // The writer decides whether a raw byte is ignored or ends a grapheme.
+    if !matches!(action, BasicAction::Print8Bit(_)) {
         active.grapheme_continuation = false;
     }
     match action {

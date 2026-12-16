@@ -420,7 +420,7 @@ pub(crate) fn put_grapheme_text(
         };
         if let Some(mapped) = mapped.filter(|mapped| mapped.as_str() != scalar) {
             put_char_to_target(screen, viewport, target, mapped, insert_mode, Some(1));
-            screen.grapheme_continuation = false;
+            screen.grapheme_continuation = true;
         } else if screen.grapheme_continuation
             && let Some((text, width)) =
                 extend_sized_predecessor(screen, viewport, target, scalar, insert_mode)
@@ -777,16 +777,16 @@ fn put_8bit_byte_impl(
         return;
     }
 
-    let ch = charset::translate_gr_byte(
-        byte,
-        screen.charset.gr_charset(),
-        screen.nrc_mode,
-        screen.upss,
-    )
-    .unwrap_or_else(|| {
-        let ch = char::from(byte);
-        SmolStr::new_inline(ch.encode_utf8(&mut [0u8; 4]))
-    });
+    let charset = screen.charset.gr_charset();
+    if charset::gr_byte_is_ignored(byte, charset, screen.upss) {
+        return;
+    }
+    screen.grapheme_continuation = false;
+    let ch = charset::translate_gr_byte(byte, charset, screen.nrc_mode, screen.upss)
+        .unwrap_or_else(|| {
+            let ch = char::from(byte);
+            SmolStr::new_inline(ch.encode_utf8(&mut [0u8; 4]))
+        });
     put_charset_char(screen, viewport, target, ch, insert_mode, false);
 }
 
@@ -1312,7 +1312,7 @@ fn fit_char_to_target(
     screen: &mut Screen,
     viewport: &Viewport,
     target: WriteTarget,
-    width: usize,
+    natural_width: usize,
 ) -> Option<usize> {
     match target {
         WriteTarget::Main {
@@ -1320,12 +1320,12 @@ fn fit_char_to_target(
         } => {
             screen::ensure_cursor_row_exists(screen, viewport);
             let cols = main_print_cols(screen, viewport);
-            let width = width.min(cols as usize);
+            let width = natural_width.min(cols as usize);
             if screen.cursor.col + width as u32 > cols {
                 if screen.autowrap {
                     let wrap_end = early_wrap_end(screen, viewport, cols as usize);
                     soft_wrap(screen, viewport, preserve_top_origin_scrollback, wrap_end);
-                    let width = width.min(
+                    let width = natural_width.min(
                         main_print_cols(screen, viewport).saturating_sub(screen.cursor.col)
                             as usize,
                     );
@@ -1344,7 +1344,7 @@ fn fit_char_to_target(
         WriteTarget::Status => {
             let status = status_line_mut(screen)?;
             let cols = status.row.len().max(1);
-            let width = width.min(cols as usize);
+            let width = natural_width.min(cols as usize);
             if status.cursor.col + width as u32 > cols {
                 status.cursor.col = cols.saturating_sub(width as u32);
             }
@@ -1814,6 +1814,20 @@ mod tests {
     }
 
     #[test]
+    fn grapheme_mode_combines_after_translated_dec_graphics() {
+        let mut term = setup_term();
+        term.process(b"\x1b[?2027h\x1b(0q");
+        term.process("\u{0301}".as_bytes());
+        term.process(b"\x1b[bq");
+
+        assert_eq!(
+            &term.visible_row(0).cells()[..3],
+            &["\u{2500}\u{0301}", "\u{2500}\u{0301}", "\u{2500}"]
+        );
+        assert_eq!(term.cursor_col(), 3);
+    }
+
+    #[test]
     fn repeat_keeps_legacy_regional_indicators_in_separate_cells() {
         let mut term = setup_term();
         term.emoji_compatibility_mode = config41::EmojiCompatibilityMode::On;
@@ -1897,6 +1911,20 @@ mod tests {
         assert_eq!(row.cells[1].as_str(), "");
         assert_eq!(term.cursor_col(), 2);
         assert!(term.visible_row(0).wrapped);
+    }
+
+    #[test]
+    fn wide_glyph_recovers_its_width_after_wrapping_from_a_double_width_row() {
+        for mode in [b"".as_slice(), b"\x1b[?2027h"] {
+            let mut term = TestTerm::new(2, 3, 10, 16, 8);
+            term.process(mode);
+            term.process(b"\x1b#6A");
+            term.process("\u{597d}".as_bytes());
+
+            assert!(term.visible_row(0).wrapped);
+            assert_eq!(term.visible_row(1).cells(), &["\u{597d}", ""]);
+            assert_eq!(term.cursor(), (1, 2));
+        }
     }
 
     #[test]

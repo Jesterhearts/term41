@@ -339,14 +339,32 @@ pub(crate) fn translate_gl_del(
     upss: UserPreferredSupplementalSet,
 ) -> Option<SmolStr> {
     let charset = state.designated(state.single_shift.unwrap_or(state.gl_slot()));
-    match charset {
-        CharacterSet::IsoLatin1Supplemental | CharacterSet::Drcs(_, CharsetSize::Cs96) => {}
-        CharacterSet::UserPreferredSupplemental
-            if upss == UserPreferredSupplementalSet::IsoLatin1Supplemental => {}
-        _ => return None,
+    if !includes_del_position(charset, upss) {
+        return None;
     }
     state.single_shift = None;
     translate_ascii_byte(0x7f, charset, nrc_mode, upss)
+}
+
+fn includes_del_position(
+    charset: CharacterSet,
+    upss: UserPreferredSupplementalSet,
+) -> bool {
+    match charset {
+        CharacterSet::IsoLatin1Supplemental | CharacterSet::Drcs(_, CharsetSize::Cs96) => true,
+        CharacterSet::UserPreferredSupplemental => {
+            upss == UserPreferredSupplementalSet::IsoLatin1Supplemental
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn gr_byte_is_ignored(
+    byte: u8,
+    charset: CharacterSet,
+    upss: UserPreferredSupplementalSet,
+) -> bool {
+    byte == 0xff && !includes_del_position(charset, upss)
 }
 
 pub fn translate_gr_byte(
@@ -355,7 +373,7 @@ pub fn translate_gr_byte(
     nrc_mode: bool,
     upss: UserPreferredSupplementalSet,
 ) -> Option<SmolStr> {
-    if !(0xA0..=0xFF).contains(&byte) {
+    if !(0xA0..=0xFF).contains(&byte) || gr_byte_is_ignored(byte, charset, upss) {
         return None;
     }
     let position = byte - 0x80;
@@ -776,9 +794,38 @@ mod tests {
     }
 
     #[test]
+    fn gr_ff_maps_only_in_a_96_character_set() {
+        for (designation, expected) in [
+            (b"\x1b)B".as_slice(), &["A", "B", " "]),
+            (b"\x1b)0", &["A", "B", " "]),
+            (b"\x1b)>", &["A", "B", " "]),
+            (b"\x1b)%5", &["A", "B", " "]),
+            (b"\x1b)<", &["A", "B", " "]),
+            (b"\x1b-A", &["A", "\u{ff}", "B"]),
+            (b"\x1bP1!uA\x1b\\\x1b)<", &["A", "\u{ff}", "B"]),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1b%@");
+            term.process(designation);
+            term.process(b"\x1b~A\xffB");
+
+            assert_eq!(&term.visible_row(0).cells()[..3], expected);
+        }
+    }
+
+    #[test]
     fn ignored_del_does_not_end_a_grapheme() {
         let mut term = TestTerm::new_80x24();
         term.process("\x1b[?2027hA\x7f\u{0301}".as_bytes());
+        assert_eq!(term.visible_row(0).cells()[0], "A\u{0301}");
+        assert_eq!(term.cursor_col(), 1);
+    }
+
+    #[test]
+    fn ignored_gr_ff_does_not_end_a_grapheme() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?2027hA\xff");
+        term.process("\u{0301}".as_bytes());
         assert_eq!(term.visible_row(0).cells()[0], "A\u{0301}");
         assert_eq!(term.cursor_col(), 1);
     }

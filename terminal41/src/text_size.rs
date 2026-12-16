@@ -204,15 +204,18 @@ fn scalar_width(
     if ch.is_ascii() {
         return usize::from(!ch.is_ascii_control());
     }
-    // Combining marks can have wide East Asian width without occupying cells.
-    if matches!(
-        CodePointMapData::<GeneralCategory>::new().get(ch),
-        GeneralCategory::NonspacingMark
-            | GeneralCategory::SpacingMark
-            | GeneralCategory::EnclosingMark
-            | GeneralCategory::Format
-            | GeneralCategory::Control
-    ) {
+    // Combining marks and emoji modifiers can be East Asian wide without
+    // occupying cells.
+    if EmojiModifier::for_char(ch)
+        || matches!(
+            CodePointMapData::<GeneralCategory>::new().get(ch),
+            GeneralCategory::NonspacingMark
+                | GeneralCategory::SpacingMark
+                | GeneralCategory::EnclosingMark
+                | GeneralCategory::Format
+                | GeneralCategory::Control
+        )
+    {
         return 0;
     }
     let east_asian = CodePointMapData::<EastAsianWidth>::new().get(ch);
@@ -222,9 +225,6 @@ fn scalar_width(
         || EmojiModifierBase::for_char(ch)
     {
         return 2;
-    }
-    if EmojiModifier::for_char(ch) {
-        return 0;
     }
     1
 }

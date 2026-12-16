@@ -926,6 +926,29 @@ mod tests {
     }
 
     #[test]
+    fn a_sized_skin_tone_modifier_uses_the_emoji_bases_columns() {
+        for mode in ["", "\x1b[?2027h"] {
+            for (base, sized) in [("\u{1f44d}", false), ("\x1b]66;;\u{1f44d}\x07", true)] {
+                let mut term = TestTerm::new_80x24();
+                term.process(format!("{mode}{base}\x1b]66;;\u{1f3fd}\x07X").as_bytes());
+
+                let row = term.visible_row(0);
+                assert_eq!(&row.cells()[..3], &["\u{1f44d}\u{1f3fd}", "", "X"]);
+                assert_eq!(term.cursor(), (0, 3));
+                if sized {
+                    let [slice] = row.sized_text() else {
+                        panic!("expected one sized slice");
+                    };
+                    assert_eq!(slice.text, "\u{1f44d}\u{1f3fd}");
+                    assert_eq!(slice.columns(), 0..2);
+                } else {
+                    assert!(row.sized_text().is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn sized_accents_respect_cursor_motion_in_grapheme_mode() {
         for base in ["A", "\x1b]66;w=1;A\x07"] {
             for (motion, expected) in [("", "A\u{0301}"), ("\x1b[1;2H", "A")] {
