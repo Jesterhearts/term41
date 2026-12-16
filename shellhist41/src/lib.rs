@@ -29,6 +29,7 @@ const DEFAULT_MAX_ENTRIES: usize = 1000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(750);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_HISTORY_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_BASH_PREFIX_SCAN_BYTES: u64 = 16 * MAX_HISTORY_BYTES;
 static BASH_HISTORY_PREFIXES: Mutex<VecDeque<BashHistoryPrefix>> = Mutex::new(VecDeque::new());
 
 struct BashHistoryPrefix {
@@ -446,7 +447,11 @@ fn read_history_tail(
                 complete_history_start(&bytes, (start - read_from) as usize, continuation);
             if provider == ShellHistorySource::Bash && first_complete < bytes.len() {
                 let complete_offset = read_from + first_complete as u64;
-                if options.bash_history_format != BashHistoryFormat::Lines
+                // Either Bash scan needs the discarded prefix to distinguish
+                // timestamps from payload. Check the budget before either read.
+                if complete_offset > MAX_BASH_PREFIX_SCAN_BYTES {
+                    first_complete = bytes.len();
+                } else if options.bash_history_format != BashHistoryFormat::Lines
                     || cached_bash_prefix(
                         path,
                         &metadata,
@@ -1155,6 +1160,43 @@ mod tests {
     }
 
     #[test]
+    fn bash_numeric_comments_inside_compound_commands_are_not_timestamps() {
+        let body = "#1700000000\necho skipped\n#1700000001";
+        for (start, end) in [
+            ("if false; then", "fi"),
+            ("if false; then if true; then", "fi; fi"),
+            ("time -p if false; then", "fi"),
+            ("coproc child if false; then", "fi"),
+            ("while false; do", "done"),
+            ("for x in a b; do", "done"),
+            ("for ((x=0;x<1;x++)) do if false; then", "fi; done"),
+            ("case x in\n y)", ";;\nesac"),
+            ("(", ")"),
+            ("{", "}"),
+            ("save() {", "}"),
+            ("function save\n{", "}"),
+            ("function save () {", "}"),
+            ("cat <(case x in\n y)", ";;\nesac)"),
+        ] {
+            let command = format!("{start}\n{body}\n{end}");
+            let next = "#1700000002\necho next\n#1700000003\necho last\n";
+            let raw = format!("{command}\n{next}");
+            assert_eq!(
+                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Unframed),
+                ["echo next"],
+                "{command}"
+            );
+            let stamped = format!("#1699999999\n{raw}");
+            for format in [BashHistoryFormat::Timestamped, BashHistoryFormat::Lines] {
+                assert_eq!(
+                    parse_bash_history(stamped.as_bytes(), b'#', format),
+                    [command.as_str(), "echo next", "echo last"]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bash_numeric_heredoc_payload_lines_are_not_timestamps() {
         for heredoc in [
             "cat <<'EOF'\n#123\necho example\n#456\nEOF",
@@ -1286,6 +1328,8 @@ last")}""#,
                 "echo value |& \t",
                 "echo value | # more to come",
                 "echo value ||",
+                "echo one &&",
+                "echo one && \t# more to come",
             ] {
                 let raw = format!("#1710000000\necho earlier\n#1710000001\n{incomplete}\n");
                 assert_eq!(
@@ -1308,6 +1352,15 @@ last")}""#,
                 "echo value >| file",
                 "echo value # |",
                 "echo 'value |'",
+                "echo if then fi",
+                "'if' false",
+                "items=(if then fi)",
+                "items=()",
+                "[[ a == a ]] && ((1+1))",
+                "echo one &",
+                "echo one && echo two",
+                "echo 'one &&'",
+                "echo one >&2",
                 r"echo value \|",
             ] {
                 let raw = format!("#1710000000\necho earlier\n#1710000001\n{complete}\n");
@@ -1323,6 +1376,15 @@ last")}""#,
                     format,
                 ),
                 ["echo value |\ncat", "echo final"]
+            );
+            assert_eq!(
+                parse_bash_history(
+                    b"#1700000000\necho one &&\n#1700000001\necho two\n\
+                      #1700000002\necho final\n",
+                    b'#',
+                    format,
+                ),
+                ["echo one &&\n#1700000001\necho two", "echo final"]
             );
         }
     }
@@ -1427,7 +1489,7 @@ last'";
     #[cfg(unix)]
     #[test]
     #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
-    fn bash_written_unframed_heredoc_does_not_add_history_entries() {
+    fn bash_written_unframed_multiline_commands_do_not_add_history_entries() {
         let path = env::temp_dir().join(format!("term41-bash-heredoc-{}", std::process::id()));
         let script = r#"
             {
@@ -1442,24 +1504,30 @@ last'";
                 history -s 'echo last timestamped'
                 history -a "$1" || exit
                 unset HISTTIMEFORMAT
-                history -s $'cat <<EOF\n#1700000000\necho example\n#1700000001\nEOF'
+                history -s "$2"
                 history -a "$1"
             }
         "#;
-        let output = Command::new("bash")
-            .args(["--noprofile", "--norc", "-c", script, "bash"])
-            .arg(&path)
-            .env_remove("BASH_ENV")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        let raw = fs::read(&path).unwrap();
-        fs::remove_file(path).unwrap();
-        assert!(raw.ends_with(b"cat <<EOF\n#1700000000\necho example\n#1700000001\nEOF\n"));
-        assert_eq!(
-            parse_bash_history(&raw, b'#', BashHistoryFormat::Unframed),
-            ["printf \"first\nsecond\""]
-        );
+        for command in [
+            "cat <<EOF\n#1700000000\necho example\n#1700000001\nEOF",
+            "if false; then\n#1700000000\necho skipped\n#1700000001\nfi",
+        ] {
+            let output = Command::new("bash")
+                .args(["--noprofile", "--norc", "-c", script, "bash"])
+                .arg(&path)
+                .arg(command)
+                .env_remove("BASH_ENV")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let raw = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            assert!(raw.ends_with(format!("{command}\n").as_bytes()));
+            assert_eq!(
+                parse_bash_history(&raw, b'#', BashHistoryFormat::Unframed),
+                ["printf \"first\nsecond\""]
+            );
+        }
     }
 
     #[test]
@@ -1859,6 +1927,7 @@ last'";
             (r"printf $'it\'s", "last'"),
             ("cat <<'EOF'\n", "EOF"),
             ("cat <<$'EOF'\n", "EOF"),
+            ("if false; then\n", "fi"),
             (r#"printf '%s\n' "$(printf '%s' "first"#, r#"last")""#),
             (r#"printf '%s\n' "${x:-"first"#, r#"last"}""#),
         ] {
@@ -1894,7 +1963,7 @@ last'";
             env::temp_dir().join(format!("term41-history-scan-limit-{}", std::process::id()));
         // A sparse prefix makes the first line exceed 8 MiB or puts the
         // first complete line of the tail beyond the 64 MiB prefix budget.
-        for prefix_len in [2 * MAX_HISTORY_BYTES, 16 * MAX_HISTORY_BYTES] {
+        for prefix_len in [2 * MAX_HISTORY_BYTES, MAX_BASH_PREFIX_SCAN_BYTES] {
             let mut file = fs::File::create(&path).unwrap();
             file.seek(SeekFrom::Start(prefix_len)).unwrap();
             io::Write::write_all(
@@ -1918,6 +1987,18 @@ last'";
                 );
             }
         }
+        assert!(
+            read_history_tail(
+                &path,
+                ShellHistorySource::Bash,
+                &ShellHistoryOptions {
+                    bash_history_format: BashHistoryFormat::Lines,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .is_empty()
+        );
         fs::remove_file(path).unwrap();
     }
 

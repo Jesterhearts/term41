@@ -11,19 +11,19 @@ use super::MAX_HISTORY_BYTES;
 use super::is_bash_timestamp;
 use super::strip_line_ending;
 
-const MAX_PREFIX_SCAN_BYTES: u64 = 16 * MAX_HISTORY_BYTES;
 // Bash's parser has 16 pending heredoc slots per command.
 const MAX_PENDING_HEREDOCS: usize = 16;
 // Keep lexical state bounded even when a damaged file never closes a
 // substitution.
 const MAX_SUBSTITUTIONS: usize = 1024;
+const MAX_COMPOUND_DEPTH: usize = 1024;
 
 #[derive(Default)]
 pub(super) struct LineContext {
     current: LexicalContext,
     outer_contexts: Vec<LexicalContext>,
     continued: bool,
-    trailing_pipeline: bool,
+    needs_command: bool,
     uncertain: bool,
 }
 
@@ -31,7 +31,10 @@ pub(super) struct LineContext {
 struct LexicalContext {
     scope: Scope,
     quote: Option<Quote>,
-    paren_depth: usize,
+    compounds: Vec<Compound>,
+    command_started: bool,
+    prefix: CommandPrefix,
+    function_name_pending: bool,
     arithmetic_depth: usize,
     heredocs: VecDeque<Heredoc>,
     in_heredoc: bool,
@@ -43,6 +46,33 @@ enum Scope {
     #[default]
     Command,
     Parameter,
+}
+
+#[derive(Default)]
+enum CommandPrefix {
+    #[default]
+    None,
+    Time,
+    Coproc,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Compound {
+    If,
+    Loop,
+    Brace,
+    Subshell,
+    WordParens,
+    Test,
+    Case(Case),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Case {
+    Subject,
+    In,
+    Pattern(Option<usize>),
+    Body,
 }
 
 #[derive(Clone, Copy)]
@@ -109,6 +139,9 @@ impl LineContext {
             && self.current.quote.is_none()
             && self.current.arithmetic_depth == 0
             && self.current.heredocs.is_empty()
+            && self.current.compounds.is_empty()
+            && !self.current.function_name_pending
+            && !self.needs_command
     }
 
     pub(super) fn timestamp(
@@ -128,9 +161,7 @@ impl LineContext {
     }
 
     pub(super) fn tail_is_complete(&self) -> bool {
-        self.can_accept_timestamp()
-            && !self.current.missing_heredoc_delimiter
-            && !self.trailing_pipeline
+        self.can_accept_timestamp() && !self.current.missing_heredoc_delimiter
     }
 
     fn scan_line(
@@ -151,36 +182,60 @@ impl LineContext {
         &mut self,
         mut line: &[u8],
     ) {
+        if !self.continued {
+            self.current.command_started = false;
+            self.current.prefix = CommandPrefix::None;
+        }
         self.continued = false;
-        self.trailing_pipeline = false;
         self.current.missing_heredoc_delimiter = false;
         let mut word_start = true;
         while let Some((&byte, rest)) = line.split_first() {
+            if self.current.scope == Scope::Command
+                && self.current.quote.is_none()
+                && self.current.arithmetic_depth == 0
+            {
+                if byte == b'#' && word_start {
+                    break;
+                }
+                if byte == b'\\' && rest.is_empty() {
+                    self.continued = true;
+                    break;
+                }
+                if word_start && self.scan_command_word(line) {
+                    if self.current.compounds.len() > MAX_COMPOUND_DEPTH {
+                        self.uncertain = true;
+                        return;
+                    }
+                    line = word_end(line);
+                    word_start = false;
+                    continue;
+                }
+            }
             line = rest;
             if byte == b'$'
                 && matches!(self.current.quote, None | Some(Quote::Double))
                 && self.current.arithmetic_depth == 0
+                && let Some(rest) = line.strip_prefix(b"$")
             {
-                if let Some(rest) = line.strip_prefix(b"$") {
-                    // The second dollar belongs to the process ID expansion.
-                    line = rest;
-                    word_start = false;
-                    continue;
+                // The second dollar belongs to the process ID expansion.
+                line = rest;
+                word_start = false;
+                continue;
+            }
+            if self.current.arithmetic_depth == 0
+                && let Some(scope) = substitution_scope(byte, line, &self.current)
+            {
+                if self.outer_contexts.len() == MAX_SUBSTITUTIONS {
+                    self.uncertain = true;
+                    return;
                 }
-                if let Some(scope) = substitution_scope(line) {
-                    if self.outer_contexts.len() == MAX_SUBSTITUTIONS {
-                        self.uncertain = true;
-                        return;
-                    }
-                    // Quotes inside a substitution belong to it. In particular,
-                    // a quote in "${var:-"word"}" does not close the outer
-                    // quote.
-                    self.outer_contexts.push(std::mem::take(&mut self.current));
-                    self.current.scope = scope;
-                    line = &line[1..];
-                    word_start = true;
-                    continue;
-                }
+                // Quotes inside a substitution belong to it. In particular,
+                // a quote in "${var:-"word"}" does not close the outer quote.
+                self.outer_contexts.push(std::mem::take(&mut self.current));
+                self.current.scope = scope;
+                line = &line[1..];
+                word_start = true;
+                continue;
             }
             if let Some(quote) = self.current.quote {
                 if byte == quote.delimiter() {
@@ -200,6 +255,10 @@ impl LineContext {
                 continue;
             }
             let in_parameter = self.current.scope == Scope::Parameter;
+            if !in_parameter && self.scan_case_pattern(byte) {
+                word_start = is_word_boundary(byte);
+                continue;
+            }
             match byte {
                 b'\\' => {
                     self.continued = line.is_empty();
@@ -222,31 +281,75 @@ impl LineContext {
                     self.current.arithmetic_depth = 2;
                 }
                 _ if in_parameter => {}
-                b'#' if word_start => break,
+                _ if self.current.compounds.last() == Some(&Compound::Test) => {}
+                b'=' | b'?' | b'*' | b'+' | b'@' | b'!' if line.starts_with(b"()") => {
+                    line = &line[2..];
+                }
                 b'(' if line.starts_with(b"(") => {
+                    self.needs_command = false;
+                    if word_start {
+                        self.current.command_started = false;
+                    }
                     line = &line[1..];
                     self.current.arithmetic_depth = 2;
                 }
-                b'(' if !self.outer_contexts.is_empty() => self.current.paren_depth += 1,
-                b')' if self.current.paren_depth != 0 => self.current.paren_depth -= 1,
-                b')' if !self.outer_contexts.is_empty() => {
+                b'(' if line.starts_with(b")") => {
+                    // A function header can end before its body starts.
+                    line = &line[1..];
+                    self.current.command_started = false;
+                    self.needs_command = true;
+                }
+                b'(' => {
+                    self.needs_command = false;
+                    if self.current.compounds.len() == MAX_COMPOUND_DEPTH {
+                        self.uncertain = true;
+                        return;
+                    }
+                    let compound = if word_start && !self.current.command_started {
+                        Compound::Subshell
+                    } else {
+                        Compound::WordParens
+                    };
+                    self.current.compounds.push(compound);
+                    self.current.command_started = false;
+                }
+                b')' if matches!(
+                    self.current.compounds.last(),
+                    Some(Compound::Subshell | Compound::WordParens)
+                ) =>
+                {
+                    self.current.command_started =
+                        self.current.compounds.pop() == Some(Compound::WordParens);
+                }
+                b')' if self.current.compounds.is_empty() && !self.outer_contexts.is_empty() => {
                     self.current = self.outer_contexts.pop().unwrap();
                     word_start = false;
                     continue;
                 }
-                b'>' if line.starts_with(b"|") => line = &line[1..], // Clobber redirection.
-                b'|' => {
-                    line = line
-                        .strip_prefix(b"&")
-                        .or_else(|| line.strip_prefix(b"|"))
-                        .unwrap_or(line);
-                    let blanks = line
-                        .iter()
-                        .take_while(|&&byte| matches!(byte, b' ' | b'\t'));
-                    let rest = &line[blanks.count()..];
-                    if rest.is_empty() || rest.starts_with(b"#") {
-                        self.trailing_pipeline = true;
-                        break;
+                b'>' if line.starts_with(b"|") || line.starts_with(b"&") => line = &line[1..],
+                b'<' if line.starts_with(b"&") => line = &line[1..],
+                b'&' if line.starts_with(b">") => line = &line[1..],
+                b'|' | b'&' => {
+                    let doubled = matches!(
+                        (byte, line.first()),
+                        (b'|', Some(b'|' | b'&')) | (b'&', Some(b'&'))
+                    );
+                    self.needs_command = byte == b'|' || doubled;
+                    line = &line[usize::from(doubled)..];
+                    self.current.command_started = false;
+                }
+                b';' => {
+                    self.current.command_started = false;
+                    if let Some(compound @ Compound::Case(Case::Body)) =
+                        self.current.compounds.last_mut()
+                    {
+                        for suffix in [b";&".as_slice(), b";", b"&"] {
+                            if let Some(rest) = line.strip_prefix(suffix) {
+                                *compound = Compound::Case(Case::Pattern(None));
+                                line = rest;
+                                break;
+                            }
+                        }
                     }
                 }
                 b'<' if line.starts_with(b"<<") => line = &line[2..], // Here-string.
@@ -267,15 +370,156 @@ impl LineContext {
         self.current.in_heredoc =
             !self.current.heredocs.is_empty() && self.current.quote.is_none() && !self.continued;
     }
+
+    // Recognize reserved words only where Bash can start a command. Quoted
+    // words and arguments such as `echo if` cannot open or close a compound.
+    fn scan_command_word(
+        &mut self,
+        line: &[u8],
+    ) -> bool {
+        let rest = word_end(line);
+        let word = &line[..line.len() - rest.len()];
+        if word.is_empty() {
+            return false;
+        }
+        self.needs_command = false;
+        let compound = self.current.compounds.last_mut();
+        match compound {
+            Some(Compound::Case(case @ Case::Subject)) => {
+                *case = Case::In;
+                return false;
+            }
+            Some(Compound::Case(case @ Case::In)) if word == b"in" => {
+                *case = Case::Pattern(None);
+                return true;
+            }
+            Some(Compound::Case(Case::Pattern(None))) if word == b"esac" => {
+                self.current.compounds.pop();
+                self.current.command_started = true;
+                return true;
+            }
+            Some(Compound::Case(Case::Pattern(_)) | Compound::WordParens) => return false,
+            Some(Compound::Test) => {
+                if word == b"]]" {
+                    self.current.compounds.pop();
+                    self.current.command_started = false;
+                }
+                return word == b"]]";
+            }
+            _ => {}
+        }
+        if self.current.function_name_pending {
+            self.current.function_name_pending = false;
+            self.needs_command = true;
+            return true;
+        }
+        match std::mem::take(&mut self.current.prefix) {
+            CommandPrefix::Time if word == b"-p" => {
+                self.current.prefix = CommandPrefix::Time;
+                return true;
+            }
+            CommandPrefix::Time if word == b"--" => return true,
+            CommandPrefix::Coproc if !opens_compound(word) => {
+                let rest = rest.trim_ascii_start();
+                let next = word_end(rest);
+                if rest.starts_with(b"(") || opens_compound(&rest[..rest.len() - next.len()]) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        if std::mem::replace(&mut self.current.command_started, true) {
+            return false;
+        }
+        let compound = self.current.compounds.last();
+        match word {
+            b"if" => self.current.compounds.push(Compound::If),
+            b"while" | b"until" | b"for" | b"select" => {
+                self.current.compounds.push(Compound::Loop);
+            }
+            b"{" => self.current.compounds.push(Compound::Brace),
+            b"[[" => self.current.compounds.push(Compound::Test),
+            b"case" => self.current.compounds.push(Compound::Case(Case::Subject)),
+            b"fi" if compound == Some(&Compound::If) => {
+                self.current.compounds.pop();
+                return true;
+            }
+            b"done" if compound == Some(&Compound::Loop) => {
+                self.current.compounds.pop();
+                return true;
+            }
+            b"}" if compound == Some(&Compound::Brace) => {
+                self.current.compounds.pop();
+                return true;
+            }
+            b"esac" if compound == Some(&Compound::Case(Case::Body)) => {
+                self.current.compounds.pop();
+                return true;
+            }
+            b"then" | b"elif" | b"else" if compound == Some(&Compound::If) => {}
+            b"do" if compound == Some(&Compound::Loop) => {}
+            b"function" => self.current.function_name_pending = true,
+            b"time" => self.current.prefix = CommandPrefix::Time,
+            b"coproc" => self.current.prefix = CommandPrefix::Coproc,
+            b"!" if !rest.starts_with(b"(") => {}
+            _ => return false,
+        }
+        self.current.command_started = matches!(word, b"for" | b"select" | b"[[");
+        true
+    }
+
+    fn scan_case_pattern(
+        &mut self,
+        byte: u8,
+    ) -> bool {
+        let Some(Compound::Case(case @ Case::Pattern(_))) = self.current.compounds.last_mut()
+        else {
+            return false;
+        };
+        let Case::Pattern(depth) = *case else {
+            unreachable!();
+        };
+        *case = match (byte, depth) {
+            (b')', None | Some(0)) => {
+                self.current.command_started = false;
+                Case::Body
+            }
+            (b'(', Some(depth)) => Case::Pattern(Some(depth + 1)),
+            (b')', Some(depth)) => Case::Pattern(Some(depth - 1)),
+            (b' ' | b'\t', _) => *case,
+            (_, None) => Case::Pattern(Some(0)),
+            _ => *case,
+        };
+        // Quotes and escapes can contain literal pattern delimiters.
+        matches!(byte, b'(' | b')' | b'|' | b'<' | b'>' | b'&' | b';')
+    }
 }
 
-fn substitution_scope(line: &[u8]) -> Option<Scope> {
-    if line.starts_with(b"{") {
-        Some(Scope::Parameter)
-    } else if line.starts_with(b"(") && !line.starts_with(b"((") {
-        Some(Scope::Command)
-    } else {
-        None
+fn opens_compound(word: &[u8]) -> bool {
+    matches!(
+        word,
+        b"if" | b"while" | b"until" | b"for" | b"select" | b"{" | b"[[" | b"case"
+    )
+}
+
+fn word_end(line: &[u8]) -> &[u8] {
+    line.iter()
+        .position(|&byte| is_word_boundary(byte))
+        .map_or(&[], |end| &line[end..])
+}
+
+fn substitution_scope(
+    byte: u8,
+    line: &[u8],
+    context: &LexicalContext,
+) -> Option<Scope> {
+    match (byte, line.first(), context.scope, context.quote) {
+        (b'$', Some(b'{'), _, None | Some(Quote::Double)) => Some(Scope::Parameter),
+        (b'$', Some(b'('), _, None | Some(Quote::Double)) if !line.starts_with(b"((") => {
+            Some(Scope::Command)
+        }
+        (b'<' | b'>', Some(b'('), Scope::Command, None) => Some(Scope::Command),
+        _ => None,
     }
 }
 
@@ -461,11 +705,6 @@ pub(super) fn timestamped_tail_start(
     marker: u8,
     format: BashHistoryFormat,
 ) -> io::Result<usize> {
-    // Without the prefix, the first apparent timestamp could be payload.
-    // Decline the import when recovering context would exceed the I/O budget.
-    if offset > MAX_PREFIX_SCAN_BYTES {
-        return Ok(tail.len());
-    }
     file.rewind()?;
     let mut prefix = BufReader::new(file.take(offset));
     let mut context = LineContext::default();
