@@ -34,12 +34,12 @@ use super::WindowMessage;
 use super::apply_terminal_effects;
 use super::discard_tab_permissions;
 use super::handle_cursor_moved;
-use super::handle_ime_commit;
 use super::handle_key_event;
 use super::handle_key_release;
 use super::handle_modifiers_changed;
 use super::handle_mouse_input;
 use super::handle_mouse_wheel;
+use super::input::InputTarget;
 use super::input::handle_ime_commit_for_target;
 use super::input::resolve_input_target;
 use super::permissions::apply_approved_kitty_file;
@@ -599,7 +599,7 @@ impl WindowHost {
         }
         show_toast(self, message);
         if let Some(input) = input {
-            self.replay_pending_tab_events(None, input.events);
+            self.replay_pending_tab_events(input.events, false);
         }
     }
 
@@ -612,7 +612,8 @@ impl WindowHost {
         if input.overflowed {
             show_toast(self, "Input canceled: too many keys while opening the tab");
         }
-        self.replay_pending_tab_events(Some(tab_id), input.events);
+        let replay_ime = self.input.active_tab == Some(tab_id);
+        self.replay_pending_tab_events(input.events, replay_ime);
         // Queued actions can open Find or start another tab before the
         // composition reaches its destination.
         if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
@@ -622,8 +623,8 @@ impl WindowHost {
 
     fn replay_pending_tab_events(
         &mut self,
-        tab_id: Option<TabId>,
         events: Vec<NewTabEvent>,
+        replay_ime: bool,
     ) {
         let modifiers = self.keyboard.modifiers;
         let lock_keys = self.keyboard.lock_keys;
@@ -642,13 +643,16 @@ impl WindowHost {
                     self.keyboard.physical_modifiers = physical_modifiers;
                     self.handle_window_event_with_preedit(event, false, Some(ime_preedit_active));
                 }
-                NewTabEvent::ImeCommit(text) => {
-                    if let Some(pending) = &mut self.input.new_tab_input {
-                        pending.push(NewTabEvent::ImeCommit(text));
-                    } else if tab_id.is_some() && self.input.active_tab == tab_id {
-                        handle_ime_commit(self, &text);
+                NewTabEvent::ImeCommit(text) if replay_ime => {
+                    // Earlier actions may have changed the input destination.
+                    // This commit is complete and must not clear a newer
+                    // preedit.
+                    let target = resolve_input_target(self);
+                    if target.ime_owner(&self.input) != ImeOwner::Canceled {
+                        self.deliver_ime_commit(target, None, text);
                     }
                 }
+                NewTabEvent::ImeCommit(_) => {}
                 NewTabEvent::Open(launch) => queue_input_tab(self, launch),
                 NewTabEvent::OpenFromActiveTab => open_input_tab(self),
             }
@@ -780,21 +784,39 @@ impl WindowHost {
         repeat: bool,
         is_synthetic: bool,
     ) -> bool {
-        if is_synthetic || self.input.new_tab_input.is_none() {
+        let Some(pending) = &self.input.new_tab_input else {
+            return false;
+        };
+        if is_synthetic {
             return false;
         }
-        let owned_by_modal = matches!(
-            self.keyboard.local_keys.get(&physical_key),
-            Some(super::LocalKeyOwner::Modal(_))
-        );
-        match state {
-            ElementState::Pressed => {
-                super::modal_input_owner(self).is_none() && !(repeat && owned_by_modal)
+        if state == ElementState::Pressed {
+            if super::input_overlay(self).is_some() {
+                return false;
             }
-            ElementState::Released => {
-                !owned_by_modal && !self.keyboard.forwarded_keys.contains_key(&physical_key)
+            if !repeat {
+                return true;
             }
         }
+        let local_owner = self.keyboard.local_keys.get(&physical_key);
+        if matches!(local_owner, Some(super::LocalKeyOwner::Modal(_))) {
+            return false;
+        }
+        if self.keyboard.forwarded_keys.contains_key(&physical_key) {
+            return state == ElementState::Pressed;
+        }
+        if local_owner.is_some() {
+            return true;
+        }
+        // Keep queued presses paired with their releases. A press handled
+        // by an overlay cannot start repeating into the queue after dismissal.
+        pending.events.iter().rev().find_map(|queued| match queued {
+            NewTabEvent::Input {
+                event: WindowEvent::KeyboardInput { event, .. },
+                ..
+            } if event.physical_key == physical_key => Some(event.state == ElementState::Pressed),
+            _ => None,
+        }) == Some(true)
     }
 
     fn cancel_stale_ime_owner(
@@ -844,19 +866,29 @@ impl WindowHost {
             }
             Ime::Commit(text) => {
                 let owner = self.keyboard.ime_owner.take();
-                if recipient == ImeOwner::PendingTab
-                    && matches!(owner, None | Some(ImeOwner::PendingTab))
-                    && let Some(input) = &mut self.input.new_tab_input
-                {
-                    input.push(NewTabEvent::ImeCommit(text));
-                } else if owner.is_none()
-                    || (matches!(recipient, ImeOwner::Tab { .. }) && owner == Some(recipient))
-                {
-                    handle_ime_commit_for_target(self, target, &text);
-                }
+                self.deliver_ime_commit(target, owner, text);
                 self.keyboard.ime_preedit_active = false;
                 update_preedit(self, None);
             }
+        }
+    }
+
+    fn deliver_ime_commit(
+        &mut self,
+        target: InputTarget,
+        owner: Option<ImeOwner>,
+        text: String,
+    ) {
+        let recipient = target.ime_owner(&self.input);
+        if recipient == ImeOwner::PendingTab
+            && matches!(owner, None | Some(ImeOwner::PendingTab))
+            && let Some(input) = &mut self.input.new_tab_input
+        {
+            input.push(NewTabEvent::ImeCommit(text));
+        } else if owner.is_none()
+            || (matches!(recipient, ImeOwner::Tab { .. }) && owner == Some(recipient))
+        {
+            handle_ime_commit_for_target(self, target, &text);
         }
     }
 
@@ -1421,6 +1453,65 @@ mod ime_tests {
     }
 
     #[test]
+    fn replayed_ime_commit_follows_queued_previous_tab_action() {
+        use config41::keybindings::Keybindings;
+        use winit::keyboard::KeyCode;
+        use winit::keyboard::ModifiersState;
+        use winit::keyboard::NamedKey;
+
+        use super::super::test_support::press_test_key;
+
+        let (mut host, _) = headless_host();
+        let original = TabId(1);
+        let launched = TabId(2);
+        let spawn = |id| ready_echo_pty(id, TestTerm::new_80x24().inner);
+        let (endpoint, _original_pty, mut original_reader) = spawn(original);
+        host.input.endpoints.insert(original, endpoint);
+        host.input.active_tab = Some(original);
+        {
+            let mut state = host.render.input_state.lock();
+            state.tab_order = vec![original, launched];
+            state.keybindings = Keybindings::defaults();
+        }
+        open_input_tab(&mut host);
+        host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
+        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("next".into(), None)), false);
+
+        let (endpoint, _launched_pty, mut launched_reader) = spawn(launched);
+        host.input.endpoints.insert(launched, endpoint);
+        let focus_request = host.input.pending_tab_focus.unwrap();
+        let input = host
+            .finish_tab_focus(focus_request, Some(launched))
+            .unwrap();
+        let replay_ime = host.input.active_tab == Some(launched);
+        host.keyboard.modifiers = ModifiersState::CONTROL;
+        // Winit's KeyEvent cannot be constructed outside winit. Dispatch the
+        // buffered key at the same keyboard entry point as replay.
+        press_test_key(
+            &mut host,
+            Key::Named(NamedKey::PageUp),
+            KeyCode::PageUp,
+            false,
+        );
+        assert_eq!(host.input.active_tab, Some(original));
+        host.replay_pending_tab_events(input.events, replay_ime);
+        assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::PendingTab));
+        assert!(host.keyboard.ime_preedit_active);
+
+        let timeout = Duration::from_secs(5);
+        let writer = &mut host.input.endpoints.get_mut(&original).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut original_reader, timeout),
+            b"queued|"
+        );
+        let writer = &mut host.input.endpoints.get_mut(&launched).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut launched_reader, timeout),
+            b"|"
+        );
+    }
+
+    #[test]
     fn pending_composition_follows_queued_tab_actions_to_find() {
         let (mut host, _) = headless_host();
         let first = TabId(1);
@@ -1568,6 +1659,36 @@ fn recording_close_keys_bypass_pending_tab_input() {
         handle_key_release(&mut host, physical);
         assert!(host.should_buffer_tab_key(physical, ElementState::Pressed, false, false));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn tab_context_menu_keys_bypass_pending_tab_input() {
+    use winit::keyboard::KeyCode;
+
+    let (mut host, _) = super::headless_host();
+    open_input_tab(&mut host);
+    let physical = PhysicalKey::Code(KeyCode::KeyA);
+    assert!(host.should_buffer_tab_key(physical, ElementState::Pressed, false, false));
+
+    host.render.input_state.lock().tab_context_menu = Some(renderer41::TabContextMenu {
+        tab_id: TabId(1),
+        x: 0.0,
+        hovered_item: None,
+    });
+    assert!(!host.should_buffer_tab_key(physical, ElementState::Pressed, false, false));
+    assert!(!host.should_buffer_tab_key(physical, ElementState::Released, false, false));
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("blocked".into())), false);
+    host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
+
+    host.render.input_state.lock().tab_context_menu = None;
+    assert!(!host.should_buffer_tab_key(physical, ElementState::Pressed, true, false));
+    assert!(!host.should_buffer_tab_key(physical, ElementState::Released, false, false));
+    assert!(host.should_buffer_tab_key(physical, ElementState::Pressed, false, false));
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("stale".into())), false);
+    host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
+    let queued = &host.input.new_tab_input.as_ref().unwrap().events;
+    assert!(matches!(queued.as_slice(), [NewTabEvent::ImeCommit(text)] if text == "fresh"));
 }
 
 #[cfg(test)]
@@ -1766,16 +1887,14 @@ pub(crate) fn select_input_tab(
         return;
     }
     let focus_request = host.begin_tab_focus();
-    if host
-        .input
-        .new_tab_input
-        .take()
+    let abandoned_input = host.input.new_tab_input.take();
+    if abandoned_input
         .as_ref()
         .is_some_and(super::NewTabInput::has_queued_events)
     {
         show_toast(host, "Queued actions canceled when switching tabs");
     }
-    if host.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
+    if abandoned_input.is_some() && host.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
         host.keyboard.ime_owner = Some(ImeOwner::Canceled);
     }
     // Route keys now, but fit the window only after the renderer reconciles

@@ -911,6 +911,7 @@ pub(crate) fn active_ime_owner(host: &WindowHost) -> ImeOwner {
     resolve_input_target(host).ime_owner(&host.input)
 }
 
+#[cfg(test)]
 pub(crate) fn handle_ime_commit(
     host: &mut WindowHost,
     text: &str,
