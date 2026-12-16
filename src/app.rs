@@ -16,6 +16,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use font41::FontSystem;
+use terminal41::KittyKeys;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
@@ -60,6 +61,39 @@ use launch::SpawnedSession;
 use launch::WindowPreparation;
 use launch::WindowRequester;
 use tab_move::MoveDestination;
+
+struct CapturedWindowEvent {
+    event: WindowEvent,
+    lock_keys: Option<KittyKeys>,
+}
+
+impl CapturedWindowEvent {
+    fn capture(
+        event: WindowEvent,
+        read_lock_keys: impl FnOnce() -> Option<KittyKeys>,
+    ) -> Self {
+        // A pending window can replay these events after the native locks have
+        // changed.
+        let lock_keys = match event {
+            WindowEvent::Focused(true)
+            | WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Ime(_) => read_lock_keys(),
+            _ => None,
+        };
+        Self { event, lock_keys }
+    }
+
+    fn deliver(
+        self,
+        host: &mut WindowHost,
+        overlapping_bar: bool,
+    ) {
+        if let Some(keys) = self.lock_keys {
+            host.keyboard.lock_keys = keys;
+        }
+        host.handle_window_event(self.event, overlapping_bar);
+    }
+}
 
 pub(crate) enum AppEvent {
     #[cfg(target_os = "macos")]
@@ -571,22 +605,43 @@ impl AppHost {
         }
     }
 
+    fn capture_window_event(
+        &mut self,
+        id: WindowId,
+        event: WindowEvent,
+    ) -> CapturedWindowEvent {
+        CapturedWindowEvent::capture(event, || {
+            let window = self
+                .pending_windows
+                .get(&id)
+                .map(PendingWindow::window)
+                .or_else(|| self.windows.get(&id)?.window.as_deref())?;
+            let keys = lock_keys::native(window);
+            #[cfg(target_os = "linux")]
+            let keys = self
+                .wayland_lock_keys
+                .as_mut()
+                .map_or(keys, |keyboard| keyboard.read(window));
+            Some(keys)
+        })
+    }
+
     fn dispatch_window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
         id: WindowId,
-        event: WindowEvent,
+        event: CapturedWindowEvent,
     ) {
         #[cfg(target_os = "linux")]
         self.dispatch_wayland_tab_drag();
         #[cfg(target_os = "linux")]
-        if self.handle_wayland_drag_input(id, &event) {
+        if self.handle_wayland_drag_input(id, &event.event) {
             return;
         }
         let Some(host) = self.windows.get(&id) else {
             return;
         };
-        let overlapping_bar = match &event {
+        let overlapping_bar = match &event.event {
             WindowEvent::CursorMoved { position, .. } => {
                 self.overlapping_tab_bar(id, (*position).into())
             }
@@ -597,26 +652,13 @@ impl AppHost {
             } => self.overlapping_tab_bar(id, host.mouse.pos),
             _ => None,
         };
-        if matches!(event, WindowEvent::Destroyed) {
+        if matches!(event.event, WindowEvent::Destroyed) {
             self.close_window(id, Ok(()));
             return;
         }
-        let moved = matches!(event, WindowEvent::CursorMoved { .. });
+        let moved = matches!(event.event, WindowEvent::CursorMoved { .. });
         let host = self.windows.get_mut(&id).unwrap();
-        if matches!(
-            event,
-            WindowEvent::Focused(true) | WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
-        ) && let Some(window) = host.window.as_deref()
-        {
-            let keys = lock_keys::native(window);
-            #[cfg(target_os = "linux")]
-            let keys = self
-                .wayland_lock_keys
-                .as_mut()
-                .map_or(keys, |keyboard| keyboard.read(window));
-            host.keyboard.lock_keys = keys;
-        }
-        host.handle_window_event(event, overlapping_bar.is_some());
+        event.deliver(host, overlapping_bar.is_some());
         #[cfg(target_os = "linux")]
         if moved {
             self.maybe_start_wayland_tab_drag(id);
@@ -676,11 +718,12 @@ impl ApplicationHandler<AppEvent> for AppHost {
         id: WindowId,
         event: WindowEvent,
     ) {
+        let event = self.capture_window_event(id, event);
         if self.pending_windows.contains_key(&id) {
             self.handle_pending_window_event(id, event);
             return;
         }
-        if matches!(event, WindowEvent::Focused(true)) && self.windows.contains_key(&id) {
+        if matches!(event.event, WindowEvent::Focused(true)) && self.windows.contains_key(&id) {
             self.focus_serial += 1;
             self.last_focused = Some(id);
         }

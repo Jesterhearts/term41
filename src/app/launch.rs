@@ -30,6 +30,7 @@ use winit::window::WindowId;
 
 use super::AppEvent;
 use super::AppHost;
+use super::CapturedWindowEvent;
 use super::WindowAddress;
 use super::WindowEventSender;
 use super::WindowLifecycleEvent;
@@ -164,7 +165,7 @@ struct PendingSurface {
     start_time: Instant,
     size: StartupSize,
     focus_serial: u64,
-    input_events: Vec<WindowEvent>,
+    input_events: Vec<CapturedWindowEvent>,
     pointer: Option<PhysicalPosition<f64>>,
 }
 
@@ -383,12 +384,16 @@ impl WindowLaunchPhase {
 }
 
 impl PendingWindow {
+    pub(super) fn window(&self) -> &Window {
+        &self.surface.window
+    }
+
     fn handle_event(
         &mut self,
-        event: WindowEvent,
+        event: CapturedWindowEvent,
         now: Instant,
     ) {
-        match event {
+        match event.event {
             WindowEvent::Focused(_)
             | WindowEvent::ModifiersChanged(_)
             | WindowEvent::KeyboardInput { .. }
@@ -1065,9 +1070,12 @@ impl AppHost {
     pub(super) fn handle_pending_window_event(
         &mut self,
         id: WindowId,
-        event: WindowEvent,
+        event: CapturedWindowEvent,
     ) {
-        if matches!(event, WindowEvent::CloseRequested | WindowEvent::Destroyed) {
+        if matches!(
+            event.event,
+            WindowEvent::CloseRequested | WindowEvent::Destroyed
+        ) {
             let pending = self
                 .pending_windows
                 .remove(&id)
@@ -1078,7 +1086,7 @@ impl AppHost {
                 .pending_windows
                 .get_mut(&id)
                 .expect("pending window event");
-            if matches!(event, WindowEvent::Focused(true)) {
+            if matches!(event.event, WindowEvent::Focused(true)) {
                 self.focus_serial += 1;
                 pending.surface.focus_serial = self.focus_serial;
             }
@@ -1410,7 +1418,8 @@ impl AppHost {
         self.running_renderers.insert(address);
         self.windows.insert(id, host);
         if self.reconcile_startup_focus(id, focus_serial, focused, &input_events) {
-            self.dispatch_window_event(event_loop, id, WindowEvent::Focused(true));
+            let event = self.capture_window_event(id, WindowEvent::Focused(true));
+            self.dispatch_window_event(event_loop, id, event);
         }
         for event in input_events {
             self.dispatch_window_event(event_loop, id, event);
@@ -1423,19 +1432,19 @@ impl AppHost {
         id: WindowId,
         focus_serial: u64,
         focused: bool,
-        input_events: &[WindowEvent],
+        input_events: &[CapturedWindowEvent],
     ) -> bool {
         let synthesize_focus = focused
             && !input_events
                 .iter()
-                .any(|event| matches!(event, WindowEvent::Focused(_)));
+                .any(|event| matches!(event.event, WindowEvent::Focused(_)));
         // Replay focus for the new host's input state, but keep app-wide focus
         // ordered by when the native events arrived.
         if focus_serial == self.focus_serial
             && (synthesize_focus
                 || input_events
                     .iter()
-                    .any(|event| matches!(event, WindowEvent::Focused(true))))
+                    .any(|event| matches!(event.event, WindowEvent::Focused(true))))
         {
             self.last_focused = Some(id);
         }
@@ -2009,13 +2018,47 @@ mod tests {
         let active = WindowId::from(2);
         app.focus_serial = 2;
         app.last_focused = Some(active);
-        let buffered = [WindowEvent::Focused(true), WindowEvent::Focused(false)];
+        let buffered = [
+            CapturedWindowEvent::capture(WindowEvent::Focused(true), || None),
+            CapturedWindowEvent::capture(WindowEvent::Focused(false), || None),
+        ];
 
         assert!(!app.reconcile_startup_focus(pending, 1, false, &buffered));
         assert_eq!(app.last_focused, Some(active));
 
         assert!(!app.reconcile_startup_focus(pending, 2, false, &buffered));
         assert_eq!(app.last_focused, Some(pending));
+    }
+
+    #[test]
+    fn buffered_input_replays_each_lock_key_snapshot() {
+        use terminal41::KittyKeys;
+        use winit::event::Ime;
+
+        let (mut host, _) = crate::window_host::headless_host();
+        let buffered = [
+            CapturedWindowEvent::capture(WindowEvent::Focused(true), || Some(KittyKeys::CAPS_LOCK)),
+            CapturedWindowEvent::capture(WindowEvent::Ime(Ime::Enabled), || {
+                Some(KittyKeys::NUM_LOCK)
+            }),
+            CapturedWindowEvent::capture(WindowEvent::ModifiersChanged(Default::default()), || {
+                panic!("modifier events do not sample native locks")
+            }),
+            CapturedWindowEvent::capture(WindowEvent::Ime(Ime::Disabled), || {
+                Some(KittyKeys::empty())
+            }),
+        ];
+        host.keyboard.lock_keys = KittyKeys::CAPS_LOCK | KittyKeys::NUM_LOCK;
+        let expected = [
+            KittyKeys::CAPS_LOCK,
+            KittyKeys::NUM_LOCK,
+            KittyKeys::NUM_LOCK,
+            KittyKeys::empty(),
+        ];
+        for (event, keys) in buffered.into_iter().zip(expected) {
+            event.deliver(&mut host, false);
+            assert_eq!(host.keyboard.lock_keys, keys);
+        }
     }
 
     #[test]
