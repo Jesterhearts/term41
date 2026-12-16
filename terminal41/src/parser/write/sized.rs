@@ -262,18 +262,13 @@ impl SizedWriter<'_> {
         let columns = col..col + width;
         if self.insert_mode {
             let end_col = insert_end_col(screen, &view, screen.cursor.col);
-            for offset in 0..height {
-                let mut cursor = screen.cursor;
-                cursor.row += offset;
-                grid::shift_chars(
-                    &mut screen.grid,
-                    &mut cursor,
-                    &view,
-                    &mut screen.images,
-                    width as u16,
-                    end_col,
-                );
-            }
+            grid::sized::insert_columns(
+                &mut screen.grid,
+                &mut screen.images,
+                top..end,
+                col..end_col as usize,
+                width,
+            );
         }
         for row in top..end {
             grid::sized::erase_intersecting(&mut screen.grid, row, columns.clone(), false);
@@ -407,22 +402,18 @@ fn grow_predecessor(
         return slice.width;
     }
 
-    let end_col = insert_end_col(screen, viewport, slice.col as u32);
-    for offset in 0..slice.size.rows() {
-        let row = top + usize::from(offset);
-        if insert_mode {
-            let mut cursor = screen.cursor;
-            cursor.row += u32::from(offset);
-            cursor.col = extra.start as u32;
-            grid::shift_chars(
-                &mut screen.grid,
-                &mut cursor,
-                viewport,
-                &mut screen.images,
-                extra.len() as u16,
-                end_col,
-            );
-        }
+    let rows = top..top + usize::from(slice.size.rows());
+    if insert_mode {
+        let end_col = insert_end_col(screen, viewport, slice.col as u32);
+        grid::sized::insert_columns(
+            &mut screen.grid,
+            &mut screen.images,
+            rows.clone(),
+            extra.start..end_col as usize,
+            extra.len(),
+        );
+    }
+    for (offset, row) in rows.enumerate() {
         grid::sized::erase_intersecting(&mut screen.grid, row, extra.clone(), false);
         crate::image::clear_anchored_cells(
             &mut screen.images,
@@ -839,6 +830,55 @@ mod tests {
         assert_eq!(term.cursor(), (0, 4));
         assert_eq!(&term.visible_row(0).cells()[4..6], &["A", "B"]);
         assert_eq!(&term.visible_row(1).cells()[4..6], &["C", "D"]);
+    }
+
+    #[test]
+    fn sized_text_insertion_moves_both_slices_and_discards_a_clipped_block() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"\x1b[1;3H\x1b]66;s=2;B\x07\x1b[1;6H\x1b]66;s=2;C\x07");
+        term.process(b"\x1b[H\x1b[4h\x1b]66;s=2;A\x07");
+
+        assert_eq!(term.cursor(), (0, 2));
+        assert_eq!(term.visible_row(0).cells()[4], "B");
+        for row in 0..2 {
+            let slices = term.visible_row(row).sized_text();
+            assert_eq!(slices.len(), 2);
+            assert_eq!(slices[0].text, "A");
+            assert_eq!(slices[0].columns(), 0..2);
+            assert_eq!(slices[1].text, "B");
+            assert_eq!(slices[1].columns(), 4..6);
+            assert_eq!(slices[1].row_offset, row as u8);
+        }
+    }
+
+    #[test]
+    fn sized_text_insertion_discards_a_block_extending_below_the_shift() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(b"\x1b[1;3H\x1b]66;s=3;B\x07\x1b[H\x1b[4h\x1b]66;s=2;A\x07");
+
+        assert_eq!(term.visible_row(0).sized_text().len(), 1);
+        assert_eq!(term.visible_row(1).sized_text().len(), 1);
+        assert!(term.visible_row(2).sized_text().is_empty());
+        assert_eq!(term.visible_row(0).cells()[2], " ");
+    }
+
+    #[test]
+    fn sized_text_growth_in_insert_mode_moves_a_following_block() {
+        let mut term = TestTerm::new(8, 4, 10, 16, 8);
+        term.process(
+            "\x1b[1;3H\x1b]66;s=2;B\x07\x1b[H\x1b]66;s=2;\u{2764}\x07\x1b[4h\u{fe0f}".as_bytes(),
+        );
+
+        assert_eq!(term.cursor(), (0, 4));
+        assert_eq!(term.visible_row(0).cells()[4], "B");
+        for row in 0..2 {
+            let slices = term.visible_row(row).sized_text();
+            assert_eq!(slices.len(), 2);
+            assert_eq!(slices[0].columns(), 0..4);
+            assert_eq!(slices[1].text, "B");
+            assert_eq!(slices[1].columns(), 4..6);
+            assert_eq!(slices[1].row_offset, row as u8);
+        }
     }
 
     #[test]

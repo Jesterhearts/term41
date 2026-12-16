@@ -1,9 +1,12 @@
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use font41::attrs::CellAttrs;
 use smol_str::SmolStr;
 
 use super::Grid;
+use crate::image::PlacedImage;
+use crate::image::shift_anchored_columns;
 
 pub(crate) fn erase_intersecting(
     grid: &mut Grid,
@@ -100,15 +103,63 @@ pub(crate) fn prepare_column_shift(
     kept: Range<usize>,
     dest: usize,
 ) {
-    while let Some(slice) = grid.rows[row].sized_text.iter().find(|slice| {
-        slice.intersects(&affected)
-            && (slice.size.rows() > 1 || slice.col < kept.start || slice.columns().end > kept.end)
-    }) {
-        erase_block(grid, row, slice.col, slice.row_offset);
+    prepare_column_shift_in_rows(grid, row..row + 1, &affected, &kept, dest);
+}
+
+/// Insert cells across the normal-width rows occupied by a sized-text write.
+/// The caller has already checked that the insertion fits inside `columns`.
+pub(crate) fn insert_columns(
+    grid: &mut Grid,
+    images: &mut BTreeMap<u64, PlacedImage>,
+    rows: Range<usize>,
+    columns: Range<usize>,
+    count: usize,
+) {
+    let dest = columns.start + count;
+    let kept = columns.start..columns.end - count;
+    for row in rows.clone() {
+        grid.track_selection_row(row);
     }
-    for slice in &mut grid.rows[row].sized_text {
-        if kept.contains(&slice.col) {
-            slice.col = dest + (slice.col - kept.start);
+    prepare_column_shift_in_rows(grid, rows.clone(), &columns, &kept, dest);
+    for row in rows.clone() {
+        grid.rows[row].shift_cells(
+            columns.clone(),
+            kept.clone(),
+            dest,
+            (grid.default_fg, grid.default_fg_source),
+            (grid.default_bg, grid.default_bg_source),
+        );
+    }
+    shift_anchored_columns(images, rows, columns, kept, dest);
+}
+
+fn prepare_column_shift_in_rows(
+    grid: &mut Grid,
+    rows: Range<usize>,
+    affected: &Range<usize>,
+    kept: &Range<usize>,
+    dest: usize,
+) {
+    // Erase split blocks before moving any slice away from its shared column.
+    for row in rows.clone() {
+        while let Some(slice) = grid.rows[row].sized_text.iter().find(|slice| {
+            let offset = usize::from(slice.row_offset);
+            let height = usize::from(slice.size.rows());
+            slice.intersects(affected)
+                && (offset > row - rows.start
+                    || height - offset > rows.end - row
+                    || slice.col < kept.start
+                    || slice.columns().end > kept.end)
+        }) {
+            erase_block(grid, row, slice.col, slice.row_offset);
+        }
+    }
+    for row in rows {
+        for slice in &mut grid.rows[row].sized_text {
+            if kept.contains(&slice.col) {
+                slice.col = dest + (slice.col - kept.start);
+                grid.sized_text_changed = true;
+            }
         }
     }
 }
