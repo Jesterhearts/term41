@@ -937,6 +937,29 @@ pub(super) fn save_cursor_slot(screen: &mut Screen) {
     });
 }
 
+/// Keep the saved visible column when removing an interior right margin.
+pub(super) fn cancel_saved_interior_margin_wrap(
+    screen: &mut Screen,
+    viewport: &Viewport,
+) {
+    let Some(mut saved) = screen.saved_cursor else {
+        return;
+    };
+    let margin_end = screen.right_margin.saturating_add(1);
+    if !saved.pending_margin_wrap || saved.cursor.col != margin_end {
+        return;
+    }
+    let row = visible_row_index(screen, viewport, saved.cursor.row);
+    let cols = screen.grid.rows.get(row).map_or(viewport.cols, |row| {
+        row.line_attr.display_cols(viewport.cols)
+    });
+    if margin_end < cols {
+        saved.cursor.col = screen.right_margin;
+        saved.pending_margin_wrap = false;
+        screen.saved_cursor = Some(saved);
+    }
+}
+
 /// Restore the active screen's cursor and colors from its DECSC slot
 /// (ESC 8 / `?1048l`). An empty slot restores the default cursor state.
 pub(super) fn restore_cursor_slot(

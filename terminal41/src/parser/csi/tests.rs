@@ -119,7 +119,12 @@ fn disabling_margins_on_the_alternate_screen_also_restores_primary_wrapping() {
 
 #[test]
 fn disabling_margins_preserves_the_visible_cursor_column() {
-    for disable in [b"\x1b[?69l".as_slice(), b"\x1b[?47h\x1b[?69l\x1b[?47l"] {
+    for disable in [
+        b"\x1b[?69l".as_slice(),
+        b"\x1b[?47h\x1b[?69l\x1b[?47l",
+        b"\x1b[?1049h\x1b[?69l\x1b[?1049l",
+        b"\x1b7\x1b[2;1H\x1b[?69l\x1b8",
+    ] {
         for (position, column, expected) in
             [(b"".as_slice(), 5, "     y  "), (b"\x1b[7G", 6, "     Xy ")]
         {
@@ -132,6 +137,14 @@ fn disabling_margins_preserves_the_visible_cursor_column() {
             assert_eq!(term.row_text(0), expected);
         }
     }
+}
+
+#[test]
+fn disabling_margins_preserves_saved_wrap_at_the_end_of_a_double_width_row() {
+    let mut term = TestTerm::new(8, 4, 0, 16, 8);
+    term.process(b"\x1b[?69h\x1b[2;4s\x1b#6\x1b[1;4HX\x1b7\x1b[2;1H\x1b[?69l\x1b8y");
+    assert_eq!(term.cell_char(0, 3), 'X');
+    assert_eq!(term.cell_char(1, 0), 'y');
 }
 
 #[test]

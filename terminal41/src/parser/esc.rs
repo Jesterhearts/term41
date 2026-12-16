@@ -132,7 +132,12 @@ fn apply_vt52_esc(
 ) {
     let view = screen::screen_viewport(screen, viewport);
     let viewport = &view;
-    clamp_cursor_to_row_width(screen, viewport);
+    match action {
+        Vt52EscAction::CursorRight | Vt52EscAction::CursorLeft => {
+            cancel_cursor_wrap(screen, viewport);
+        }
+        _ => clamp_cursor_to_row_width(screen, viewport),
+    }
     match action {
         Vt52EscAction::CursorUp => {
             screen.cursor.row = screen.cursor.row.saturating_sub(1);
@@ -143,14 +148,17 @@ fn apply_vt52_esc(
             clamp_cursor_to_row_width(screen, viewport);
         }
         Vt52EscAction::CursorDown => {}
-        Vt52EscAction::CursorRight
-            if screen.cursor.col + 1 < row_display_cols(screen, viewport, screen.cursor.row) =>
-        {
-            screen.cursor.col += 1;
-        }
-        Vt52EscAction::CursorRight => {}
-        Vt52EscAction::CursorLeft => {
-            screen.cursor.col = screen.cursor.col.saturating_sub(1);
+        Vt52EscAction::CursorRight | Vt52EscAction::CursorLeft => {
+            let col = screen.cursor.col;
+            screen.cursor.col = if matches!(action, Vt52EscAction::CursorLeft) {
+                col.saturating_sub(1)
+            } else {
+                (col + 1).min(row_display_cols(screen, viewport, screen.cursor.row) - 1)
+            };
+            if screen.cursor.col == screen.right_margin + 1 {
+                // This is a real column outside the margin.
+                screen.last_char = None;
+            }
         }
         Vt52EscAction::EnterDecSpecialGraphics => {
             screen
@@ -279,7 +287,7 @@ fn apply_esc_index(
     super::text::advance_line(screen, screen_view, preserve_top_origin_scrollback);
 }
 
-fn cancel_index_wrap(
+fn cancel_cursor_wrap(
     screen: &mut Screen,
     viewport: &Viewport,
 ) {
@@ -432,7 +440,7 @@ pub(crate) fn esc_apply(
             sync_screen_erase_defaults(screen, dec_color);
         }
         ParsedEscAction::Index => {
-            cancel_index_wrap(screen, viewport);
+            cancel_cursor_wrap(screen, viewport);
             let screen_view = screen::screen_viewport(screen, viewport);
             apply_esc_index(screen, &screen_view, !on_alt_screen);
         }
@@ -448,7 +456,7 @@ pub(crate) fn esc_apply(
             }
         }
         ParsedEscAction::ReverseIndex => {
-            cancel_index_wrap(screen, viewport);
+            cancel_cursor_wrap(screen, viewport);
             let screen_view = screen::screen_viewport(screen, viewport);
             apply_esc_reverse_index(screen, &screen_view);
         }
@@ -480,12 +488,12 @@ pub(crate) fn esc_apply(
             screen.charset.set_gr(GraphicSetSlot::G3);
         }
         ParsedEscAction::BackIndex => {
-            cancel_index_wrap(screen, viewport);
+            cancel_cursor_wrap(screen, viewport);
             let screen_view = screen::screen_viewport(screen, viewport);
             apply_esc_back_index(screen, &screen_view);
         }
         ParsedEscAction::ForwardIndex => {
-            cancel_index_wrap(screen, viewport);
+            cancel_cursor_wrap(screen, viewport);
             let screen_view = screen::screen_viewport(screen, viewport);
             apply_esc_forward_index(screen, &screen_view);
         }
@@ -1176,6 +1184,31 @@ mod tests {
         let mut term = setup_term();
         term.process(b"\x1b[1;5H\x1b[?2l\x1bD");
         assert_eq!(term.cursor(), (0, 3));
+    }
+
+    #[test]
+    fn vt52_horizontal_movement_starts_at_the_visible_column() {
+        for (start, movement, expected) in [
+            (b"\x1b[1;6HX".as_slice(), b"\x1bD", "    yX    "),
+            (b"\x1b[1;6HX", b"\x1bC", "     Xy   "),
+            (b"\x1b[1;7H", b"\x1bD", "     y    "),
+            (b"\x1b[1;7HX", b"\x1bD", "      y   "),
+        ] {
+            let mut term = setup_term();
+            term.process(b"\x1b[?69h\x1b[3;6s");
+            term.process(start);
+            term.process(b"\x1b[?2l");
+            term.process(movement);
+            term.process(b"y");
+            assert_eq!(term.row_text(0), expected);
+        }
+    }
+
+    #[test]
+    fn vt52_cursor_left_uses_the_full_width_wrap_position_outside_margins() {
+        let mut term = crate::test_support::TestTerm::new(8, 4, 0, 16, 8);
+        term.process(b"\x1b[?69h\x1b[3;7s\x1b[1;8HX\x1b[?2l\x1bDy");
+        assert_eq!(term.row_text(0), "      yX");
     }
 
     /// VT52 cursor up at row 0 does not underflow.

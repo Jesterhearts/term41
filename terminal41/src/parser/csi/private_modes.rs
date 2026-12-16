@@ -120,6 +120,7 @@ pub(super) fn set_left_right_margin_mode(
                 // usable.
                 screen.cursor.col = screen.right_margin;
             }
+            screen::cancel_saved_interior_margin_wrap(screen, &view);
             screen.left_margin = 0;
             screen.right_margin = viewport.cols.saturating_sub(1);
         }

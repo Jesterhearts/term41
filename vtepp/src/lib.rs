@@ -913,21 +913,24 @@ impl Parser {
 
     fn start_utf8_fallback(&mut self) -> RawAction {
         self.state = State::Ground;
-        self.utf8_fallback_next = 2;
+        self.utf8_fallback_next = if self.utf8_len > 1 { 2 } else { 0 };
         RawAction::Print8Bit(self.utf8_buf[0])
     }
 
     fn next_utf8_fallback_byte(&mut self) -> Option<u8> {
         // Zero is inactive; otherwise the index is stored one-based so EOF
         // can replay the first byte as well.
-        if self.utf8_fallback_next != 0 && self.utf8_fallback_next <= self.utf8_len {
-            let byte = self.utf8_buf[(self.utf8_fallback_next - 1) as usize];
-            self.utf8_fallback_next += 1;
-            // Buffered continuation bytes were text, even in C1 mode.
-            return Some(byte);
+        if self.utf8_fallback_next == 0 {
+            return None;
         }
-        self.utf8_fallback_next = 0;
-        None
+        let byte = self.utf8_buf[(self.utf8_fallback_next - 1) as usize];
+        if self.utf8_fallback_next == self.utf8_len {
+            self.utf8_fallback_next = 0;
+        } else {
+            self.utf8_fallback_next += 1;
+        }
+        // Buffered continuation bytes were text, even in C1 mode.
+        Some(byte)
     }
 
     fn escape(
@@ -1762,6 +1765,38 @@ mod tests {
                 }
                 assert_eq!(text, expected, "split at {split}");
             }
+        }
+    }
+
+    #[test]
+    fn buffered_work_clears_as_soon_as_the_last_utf8_fallback_byte_is_emitted() {
+        for (input, finish, bytes) in [
+            (
+                b"\xe0\x80\x9f".as_slice(),
+                false,
+                b"\xe0\x80\x9f".as_slice(),
+            ),
+            (b"\xe0\x80", true, b"\xe0\x80"),
+            (b"\xe0", true, b"\xe0"),
+        ] {
+            let mut parser = Parser::new();
+            let rest = if finish {
+                assert!(parser.parse(input).next().is_none());
+                assert!(!parser.has_buffered_work());
+                assert!(parser.finish_input());
+                b"".as_slice()
+            } else {
+                input
+            };
+            for (index, &byte) in bytes.iter().enumerate() {
+                let data = if index == 0 { rest } else { b"" };
+                assert!(matches!(
+                    parser.parse(data).next(),
+                    Some(Action::Print8Bit(actual)) if actual == byte
+                ));
+                assert_eq!(parser.has_buffered_work(), index + 1 < bytes.len());
+            }
+            assert!(parser.parse(b"").next().is_none());
         }
     }
 

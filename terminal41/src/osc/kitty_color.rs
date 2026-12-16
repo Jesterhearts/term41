@@ -179,6 +179,10 @@ pub(super) fn apply(
             Some(i) => (&field[..i], Some(&field[i + 1..])),
             None => (field, None),
         };
+        // An echoed error field must not generate another error reply.
+        if key == b"unknown" && value.is_some_and(|value| value != b"?") {
+            continue;
+        }
         let Some(target) = std::str::from_utf8(key).ok().and_then(target) else {
             reply.push_str(";unknown=");
             STANDARD_NO_PAD.encode_string(key, &mut reply);
@@ -276,6 +280,19 @@ mod tests {
         );
         term.process(b"\x1b[11#P\x1b[1;2#P\x1b[#Q\x1b[#R");
         assert_eq!(term.take_pending_output(), b"\x1b[?0;0#Q");
+    }
+
+    #[test]
+    fn echoed_unknown_color_errors_do_not_generate_replies() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]21;unknown=?;=?\x07");
+        let reply = term.take_pending_output();
+        assert_eq!(reply, b"\x1b]21;unknown=dW5rbm93bg;unknown=\x07");
+        term.process(&reply);
+        assert!(term.take_pending_output().is_empty());
+
+        term.process(b"\x1b]21;unknown=dW5rbm93bg;5=blue;5=?\x07");
+        assert_eq!(term.take_pending_output(), b"\x1b]21;5=rgb:00/00/ff\x07");
     }
 
     #[test]
