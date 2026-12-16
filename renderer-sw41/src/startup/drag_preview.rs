@@ -2,7 +2,9 @@ use std::collections::BTreeMap;
 
 use font41::FontSystem;
 use font41::attrs::CellAttrs;
+use renderer41::paint::background_paint;
 use renderer41::paint::resolve_painted_cell;
+use renderer41::paint::terminal_base_paint;
 use renderer41::paint::visible_row_cols;
 use renderer41::text::truncate_label;
 use terminal41::TermSnapshot;
@@ -87,6 +89,7 @@ fn paint_terminal_thumbnail(
     const TOP: usize = TITLE_HEIGHT + 2;
     const COLS: usize = WIDTH - 2 * LEFT;
     const ROWS: usize = WINDOW_HEIGHT - TOP - 3;
+    let base = background_paint(terminal_base_paint(snap), 255, false).color;
     fill_rect(
         pixels,
         WIDTH,
@@ -95,7 +98,7 @@ fn paint_terminal_thumbnail(
         TITLE_HEIGHT as i32 - 1,
         WIDTH as i32 - 2,
         (WINDOW_HEIGHT - TITLE_HEIGHT) as i32,
-        pack_rgb(snap.palette.bg),
+        pack_rgb(base),
     );
     let source_cols = snap.viewport_cols.max(1) as usize;
     let source_rows = u64::from(snap.total_rows.max(1));
@@ -135,9 +138,9 @@ fn paint_terminal_thumbnail(
                 }
                 let cell =
                     resolve_painted_cell(snap, row, row.screen_row, col as u32, snap.cursor, false);
-                let bg = cell.fill_bg.map_or(snap.palette.bg, |fill| {
-                    renderer41::paint::background_paint(fill, 255, false).color
-                });
+                let bg = cell
+                    .fill_bg
+                    .map_or(base, |fill| background_paint(fill, 255, false).color);
                 let color = if has_mark {
                     blend_colors(bg, cell.fg.color, 0.72 * f32::from(cell.fg.alpha) / 255.)
                 } else {
@@ -219,6 +222,27 @@ mod tests {
 
     use super::super::tests::test_snapshot;
     use super::*;
+
+    #[test]
+    fn reverse_video_thumbnail_paints_resolved_base_in_empty_space() {
+        let mut term = terminal41::test_support::TestTerm::new(2, 2, 0, 16, 8);
+        term.process(
+            b"\x1b]10;#ff0000\x07\x1b]11;#0000ff\x07\
+              \x1b]21;transparent_background_color1=red@0.5\x07\x1b[?5h",
+        );
+        let (_, snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let mut snap = snapshots.output_buffer().as_ref().clone();
+        snap.cursor = None;
+        snap.rows.truncate(1);
+        let mut pixels = [0; WIDTH * WINDOW_HEIGHT];
+        paint_terminal_thumbnail(&mut pixels, &snap);
+
+        let top = TITLE_HEIGHT + 2;
+        let bottom = WINDOW_HEIGHT - 4;
+        assert_eq!(pixels[bottom * WIDTH + 3], 0x800000, "sampled cell");
+        assert_eq!(pixels[top * WIDTH + 1], 0x800000, "left padding");
+        assert_eq!(pixels[top * WIDTH + 3], 0x800000, "missing row");
+    }
 
     #[test]
     fn downsampling_keeps_text_on_the_last_row() {

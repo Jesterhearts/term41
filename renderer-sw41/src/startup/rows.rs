@@ -320,10 +320,10 @@ fn paint_decorations(
     let DrawableRow {
         row,
         top,
+        bottom,
         cell_w,
         visible_cols,
         block_cursor,
-        ..
     } = *drawable;
     for col in 0..visible_cols {
         let attrs = row.attrs[col as usize];
@@ -349,11 +349,13 @@ fn paint_decorations(
             (cell_x, top, cell_w, layout.cell_h),
             painted.fg.color,
             |(x, y, w, h), color| {
+                // The decoration's nominal height can round past the shared row
+                // edge.
                 fill_rect_rgba(
                     buffer,
                     width,
                     height,
-                    rect_i32(x, y, w, h),
+                    rect_from_edges(x, y.max(top), x + w, (y + h).min(bottom)),
                     color,
                     painted.fg.alpha,
                 );
@@ -378,23 +380,28 @@ pub(super) fn paint_cursor_overlay(
         ..
     } = *paint;
     let VisibleCursor { shape, text } = cursor;
-    for row in &snap.rows {
+    for DrawableRow {
+        row, top, bottom, ..
+    } in drawable_rows(paint, None)
+    {
         let Some(col) = text.column_on_row(row.screen_row, *shape) else {
             continue;
         };
-        if row_hidden_by_sticky_prompt(row, snap, layout) {
-            continue;
-        }
         let Some(([x, y, w, h], color)) =
             renderer41::paint::bar_cursor_rect(snap, row, col, *shape, layout)
         else {
             continue;
         };
+        let cursor_bottom = if *shape == CursorShape::Beam {
+            bottom
+        } else {
+            (y + h).min(bottom)
+        };
         fill_rect_rgba(
             buffer,
             width,
             height,
-            rect_i32(x, y, w, h),
+            rect_from_edges(x, y.max(top), x + w, cursor_bottom),
             color.color,
             color.alpha,
         );
@@ -476,6 +483,60 @@ mod tests {
                     assert_eq!(pixels[start..start + 8], [expected; 8]);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fractional_row_underlines_and_cursor_bars_stop_at_the_next_row() {
+        const WIDTH: usize = 16;
+        const HEIGHT: usize = 753;
+        const ROWS: u32 = 36;
+        let mut snap = test_snapshot(2, ROWS, &[17, 18]);
+        snap.cursor = Some((17, 1));
+        snap.palette.cursor = Some(Srgb::new(0, 255, 0));
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        row.attrs[0] = CellAttrs::SINGLE_UNDERLINE;
+        row.fg[0] = Srgb::new(255, 0, 0);
+        let next_row = Arc::make_mut(&mut snap.rows[1]);
+        next_row.bg.fill(Srgb::new(0, 0, 255));
+        next_row.bg_source.fill(ColorSource::Direct);
+        let pitch = FrameLayout::snapshot_row_pitch(20, true, HEIGHT as u32, &snap);
+        let layout = FrameLayout {
+            tab_bar_h: 30.0,
+            ..layout(8.0, pitch)
+        };
+        let paint = RowPaint {
+            snap: &snap,
+            layout: &layout,
+            width: WIDTH,
+            height: HEIGHT,
+            has_background_image: false,
+        };
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut glyph_cache = GlyphCache::new();
+        let mut pixels = [0; WIDTH * HEIGHT];
+        paint_backgrounds(&mut pixels, &paint, None);
+        paint_content(
+            &mut pixels,
+            &paint,
+            None,
+            &mut fonts,
+            &mut glyph_cache,
+            false,
+            false,
+            false,
+        );
+        let scanlines = pixels.as_chunks::<WIDTH>().0;
+        assert_eq!(scanlines[390][..8], [0xff0000; 8]);
+        assert_eq!(scanlines[391], [0x0000ff; WIDTH]);
+
+        for shape in [CursorShape::Beam, CursorShape::Underline] {
+            let mut pixels = pixels;
+            let cursor = visible_cursor(&snap, shape);
+            paint_cursor_overlay(&mut pixels, &paint, Some(&cursor));
+            let scanlines = pixels.as_chunks::<WIDTH>().0;
+            assert_eq!(scanlines[390][8], 0x00ff00, "{shape:?}");
+            assert_eq!(scanlines[391], [0x0000ff; WIDTH], "{shape:?}");
         }
     }
 
