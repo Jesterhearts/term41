@@ -514,6 +514,16 @@ impl Dispatch<wl_pointer::WlPointer, u32> for DragState {
                 ..
             } => {
                 seat.press_serial = (button == wl_pointer::ButtonState::Pressed).then_some(serial);
+                // If start_drag was ignored, the original pointer grab still
+                // delivers its release and there may be no data-source event.
+                if button == wl_pointer::ButtonState::Released
+                    && state
+                        .active
+                        .as_ref()
+                        .is_some_and(|drag| drag.seat == *name && !drag.drop_performed)
+                {
+                    state.cancel();
+                }
             }
             _ => {}
         }
@@ -650,7 +660,7 @@ wayland_client::delegate_noop!(DragState: ignore wl_data_device_manager::WlDataD
 
 #[cfg(test)]
 #[test]
-fn a_pointer_release_cannot_confirm_a_wayland_drop() {
+fn a_pointer_release_ends_an_unconfirmed_wayland_drag() {
     use std::os::unix::net::UnixStream;
 
     let (client, _server) = UnixStream::pair().unwrap();
@@ -708,7 +718,7 @@ fn a_pointer_release_cannot_confirm_a_wayland_drop() {
         completed: None,
     };
 
-    for order in [false, true] {
+    for cancel_before_release in [false, true] {
         state.active = Some(ActiveDrag {
             source,
             tab: TabId(1),
@@ -717,15 +727,16 @@ fn a_pointer_release_cannot_confirm_a_wayland_drop() {
             icon: None,
             drop_performed: false,
         });
-        if order {
-            release(&mut state);
+        if cancel_before_release {
+            data_event(&mut state, wl_data_source::Event::Cancelled);
         }
-        data_event(&mut state, wl_data_source::Event::Cancelled);
-        if !order {
-            release(&mut state);
-        }
+        release(&mut state);
         assert!(state.active.is_none());
         assert!(state.completed.is_none());
+        if !cancel_before_release {
+            data_event(&mut state, wl_data_source::Event::Cancelled);
+            assert!(state.completed.is_none());
+        }
     }
 
     state.active = Some(ActiveDrag {
@@ -737,6 +748,7 @@ fn a_pointer_release_cannot_confirm_a_wayland_drop() {
         drop_performed: false,
     });
     data_event(&mut state, wl_data_source::Event::DndDropPerformed);
+    release(&mut state);
     data_event(&mut state, wl_data_source::Event::Cancelled);
     assert!(
         state
