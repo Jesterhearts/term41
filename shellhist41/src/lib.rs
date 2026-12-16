@@ -930,22 +930,42 @@ where
     } else {
         program.to_owned()
     };
-    let mut command = Command::new(program);
+    let mut command = Command::new(&program);
     if let Some(environment) = context.environment {
         command
             .env_clear()
             .envs(environment.iter().map(|(k, v)| (k, v)));
     }
-    if let Some(cwd) = context.working_directory() {
+    let cwd = context.working_directory();
+    if let Some(cwd) = &cwd {
         command.current_dir(cwd);
     }
-    let mut child = command
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(ShellHistoryError::Command)?;
+        .stderr(Stdio::null());
+    let mut child = match command.spawn() {
+        Err(error)
+            if program.is_absolute()
+                && matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                )
+                && cwd.is_some_and(|cwd| !cwd.is_dir()) =>
+        {
+            // A provider can still read its history after the saved cwd has
+            // disappeared. Keep its executable and session environment.
+            let fallback = context
+                .home_directory()
+                .filter(|home| home.is_dir())
+                .or_else(|| env::current_dir().ok())
+                .ok_or(ShellHistoryError::Command(error))?;
+            command.current_dir(fallback).spawn()
+        }
+        result => result,
+    }
+    .map_err(ShellHistoryError::Command)?;
 
     let stdout = child.stdout.take().expect("child stdout is piped");
     let result = wait_for_command(&mut child, command_name, timeout, stdout);
@@ -1622,6 +1642,55 @@ mod tests {
             commands,
             (81..=100).map(|n| format!("entry {n}")).collect::<Vec<_>>()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reported_providers_refresh_after_the_launch_directory_is_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = env::temp_dir().join(format!("term41-provider-cwd-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let launch = root.join("launch");
+        fs::create_dir(&launch).unwrap();
+        let fish = root.join("fish");
+        fs::write(
+            &fish,
+            b"#!/bin/sh\n[ \"$(pwd -P)\" = \"$HOME\" ] && \
+              [ \"$fish_history\" = project ] && \
+              [ \"$XDG_DATA_HOME\" = \"$HOME/data\" ] || exit 1\nprintf 'fish entry\\000'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fish, fs::Permissions::from_mode(0o700)).unwrap();
+        let atuin = root.join("atuin");
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/atuin-provider.sh");
+        std::os::unix::fs::symlink(fixture, &atuin).unwrap();
+        let root = root.canonicalize().unwrap();
+        let history = root.join("data/fish/project_history");
+        let environment = [
+            ("HOME".into(), root.clone().into_os_string()),
+            ("SHELL".into(), fish.into_os_string()),
+        ];
+        let context = ShellHistoryContext {
+            environment: Some(&environment),
+            cwd: Some(&launch),
+        };
+        let options = ShellHistoryOptions {
+            max_entries: 20,
+            ..Default::default()
+        };
+        let fish_history = Some((history.as_path(), ShellHistorySource::Fish));
+        let atuin_history = Some((atuin.as_path(), ShellHistorySource::Atuin));
+
+        let before = load_reported_shell_history(context, &options, atuin_history).unwrap();
+        fs::remove_dir(&launch).unwrap();
+        let fish_entries = load_reported_shell_history(context, &options, fish_history);
+        let atuin_entries = load_reported_shell_history(context, &options, atuin_history);
+        fs::remove_dir_all(root).unwrap();
+
+        assert_eq!(fish_entries.unwrap()[0].command, "fish entry");
+        assert_eq!(atuin_entries.unwrap(), before);
     }
 
     #[cfg(unix)]

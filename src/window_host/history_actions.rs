@@ -497,11 +497,21 @@ fn shell_history_entries(
         return Vec::new();
     }
 
-    let reported = endpoint
-        .terminal
-        .lock()
-        .shell_prompt_history_file()
-        .cloned();
+    let (reported, provider_directory) = {
+        let terminal = endpoint.terminal.lock();
+        let reported = terminal.shell_prompt_history_file().cloned();
+        let provider_directory = if matches!(
+            reported,
+            Some(ShellHistoryFile::Fish(_) | ShellHistoryFile::Atuin(_))
+        ) {
+            terminal
+                .shell_prompt_directory()
+                .map(|(_, physical)| physical.to_owned())
+        } else {
+            None
+        };
+        (reported, provider_directory)
+    };
     if history.reported != reported {
         history.reported = reported.clone();
         history.loaded = None;
@@ -528,7 +538,7 @@ fn shell_history_entries(
     {
         let proxy = host.render.event_proxy.clone();
         let environment = history.environment.clone();
-        let directory = history.directory.clone();
+        let directory = provider_directory.or_else(|| history.directory.clone());
         let worker = thread::Builder::new()
             .name("shell-history".into())
             .spawn(move || {

@@ -134,10 +134,17 @@ fn fuzzy_history_deletion_entries(
         .iter()
         .enumerate()
         .filter_map(|(idx, entry)| {
-            let text = history_deletion_match_text(entry);
-            pattern
-                .score(Utf32Str::new(text.as_str(), &mut utf32_buf), &mut matcher)
-                .map(|score| HistoryDeletionMatch { idx, score })
+            let mut score_path = |cwd: &str| {
+                let text = format!("{} {cwd}", entry.command);
+                pattern.score(Utf32Str::new(text.as_str(), &mut utf32_buf), &mut matcher)
+            };
+            // Match the full query against one spelling at a time.
+            let mut score = score_path(&entry.cwd);
+            let logical_cwd = entry.logical_cwd.to_string_lossy();
+            if logical_cwd != entry.cwd {
+                score = score.max(score_path(&logical_cwd));
+            }
+            score.map(|score| HistoryDeletionMatch { idx, score })
         })
         .collect();
     matches.sort_by(|left, right| history_deletion_match_order(left, right, entries));
@@ -148,15 +155,6 @@ fn history_deletion_matcher() -> Matcher {
     let mut config = NucleoConfig::DEFAULT;
     config.prefer_prefix = true;
     Matcher::new(config)
-}
-
-fn history_deletion_match_text(entry: &HistoryDeletionEntry) -> String {
-    format!(
-        "{} {} {}",
-        entry.command,
-        entry.cwd,
-        entry.logical_cwd.display()
-    )
 }
 
 fn history_deletion_match_order(
@@ -222,6 +220,33 @@ mod tests {
     }
 
     #[test]
+    fn history_deletion_does_not_match_across_duplicate_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let store = history41::open(&root.path().join("history.sqlite3")).unwrap();
+        for command in ["echo hello", "pwd"] {
+            history41::store_command(
+                &store,
+                history41::StoreCommandRequest {
+                    command: command.into(),
+                    cwd: "/home/alice".into(),
+                    submitted_at: std::time::UNIX_EPOCH,
+                    retention: history41::HistoryRetention::default(),
+                    ignore_leading_space: true,
+                },
+            )
+            .unwrap();
+        }
+        let mut view = history_deletion_view(history41::all_commands(&store).unwrap());
+
+        set_history_deletion_query(&mut view, "echo".into());
+
+        let [idx] = view.displayed.as_slice() else {
+            panic!("expected only the matching command");
+        };
+        assert_eq!(view.entries[*idx].command, "echo hello");
+    }
+
+    #[test]
     fn history_deletion_scroll_clamps_to_visible_entries() {
         let mut view = history_deletion_test_view();
 
@@ -273,7 +298,9 @@ mod tests {
         .unwrap();
 
         let mut view = history_deletion_view(history41::all_commands(&store).unwrap());
-        set_history_deletion_query(&mut view, "submitted-alias".into());
+        set_history_deletion_query(&mut view, "physical submitted-alias".into());
+        assert!(view.displayed.is_empty());
+        set_history_deletion_query(&mut view, "cargo submitted-alias".into());
         let [idx] = view.displayed.as_slice() else {
             panic!("expected one reviewed command")
         };

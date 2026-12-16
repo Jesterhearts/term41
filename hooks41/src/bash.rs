@@ -70,10 +70,14 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       else
         enable -n pwd
         command pwd -P
-      fi && printf .
+      fi 2>/dev/null && printf .
     ); then
       __term41_physical=${__term41_physical%$'\n.'}
-      __term41_emit_history "$__term41_physical"
+    else
+      __term41_physical=
+    fi
+    __term41_emit_history "$__term41_physical"
+    if [[ -n $__term41_physical ]]; then
       if [[ $OSTYPE == msys* ]]; then
         __term41_physical="/$(/usr/bin/cygpath -m -- "$__term41_physical")"
       fi
@@ -89,14 +93,14 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     if [[ -n ${ATUIN_SESSION:-}${ATUIN_HISTORY_ID:-} ]]; then
       local __term41_atuin
       if __term41_atuin=$(type -P atuin); then
-        if [[ $__term41_atuin != /* ]]; then
+        if [[ $__term41_atuin != /* && -n $1 ]]; then
           __term41_atuin="$1/$__term41_atuin"
         fi
-        if [[ $OSTYPE == msys* ]]; then
-          __term41_atuin="/$(/usr/bin/cygpath -am -- "$__term41_atuin")" || return
+        if [[ $__term41_atuin == /* ]] &&
+           { [[ $OSTYPE != msys* ]] || __term41_atuin="/$(/usr/bin/cygpath -am -- "$__term41_atuin")"; }; then
+          printf '\033]133;H;atuin;file://localhost%s\007' "$(__term41_percent_encode_path "$__term41_atuin")"
+          return
         fi
-        printf '\033]133;H;atuin;file://localhost%s\007' "$(__term41_percent_encode_path "$__term41_atuin")"
-        return
       fi
     fi
     local __term41_history=${HISTFILE:-}
@@ -104,9 +108,19 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       printf '\033]133;H;disabled\007'
       return
     fi
+    # Without a physical base, an unresolved relative path must not fall back
+    # to the inherited HISTFILE in the terminal.
+    if [[ -z $1 && $__term41_history != /* ]] &&
+       ! [[ $OSTYPE == msys* && ( $__term41_history == [a-zA-Z]:[/\\]* || $__term41_history == \\\\* ) ]]; then
+      printf '\033]133;H;disabled\007'
+      return
+    fi
     if [[ $OSTYPE == msys* ]]; then
       # cygpath resolves relative paths from the actual process directory.
-      __term41_history="/$(/usr/bin/cygpath -am -- "$__term41_history")" || return
+      if ! __term41_history="/$(/usr/bin/cygpath -am -- "$__term41_history")"; then
+        printf '\033]133;H;disabled\007'
+        return
+      fi
     elif [[ $__term41_history != /* ]]; then
       __term41_history="$1/$__term41_history"
     fi
@@ -1197,6 +1211,58 @@ type -t __term41_prompt_command"#,
             physical.canonicalize().unwrap().display()
         )));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
+    fn bash_reports_history_after_its_working_directory_is_deleted() {
+        let root = create_temp_dir().unwrap();
+        fs::create_dir(root.join("work")).unwrap();
+        std::os::unix::fs::symlink("/bin/sh", root.join("atuin")).unwrap();
+        let quoted_root = root.to_string_lossy().replace('\'', r#"'\''"#);
+        let output = run_interactive_bash(
+            &format!(
+                "root='{quoted_root}'\nHISTFILE=\"$root/inherited\"\nHISTSIZE=100 \
+                 HISTFILESIZE=100\nHISTTIMEFORMAT=\nset -o history"
+            ),
+            "cd -- \"$root/work\" && command rmdir -- \"$root/work\"; unset \
+             HISTFILE\nHISTFILE=\"$root/absolute\"\nHISTFILE=relative\nPATH=\"$root:$PATH\" \
+             ATUIN_SESSION=test\nexit 0\n",
+        );
+        fs::remove_dir_all(&root).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = std::str::from_utf8(&output.stdout).unwrap();
+        let markers: Vec<_> = stdout
+            .split("\x1b]133;")
+            .skip(1)
+            .filter_map(|part| part.split_once('\x07').map(|(marker, _)| marker))
+            .collect();
+        let history: Vec<_> = markers
+            .iter()
+            .copied()
+            .filter(|marker| marker.starts_with("H;"))
+            .collect();
+        assert_eq!(history.len(), 5, "{stdout:?}");
+        assert!(history[0].ends_with("/inherited"), "{stdout:?}");
+        assert_eq!(history[1], "H;disabled");
+        assert!(history[2].starts_with("H;bash;file://localhost/"));
+        assert!(history[2].ends_with("/absolute"));
+        assert_eq!(history[3], "H;disabled");
+        assert!(history[4].starts_with("H;atuin;file://localhost/"));
+        assert!(history[4].ends_with("/atuin"));
+        assert_eq!(
+            markers
+                .iter()
+                .filter(|marker| marker.starts_with("P;"))
+                .count(),
+            1,
+            "{stdout:?}"
+        );
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("pwd:"),
+            "{output:?}"
+        );
     }
 
     #[cfg(unix)]
