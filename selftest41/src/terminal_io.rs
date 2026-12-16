@@ -261,13 +261,13 @@ impl TerminalSession {
                 )?;
                 out.flush()?;
             } else {
-                let cols = terminal::size()?.0;
+                let size = terminal::size()?;
                 let input = &mut self.input;
                 let mut read_reply = |request: &[u8], timeout| {
                     input.read_reply(&Reply::for_request(request)?, Instant::now() + timeout)
                 };
                 restore.reset = reset.then_some("\x1bc");
-                demo::run_demo(out, demo_id, capabilities, cols, &mut read_reply)?;
+                demo::run_demo(out, demo_id, capabilities, size, &mut read_reply)?;
             }
         }
         loop {
@@ -424,7 +424,7 @@ impl StringEnd {
 struct ReplyTail {
     pending: Option<(StringReplyKind, StringEnd, Instant)>,
     #[cfg(unix)]
-    clipboard_expected_until: Option<Instant>,
+    clipboard_reply_outstanding: bool,
     #[cfg(any(not(unix), test))]
     console_clipboard_prefix: Option<ConsoleClipboardPrefix>,
 }
@@ -450,7 +450,7 @@ impl ReplyTail {
         match frame {
             Some(frame) => self.start(frame.kind, frame.end),
             #[cfg(unix)]
-            None => self.clipboard_expected_until = Some(Instant::now() + REPLY_RECOVERY_TIMEOUT),
+            None => self.clipboard_reply_outstanding = true,
             #[cfg(not(unix))]
             None => {}
         }
@@ -463,7 +463,7 @@ impl ReplyTail {
     ) {
         #[cfg(unix)]
         if kind == StringReplyKind::Clipboard {
-            self.clipboard_expected_until = None;
+            self.clipboard_reply_outstanding = false;
         }
         self.pending = Some((kind, end, Instant::now() + REPLY_RECOVERY_TIMEOUT));
     }
@@ -480,7 +480,7 @@ impl ReplyTail {
         }
         #[cfg(unix)]
         if kind == StringReplyKind::Clipboard {
-            self.clipboard_expected_until = None;
+            self.clipboard_reply_outstanding = false;
         }
         Some(StringReplyFrame::new(kind, header))
     }

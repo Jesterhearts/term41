@@ -224,7 +224,7 @@ pub fn run_demo(
     out: &mut impl Write,
     demo: DemoId,
     capabilities: &CapabilityReport,
-    cols: u16,
+    (cols, rows): (u16, u16),
     read_reply: &mut ReadReplyFn<'_>,
 ) -> io::Result<()> {
     clear_screen(out)?;
@@ -251,7 +251,7 @@ pub fn run_demo(
         DemoId::Vt525Color => run_vt525_color_demo(out),
         DemoId::StatusLine => run_status_line_demo(out),
         DemoId::Macros => run_macro_demo(out, capabilities),
-        DemoId::PageMemory => run_page_demo(out, read_reply),
+        DemoId::PageMemory => run_page_demo(out, rows, read_reply),
         DemoId::Vt52 => run_vt52_demo(out),
     }?;
     write!(
@@ -451,7 +451,7 @@ fn identity_demo_fits_a_full_color_table_report_on_an_80_by_24_screen() {
             &mut output,
             DemoId::Identity,
             &capabilities,
-            80,
+            (80, 24),
             &mut |request, _| {
                 Ok(match request {
                     b"\x1b[c" => b"\x1b[?65;4;7c".to_vec(),
@@ -554,13 +554,19 @@ fn run_sgr_demo(out: &mut impl Write) -> io::Result<()> {
 fn run_charset_demo(out: &mut impl Write) -> io::Result<()> {
     heading(out, "Charset Engine")?;
     line(out, "ASCII:                +-- charset demo --+")?;
-    line(out, "DEC Special Graphics:\x1b(0 lqqqqqqqqqqqqqqqqqqk")?;
-    line(out, "\x1b(0                      x  locking shifts  x")?;
-    line(out, "\x1b(0                      mqqqqqqqqqqqqqqqqqqj")?;
     line(
         out,
-        "\x1b(BDEC Technical via G1/SO: \x1b)> \x0Eabc\x0F\x1b(B",
+        "DEC Special Graphics: \x1b(0lqqqqqqqqqqqqqqqqqqk\x1b(B",
     )?;
+    line(
+        out,
+        "                      \x1b(0x\x1b(B  locking shifts  \x1b(0x\x1b(B",
+    )?;
+    line(
+        out,
+        "                      \x1b(0mqqqqqqqqqqqqqqqqqqj\x1b(B",
+    )?;
+    line(out, "DEC Technical via G1/SO: \x1b)> \x0Eabc\x0F\x1b(B")?;
     line(out, "\x1b.AISO Latin-1 via G2/SS2: \x1bN!\x1b(B")?;
     line(out, "\x1b+%5DEC Supplemental via G3/SS3: \x1bO0\x1b(B")?;
     line(
@@ -582,6 +588,14 @@ fn charset_demo_designates_dec_supplemental_before_using_ss3() {
     run_charset_demo(&mut out).unwrap();
     let sample = b"\x1b+%5DEC Supplemental via G3/SS3: \x1bO0";
     assert!(out.windows(sample.len()).any(|window| window == sample));
+}
+
+#[test]
+fn charset_demo_prints_the_box_label_in_ascii() {
+    let mut out = Vec::new();
+    run_charset_demo(&mut out).unwrap();
+    let row = b"\x1b(0x\x1b(B  locking shifts  \x1b(0x\x1b(B\r\n";
+    assert!(out.windows(row.len()).any(|window| window == row));
 }
 
 #[cfg(windows)]
@@ -1210,9 +1224,17 @@ fn run_macro_demo(
 
 fn run_page_demo(
     out: &mut impl Write,
+    rows: u16,
     read_reply: &mut ReadReplyFn<'_>,
 ) -> io::Result<()> {
     heading(out, "VT420 Page Memory & Geometry")?;
+    if rows > 72 {
+        return line(
+            out,
+            "This demo needs a window with 72 rows or fewer to fit two pages. Resize and try \
+             again.",
+        );
+    }
     line(
         out,
         "Creating page memory, writing to page 2, then copying back to page 1.",
@@ -1237,10 +1259,19 @@ fn run_page_demo(
 #[test]
 fn page_memory_demo_copies_the_full_message() {
     let mut out = Vec::new();
-    run_page_demo(&mut out, &mut |_, _| Ok(Vec::new())).unwrap();
+    run_page_demo(&mut out, 72, &mut |_, _| Ok(Vec::new())).unwrap();
     let out = String::from_utf8(out).unwrap();
     assert!(out.contains("\x1b[6;1HThis text is on page 2."));
     assert!(out.contains("\x1b[6;1;6;23;2;10;1;1$v"));
+}
+
+#[test]
+fn page_memory_demo_explains_the_height_limit_before_selecting_pages() {
+    let mut out = Vec::new();
+    run_page_demo(&mut out, 73, &mut |_, _| panic!("demo should skip queries")).unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("72 rows or fewer"));
+    assert!(!out.contains("\x1b[2 P"));
 }
 
 fn run_vt52_demo(out: &mut impl Write) -> io::Result<()> {
