@@ -30,7 +30,7 @@ pub(crate) fn drain_host_reports(
     crate::io::clipboard::drain_clipboard_read(
         &mut terminal.clipboard,
         &mut terminal.pending_clipboard_read,
-        terminal.protocol.feature_permissions.clipboard.read,
+        &terminal.protocol.feature_permissions.clipboard,
         effects,
     );
 }

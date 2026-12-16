@@ -1,6 +1,7 @@
 //! Clipboard-to-host byte conversion helpers.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 use std::time::Instant;
@@ -11,11 +12,15 @@ use clip41::Clipboard;
 use clip41::ClipboardKind;
 use clip41::ClipboardRead;
 use clip41::PendingText;
+use clip41::WriteOutcome;
+use config41::ClipboardPermissions;
+use config41::PermissionPolicy;
+use parking_lot::Mutex;
 use vte_mode41::C1Mode;
 
 use crate::conformance;
 
-const READ_DEADLINE: Duration = Duration::from_secs(1);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(Debug)]
@@ -33,14 +38,54 @@ struct QueuedClipboardRead {
     deadline: Instant,
 }
 
+type WriteCompleted = Box<dyn FnOnce(WriteOutcome) + Send>;
+
+struct QueuedClipboardWrite {
+    kinds: Vec<ClipboardKind>,
+    text: String,
+    completed: Option<WriteCompleted>,
+    deadline: Instant,
+}
+
+impl std::fmt::Debug for QueuedClipboardWrite {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.debug_struct("QueuedClipboardWrite")
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug)]
+enum QueuedClipboardRequest {
+    Read(QueuedClipboardRead),
+    Write(QueuedClipboardWrite),
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct ClipboardReads {
     active: Option<PendingClipboardRead>,
-    waiting: VecDeque<QueuedClipboardRead>,
+    waiting: VecDeque<QueuedClipboardRequest>,
     retry_at: Option<Instant>,
 }
 
 impl ClipboardReads {
+    fn is_busy(&self) -> bool {
+        self.active.is_some() || !self.waiting.is_empty()
+    }
+
+    fn enqueue(
+        &mut self,
+        request: QueuedClipboardRequest,
+    ) -> bool {
+        if self.waiting.len() >= crate::effects::MAX_PERMISSION_REQUESTS {
+            return false;
+        }
+        self.waiting.push_back(request);
+        true
+    }
+
     pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
         self.active
             .as_ref()
@@ -93,12 +138,10 @@ pub(crate) fn begin_clipboard_read(
         selector,
         c1_mode,
         origin,
-        deadline: Instant::now() + READ_DEADLINE,
+        deadline: Instant::now() + REQUEST_TIMEOUT,
     };
-    if reads.active.is_some() || !reads.waiting.is_empty() {
-        if reads.waiting.len() < crate::effects::MAX_PERMISSION_REQUESTS {
-            reads.waiting.push_back(request);
-        } else {
+    if reads.is_busy() {
+        if !reads.enqueue(QueuedClipboardRequest::Read(request)) {
             debug!("Clipboard read queue is full");
         }
         return;
@@ -127,7 +170,73 @@ fn start_clipboard_read(
         Some(ClipboardRead::Ready(text)) => respond_to_read(&request, &text, output),
         None => {
             reads.retry_at = Some((Instant::now() + BUSY_RETRY_INTERVAL).min(request.deadline));
-            reads.waiting.push_front(request);
+            reads
+                .waiting
+                .push_front(QueuedClipboardRequest::Read(request));
+        }
+    }
+}
+
+pub(crate) fn begin_clipboard_write(
+    clipboard: &mut Clipboard,
+    reads: &mut ClipboardReads,
+    kinds: Vec<ClipboardKind>,
+    text: String,
+    completed: Option<WriteCompleted>,
+) -> bool {
+    if !reads.is_busy() {
+        return match completed {
+            Some(completed) => clipboard.write_text_async(kinds, text, completed),
+            None => clipboard.begin_write(kinds, text),
+        };
+    }
+    // The clipboard worker cannot order writes behind reads it has not seen.
+    reads.enqueue(QueuedClipboardRequest::Write(QueuedClipboardWrite {
+        kinds,
+        text,
+        completed,
+        deadline: Instant::now() + REQUEST_TIMEOUT,
+    }))
+}
+
+fn finish_queued_write(
+    clipboard: &mut Clipboard,
+    request: QueuedClipboardWrite,
+    policy: PermissionPolicy,
+    now: Instant,
+    output: &mut crate::TerminalEffects,
+) {
+    let permitted = match policy {
+        PermissionPolicy::Allow => true,
+        PermissionPolicy::Ask => request.completed.is_some(),
+        PermissionPolicy::Deny => false,
+    };
+    if !permitted || now >= request.deadline {
+        if let Some(completed) = request.completed {
+            completed(WriteOutcome::Failed);
+        } else if permitted {
+            output.bell = true;
+        }
+        return;
+    }
+
+    let Some(completed) = request.completed else {
+        output.bell |= !clipboard.begin_write(request.kinds, request.text);
+        return;
+    };
+    // Unlike a direct approval, a deferred rejection has no caller waiting
+    // for the result. Keep the callback available if the backend rejects it.
+    let completion = Arc::new(Mutex::new(Some(completed)));
+    let worker_completion = Arc::clone(&completion);
+    if !clipboard.write_text_async(request.kinds, request.text, move |outcome| {
+        let callback = worker_completion.lock().take();
+        if let Some(callback) = callback {
+            callback(outcome);
+        }
+    }) {
+        let callback = completion.lock().take();
+        if let Some(callback) = callback {
+            callback(WriteOutcome::Failed);
         }
     }
 }
@@ -135,15 +244,15 @@ fn start_clipboard_read(
 pub(crate) fn drain_clipboard_read(
     clipboard: &mut Clipboard,
     reads: &mut ClipboardReads,
-    policy: config41::PermissionPolicy,
+    permissions: &ClipboardPermissions,
     output: &mut crate::TerminalEffects,
 ) {
-    let permitted = |request: &QueuedClipboardRead| match policy {
-        config41::PermissionPolicy::Allow => true,
-        config41::PermissionPolicy::Ask => {
+    let permitted = |request: &QueuedClipboardRead| match permissions.read {
+        PermissionPolicy::Allow => true,
+        PermissionPolicy::Ask => {
             matches!(request.origin, ClipboardReadOrigin::Approved(..))
         }
-        config41::PermissionPolicy::Deny => false,
+        PermissionPolicy::Deny => false,
     };
     loop {
         let now = Instant::now();
@@ -164,10 +273,16 @@ pub(crate) fn drain_clipboard_read(
         let Some(request) = reads.waiting.pop_front() else {
             return;
         };
-        if permitted(&request) && now < request.deadline {
-            start_clipboard_read(clipboard, reads, request, output);
-        } else {
-            respond_to_read(&request, "", output);
+        match request {
+            QueuedClipboardRequest::Read(request)
+                if permitted(&request) && now < request.deadline =>
+            {
+                start_clipboard_read(clipboard, reads, request, output);
+            }
+            QueuedClipboardRequest::Read(request) => respond_to_read(&request, "", output),
+            QueuedClipboardRequest::Write(request) => {
+                finish_queued_write(clipboard, request, permissions.write, now, output);
+            }
         }
     }
 }
@@ -194,14 +309,14 @@ fn respond_to_read(
 }
 
 /// Start an approved OSC 52 operation without blocking the terminal.
-/// Immediate clipboard reads return their response. Platform reads wake the
-/// terminal worker, which delivers the response once the worker replies.
+/// Immediate clipboard reads return their response. Pending operations are
+/// delivered by the terminal worker.
 pub fn queue_approved_clipboard_request(
     terminal: &mut crate::Terminal,
     request: ClipboardRequest,
     terminal_thread: Option<std::thread::Thread>,
     foreground: Option<(pty_pipe41::PtyForeground, u32)>,
-    write_completed: impl FnOnce(clip41::WriteOutcome) + Send + 'static,
+    write_completed: impl FnOnce(WriteOutcome) + Send + 'static,
 ) -> Result<Vec<ClipboardReply>, &'static str> {
     let mut output = crate::TerminalEffects::default();
     let permissions = &terminal.protocol.feature_permissions.clipboard;
@@ -210,7 +325,7 @@ pub fn queue_approved_clipboard_request(
             kind,
             response_selector,
             c1_mode,
-        } if permissions.read != config41::PermissionPolicy::Deny => {
+        } if permissions.read != PermissionPolicy::Deny => {
             let Some((foreground, group)) = foreground else {
                 return Ok(Vec::new());
             };
@@ -224,13 +339,14 @@ pub fn queue_approved_clipboard_request(
                 &mut output,
             );
         }
-        ClipboardRequest::Write { kinds, text }
-            if permissions.write != config41::PermissionPolicy::Deny =>
-        {
-            if !terminal
-                .clipboard
-                .write_text_async(kinds, text, write_completed)
-            {
+        ClipboardRequest::Write { kinds, text } if permissions.write != PermissionPolicy::Deny => {
+            if !begin_clipboard_write(
+                &mut terminal.clipboard,
+                &mut terminal.pending_clipboard_read,
+                kinds,
+                text,
+                Some(Box::new(write_completed)),
+            ) {
                 return Err("Could not copy: clipboard worker is busy or unavailable");
             }
         }
@@ -358,6 +474,29 @@ mod tests {
     use super::*;
     use crate::test_support::TestTerm;
 
+    fn queued_read(
+        kind: ClipboardKind,
+        selector: &[u8],
+    ) -> QueuedClipboardRequest {
+        QueuedClipboardRequest::Read(QueuedClipboardRead {
+            kind,
+            selector: selector.to_vec(),
+            c1_mode: C1Mode::SevenBit,
+            origin: ClipboardReadOrigin::Automatic,
+            deadline: Instant::now() + Duration::from_secs(60),
+        })
+    }
+
+    fn clipboard_test_term(write: PermissionPolicy) -> TestTerm {
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = Clipboard::in_memory();
+        term.protocol.feature_permissions.clipboard = ClipboardPermissions {
+            read: PermissionPolicy::Allow,
+            write,
+        };
+        term
+    }
+
     #[test]
     fn queued_osc52_reads_reply_to_both_selections_in_order() {
         let mut clipboard = Clipboard::in_memory();
@@ -366,20 +505,8 @@ mod tests {
         let mut reads = ClipboardReads {
             active: None,
             waiting: [
-                QueuedClipboardRead {
-                    kind: ClipboardKind::Clipboard,
-                    selector: b"c".to_vec(),
-                    c1_mode: C1Mode::SevenBit,
-                    origin: ClipboardReadOrigin::Automatic,
-                    deadline: Instant::now() + READ_DEADLINE,
-                },
-                QueuedClipboardRead {
-                    kind: ClipboardKind::Primary,
-                    selector: b"p".to_vec(),
-                    c1_mode: C1Mode::SevenBit,
-                    origin: ClipboardReadOrigin::Automatic,
-                    deadline: Instant::now() + READ_DEADLINE,
-                },
+                queued_read(ClipboardKind::Clipboard, b"c"),
+                queued_read(ClipboardKind::Primary, b"p"),
             ]
             .into(),
             retry_at: None,
@@ -388,7 +515,10 @@ mod tests {
         drain_clipboard_read(
             &mut clipboard,
             &mut reads,
-            config41::PermissionPolicy::Allow,
+            &ClipboardPermissions {
+                read: PermissionPolicy::Allow,
+                write: PermissionPolicy::Allow,
+            },
             &mut responses,
         );
         assert_eq!(
@@ -396,6 +526,123 @@ mod tests {
             b"\x1b]52;c;Zmlyc3Q=\x1b\\\x1b]52;p;bmV4dA==\x1b\\"
         );
         assert!(reads.active.is_none() && reads.waiting.is_empty());
+    }
+
+    #[test]
+    fn queued_osc52_read_write_read_observe_old_then_new_contents() {
+        let mut term = clipboard_test_term(PermissionPolicy::Allow);
+        term.clipboard.set(ClipboardKind::Clipboard, "old");
+
+        // The platform worker finished the earlier read, but the next read
+        // has not reached it yet. Hold the retry during the next PTY batch.
+        term.pending_clipboard_read
+            .waiting
+            .push_back(queued_read(ClipboardKind::Clipboard, b"c"));
+        term.pending_clipboard_read.retry_at = Some(Instant::now() + Duration::from_secs(60));
+
+        term.process(b"\x1b]52;c;bmV3\x07\x1b]52;c;?\x07");
+        assert!(!term.effects.bell);
+        assert!(term.take_pending_output().is_empty());
+
+        term.pending_clipboard_read.retry_at = None;
+        term.process(b"");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b]52;c;b2xk\x1b\\\x1b]52;c;bmV3\x1b\\"
+        );
+        assert!(!term.effects.bell);
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("new")
+        );
+    }
+
+    #[test]
+    fn queued_osc52_writes_respect_the_current_policy_and_deadline() {
+        let now = Instant::now();
+        for (policy, deadline, expected_bell) in [
+            (PermissionPolicy::Ask, now + Duration::from_secs(60), false),
+            (PermissionPolicy::Deny, now + Duration::from_secs(60), false),
+            (PermissionPolicy::Allow, now, true),
+        ] {
+            let mut clipboard = Clipboard::in_memory();
+            let mut reads = ClipboardReads::default();
+            assert!(
+                reads.enqueue(QueuedClipboardRequest::Write(QueuedClipboardWrite {
+                    kinds: vec![ClipboardKind::Clipboard],
+                    text: "new".into(),
+                    completed: None,
+                    deadline,
+                }))
+            );
+            let mut output = crate::TerminalEffects::default();
+            drain_clipboard_read(
+                &mut clipboard,
+                &mut reads,
+                &ClipboardPermissions {
+                    read: PermissionPolicy::Allow,
+                    write: policy,
+                },
+                &mut output,
+            );
+            assert_eq!(clipboard.get(ClipboardKind::Clipboard).as_deref(), Some(""));
+            assert_eq!(output.bell, expected_bell);
+        }
+    }
+
+    #[test]
+    fn automatic_osc52_write_rings_bell_when_the_queue_is_full() {
+        let mut term = clipboard_test_term(PermissionPolicy::Allow);
+        term.pending_clipboard_read.retry_at = Some(Instant::now() + Duration::from_secs(60));
+        term.pending_clipboard_read
+            .waiting
+            .resize_with(crate::effects::MAX_PERMISSION_REQUESTS, || {
+                queued_read(ClipboardKind::Clipboard, b"c")
+            });
+
+        term.process(b"\x1b]52;c;bmV3\x07");
+        assert!(term.effects.bell);
+        assert_eq!(
+            term.pending_clipboard_read.waiting.len(),
+            crate::effects::MAX_PERMISSION_REQUESTS
+        );
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn approved_osc52_write_can_wait_behind_an_earlier_read() {
+        let mut term = clipboard_test_term(PermissionPolicy::Ask);
+        term.clipboard.set(ClipboardKind::Clipboard, "old");
+        term.pending_clipboard_read
+            .waiting
+            .push_back(queued_read(ClipboardKind::Clipboard, b"c"));
+        let (complete, outcome) = std::sync::mpsc::channel();
+        queue_approved_clipboard_request(
+            &mut term.inner,
+            ClipboardRequest::Write {
+                kinds: vec![ClipboardKind::Clipboard],
+                text: "new".into(),
+            },
+            None,
+            None,
+            move |outcome| complete.send(outcome).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        );
+
+        term.process(b"");
+        assert_eq!(term.take_pending_output(), b"\x1b]52;c;b2xk\x1b\\");
+        assert_eq!(outcome.try_recv(), Ok(WriteOutcome::LocalOnly));
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("new")
+        );
     }
 
     #[test]

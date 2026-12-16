@@ -111,7 +111,13 @@ pub(super) fn apply(
         },
         ClipboardAction::Write { kinds, text } => match clipboard_permissions.write {
             PermissionPolicy::Allow => {
-                if !clipboard.begin_write(kinds, text) {
+                if !crate::io::clipboard::begin_clipboard_write(
+                    clipboard,
+                    pending_read,
+                    kinds,
+                    text,
+                    None,
+                ) {
                     effects.bell = true;
                 }
             }
