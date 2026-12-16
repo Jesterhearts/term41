@@ -19,6 +19,7 @@ use commands41::CommandEditor;
 use config41::Config;
 use font41::FontSystem;
 use parking_lot::Mutex;
+use pty_pipe41::ExitStatus;
 use pty_pipe41::LaunchCommand;
 use pty_pipe41::Pty;
 use pty_pipe41::PtyGeometry;
@@ -338,6 +339,18 @@ impl LaunchCommandCompletion {
     }
 }
 
+fn notify_launch_command_exit(
+    completion: Option<&LaunchCommandCompletion>,
+    status: Option<&ExitStatus>,
+) {
+    if let Some(completion) = completion {
+        let code = status
+            .filter(|status| status.signal().is_none())
+            .map(ExitStatus::exit_code);
+        completion.child_exited(code);
+    }
+}
+
 pub(crate) fn pty_geometry(terminal: &Terminal) -> PtyGeometry {
     let viewport = terminal.viewport();
     PtyGeometry {
@@ -432,10 +445,7 @@ pub(crate) fn spawn_session(
             },
             terminal_thread_handle.clone(),
             move |_, status| {
-                if let (Some(completion), Some(status)) = (child_completion, &status) {
-                    let code = status.signal().is_none().then(|| status.exit_code());
-                    completion.child_exited(code);
-                }
+                notify_launch_command_exit(child_completion.as_ref(), status.as_ref());
                 *child_route.exit_status.lock() = status.map(|status| status.to_string());
                 child_route.exited.store(true, Ordering::Release);
                 unpark_thread_if_started(&child_route.view.lock().renderer);
@@ -592,6 +602,34 @@ pub(crate) fn spawn_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_command_completion_reports_an_unknown_exit_status() {
+        use std::sync::mpsc;
+
+        for endpoint_ready in [false, true] {
+            let (send, events) = mpsc::channel();
+            let id = TabId(1);
+            let completion = LaunchCommandCompletion {
+                id,
+                events: WindowEventSender::Headless(send),
+                state: Arc::new(Mutex::new(CompletionState::WaitingForEndpoint)),
+            };
+            if endpoint_ready {
+                completion.endpoint_ready();
+            }
+            notify_launch_command_exit(Some(&completion), None);
+            if !endpoint_ready {
+                assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+                completion.endpoint_ready();
+            }
+            assert!(matches!(
+                events.try_recv(),
+                Ok(AppEvent::Tab(tab, TabMessage::LaunchCommandFinished(None))) if tab == id
+            ));
+            assert!(matches!(events.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        }
+    }
 
     #[test]
     fn identical_reads_coalesce_only_within_each_foreground_group() {

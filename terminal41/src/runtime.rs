@@ -167,10 +167,7 @@ pub(crate) fn run_terminal_thread(
             break;
         }
 
-        if matches!(
-            drained,
-            Some(PtyOutputEnd::Eof | PtyOutputEnd::DrainTimeout)
-        ) {
+        if drained.is_some() {
             batch_effects
                 .extend(processor.finish_input(TerminalAccess::Shared(&mut terminal.lock())));
         }
@@ -471,6 +468,39 @@ mod tests {
             std::io::ErrorKind::BrokenPipe
         );
         drop(pty);
+    }
+
+    #[test]
+    fn pty_read_failure_flushes_a_trailing_legacy_byte() {
+        use std::sync::Arc;
+        use std::sync::mpsc;
+
+        use pty_pipe41::PtyOutputEnd;
+        use pty_pipe41::test_support::reader_with_ended_output;
+
+        let worker = crate::TerminalThread::new();
+        let reader = reader_with_ended_output(b"A\xe9", PtyOutputEnd::ReadFailed);
+        let mut terminal = TestTerm::new_80x24().inner;
+        let (publisher, mut output) = crate::terminal_snapshot_buffer(&mut terminal);
+        let (done, drained) = mpsc::channel();
+        worker
+            .spawn_with_shutdown(
+                "pty-read-failure-test".into(),
+                Arc::new(Mutex::new(terminal)),
+                reader,
+                publisher,
+                Box::new(|| {}),
+                Box::new(|_| {}),
+                Box::new(|_| {}),
+                Box::new(move |end| done.send(end).unwrap()),
+            )
+            .unwrap();
+        assert_eq!(
+            drained.recv_timeout(Duration::from_secs(5)).unwrap(),
+            crate::TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed)
+        );
+        output.update();
+        assert_eq!(output.read().rows[0].cells[..2], ["A", "\u{e9}"]);
     }
 
     #[cfg(unix)]
