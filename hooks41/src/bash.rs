@@ -229,7 +229,8 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   }
 
   __term41_install_debug() {
-    if [ -z "$1" ]; then
+    # Bash 5.3 in POSIX mode prints a reset command for an unset trap.
+    if [[ -z $1 || $1 == 'trap -- - DEBUG' ]]; then
       builtin trap '__term41_preexec "${FUNCNAME[0]-}" "$_"' DEBUG
       return
     fi
@@ -796,6 +797,27 @@ type -t __term41_prompt_command"#,
                 assert_eq!(stdout.matches("\x1b]133;D;0\x07").count(), 2);
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
+    fn bash_posix_startup_with_errexit_installs_an_unset_debug_trap() {
+        let output = run_interactive_bash(
+            "set -o posix\nset -e\ntrap - DEBUG\nshopt -u promptvars",
+            "printf 'startup-completed\\n'\nexit 0\n",
+        );
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(stdout.contains("startup-completed\n"), "{stdout:?}");
+        assert_eq!(
+            osc133_markers(&stdout),
+            [
+                "C;term41=;bash-history-unknown",
+                "D;0",
+                "C;term41=;bash-history-unknown"
+            ]
+        );
     }
 
     #[cfg(unix)]

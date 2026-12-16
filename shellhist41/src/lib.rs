@@ -559,7 +559,7 @@ fn bash_timestamp_offset(
 ) -> Option<usize> {
     let mut offset = 0;
     for raw_line in bytes.split_inclusive(|&byte| byte == b'\n') {
-        if is_bash_timestamp(raw_line, marker) {
+        if is_bash_timestamp(raw_line, marker, BashHistoryFormat::Lines) {
             return Some(offset);
         }
         offset += raw_line.len();
@@ -764,22 +764,23 @@ fn parse_bash_history(
 ) -> Vec<String> {
     let mut out = Vec::new();
     let mut lines = raw.split_inclusive(|&byte| byte == b'\n').peekable();
+    let is_timestamp = |line: &[u8]| is_bash_timestamp(line, marker, format);
     let mut push = |command: &[u8]| {
         if let Ok(command) = std::str::from_utf8(command) {
             push_history_command(&mut out, command);
         }
     };
-    while let Some(line) = lines.next_if(|line| !is_bash_timestamp(line, marker)) {
+    while let Some(line) = lines.next_if(|line| !is_timestamp(line)) {
         if format == BashHistoryFormat::Lines && line.ends_with(b"\n") {
             push(strip_line_ending(line));
         }
     }
     let mut record = Vec::new();
     while lines.next().is_some() {
-        if let Some(first) = lines.next_if(|line| !is_bash_timestamp(line, marker)) {
+        if let Some(first) = lines.next_if(|line| !is_timestamp(line)) {
             record.extend_from_slice(strip_line_ending(first));
             let mut multiline = false;
-            while let Some(line) = lines.next_if(|line| !is_bash_timestamp(line, marker)) {
+            while let Some(line) = lines.next_if(|line| !is_timestamp(line)) {
                 multiline = true;
                 record.push(b'\n');
                 record.extend_from_slice(strip_line_ending(line));
@@ -875,12 +876,19 @@ fn parse_null_or_line_separated_history(raw: &[u8]) -> Vec<String> {
 fn is_bash_timestamp(
     line: &[u8],
     marker: u8,
+    format: BashHistoryFormat,
 ) -> bool {
     line.ends_with(b"\n")
         && strip_line_ending(line)
             .strip_prefix(&[marker])
             .is_some_and(|timestamp| {
-                !timestamp.is_empty() && timestamp.iter().all(u8::is_ascii_digit)
+                !timestamp.is_empty()
+                    && timestamp.iter().all(u8::is_ascii_digit)
+                    // Unframed files can contain numeric lines in command text.
+                    // Look for the unpadded Unix seconds Bash could have written
+                    // since it added timestamp support, rather than any number.
+                    && (format != BashHistoryFormat::Unframed
+                        || ((10..=19).contains(&timestamp.len()) && timestamp[0] != b'0'))
             })
 }
 
@@ -1135,6 +1143,30 @@ mod tests {
     }
 
     #[test]
+    fn unframed_bash_numeric_payload_lines_are_not_timestamps() {
+        let raw = b"cat <<'EOF'\n#123\necho example\n#456\nEOF\n";
+        assert!(parse_bash_history(raw, b'#', BashHistoryFormat::Unframed).is_empty());
+        let mixed = [
+            b"#1700000000\necho earlier\n#1700000001\n".as_slice(),
+            raw,
+            b"#1700000002\necho final\n",
+        ]
+        .concat();
+        assert_eq!(
+            parse_bash_history(&mixed, b'#', BashHistoryFormat::Unframed),
+            ["echo earlier", "cat <<'EOF'\n#123\necho example\n#456\nEOF"]
+        );
+        assert_eq!(
+            parse_bash_history(
+                b"#123\necho earlier\n#456\necho final\n",
+                b'#',
+                BashHistoryFormat::Timestamped,
+            ),
+            ["echo earlier", "echo final"]
+        );
+    }
+
+    #[test]
     fn bash_history_does_not_treat_a_partial_line_as_a_record_boundary() {
         for format in [
             BashHistoryFormat::Lines,
@@ -1209,6 +1241,44 @@ mod tests {
             }
             fs::remove_file(&path).unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
+    fn bash_written_unframed_heredoc_does_not_add_history_entries() {
+        let path = env::temp_dir().join(format!("term41-bash-heredoc-{}", std::process::id()));
+        let script = r#"
+            {
+                unset HISTFILE HISTCONTROL HISTIGNORE
+                HISTSIZE=100
+                set -o history
+                history -c
+                shopt -s cmdhist lithist
+                histchars='!^#'
+                HISTTIMEFORMAT='%s '
+                history -s $'printf "first\nsecond"'
+                history -s 'echo last timestamped'
+                history -a "$1" || exit
+                unset HISTTIMEFORMAT
+                history -s $'cat <<EOF\n#123\necho example\n#456\nEOF'
+                history -a "$1"
+            }
+        "#;
+        let output = Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", script, "bash"])
+            .arg(&path)
+            .env_remove("BASH_ENV")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let raw = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert!(raw.ends_with(b"cat <<EOF\n#123\necho example\n#456\nEOF\n"));
+        assert_eq!(
+            parse_bash_history(&raw, b'#', BashHistoryFormat::Unframed),
+            ["printf \"first\nsecond\""]
+        );
     }
 
     #[test]
