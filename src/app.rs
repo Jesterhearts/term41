@@ -228,6 +228,7 @@ struct AppHost {
     wayland_lock_keys: Option<lock_keys::WaylandLockKeys>,
     next_window_generation: u64,
     last_focused: Option<WindowId>,
+    focus_serial: u64,
     #[cfg(any(target_os = "macos", test))]
     quit: quit::Quit,
     recording_warnings: VecDeque<String>,
@@ -325,6 +326,7 @@ impl AppHost {
             wayland_lock_keys: None,
             next_window_generation: 0,
             last_focused: None,
+            focus_serial: 0,
             #[cfg(any(target_os = "macos", test))]
             quit: quit::Quit::default(),
             recording_warnings: VecDeque::new(),
@@ -568,6 +570,73 @@ impl AppHost {
             }
         }
     }
+
+    fn dispatch_window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: WindowId,
+        event: WindowEvent,
+    ) {
+        #[cfg(target_os = "linux")]
+        self.dispatch_wayland_tab_drag();
+        #[cfg(target_os = "linux")]
+        if self.handle_wayland_drag_input(id, &event) {
+            return;
+        }
+        let Some(host) = self.windows.get(&id) else {
+            return;
+        };
+        let overlapping_bar = match &event {
+            WindowEvent::CursorMoved { position, .. } => {
+                self.overlapping_tab_bar(id, (*position).into())
+            }
+            WindowEvent::MouseInput {
+                state: winit::event::ElementState::Released,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => self.overlapping_tab_bar(id, host.mouse.pos),
+            _ => None,
+        };
+        if matches!(event, WindowEvent::Destroyed) {
+            self.close_window(id, Ok(()));
+            return;
+        }
+        let moved = matches!(event, WindowEvent::CursorMoved { .. });
+        let host = self.windows.get_mut(&id).unwrap();
+        if matches!(
+            event,
+            WindowEvent::Focused(true) | WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
+        ) && let Some(window) = host.window.as_deref()
+        {
+            let keys = lock_keys::native(window);
+            #[cfg(target_os = "linux")]
+            let keys = self
+                .wayland_lock_keys
+                .as_mut()
+                .map_or(keys, |keyboard| keyboard.read(window));
+            host.keyboard.lock_keys = keys;
+        }
+        host.handle_window_event(event, overlapping_bar.is_some());
+        #[cfg(target_os = "linux")]
+        if moved {
+            self.maybe_start_wayland_tab_drag(id);
+        }
+        if moved {
+            self.update_desktop_tab_drag(event_loop, id, overlapping_bar);
+        } else if self
+            .desktop_tab_drag
+            .as_ref()
+            .is_some_and(|drag| drag.source.id == id)
+            && self.windows[&id]
+                .render
+                .input_state
+                .lock()
+                .tab_drag
+                .is_none()
+        {
+            self.clear_desktop_tab_drag(id);
+        }
+    }
 }
 
 fn show_pending_toast<'a>(
@@ -611,69 +680,11 @@ impl ApplicationHandler<AppEvent> for AppHost {
             self.handle_pending_window_event(id, event);
             return;
         }
-        #[cfg(target_os = "linux")]
-        self.dispatch_wayland_tab_drag();
-        #[cfg(target_os = "linux")]
-        if self.handle_wayland_drag_input(id, &event) {
-            return;
+        if matches!(event, WindowEvent::Focused(true)) && self.windows.contains_key(&id) {
+            self.focus_serial += 1;
+            self.last_focused = Some(id);
         }
-        let Some(host) = self.windows.get(&id) else {
-            return;
-        };
-        let overlapping_bar = match &event {
-            WindowEvent::CursorMoved { position, .. } => {
-                self.overlapping_tab_bar(id, (*position).into())
-            }
-            WindowEvent::MouseInput {
-                state: winit::event::ElementState::Released,
-                button: winit::event::MouseButton::Left,
-                ..
-            } => self.overlapping_tab_bar(id, host.mouse.pos),
-            _ => None,
-        };
-        match event {
-            WindowEvent::Focused(true) => self.last_focused = Some(id),
-            WindowEvent::Destroyed => {
-                self.close_window(id, Ok(()));
-                return;
-            }
-            _ => {}
-        }
-        let moved = matches!(event, WindowEvent::CursorMoved { .. });
-        let host = self.windows.get_mut(&id).unwrap();
-        if matches!(
-            event,
-            WindowEvent::Focused(true) | WindowEvent::KeyboardInput { .. } | WindowEvent::Ime(_)
-        ) && let Some(window) = host.window.as_deref()
-        {
-            let keys = lock_keys::native(window);
-            #[cfg(target_os = "linux")]
-            let keys = self
-                .wayland_lock_keys
-                .as_mut()
-                .map_or(keys, |keyboard| keyboard.read(window));
-            host.keyboard.lock_keys = keys;
-        }
-        host.handle_window_event(event, overlapping_bar.is_some());
-        #[cfg(target_os = "linux")]
-        if moved {
-            self.maybe_start_wayland_tab_drag(id);
-        }
-        if moved {
-            self.update_desktop_tab_drag(event_loop, id, overlapping_bar);
-        } else if self
-            .desktop_tab_drag
-            .as_ref()
-            .is_some_and(|drag| drag.source.id == id)
-            && self.windows[&id]
-                .render
-                .input_state
-                .lock()
-                .tab_drag
-                .is_none()
-        {
-            self.clear_desktop_tab_drag(id);
-        }
+        self.dispatch_window_event(event_loop, id, event);
     }
 
     fn user_event(

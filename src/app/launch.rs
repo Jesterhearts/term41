@@ -20,7 +20,6 @@ use font41::FontSystem;
 use parking_lot::Mutex;
 use pty_pipe41::LaunchCommand;
 use renderer_sw41::StartupPresenter;
-use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalPosition;
 use winit::dpi::PhysicalSize;
 use winit::dpi::Size;
@@ -164,6 +163,7 @@ struct PendingSurface {
     render_settings: RenderRestartSettings,
     start_time: Instant,
     size: StartupSize,
+    focus_serial: u64,
     input_events: Vec<WindowEvent>,
     pointer: Option<PhysicalPosition<f64>>,
 }
@@ -623,6 +623,7 @@ fn create_pending_surface(
     shell: Option<StartingShell>,
     start_time: Instant,
     app_started: Instant,
+    focus_serial: u64,
 ) -> Result<(PendingSurface, WindowConfiguration), LaunchReply> {
     prepared.reconcile_config(config41::config());
     let config = &prepared.config;
@@ -683,6 +684,7 @@ fn create_pending_surface(
         render_settings,
         start_time,
         size,
+        focus_serial,
         input_events: Vec::new(),
         pointer: None,
     };
@@ -1072,10 +1074,15 @@ impl AppHost {
                 .expect("pending window event");
             self.cancel_window_launch(pending.requester.as_ref(), &pending.phase);
         } else {
-            self.pending_windows
+            let pending = self
+                .pending_windows
                 .get_mut(&id)
-                .expect("pending window event")
-                .handle_event(event, Instant::now());
+                .expect("pending window event");
+            if matches!(event, WindowEvent::Focused(true)) {
+                self.focus_serial += 1;
+                pending.surface.focus_serial = self.focus_serial;
+            }
+            pending.handle_event(event, Instant::now());
         }
     }
 
@@ -1180,30 +1187,37 @@ impl AppHost {
         start_time: Instant,
     ) -> Result<WindowAddress, Box<dyn std::error::Error>> {
         let prepared = prepare_window(cwd, start, environment, umask);
-        create_pending_surface(event_loop, prepared, None, start_time, self.start_time)
-            .and_then(|(surface, config)| {
-                let (prepared, _) = config.settle(&surface);
-                debug_assert!(
-                    prepared.command.is_none(),
-                    "tab transfers already have a PTY"
-                );
-                let address = self.allocate_window_address(surface.window.id());
-                self.open_prepared_window(
-                    event_loop,
-                    surface,
-                    address,
-                    SpawnedSession {
-                        prepared,
-                        session: None,
-                    },
-                )
-            })
-            .map_err(|reply| match reply {
-                LaunchReply::Failed(error) | LaunchReply::PossiblyStarted(error) => {
-                    io::Error::other(error).into()
-                }
-                _ => unreachable!("opening a window only returns failure replies as errors"),
-            })
+        create_pending_surface(
+            event_loop,
+            prepared,
+            None,
+            start_time,
+            self.start_time,
+            self.focus_serial,
+        )
+        .and_then(|(surface, config)| {
+            let (prepared, _) = config.settle(&surface);
+            debug_assert!(
+                prepared.command.is_none(),
+                "tab transfers already have a PTY"
+            );
+            let address = self.allocate_window_address(surface.window.id());
+            self.open_prepared_window(
+                event_loop,
+                surface,
+                address,
+                SpawnedSession {
+                    prepared,
+                    session: None,
+                },
+            )
+        })
+        .map_err(|reply| match reply {
+            LaunchReply::Failed(error) | LaunchReply::PossiblyStarted(error) => {
+                io::Error::other(error).into()
+            }
+            _ => unreachable!("opening a window only returns failure replies as errors"),
+        })
     }
 
     fn open_prepared_window(
@@ -1218,6 +1232,7 @@ impl AppHost {
             mut presenter,
             render_settings,
             size,
+            focus_serial,
             input_events,
             pointer,
             start_time,
@@ -1394,17 +1409,37 @@ impl AppHost {
             .map_err(|error| LaunchReply::PossiblyStarted(error.to_string()))?;
         self.running_renderers.insert(address);
         self.windows.insert(id, host);
-        if focused
-            && !input_events
-                .iter()
-                .any(|event| matches!(event, WindowEvent::Focused(_)))
-        {
-            self.window_event(event_loop, id, WindowEvent::Focused(true));
+        if self.reconcile_startup_focus(id, focus_serial, focused, &input_events) {
+            self.dispatch_window_event(event_loop, id, WindowEvent::Focused(true));
         }
         for event in input_events {
-            self.window_event(event_loop, id, event);
+            self.dispatch_window_event(event_loop, id, event);
         }
         Ok(address)
+    }
+
+    fn reconcile_startup_focus(
+        &mut self,
+        id: WindowId,
+        focus_serial: u64,
+        focused: bool,
+        input_events: &[WindowEvent],
+    ) -> bool {
+        let synthesize_focus = focused
+            && !input_events
+                .iter()
+                .any(|event| matches!(event, WindowEvent::Focused(_)));
+        // Replay focus for the new host's input state, but keep app-wide focus
+        // ordered by when the native events arrived.
+        if focus_serial == self.focus_serial
+            && (synthesize_focus
+                || input_events
+                    .iter()
+                    .any(|event| matches!(event, WindowEvent::Focused(true))))
+        {
+            self.last_focused = Some(id);
+        }
+        synthesize_focus
     }
 
     fn spawn_window_session(
@@ -1520,7 +1555,14 @@ impl AppHost {
         } else {
             None
         };
-        match create_pending_surface(event_loop, prepared, shell, start_time, self.start_time) {
+        match create_pending_surface(
+            event_loop,
+            prepared,
+            shell,
+            start_time,
+            self.start_time,
+            self.focus_serial,
+        ) {
             Ok((surface, config)) => {
                 self.pending_windows.insert(
                     surface.window.id(),
@@ -1794,7 +1836,7 @@ impl AppHost {
     }
 
     fn reply_to_window_request(
-        &self,
+        &mut self,
         requester: &WindowRequester,
         reply: LaunchReply,
     ) {
@@ -1812,8 +1854,22 @@ impl AppHost {
                     }
                     LaunchReply::Opened | LaunchReply::Retry => return,
                 };
-                proxy.send_event(WindowMessage::ShowToast(message));
+                self.report_local_window_failure(proxy.address, message, io::stderr());
             }
+        }
+    }
+
+    fn report_local_window_failure(
+        &mut self,
+        address: WindowAddress,
+        message: String,
+        mut diagnostic: impl io::Write,
+    ) {
+        if let Some(host) = self.live_window_mut(address) {
+            let _ = host.handle_message(WindowMessage::ShowToast(message));
+        } else {
+            let _ = writeln!(diagnostic, "term41: {message}");
+            self.exit_status = ExitCode::FAILURE;
         }
     }
 }
@@ -1882,7 +1938,8 @@ mod tests {
         let (events, replies) = mpsc::channel();
         let now = Instant::now();
         let mut app = AppHost::new(WindowEventSender::Headless(events.clone()), None, None, now);
-        let requester = WindowProxy::headless(events);
+        let (source, _) = add_quit_test_window(&mut app, 1);
+        let requester = app.windows[&source.id].render.event_proxy.clone();
         let canceled = Arc::new(AtomicBool::new(false));
         app.preparing_local_windows.insert(
             0,
@@ -1892,18 +1949,73 @@ mod tests {
                 canceled: canceled.clone(),
             },
         );
+        app.close_window(source.id, Ok(()));
         assert!(!app.windows_finished());
 
         app.expire_local_window_preparations(now);
         assert!(app.windows_finished());
         assert!(canceled.load(Ordering::Acquire));
         assert!(app.finish_local_preparation(0, now).is_none());
-        assert!(matches!(
-            replies.try_recv(),
-            Ok(AppEvent::Window(_, WindowMessage::ShowToast(message)))
-                if message.contains("Timed out preparing the window")
-        ));
+        assert_eq!(app.exit_status, ExitCode::FAILURE);
         assert!(replies.try_recv().is_err());
+    }
+
+    #[test]
+    fn local_failure_diagnostic_survives_reuse_of_the_requesting_window_id() {
+        let (events, _) = mpsc::channel();
+        let now = Instant::now();
+        let mut app = AppHost::new(WindowEventSender::Headless(events), None, None, now);
+        let (source, _) = add_quit_test_window(&mut app, 1);
+        let address = WindowAddress {
+            generation: 2,
+            ..source
+        };
+        app.windows
+            .get_mut(&source.id)
+            .unwrap()
+            .render
+            .event_proxy
+            .address = address;
+        let mut diagnostic = Vec::new();
+
+        app.report_local_window_failure(
+            source,
+            "Could not open window: test error".into(),
+            &mut diagnostic,
+        );
+
+        assert_eq!(diagnostic, b"term41: Could not open window: test error\n");
+        assert_eq!(app.exit_status, ExitCode::FAILURE);
+        assert!(
+            app.windows[&address.id]
+                .render
+                .input_state
+                .lock()
+                .toast
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn buffered_focus_cannot_override_newer_native_focus() {
+        let (events, _) = mpsc::channel();
+        let mut app = AppHost::new(
+            WindowEventSender::Headless(events),
+            None,
+            None,
+            Instant::now(),
+        );
+        let pending = WindowId::from(1);
+        let active = WindowId::from(2);
+        app.focus_serial = 2;
+        app.last_focused = Some(active);
+        let buffered = [WindowEvent::Focused(true), WindowEvent::Focused(false)];
+
+        assert!(!app.reconcile_startup_focus(pending, 1, false, &buffered));
+        assert_eq!(app.last_focused, Some(active));
+
+        assert!(!app.reconcile_startup_focus(pending, 2, false, &buffered));
+        assert_eq!(app.last_focused, Some(pending));
     }
 
     #[test]
@@ -1942,7 +2054,7 @@ mod tests {
 
     #[test]
     fn a_launch_waits_for_a_first_frame_and_consumes_presentation_once() {
-        let (mut window, replies) = crate::window_host::headless_host();
+        let (mut window, _) = crate::window_host::headless_host();
         let address = window.render.event_proxy.address;
         let now = Instant::now();
         window.startup.software_only = true;
@@ -1962,19 +2074,23 @@ mod tests {
                 .is_err()
         );
 
-        let proxy = window.render.event_proxy.clone();
-        let mut app = AppHost::new(proxy.event_sender(), None, None, now);
+        let mut app = AppHost::new(window.render.event_proxy.event_sender(), None, None, now);
+        let (source, _) = add_quit_test_window(&mut app, 1);
+        let requester = app.windows[&source.id].render.event_proxy.clone();
         app.windows.insert(address.id, window);
         app.pending_presentations
-            .insert(address, Some(WindowRequester::Local(proxy)));
+            .insert(address, Some(WindowRequester::Local(requester)));
         app.window_presented(address);
         app.window_presented(address);
         app.close_window(address.id, Ok(()));
         assert!(app.pending_presentations.is_empty());
         assert!(
-            !replies
-                .try_iter()
-                .any(|event| matches!(event, AppEvent::Window(_, WindowMessage::ShowToast(_))))
+            app.windows[&source.id]
+                .render
+                .input_state
+                .lock()
+                .toast
+                .is_none()
         );
     }
 
@@ -2007,13 +2123,15 @@ mod tests {
 
     #[test]
     fn failure_before_the_first_frame_uses_the_launch_reply() {
-        let (window, replies) = crate::window_host::headless_host();
+        let (window, _) = crate::window_host::headless_host();
+        let address = window.render.event_proxy.address;
         let proxy = window.render.event_proxy.clone();
-        let address = proxy.address;
         let mut app = AppHost::new(proxy.event_sender(), None, None, Instant::now());
+        let (source, _) = add_quit_test_window(&mut app, 1);
+        let requester = app.windows[&source.id].render.event_proxy.clone();
         app.windows.insert(address.id, window);
         app.pending_presentations
-            .insert(address, Some(WindowRequester::Local(proxy)));
+            .insert(address, Some(WindowRequester::Local(requester)));
         app.close_window(
             address.id,
             Err("software: could not present the first frame"),
@@ -2021,11 +2139,17 @@ mod tests {
 
         assert_eq!(app.exit_status, ExitCode::FAILURE);
         assert!(app.window_failure_diagnostic.is_none());
-        assert!(replies.try_iter().any(|event| matches!(
-            event,
-            AppEvent::Window(_, WindowMessage::ShowToast(message))
-                if message.contains("software: could not present the first frame")
-        )));
+        assert!(
+            app.windows[&source.id]
+                .render
+                .input_state
+                .lock()
+                .toast
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("software: could not present the first frame")
+        );
     }
 
     #[test]
@@ -2193,10 +2317,11 @@ mod tests {
 
     #[test]
     fn local_session_timeout_cancels_the_worker_and_reports_the_possible_start() {
-        let (events, replies) = mpsc::channel();
+        let (events, _) = mpsc::channel();
         let now = Instant::now();
-        let mut app = AppHost::new(WindowEventSender::Headless(events.clone()), None, None, now);
-        let requester = WindowProxy::headless(events);
+        let mut app = AppHost::new(WindowEventSender::Headless(events), None, None, now);
+        let (source, _) = add_quit_test_window(&mut app, 1);
+        let requester = app.windows[&source.id].render.event_proxy.clone();
         let setup = SessionSetup::new(requester.address, None, now);
         app.finish_expired_session(
             &setup,
@@ -2204,12 +2329,12 @@ mod tests {
             setup.deadline,
         );
         assert!(setup.canceled.load(Ordering::Acquire));
-        assert!(matches!(
-            replies.try_recv(),
-            Ok(AppEvent::Window(_, WindowMessage::ShowToast(message)))
-                if message.contains("shell may have started")
-                    && message.contains("Timed out during session setup")
-        ));
+        {
+            let input = app.windows[&source.id].render.input_state.lock();
+            let message = &input.toast.as_ref().unwrap().text;
+            assert!(message.contains("shell may have started"));
+            assert!(message.contains("Timed out during session setup"));
+        }
         assert_eq!(app.exit_status, ExitCode::SUCCESS);
         app.finish_expired_session(&setup, None, setup.deadline);
         assert_eq!(app.exit_status, ExitCode::FAILURE);
@@ -2425,16 +2550,23 @@ mod tests {
         let mut config = WindowConfiguration::new(prepared, InitialSizing::Complete, now);
         config.shell = Some(shell);
         let phase = WindowLaunchPhase::Configuring(Box::new(config));
-        let (events, messages) = mpsc::channel();
-        let requester = WindowRequester::Local(WindowProxy::headless(events.clone()));
+        let (events, _) = mpsc::channel();
         let mut app = AppHost::new(WindowEventSender::Headless(events), None, None, now);
+        let (source, _) = add_quit_test_window(&mut app, 1);
+        let requester = WindowRequester::Local(app.windows[&source.id].render.event_proxy.clone());
         app.cancel_window_launch(Some(&requester), &phase);
         drop(phase);
-        assert!(matches!(
-            messages.try_recv(),
-            Ok(AppEvent::Window(_, WindowMessage::ShowToast(message)))
-                if message.contains("shell may have started")
-        ));
+        assert!(
+            app.windows[&source.id]
+                .render
+                .input_state
+                .lock()
+                .toast
+                .as_ref()
+                .unwrap()
+                .text
+                .contains("shell may have started")
+        );
         assert!(matches!(
             replies.recv_timeout(Duration::from_secs(5)),
             Err(mpsc::RecvTimeoutError::Disconnected)
