@@ -66,16 +66,30 @@ pub(crate) struct PasteTerminalState {
     bracketed: bool,
     phase: terminal41::ShellIntegrationPhase,
     prompt: Option<u64>,
+    // Job control can redirect input before new prompt metadata arrives.
+    foreground: Option<u32>,
 }
 
 impl PasteTerminalState {
-    pub(super) fn capture(terminal: &Terminal) -> Self {
+    pub(super) fn capture(
+        terminal: &Terminal,
+        endpoint: &InputEndpoint,
+    ) -> Self {
         Self {
             alternate: terminal.on_alt_screen(),
             bracketed: terminal.modes.bracketed_paste,
             phase: terminal.metadata.shell_integration_phase,
             prompt: terminal.shell_prompt_id(),
+            foreground: endpoint.foreground.process_group(),
         }
+    }
+
+    pub(super) fn matches(
+        self,
+        terminal: &Terminal,
+        endpoint: &InputEndpoint,
+    ) -> bool {
+        !endpoint.route.exited.load(Ordering::Acquire) && Self::capture(terminal, endpoint) == self
     }
 }
 
@@ -94,13 +108,8 @@ enum PendingPasteInput {
 }
 
 enum TerminalPastePhase {
-    Reading {
-        foreground: Option<u32>,
-    },
-    Reviewing {
-        foreground: Option<u32>,
-        review: RawPasteReview,
-    },
+    Reading,
+    Reviewing(RawPasteReview),
 }
 
 impl PendingLocalPaste {
@@ -112,13 +121,11 @@ impl PendingLocalPaste {
         }
     }
 
-    fn review(&self) -> Option<(&RawPasteReview, Option<u32>)> {
-        let PendingPasteInput::Terminal(TerminalPastePhase::Reviewing { foreground, review }) =
-            &self.input
-        else {
+    fn review(&self) -> Option<&RawPasteReview> {
+        let PendingPasteInput::Terminal(TerminalPastePhase::Reviewing(review)) = &self.input else {
             return None;
         };
-        Some((review, *foreground))
+        Some(review)
     }
 }
 
@@ -206,16 +213,12 @@ pub(crate) fn request_local_paste(
     let proxy = host.render.event_proxy.clone();
     let requested_at = Instant::now();
     let (target, input) = match destination {
-        LocalPasteDestination::Terminal => {
-            let target = PasteTerminalState::capture(&terminal);
-            let foreground = endpoint.foreground.process_group();
-            (
-                LocalPasteTarget::Terminal(target),
-                PendingPasteInput::Terminal(TerminalPastePhase::Reading { foreground }),
-            )
-        }
+        LocalPasteDestination::Terminal => (
+            LocalPasteTarget::Terminal(PasteTerminalState::capture(&terminal, endpoint)),
+            PendingPasteInput::Terminal(TerminalPastePhase::Reading),
+        ),
         LocalPasteDestination::Editor => (
-            LocalPasteTarget::Editor(PasteTerminalState::capture(&terminal)),
+            LocalPasteTarget::Editor(PasteTerminalState::capture(&terminal, endpoint)),
             PendingPasteInput::Editor(Vec::new()),
         ),
         LocalPasteDestination::Search => (
@@ -397,13 +400,13 @@ pub(super) fn advance_raw_paste_review(
     if pending.requested_at != requested_at {
         return;
     }
-    let Some((review, foreground)) = pending.review() else {
+    let Some(review) = pending.review() else {
         return;
     };
     if review.can_advance(now, reviewed_bytes)
-        && raw_paste_target_matches(endpoint, target, foreground)
+        && raw_paste_target_matches(endpoint, target)
         && let Some(PendingLocalPaste {
-            input: PendingPasteInput::Terminal(TerminalPastePhase::Reviewing { review, .. }),
+            input: PendingPasteInput::Terminal(TerminalPastePhase::Reviewing(review)),
             ..
         }) = &mut endpoint.pending_local_paste
     {
@@ -424,7 +427,7 @@ pub(crate) fn expire_local_pastes(
             continue;
         };
         let review = pending.review();
-        let deadline = review.map_or(pending.requested_at + LOCAL_PASTE_TIMEOUT, |(review, _)| {
+        let deadline = review.map_or(pending.requested_at + LOCAL_PASTE_TIMEOUT, |review| {
             review.deadline
         });
         if now >= deadline || (review.is_some() && endpoint.route.exited.load(Ordering::Acquire)) {
@@ -566,17 +569,16 @@ pub(crate) fn finish_local_paste(
             }
             (
                 LocalPasteTarget::Terminal(target),
-                PendingPasteInput::Terminal(TerminalPastePhase::Reading { foreground }),
+                PendingPasteInput::Terminal(TerminalPastePhase::Reading),
             ) if !target.bracketed && text.contains(['\r', '\n']) => {
                 if text.len() > MAX_RAW_PASTE_REVIEW_BYTES {
                     Err("Multiline paste is too large to review without bracketed paste")
-                } else if !raw_paste_target_matches(endpoint, target, *foreground) {
-                    Err("Paste canceled because the terminal state changed")
+                } else if !raw_paste_target_matches(endpoint, target) {
+                    Err(PASTE_TARGET_CHANGED)
                 } else {
-                    pending.input = PendingPasteInput::Terminal(TerminalPastePhase::Reviewing {
-                        foreground: *foreground,
-                        review: RawPasteReview::new(requested_at),
-                    });
+                    pending.input = PendingPasteInput::Terminal(TerminalPastePhase::Reviewing(
+                        RawPasteReview::new(requested_at),
+                    ));
                     endpoint.pending_local_paste = Some(pending);
                     super::request_permission(
                         host,
@@ -592,8 +594,8 @@ pub(crate) fn finish_local_paste(
             }
             (
                 LocalPasteTarget::Terminal(target),
-                PendingPasteInput::Terminal(TerminalPastePhase::Reading { foreground }),
-            ) => finish_terminal_paste(endpoint, target, &text, *foreground),
+                PendingPasteInput::Terminal(TerminalPastePhase::Reading),
+            ) => finish_terminal_paste(endpoint, target, &text),
             _ => unreachable!("the clipboard reply matched the pending paste destination"),
         }
     } else {
@@ -635,12 +637,8 @@ pub(super) fn raw_paste_pending(
 fn raw_paste_target_matches(
     endpoint: &InputEndpoint,
     target: PasteTerminalState,
-    foreground: Option<u32>,
 ) -> bool {
-    let terminal = endpoint.terminal.lock();
-    PasteTerminalState::capture(&terminal) == target
-        && !endpoint.route.exited.load(Ordering::Acquire)
-        && endpoint.foreground.process_group() == foreground
+    target.matches(&endpoint.terminal.lock(), endpoint)
 }
 
 pub(super) fn resolve_raw_paste(
@@ -657,7 +655,7 @@ pub(super) fn resolve_raw_paste(
     let active = host.input.active_tab == Some(tab_id);
     let endpoint = host.input.endpoints.get_mut(&tab_id).unwrap();
     let pending = endpoint.pending_local_paste.take().unwrap();
-    let (review, foreground) = pending.review().unwrap();
+    let review = pending.review().unwrap();
     let devices = (&mut host.keyboard, &mut host.mouse);
     let result = if decision == PermissionDecision::Deny {
         Err("Multiline paste canceled")
@@ -667,9 +665,9 @@ pub(super) fn resolve_raw_paste(
         || host.input.closing_tabs.contains(&tab_id)
         || host.input.pending_tab_focus.is_some()
     {
-        Err("Paste canceled because the terminal state changed")
+        Err(PASTE_TARGET_CHANGED)
     } else {
-        finish_terminal_paste(endpoint, target, text, foreground)
+        finish_terminal_paste(endpoint, target, text)
     };
     if let Err(reason) = result {
         let canceled = cancel_pending_paste(endpoint, &pending, devices, tab_id);
@@ -684,14 +682,10 @@ fn finish_terminal_paste(
     endpoint: &mut InputEndpoint,
     target: PasteTerminalState,
     text: &str,
-    foreground: Option<u32>,
 ) -> Result<(), &'static str> {
     let mut terminal = endpoint.terminal.lock();
-    if PasteTerminalState::capture(&terminal) != target
-        || endpoint.route.exited.load(Ordering::Acquire)
-        || endpoint.foreground.process_group() != foreground
-    {
-        return Err("Paste canceled because the terminal state changed");
+    if !target.matches(&terminal, endpoint) {
+        return Err(PASTE_TARGET_CHANGED);
     }
     let bytes = apply_host_input(
         &mut terminal,
@@ -789,7 +783,8 @@ fn replay_editor_actions(
 ) {
     let mut actions = actions.into_iter();
     while let Some(action) = actions.next() {
-        if PasteTerminalState::capture(&host.input.endpoints[&tab_id].terminal.lock()) != target {
+        let endpoint = &host.input.endpoints[&tab_id];
+        if !target.matches(&endpoint.terminal.lock(), endpoint) {
             show_toast(
                 host,
                 "Queued editor actions canceled because the terminal state changed",
@@ -882,24 +877,23 @@ mod tests {
 
         let (mut endpoint, _pty) =
             endpoint_with_pending_submission(TabId(1), TestTerm::new_80x24());
-        let target = PasteTerminalState::capture(&endpoint.terminal.lock());
-        let foreground = endpoint.foreground.process_group();
+        let target = PasteTerminalState::capture(&endpoint.terminal.lock(), &endpoint);
         let stale = PasteTerminalState {
             bracketed: !target.bracketed,
             ..target
         };
         assert_eq!(
-            finish_terminal_paste(&mut endpoint, stale, "later", foreground),
+            finish_terminal_paste(&mut endpoint, stale, "later"),
             Err("Paste canceled because the terminal state changed")
         );
         assert_eq!(
-            finish_terminal_paste(&mut endpoint, target, "", foreground),
+            finish_terminal_paste(&mut endpoint, target, ""),
             Err("Clipboard paste contained no usable text")
         );
         endpoint.writer.begin_deferred_write().unwrap();
         let reservations = reserve_remaining_input(&mut endpoint.writer);
         assert_eq!(
-            finish_terminal_paste(&mut endpoint, target, "later", foreground),
+            finish_terminal_paste(&mut endpoint, target, "later"),
             Err("Could not paste: terminal input is full or closed; queued input canceled")
         );
         drop(reservations);
@@ -1209,8 +1203,7 @@ mod tests {
             .as_mut()
             .unwrap();
         pending.requested_at = requested_at;
-        let PendingPasteInput::Terminal(TerminalPastePhase::Reviewing { review, .. }) =
-            &mut pending.input
+        let PendingPasteInput::Terminal(TerminalPastePhase::Reviewing(review)) = &mut pending.input
         else {
             panic!("expected an active paste review");
         };
@@ -2262,6 +2255,37 @@ mod tests {
         fixture.deliver_clipboard_reply();
         fixture.expect_toast(
             "Paste canceled because the terminal state changed; queued input canceled",
+        );
+        assert_eq!(fixture.capture_input(), PTY_MARKER);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_group_change_cancels_editor_paste_and_dependent_input() {
+        use super::super::test_support::ready_echo_pty;
+
+        let mut fixture = EditorPastePty::with_draft();
+        let (other, _pty, _reader) = ready_echo_pty(TabId(2), TestTerm::new_80x24().inner);
+        let original_group = fixture.endpoint().foreground.process_group().unwrap();
+        assert_ne!(other.foreground.process_group().unwrap(), original_group);
+
+        fixture.request_paste("one");
+        fixture.type_key(Key::Named(NamedKey::Enter));
+        fixture
+            .host
+            .input
+            .endpoints
+            .get_mut(&fixture.tab)
+            .unwrap()
+            .foreground = other.foreground;
+        fixture.deliver_clipboard_reply();
+
+        fixture.expect_toast(
+            "Paste canceled because the terminal state changed; queued input canceled",
+        );
+        assert_eq!(
+            fixture.host.render.input_state.lock().command_editor_views[&fixture.tab].text,
+            "echo "
         );
         assert_eq!(fixture.capture_input(), PTY_MARKER);
     }

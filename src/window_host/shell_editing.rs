@@ -141,8 +141,9 @@ impl ShellEditPolicy {
     fn paste_target_changed(
         &self,
         terminal: &Terminal,
+        endpoint: &InputEndpoint,
     ) -> bool {
-        matches!(self, Self::Paste(expected) if *expected != PasteTerminalState::capture(terminal))
+        matches!(self, Self::Paste(expected) if !expected.matches(terminal, endpoint))
     }
 }
 
@@ -170,7 +171,7 @@ pub(super) fn prepare_editor_paste(
     expected: Option<PasteTerminalState>,
 ) -> Result<Option<(PasteTerminalState, CommandEditorContext)>, &'static str> {
     let terminal = endpoint.terminal.lock();
-    let target = PasteTerminalState::capture(&terminal);
+    let target = PasteTerminalState::capture(&terminal, endpoint);
     if expected.is_some_and(|expected| expected != target) {
         return Err(PASTE_TARGET_CHANGED);
     }
@@ -402,7 +403,7 @@ pub(crate) fn sync_shell_input(
         return Ok(false);
     }
     let terminal = target.terminal.lock();
-    if policy.paste_target_changed(&terminal) {
+    if policy.paste_target_changed(&terminal, target) {
         drop(terminal);
         restore_shell_editor(target);
         return Err(PASTE_TARGET_CHANGED);
@@ -479,7 +480,7 @@ pub(crate) fn sync_shell_input(
     match edit {
         Ok((mut edit, suffix, cursor_after_edit)) => {
             let mut terminal = target.terminal.lock();
-            if policy.paste_target_changed(&terminal) {
+            if policy.paste_target_changed(&terminal, target) {
                 drop(terminal);
                 restore_shell_editor(target);
                 return Err(PASTE_TARGET_CHANGED);
@@ -1045,7 +1046,7 @@ pub(super) mod tests {
         let timeout = Duration::from_secs(5);
         endpoint.hooked_shell = Some(hooks41::Shell::Fish);
         adopt_shell_input(&mut endpoint);
-        let paste_target = PasteTerminalState::capture(&endpoint.terminal.lock());
+        let paste_target = PasteTerminalState::capture(&endpoint.terminal.lock(), &endpoint);
         let settings = EditorSettings::default();
         let command = "echo 'hello'";
 
