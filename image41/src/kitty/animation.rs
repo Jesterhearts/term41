@@ -221,11 +221,23 @@ fn playback_position(
             }
             return position;
         }
-        if last {
-            if image.mode == PlaybackMode::Loading {
+        if image.mode == PlaybackMode::Loading {
+            // Keep the last visible frame as the playhead while waiting.
+            // The expired gap lets playback advance as soon as a timed frame
+            // arrives.
+            let next = position.index + 1;
+            let Some(offset) = image.frames[next..]
+                .iter()
+                .position(|frame| !frame.gap.is_zero())
+            else {
                 position.elapsed = gap;
                 return position;
-            }
+            };
+            elapsed -= gap;
+            position.index = next + offset;
+            continue;
+        }
+        if last {
             position.completed_loops = position.completed_loops.saturating_add(1);
             if image
                 .loop_limit
@@ -278,18 +290,25 @@ fn clamp_elapsed_to_gap(
     }
 }
 
-fn displayed_frame(
-    image: &StoredImage,
+fn select_frame(
+    image: &mut StoredImage,
     index: usize,
-) -> usize {
-    if image.mode != PlaybackMode::Stopped && image.frames[index].gap.is_zero() {
-        // A gapless tail in loading mode is retained as data, not displayed.
-        return image.frames[..=index]
+    now: Instant,
+) {
+    image.current = index;
+    image.started_at = now;
+    if image.mode == PlaybackMode::Loading
+        && image.frames[index..]
+            .iter()
+            .all(|frame| frame.gap.is_zero())
+        && let Some(previous) = image.frames[..index]
             .iter()
             .rposition(|frame| !frame.gap.is_zero())
-            .unwrap_or(image.current);
+    {
+        // Seeking into a gapless tail waits after the last timed frame.
+        image.current = previous;
+        image.started_at = now - image.frames[previous].gap;
     }
-    index
 }
 
 #[derive(Clone, Copy)]
@@ -394,8 +413,7 @@ impl KittyImageStore {
     ) -> Option<KittyPresentation<'_>> {
         let image = self.images.get(&id)?;
         let position = playback_position(image, now);
-        let index = displayed_frame(image, position.index);
-        let frame = &image.frames[index];
+        let frame = &image.frames[position.index];
         Some(KittyPresentation {
             image: &frame.image,
             revision: frame.revision,
@@ -517,19 +535,9 @@ impl KittyImageStore {
         let selected = frame_index(cmd.columns, image.frames.len()).ok();
         let affected = frame_index(cmd.rows, image.frames.len()).ok();
         settle_playback(image, now);
-        let displayed = displayed_frame(image, image.current);
         if let Some(index) = affected {
             image.frames[index].gap = frame_gap(cmd.z_index, image.frames[index].gap);
             clamp_elapsed_to_gap(image, index, now);
-        }
-        if let Some(index) = selected
-            // Reselecting the visible frame while waiting at a gapless tail
-            // must leave playback at the tail. Stopping selects exact pixels.
-            && (index != displayed || cmd.width == 1)
-            && index != image.current
-        {
-            image.current = index;
-            image.started_at = now;
         }
         if cmd.width != 0 {
             let mode = match cmd.width {
@@ -542,9 +550,11 @@ impl KittyImageStore {
             }
             image.mode = mode;
             image.completed_loops = 0;
-            if mode == PlaybackMode::Stopped && selected.is_none() {
-                image.current = displayed;
-            }
+        }
+        if let Some(index) = selected
+            && index != image.current
+        {
+            select_frame(image, index, now);
         }
         if cmd.height != 0 {
             image.loop_limit = (cmd.height > 1).then_some(u64::from(cmd.height - 1));
@@ -629,17 +639,7 @@ impl KittyImageStore {
         if index < image.current {
             image.current -= 1;
         } else if index == image.current {
-            image.current = index.min(image.frames.len() - 1);
-            image.started_at = if image.mode == PlaybackMode::Loading
-                && index == image.frames.len()
-                && removed.gap.is_zero()
-            {
-                // Playback was already waiting for a new frame. The preceding
-                // frame's gap has expired even if it is now the last frame.
-                now - image.frames[image.current].gap
-            } else {
-                now
-            };
+            select_frame(image, index.min(image.frames.len() - 1), now);
         }
         self.mark_image_updated(id);
         Ok(())

@@ -24,6 +24,11 @@ pub(crate) struct PendingKittyRoot {
     pub(crate) placement_id: Option<u32>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PendingKittyDisplay {
+    pub(crate) z_index: i32,
+}
+
 pub fn is_kitty_unicode_placeholder_cell(cell: &str) -> bool {
     cell.starts_with(KITTY_UNICODE_PLACEHOLDER)
 }

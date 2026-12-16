@@ -521,6 +521,7 @@ mod tests {
             "d=I,i=7,p=1suffix",
             "d=I,i=7,p=4294967296",
             "d=I,i=7suffix",
+            " d=i,i=7",
             "d=",
             "d=All",
             "d=P,x=1,y=invalid",

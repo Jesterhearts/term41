@@ -158,10 +158,18 @@ pub fn parse_command(payload: &[u8]) -> KittyCommand {
         cmd.malformed_delete_selector = missing_identity
             || control.split(|&byte| byte == b',').any(|field| {
                 let mut parts = field.splitn(2, |&byte| byte == b'=');
-                let Some(&[key]) = parts.next() else {
+                let raw_key = parts.next().unwrap_or_default();
+                let [key] = raw_key.trim_ascii() else {
                     return false;
                 };
-                malformed_delete_field(key, parts.next().unwrap_or_default())
+                // The parser ignores padded keys. Treat them as malformed
+                // rather than falling back to a broader delete.
+                let value = if raw_key.len() == 1 {
+                    parts.next().unwrap_or_default()
+                } else {
+                    &[]
+                };
+                malformed_delete_field(*key, value)
             });
     }
     cmd
@@ -394,6 +402,9 @@ mod tests {
     fn delete_selectors_require_complete_numbers_in_range() {
         for command in [
             b"p=1suffix,a=d,d=I,i=7".as_slice(),
+            b"a=d, d=i,i=7",
+            b"a=d,d =i,i=7",
+            b"a=d,d=I,i=7, p=1",
             b"a=d,d=i",
             b"a=d,d=I,I=7",
             b"a=d,d=I,i=0",

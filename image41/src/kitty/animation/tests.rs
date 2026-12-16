@@ -310,6 +310,31 @@ fn reselecting_the_displayed_frame_at_a_gapless_loading_tail_keeps_waiting() {
 }
 
 #[test]
+fn clearing_the_gap_of_a_waiting_loading_frame_keeps_it_visible() {
+    let now = Instant::now();
+    for edit_pixels in [false, true] {
+        let mut store = store();
+        append(&mut store, [0, 255, 0, 255], "z=-1", now);
+        control(&mut store, "s=2,r=1,z=100", now);
+        let later = now + Duration::from_secs(1);
+
+        assert_eq!(pixels(&store, later), [255, 0, 0, 255]);
+        let expected = if edit_pixels {
+            append(&mut store, [255, 255, 255, 255], "r=1,z=-1", later);
+            [255, 255, 255, 255]
+        } else {
+            control(&mut store, "r=1,z=-1", later);
+            [255, 0, 0, 255]
+        };
+        assert_eq!(pixels(&store, later), expected);
+        assert_eq!(store.presentation(7, later).unwrap().next_frame_in, None);
+
+        append(&mut store, [0, 0, 255, 255], "z=100", later);
+        assert_eq!(pixels(&store, later), [0, 0, 255, 255]);
+    }
+}
+
+#[test]
 fn loading_waits_without_redraws_and_resumes_when_a_frame_arrives() {
     let now = Instant::now();
     let mut store = store();

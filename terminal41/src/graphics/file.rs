@@ -22,6 +22,7 @@ use crate::Screen;
 use crate::Terminal;
 use crate::TerminalLimits;
 use crate::Viewport;
+use crate::image::PendingKittyDisplay;
 use crate::image::PendingKittyRoot;
 use crate::image::PlacementParent;
 use crate::screen;
@@ -35,6 +36,7 @@ pub struct KittyFileRequest {
     limits: TerminalLimits,
     policy_generation: u64,
     root: Option<KittyRootRevision>,
+    physical_display: Option<Arc<PendingKittyDisplay>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -132,7 +134,16 @@ pub(super) fn record_file_requests(
 ) {
     let root = replacement_id(cmd);
     let pending = &mut terminal.images.pending_kitty_roots;
+    let displays = &mut terminal.images.pending_kitty_displays;
     for request in requests {
+        if cmd.action == b'T' && !cmd.virtual_placement {
+            displays.retain(|ticket| ticket.strong_count() > 0);
+            let ticket = Arc::new(PendingKittyDisplay {
+                z_index: cmd.z_index,
+            });
+            displays.push(Arc::downgrade(&ticket));
+            request.physical_display = Some(ticket);
+        }
         if let Some(key) = root {
             pending.retain(|_, ticket| ticket.strong_count() > 0);
             let placement_id = (cmd.action == b'T').then_some(cmd.placement_id);
@@ -153,11 +164,10 @@ pub(super) fn record_file_requests(
 
 pub(super) fn invalidate_pending_physical_displays(terminal: &mut Terminal) {
     // A deferred physical display has no placement to remove yet.
-    terminal.images.kitty_display_generation =
-        terminal.images.kitty_display_generation.wrapping_add(1);
+    terminal.images.pending_kitty_displays.clear();
 }
 
-pub(super) fn invalidate_deleted_roots(
+pub(super) fn invalidate_deleted_file_requests(
     terminal: &mut Terminal,
     cmd: &KittyCommand,
 ) {
@@ -192,6 +202,11 @@ pub(super) fn invalidate_deleted_roots(
                             .is_some_and(|root| root.placement_id.is_none()))
             });
         }
+        b'z' => terminal.images.pending_kitty_displays.retain(|ticket| {
+            ticket
+                .upgrade()
+                .is_some_and(|display| display.z_index != cmd.z_index)
+        }),
         _ => {}
     }
 }
@@ -220,7 +235,6 @@ pub(super) enum KittyFileAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct KittyDisplayTarget {
     screen_epoch: u64,
-    physical_display_generation: Option<u64>,
     document_base: u64,
     grid_size: (u32, u32),
     pub(super) anchor: Option<KittyPlacementAnchor>,
@@ -230,7 +244,6 @@ pub(super) struct KittyDisplayTarget {
 
 pub(super) fn display_target(
     screen_epoch: u64,
-    kitty_display_generation: u64,
     cmd: &KittyCommand,
     screen: &Screen,
     viewport: &Viewport,
@@ -253,7 +266,6 @@ pub(super) fn display_target(
     };
     Ok(KittyDisplayTarget {
         screen_epoch,
-        physical_display_generation: (!cmd.virtual_placement).then_some(kitty_display_generation),
         document_base: screen::active_block_document_base(screen),
         grid_size: (viewport.cols, viewport.rows),
         anchor: (!cmd.virtual_placement)
@@ -292,6 +304,7 @@ pub(super) fn make_file_request(
         limits,
         policy_generation,
         root: None,
+        physical_display: None,
     }))
 }
 
@@ -440,19 +453,27 @@ pub(crate) fn apply_decoded_kitty_file_request(
         }
         (KittyFileAction::Transmit { target }, decoded) => {
             let screen_epoch = terminal.images.screen_epoch;
+            let deleted = request.physical_display.is_some_and(|ticket| {
+                let ticket = Arc::downgrade(&ticket);
+                !terminal
+                    .images
+                    .pending_kitty_displays
+                    .iter()
+                    .any(|pending| pending.ptr_eq(&ticket))
+            });
             let state = KittyTransmissionState::borrow(terminal);
             if decoded.is_some()
                 && let Some(target) = &target
-                && display_target(
-                    screen_epoch,
-                    state.kitty_display_generation,
-                    &cmd,
-                    state.screen,
-                    state.viewport,
-                    state.store,
-                )
-                .as_ref()
-                    != Ok(target)
+                && (deleted
+                    || display_target(
+                        screen_epoch,
+                        &cmd,
+                        state.screen,
+                        state.viewport,
+                        state.store,
+                    )
+                    .as_ref()
+                        != Ok(target))
             {
                 send_kitty_response(
                     &cmd,
@@ -845,12 +866,62 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn deleting_a_layer_cancels_only_pending_physical_displays_on_that_layer() {
+        let pixels = [255, 0, 0, 255];
+        let path = write_temp_payload("deleted-layer", &pixels);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        for selector in ['z', 'Z'] {
+            let mut term = TestTerm::new_80x24();
+            let mut requests = Vec::new();
+            for options in [
+                "a=T,i=47,p=9,z=3",
+                "a=T,I=8,z=3",
+                "a=T,i=48,p=9,z=-3",
+                "a=t,i=49,z=3",
+                "a=T,i=50,p=9,z=3,U=1,c=1,r=1",
+            ] {
+                term.process(
+                    format!("\x1b_G{options},t=f,f=32,s=1,v=1,C=1;{encoded}\x1b\\").as_bytes(),
+                );
+                requests.push(term.effects.kitty_file_requests.pop().unwrap());
+            }
+            term.process(format!("\x1b_Ga=d,d={selector},z=3\x1b\\").as_bytes());
+            let replies: Vec<_> = requests
+                .into_iter()
+                .map(|request| term.inner.apply_kitty_file_request(request).host_bytes)
+                .collect();
+            assert_eq!(
+                replies,
+                [
+                    b"\x1b_Gi=47,p=9;ENOENT\x1b\\".as_slice(),
+                    b"\x1b_Gi=0,I=8;ENOENT\x1b\\",
+                    b"\x1b_Gi=48,p=9;OK\x1b\\",
+                    b"\x1b_Gi=49;OK\x1b\\",
+                    b"\x1b_Gi=50,p=9;OK\x1b\\",
+                ]
+            );
+            assert!(term.kitty_images().get(47).is_none());
+            assert!(term.kitty_images().virtual_placement(50, 9).is_some());
+            assert_eq!(visible_images(&term).len(), 1);
+            let response = submit_kitty_transmission(
+                &mut term,
+                "a=T,f=32,s=1,v=1,i=47,p=9,z=3,C=1",
+                &pixels,
+                Some(&path),
+            );
+            assert_eq!(response, b"\x1b_Gi=47,p=9;OK\x1b\\");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn mismatched_kitty_delete_identity_preserves_stored_and_pending_displays() {
         let path = write_temp_payload("mismatched-delete-identity", &[0, 255, 0, 255]);
         let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
         for (setup, id, delete, error) in [
             ("i=7", 7, "d=N,i=7", b"\x1b_Gi=7;EINVAL\x1b\\".as_slice()),
             ("I=7", 1, "d=I,I=7", b"\x1b_Gi=0,I=7;EINVAL\x1b\\"),
+            ("i=7", 7, " d=i,i=7", b"\x1b_Gi=7;EINVAL\x1b\\"),
         ] {
             let mut term = TestTerm::new_80x24();
             term.process(
