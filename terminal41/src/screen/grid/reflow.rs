@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::iter::Peekable;
 use std::ops::Range;
 use std::vec::IntoIter;
@@ -38,7 +39,12 @@ pub(crate) fn reflow_rows(
         .iter()
         .any(|row| row.sized_text.iter().any(|slice| slice.size.rows() > 1))
     {
-        reflow_mixed_rows(grid, new_width, positions);
+        let max_rows = if new_width < grid.rows[0].len() {
+            max_rows
+        } else {
+            usize::MAX
+        };
+        reflow_mixed_rows(grid, new_width, positions, max_rows);
     } else {
         reflow_linear_rows(grid, new_width, positions, max_rows);
     }
@@ -99,6 +105,7 @@ fn reflow_mixed_rows(
     grid: &mut Grid,
     new_width: u32,
     positions: &mut [Position],
+    max_rows: usize,
 ) {
     // Do not split a soft-wrapped line or the rows occupied by a rectangle.
     // Unrelated lines can still use the ordinary row reflow.
@@ -125,8 +132,12 @@ fn reflow_mixed_rows(
     }
 
     let mut source = std::mem::take(&mut grid.rows).into_iter();
-    let mut output = std::collections::VecDeque::new();
+    let mut output = VecDeque::new();
     let mut start = 0;
+    // Positions include discarded rows. The resize caller subtracts the
+    // front trim when resolving them in the retained grid.
+    let mut destination_start = 0;
+    let popped_at_start = grid.total_popped;
     let source_positions = positions.to_vec();
     for (end, has_multiline) in segments {
         grid.rows.extend(source.by_ref().take(end - start));
@@ -145,19 +156,51 @@ fn reflow_mixed_rows(
                 }
             })
             .collect::<Vec<_>>();
+        let popped_before = grid.total_popped;
         if has_multiline {
-            multiline::reflow(grid, new_width, &mut segment_positions);
+            multiline::reflow(grid, new_width, &mut segment_positions, max_rows);
         } else {
-            reflow_linear_rows(grid, new_width, &mut segment_positions, usize::MAX);
+            reflow_linear_rows(grid, new_width, &mut segment_positions, max_rows);
         }
         for (index, mut position) in segment_indices.into_iter().zip(segment_positions) {
-            position.row += output.len();
+            position.row += destination_start;
             positions[index] = position;
         }
-        output.append(&mut grid.rows);
+        let segment_popped = grid.total_popped - popped_before;
+        destination_start += segment_popped + grid.rows.len();
+
+        // Keep both the completed output and the current segment bounded,
+        // then free any displaced rows before appending the segment.
+        let mut segment = std::mem::replace(&mut grid.rows, output);
+        if segment_popped > 0 {
+            // The segment already filled the budget. Its last popped row is
+            // newer than any of the rows it now displaces.
+            grid.total_popped += grid.rows.len();
+            grid.rows.clear();
+        } else {
+            trim_reflowed_rows(grid, max_rows - segment.len());
+        }
+        grid.rows.append(&mut segment);
+        output = std::mem::take(&mut grid.rows);
         start = end;
     }
     grid.rows = output;
+    // Wait until placement is finished so trimming a block's anchor cannot
+    // release the reservations below it while text is still flowing around it.
+    if grid.total_popped > popped_at_start {
+        super::sized::erase_split_at(grid, 0);
+    }
+}
+
+fn trim_reflowed_rows(
+    grid: &mut Grid,
+    max_rows: usize,
+) {
+    let excess = grid.rows.len().saturating_sub(max_rows);
+    if let Some(last) = grid.rows.drain(..excess).next_back() {
+        grid.total_popped += excess;
+        grid.last_popped_wrapped = last.wrapped;
+    }
 }
 
 fn grow(

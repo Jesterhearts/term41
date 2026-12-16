@@ -5,6 +5,7 @@ use super::LineAttr;
 use super::Position;
 use super::Row;
 use super::move_markers_in_copied_range;
+use super::trim_reflowed_rows;
 
 /// Reflow the text in reading order. A block is copied from its anchor,
 /// reserving its lower slices before any later text is laid out.
@@ -12,13 +13,17 @@ pub(super) fn reflow(
     grid: &mut Grid,
     width: u32,
     positions: &mut [Position],
+    max_rows: usize,
 ) {
     let mut source = std::mem::take(&mut grid.rows);
     let source = source.make_contiguous();
     grid.ensure_row_count(1, width);
+    let popped_before = grid.total_popped;
     let mut dest = Destination {
         grid,
         width,
+        max_rows,
+        popped_before,
         row: 0,
         col: 0,
         text_end: 0,
@@ -32,13 +37,14 @@ pub(super) fn reflow(
             dest.next_row(false);
         }
         if row.line_attr != LineAttr::Normal {
-            while !dest.grid.rows[dest.row].sized_text.is_empty() {
+            while !dest.grid.rows[dest.row_index()].sized_text.is_empty() {
                 dest.next_row(false);
             }
         }
         continued = row.wrapped;
         reflow_row(row, below, &mut dest, index, positions, &mut mapped);
     }
+    trim_reflowed_rows(dest.grid, max_rows);
     for (original, mapped) in positions.iter_mut().zip(mapped) {
         *original = mapped.unwrap_or(*original);
     }
@@ -84,8 +90,9 @@ fn reflow_row(
             }
         }
         dest.copy_block(source, &below[..height - 1], col..col + width);
+        let row_index = dest.row_index();
         move_markers_in_copied_range(
-            &mut dest.grid.rows[dest.row],
+            &mut dest.grid.rows[row_index],
             source,
             col,
             end,
@@ -97,15 +104,18 @@ fn reflow_row(
 
     // Prompt markers follow the first piece of actual text. The original
     // column can now be in a reserved row, even after a hard line break.
-    let target = &mut dest.grid.rows[first.unwrap_or(dest.row)];
-    if source.prompt_start {
-        target.prompt_start = true;
-        target.exit_status = source.exit_status;
+    if let Some(index) = first.unwrap_or(dest.row).checked_sub(dest.first_row()) {
+        let target = &mut dest.grid.rows[index];
+        if source.prompt_start {
+            target.prompt_start = true;
+            target.exit_status = source.exit_status;
+        }
+        if source.line_attr != LineAttr::Normal {
+            target.line_attr = source.line_attr;
+        }
     }
-    if source.line_attr != LineAttr::Normal {
-        target.line_attr = source.line_attr;
-    }
-    let end = &mut dest.grid.rows[dest.row];
+    let row_index = dest.row_index();
+    let end = &mut dest.grid.rows[row_index];
     if source.command_start_col.is_some() {
         end.command_start_col = Some(dest.col as u32);
     }
@@ -176,23 +186,40 @@ fn ordinary_cell_end(
 struct Destination<'a> {
     grid: &'a mut Grid,
     width: u32,
+    max_rows: usize,
+    popped_before: usize,
     row: usize,
     col: usize,
     text_end: usize,
 }
 
 impl Destination<'_> {
+    fn first_row(&self) -> usize {
+        self.grid.total_popped - self.popped_before
+    }
+
+    fn row_index(&self) -> usize {
+        self.row - self.first_row()
+    }
+
     fn next_row(
         &mut self,
         wrapped: bool,
     ) {
-        let row = &mut self.grid.rows[self.row];
+        let index = self.row_index();
+        let row = &mut self.grid.rows[index];
         row.wrapped = wrapped;
         row.wrap_end = wrapped.then_some(self.text_end);
+        if index == self.max_rows {
+            // Only finished rows count toward the budget while laying out
+            // text. The current row and the reserved slices below it stay.
+            let keep = self.grid.rows.len() - 1;
+            trim_reflowed_rows(self.grid, keep);
+        }
         self.row += 1;
         self.col = 0;
         self.text_end = 0;
-        self.grid.ensure_row_count(self.row + 1, self.width);
+        self.grid.ensure_row_count(self.row_index() + 1, self.width);
     }
 
     fn fit(
@@ -205,7 +232,7 @@ impl Destination<'_> {
                 continue;
             }
             let columns = self.col..self.col + width;
-            let slices = &self.grid.rows[self.row].sized_text;
+            let slices = &self.grid.rows[self.row_index()].sized_text;
             let next = slices.partition_point(|slice| slice.columns().end <= self.col);
             if let Some(slice) = slices.get(next).filter(|slice| slice.intersects(&columns)) {
                 self.col = slice.columns().end;
@@ -221,12 +248,68 @@ impl Destination<'_> {
         below: &[Row],
         columns: Range<usize>,
     ) {
+        let row_index = self.row_index();
         self.grid
-            .ensure_row_count(self.row + 1 + below.len(), self.width);
+            .ensure_row_count(row_index + 1 + below.len(), self.width);
         for (offset, source) in std::iter::once(first).chain(below).enumerate() {
-            self.grid.rows[self.row + offset].copy_cells_from(source, columns.clone(), self.col);
+            self.grid.rows[row_index + offset].copy_cells_from(source, columns.clone(), self.col);
         }
         self.col += columns.len();
         self.text_end = self.col;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Position;
+    use super::reflow;
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn long_multiline_segment_retains_only_its_tail_without_changing_layout() {
+        let lay_out = |max_rows| {
+            let mut term = TestTerm::new(256, 3, 0, 16, 8);
+            term.process("x".repeat(250).as_bytes());
+            term.process(b"\x1b]66;s=3;A\x07xyz\r\nabcdefgh\r\nij");
+            let grid = &mut term.active.grid;
+            assert_eq!(grid.rows[0].sized_text()[0].size.rows(), 3);
+            grid.rows[1].prompt_start = true;
+            grid.rows[2].command_start_col = Some(1);
+            let mut positions = [
+                Position { row: 0, col: 250 },
+                Position { row: 1, col: 250 },
+                Position { row: 2, col: 1 },
+            ];
+            reflow(grid, 4, &mut positions, max_rows);
+            (term, positions.map(|p| (p.row, p.col)))
+        };
+        let (full, full_positions) = lay_out(usize::MAX);
+        let full_rows = &full.active.grid.rows;
+        assert!(full_rows.len() > 60);
+
+        for budget in [1, 2, 4] {
+            let (bounded, bounded_positions) = lay_out(budget);
+            let grid = &bounded.active.grid;
+            assert_eq!(grid.rows.len(), budget);
+            assert_eq!(grid.total_popped, full_rows.len() - budget);
+            assert_eq!(
+                grid.last_popped_wrapped,
+                full_rows[grid.total_popped - 1].wrapped
+            );
+            assert!(grid.rows.capacity() <= 2 * (budget + 3));
+            assert_eq!(bounded_positions, full_positions);
+            for (row, expected) in grid
+                .rows
+                .iter()
+                .zip(full_rows.iter().skip(grid.total_popped))
+            {
+                assert_eq!(row.cells, expected.cells);
+                assert_eq!(row.sized_text, expected.sized_text);
+                assert_eq!(row.prompt_start, expected.prompt_start);
+                assert_eq!(row.command_start_col, expected.command_start_col);
+                assert_eq!(row.wrapped, expected.wrapped);
+                assert_eq!(row.wrap_end, expected.wrap_end);
+            }
+        }
     }
 }

@@ -264,6 +264,56 @@ mod tests {
     use crate::test_support::place_test_image;
 
     #[test]
+    fn narrowing_live_mixed_rows_bounds_storage_and_keeps_positions() {
+        let mut term = TestTerm::new(256, 8, 0, 16, 8);
+        term.process(b"\x1b]66;s=2;B\x07\x1b[3;1H");
+        let line = "ab".repeat(128);
+        for _ in 0..3 {
+            term.process(line.as_bytes());
+            term.process(b"\r\n");
+        }
+        term.process(b"\x1b]66;s=2;A\x07\x1b[8;1Habcdefghijkl");
+        term.process(b"\x1b[8;7H\x1b7\x1b[8;11H");
+        let discarded_image = place_test_image(&mut term, 2, 199, 16);
+        let retained_image = place_test_image(&mut term, 7, 8, 16);
+        let tail = &mut term.active.grid.rows[7];
+        tail.command_start_col = Some(5);
+        tail.output_start = true;
+        tail.output_start_col = Some(9);
+
+        term.resize(4, 6);
+
+        let grid = &term.active.grid;
+        assert_eq!(grid.total_popped, 193);
+        assert_eq!(grid.rows.len(), 6);
+        assert!(grid.rows.capacity() <= 12);
+        assert_eq!(grid.rows[1].sized_text()[0].text, "A");
+        assert_eq!(grid.rows[2].sized_text()[0].row_offset, 1);
+        assert_eq!(grid.rows[4].command_start_col, Some(1));
+        assert!(grid.rows[5].output_start);
+        assert_eq!(grid.rows[5].output_start_col, Some(1));
+        assert!(!term.active.images.contains_key(&discarded_image));
+        let image = &term.active.images[&retained_image];
+        assert_eq!((image.row, image.col), (5, 0));
+        assert_eq!(term.cursor(), (5, 2));
+        term.process(b"\x1b8");
+        assert_eq!(term.cursor(), (4, 2));
+    }
+
+    #[test]
+    fn narrowing_removes_sized_text_that_straddles_the_history_cut() {
+        let mut term = TestTerm::new(8, 2, 0, 16, 8);
+        term.process(b"\x1b]66;s=2;A\x07\x1b[2;3H1234");
+
+        term.resize(4, 2);
+
+        assert_eq!(term.row_text(0), "  12");
+        assert_eq!(term.row_text(1), "34  ");
+        assert!(term.visible_row(0).sized_text().is_empty());
+        assert_eq!(term.cursor(), (1, 2));
+    }
+
+    #[test]
     fn narrowing_archived_output_keeps_only_the_new_width_in_cell_storage() {
         let mut term = TestTerm::new(200, 4, 10_000, 16, 8);
         let source_rows = 32;
