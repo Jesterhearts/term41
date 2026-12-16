@@ -16,9 +16,11 @@ use crate::control::ControlState;
 use crate::control::ScreenBuffers;
 use crate::io::mouse::set_encoding_mode;
 use crate::io::mouse::set_tracking_mode;
+use crate::lifecycle_ops;
 use crate::mode;
 use crate::mode::PrivateMode;
 use crate::parser::BorrowedParams;
+use crate::parser::current_row_display_cols;
 use crate::report::TextAreaSize;
 use crate::report::write_visibility_report;
 use crate::screen;
@@ -97,13 +99,27 @@ fn private_mode_to_restore(
 
 pub(super) fn set_left_right_margin_mode(
     modes: &mut TerminalModes,
-    screens: [&mut Screen; 2],
+    [active, stash]: [&mut Screen; 2],
     viewport: &Viewport,
     enable: bool,
 ) {
     modes.declrmm = enable;
     if !enable {
-        for screen in screens {
+        let total_rows = lifecycle_ops::total_rows(active, viewport);
+        for screen in [active, stash] {
+            let view = Viewport {
+                rows: total_rows.saturating_sub(screen::status_line_rows(screen)),
+                ..*viewport
+            };
+            let margin_end = screen.right_margin.saturating_add(1);
+            if screen.cursor.col == margin_end
+                && screen.last_char.is_some()
+                && margin_end < current_row_display_cols(screen, &view)
+            {
+                // Keep the visible column when the wrap position becomes
+                // usable.
+                screen.cursor.col = screen.right_margin;
+            }
             screen.left_margin = 0;
             screen.right_margin = viewport.cols.saturating_sub(1);
         }

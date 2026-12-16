@@ -16,6 +16,7 @@ use crate::parser::Vt52EscAction;
 use crate::parser::can_negotiate_c1;
 use crate::parser::clamp_cursor_to_row_width;
 use crate::parser::row_display_cols;
+use crate::parser::status::erase_status_line;
 use crate::parser::visible_cursor_column;
 use crate::screen;
 use crate::screen::grid;
@@ -382,9 +383,7 @@ pub(crate) fn esc_apply(
     pending_output: &mut Vec<u8>,
     vt52_cursor_addr: &mut crate::Vt52CursorAddr,
 ) {
-    if screen.active_display == crate::screen::ActiveDisplay::Status
-        && apply_status_esc(screen, &action)
-    {
+    if screen::status_line_selected(screen) && apply_status_esc(screen, &action) {
         return;
     }
     match action {
@@ -519,23 +518,43 @@ fn apply_status_esc(
         | ParsedEscAction::SetDoubleHeightTopLine
         | ParsedEscAction::SetDoubleHeightBottomLine
         | ParsedEscAction::SetDoubleWidthLine
-        | ParsedEscAction::SetSingleWidthLine => {
+        | ParsedEscAction::SetSingleWidthLine
+        | ParsedEscAction::Vt52(
+            Vt52EscAction::CursorUp
+            | Vt52EscAction::CursorDown
+            | Vt52EscAction::CursorRight
+            | Vt52EscAction::CursorLeft
+            | Vt52EscAction::CursorHome
+            | Vt52EscAction::ReverseIndex
+            | Vt52EscAction::EraseToEndOfScreen
+            | Vt52EscAction::EraseToEndOfLine,
+        ) => {
             if let Some(status) = screen.status_line.as_mut() {
+                let last_col = status.row.len().saturating_sub(1);
                 match action {
                     ParsedEscAction::SaveCursor => status.saved_cursor = Some(status.cursor),
                     ParsedEscAction::RestoreCursor => {
                         if let Some(cursor) = status.saved_cursor {
                             status.cursor = cursor;
-                            status.cursor.col = cursor.col.min(status.row.len().saturating_sub(1));
+                            status.cursor.col = cursor.col.min(last_col);
                         }
                     }
-                    ParsedEscAction::NextLine => status.cursor.col = 0,
-                    ParsedEscAction::BackIndex => {
-                        status.cursor.col = status.cursor.col.saturating_sub(1)
+                    ParsedEscAction::NextLine
+                    | ParsedEscAction::Vt52(Vt52EscAction::CursorHome) => {
+                        status.cursor.col = 0;
                     }
-                    ParsedEscAction::ForwardIndex => {
-                        status.cursor.col =
-                            (status.cursor.col + 1).min(status.row.len().saturating_sub(1))
+                    ParsedEscAction::BackIndex
+                    | ParsedEscAction::Vt52(Vt52EscAction::CursorLeft) => {
+                        status.cursor.col = status.cursor.col.min(last_col).saturating_sub(1);
+                    }
+                    ParsedEscAction::ForwardIndex
+                    | ParsedEscAction::Vt52(Vt52EscAction::CursorRight) => {
+                        status.cursor.col = (status.cursor.col + 1).min(last_col);
+                    }
+                    ParsedEscAction::Vt52(
+                        Vt52EscAction::EraseToEndOfScreen | Vt52EscAction::EraseToEndOfLine,
+                    ) => {
+                        erase_status_line(status, 0, false);
                     }
                     _ => {}
                 }
@@ -1123,10 +1142,9 @@ mod tests {
     #[test]
     fn vt52_enter_and_exit_via_esc_lt() {
         let mut term = setup_term();
-        // `CSI ? 2 l` -> VT52; `ESC <` -> back to ANSI; DECRQM -> set.
-        term.process(b"\x1b[?2l\x1b<\x1b[?2$p");
+        term.process(b"\x1b[?2l\x1b[?2h\x1bZ\x1b<\x1b[?2$p");
         let out = term.take_pending_output();
-        assert_eq!(out, b"\x1b[?2;1$y");
+        assert_eq!(out, b"\x1b/Z\x1b[?2;1$y");
     }
 
     /// VT52 ESC A/B/C/D cursor movement.
@@ -1179,6 +1197,31 @@ mod tests {
     }
 
     #[test]
+    fn vt52_cursor_home_targets_the_selected_status_line() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new(8, 4, 0, 16, 8);
+        term.process(b"MAIN\x1b[2$~\x1b[1$}STATUS\x1b[?2l\x1bHx\x1b<\x1b[0$}");
+        assert_eq!(term.cursor(), (0, 4));
+        assert_eq!(term.row_text(0), "MAIN    ");
+        let status = term.active.status_line.as_ref().unwrap();
+        assert_eq!(status.row.cells().concat(), "xTATUS  ");
+    }
+
+    #[test]
+    fn vt52_relative_cursor_motion_stays_in_the_selected_status_line() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new(4, 4, 0, 16, 8);
+        term.process(b"\x1b[2$~MAIN\x1b[3G\x1b[1$}ABCD\x1b[?2l\x1bD");
+        term.process(b"x\x1bA\x1bB\x1bI\x1bCy\x1b<\x1b[0$}");
+        assert_eq!(term.cursor(), (0, 2));
+        assert_eq!(term.row_text(0), "MAIN");
+        let status = term.active.status_line.as_ref().unwrap();
+        assert_eq!(status.row.cells().concat(), "ABxy");
+    }
+
+    #[test]
     fn vt52_direct_cursor_address_split_then_text() {
         let mut term = setup_term();
         term.process(b"\x1b[?2l");
@@ -1209,6 +1252,24 @@ mod tests {
         assert_eq!(&term.row_text(0)[..1], "A");
     }
 
+    #[test]
+    fn vt52_direct_cursor_address_cancels_stale_wrap_at_an_interior_margin() {
+        use crate::test_support::TestTerm;
+
+        for position_and_text_in_one_batch in [true, false] {
+            let mut term = TestTerm::new(8, 4, 0, 16, 8);
+            term.process(b"\x1b[?69h\x1b[3;6s\x1b[1;6HX\x1b[?2l");
+            if position_and_text_in_one_batch {
+                term.process(b"\x1bY &y");
+            } else {
+                term.process(b"\x1bY &");
+                term.process(b"y");
+            }
+            assert_eq!(term.cursor(), (0, 7));
+            assert_eq!(term.row_text(0), "     Xy ");
+        }
+    }
+
     /// VT52 ESC J erases from cursor to end of screen (same as ED 0).
     #[test]
     fn vt52_erase_to_end_of_screen() {
@@ -1232,6 +1293,23 @@ mod tests {
         let r0 = term.row_text(0);
         assert_eq!(&r0[..3], "aaa");
         assert_eq!(r0[3..].trim(), "");
+    }
+
+    #[test]
+    fn vt52_erases_from_the_cursor_to_the_end_of_the_selected_status_line() {
+        use crate::test_support::TestTerm;
+
+        for erase in [b"\x1bJ", b"\x1bK"] {
+            let mut term = TestTerm::new(8, 4, 0, 16, 8);
+            term.process(b"MAIN\r\nNEXT\x1b[2$~\x1b[1$}STATUS\x1b[3G\x1b[?2l");
+            term.process(erase);
+            term.process(b"\x1b<\x1b[0$}");
+            assert_eq!(term.cursor(), (1, 4));
+            assert_eq!(term.row_text(0), "MAIN    ");
+            assert_eq!(term.row_text(1), "NEXT    ");
+            let status = term.active.status_line.as_ref().unwrap();
+            assert_eq!(status.row.cells().concat(), "ST      ");
+        }
     }
 
     /// VT52 ESC F/G toggle DEC Special Graphics on G0.

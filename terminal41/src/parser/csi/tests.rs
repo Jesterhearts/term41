@@ -118,6 +118,23 @@ fn disabling_margins_on_the_alternate_screen_also_restores_primary_wrapping() {
 }
 
 #[test]
+fn disabling_margins_preserves_the_visible_cursor_column() {
+    for disable in [b"\x1b[?69l".as_slice(), b"\x1b[?47h\x1b[?69l\x1b[?47l"] {
+        for (position, column, expected) in
+            [(b"".as_slice(), 5, "     y  "), (b"\x1b[7G", 6, "     Xy ")]
+        {
+            let mut term = TestTerm::new(8, 4, 0, 16, 8);
+            term.process(b"\x1b[?69h\x1b[3;6s\x1b[1;6HX");
+            term.process(position);
+            term.process(disable);
+            assert_eq!(term.cursor_col(), column);
+            term.process(b"y");
+            assert_eq!(term.row_text(0), expected);
+        }
+    }
+}
+
+#[test]
 fn invalid_horizontal_margins_preserve_pending_wrap() {
     for invalid in [b"\x1b[3;3s", b"\x1b[2;5s"] {
         let mut term = TestTerm::new(4, 2, 0, 16, 8);

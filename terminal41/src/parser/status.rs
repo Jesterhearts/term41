@@ -294,6 +294,7 @@ mod tests {
 
         for (movement, col, expected) in [
             (b"\x08".as_slice(), 2, "ABxD"),
+            (b"\x1b6", 2, "ABxD"),
             (b"\x1b[D", 2, "ABxD"),
             (b"\x1b[2D", 1, "AxCD"),
         ] {

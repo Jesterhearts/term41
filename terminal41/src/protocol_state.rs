@@ -132,10 +132,8 @@ pub struct TerminalModes {
     pub conformance_level: ConformanceLevel,
     /// How terminal-generated C1 controls are transmitted to the host.
     pub c1_mode: C1Mode,
-    /// How high bytes in ground-state text are interpreted.
-    /// DECANM (`?2`) - when `true` the terminal operates in VT52 compatibility
-    /// mode. Set via `CSI ? 2 l`, cleared by `CSI ? 2 h` or RIS. VT52 mode
-    /// uses a completely different (non-CSI) escape sequence vocabulary.
+    /// VT52 compatibility mode. Enter with `CSI ? 2 l` (reset DECANM).
+    /// CSI sequences are ignored in VT52 mode. Leave with `ESC <` or RIS.
     pub vt52_mode: bool,
 }
 

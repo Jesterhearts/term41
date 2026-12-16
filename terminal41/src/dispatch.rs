@@ -317,6 +317,8 @@ pub(super) fn apply_vt52_action(
         active.cursor.row = row.min(viewport.rows.saturating_sub(1));
         let cols = current_row_display_cols(active, viewport);
         active.cursor.col = col.min(cols.saturating_sub(1));
+        // Addressing just outside a margin must not trigger wrapping.
+        active.last_char = None;
     }
     if trailing_ascii.is_empty() {
         return;
