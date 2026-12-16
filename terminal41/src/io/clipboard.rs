@@ -377,30 +377,29 @@ pub(crate) fn drain_clipboard_read(
         let Some(mut request) = reads.waiting.pop_front() else {
             return;
         };
-        if let QueuedClipboardRequest::Approval(mut approval) = request {
+        if let QueuedClipboardRequest::Approval(approval) = request {
+            let policy = if approval.following_replies.is_some() {
+                permissions.read
+            } else {
+                permissions.write
+            };
             request = match approval.decision.try_recv() {
                 Ok(QueuedClipboardRequest::Read(mut read)) => {
                     read.following_replies = approval.following_replies.unwrap_or_default();
                     QueuedClipboardRequest::Read(read)
                 }
                 Ok(operation) => operation,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    if let Some(replies) = approval.following_replies {
-                        reads.release_host_replies(replies, output);
-                    }
-                    continue;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    if permissions.read == PermissionPolicy::Deny
-                        && let Some(replies) = approval.following_replies.take()
-                    {
-                        reads.release_host_replies(replies, output);
-                        continue;
-                    }
+                Err(mpsc::TryRecvError::Empty) if policy != PermissionPolicy::Deny => {
                     reads
                         .waiting
                         .push_front(QueuedClipboardRequest::Approval(approval));
                     return;
+                }
+                Err(_) => {
+                    if let Some(replies) = approval.following_replies {
+                        reads.release_host_replies(replies, output);
+                    }
+                    continue;
                 }
             };
         }
@@ -928,6 +927,24 @@ mod tests {
             Some("new")
         );
         assert!(term.effects.clipboard_replies.is_empty());
+    }
+
+    #[test]
+    fn revoking_write_permission_releases_later_clipboard_and_pty_replies() {
+        let mut term = clipboard_test_term(PermissionPolicy::Ask);
+        term.clipboard.set(ClipboardKind::Clipboard, "old");
+        term.process(b"\x1b]52;c;bmV3\x07\x1b]52;c;?\x07\x1b[5n");
+        let approval = term.effects.clipboard_requests.pop().unwrap();
+        assert!(term.take_pending_output().is_empty());
+
+        term.protocol.feature_permissions.clipboard.write = PermissionPolicy::Deny;
+        term.process(b"");
+        assert_eq!(term.take_pending_output(), b"\x1b]52;c;b2xk\x1b\\\x1b[0n");
+        assert!(approval.approve(None, |_| {}).is_err());
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("old")
+        );
     }
 
     #[test]
