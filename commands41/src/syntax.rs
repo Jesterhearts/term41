@@ -1,3 +1,7 @@
+use crate::PathCompletionSyntax;
+use crate::shell_words::is_shell_assignment;
+use crate::shell_words::supports_shell_assignments;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HighlightKind {
     Plain,
@@ -18,16 +22,19 @@ pub struct HighlightSpan {
 }
 
 pub fn highlight_shell(text: &str) -> Vec<HighlightSpan> {
-    highlight_shell_with_escape(text, '\\')
+    highlight_shell_with_escape(text, '\\', PathCompletionSyntax::ShellEscapes)
 }
 
 pub(crate) fn highlight_shell_with_escape(
     text: &str,
     escape_character: char,
+    syntax: PathCompletionSyntax,
 ) -> Vec<HighlightSpan> {
     let mut spans = Vec::new();
     let mut command_position = true;
     let mut redirect_target = false;
+    let mut assignment_word = false;
+    let skip_assignments = supports_shell_assignments(escape_character, syntax);
     let mut word_boundary = true;
     let mut i = 0;
     while i < text.len() {
@@ -40,6 +47,7 @@ pub(crate) fn highlight_shell_with_escape(
             } else if !word_boundary {
                 redirect_target = false;
             }
+            assignment_word = false;
             word_boundary = true;
             spans.push(span(i, end, HighlightKind::Plain));
             i = end;
@@ -68,6 +76,7 @@ pub(crate) fn highlight_shell_with_escape(
             spans.push(span(i, end, HighlightKind::Operator));
             i = end;
             redirect_target = is_redirection;
+            assignment_word = false;
             if !is_redirection {
                 command_position = true;
             }
@@ -75,15 +84,15 @@ pub(crate) fn highlight_shell_with_escape(
             continue;
         }
 
-        // A redirect target can contain multiple spans, such as "$dir"file.
-        // Keep the command position until a non-redirection word uses it.
+        // Redirect targets and assignments can span both quoted and unquoted
+        // text. Neither consumes the command position.
         let at_word_start = word_boundary;
         word_boundary = false;
         if ch == '\'' || ch == '"' {
             let end = quoted_span_end(text, i, ch, escape_character);
             spans.push(span(i, end, HighlightKind::String));
             i = end;
-            command_position &= redirect_target;
+            command_position &= redirect_target || assignment_word;
             continue;
         }
 
@@ -91,16 +100,20 @@ pub(crate) fn highlight_shell_with_escape(
             let end = variable_span_end(text, i);
             spans.push(span(i, end, HighlightKind::Variable));
             i = end;
-            command_position &= redirect_target;
+            command_position &= redirect_target || assignment_word;
             continue;
         }
 
         let end = unquoted_word_end(text, i, escape_character);
         let word = &text[i..end];
+        if at_word_start && command_position && !redirect_target && skip_assignments {
+            assignment_word = is_shell_assignment(word);
+        }
         let redirect_fd = at_word_start
             && word.bytes().all(|byte| byte.is_ascii_digit())
             && text[end..].starts_with(['<', '>']);
-        let kind = if redirect_target || redirect_fd {
+        let preserves_command_position = redirect_target || redirect_fd || assignment_word;
+        let kind = if preserves_command_position {
             HighlightKind::Plain
         } else if is_shell_keyword(word) {
             HighlightKind::Keyword
@@ -113,7 +126,7 @@ pub(crate) fn highlight_shell_with_escape(
         };
         spans.push(span(i, end, kind));
         i = end;
-        command_position &= redirect_target || redirect_fd;
+        command_position &= preserves_command_position;
     }
     spans
 }
@@ -270,6 +283,7 @@ fn is_shell_builtin(word: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::HighlightKind::*;
+    use super::PathCompletionSyntax;
     use super::highlight_shell;
     use super::highlight_shell_with_escape;
     use super::span;
@@ -344,6 +358,22 @@ mod tests {
     }
 
     #[test]
+    fn leading_assignments_do_not_consume_command_position() {
+        for text in [
+            "FOO=bar cargo build",
+            "FOO=\"$HOME\"/bin BAR=$PATH:baz cargo build",
+            "echo x; FOO=bar cargo build",
+        ] {
+            let commands: Vec<_> = highlight_shell(text)
+                .into_iter()
+                .filter(|span| span.kind == Command)
+                .map(|span| &text[span.start..span.end])
+                .collect();
+            assert_eq!(commands, ["cargo"], "{text}");
+        }
+    }
+
+    #[test]
     fn quoted_newlines_stay_in_string_spans() {
         assert_eq!(
             highlight_shell("printf 'a\n#b' \"c\\\nd\" cargo"),
@@ -374,7 +404,11 @@ mod tests {
         ];
         assert_eq!(highlight_shell("printf \\\n cargo a\\\n#é\nnext"), expected);
         assert_eq!(
-            highlight_shell_with_escape("printf `\n cargo a`\n#é\nnext", '`'),
+            highlight_shell_with_escape(
+                "printf `\n cargo a`\n#é\nnext",
+                '`',
+                PathCompletionSyntax::ShellEscapes,
+            ),
             expected
         );
     }

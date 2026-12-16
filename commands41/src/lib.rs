@@ -38,7 +38,7 @@ pub enum PathCompletionSyntax {
     /// Use the configured shell escape character for path completions.
     #[default]
     ShellEscapes,
-    /// Use Fish's backslash escapes inside single quotes.
+    /// Use Fish's quoting and backslash escapes.
     Fish,
     /// Require an open quote when a bare path would be expanded as a glob.
     Nushell,
@@ -316,7 +316,11 @@ impl CommandEditor {
                 VimMode::Normal => CommandEditorCursorStyle::Block,
                 VimMode::Insert => CommandEditorCursorStyle::Beam,
             },
-            spans: syntax::highlight_shell_with_escape(&self.buffer, settings.escape_character),
+            spans: syntax::highlight_shell_with_escape(
+                &self.buffer,
+                settings.escape_character,
+                settings.path_completion_syntax,
+            ),
             selection: self.selection.filter(|selection| !selection.is_empty()),
             completion,
             candidates,

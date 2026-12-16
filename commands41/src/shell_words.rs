@@ -10,12 +10,13 @@ pub(crate) fn powershell_single_quote(ch: char) -> bool {
 pub(crate) fn double_quoted_char_needs_escape(
     ch: char,
     escape_character: char,
+    syntax: PathCompletionSyntax,
 ) -> bool {
     ch == '"'
         || ch == '$'
         || ch == escape_character
         || (escape_character == '`' && matches!(ch, '\u{201c}'..='\u{201f}'))
-        || (escape_character == '\\' && ch == '`')
+        || (syntax == PathCompletionSyntax::ShellEscapes && escape_character == '\\' && ch == '`')
 }
 
 pub(crate) fn double_quoted_escape_consumes(
@@ -25,7 +26,9 @@ pub(crate) fn double_quoted_escape_consumes(
 ) -> bool {
     match (syntax, escape_character) {
         (PathCompletionSyntax::Nushell, _) => matches!(next, '\\' | '"'),
-        (_, '\\') => next == '\n' || double_quoted_char_needs_escape(next, escape_character),
+        (_, '\\') => {
+            next == '\n' || double_quoted_char_needs_escape(next, escape_character, syntax)
+        }
         _ => true,
     }
 }
@@ -37,12 +40,18 @@ pub(crate) fn fish_single_quoted_escape(text: &str) -> Option<char> {
         .filter(|ch| matches!(ch, '\\' | '\''))
 }
 
+pub(crate) struct CompletionWord<'a> {
+    pub(crate) start: usize,
+    pub(crate) prefix: &'a str,
+    pub(crate) closing_quote: Option<char>,
+}
+
 pub(crate) fn current_completion_word(
     buffer: &str,
     cursor: usize,
     escape_character: char,
     syntax: PathCompletionSyntax,
-) -> Option<(usize, &str)> {
+) -> Option<CompletionWord<'_>> {
     if cursor > buffer.len() || !buffer.is_char_boundary(cursor) {
         return None;
     }
@@ -51,7 +60,13 @@ pub(crate) fn current_completion_word(
         return None;
     }
     let start = scan.start;
-    Some((start, &buffer[start..cursor]))
+    Some(CompletionWord {
+        start,
+        prefix: &buffer[start..cursor],
+        closing_quote: scan
+            .quote
+            .filter(|&quote| buffer[cursor..].starts_with(quote)),
+    })
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -158,7 +173,7 @@ pub(crate) fn shell_segment_words_before(
     let mut escaped = false;
 
     let posix = escape_character == '\\' && syntax == PathCompletionSyntax::ShellEscapes;
-    let skip_assignments = escape_character == '\\' && syntax != PathCompletionSyntax::Nushell;
+    let skip_assignments = supports_shell_assignments(escape_character, syntax);
     let mut raw_start = 0;
     let mut chars = prefix.char_indices().peekable();
     while let Some((offset, ch)) = chars.next() {
@@ -281,7 +296,14 @@ fn push_shell_word(
     }
 }
 
-fn is_shell_assignment(raw_word: &str) -> bool {
+pub(crate) fn supports_shell_assignments(
+    escape_character: char,
+    syntax: PathCompletionSyntax,
+) -> bool {
+    escape_character == '\\' && syntax != PathCompletionSyntax::Nushell
+}
+
+pub(crate) fn is_shell_assignment(raw_word: &str) -> bool {
     let Some((name, _)) = raw_word.split_once('=') else {
         return false;
     };

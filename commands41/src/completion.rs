@@ -33,7 +33,7 @@ impl CompletionOffer {
                 .candidates
                 .first()
                 .filter(|candidate| !candidate.is_fuzzy())
-                .and_then(|candidate| candidate.text.strip_prefix(&matches.query)),
+                .and_then(|candidate| candidate.insertion_text().strip_prefix(&matches.query)),
             Self::Path(cycle) => cycle.current_suffix(),
         }
     }
@@ -167,10 +167,11 @@ pub(crate) fn complete_current_prefix(
         && !candidate.is_fuzzy()
     {
         begin_text_edit(editor);
+        let text = candidate.insertion_text();
         editor
             .buffer
-            .replace_range(matches.replacement_start..editor.cursor, &candidate.text);
-        editor.cursor = matches.replacement_start + candidate.text.len();
+            .replace_range(matches.replacement_start..editor.cursor, text);
+        editor.cursor = matches.replacement_start + text.len();
         editor.selection = None;
         return EditOutcome::Updated;
     }
@@ -280,7 +281,7 @@ fn word_matches(
 ) -> (Option<CompletionMatches>, bool) {
     let buffer = &editor.buffer;
     let cursor = editor.cursor;
-    let Some((word_start, prefix)) = current_completion_word(
+    let Some(word) = current_completion_word(
         buffer,
         cursor,
         settings.escape_character,
@@ -288,6 +289,7 @@ fn word_matches(
     ) else {
         return (None, false);
     };
+    let (word_start, prefix) = (word.start, word.prefix);
     if prefix.is_empty() {
         return (None, false);
     }
@@ -299,7 +301,7 @@ fn word_matches(
         settings.path_completion_syntax,
     );
     let words = segment.words;
-    let candidates = if segment.redirect_target {
+    let mut candidates = if segment.redirect_target {
         prefix_completion_candidates(prefix, &settings.completion_words)
     } else if words.is_empty() {
         let explicit_call = settings.escape_character == '`'
@@ -316,6 +318,21 @@ fn word_matches(
     } else {
         prefix_completion_candidates(prefix, &settings.completion_words)
     };
+    if let Some(quote) = word.closing_quote {
+        candidates.retain_mut(|candidate| {
+            // A matching syntactic closing quote is already after the cursor.
+            // Keep it in the candidate label, but omit it from the edit.
+            candidate.shares_closing_quote = candidate.text.ends_with(quote)
+                && current_completion_word(
+                    &candidate.text,
+                    candidate.text.len() - quote.len_utf8(),
+                    settings.escape_character,
+                    settings.path_completion_syntax,
+                )
+                .is_some_and(|word| word.closing_quote == Some(quote));
+            candidate.insertion_text() != prefix
+        });
+    }
     let matches = (!candidates.is_empty()).then_some(CompletionMatches {
         history: false,
         replacement_start: word_start,
@@ -653,6 +670,7 @@ struct CompletionCandidate {
     text: String,
     kind: CompletionCandidateKind,
     literal_executable: bool,
+    shares_closing_quote: bool,
 }
 
 impl CompletionCandidate {
@@ -661,7 +679,12 @@ impl CompletionCandidate {
             text,
             kind: CompletionCandidateKind::Prefix,
             literal_executable: false,
+            shares_closing_quote: false,
         }
+    }
+
+    fn insertion_text(&self) -> &str {
+        &self.text[..self.text.len() - usize::from(self.shares_closing_quote)]
     }
 
     fn is_fuzzy(&self) -> bool {
@@ -691,6 +714,7 @@ impl<'a> CommandWord<'a> {
             text: self.text.to_owned(),
             kind,
             literal_executable: self.literal_executable,
+            shares_closing_quote: false,
         }
     }
 }
@@ -731,15 +755,15 @@ impl CompletionSelection {
             return None;
         }
         candidate
-            .text
-            .starts_with(&self.query)
-            .then(|| candidate.text[self.query.len()..].to_owned())
+            .insertion_text()
+            .strip_prefix(&self.query)
+            .map(str::to_owned)
     }
 
     fn current_text(&self) -> Option<&str> {
         self.candidates
             .get(self.index)
-            .map(|candidate| candidate.text.as_str())
+            .map(CompletionCandidate::insertion_text)
     }
 }
 
@@ -926,7 +950,41 @@ mod tests {
     use crate::PathCompletionSyntax;
     use crate::SubcommandCompletion;
     use crate::apply_input;
+    use crate::set_cursor;
     use crate::test_support::command_settings;
+
+    #[test]
+    fn quoted_history_word_completion_preserves_the_existing_closing_quote() {
+        for select_candidate in [false, true] {
+            let mut settings = EditorSettings {
+                history_entries: vec![HistoryEntry::external("'custom command' --help")],
+                ..EditorSettings::default()
+            };
+            if select_candidate {
+                settings
+                    .history_entries
+                    .push(HistoryEntry::external("'custard' --help"));
+            }
+            for input in [EditorInput::Complete, EditorInput::MoveRight] {
+                let mut editor = CommandEditor::new();
+                apply_input(
+                    &mut editor,
+                    EditorInput::Insert("echo ok; 'cust'".into()),
+                    &settings,
+                );
+                set_cursor(&mut editor, "echo ok; 'cust".len());
+                if select_candidate {
+                    apply_input(&mut editor, EditorInput::HistoryNext, &settings);
+                    let view = editor.view(&settings);
+                    assert_eq!(view.candidates[view.candidate_index], "'custom command'");
+                }
+                let preview = editor.displayed_view(&settings);
+                apply_input(&mut editor, input, &settings);
+                assert_eq!(editor.view(&settings).text, "echo ok; 'custom command'");
+                assert_eq!(preview.completion.as_deref(), Some("om command"));
+            }
+        }
+    }
 
     #[test]
     fn tab_accepts_the_entire_selected_static_completion() {

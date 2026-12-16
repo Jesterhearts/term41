@@ -274,7 +274,8 @@ fn current_path_completion_word(
 ) -> Option<PathCompletionWord> {
     let escape_character = settings.escape_character;
     let syntax = settings.path_completion_syntax;
-    let (start, raw) = current_completion_word(buffer, cursor, escape_character, syntax)?;
+    let word = current_completion_word(buffer, cursor, escape_character, syntax)?;
+    let (start, raw) = (word.start, word.prefix);
     if let Some(quote) = raw.chars().next().filter(|ch| *ch == '\'' || *ch == '"') {
         let quote_len = quote.len_utf8();
         let inner = &raw[quote_len..];
@@ -395,7 +396,10 @@ fn quoted_literal_escape(
         ('\'', '\\') if text.starts_with(POSIX_SINGLE_QUOTED_APOSTROPHE) => {
             Some(('\'', POSIX_SINGLE_QUOTED_APOSTROPHE.len()))
         }
-        ('"', '\\') if text.starts_with(POSIX_DOUBLE_QUOTED_BANG) => {
+        ('"', '\\')
+            if syntax == PathCompletionSyntax::ShellEscapes
+                && text.starts_with(POSIX_DOUBLE_QUOTED_BANG) =>
+        {
             Some(('!', POSIX_DOUBLE_QUOTED_BANG.len()))
         }
         ('\'', '`') => {
@@ -614,7 +618,7 @@ fn encode_path_completion_text(
         return None;
     }
     Some(match request.quote {
-        Some('"') => escape_double_quoted_path_text(text, escape_character),
+        Some('"') => escape_double_quoted_path_text(text, escape_character, request.syntax),
         Some('\'') if request.syntax == PathCompletionSyntax::Fish => {
             let mut encoded = text.replace('\\', "\\\\").replace('\'', "\\'");
             let trailing_backslashes = request
@@ -712,15 +716,16 @@ fn unquoted_path_char_needs_escape(
 fn escape_double_quoted_path_text(
     text: &str,
     escape_character: char,
+    syntax: PathCompletionSyntax,
 ) -> String {
     let mut out = String::new();
     for ch in text.chars() {
-        if ch == '!' && escape_character == '\\' {
+        if ch == '!' && escape_character == '\\' && syntax == PathCompletionSyntax::ShellEscapes {
             // Bash keeps the backslash in "\!". Quote the character separately.
             out.push_str(POSIX_DOUBLE_QUOTED_BANG);
             continue;
         }
-        if double_quoted_char_needs_escape(ch, escape_character) {
+        if double_quoted_char_needs_escape(ch, escape_character, syntax) {
             out.push(escape_character);
         }
         out.push(ch);
@@ -1170,6 +1175,35 @@ mod tests {
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("go"));
         apply_input(&mut editor, EditorInput::MoveRight, &settings);
         assert_eq!(editor.view(&settings).text, r#"cat "tools\local/cargo"#);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fish_double_quoted_completion_preserves_literal_backticks() {
+        let root = unique_test_dir("fish-double-quoted-path");
+        fs::create_dir_all(root.join(r"tools\`local")).unwrap();
+        fs::write(root.join(r"tools\`local/cargo`build!.txt"), []).unwrap();
+        let settings = EditorSettings {
+            path_completion_syntax: PathCompletionSyntax::Fish,
+            ..path_settings(root.clone())
+        };
+        let mut editor = CommandEditor::new();
+        let prefix = r#"cat "tools\`local/cargo"#;
+        apply_input(
+            &mut editor,
+            EditorInput::Insert(format!("{prefix}\"")),
+            &settings,
+        );
+        set_cursor(&mut editor, prefix.len());
+
+        let preview = editor.displayed_view(&settings);
+        apply_input(&mut editor, EditorInput::MoveRight, &settings);
+        assert_eq!(
+            editor.view(&settings).text,
+            r#"cat "tools\`local/cargo`build!.txt""#
+        );
+        assert_eq!(preview.completion.as_deref(), Some("`build!.txt"));
         fs::remove_dir_all(root).unwrap();
     }
 
