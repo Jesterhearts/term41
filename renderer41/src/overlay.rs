@@ -363,7 +363,7 @@ pub fn terminal_overlay(
         Overlay {
             ime_anchor: snap
                 .input_caret
-                .map(|caret| crate::layout::cursor_cell_rect(snap, caret, layout)),
+                .map(|caret| crate::layout::ime_cell_rect(snap, caret, layout)),
             ..Overlay::default()
         }
     }
@@ -465,7 +465,7 @@ fn terminal_preedit(
     let Some(caret) = snap.input_caret else {
         return overlay;
     };
-    let (cursor_x, y, cursor_width, h) = crate::layout::cursor_cell_rect(snap, caret, layout);
+    let (cursor_x, y, cursor_width, h) = crate::layout::ime_cell_rect(snap, caret, layout);
     let right = width.min(terminal_right(snap, layout));
     if right <= layout.gutter_px || layout.cell_w <= 0.0 {
         return overlay;
@@ -915,6 +915,42 @@ mod tests {
         let selected_accent = draw("e\u{301}x", Some((1, 3)));
         assert_eq!(selected_accent.rects[2].rect.0, 12.0);
         assert_eq!(selected_accent.rects[2].rect.2, 8.0);
+    }
+
+    #[test]
+    fn terminal_ime_anchors_to_the_start_of_the_wide_glyph_under_the_caret() {
+        let mut term = terminal41::test_support::TestTerm::new(8, 4, 0, 16, 8);
+        term.process("A\u{ff2d}\x1b[1;3H".as_bytes());
+        let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        assert_eq!(snap.input_caret, Some((0, 2)));
+
+        let mut fonts = test_fonts();
+        let mut layout = FrameLayout::for_snapshot(&fonts, 12, false, 64, snap);
+        crate::layout::apply_terminal_layout_offsets(&mut layout, snap);
+        let anchor = (
+            12.0 + layout.cell_w,
+            crate::layout::snapshot_row_y(0, snap, &layout),
+            layout.cell_w,
+            layout.cell_h,
+        );
+        assert_eq!(
+            crate::layout::ime_cursor_rect(&fonts, 12, false, 64, (0, 2), snap),
+            anchor
+        );
+        let right = terminal_right(snap, &layout);
+        assert_eq!(
+            terminal_overlay(snap, &layout, right, None, &mut fonts).ime_anchor,
+            Some(anchor)
+        );
+        let state = crate::PreeditState {
+            text: "x".into(),
+            cursor: Some((0, 0)),
+            field: PreeditField::Terminal,
+        };
+        let overlay = terminal_overlay(snap, &layout, right, Some(&state), &mut fonts);
+        assert_eq!(overlay.labels[0].x, anchor.0);
+        assert_eq!(overlay.ime_anchor, Some(anchor));
     }
 
     #[test]

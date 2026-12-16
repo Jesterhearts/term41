@@ -12,6 +12,7 @@ use crate::card::card_paint;
 use crate::layout::FrameLayout;
 use crate::layout::command_completion_layout;
 use crate::layout::command_completion_popup;
+use crate::paint::resolve_painted_cell;
 use crate::paint::terminal_base_background;
 use crate::text::blend;
 use crate::text::has_text_contrast;
@@ -40,16 +41,15 @@ pub fn command_completion(
     let mut paint = Vec::new();
     let preview = editor.completion.as_ref().filter(|text| !text.is_empty());
     if let Some(text) = preview.filter(|_| editor.cursor == editor.text.len()) {
-        let background = terminal_base_background(snap);
-        let label = Label::new(
-            super::truncated_cells(fonts, text, completion.cols),
-            completion.x,
-            completion.y,
-            inline_preview_color(background),
-        );
-        if !label.cells.is_empty() && inline_preview_is_clear(snap, label.cells.len()) {
+        let cells = super::truncated_cells(fonts, text, completion.cols);
+        if let Some(background) = inline_preview_background(snap, cells.len()) {
             paint.push(CompletionPaint::Label {
-                label,
+                label: Label::new(
+                    cells,
+                    completion.x,
+                    completion.y,
+                    inline_preview_color(background),
+                ),
                 background,
                 ghost: true,
             });
@@ -166,23 +166,38 @@ fn inline_preview_color(background: Srgb<u8>) -> Srgb<u8> {
     }
 }
 
-fn inline_preview_is_clear(
+fn inline_preview_background(
     snap: &TermSnapshot,
     cells: usize,
-) -> bool {
-    let Some((row, col)) = snap.input_caret else {
-        return false;
+) -> Option<Srgb<u8>> {
+    if cells == 0 {
+        return None;
+    }
+    let (row, col) = snap.input_caret?;
+    let base = terminal_base_background(snap);
+    let Some(row) = snap.rows.iter().find(|item| item.screen_row == row) else {
+        return Some(base);
     };
-    snap.rows
-        .iter()
-        .find(|item| item.screen_row == row)
-        .is_none_or(|row| {
-            let start = col as usize;
-            (start..start + cells).all(|col| {
-                row.cells.get(col).is_none_or(|cell| cell == " ")
-                    && row.sized_text_at(col).is_none()
-            })
-        })
+    let start = col as usize;
+    let columns_per_cell = usize::from(row.line_attr.text_layout().0.columns_per_cell());
+    let mut background = None;
+    for col in start..start + cells.div_ceil(columns_per_cell) {
+        if row.cells.get(col).is_some_and(|cell| cell != " ") || row.sized_text_at(col).is_some() {
+            return None;
+        }
+        let cell_background = if col < row.cells.len() {
+            resolve_painted_cell(snap, row, row.screen_row, col as u32, None, false)
+                .fill_bg
+                .map_or(base, terminal41::BackgroundColor::rgb)
+        } else {
+            base
+        };
+        // Mixed backgrounds need a popup for consistent contrast.
+        if *background.get_or_insert(cell_background) != cell_background {
+            return None;
+        }
+    }
+    background
 }
 
 #[cfg(test)]
@@ -540,6 +555,53 @@ mod tests {
         assert_eq!(label.cells.concat(), "ort");
         assert_eq!(*background, snap.palette.bg);
         assert!(has_text_contrast(label.color, *background));
+    }
+
+    #[test]
+    fn single_inline_completion_contrasts_with_sgr_background_on_blank_cells() {
+        let (_, layout, mut editor) = completion_fixture();
+        editor.completion = Some("ort".into());
+        editor.candidates.clear();
+        let mut term = TestTerm::new(16, 1, 0, 16, 8);
+        term.process(b"$ cat rep\x1b[48;2;125;136;155m   \x1b[0m\x1b[1;10H");
+        let (_, mut snapshots) = terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
+
+        let paint = command_completion(snap, &editor, &layout, &style, &mut test_fonts());
+        let [
+            CompletionPaint::Label {
+                label,
+                background,
+                ghost: true,
+            },
+        ] = paint.as_slice()
+        else {
+            panic!("expected a single inline completion");
+        };
+        assert_eq!(label.cells.concat(), "ort");
+        assert_eq!(*background, Srgb::new(125, 136, 155));
+        assert!(has_text_contrast(label.color, *background));
+    }
+
+    #[test]
+    fn single_completion_uses_the_popup_across_mixed_cell_backgrounds() {
+        let (_, layout, mut editor) = completion_fixture();
+        editor.completion = Some("ort".into());
+        editor.candidates.clear();
+        let mut term = TestTerm::new(16, 4, 0, 16, 8);
+        term.process(b"$ cat rep \x1b[48;2;125;136;155m  \x1b[0m\x1b[1;10H");
+        let (_, mut snapshots) = terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        let style = CardStyle::new(&snap.palette, layout.cell_h);
+
+        let paint = command_completion(snap, &editor, &layout, &style, &mut test_fonts());
+        assert!(matches!(
+            paint.as_slice(),
+            [CompletionPaint::Rects(_), CompletionPaint::Rects(_), CompletionPaint::Label {
+                label, ghost: false, ..
+            }] if label.cells.concat() == "ort"
+        ));
     }
 
     #[test]

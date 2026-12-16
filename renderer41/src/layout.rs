@@ -339,7 +339,16 @@ pub fn ime_cursor_rect(
 ) -> (f32, f32, f32, f32) {
     let mut layout = FrameLayout::for_snapshot(fonts, gutter, tab_bar_visible, window_height, snap);
     apply_terminal_layout_offsets(&mut layout, snap);
-    cursor_cell_rect(snap, cursor, &layout)
+    ime_cell_rect(snap, cursor, &layout)
+}
+
+pub(crate) fn ime_cell_rect(
+    snap: &TermSnapshot,
+    (row, col): (u32, u32),
+    layout: &FrameLayout,
+) -> (f32, f32, f32, f32) {
+    let cursor = crate::paint::text_cursor(snap, row, col);
+    cursor_cell_rect(snap, (row, cursor.col), layout)
 }
 
 pub fn cursor_cell_rect(
