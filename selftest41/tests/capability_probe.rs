@@ -179,20 +179,51 @@ fn escape_returns_from_the_demo_after_clipboard_cancellation() {
 
 #[test]
 fn paste_and_focus_does_not_display_a_reply_to_a_cancelled_clipboard_query() {
-    let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
-    cancel_clipboard_query(&mut writer, &mut reader, b"");
-    writer.write(b"xjj\r").unwrap();
-    wait_for_output_after(&mut reader, b"\x1b[1mPaste & Focus\x1b[0m", b"\x1b[?2004h");
+    for after_recovery in [false, true] {
+        let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
+        cancel_clipboard_query(&mut writer, &mut reader, b"");
+        writer.write(b"xjj\r").unwrap();
+        let mut output =
+            wait_for_output_after(&mut reader, b"\x1b[1mPaste & Focus\x1b[0m", b"\x1b[?2004h");
 
-    writer.write(b"first\x1b]52").unwrap();
-    wait_for_output(&mut reader, b"  first\r\n");
-    writer.write(b";c;qqqq\x07\x1b[I").unwrap();
-    wait_for_output(&mut reader, b"  \\x1b[I\r\n");
+        if after_recovery {
+            // Raw capture releases a lone Escape once the recovery window ends.
+            writer.write(b"\x1b").unwrap();
+            output.extend(wait_for_output(&mut reader, b"  \\x1b\r\n"));
+        }
 
-    writer.write(b"q").unwrap();
-    wait_for_output_after(&mut reader, b"\x1b[?1004;2004r", b"\x1b[?2004h");
-    writer.write(b"q").unwrap();
-    wait_for_successful_exit(&status);
+        writer.write(b"first").unwrap();
+        output.extend(wait_for_output(&mut reader, b"  first\r\n"));
+        writer.write(b"\x1b]52").unwrap();
+        thread::sleep(Duration::from_millis(150));
+        writer
+            .write(b";c;Q2xpcGJvYXJkU2VudGluZWw=\x07\x1b[I")
+            .unwrap();
+        output.extend(wait_for_output(&mut reader, b"\\x1b[I\r\n"));
+
+        writer.write(b"q").unwrap();
+        output.extend(wait_for_output_after(
+            &mut reader,
+            b"\x1b[?1004;2004r",
+            b"\x1b[?2004h",
+        ));
+        writer.write(b"q").unwrap();
+        output.extend(wait_for_output(&mut reader, b"\x1b[?1049l"));
+        wait_for_successful_exit(&status);
+
+        for leaked in [
+            b"\x1b]52".as_slice(),
+            b"\\x1b]52",
+            b";c;",
+            b"Q2xpcGJvYXJkU2VudGluZWw=",
+        ] {
+            assert!(
+                !output.windows(leaked.len()).any(|bytes| bytes == leaked),
+                "clipboard reply leaked: {:?}",
+                String::from_utf8_lossy(&output)
+            );
+        }
+    }
 }
 
 #[test]

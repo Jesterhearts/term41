@@ -20,6 +20,7 @@ use super::DCS_REPLY_PREFIXES;
 use super::PASTE_IDLE_TIMEOUT;
 use super::PasteEnd;
 use super::PendingPaste;
+use super::REPLY_RECOVERY_TIMEOUT;
 use super::Reply;
 use super::ReplyTail;
 use super::StringEnd;
@@ -183,8 +184,7 @@ impl Input {
         }
         self.clipboard_capture
             .wait_until(&self.reply_tail, deadline)?;
-        self.clipboard_capture
-            .flush_idle_prefix(&self.reply_tail, &mut captured);
+        self.clipboard_capture.flush_idle_escape(&mut captured);
         Ok(captured)
     }
 
@@ -207,7 +207,7 @@ impl Drop for Input {
 #[derive(Default)]
 struct ClipboardCapture {
     prefix: Vec<u8>,
-    prefix_idle_until: Option<Instant>,
+    prefix_deadline: Option<Instant>,
     utf8: Utf8Boundary,
 }
 
@@ -217,38 +217,45 @@ impl ClipboardCapture {
         tail: &ReplyTail,
         deadline: Instant,
     ) -> io::Result<Instant> {
-        if let Some(idle_until) = self.idle_until(tail) {
-            return tail.wait_until(deadline.min(idle_until));
+        if self.prefix == b"\x1b"
+            && let Some(until) = self.prefix_deadline
+        {
+            return tail.wait_until(deadline.min(until));
         }
-        let header_deadline = tail
-            .clipboard_expected_until
-            .filter(|_| !self.prefix.is_empty());
-        tail.wait_until_with_clipboard_header(deadline, header_deadline)
+        tail.wait_until_with_clipboard_header(deadline, self.prefix_deadline)
     }
 
-    fn idle_until(
-        &self,
-        tail: &ReplyTail,
-    ) -> Option<Instant> {
-        self.prefix_idle_until.or_else(|| {
-            // If no reply follows a lone Escape, it belongs to the demo.
-            tail.clipboard_expected_until
-                .filter(|_| self.prefix == b"\x1b")
-        })
-    }
-
-    fn flush_idle_prefix(
+    fn flush_idle_escape(
         &mut self,
-        tail: &ReplyTail,
         captured: &mut Vec<u8>,
     ) {
-        if self
-            .idle_until(tail)
-            .is_some_and(|until| Instant::now() >= until)
+        if self.prefix == b"\x1b"
+            && self
+                .prefix_deadline
+                .is_some_and(|until| Instant::now() >= until)
         {
             captured.append(&mut self.prefix);
-            self.prefix_idle_until = None;
+            self.prefix_deadline = None;
         }
+    }
+
+    fn hold_prefix(
+        &mut self,
+        expected_until: Option<Instant>,
+    ) {
+        let now = Instant::now();
+        // Only a lone Escape can safely be released on a key timeout. A late
+        // OSC 52 header can still be split across raw capture calls.
+        let timeout = if self.prefix == b"\x1b" {
+            ESCAPE_DELAY
+        } else {
+            REPLY_RECOVERY_TIMEOUT
+        };
+        self.prefix_deadline = Some(
+            expected_until
+                .filter(|&until| now < until)
+                .unwrap_or(now + timeout),
+        );
     }
 
     fn append(
@@ -268,32 +275,22 @@ impl ClipboardCapture {
                 self.prefix.push(byte);
                 if CLIPBOARD_REPLY_HEADERS.contains(&self.prefix.as_slice()) {
                     self.prefix.clear();
-                    self.prefix_idle_until = None;
+                    self.prefix_deadline = None;
                     tail.start(StringReplyKind::Clipboard, StringEnd::default());
                     continue;
                 }
                 if clipboard_header_prefix(&self.prefix) {
-                    if let Some(idle_until) = &mut self.prefix_idle_until {
-                        *idle_until = Instant::now() + ESCAPE_DELAY;
-                    }
+                    self.hold_prefix(tail.clipboard_expected_until);
                     continue;
                 }
                 // The mismatching byte may itself start another header.
                 self.prefix.pop();
                 captured.append(&mut self.prefix);
-                self.prefix_idle_until = None;
+                self.prefix_deadline = None;
             }
             if byte == 0x1b || (byte == 0x9d && !continuation) {
                 self.prefix.push(byte);
-                let now = Instant::now();
-                // Replies can arrive after cancellation recovery. Outside
-                // that window, release an ambiguous prefix like a lone Escape.
-                if tail
-                    .clipboard_expected_until
-                    .is_none_or(|until| now >= until)
-                {
-                    self.prefix_idle_until = Some(now + ESCAPE_DELAY);
-                }
+                self.hold_prefix(tail.clipboard_expected_until);
             } else {
                 captured.push(byte);
             }
@@ -863,16 +860,46 @@ mod tests {
     }
 
     #[test]
+    fn raw_capture_holds_partial_clipboard_headers_after_recovery_expires() {
+        use std::io::Write;
+
+        for header in CLIPBOARD_REPLY_HEADERS {
+            for split in 1..header.len() {
+                let (prefix, rest) = header.split_at(split);
+                if prefix == b"\x1b" {
+                    continue;
+                }
+                let (mut terminal, tty) = UnixStream::pair().unwrap();
+                let mut input = Input::from_tty(tty.into()).unwrap();
+                input.reply_tail.clipboard_expected_until = Some(Instant::now());
+
+                terminal.write_all(prefix).unwrap();
+                let captured = input
+                    .capture_bytes(Instant::now() + ESCAPE_DELAY * 2)
+                    .unwrap();
+                assert!(captured.is_empty(), "partial header leaked: {captured:?}");
+
+                terminal.write_all(rest).unwrap();
+                terminal.write_all(b"c;qqqq\x07\x1b[I").unwrap();
+                let captured = input
+                    .capture_bytes(Instant::now() + ESCAPE_DELAY * 2)
+                    .unwrap();
+                assert_eq!(captured, b"\x1b[I");
+            }
+        }
+    }
+
+    #[test]
     fn raw_capture_releases_an_idle_escape_without_a_clipboard_expectation() {
         let mut capture = ClipboardCapture::default();
         let mut tail = ReplyTail::default();
         let mut captured = Vec::new();
         capture.append(&mut tail, b"\x1b", &mut captured).unwrap();
         assert!(captured.is_empty());
-        assert!(capture.prefix_idle_until.is_some());
+        assert!(capture.prefix_deadline.is_some());
 
-        capture.prefix_idle_until = Some(Instant::now());
-        capture.flush_idle_prefix(&tail, &mut captured);
+        capture.prefix_deadline = Some(Instant::now());
+        capture.flush_idle_escape(&mut captured);
         assert_eq!(captured, b"\x1b");
     }
 
