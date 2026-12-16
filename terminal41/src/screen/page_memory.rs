@@ -2,6 +2,7 @@ use super::Screen;
 use super::Viewport;
 use super::grid;
 use super::screen_viewport;
+use super::visible_row_index;
 use crate::image::clear_in_range;
 
 #[derive(Debug, Clone)]
@@ -187,6 +188,33 @@ pub(crate) fn page_viewport(
     })
 }
 
+pub(crate) fn select_page<'a>(
+    screen: &'a mut Screen,
+    viewport: &Viewport,
+    target: u32,
+) -> Option<&'a mut PageMemory> {
+    let page = screen.page_memory.as_mut()?;
+    let target = target.min(page.page_count().saturating_sub(1));
+    if page.active_page != target {
+        page.active_page = target;
+        let limit = page_cursor_col_limit(screen, viewport, screen.cursor.row);
+        screen.cursor.col = screen.cursor.col.min(limit);
+    }
+    screen.page_memory.as_mut()
+}
+
+fn page_cursor_col_limit(
+    screen: &Screen,
+    viewport: &Viewport,
+    row: u32,
+) -> u32 {
+    let index = visible_row_index(screen, viewport, row);
+    let cols = screen.grid.rows.get(index).map_or(viewport.cols, |row| {
+        row.line_attr.display_cols(viewport.cols)
+    });
+    cols.saturating_sub(1)
+}
+
 pub(super) fn resize_page_grid(
     screen: &mut Screen,
     old_cols: u32,
@@ -199,6 +227,16 @@ pub(super) fn resize_page_grid(
         let grid = &mut screen.grid;
         grid::sized::erase_outside_size(grid, new_cols as usize, u32::MAX);
         for row in &mut grid.rows {
+            // A one-column row can retain a clipped anchor for later growth.
+            if new_cols > 1 && new_cols < old_cols && row.has_wide_cells {
+                row.erase_wide_at_cut(
+                    new_cols as usize,
+                    grid.default_fg,
+                    grid.default_fg_source,
+                    grid.default_bg,
+                    grid.default_bg_source,
+                );
+            }
             if row.wrapped {
                 let cols = row.line_attr.display_cols(row.len());
                 let new_display_cols = row.line_attr.display_cols(new_cols);
@@ -216,15 +254,25 @@ pub(super) fn resize_page_grid(
                 grid.default_bg_source,
             );
         }
-        screen.cursor.col = screen.cursor.col.min(new_cols.saturating_sub(1));
     }
     screen.cursor.row = screen.cursor.row.min(new_rows.saturating_sub(1));
     if let Some(saved) = &mut screen.saved_cursor {
         saved.cursor.row = saved.cursor.row.min(new_rows.saturating_sub(1));
-        // One column past the right edge represents a saved pending wrap.
-        if new_cols != old_cols {
-            saved.cursor.col = saved.cursor.col.min(new_cols.saturating_sub(1));
-        }
+    }
+    // A height-only resize keeps the pending-wrap column.
+    if new_cols != old_cols {
+        let viewport = Viewport {
+            rows: new_rows,
+            cols: new_cols,
+            top: 0,
+        };
+        let limit = page_cursor_col_limit(screen, &viewport, screen.cursor.row);
+        screen.cursor.col = screen.cursor.col.min(limit);
+        screen.saved_cursor = screen.saved_cursor.map(|mut saved| {
+            let limit = page_cursor_col_limit(screen, &viewport, saved.cursor.row);
+            saved.cursor.col = saved.cursor.col.min(limit);
+            saved
+        });
     }
     screen.offset = 0;
 }
@@ -310,6 +358,58 @@ mod tests {
             assert_eq!(term.cursor(), (1, 2));
             term.process(b"\x1b[1V");
             assert_eq!(term.row_text(0).trim_end(), &"12345"[..retained_cols]);
+        }
+    }
+
+    #[test]
+    fn narrowing_a_page_erases_a_split_wide_glyph() {
+        let mut term = TestTerm::new(4, 4, 100, 16, 8);
+        term.process("\x1b[1Uab界".as_bytes());
+        assert_eq!(term.visible_row(0).cells(), &["a", "b", "界", ""]);
+
+        term.resize(3, 4);
+        assert_eq!(term.visible_row(0).cells(), &["a", "b", " "]);
+        term.resize(4, 4);
+        assert_eq!(term.visible_row(0).cells(), &["a", "b", " ", " "]);
+    }
+
+    #[test]
+    fn narrowing_a_page_clamps_the_cursor_to_the_double_width_row() {
+        for restore in [false, true] {
+            let mut term = TestTerm::new(8, 4, 100, 16, 8);
+            term.process(b"\x1b[1U\x1b#6abc");
+            if restore {
+                term.process(b"\x1b7\x1b[2;1H");
+            }
+
+            term.resize(6, 4);
+            if restore {
+                term.process(b"\x1b8");
+            }
+
+            assert_eq!(term.cursor(), (0, 2));
+            term.process(b"X");
+            assert_eq!(term.row_text(0), "abX   ");
+            assert_eq!(term.row_text(1), "      ");
+        }
+    }
+
+    #[test]
+    fn changing_pages_clamps_the_cursor_to_the_destination_row_width() {
+        for (source, destination, command) in
+            [(1, 2, "\x1b[2 P"), (1, 2, "\x1b[1 Q"), (2, 1, "\x1b[1 R")]
+        {
+            let mut term = TestTerm::new_80x24();
+            term.process(
+                format!("\x1b[{destination} P\x1b[3;1H\x1b#6\x1b[{source} P\x1b[3;60H").as_bytes(),
+            );
+
+            term.process(command.as_bytes());
+
+            assert_eq!(term.cursor(), (2, 39));
+            term.process(b"X");
+            assert_eq!(term.cell_char(2, 39), 'X');
+            assert_eq!(term.cell_char(3, 0), ' ');
         }
     }
 

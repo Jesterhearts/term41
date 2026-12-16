@@ -140,7 +140,9 @@ fn source_text_end(row: &Row) -> usize {
         .rposition(|cell| cell != " ")
         .map_or(0, |col| col + 1);
     let ordinary_end = if row.wrapped {
-        text_end
+        // A lower slice can wrap with no explicit wrap end. Keep printed
+        // spaces without treating unused cells beside the slice as text.
+        row.extend_through_printed_spaces(text_end)
     } else {
         row.unwrapped_reflow_len(text_end)
     };

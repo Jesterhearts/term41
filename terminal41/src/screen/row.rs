@@ -342,10 +342,7 @@ impl Row {
         &self,
         content: usize,
     ) -> usize {
-        let printed = self.spaces[content..]
-            .iter()
-            .rposition(|&space| space == CellSpace::Printed)
-            .map_or(content, |col| content + col + 1);
+        let printed = self.extend_through_printed_spaces(content);
         (printed..self.cells.len())
             .rev()
             .find(|&col| {
@@ -364,6 +361,13 @@ impl Row {
         if self.wrapped {
             return content;
         }
+        self.extend_through_printed_spaces(content)
+    }
+
+    pub(super) fn extend_through_printed_spaces(
+        &self,
+        content: usize,
+    ) -> usize {
         self.spaces[content..]
             .iter()
             .rposition(|&space| space == CellSpace::Printed)

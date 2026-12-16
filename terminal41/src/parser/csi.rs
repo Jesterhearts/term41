@@ -442,14 +442,13 @@ fn navigate_page<'a>(
     navigation: PageNavigation,
 ) -> Option<&'a mut screen::PageMemory> {
     screen::ensure_page_memory(screen, viewport);
-    let page = screen.page_memory.as_mut()?;
+    let page = screen.page_memory.as_ref()?;
     let target = match navigation {
         PageNavigation::Select(number) => u32::from(number.saturating_sub(1)),
         PageNavigation::Next(count) => page.active_page.saturating_add(u32::from(count.max(1))),
         PageNavigation::Previous(count) => page.active_page.saturating_sub(u32::from(count.max(1))),
     };
-    page.active_page = target.min(page.page_count().saturating_sub(1));
-    Some(page)
+    screen::select_page(screen, viewport, target)
 }
 
 fn navigate_page_and_home(

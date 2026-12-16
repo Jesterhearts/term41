@@ -31,6 +31,7 @@ pub(super) use self::page_memory::page_memory_active;
 pub(super) use self::page_memory::page_rows;
 pub(super) use self::page_memory::page_viewport;
 pub(super) use self::page_memory::resize_page_memory;
+pub(super) use self::page_memory::select_page;
 pub(super) use self::resize::resize_screen;
 use crate::ColorPalette;
 use crate::charset::CharsetState;
@@ -1790,6 +1791,28 @@ mod integration_tests {
         term.process(b"X");
         assert_eq!(term.visible_row(0).cells()[3], " ");
         assert_eq!(term.visible_row(1).cells()[2], "X");
+    }
+
+    #[test]
+    fn widening_multiline_text_keeps_printed_spaces_in_the_wrapped_lower_row() {
+        let mut term = TestTerm::new(6, 4, 10, 16, 8);
+        term.process(b"\x1b]66;s=2;A\x07\r\nbc  Z");
+
+        term.resize(8, 4);
+
+        assert_eq!(visible_row_text(&term, 1), "  bc  Z ");
+        let start =
+            start_selection(&term.active, &term.viewport, 2, 1, SelectionMode::Char).unwrap();
+        let selection = extend_selection(&start, &term.active, &term.viewport, 6, 1);
+        assert_eq!(
+            crate::selection::selection_text(selection.as_ref(), &term.active).as_deref(),
+            Some("bc  Z"),
+        );
+        term.inner.update_search(crate::view::SearchAction::Open);
+        term.inner
+            .update_search(crate::view::SearchAction::Append("bc  Z"));
+        term.inner.refresh_search_matches(None);
+        assert_eq!(term.search.matches.len(), 1);
     }
 
     #[test]
