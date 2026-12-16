@@ -848,11 +848,28 @@ pub(super) mod tests {
         }
 
         let timeout = Duration::from_secs(5);
-        assert!(insert_command_editor_text(&mut host, tab, "ab".into()).unwrap());
-        assert_eq!(read_pty_until(&mut reader, b"\x1b[D", timeout), b"ab\x1b[D");
+        assert!(insert_command_editor_text(&mut host, tab, "abc".into()).unwrap());
+        assert_eq!(
+            read_pty_until(&mut reader, b"\x1b[D", timeout),
+            b"abc\x1b[D"
+        );
+        assert!(
+            handle_command_editor_input(
+                &mut host,
+                tab,
+                &Key::Character("h".into()),
+                ModifiersState::empty(),
+                None,
+                EditorInputOrigin::Keyboard,
+            )
+            .unwrap()
+        );
+        assert_eq!(read_pty_until(&mut reader, b"\x1b[D", timeout), b"\x1b[D");
+        assert!(insert_command_editor_text(&mut host, tab, "XY".into()).unwrap());
+        assert_eq!(read_pty_until(&mut reader, b"\x1b[D", timeout), b"XY\x1b[D");
         assert_eq!(
             host.render.input_state.lock().command_editor_views[&tab].cursor,
-            1
+            2
         );
         assert!(
             handle_command_editor_input(
@@ -865,11 +882,11 @@ pub(super) mod tests {
             )
             .unwrap()
         );
-        let delete = b"\x1b[C\x7f\x1b[D";
+        let delete = b"\x1b[C\x7f";
         assert_eq!(read_pty_until(&mut reader, delete, timeout), delete);
         assert_eq!(
             host.render.input_state.lock().command_editor_views[&tab].text,
-            "a"
+            "aXbc"
         );
     }
 

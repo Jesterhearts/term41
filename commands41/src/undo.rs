@@ -39,7 +39,6 @@ impl UndoPoint {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UndoHistory {
-    pub(super) vim_active: bool,
     // Shell rollback snapshots share the stacks until the editor edits them.
     undo: Arc<Vec<UndoPoint>>,
     redo: Arc<Vec<UndoPoint>>,
@@ -166,20 +165,26 @@ fn push_point(
     stack.drain(..stack.len() - keep);
 }
 
-pub(crate) fn undo_text_edit(editor: &mut CommandEditor) -> EditOutcome {
+pub(crate) fn undo_text_edit(
+    editor: &mut CommandEditor,
+    vim_mode: bool,
+) -> EditOutcome {
     let Some(point) = Arc::make_mut(&mut editor.undo.undo).pop() else {
         return EditOutcome::Ignored;
     };
-    let inverse = apply_point(editor, point);
+    let inverse = apply_point(editor, point, vim_mode);
     push_point(Arc::make_mut(&mut editor.undo.redo), inverse);
     EditOutcome::Updated
 }
 
-pub(crate) fn redo_text_edit(editor: &mut CommandEditor) -> EditOutcome {
+pub(crate) fn redo_text_edit(
+    editor: &mut CommandEditor,
+    vim_mode: bool,
+) -> EditOutcome {
     let Some(point) = Arc::make_mut(&mut editor.undo.redo).pop() else {
         return EditOutcome::Ignored;
     };
-    let inverse = apply_point(editor, point);
+    let inverse = apply_point(editor, point, vim_mode);
     push_point(Arc::make_mut(&mut editor.undo.undo), inverse);
     EditOutcome::Updated
 }
@@ -187,6 +192,7 @@ pub(crate) fn redo_text_edit(editor: &mut CommandEditor) -> EditOutcome {
 fn apply_point(
     editor: &mut CommandEditor,
     point: UndoPoint,
+    vim_mode: bool,
 ) -> UndoPoint {
     completion::clear_completion_state(editor);
     let inverse = match point {
@@ -213,7 +219,7 @@ fn apply_point(
     };
     editor.vim_pending = None;
     editing::replace_history_edit_with_draft(editor);
-    if editor.undo.vim_active && editor.vim_mode == crate::VimMode::Normal {
+    if vim_mode && !editor.is_vim_insert_mode() {
         crate::vim::normalize_vim_normal_cursor(editor);
     }
     inverse
@@ -224,6 +230,33 @@ mod tests {
     use super::*;
     use crate::EditorInput;
     use crate::EditorSettings;
+
+    #[test]
+    fn undo_and_redo_restore_insertion_cursor_after_disabling_vim() {
+        let settings = EditorSettings::default();
+        let vim = EditorSettings {
+            vim_mode: true,
+            ..settings.clone()
+        };
+        let mut editor = CommandEditor::new();
+        editing::apply_input(&mut editor, EditorInput::Paste("abc".into()), &vim);
+
+        editing::apply_input(&mut editor, EditorInput::MoveEnd, &settings);
+        editing::apply_input(&mut editor, EditorInput::Insert(" ".into()), &settings);
+
+        assert_eq!(
+            editing::apply_input(&mut editor, EditorInput::Undo, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "abc");
+        assert_eq!(editor.view(&settings).cursor, 3);
+        assert_eq!(
+            editing::apply_input(&mut editor, EditorInput::Redo, &settings),
+            EditOutcome::Updated
+        );
+        assert_eq!(editor.view(&settings).text, "abc ");
+        assert_eq!(editor.view(&settings).cursor, 4);
+    }
 
     #[test]
     fn refreshed_editor_snapshots_share_undo_without_changing_rollback() {
@@ -240,13 +273,13 @@ mod tests {
             editor.displayed_view(&settings);
             assert!(Arc::ptr_eq(&confirmed.undo.undo, &editor.clone().undo.undo));
         }
-        assert_eq!(undo_text_edit(&mut editor), EditOutcome::Updated);
+        assert_eq!(undo_text_edit(&mut editor, false), EditOutcome::Updated);
         assert_eq!(editor.buffer.len(), 256 * 1024);
         assert!(confirmed.buffer.ends_with("bc"));
         let mut restored = confirmed.clone();
-        assert_eq!(undo_text_edit(&mut restored), EditOutcome::Updated);
+        assert_eq!(undo_text_edit(&mut restored, false), EditOutcome::Updated);
         assert_eq!(restored.buffer, editor.buffer);
-        assert_eq!(undo_text_edit(&mut restored), EditOutcome::Updated);
+        assert_eq!(undo_text_edit(&mut restored, false), EditOutcome::Updated);
         assert!(restored.buffer.is_empty());
     }
 }

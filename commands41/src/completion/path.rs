@@ -491,7 +491,8 @@ fn path_completion_candidates(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if !name.starts_with(&request.entry_prefix) {
+        if !name.starts_with(&request.entry_prefix) || crate::has_unsupported_shell_controls(&name)
+        {
             continue;
         }
         let Ok(file_type) = entry.file_type() else {
@@ -673,6 +674,28 @@ mod tests {
             escape_character: '`',
             ..path_settings(current_dir)
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_completion_skips_filenames_with_unsupported_shell_controls() {
+        let dir = unique_test_dir("unsupported-controls");
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["file\u{1b}", "file\u{85}", "file-ok", "file-other"] {
+            fs::write(dir.join(name), []).unwrap();
+        }
+        let settings = path_settings(dir.clone());
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("cat ./file".into()),
+            &settings,
+        );
+        let view = editor.displayed_view(&settings);
+        fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(view.candidates, ["./file-ok", "./file-other"]);
+        assert_eq!(view.completion.as_deref(), Some("-ok"));
     }
 
     #[test]

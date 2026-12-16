@@ -254,10 +254,6 @@ fn editor_command_words(
     let Some(endpoint) = host.input.endpoints.get(&tab_id) else {
         return Default::default();
     };
-    let stale = host
-        .command
-        .catalog_updated
-        .is_none_or(|loaded| loaded.elapsed() >= Duration::from_secs(5));
     let terminal = endpoint.terminal.lock();
     let current_dir = super::command_editor::completion_directory(&terminal);
     let key = CatalogKey::new(
@@ -267,22 +263,16 @@ fn editor_command_words(
         endpoint.hooked_shell,
     );
     drop(terminal);
-    let matches = host.command.catalog.matches(&key);
-    if !host.command.catalog_loading && (stale || !matches) {
-        let proxy = host.render.event_proxy.clone();
-        let worker = thread::Builder::new()
+    let proxy = host.render.event_proxy.clone();
+    host.command.catalogs.get_or_load(key, |key| {
+        thread::Builder::new()
             .name("command-catalog".into())
             .spawn(move || {
                 let catalog = crate::command_catalog::CommandCatalog::load(key);
                 proxy.send_event(WindowMessage::CommandCatalogLoaded(catalog));
-            });
-        host.command.catalog_loading = worker.is_ok();
-    }
-    if matches {
-        host.command.catalog.clone()
-    } else {
-        Default::default()
-    }
+            })
+            .is_ok()
+    })
 }
 
 pub(super) fn prepare_command_editor_settings(
@@ -421,6 +411,10 @@ fn relative_completion_uses_the_directory_captured_before_a_link_swap() {
     };
     assert!(catalog.names().iter().any(|name| name == "tool-one"));
     assert!(!catalog.names().iter().any(|name| name == "tool-two"));
+    host.handle_message(WindowMessage::CommandCatalogLoaded(catalog))
+        .unwrap();
+    let cached = editor_command_words(&mut host, id, &CommandEditorConfig::default());
+    assert!(cached.names().iter().any(|name| name == "tool-one"));
 }
 
 const MAX_PATH_SCANS: usize = 8;

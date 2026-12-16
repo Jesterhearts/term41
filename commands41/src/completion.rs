@@ -707,6 +707,7 @@ pub(crate) struct CompletionSelection {
     cursor: usize,
     replacement_start: usize,
     query: String,
+    history: bool,
     candidates: Vec<CompletionCandidate>,
     index: usize,
 }
@@ -782,6 +783,7 @@ pub(crate) fn cycle_completion_selection(
             cursor: editor.cursor,
             replacement_start: matches.replacement_start,
             query: matches.query,
+            history: matches.history,
             candidates,
             index: 0,
         });
@@ -820,7 +822,7 @@ fn accept_selected_completion_step(editor: &mut CommandEditor) -> bool {
     if selection.cursor != editor.cursor || selection.base != editor.buffer {
         return false;
     }
-    if !selection.candidates[selection.index].literal_executable
+    if selection.history
         && let Some(suffix) = selection.current_suffix()
         && let Some(end) = next_completion_step_end(&suffix)
     {
@@ -885,6 +887,22 @@ mod tests {
     use crate::SubcommandCompletion;
     use crate::apply_input;
     use crate::test_support::command_settings;
+
+    #[test]
+    fn tab_accepts_the_entire_selected_static_completion() {
+        let settings = EditorSettings {
+            completion_words: vec!["foo/bar".into(), "foo/baz".into()],
+            ..EditorSettings::default()
+        };
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert("cat f".into()), &settings);
+        apply_input(&mut editor, EditorInput::HistoryNext, &settings);
+        let selected = editor.view(&settings);
+        assert_eq!(selected.candidates[selected.candidate_index], "foo/baz");
+
+        apply_input(&mut editor, EditorInput::Complete, &settings);
+        assert_eq!(editor.view(&settings).text, "cat foo/baz");
+    }
 
     #[test]
     fn history_completion_respects_recall_limit_and_prefix_priority() {

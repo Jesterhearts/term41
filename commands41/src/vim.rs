@@ -57,7 +57,6 @@ pub(super) fn apply_vim_key(
     key: VimKey,
     settings: &EditorSettings,
 ) -> EditOutcome {
-    editor.undo.vim_active = true;
     match editor.vim_mode {
         VimMode::Insert => apply_vim_insert_key(editor, key, settings),
         VimMode::Normal => apply_vim_normal_key(editor, key, settings),
@@ -168,7 +167,7 @@ fn apply_vim_normal_text(
         '0' => apply_vim_motion(editor, VimMotion::LineStart),
         '^' => apply_vim_motion(editor, VimMotion::LineFirstNonBlank),
         '$' => apply_vim_motion(editor, VimMotion::LineEnd),
-        'u' => undo_text_edit(editor),
+        'u' => undo_text_edit(editor, true),
         'x' => vim_delete_under_cursor(editor),
         'D' => apply_vim_operator_motion(editor, VimOperator::Delete, VimMotion::LineEnd),
         'd' => {
@@ -474,9 +473,13 @@ fn vim_paste(
     begin_text_edit(editor);
     editor.cursor = cursor;
     replace_selection_or_insert(editor, &text);
+    place_vim_paste_cursor(editor);
+    EditOutcome::Updated
+}
+
+pub(super) fn place_vim_paste_cursor(editor: &mut CommandEditor) {
     editor.cursor = previous_grapheme_boundary(&editor.buffer, editor.cursor).unwrap_or(0);
     normalize_vim_normal_cursor(editor);
-    EditOutcome::Updated
 }
 
 pub(super) fn normalize_vim_normal_cursor(editor: &mut CommandEditor) {
@@ -1057,6 +1060,27 @@ mod tests {
     }
 
     #[test]
+    fn vim_delete_after_clipboard_paste_in_the_middle_removes_the_pasted_grapheme() {
+        let settings = EditorSettings {
+            vim_mode: true,
+            ..EditorSettings::default()
+        };
+        for (paste, last, remainder) in [("XY", 2, "aXbc"), ("a\u{301}", 1, "abc")] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert("abc".into()), &settings);
+            set_cursor(&mut editor, 1);
+
+            apply_input(&mut editor, EditorInput::Paste(paste.into()), &settings);
+            let pasted = editor.view(&settings);
+            assert_eq!(pasted.text, format!("a{paste}bc"));
+            assert_eq!(pasted.cursor, last);
+
+            assert_eq!(vim_text(&mut editor, "x"), EditOutcome::Updated);
+            assert_eq!(editor.view(&settings).text, remainder);
+        }
+    }
+
+    #[test]
     fn vim_word_operators_reach_the_end_of_the_last_word() {
         let settings = EditorSettings::default();
         for prefix in ["", "alpha "] {
@@ -1153,7 +1177,10 @@ mod tests {
 
     #[test]
     fn vim_redo_restores_a_normal_cursor_after_undo() {
-        let settings = EditorSettings::default();
+        let settings = EditorSettings {
+            vim_mode: true,
+            ..EditorSettings::default()
+        };
         let mut editor = CommandEditor::new();
         vim_text(&mut editor, "i");
         vim_text(&mut editor, "ab");

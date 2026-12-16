@@ -99,7 +99,6 @@ fn apply_editor_input(
             }
             editor.vim_pending = None;
             if paste {
-                editor.undo.vim_active |= settings.vim_mode;
                 undo::push_undo_snapshot(editor);
             } else {
                 undo::begin_insert(editor, &text);
@@ -108,7 +107,7 @@ fn apply_editor_input(
             replace_history_edit_with_draft(editor);
             replace_selection_or_insert(editor, &text);
             if paste && settings.vim_mode && !editor.is_vim_insert_mode() {
-                crate::vim::normalize_vim_normal_cursor(editor);
+                crate::vim::place_vim_paste_cursor(editor);
             }
             EditOutcome::Updated
         }
@@ -264,8 +263,8 @@ fn apply_editor_input(
             replace_selection_or_insert(editor, &text);
             EditOutcome::Updated
         }
-        EditorInput::Undo => undo::undo_text_edit(editor),
-        EditorInput::Redo => undo::redo_text_edit(editor),
+        EditorInput::Undo => undo::undo_text_edit(editor, settings.vim_mode),
+        EditorInput::Redo => undo::redo_text_edit(editor, settings.vim_mode),
         EditorInput::HistoryPrevious => {
             if history::is_navigating(&editor.history) {
                 return history_previous(editor, settings);
@@ -477,7 +476,6 @@ fn apply_history_navigation(
         return EditOutcome::Ignored;
     };
     completion::clear_completion_state(editor);
-    let vim_active = editor.undo.vim_active;
     match navigation {
         history::HistoryNavigation::Command(command) => {
             undo::end_typing_group(editor);
@@ -501,7 +499,6 @@ fn apply_history_navigation(
             editor.undo = draft.undo;
         }
     }
-    editor.undo.vim_active = vim_active;
     EditOutcome::Updated
 }
 

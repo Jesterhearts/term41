@@ -171,10 +171,7 @@ pub(super) fn paste_with_unmoved_shell_cursor(
             .next()
             .is_some_and(|grapheme| grapheme.len() == tail.len())
     });
-    if !prefix.starts_with(&before[..before_cursor])
-        || !is_last_inserted_grapheme
-        || !(end == after.len() || after.as_bytes()[end] == b'\n')
-    {
+    if !prefix.starts_with(&before[..before_cursor]) || !is_last_inserted_grapheme {
         return Err(ShellEditError::RequiresShell);
     }
     shell_edit_bytes(
@@ -369,20 +366,41 @@ mod tests {
             vim_mode: true,
             ..EditorSettings::default()
         };
-        let mut editor = CommandEditor::new();
         let text = "a\u{301}";
-        apply_input(&mut editor, editor_paste_input(text.into()), &settings);
-        let view = editor.view(&settings);
-        assert_eq!(view.cursor, 0);
-        assert_eq!(
-            shell_edit_bytes("", 0, &view.text, view.cursor, Bracketed, false),
-            Err(ShellEditError::RequiresShell)
-        );
-        let (edit, cursor) =
-            paste_with_unmoved_shell_cursor("", 0, &view.text, view.cursor, Bracketed, false)
-                .unwrap();
-        assert_eq!(edit.bytes, format!("\x1b[200~{text}\x1b[201~").as_bytes());
-        assert_eq!(cursor, text.len());
+        for (before, before_cursor) in [("", 0), ("abc", 1)] {
+            let mut editor = CommandEditor::new();
+            apply_input(
+                &mut editor,
+                commands41::EditorInput::Insert(before.into()),
+                &settings,
+            );
+            commands41::set_cursor(&mut editor, before_cursor);
+            apply_input(&mut editor, editor_paste_input(text.into()), &settings);
+            let view = editor.view(&settings);
+            assert_eq!(view.cursor, before_cursor);
+            assert_eq!(
+                shell_edit_bytes(
+                    before,
+                    before_cursor,
+                    &view.text,
+                    view.cursor,
+                    Bracketed,
+                    false
+                ),
+                Err(ShellEditError::RequiresShell)
+            );
+            let (edit, cursor) = paste_with_unmoved_shell_cursor(
+                before,
+                before_cursor,
+                &view.text,
+                view.cursor,
+                Bracketed,
+                false,
+            )
+            .unwrap();
+            assert_eq!(edit.bytes, format!("\x1b[200~{text}\x1b[201~").as_bytes());
+            assert_eq!(cursor, before_cursor + text.len());
+        }
     }
 
     #[test]

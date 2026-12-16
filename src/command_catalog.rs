@@ -1,12 +1,73 @@
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
 
 use config41::CommandEditorConfig;
+
+const MAX_CATALOG_SCANS: usize = 8;
+const MAX_CACHED_CATALOGS: usize = 8;
+const CATALOG_REFRESH: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+pub(crate) struct CommandCatalogs {
+    loading: Vec<CatalogKey>,
+    loaded: VecDeque<(CommandCatalog, Instant)>,
+}
+
+impl CommandCatalogs {
+    pub(crate) fn get_or_load(
+        &mut self,
+        key: CatalogKey,
+        spawn_load: impl FnOnce(CatalogKey) -> bool,
+    ) -> CommandCatalog {
+        let cached = self
+            .loaded
+            .iter()
+            .position(|(catalog, _)| catalog.matches(&key))
+            .and_then(|index| self.loaded.remove(index));
+        let fresh = cached
+            .as_ref()
+            .is_some_and(|(_, loaded_at)| loaded_at.elapsed() < CATALOG_REFRESH);
+        // Filesystem calls can stall. Deduplicate by key and leave room for
+        // other keys.
+        if !fresh
+            && self.loading.len() < MAX_CATALOG_SCANS
+            && !self.loading.contains(&key)
+            && spawn_load(key.clone())
+        {
+            self.loading.push(key);
+        }
+        if let Some((catalog, loaded_at)) = cached {
+            self.loaded.push_back((catalog.clone(), loaded_at));
+            catalog
+        } else {
+            CommandCatalog::default()
+        }
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        catalog: CommandCatalog,
+    ) {
+        let Some(index) = self.loading.iter().position(|key| catalog.matches(key)) else {
+            return;
+        };
+        self.loading.swap_remove(index);
+        self.loaded
+            .retain(|(entry, _)| !entry.matches(&catalog.key));
+        if self.loaded.len() == MAX_CACHED_CATALOGS {
+            self.loaded.pop_front();
+        }
+        self.loaded.push_back((catalog, Instant::now()));
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CommandCatalog {
@@ -103,7 +164,7 @@ impl CommandCatalog {
         self.paths.clone()
     }
 
-    pub(crate) fn matches(
+    fn matches(
         &self,
         key: &CatalogKey,
     ) -> bool {
@@ -278,6 +339,48 @@ fn command_name<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalogs_load_independently_and_keep_late_results_with_their_own_key() {
+        let slow = CatalogKey {
+            working_directory: Some("slow".into()),
+            ..CatalogKey::default()
+        };
+        let fast = CatalogKey {
+            working_directory: Some("fast".into()),
+            ..CatalogKey::default()
+        };
+        let mut catalogs = CommandCatalogs::default();
+        let mut requested = Vec::new();
+        for key in [&slow, &slow, &fast] {
+            let catalog = catalogs.get_or_load(key.clone(), |key| {
+                requested.push(key);
+                true
+            });
+            assert!(catalog.names().is_empty());
+        }
+        assert_eq!(requested, [slow.clone(), fast.clone()]);
+
+        catalogs.finish(CommandCatalog {
+            key: fast.clone(),
+            names: Arc::from(["fast-tool".to_owned()]),
+            ..CommandCatalog::default()
+        });
+        catalogs.finish(CommandCatalog {
+            key: slow.clone(),
+            names: Arc::from(["slow-tool".to_owned()]),
+            ..CommandCatalog::default()
+        });
+        let unexpected_load = |_| panic!("fresh catalogs should not reload");
+        assert_eq!(
+            &*catalogs.get_or_load(fast, unexpected_load).names(),
+            ["fast-tool"]
+        );
+        assert_eq!(
+            &*catalogs.get_or_load(slow, unexpected_load).names(),
+            ["slow-tool"]
+        );
+    }
 
     #[cfg(windows)]
     #[test]

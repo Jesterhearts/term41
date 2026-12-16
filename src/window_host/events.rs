@@ -448,9 +448,7 @@ impl WindowHost {
                 show_toast(self, message);
             }
             WindowMessage::CommandCatalogLoaded(catalog) => {
-                self.command.catalog = catalog;
-                self.command.catalog_updated = Some(Instant::now());
-                self.command.catalog_loading = false;
+                self.command.catalogs.finish(catalog);
                 refresh_command_editor_view(self);
             }
             WindowMessage::CommandEditorConfigChanged => {

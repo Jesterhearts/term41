@@ -578,9 +578,7 @@ impl NewTabInput {
 
 pub(crate) struct CommandRuntime {
     pub(crate) path_completions: super::command_runtime::PathCompletions,
-    pub(crate) catalog: CommandCatalog,
-    pub(crate) catalog_updated: Option<Instant>,
-    pub(crate) catalog_loading: bool,
+    pub(crate) catalogs: crate::command_catalog::CommandCatalogs,
     pub(crate) history_writer: Rc<RefCell<Option<HistoryWriter>>>,
     pub(crate) recent_history: Option<RecentHistory>,
     pub(crate) recent_history_loading: bool,
@@ -591,9 +589,7 @@ impl CommandRuntime {
     pub(crate) fn new(history_writer: Rc<RefCell<Option<HistoryWriter>>>) -> Self {
         Self {
             path_completions: Default::default(),
-            catalog: CommandCatalog::default(),
-            catalog_updated: None,
-            catalog_loading: false,
+            catalogs: Default::default(),
             history_writer,
             recent_history: None,
             recent_history_loading: false,
