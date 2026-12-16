@@ -11,6 +11,8 @@ pub(super) const ZSH_HOOK: &str = r#"
 'builtin' 'unset' TERM41_ZSH_HOOK __TERM41_ZDOTDIR_SET __TERM41_ZDOTDIR_VALUE
 if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   typeset -g __TERM41_SHELL_INTEGRATION_INSTALLED=1
+  # Keep the guard local to this shell even if .zshenv enabled allexport.
+  'builtin' 'typeset' -g +x __TERM41_SHELL_INTEGRATION_INSTALLED
   typeset -g __term41_prompt_seen=0
   typeset -g __term41_command_running=0
   typeset -g __term41_prompt_serial=0 __term41_prompt_prefix=
@@ -362,6 +364,77 @@ exit 0
                 "direct-precmd:1\nfirst-precmd:1\nsecond-precmd:1\n\x1b]133;D;1;term41={token}\x07"
             )));
         }
+    }
+
+    #[test]
+    #[ignore = "requires Zsh on PATH or TERM41_TEST_ZSH; run the shell integration tests explicitly"]
+    fn hooked_zsh_integrates_nested_sessions_with_allexport() {
+        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
+        let installed = install_shell_hooks_with_environment(
+            ShellDetection::Supported {
+                shell: Shell::Zsh,
+                path: program,
+            },
+            HookEnvironment::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let fixtures = installed.temp_dir.as_ref().unwrap();
+        let home = fixtures.join("home");
+        fs::create_dir(&home).unwrap();
+        fs::write(home.join(".zshenv"), "setopt allexport\n").unwrap();
+        fs::write(
+            home.join(".zshrc"),
+            "HISTFILE=$HOME/history\nHISTSIZE=100\nSAVEHIST=100\n",
+        )
+        .unwrap();
+        fs::write(
+            fixtures.join("child-input"),
+            "print -r -- child-output\nexit 0\n",
+        )
+        .unwrap();
+        let parent_input = fixtures.join("parent-input");
+        fs::write(
+            &parent_input,
+            r#"[[ -o allexport ]] || exit 90
+ZDOTDIR="$TERM41_TEST_INSTALL" TERM41_ZSH_HOOK="$TERM41_TEST_INSTALL/term41.zsh" __TERM41_ZDOTDIR_SET=0 "$TERM41_TEST_PROGRAM" -ldi < "$TERM41_TEST_INSTALL/child-input"
+exit $?
+"#,
+        )
+        .unwrap();
+        let command = installed.command();
+        let output = std::process::Command::new(&command.program)
+            .args(&command.args)
+            .arg("-di")
+            .stdin(fs::File::open(parent_input).unwrap())
+            .current_dir(fixtures)
+            .env("TERM", "dumb")
+            .env("HOME", &home)
+            .env("TERM41_TEST_INSTALL", fixtures)
+            .env("TERM41_TEST_PROGRAM", &command.program)
+            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+            .env_remove("ATUIN_SESSION")
+            .env_remove("ATUIN_HISTORY_ID")
+            .envs(command.env.iter().map(|(key, value)| (key, value)))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let token = installed.prompt_token().unwrap();
+        assert!(stdout.contains("child-output\n"), "{stdout:?}");
+        assert_eq!(
+            stdout
+                .matches(&format!("\x1b]133;A;term41={token};zsh=1\x07"))
+                .count(),
+            2,
+            "{stdout:?}"
+        );
+        assert!(
+            stdout.contains(&format!(
+                "\x1b]133;C;term41={token};zsh-history=print%20-r%20--%20child-output\x07"
+            )),
+            "{stdout:?}"
+        );
     }
 
     #[test]
