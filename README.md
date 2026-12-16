@@ -475,12 +475,18 @@ A lower `scrollback_lines` limit applies to existing tabs only when the configur
 confirm a completed save. On macOS and Windows, an in-place save may only update the limit for new
 tabs.
 
-On macOS, the file watcher cannot confirm that an atomic replacement or an in-place save has
-finished writing. On Windows, in-place saves of `%APPDATA%\term41\config.toml` can likewise lack
-confirmation. If you lower `[command_editor].max_persistent_history_per_dir` without a confirmed
-save, term41 keeps the previous limit while running and warns that the change was deferred. Quit and
-relaunch term41 after the save finishes to apply the new limit and trim existing persistent command
-history.
+Term41 applies a lower `[command_editor].max_persistent_history_per_dir` only after confirming the
+save. While running, it keeps the previous limit if it cannot confirm a reduction. On Linux and
+Windows, term41 can usually confirm the configuration at launch. If a writer is still active, term41
+launches without waiting and retries in the background. On Windows, an in-place save while term41 is
+running may require quitting and relaunching after the save has finished.
+
+On macOS, term41 cannot rule out a writer, even after an atomic replacement. If `config.toml` exists
+at launch, term41 keeps all persistent history, including when it saves new commands. Restarting
+does not apply the configured limit. The same protection applies on Linux when the filesystem or
+file permissions make a read lease unavailable. On Linux, a later save can apply the limit once
+term41 can acquire a read lease. When there is no `config.toml` at launch, the built-in retention
+limit applies.
 
 Relative `background_image` and `command_editor.completion_files` paths are resolved from the first
 launcher's working directory. Use absolute or home-relative paths to make them work from desktop

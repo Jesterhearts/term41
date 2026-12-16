@@ -79,11 +79,17 @@ pub fn read_completed_text(
 }
 
 fn open_regular_file(path: &Path) -> io::Result<fs::File> {
+    open_regular_file_with(path, fs::OpenOptions::new())
+}
+
+fn open_regular_file_with(
+    path: &Path,
+    mut options: fs::OpenOptions,
+) -> io::Result<fs::File> {
     let not_regular = || io::Error::new(io::ErrorKind::InvalidData, "expected a regular file");
     if !fs::metadata(path)?.is_file() {
         return Err(not_regular());
     }
-    let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {

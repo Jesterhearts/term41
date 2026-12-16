@@ -150,9 +150,26 @@ impl CompletionCatalogs {
         editor: &mut CommandEditorConfig,
         reload: impl Fn(&Path) -> bool,
     ) {
+        use std::time::Duration;
+        use std::time::Instant;
+
         for path in &editor.completion_files {
             if reload(path) || !self.0.contains_key(path) {
-                self.apply(path.clone(), read_catalog(path).ok().flatten());
+                let deadline = Instant::now() + Duration::from_secs(5);
+                // The watcher retries temporary lease conflicts instead of
+                // discarding the catalog's initial entries.
+                let result = loop {
+                    match read_catalog(path) {
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock
+                                && Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        result => break result,
+                    }
+                };
+                self.apply(path.clone(), result.unwrap());
             }
         }
         self.update_editor(editor);

@@ -31,12 +31,14 @@ use publication::ConfigGeneration;
 use publication::ConfigPublication;
 use publication::ReloadStatus;
 use publication::confirmed_save;
+use publication::read_config_excluding_writers;
 use script_events::ScriptEvents;
 use watch_event::classify_watch_event;
 use watch_event::record_config_publication;
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
+const KEEP_ALL_PERSISTENT_HISTORY: usize = usize::MAX;
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
@@ -240,7 +242,7 @@ pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> (Config
     if let Some(watcher) = &mut watcher {
         paths.refresh(watcher, &config_path, None);
     }
-    let (config, startup_change) = load_startup_config(&config_path);
+    let (config, startup_change, startup_retry) = load_startup_config(&config_path);
     *current = Some(config.clone());
     drop(current);
 
@@ -250,7 +252,7 @@ pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> (Config
             events,
             config_path,
             paths,
-            CompletionCatalogs::default(),
+            startup_retry,
             on_change,
         );
     } else if !config.command_editor.completion_files.is_empty() {
@@ -272,24 +274,57 @@ pub fn init_config(on_change: impl Fn(ConfigChange) + Send + 'static) -> (Config
     (config, startup_change)
 }
 
-fn load_startup_config(path: &Path) -> (Config, ConfigChange) {
-    match load_from(path) {
+fn load_startup_config(path: &Path) -> (Config, ConfigChange, bool) {
+    resolve_startup_config(path, read_config_excluding_writers(path))
+}
+
+fn resolve_startup_config(
+    path: &Path,
+    read: std::io::Result<String>,
+) -> (Config, ConfigChange, bool) {
+    use std::io::ErrorKind;
+
+    let retry = read
+        .as_ref()
+        .is_err_and(|e| e.kind() == ErrorKind::WouldBlock);
+    let confirmed = read.is_ok();
+    let parsed = match &read {
+        Ok(contents) => parse_loaded_config(path, contents),
+        Err(_) => load_from(path),
+    };
+    let missing = matches!(&parsed, Err(ConfigLoadError::Read { source, .. })
+        if source.kind() == ErrorKind::NotFound);
+    let (mut config, change) = match parsed {
         Ok(parsed) => {
             let change = ConfigChange {
                 log_level: None,
-                persistent_history_trim: parsed.configured_persistent_history_limit,
+                persistent_history_trim: parsed
+                    .configured_persistent_history_limit
+                    .filter(|_| confirmed),
             };
             (parsed.resolve(None), change)
         }
         Err(error) => {
-            if !matches!(&error, ConfigLoadError::Read { source, .. }
-                if source.kind() == std::io::ErrorKind::NotFound)
-            {
+            if !missing {
                 warn!("{error}; using startup defaults");
             }
             (Config::default(), ConfigChange::default())
         }
+    };
+    if !confirmed && (!missing || retry) {
+        // Command writes enforce the live limit too, including against history
+        // saved under a higher limit in an earlier session.
+        config.command_editor.max_persistent_history_per_dir = KEEP_ALL_PERSISTENT_HISTORY;
+        if let Err(error) = read
+            && !retry
+        {
+            warn!(
+                "Persistent history pruning deferred: cannot confirm {}: {error}",
+                path.display()
+            );
+        }
     }
+    (config, change, retry)
 }
 
 pub fn config() -> Config {
@@ -320,7 +355,9 @@ fn watch_config_dir(
         return None;
     }
 
-    let options = notify::Config::default();
+    // Watch symlink targets explicitly. Walking them as part of the recursive
+    // watch could block before the script resolver has even started.
+    let options = notify::Config::default().with_follow_symlinks(false);
     #[cfg(target_os = "linux")]
     let options = {
         let events = options.event_kinds() | notify::EventKindMask::ACCESS_CLOSE_NOWRITE;
@@ -356,6 +393,44 @@ fn watch_config_dir(
 enum WatchMessage {
     Event(notify::Result<Event>, Option<ConfigGeneration>),
     Flush(Instant),
+    ScriptPaths(ScriptWatchPaths),
+}
+
+#[derive(Default)]
+struct ScriptPathScan {
+    running: bool,
+    requested: bool,
+    notify_when_ready: bool,
+}
+
+impl ScriptPathScan {
+    fn start(
+        &mut self,
+        scripts_dir: &Path,
+        events: &WatchEvents,
+        resolve: impl FnOnce(&Path) -> ScriptWatchPaths + Send + 'static,
+    ) {
+        if self.running || !std::mem::take(&mut self.requested) {
+            return;
+        }
+        let scripts_dir = scripts_dir.to_owned();
+        let sender = events.sender.clone();
+        match std::thread::Builder::new()
+            .name("script-watch-paths".into())
+            .spawn(move || {
+                let paths = resolve(&scripts_dir);
+                if let Some(sender) = sender.upgrade() {
+                    let _ = sender.send(WatchMessage::ScriptPaths(paths));
+                }
+            }) {
+            Ok(_) => self.running = true,
+            Err(error) => warn!("failed to start script path scan: {error}"),
+        }
+    }
+
+    fn notify_ready(&mut self) -> bool {
+        !self.running && !self.requested && std::mem::take(&mut self.notify_when_ready)
+    }
 }
 
 impl WatchMessage {
@@ -425,7 +500,7 @@ fn spawn_config_watcher(
     events: WatchEvents,
     config_path: PathBuf,
     paths: WatchPaths,
-    catalogs: CompletionCatalogs,
+    startup_retry: bool,
     on_change: impl Fn(ConfigChange) + Send + 'static,
 ) {
     std::thread::Builder::new()
@@ -437,7 +512,7 @@ fn spawn_config_watcher(
                 &config_path,
                 &CONFIG,
                 paths,
-                catalogs,
+                startup_retry,
                 on_change,
             );
         })
@@ -460,7 +535,7 @@ struct CatalogLoads {
     pending: BTreeMap<PathBuf, (u64, CatalogWork)>,
     configured: BTreeMap<PathBuf, u64>,
     next_revision: u64,
-    running: usize,
+    running: BTreeSet<PathBuf>,
     sender: mpsc::Sender<CatalogResult>,
     results: mpsc::Receiver<CatalogResult>,
 }
@@ -474,7 +549,7 @@ impl CatalogLoads {
             pending: BTreeMap::new(),
             configured: BTreeMap::new(),
             next_revision: 0,
-            running: 0,
+            running: BTreeSet::new(),
             sender,
             results,
         }
@@ -498,12 +573,13 @@ impl CatalogLoads {
     }
 
     fn retry_deadline(&self) -> Option<Instant> {
-        if self.running >= Self::MAX_RUNNING {
+        if self.running.len() >= Self::MAX_RUNNING {
             return None;
         }
         self.pending
-            .values()
-            .filter_map(|(_, work)| match work {
+            .iter()
+            .filter(|(path, _)| !self.running.contains(*path))
+            .filter_map(|(_, (_, work))| match work {
                 CatalogWork::Read(at) => Some(*at),
                 CatalogWork::Resolve => None,
             })
@@ -521,27 +597,32 @@ impl CatalogLoads {
         // or the watcher. Bound the number of threads if storage never
         // responds.
         let now = Instant::now();
-        while self.running < Self::MAX_RUNNING {
+        while self.running.len() < Self::MAX_RUNNING {
             let Some(path) = self.pending.iter().find_map(|(path, (_, work))| {
-                (!matches!(work, CatalogWork::Read(at) if *at > now)).then(|| path.clone())
+                (!self.running.contains(path)
+                    && !matches!(work, CatalogWork::Read(at) if *at > now))
+                .then(|| path.clone())
             }) else {
                 break;
             };
             let (revision, work) = self.pending.remove(&path).unwrap();
             let sender = self.sender.clone();
             let read = read.clone();
+            let worker_path = path.clone();
             match std::thread::Builder::new()
                 .name("completion-catalog".into())
                 .spawn(move || {
                     let result = match work {
                         CatalogWork::Resolve => {
-                            CatalogLoad::Resolved(completion_watch_paths(&path))
+                            CatalogLoad::Resolved(completion_watch_paths(&worker_path))
                         }
-                        CatalogWork::Read(_) => CatalogLoad::Loaded(read(&path)),
+                        CatalogWork::Read(_) => CatalogLoad::Loaded(read(&worker_path)),
                     };
-                    let _ = sender.send((path, revision, result));
+                    let _ = sender.send((worker_path, revision, result));
                 }) {
-                Ok(_) => self.running += 1,
+                Ok(_) => {
+                    self.running.insert(path);
+                }
                 Err(error) => warn!("failed to start completion catalog reader: {error}"),
             }
         }
@@ -568,7 +649,7 @@ impl CatalogLoads {
         catalogs: &mut CompletionCatalogs,
         paths: &mut WatchPaths,
     ) -> (bool, bool) {
-        self.running -= 1;
+        self.running.remove(&path);
         if self.configured.get(&path) != Some(&revision) {
             return (false, false);
         }
@@ -601,8 +682,11 @@ fn refresh_watches(
     config_path: &Path,
     current: &Mutex<Option<Config>>,
 ) {
-    let config = current.lock().clone();
-    paths.refresh(watcher, config_path, config.as_ref());
+    let files = current
+        .lock()
+        .as_ref()
+        .map(|config| config.command_editor.completion_files.clone());
+    paths.refresh(watcher, config_path, files.as_deref());
 }
 
 fn discard_external_watches(
@@ -665,6 +749,11 @@ fn publish_config(
         let advice = match status {
             #[cfg(target_os = "linux")]
             ReloadStatus::MetadataChanged => "save the config again.",
+            #[cfg(target_os = "linux")]
+            ReloadStatus::LeaseUnavailable(_) => "a read lease was unavailable.",
+            #[cfg(target_os = "macos")]
+            _ => "macOS could not confirm the save.",
+            #[cfg(not(target_os = "macos"))]
             _ => "restart term41 after saving.",
         };
         tracing::warn!(target: "term41::user_notification", "Config settings deferred; {advice}");
@@ -708,7 +797,7 @@ fn watch_config_events(
     config_path: &Path,
     current: &Mutex<Option<Config>>,
     mut paths: WatchPaths,
-    mut catalogs: CompletionCatalogs,
+    startup_retry: bool,
     on_change: impl Fn(ConfigChange),
 ) {
     let scripts_dir = config_path.with_file_name("scripts");
@@ -720,10 +809,19 @@ fn watch_config_events(
         loads.request(&config.command_editor.completion_files, |_| false);
     }
     refresh_watches(&mut paths, &mut watcher, config_path, current);
-    let mut publication = ConfigPublication::default();
+    let mut publication = ConfigPublication::new(startup_retry);
+    let mut catalogs = CompletionCatalogs::default();
     let mut catalog_events = CatalogEvents::default();
     let mut script_events = ScriptEvents::default();
+    let mut script_scan = ScriptPathScan {
+        requested: true,
+        ..Default::default()
+    };
     loop {
+        script_scan.start(&scripts_dir, &events, ScriptWatchPaths::resolve);
+        if script_scan.notify_ready() {
+            on_change(ConfigChange::default());
+        }
         let (watches_updated, entries_updated) = loads.collect(&mut catalogs, &mut paths);
         if watches_updated {
             refresh_watches(&mut paths, &mut watcher, config_path, current);
@@ -751,7 +849,7 @@ fn watch_config_events(
         .flatten()
         .min();
         let check_results =
-            (loads.running != 0).then(|| Instant::now() + Duration::from_millis(25));
+            (!loads.running.is_empty()).then(|| Instant::now() + Duration::from_millis(25));
         let wait_until = due
             .into_iter()
             .chain(check_results)
@@ -765,6 +863,14 @@ fn watch_config_events(
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Ok(WatchMessage::ScriptPaths(resolved)) => {
+                script_scan.running = false;
+                if !script_scan.requested {
+                    paths.scripts = resolved;
+                    paths.refresh_external_dirs(&mut watcher, config_path);
+                }
+                continue;
+            }
             Ok(WatchMessage::Flush(queued_at)) => {
                 let change =
                     publication
@@ -773,8 +879,8 @@ fn watch_config_events(
                             publish_config(current, config_path, &mut catalogs, replacement, status)
                         });
                 let config_changed = change.is_some();
-                let scripts_changed = script_events.flush(queued_at);
-                if config_changed || scripts_changed {
+                script_scan.notify_when_ready |= script_events.flush(queued_at);
+                if config_changed {
                     refresh_watches(&mut paths, &mut watcher, config_path, current);
                 }
                 catalog_events.flush(
@@ -786,6 +892,7 @@ fn watch_config_events(
                     queued_at,
                     config_changed,
                 );
+                let scripts_changed = script_scan.notify_ready();
                 if config_changed || scripts_changed {
                     on_change(change.unwrap_or_default());
                 }
@@ -800,11 +907,13 @@ fn watch_config_events(
             publication.rescan(deadline);
             catalog_events.rescan(deadline);
             script_events.rescan(deadline);
+            script_scan.requested = true;
             continue;
         }
         // A replacement can remove paths from the next watch set. Classify
         // relevance and moves against the paths that were already watched.
         let impact = classify_watch_event(&event, &paths, config_path, base, &scripts_dir);
+        script_scan.requested |= impact.refresh_script_paths;
         if impact.path_tree_changed {
             discard_external_watches(&mut paths, &mut watcher, |dir| {
                 event.paths.iter().any(|path| dir.starts_with(path))
@@ -820,7 +929,7 @@ fn watch_config_events(
             impact.removed,
             impact.activity,
         );
-        if impact.refresh_paths || catalog_change.paths_changed {
+        if impact.refresh_config_paths || catalog_change.paths_changed {
             refresh_watches(&mut paths, &mut watcher, config_path, current);
         }
         let deadline = Instant::now() + WATCH_DEBOUNCE;
@@ -846,10 +955,42 @@ struct WatchPaths {
     config_target: Option<PathBuf>,
     config_links: BTreeSet<PathBuf>,
     completions: BTreeMap<PathBuf, CompletionWatchPaths>,
-    scripts: BTreeSet<PathBuf>,
-    script_links: BTreeSet<PathBuf>,
-    script_directory: Option<PathBuf>,
+    scripts: ScriptWatchPaths,
     external_dirs: BTreeSet<PathBuf>,
+}
+
+#[derive(Debug, Default)]
+struct ScriptWatchPaths {
+    files: BTreeSet<PathBuf>,
+    links: BTreeSet<PathBuf>,
+    directory: Option<PathBuf>,
+    directories: BTreeSet<PathBuf>,
+}
+
+impl ScriptWatchPaths {
+    fn resolve(scripts_dir: &Path) -> Self {
+        let mut paths = Self::default();
+        collect_link_paths(scripts_dir, &mut paths.links);
+        paths.directory = scripts_dir.canonicalize().ok();
+        if let Ok(entries) = scripts_dir.read_dir() {
+            for path in entries.flatten().map(|entry| entry.path()) {
+                if path.extension().is_some_and(|ext| ext == "lua") {
+                    collect_link_paths(&path, &mut paths.links);
+                    paths.files.extend(watched_file_target(&path));
+                }
+            }
+        }
+        paths.directories = watch_directories(
+            paths
+                .files
+                .iter()
+                .chain(&paths.links)
+                .filter_map(|path| path.parent())
+                .chain(paths.directory.as_deref()),
+        )
+        .collect();
+        paths
+    }
 }
 
 #[derive(Default)]
@@ -936,14 +1077,12 @@ impl WatchPaths {
         &mut self,
         watcher: &mut RecommendedWatcher,
         config_path: &Path,
-        current: Option<&Config>,
+        files: Option<&[PathBuf]>,
     ) {
         self.config_target = watched_file_target(config_path);
         self.config_links.clear();
         collect_link_paths(config_path, &mut self.config_links);
-        let files = current.map_or(&[][..], |config| {
-            config.command_editor.completion_files.as_slice()
-        });
+        let files = files.unwrap_or_default();
         self.completions.retain(|path, _| files.contains(path));
         for path in files {
             self.completions
@@ -953,21 +1092,14 @@ impl WatchPaths {
                     ..Default::default()
                 });
         }
-        self.scripts.clear();
-        self.script_links.clear();
-        let scripts_dir = config_path.with_file_name("scripts");
-        collect_link_paths(&scripts_dir, &mut self.script_links);
-        self.script_directory = scripts_dir.canonicalize().ok();
-        if let Ok(entries) = scripts_dir.read_dir() {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().is_some_and(|ext| ext == "lua") {
-                    collect_link_paths(&path, &mut self.script_links);
-                    self.scripts.extend(watched_file_target(&path));
-                }
-            }
-        }
+        self.refresh_external_dirs(watcher, config_path);
+    }
 
+    fn refresh_external_dirs(
+        &mut self,
+        watcher: &mut RecommendedWatcher,
+        config_path: &Path,
+    ) {
         // Watch directories so atomic replacements still produce events after
         // the original inode is gone. The config directory is already watched
         // recursively.
@@ -976,11 +1108,9 @@ impl WatchPaths {
             self.config_target
                 .iter()
                 .chain(&self.config_links)
-                .chain(&self.scripts)
-                .chain(&self.script_links)
-                .filter_map(|path| path.parent())
-                .chain(self.script_directory.as_deref()),
+                .filter_map(|path| path.parent()),
         )
+        .chain(self.scripts.directories.iter().cloned())
         .chain(
             self.completions
                 .values()
@@ -1051,26 +1181,27 @@ mod tests {
         install_config(&current, replacement(), save_confidence(rename));
         let current = current.lock();
         let config = current.as_ref().unwrap();
-        assert_eq!(config.reload, ConfigReload::Confirmed);
+        assert_eq!(config.reload, save_confidence(rename));
         assert_eq!(config.scrollback_lines, 5);
     }
 
     #[test]
-    fn startup_trims_only_for_an_explicit_valid_persistent_history_limit() {
+    fn startup_trims_only_for_a_confirmed_explicit_valid_persistent_history_limit() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let default_limit = Config::default()
             .command_editor
             .max_persistent_history_per_dir;
         let check = |limit, trim| {
-            let (config, change) = load_startup_config(&path);
+            let (config, change, retry) = load_startup_config(&path);
             assert_eq!(config.command_editor.max_persistent_history_per_dir, limit);
             assert_eq!(change.persistent_history_trim, trim);
+            assert!(!retry);
         };
 
         check(default_limit, None);
         std::fs::create_dir(&path).unwrap();
-        check(default_limit, None);
+        check(usize::MAX, None);
         std::fs::remove_dir(&path).unwrap();
         for (text, limit, trim) in [
             (
@@ -1096,8 +1227,114 @@ mod tests {
             ),
         ] {
             std::fs::write(&path, text).unwrap();
-            check(limit, trim);
+            if cfg!(any(target_os = "linux", target_os = "windows")) {
+                check(limit, trim);
+            } else {
+                check(usize::MAX, None);
+            }
         }
+    }
+
+    #[test]
+    fn startup_with_no_writer_exclusion_keeps_existing_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "opacity = 0.5\n[command_editor]\nmax_persistent_history_per_dir = 1",
+        )
+        .unwrap();
+        let unavailable = Err(std::io::ErrorKind::PermissionDenied.into());
+        let (config, change, retry) = resolve_startup_config(&path, unavailable);
+
+        assert_eq!(config.opacity, 0.5);
+        assert_eq!(
+            config.command_editor.max_persistent_history_per_dir,
+            KEEP_ALL_PERSISTENT_HISTORY
+        );
+        assert_eq!(change.persistent_history_trim, None);
+        assert!(!retry);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[test]
+    fn startup_keeps_history_until_a_split_save_finishes() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut writer = std::fs::File::create(&path).unwrap();
+        write!(
+            writer,
+            "opacity = 0.5\n[command_editor]\nmax_persistent_history_per_dir = 1"
+        )
+        .unwrap();
+        let (config, change, retry) = load_startup_config(&path);
+        assert!(retry);
+        assert_eq!(config.opacity, 0.5);
+        assert_eq!(change.persistent_history_trim, None);
+        assert_eq!(
+            config.command_editor.max_persistent_history_per_dir,
+            usize::MAX
+        );
+
+        let current = Mutex::new(Some(config));
+        let mut publication = ConfigPublication::new(retry);
+        assert!(
+            publication
+                .flush(&path, publication.deadline().unwrap())
+                .is_none()
+        );
+        write!(writer, "000").unwrap();
+        drop(writer);
+
+        let (replacement, status) = publication
+            .flush(&path, publication.deadline().unwrap())
+            .unwrap();
+        let installed = install_config(&current, replacement.unwrap(), status.confidence());
+        assert_eq!(installed.change.persistent_history_trim, Some(1000));
+        assert_eq!(
+            current
+                .lock()
+                .as_ref()
+                .unwrap()
+                .command_editor
+                .max_persistent_history_per_dir,
+            1000
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_rename_does_not_confirm_a_config_with_an_open_writer() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging.toml");
+        let path = dir.path().join("config.toml");
+        let mut writer = std::fs::File::create(&staging).unwrap();
+        write!(
+            writer,
+            "[command_editor]\nmax_persistent_history_per_dir = 1"
+        )
+        .unwrap();
+        std::fs::rename(staging, &path).unwrap();
+
+        let mut publication = ConfigPublication::default();
+        let now = Instant::now();
+        publication.saved(ConfigReload::Confirmed, None, now);
+        assert!(publication.flush(&path, now).is_none());
+
+        write!(writer, "00").unwrap();
+        drop(writer);
+        let (replacement, status) = publication
+            .flush(&path, publication.deadline().unwrap())
+            .unwrap();
+        assert_eq!(status.confidence(), ConfigReload::Confirmed);
+        assert_eq!(
+            replacement.unwrap().configured_persistent_history_limit,
+            Some(100)
+        );
     }
 
     #[test]
@@ -1262,32 +1499,37 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_ambiguous_rename_reports_deferred_history_reduction() {
+    fn macos_rename_does_not_confirm_persistent_history_reductions() {
         let path = Path::new("config.toml");
-        let kind = EventKind::Modify(notify::event::ModifyKind::Name(
-            notify::event::RenameMode::Any,
-        ));
-        let status = ReloadStatus::Confidence(save_confidence(kind));
-        assert_eq!(status.confidence(), ConfigReload::Debounced);
-        let current = Mutex::new(Some(Config::default()));
-        let install = |contents| {
-            let parsed = parse_loaded_config(path, contents).unwrap();
-            install_config(&current, parsed, status.confidence())
-        };
-        let installed = install("[command_editor]\nmax_persistent_history_per_dir = 5");
-        let warning = status
-            .deferred_settings_warning(path, &installed.deferred)
-            .unwrap();
-        assert!(warning.contains("command_editor.max_persistent_history_per_dir"));
-        assert!(warning.contains("Restart term41"));
-        assert_eq!(installed.change.persistent_history_trim, None);
+        use notify::event::ModifyKind;
+        use notify::event::RenameMode;
 
-        let installed = install("[command_editor]\nmax_persistent_history_per_dir = 500");
-        assert!(
-            status
+        let current = Mutex::new(Some(Config::default()));
+        let install = |contents, confidence| {
+            let parsed = parse_loaded_config(path, contents).unwrap();
+            install_config(&current, parsed, confidence)
+        };
+        for mode in [RenameMode::Any, RenameMode::To, RenameMode::Both] {
+            let kind = EventKind::Modify(ModifyKind::Name(mode));
+            let status = ReloadStatus::Confidence(save_confidence(kind));
+            assert_eq!(status.confidence(), ConfigReload::Debounced);
+            let installed = install(
+                "[command_editor]\nmax_persistent_history_per_dir = 5",
+                status.confidence(),
+            );
+            let warning = status
                 .deferred_settings_warning(path, &installed.deferred)
-                .is_none()
+                .unwrap();
+            assert!(warning.contains("command_editor.max_persistent_history_per_dir"));
+            assert!(warning.contains("Persistent history pruning stays deferred"));
+            assert_eq!(installed.change.persistent_history_trim, None);
+        }
+
+        let installed = install(
+            "[command_editor]\nmax_persistent_history_per_dir = 500",
+            ConfigReload::Debounced,
         );
+        assert!(installed.deferred.is_empty());
     }
 
     #[test]
@@ -1402,8 +1644,48 @@ mod tests {
     }
 
     #[test]
-    fn a_blocked_catalog_read_does_not_hold_or_replace_its_successor() {
+    fn a_stalled_script_scan_coalesces_requests_without_blocking_config_events() {
+        let (sender, events) = watch_event_channel();
+        let mut scan = ScriptPathScan {
+            requested: true,
+            ..Default::default()
+        };
+        let (started, start) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let scripts = Path::new("scripts");
+        scan.start(scripts, &events, move |path| {
+            assert_eq!(path, scripts);
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            ScriptWatchPaths::default()
+        });
+        start.recv_timeout(Duration::from_secs(5)).unwrap();
+        scan.requested = true;
+        scan.start(scripts, &events, |_| panic!("scan should still be running"));
+        assert!(scan.requested);
+
+        let config = PathBuf::from("config.toml");
+        let event = Event::new(EventKind::Any).add_path(config.clone());
+        sender.send(WatchMessage::Event(Ok(event), None)).unwrap();
+        assert!(matches!(
+            events.receiver.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WatchMessage::Event(Ok(event), _) if event.paths == [config],
+        ));
+
+        release.send(()).unwrap();
+        assert!(matches!(
+            events
+                .receiver
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap(),
+            WatchMessage::ScriptPaths(_)
+        ));
+    }
+
+    #[test]
+    fn repeated_reloads_of_a_blocked_catalog_leave_other_worker_slots_free() {
         let path = PathBuf::from("catalog.json");
+        let healthy = PathBuf::from("healthy.json");
         let mut loads = CatalogLoads::new();
         let mut catalogs = CompletionCatalogs::default();
         let mut watches = WatchPaths::default();
@@ -1426,33 +1708,51 @@ mod tests {
             wait.lock().recv_timeout(Duration::from_secs(5)).unwrap();
             Ok(Some(vec![config("old")]))
         });
-        loads.request(std::slice::from_ref(&path), |_| true);
+        for _ in 0..CatalogLoads::MAX_RUNNING {
+            loads.request(std::slice::from_ref(&path), |_| true);
+            loads.start_pending(|_| panic!("replacement must wait for the existing worker"));
+            assert_eq!(loads.running.len(), 1);
+            assert_eq!(loads.pending.len(), 1);
+        }
+        loads.request(&[path.clone(), healthy.clone()], |_| false);
         loads.start_pending(|_| panic!("must register watches before reading"));
         let resolved = next(&loads);
+        assert_eq!(resolved.0, healthy);
         assert_eq!(
             loads.apply_result(resolved, &mut catalogs, &mut watches),
             (true, false)
         );
-        loads.start_pending(move |_| Ok(Some(vec![config("new")])));
-
-        let newer = next(&loads);
+        loads.start_pending(move |_| Ok(Some(vec![config("healthy")])));
         assert_eq!(
-            loads.apply_result(newer, &mut catalogs, &mut watches),
+            loads.apply_result(next(&loads), &mut catalogs, &mut watches),
             (false, true)
         );
+        assert_eq!(loads.retry_deadline(), None);
         release.send(()).unwrap();
         let older = next(&loads);
         assert_eq!(
             loads.apply_result(older, &mut catalogs, &mut watches),
             (false, false)
         );
+        assert!(loads.running.is_empty());
+        loads.start_pending(|_| panic!("must register watches before reading"));
+        assert_eq!(
+            loads.apply_result(next(&loads), &mut catalogs, &mut watches),
+            (true, false)
+        );
+        loads.start_pending(move |_| Ok(Some(vec![config("latest")])));
+        assert_eq!(
+            loads.apply_result(next(&loads), &mut catalogs, &mut watches),
+            (false, true)
+        );
 
         let mut editor = crate::CommandEditorConfig {
-            completion_files: vec![path],
+            completion_files: vec![path, healthy],
             ..Default::default()
         };
         catalogs.update_editor(&mut editor);
-        assert_eq!(editor.command_completions[0].command, "new");
+        assert_eq!(editor.command_completions[0].command, "latest");
+        assert_eq!(editor.command_completions[1].command, "healthy");
     }
 
     #[test]
@@ -1817,7 +2117,7 @@ mod tests {
                     config_path,
                     current,
                     WatchPaths::default(),
-                    CompletionCatalogs::default(),
+                    false,
                     |change| {
                         let _ = changed.send(change);
                     },
@@ -2300,32 +2600,31 @@ mod tests {
 
     #[test]
     fn invalid_catalog_retains_its_entries_alongside_other_updates() {
-        with_watched_config("invalid-catalog", |path, _, _| {
-            let first = path.with_file_name("first.json");
-            let second = path.with_file_name("second.json");
-            std::fs::write(&first, r#"{"command":"first"}"#).unwrap();
-            std::fs::write(&second, r#"{"command":"second"}"#).unwrap();
-            let mut editor = crate::CommandEditorConfig {
-                completion_files: vec![first.clone(), second.clone()],
-                ..Default::default()
-            };
-            let mut catalogs = CompletionCatalogs::default();
-            catalogs.refresh(&mut editor, |_| true);
-            std::fs::write(&first, "{").unwrap();
-            std::fs::write(&second, r#"{"command":"updated"}"#).unwrap();
-            catalogs.refresh(&mut editor, |_| true);
-            let commands = |editor: &crate::CommandEditorConfig| {
-                editor
-                    .command_completions
-                    .iter()
-                    .map(|entry| entry.command.clone())
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(commands(&editor), ["first", "updated"]);
-            editor.completion_files.remove(0);
-            catalogs.refresh(&mut editor, |_| true);
-            assert_eq!(commands(&editor), ["updated"]);
-        });
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.json");
+        let second = dir.path().join("second.json");
+        std::fs::write(&first, r#"{"command":"first"}"#).unwrap();
+        std::fs::write(&second, r#"{"command":"second"}"#).unwrap();
+        let mut editor = crate::CommandEditorConfig {
+            completion_files: vec![first.clone(), second.clone()],
+            ..Default::default()
+        };
+        let mut catalogs = CompletionCatalogs::default();
+        catalogs.refresh(&mut editor, |_| true);
+        std::fs::write(&first, "{").unwrap();
+        std::fs::write(&second, r#"{"command":"updated"}"#).unwrap();
+        catalogs.refresh(&mut editor, |_| true);
+        let commands = |editor: &crate::CommandEditorConfig| {
+            editor
+                .command_completions
+                .iter()
+                .map(|entry| entry.command.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(commands(&editor), ["first", "updated"]);
+        editor.completion_files.remove(0);
+        catalogs.refresh(&mut editor, |_| true);
+        assert_eq!(commands(&editor), ["updated"]);
     }
 
     #[cfg(target_os = "linux")]
@@ -2539,7 +2838,7 @@ mod tests {
                     watched_path,
                     shared_config,
                     WatchPaths::default(),
-                    CompletionCatalogs::default(),
+                    false,
                     |_| {
                         let _ = changed.send(());
                     },
@@ -2677,20 +2976,12 @@ mod tests {
             })
             .unwrap();
             let mut paths = WatchPaths::default();
-            paths.refresh(&mut watcher, &path, current.lock().as_ref());
+            refresh_watches(&mut paths, &mut watcher, &path, &current);
             let (changed, changes) = mpsc::channel();
             scope.spawn(|| {
-                watch_config_events(
-                    watcher,
-                    events,
-                    &path,
-                    &current,
-                    paths,
-                    CompletionCatalogs::default(),
-                    move |_| {
-                        let _ = changed.send(());
-                    },
-                )
+                watch_config_events(watcher, events, &path, &current, paths, false, move |_| {
+                    let _ = changed.send(());
+                })
             });
             let replacement = external.join("replacement");
             std::os::unix::fs::symlink("new", &replacement).unwrap();
@@ -2745,7 +3036,7 @@ mod tests {
             })
             .unwrap();
             let mut paths = WatchPaths::default();
-            paths.refresh(&mut watcher, &path, current.lock().as_ref());
+            refresh_watches(&mut paths, &mut watcher, &path, &current);
             assert_eq!(
                 replace,
                 !paths
@@ -2754,17 +3045,9 @@ mod tests {
             );
             let (changed, changes) = mpsc::channel();
             scope.spawn(|| {
-                watch_config_events(
-                    watcher,
-                    events,
-                    &path,
-                    &current,
-                    paths,
-                    CompletionCatalogs::default(),
-                    move |_| {
-                        let _ = changed.send(());
-                    },
-                );
+                watch_config_events(watcher, events, &path, &current, paths, false, move |_| {
+                    let _ = changed.send(());
+                });
             });
             if replace {
                 let replacement = base.join("replacement");
@@ -2823,7 +3106,7 @@ mod tests {
                     changed_path,
                     changed_config,
                     WatchPaths::default(),
-                    CompletionCatalogs::default(),
+                    false,
                     |_| {
                         let _ = changed.send(());
                     },
@@ -2945,7 +3228,7 @@ mod tests {
                 configured_path.clone(),
                 completion_watch_paths(&configured_path),
             );
-            paths.refresh(&mut watcher, &path, current.lock().as_ref());
+            refresh_watches(&mut paths, &mut watcher, &path, &current);
             assert!(
                 paths
                     .external_dirs
@@ -2953,17 +3236,9 @@ mod tests {
             );
             let (changed, changes) = mpsc::channel();
             scope.spawn(|| {
-                watch_config_events(
-                    watcher,
-                    events,
-                    &path,
-                    &current,
-                    paths,
-                    CompletionCatalogs::default(),
-                    move |_| {
-                        let _ = changed.send(());
-                    },
-                );
+                watch_config_events(watcher, events, &path, &current, paths, false, move |_| {
+                    let _ = changed.send(());
+                });
             });
             std::fs::create_dir_all(completion.parent().unwrap()).unwrap();
             std::fs::write(

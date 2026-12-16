@@ -19,7 +19,8 @@ pub(super) struct WatchEventImpact {
     pub(super) base_changed: bool,
     pub(super) activity: LinuxFileEvent,
     pub(super) removed: bool,
-    pub(super) refresh_paths: bool,
+    pub(super) refresh_config_paths: bool,
+    pub(super) refresh_script_paths: bool,
     pub(super) scripts_changed: bool,
     #[cfg(target_os = "linux")]
     pub(super) created_scripts: Vec<PathBuf>,
@@ -70,22 +71,24 @@ pub(super) fn classify_watch_event(
         path.parent() == Some(scripts_dir) && path.extension().is_some_and(|ext| ext == "lua")
     };
     let script_target = |path: &PathBuf| {
-        previous_paths.scripts.contains(path)
-            || (path.parent() == previous_paths.script_directory.as_deref()
+        previous_paths.scripts.files.contains(path)
+            || (path.parent() == previous_paths.scripts.directory.as_deref()
                 && path.extension().is_some_and(|ext| ext == "lua"))
     };
     let touches_script = event.paths.iter().any(script_file);
     let script_target_changed = event.paths.iter().any(|path| {
-        script_target(path) || (path_tree_changed && previous_paths.script_links.contains(path))
+        script_target(path) || (path_tree_changed && previous_paths.scripts.links.contains(path))
     });
     let script_target_parent_changed = path_tree_changed
         && event.paths.iter().any(|path| {
             previous_paths
                 .scripts
+                .files
                 .iter()
                 .any(|file| file != path && file.starts_with(path))
                 || previous_paths
-                    .script_directory
+                    .scripts
+                    .directory
                     .as_ref()
                     .is_some_and(|dir| dir.starts_with(path))
         });
@@ -97,11 +100,13 @@ pub(super) fn classify_watch_event(
         base_changed,
         activity: LinuxFileEvent::from_kind(event.kind),
         removed,
-        refresh_paths: base_changed
+        refresh_config_paths: base_changed
             || touches_target_parent
+            || (path_tree_changed && touches_link),
+        refresh_script_paths: base_changed
             || script_tree_changed
             || script_target_parent_changed
-            || (path_tree_changed && (touches_link || touches_script || script_target_changed)),
+            || (path_tree_changed && (touches_script || script_target_changed)),
         touches_config: touches_config || base_changed,
         config_moved_away,
         config_directory_created: (base_changed || touches_target_parent)
@@ -332,7 +337,7 @@ mod tests {
             &base.join("scripts"),
         );
         assert!(impact.touches_config);
-        assert!(impact.refresh_paths);
+        assert!(impact.refresh_config_paths);
 
         let refreshed_paths = snapshot_paths();
         let mut publication = ConfigPublication::default();

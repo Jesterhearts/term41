@@ -16,6 +16,47 @@ use super::load_from;
 use super::parse_loaded_config;
 use crate::schema::ParsedConfig;
 
+/// Read without waiting for an open writer. Debouncing or checking file
+/// timestamps cannot tell a complete file from a paused in-place save.
+pub(super) fn read_config_excluding_writers(path: &Path) -> std::io::Result<String> {
+    #[cfg(target_os = "linux")]
+    let file = {
+        let file = crate::open_regular_file(path)?;
+        read_lease::acquire(&file)?;
+        file
+    };
+    #[cfg(target_os = "windows")]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_DELETE: u32 = 4;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let mut options = std::fs::OpenOptions::new();
+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        crate::open_regular_file_with(path, options).map_err(|error| {
+            if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) {
+                std::io::ErrorKind::WouldBlock.into()
+            } else {
+                error
+            }
+        })?
+    };
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    return crate::read_regular_file(&file, super::MAX_CONFIG_BYTES);
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        // On macOS, F_SETLEASE requires a private Apple entitlement.
+        // F_GETLEASE reports leases, not writers, and kqueue's NOTE_WRITE
+        // does not tell us when a writer closes the file.
+        let _ = path;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "cannot exclude an active config writer on this platform",
+        ))
+    }
+}
+
 #[cfg(not(target_os = "linux"))]
 #[derive(Debug)]
 pub(super) enum ConfigGeneration {}
@@ -299,7 +340,8 @@ impl ReloadStatus {
             #[cfg(target_os = "macos")]
             Self::Confidence(ConfigReload::Debounced | ConfigReload::Unconfirmed) => {
                 "the macOS file watcher cannot distinguish a completed save from an ongoing write. \
-                 Restart term41 after the save finishes to apply these settings."
+                 Persistent history pruning stays deferred. Other settings can be applied by \
+                 restarting after the save finishes."
                     .into()
             }
             #[cfg(target_os = "windows")]
@@ -311,8 +353,9 @@ impl ReloadStatus {
             Self::Confidence(_) => return None,
             #[cfg(target_os = "linux")]
             Self::LeaseUnavailable(error) => format!(
-                "Linux read lease unavailable ({error}). Restart term41 after saving to apply \
-                 these settings."
+                "Linux read lease unavailable ({error}). Persistent history pruning stays \
+                 deferred until a read lease is available. Other settings can be applied by \
+                 restarting after saving."
             ),
             #[cfg(target_os = "linux")]
             Self::MetadataChanged => {
@@ -338,11 +381,22 @@ pub(super) struct ConfigPublication {
     pending: Option<PendingConfig>,
     deadline: Option<Instant>,
     from_rescan: bool,
+    confirmation_retry: Option<Instant>,
 }
 
 impl ConfigPublication {
+    pub(super) fn new(startup_retry: bool) -> Self {
+        Self {
+            confirmation_retry: startup_retry.then(|| Instant::now() + WATCH_DEBOUNCE),
+            ..Self::default()
+        }
+    }
+
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.deadline
+            .into_iter()
+            .chain(self.confirmation_retry)
+            .min()
     }
 
     pub(super) fn cancel(&mut self) {
@@ -361,6 +415,7 @@ impl ConfigPublication {
             pending: None,
             deadline: Some(deadline),
             from_rescan: true,
+            confirmation_retry: self.confirmation_retry,
         };
     }
 
@@ -427,6 +482,44 @@ impl ConfigPublication {
         path: &Path,
         queued_at: Instant,
     ) -> Option<ConfigReplacement> {
+        if let Some(replacement) = self.flush_save(path, queued_at) {
+            if replacement.1.confidence() == ConfigReload::Confirmed {
+                self.confirmation_retry = None;
+            }
+            return Some(replacement);
+        }
+        self.confirmation_retry.take_if(|at| *at <= queued_at)?;
+        self.confirm_current_file(path)
+    }
+
+    fn confirm_current_file(
+        &mut self,
+        path: &Path,
+    ) -> Option<ConfigReplacement> {
+        match read_config_excluding_writers(path) {
+            Ok(text) => Some((
+                super::parse_loaded_config(path, &text),
+                ReloadStatus::Confidence(ConfigReload::Confirmed),
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                self.confirmation_retry = Some(Instant::now() + WATCH_DEBOUNCE);
+                None
+            }
+            Err(source) => Some((
+                Err(ConfigLoadError::Read {
+                    path: path.to_owned(),
+                    source,
+                }),
+                ReloadStatus::Confidence(ConfigReload::Unconfirmed),
+            )),
+        }
+    }
+
+    fn flush_save(
+        &mut self,
+        path: &Path,
+        queued_at: Instant,
+    ) -> Option<ConfigReplacement> {
         // Events ahead of the flush marker may have postponed publication.
         self.deadline.take_if(|at| *at <= queued_at)?;
         let from_rescan = std::mem::take(&mut self.from_rescan);
@@ -455,6 +548,12 @@ impl ConfigPublication {
                     load_from(path),
                     ReloadStatus::Confidence(ConfigReload::Unconfirmed),
                 ));
+            }
+            #[cfg(target_os = "windows")]
+            PendingConfig::Reload(ConfigReload::Confirmed) => {
+                // The publisher can rename a file while its writer is still
+                // open. Require the same writer exclusion as at startup.
+                return self.confirm_current_file(path);
             }
             PendingConfig::Reload(reload) => {
                 return Some((load_from(path), ReloadStatus::Confidence(*reload)));
@@ -506,11 +605,15 @@ pub(super) fn confirmed_save(kind: EventKind) -> bool {
     use notify::event::ModifyKind;
     use notify::event::RenameMode;
 
-    matches!(
-        kind,
-        EventKind::Access(AccessKind::Close(AccessMode::Write))
-            | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
-    )
+    // Even a rename or one writer closing cannot prove that every writer
+    // is done. Linux and Windows validate these events by excluding writers
+    // before reading; macOS has no equivalent available to term41.
+    cfg!(any(target_os = "linux", target_os = "windows"))
+        && matches!(
+            kind,
+            EventKind::Access(AccessKind::Close(AccessMode::Write))
+                | EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Both))
+        )
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -562,7 +665,7 @@ mod tests {
         assert!(warning.contains(&path.display().to_string()));
         assert!(warning.contains("Linux read lease unavailable"));
         assert!(warning.contains(&io::Error::from_raw_os_error(libc::EACCES).to_string()));
-        assert!(warning.contains("Restart term41"));
+        assert!(warning.contains("until a read lease is available"));
         assert!(status.deferred_settings_warning(&path, &[]).is_none());
         {
             let current = current.lock();
