@@ -120,6 +120,23 @@ impl KeySnapshots {
         self.delivered = locks;
         Some(locks)
     }
+
+    fn sample_without_matching_input(
+        &mut self,
+        event: &WindowEvent,
+    ) -> KittyKeys {
+        // Do not publish a newer lock state ahead of input waiting to be
+        // delivered.
+        let locks = self
+            .pending
+            .front()
+            .map_or(self.current, |(_, locks)| *locks);
+        if matches!(event, WindowEvent::Focused(true)) {
+            // A key can reach Winit before its native event on our connection.
+            self.delivered = locks;
+        }
+        locks
+    }
 }
 
 impl Indicators {
@@ -220,15 +237,10 @@ impl Indicators {
             };
             return self.snapshot(&input).unwrap_or(self.keys.delivered);
         }
-        // Do not publish a newer lock state ahead of input waiting to be
-        // delivered.
         if self.keys.pending.is_empty() {
             self.drain(None);
         }
-        self.keys
-            .pending
-            .front()
-            .map_or(self.keys.current, |(_, locks)| *locks)
+        self.keys.sample_without_matching_input(event)
     }
 
     fn snapshot(
@@ -328,4 +340,52 @@ fn refocus_skips_filtered_key_and_preserves_new_key_snapshots() {
     assert_eq!(keys.take(&Input::FocusOut(1)), Some(KittyKeys::empty()));
     assert_eq!(keys.take(&key()), Some(KittyKeys::CAPS_LOCK));
     assert_eq!(keys.take(&key()), Some(KittyKeys::empty()));
+}
+
+#[test]
+fn refocus_updates_fallback_for_a_key_that_arrives_before_its_native_event() {
+    let mut keys = KeySnapshots {
+        current: KittyKeys::NUM_LOCK,
+        delivered: KittyKeys::empty(),
+        pending: VecDeque::new(),
+    };
+    let key = Input::Key {
+        window: 1,
+        code: 87,
+        state: ElementState::Pressed,
+    };
+
+    assert_eq!(
+        keys.sample_without_matching_input(&WindowEvent::Focused(true)),
+        KittyKeys::NUM_LOCK
+    );
+    assert_eq!(
+        keys.take(&key).unwrap_or(keys.delivered),
+        KittyKeys::NUM_LOCK
+    );
+}
+
+#[test]
+fn refocus_uses_the_oldest_pending_snapshot_without_consuming_it() {
+    let mut keys = KeySnapshots {
+        current: KittyKeys::CAPS_LOCK,
+        delivered: KittyKeys::empty(),
+        pending: VecDeque::new(),
+    };
+    let key = || Input::Key {
+        window: 1,
+        code: 38,
+        state: ElementState::Pressed,
+    };
+    keys.record(key());
+    keys.current = KittyKeys::NUM_LOCK;
+    keys.record(key());
+
+    assert_eq!(
+        keys.sample_without_matching_input(&WindowEvent::Focused(true)),
+        KittyKeys::CAPS_LOCK
+    );
+    assert_eq!(keys.delivered, KittyKeys::CAPS_LOCK);
+    assert_eq!(keys.take(&key()), Some(KittyKeys::CAPS_LOCK));
+    assert_eq!(keys.take(&key()), Some(KittyKeys::NUM_LOCK));
 }
