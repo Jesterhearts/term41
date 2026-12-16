@@ -304,20 +304,24 @@ fn lookup_binding(
     })
 }
 
-pub(super) fn is_new_tab_shortcut(
+pub(super) fn is_dedicated_new_tab_shortcut(
     host: &WindowHost,
-    event: &KeyEvent,
+    key: &Key,
+    key_without_modifiers: &Key,
+    physical: PhysicalKey,
     modifiers: ModifiersState,
 ) -> bool {
-    if event.state != ElementState::Pressed || event.repeat {
+    // These keys might edit Find when replayed. Keep the original input
+    // instead of committing to a tab open before its destination is known.
+    if search_query_key(key, modifiers).is_some() {
         return false;
     }
-    let latin_key = latin_shortcut_letter(&event.logical_key, event.physical_key)
-        .map(|ch| Key::Character(ch.to_string().into()));
+    let latin_key =
+        latin_shortcut_letter(key, physical).map(|ch| Key::Character(ch.to_string().into()));
     lookup_binding(
         host,
-        &event.logical_key,
-        &event.key_without_modifiers(),
+        key,
+        key_without_modifiers,
         latin_key.as_ref(),
         modifiers,
     ) == Some(Action::NewTab)
@@ -412,6 +416,11 @@ fn handle_key_press_with_preedit(
     };
     let latin_key =
         latin_shortcut_letter(&key, physical).map(|ch| Key::Character(ch.to_string().into()));
+    let local_key = if modifiers.control_key() && !modifiers.alt_key() {
+        latin_key.as_ref().unwrap_or(&key)
+    } else {
+        &key
+    };
     let binding = lookup_binding(
         host,
         &key,
@@ -448,6 +457,7 @@ fn handle_key_press_with_preedit(
             binding,
             physical,
             &key,
+            local_key,
             text_with_all_modifiers.as_deref(),
         ) {
             return;
@@ -457,11 +467,6 @@ fn handle_key_press_with_preedit(
     } else {
         host.keyboard.local_keys.remove(&physical);
     }
-    let local_key = if modifiers.control_key() && !modifiers.alt_key() {
-        latin_key.as_ref().unwrap_or(&key)
-    } else {
-        &key
-    };
     // Find owns query editing and navigation keys. Other configured
     // shortcuts belong to the app, and unbound keys never reach the PTY.
     let active_tab_id = if binding.is_some()
@@ -489,18 +494,15 @@ fn handle_key_press_with_preedit(
         return;
     };
     if let Some(action) = binding {
-        if !action.repeats_on_hold() {
-            // A shortcut press does not give the current field ownership of
-            // its repeats, even if changing modifiers removes the binding.
+        // A dispatched shortcut never gives the current field ownership of
+        // its repeats, even if changing modifiers removes the binding.
+        if let Some(shortcut_owner) = shortcut_repeat_owner(action, active_tab_id) {
+            host.keyboard.local_keys.insert(physical, shortcut_owner);
+        } else {
             if repeat {
                 return;
             }
             host.keyboard.local_keys.remove(&physical);
-        }
-        if matches!(action, Action::NextTab | Action::PrevTab) {
-            host.keyboard
-                .local_keys
-                .insert(physical, super::LocalKeyOwner::TabNavigation(action));
         }
         dispatch_action(
             host,
@@ -538,12 +540,27 @@ fn handle_key_press_with_preedit(
     );
 }
 
+fn shortcut_repeat_owner(
+    action: Action,
+    tab: TabId,
+) -> Option<LocalKeyOwner> {
+    action.repeats_on_hold().then_some(LocalKeyOwner::Shortcut {
+        action,
+        tab: if matches!(action, Action::NextTab | Action::PrevTab) {
+            None
+        } else {
+            Some(tab)
+        },
+    })
+}
+
 fn handle_key_repeat(
     host: &mut WindowHost,
     owner: Option<LocalKeyOwner>,
     binding: Option<Action>,
     physical: PhysicalKey,
     key: &Key,
+    local_key: &Key,
     text: Option<&str>,
 ) -> bool {
     if let Some(forwarded) = host.keyboard.forwarded_keys.get(&physical) {
@@ -554,9 +571,12 @@ fn handle_key_repeat(
     }
     let Some(owner) = owner else { return false };
     let press_owner = host.keyboard.local_keys.get(&physical).copied();
-    let owns_navigation = !matches!(owner, LocalKeyOwner::Modal(_))
-        && binding.is_some_and(|action| press_owner == Some(LocalKeyOwner::TabNavigation(action)));
-    if press_owner != Some(owner) && !owns_navigation {
+    let owns_shortcut = !matches!(owner, LocalKeyOwner::Modal(_))
+        && binding
+            .zip(host.input.active_tab)
+            .and_then(|(action, tab)| shortcut_repeat_owner(action, tab))
+            .is_some_and(|shortcut| press_owner == Some(shortcut));
+    if press_owner != Some(owner) && !owns_shortcut {
         return false;
     }
     match owner {
@@ -566,7 +586,7 @@ fn handle_key_repeat(
         LocalKeyOwner::Modal(ModalInput::HistoryDeletion) => *key != Key::Named(NamedKey::Enter),
         LocalKeyOwner::Editor(_) | LocalKeyOwner::Terminal(_) => {
             !matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape))
-                && !plain_control_character_key(key, host.keyboard.modifiers, "m")
+                && !plain_control_character_key(local_key, host.keyboard.modifiers, "m")
         }
         _ => true,
     }
@@ -1289,6 +1309,91 @@ mod tests {
         assert_eq!(
             capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
             b"|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeating_prompt_scroll_after_releasing_modifiers_does_not_recall_history() {
+        use super::super::test_support::headless_host;
+        use super::super::test_support::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("scroll-test"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=scroll-test\x07");
+        let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        endpoint
+            .command_editor
+            .record_submission("older command", 20);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.command_editor_config.enabled = true;
+            state.keybindings = config41::keybindings::Keybindings::defaults();
+        }
+        let up = |host: &mut WindowHost, repeat| {
+            press_test_key(
+                host,
+                Key::Named(NamedKey::ArrowUp),
+                KeyCode::ArrowUp,
+                repeat,
+            );
+        };
+        let draft = |host: &WindowHost| {
+            host.render.input_state.lock().command_editor_views[&tab]
+                .text
+                .clone()
+        };
+
+        handle_ime_commit(&mut host, "draft");
+        handle_modifiers_changed(&mut host, ModifiersState::CONTROL | ModifiersState::SHIFT);
+        up(&mut host, false);
+        up(&mut host, true);
+        handle_modifiers_changed(&mut host, ModifiersState::empty());
+        up(&mut host, true);
+        assert_eq!(draft(&host), "draft");
+
+        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::ArrowUp));
+        up(&mut host, false);
+        assert_eq!(draft(&host), "older command");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repeating_physical_ctrl_m_on_russian_layout_does_not_submit_an_editor_draft() {
+        use super::super::test_support::capture_pty_input;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("repeat-test"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=repeat-test\x07");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.render.input_state.lock().command_editor_config.enabled = true;
+
+        let key = Key::Character("\u{44c}".into());
+        press_test_key(&mut host, key.clone(), KeyCode::KeyM, false);
+        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+        press_test_key(&mut host, key, KeyCode::KeyM, true);
+
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+        assert_eq!(
+            endpoint
+                .command_editor
+                .view(&commands41::EditorSettings::default())
+                .text,
+            "\u{44c}"
+        );
+        assert_eq!(
+            capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5)),
+            "\u{44c}|".as_bytes()
         );
     }
 

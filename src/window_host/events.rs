@@ -19,6 +19,7 @@ use winit::event::WindowEvent;
 use winit::event_loop::ActiveEventLoop;
 use winit::keyboard::Key;
 use winit::keyboard::PhysicalKey;
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 #[cfg(target_os = "linux")]
 use winit::platform::wayland::WindowAttributesExtWayland;
 use winit::window::Window;
@@ -943,7 +944,15 @@ impl WindowHost {
             && self.should_buffer_tab_key(key.physical_key, key.state, key.repeat, *is_synthetic)
         {
             let modifiers = self.keyboard.modifiers;
-            let event = if super::input::is_new_tab_shortcut(self, key, modifiers) {
+            let event = if key.state == ElementState::Pressed
+                && !key.repeat
+                && super::input::is_dedicated_new_tab_shortcut(
+                    self,
+                    &key.logical_key,
+                    &key.key_without_modifiers(),
+                    key.physical_key,
+                    modifiers,
+                ) {
                 NewTabEvent::OpenFromShortcut
             } else {
                 let ime_preedit_active = queued_preedit.unwrap_or_else(|| {
@@ -1645,6 +1654,90 @@ fn a_queued_new_tab_shortcut_does_not_open_a_tab_over_the_palette() {
         events.try_recv(),
         Ok(RenderEvent::SpawnNewTab(..))
     ));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn a_queued_key_bound_to_new_tab_can_edit_find_after_launch() {
+    use config41::keybindings::KeySpec;
+    use config41::keybindings::Keybinding;
+    use config41::keybindings::Keybindings;
+    use terminal41::test_support::TestTerm;
+    use winit::keyboard::KeyCode;
+    use winit::keyboard::ModifiersState;
+    use winit::keyboard::NamedKey;
+
+    use super::input::is_dedicated_new_tab_shortcut;
+    use super::test_support::press_test_key;
+    use super::test_support::test_pty;
+
+    let (mut host, _) = super::headless_host();
+    let (sender, events) = std::sync::mpsc::channel();
+    host.render.event_tx = sender;
+    let tab = TabId(1);
+    let (endpoint, _pty, _reader) = test_pty(tab, TestTerm::new_80x24().inner, "exec cat");
+    host.input.endpoints.insert(tab, endpoint);
+    host.render.input_state.lock().keybindings = Keybindings::from_config(vec![
+        Keybinding {
+            key: KeySpec::Char('t'),
+            mods: ModifiersState::empty(),
+            action: Action::NewTab,
+        },
+        Keybinding {
+            key: KeySpec::Char('t'),
+            mods: ModifiersState::CONTROL,
+            action: Action::NewTab,
+        },
+        Keybinding {
+            key: KeySpec::Char('f'),
+            mods: ModifiersState::CONTROL,
+            action: Action::OpenSearch,
+        },
+    ]);
+    open_input_tab(&mut host);
+    let RenderEvent::SpawnNewTab(_, focus_request) = events.try_recv().unwrap() else {
+        panic!("expected the initial tab launch");
+    };
+    let key = Key::Character("t".into());
+    let physical = PhysicalKey::Code(KeyCode::KeyT);
+    assert!(!is_dedicated_new_tab_shortcut(
+        &host,
+        &key,
+        &key,
+        physical,
+        ModifiersState::empty()
+    ));
+    assert!(is_dedicated_new_tab_shortcut(
+        &host,
+        &key,
+        &key,
+        physical,
+        ModifiersState::CONTROL
+    ));
+
+    assert!(host.finish_tab_focus(focus_request, Some(tab)).is_some());
+    // Winit does not expose a KeyEvent constructor. Dispatch the queued
+    // keyboard events at the same input entry point as replay.
+    host.keyboard.modifiers = ModifiersState::CONTROL;
+    press_test_key(&mut host, Key::Character("f".into()), KeyCode::KeyF, false);
+    host.keyboard.modifiers = ModifiersState::empty();
+    press_test_key(&mut host, key.clone(), KeyCode::KeyT, false);
+    assert_eq!(host.input.endpoints[&tab].terminal.lock().search.query, "t");
+    let requested_tab = || {
+        events
+            .try_iter()
+            .any(|event| matches!(event, RenderEvent::SpawnNewTab(..)))
+    };
+    assert!(!requested_tab());
+
+    press_test_key(
+        &mut host,
+        Key::Named(NamedKey::Escape),
+        KeyCode::Escape,
+        false,
+    );
+    press_test_key(&mut host, key, KeyCode::KeyT, false);
+    assert!(requested_tab());
 }
 
 #[cfg(all(test, unix))]

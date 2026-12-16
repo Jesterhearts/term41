@@ -694,7 +694,11 @@ pub(crate) struct KeyboardRuntime {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LocalKeyOwner {
     Modal(ModalInput),
-    TabNavigation(config41::keybindings::Action),
+    Shortcut {
+        action: config41::keybindings::Action,
+        // Tab navigation keeps ownership when the shortcut changes tabs.
+        tab: Option<TabId>,
+    },
     Find(TabId),
     Editor(TabId),
     Terminal(TabId),
