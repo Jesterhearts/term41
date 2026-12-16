@@ -1102,6 +1102,48 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_probe_recovers_from_an_unterminated_paste_after_idle() {
+        use std::io::Write;
+
+        let reply = b"\x9d52;c;eA==\x07";
+        for (next_input, expected) in [
+            (reply.as_slice(), reply.as_slice()),
+            (b"\x03".as_slice(), b"".as_slice()),
+        ] {
+            let (mut terminal, tty) = UnixStream::pair().unwrap();
+            let mut input = Input::from_tty(tty.into()).unwrap();
+            terminal
+                .write_all(b"q\x1b[200~\x03\x1b]52;c;fake\x07\xc3")
+                .unwrap();
+
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    std::thread::sleep(PASTE_IDLE_TIMEOUT + Duration::from_millis(250));
+                    terminal.write_all(next_input).unwrap();
+                    terminal.write_all(b"j").unwrap();
+                });
+                assert_eq!(
+                    input
+                        .read_reply(&Reply::Osc52, Instant::now() + Duration::from_secs(3))
+                        .unwrap(),
+                    expected
+                );
+            });
+            assert_eq!(input.unread, [b'q']);
+            assert_eq!(
+                input.reply_tail.clipboard_reply_outstanding,
+                expected.is_empty()
+            );
+            for byte in ['q', 'j'] {
+                assert_eq!(
+                    input.poll_event(Duration::from_secs(1)).unwrap(),
+                    Some(Event::Key(KeyCode::Char(byte).into()))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn buffered_ctrl_c_cancels_a_clipboard_query_outside_paste() {
         use std::io::Write;
 

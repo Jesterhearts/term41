@@ -1057,8 +1057,28 @@ fn run_scroll_wrap_demo(
         "Now restricting the scroll region and exercising IND/RI inside it.",
     )?;
     let region_result = show_scroll_region(out);
+    // Resetting the margins homes the cursor. Put the return prompt below the
+    // region.
     let reset_result = out.write_all(b"\x1b[r").and_then(|()| out.flush());
-    region_result.and(reset_result)
+    region_result.and(reset_result)?;
+    write!(out, "\x1b[22;1H")
+}
+
+#[test]
+fn scroll_wrap_positions_the_return_prompt_below_the_scroll_region() {
+    let mut out = Vec::new();
+    run_demo(
+        &mut out,
+        DemoId::ScrollWrap,
+        &CapabilityReport::default(),
+        (80, 24),
+        &mut |_, _| Ok(Vec::new()),
+    )
+    .unwrap();
+
+    assert!(out.ends_with(
+        b"\x1b[r\x1b[22;1H\r\n\r\n\x1b[0mPress any key to return to selftest41.\x1b[0m"
+    ));
 }
 
 fn show_scroll_region(out: &mut impl Write) -> io::Result<()> {

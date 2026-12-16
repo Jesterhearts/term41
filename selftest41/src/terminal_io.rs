@@ -921,6 +921,7 @@ fn read_terminal_reply_from_fd(
         }
     }
     paste.delimiter.utf8 = *stream_utf8;
+    let mut paste_idle_until = Instant::now() + PASTE_IDLE_TIMEOUT;
     while Instant::now() < deadline
         && (paste.active
             || discarded_paste.is_some()
@@ -929,8 +930,21 @@ fn read_terminal_reply_from_fd(
         // Leave input after the reply in the TTY, including partial key
         // sequences.
         let mut byte = [0];
-        if read_tty(fd, &mut byte, reply_tail.wait_until(deadline)?)? != Some(1) {
-            break;
+        let mut wait_until = reply_tail.wait_until(deadline)?;
+        if paste.active {
+            wait_until = wait_until.min(paste_idle_until);
+        }
+        match read_tty(fd, &mut byte, wait_until)? {
+            Some(1) => {}
+            None if paste.active && wait_until == paste_idle_until => {
+                // Drop the unfinished frame before looking for fresh input.
+                unread.truncate(paste_start.take().unwrap());
+                paste = PasteFraming::default();
+                *stream_utf8 = Utf8Boundary::default();
+                utf8 = *stream_utf8;
+                continue;
+            }
+            _ => break,
         }
         stream_utf8.continuation(byte[0]);
         let input = reply_tail.discard(&byte)?;
@@ -945,6 +959,7 @@ fn read_terminal_reply_from_fd(
             let was_pasting = paste.active;
             let delimiter = paste.push(byte[0]);
             if was_pasting || paste.active {
+                paste_idle_until = Instant::now() + PASTE_IDLE_TIMEOUT;
                 if !was_pasting {
                     unread.extend(bytes.drain(..));
                     paste_start = Some(unread.len() + 1 - delimiter.unwrap());
@@ -958,7 +973,7 @@ fn read_terminal_reply_from_fd(
                     if paste.active {
                         *discarded_paste = Some(PendingPaste {
                             end: std::mem::take(&mut paste.delimiter),
-                            idle_until: Instant::now() + PASTE_IDLE_TIMEOUT,
+                            idle_until: paste_idle_until,
                         });
                         paste.active = false;
                     }
