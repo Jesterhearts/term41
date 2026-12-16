@@ -115,14 +115,28 @@ fn action_label_cells(
         return whole;
     }
 
-    // Keep both the action and its qualifier visible, such as "Set log ...
-    // error".
+    // The distinguishing part may be two words, such as "New Window".
     let ellipsis = "\u{2026}";
     let width = super::columns(fonts, ellipsis);
     let Some(budget) = cols.checked_sub(width).filter(|&budget| budget > 0) else {
         return whole;
     };
-    let mut prefix = super::cells(fonts, label, budget / 2);
+    let balanced_prefix = budget / 2;
+    let suffix_limit = budget - (budget / 5).max(1);
+    let prefix_budget = label
+        .rmatch_indices(' ')
+        .nth(1)
+        .map(|(index, _)| {
+            label[index + 1..]
+                .graphemes(true)
+                .map(|grapheme| super::columns(fonts, grapheme))
+                .sum::<usize>()
+        })
+        .filter(|&suffix_cols| suffix_cols <= suffix_limit)
+        .map_or(balanced_prefix, |suffix_cols| {
+            balanced_prefix.min(budget - suffix_cols)
+        });
+    let mut prefix = super::cells(fonts, label, prefix_budget);
     let (suffix, suffix_cols) = super::trailing_columns(fonts, label, budget - prefix.len());
     prefix.extend(super::cells(fonts, ellipsis, width));
     prefix.extend(super::cells(fonts, suffix, suffix_cols));
@@ -360,6 +374,44 @@ mod tests {
                     .concat()
                     .ends_with(full_label.split(' ').next_back().unwrap())
             );
+        }
+    }
+
+    #[test]
+    fn narrow_palette_distinguishes_the_move_tab_actions() {
+        use config41::keybindings::Action;
+
+        let mut fonts = font41::FontSystem::new(None, 18.0, 1);
+        let view = CommandPaletteView {
+            query: "Move Tab".into(),
+            labels: [Action::MoveTabToNewWindow, Action::MoveTabToWindow]
+                .map(|action| action.palette_label().to_owned())
+                .to_vec(),
+            selected: 0,
+            show_cursor: true,
+        };
+        for (cell_width, ellipsis_width) in [(10, 1), (5, 2)] {
+            fonts.cell_width = cell_width;
+            assert_eq!(
+                super::super::columns(&mut fonts, "\u{2026}"),
+                ellipsis_width
+            );
+            let layout = FrameLayout::new(&fonts, 0, true, 320);
+            let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
+            let overlay = command_palette(
+                &view,
+                &layout,
+                &style,
+                (16.0 * layout.cell_w, 320.0),
+                None,
+                &mut fonts,
+            );
+            let new_window = &overlay.labels[1].cells;
+            let existing_window = &overlay.labels[2].cells;
+            assert!(new_window.len() <= 14);
+            assert!(existing_window.len() <= 14);
+            assert!(new_window.concat().ends_with("New Window"));
+            assert!(existing_window.concat().ends_with("to Window"));
         }
     }
 

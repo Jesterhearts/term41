@@ -170,7 +170,10 @@ fn kitty_encode_event(
         Key::Character(text) => {
             if disambiguate
                 && let Some(code) = kitty_numpad_physical_code(input.physical)
-                && (all_as_escape || !produces_text || matches!(code, 57399..=57408))
+                && (all_as_escape
+                    || report_events
+                    || !produces_text
+                    || matches!(code, 57399..=57408))
             {
                 (KittyKeyIdentity::csi_u(code), true)
             } else {
@@ -1486,6 +1489,53 @@ mod kitty_encode_tests {
             assert_eq!(
                 identity.release(ModifiersState::empty(), KittyKeys::NUM_LOCK, mode),
                 b"\x1b[57406;129:3u"
+            );
+        }
+    }
+
+    #[test]
+    fn printable_numpad_operators_keep_their_identity_for_all_events() {
+        let flags = KittyFlags::DISAMBIGUATE_ESCAPE_CODES | KittyFlags::REPORT_EVENT_TYPES;
+        let mode = C1Mode::SevenBit;
+        for (text, physical, code) in [
+            (".", KeyCode::NumpadDecimal, 57409),
+            ("/", KeyCode::NumpadDivide, 57410),
+            ("*", KeyCode::NumpadMultiply, 57411),
+            ("-", KeyCode::NumpadSubtract, 57412),
+            ("+", KeyCode::NumpadAdd, 57413),
+            ("=", KeyCode::NumpadEqual, 57415),
+            (",", KeyCode::NumpadComma, 57416),
+        ] {
+            let key = char_key(text);
+            let input = |event_type| KittyInput {
+                key: &key,
+                key_without_modifiers: &key,
+                text: Some(text),
+                location: KeyLocation::Numpad,
+                physical: PhysicalKey::Code(physical),
+                modifiers: ModifiersState::empty(),
+                lock_keys: KittyKeys::empty(),
+                event_type,
+            };
+            assert_eq!(
+                kitty_encode_input(
+                    input(KittyKeyEventType::Press),
+                    KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
+                    mode,
+                ),
+                None
+            );
+            let (press, identity) =
+                kitty_encode_press(input(KittyKeyEventType::Press), flags, mode).unwrap();
+            let identity = identity.unwrap();
+            assert_eq!(press, format!("\x1b[{code};1:1u").as_bytes());
+            assert_eq!(
+                identity.repeat(input(KittyKeyEventType::Repeat), flags, mode),
+                format!("\x1b[{code};1:2u").as_bytes()
+            );
+            assert_eq!(
+                identity.release(ModifiersState::empty(), KittyKeys::empty(), mode),
+                format!("\x1b[{code};1:3u").as_bytes()
             );
         }
     }
