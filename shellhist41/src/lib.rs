@@ -1,5 +1,7 @@
 #![deny(unsafe_code)]
 
+mod bash;
+
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::env;
@@ -443,6 +445,18 @@ fn read_history_tail(
             let mut first_complete =
                 complete_history_start(&bytes, (start - read_from) as usize, continuation);
             if provider == ShellHistorySource::Bash
+                && options.bash_history_format == BashHistoryFormat::Unframed
+                && first_complete < bytes.len()
+            {
+                let complete_offset = read_from + first_complete as u64;
+                first_complete += bash::unframed_tail_start(
+                    &mut file,
+                    complete_offset,
+                    &bytes[first_complete..],
+                    options.bash_timestamp_marker,
+                )?;
+            }
+            if provider == ShellHistorySource::Bash
                 && options.bash_history_format == BashHistoryFormat::Lines
                 && first_complete < bytes.len()
                 && cached_bash_prefix(
@@ -568,11 +582,14 @@ fn bash_timestamp_offset(
 }
 
 fn decode_zsh_metafied(raw: &[u8]) -> Vec<u8> {
-    let mut raw = raw.iter().copied();
-    let mut decoded = Vec::new();
+    let mut raw = raw.iter().copied().peekable();
+    let mut decoded = Vec::with_capacity(raw.len());
     while let Some(byte) = raw.next() {
         let byte = if byte == 0x83 {
-            raw.next().map_or(0, |next| next ^ 0x20)
+            // Zsh metafies NUL and non-ASCII bytes. In particular, a
+            // damaged escape must not consume the physical line ending.
+            raw.next_if(|&next| next == 0x20 || !next.is_ascii())
+                .map_or(0, |next| next ^ 0x20)
         } else {
             byte
         };
@@ -763,35 +780,40 @@ fn parse_bash_history(
     format: BashHistoryFormat,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    let mut lines = raw.split_inclusive(|&byte| byte == b'\n').peekable();
-    let is_timestamp = |line: &[u8]| is_bash_timestamp(line, marker, format);
-    let mut push = |command: &[u8]| {
-        if let Ok(command) = std::str::from_utf8(command) {
+    let mut context = bash::LineContext::default();
+    let mut push = |record: &[u8]| {
+        if let Ok(command) = std::str::from_utf8(record) {
             push_history_command(&mut out, command);
         }
     };
-    while let Some(line) = lines.next_if(|line| !is_timestamp(line)) {
-        if format == BashHistoryFormat::Lines && line.ends_with(b"\n") {
+    let mut seen_timestamp = false;
+    let mut record = Vec::new();
+    let mut record_lines = 0;
+    let mut complete_line = false;
+    for line in raw.split_inclusive(|&byte| byte == b'\n') {
+        let timestamp = if format == BashHistoryFormat::Unframed {
+            context.unframed_timestamp(line, marker)
+        } else {
+            is_bash_timestamp(line, marker, format)
+        };
+        complete_line = line.ends_with(b"\n");
+        if timestamp {
+            push(&record);
+            record.clear();
+            record_lines = 0;
+            seen_timestamp = true;
+        } else if seen_timestamp {
+            if record_lines != 0 {
+                record.push(b'\n');
+            }
+            record.extend_from_slice(strip_line_ending(line));
+            record_lines += 1;
+        } else if format == BashHistoryFormat::Lines && complete_line {
             push(strip_line_ending(line));
         }
     }
-    let mut record = Vec::new();
-    while lines.next().is_some() {
-        if let Some(first) = lines.next_if(|line| !is_timestamp(line)) {
-            record.extend_from_slice(strip_line_ending(first));
-            let mut multiline = false;
-            while let Some(line) = lines.next_if(|line| !is_timestamp(line)) {
-                multiline = true;
-                record.push(b'\n');
-                record.extend_from_slice(strip_line_ending(line));
-            }
-            let eof_ends_record =
-                !multiline && first.ends_with(b"\n") && format != BashHistoryFormat::Unframed;
-            if lines.peek().is_some() || eof_ends_record {
-                push(&record);
-            }
-            record.clear();
-        }
+    if record_lines == 1 && complete_line && format != BashHistoryFormat::Unframed {
+        push(&record);
     }
     out
 }
@@ -835,7 +857,13 @@ fn zsh_command_start(line: &str) -> &str {
         return &line[1..];
     }
     line.strip_prefix(": ")
-        .and_then(|line| line.split_once(';').map(|(_, command)| command))
+        .and_then(|line| {
+            let (fields, command) = line.split_once(';')?;
+            let (start, elapsed) = fields.split_once(':')?;
+            start.parse::<i64>().ok()?;
+            elapsed.parse::<i64>().ok()?;
+            Some(command)
+        })
         .unwrap_or(line)
 }
 
@@ -1144,17 +1172,29 @@ mod tests {
 
     #[test]
     fn unframed_bash_numeric_payload_lines_are_not_timestamps() {
-        let raw = b"cat <<'EOF'\n#123\necho example\n#456\nEOF\n";
-        assert!(parse_bash_history(raw, b'#', BashHistoryFormat::Unframed).is_empty());
-        let mixed = [
-            b"#1700000000\necho earlier\n#1700000001\n".as_slice(),
-            raw,
-            b"#1700000002\necho final\n",
-        ]
-        .concat();
+        for heredoc in [
+            "cat <<'EOF'\n#123\necho example\n#456\nEOF",
+            "cat <<'EOF'\n#1700000000\necho example\n#1700000001\nEOF",
+            "cat <<-\"EO\"F\n\t#1700000000\n#1700000000\necho example\n#1700000001\n\tEOF",
+            "cat <<\\A <<'B'\n#1700000000\nA\n#1700000001\necho example\n#1700000002\nB",
+            "cat <<EOF\ncontinued\\\nEOF\n#1700000000\necho example\n#1700000001\nEO\\\nF",
+        ] {
+            let raw = format!("{heredoc}\n");
+            assert!(
+                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Unframed).is_empty()
+            );
+            let mixed =
+                format!("#1700000000\necho earlier\n#1700000001\n{raw}#1700000002\necho final\n");
+            assert_eq!(
+                parse_bash_history(mixed.as_bytes(), b'#', BashHistoryFormat::Unframed),
+                ["echo earlier", heredoc]
+            );
+        }
+        let mixed = b"cat <<EOF\n#1700000000\necho payload\n#1700000001\nEOF\n\
+                      #1700000002\necho real\n#1700000003\necho last\n";
         assert_eq!(
-            parse_bash_history(&mixed, b'#', BashHistoryFormat::Unframed),
-            ["echo earlier", "cat <<'EOF'\n#123\necho example\n#456\nEOF"]
+            parse_bash_history(mixed, b'#', BashHistoryFormat::Unframed),
+            ["echo real"]
         );
         assert_eq!(
             parse_bash_history(
@@ -1261,7 +1301,7 @@ mod tests {
                 history -s 'echo last timestamped'
                 history -a "$1" || exit
                 unset HISTTIMEFORMAT
-                history -s $'cat <<EOF\n#123\necho example\n#456\nEOF'
+                history -s $'cat <<EOF\n#1700000000\necho example\n#1700000001\nEOF'
                 history -a "$1"
             }
         "#;
@@ -1274,7 +1314,7 @@ mod tests {
         assert!(output.status.success(), "{output:?}");
         let raw = fs::read(&path).unwrap();
         fs::remove_file(path).unwrap();
-        assert!(raw.ends_with(b"cat <<EOF\n#123\necho example\n#456\nEOF\n"));
+        assert!(raw.ends_with(b"cat <<EOF\n#1700000000\necho example\n#1700000001\nEOF\n"));
         assert_eq!(
             parse_bash_history(&raw, b'#', BashHistoryFormat::Unframed),
             ["printf \"first\nsecond\""]
@@ -1355,8 +1395,77 @@ mod tests {
     #[test]
     fn parses_zsh_extended_and_plain_history() {
         assert_eq!(
-            parse_zsh_history(": 1710000000:0;cargo check\ncargo test\n"),
-            ["cargo check", "cargo test"]
+            parse_zsh_history(
+                ": 1710000000:0;cargo check\ncargo test\n: not a timestamp; echo plain\n: \
+                 1710000000:; echo missing\n: 1710000000:bad; echo invalid\n\\: 1710000000:0;echo \
+                 escaped\n: -1:-2;echo signed\n"
+            ),
+            [
+                "cargo check",
+                "cargo test",
+                ": not a timestamp; echo plain",
+                ": 1710000000:; echo missing",
+                ": 1710000000:bad; echo invalid",
+                ": 1710000000:0;echo escaped",
+                "echo signed",
+            ]
+        );
+    }
+
+    #[test]
+    fn zsh_recovers_after_a_dangling_meta_escape() {
+        for newline in [b"\n".as_slice(), b"\r\n"] {
+            let raw = [
+                b"before\nbad \x83",
+                newline,
+                b": 1710000000:0;print caf\xc3\xa9 \xf0\x83\xbf\x83\xac\xbf\n\
+                  bad multiline\\\nlast \x83",
+                newline,
+                b"after\nincomplete \x83",
+            ]
+            .concat();
+            assert_eq!(
+                parse_zsh_history(&mark_invalid_history_bytes(&decode_zsh_metafied(&raw))),
+                ["before", "print caf\u{e9} \u{1f33f}", "after"]
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Zsh on PATH; run the shell integration tests explicitly"]
+    fn imports_zsh_written_plain_and_extended_history() {
+        let path = env::temp_dir().join(format!("term41-zsh-written-{}", std::process::id()));
+        let script = r#"
+            HISTSIZE=100
+            SAVEHIST=100
+            unsetopt EXTENDED_HISTORY
+            print -s -- ': not a timestamp; echo plain'
+            fc -W "$1" || exit
+            setopt EXTENDED_HISTORY
+            print -s -- $'print caf\xc3\xa9 \xf0\x9f\x8c\xbf'
+            fc -AI "$1"
+        "#;
+        let output = Command::new("zsh")
+            .args(["-f", "-i", "-c", script, "zsh"])
+            .arg(&path)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let history = load_history_file(
+            &path,
+            ShellHistorySource::Zsh,
+            &ShellHistoryOptions::default(),
+        );
+        fs::remove_file(path).unwrap();
+        assert_eq!(
+            history
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.command)
+                .collect::<Vec<_>>(),
+            [": not a timestamp; echo plain", "print caf\u{e9} \u{1f33f}"]
         );
     }
 
@@ -1609,6 +1718,14 @@ mod tests {
         raw.extend_from_slice(b"#1700000000\nprintf 'first\nsecond'\n#1700000001\necho final\n");
         fs::write(&path, raw).unwrap();
         assert_eq!(commands(), ["printf 'first\nsecond'"]);
+        let mut raw = b"cat <<'EOF'\n".to_vec();
+        raw.extend(std::iter::repeat_n(b'x', MAX_HISTORY_BYTES as usize));
+        raw.extend_from_slice(
+            b"\n#1700000000\necho payload\n#1700000001\nEOF\n\
+              #1700000002\necho real\n#1700000003\necho last\n",
+        );
+        fs::write(&path, raw).unwrap();
+        assert_eq!(commands(), ["echo real"]);
         fs::remove_file(path).unwrap();
     }
 
