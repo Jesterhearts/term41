@@ -53,6 +53,7 @@ use super::request_window_size_for_tab;
 use super::run_selection_autoscroll;
 use super::send;
 use super::show_toast;
+use super::state::PendingPreedit;
 use super::sync_modifier_key_from_keyboard_event;
 use super::update_hovered_tab_bar_button;
 use super::update_preedit;
@@ -694,6 +695,7 @@ impl WindowHost {
         // composition reaches its destination.
         if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
             self.keyboard.ime_owner = Some(super::input::active_ime_owner(self));
+            self.update_ime_preedit(input.preedit);
         }
     }
 
@@ -910,8 +912,30 @@ impl WindowHost {
             // Keep the canceled owner until the IME commits or begins a fresh
             // composition, even if the old UI is reopened in the meantime.
             self.keyboard.ime_owner = Some(ImeOwner::Canceled);
-            update_preedit(self, None);
+            self.update_ime_preedit(None);
         }
+    }
+
+    fn update_ime_preedit(
+        &mut self,
+        mut preedit: Option<PendingPreedit>,
+    ) {
+        if let Some(input) = &mut self.input.new_tab_input {
+            input.preedit = if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
+                preedit.take()
+            } else {
+                None
+            };
+        }
+        let visible = preedit.and_then(|PendingPreedit { text, cursor }| {
+            let field = preedit_field(self.keyboard.ime_owner?)?;
+            Some(PreeditState {
+                text,
+                cursor,
+                field,
+            })
+        });
+        update_preedit(self, visible);
     }
 
     fn handle_ime_event(
@@ -927,29 +951,23 @@ impl WindowHost {
             Ime::Disabled => {
                 self.keyboard.ime_preedit_active = false;
                 self.keyboard.ime_owner = None;
-                update_preedit(self, None);
+                self.update_ime_preedit(None);
             }
             Ime::Preedit(text, cursor) => {
                 if !text.is_empty() && !self.keyboard.ime_preedit_active {
                     self.keyboard.ime_owner = Some(recipient);
                 }
                 self.keyboard.ime_preedit_active = !text.is_empty();
-                let preedit = if !text.is_empty() && self.keyboard.ime_owner == Some(recipient) {
-                    preedit_field(recipient).map(|field| PreeditState {
-                        text,
-                        cursor,
-                        field,
-                    })
-                } else {
-                    None
-                };
-                update_preedit(self, preedit);
+                let preedit = (self.keyboard.ime_preedit_active
+                    && self.keyboard.ime_owner == Some(recipient))
+                .then_some(PendingPreedit { text, cursor });
+                self.update_ime_preedit(preedit);
             }
             Ime::Commit(text) => {
                 let owner = self.keyboard.ime_owner.take();
                 self.deliver_ime_commit(target, owner, text);
                 self.keyboard.ime_preedit_active = false;
-                update_preedit(self, None);
+                self.update_ime_preedit(None);
             }
         }
     }
@@ -1533,7 +1551,12 @@ mod ime_tests {
         };
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("late".into())), false);
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
-        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("next".into(), None)), false);
+        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("n".into(), None)), false);
+        host.handle_window_event(
+            WindowEvent::Ime(Ime::Preedit("next".into(), Some((1, 3)))),
+            false,
+        );
+        assert!(host.render.input_state.lock().overlays().preedit.is_none());
         let writer = &mut host.input.endpoints.get_mut(&original).unwrap().writer;
         assert_eq!(
             capture_pty_input(writer, &mut original_reader, timeout),
@@ -1554,6 +1577,10 @@ mod ime_tests {
             b"queued"
         );
         assert!(host.keyboard.ime_preedit_active);
+        let preedit = host.render.input_state.lock().overlays().preedit.unwrap();
+        assert_eq!(preedit.field, PreeditField::Terminal);
+        assert_eq!(preedit.text, "next");
+        assert_eq!(preedit.cursor, Some((1, 3)));
         assert_eq!(
             host.keyboard.ime_owner,
             Some(ImeOwner::Tab {
@@ -1563,6 +1590,7 @@ mod ime_tests {
             })
         );
         select_input_tab(&mut host, original);
+        assert!(host.render.input_state.lock().overlays().preedit.is_none());
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("next".into())), false);
         for (id, reader) in [(original, &mut original_reader), (new, &mut new_reader)] {
             let writer = &mut host.input.endpoints.get_mut(&id).unwrap().writer;
@@ -1642,7 +1670,10 @@ mod ime_tests {
 
         open_input_tab(&mut host);
         open_input_tab(&mut host);
-        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("界".into(), None)), false);
+        host.handle_window_event(
+            WindowEvent::Ime(Ime::Preedit("界".into(), Some((3, 3)))),
+            false,
+        );
         host.handle_message(WindowMessage::OpenInputTab {
             focus_request: host.input.pending_tab_focus.unwrap(),
             tab_id: first,
@@ -1651,6 +1682,7 @@ mod ime_tests {
         })
         .unwrap();
         assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::PendingTab));
+        assert!(host.render.input_state.lock().overlays().preedit.is_none());
         host.handle_message(WindowMessage::OpenInputTab {
             focus_request: host.input.pending_tab_focus.unwrap(),
             tab_id: second,
@@ -1663,7 +1695,12 @@ mod ime_tests {
             }),
         })
         .unwrap();
+        let preedit = host.render.input_state.lock().overlays().preedit.unwrap();
+        assert_eq!(preedit.field, PreeditField::Find);
+        assert_eq!(preedit.text, "界");
+        assert_eq!(preedit.cursor, Some((3, 3)));
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("界".into())), false);
+        assert!(host.render.input_state.lock().overlays().preedit.is_none());
         assert_eq!(
             host.input.endpoints[&second].terminal.lock().search.query,
             "界"

@@ -600,6 +600,12 @@ pub(crate) struct NewTabInput {
     pub(crate) events: Vec<NewTabEvent>,
     pub(crate) overflowed: bool,
     pub(crate) transferring_tab: Option<TabId>,
+    pub(crate) preedit: Option<PendingPreedit>,
+}
+
+pub(crate) struct PendingPreedit {
+    pub(super) text: String,
+    pub(super) cursor: Option<(usize, usize)>,
 }
 
 pub(crate) enum NewTabEvent {
