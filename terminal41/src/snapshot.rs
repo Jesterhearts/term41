@@ -1568,6 +1568,20 @@ mod tests {
         assert_eq!(term.search.matches.len(), 1);
         let second = term.search.matches[0].row;
         assert!(snapshot_terminal(&mut term.inner).rows[0].matched[0]);
+        assert!(crate::selection::is_cell_match(
+            &term.search,
+            &term.active,
+            &term.viewport,
+            0,
+            0,
+        ));
+        assert!(crate::selection::is_cell_active_match(
+            &term.search,
+            &term.active,
+            &term.viewport,
+            0,
+            5,
+        ));
         term.process(b"\x1b[1 P");
         let snapshot = snapshot_terminal(&mut term.inner);
         assert!(snapshot.rows[0].matched[0]);
@@ -1618,6 +1632,30 @@ mod tests {
                 .iter()
                 .any(|row| row.cells.concat().starts_with("abcdef"))
         );
+    }
+
+    #[test]
+    fn widening_keeps_the_output_boundary_in_wrapped_command_padding() {
+        use crate::test_support::TestTerm;
+
+        let mut term = TestTerm::new(4, 5, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07abc\x1b[2C\x1b]133;C\x07\nX\x1b]133;D;0\x07");
+        term.process(b"\r\n\x1b]133;A\x07$ ");
+        assert_eq!(term.active.archive.blocks().len(), 1);
+
+        for width in [4, 10] {
+            term.resize(width, 5);
+            let document =
+                crate::prompt::command_block_document(&term.active, &term.metadata.command_metas);
+            assert_eq!(
+                document.blocks[0]
+                    .command
+                    .as_ref()
+                    .map(|command| command.text.as_str()),
+                Some("abc"),
+                "width {width}",
+            );
+        }
     }
 
     #[test]

@@ -90,7 +90,7 @@ fn reflow_row(
             col,
             end,
             dest.col - width,
-            end == limit,
+            false,
         );
         col = end;
     }

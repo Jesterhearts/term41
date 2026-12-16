@@ -49,9 +49,9 @@ pub fn rendered_screen_row_at_viewport_row(
     Some(viewport_row - row_offset)
 }
 
-/// Map a physical viewport row from mouse input to a selectable active-grid
-/// screen row. Completed command blocks own separate grids, so they are not
-/// addressable by the current selection model.
+/// Map a physical viewport row to a row relative to the active grid's viewport
+/// top. Completed command blocks own separate grids and do not have active
+/// rows.
 pub fn active_screen_row_at_viewport_row(
     screen: &Screen,
     viewport: &Viewport,
@@ -67,7 +67,9 @@ pub fn active_screen_row_at_viewport_row(
     let rendered_len = screen::rendered_rows_len_for_viewport(screen, viewport);
     let max_top = rendered_len.saturating_sub(viewport.rows as usize);
     let top = max_top.saturating_sub(screen.offset as usize);
-    screen::active_row_for_local_row(screen, top + screen_row as usize).map(|row| row as u32)
+    let grid_row = screen::active_row_for_local_row(screen, top + screen_row as usize)?;
+    let grid_top = active_viewport(screen, viewport).top_index(screen.grid.rows.len());
+    grid_row.checked_sub(grid_top).map(|row| row as u32)
 }
 
 impl Terminal {

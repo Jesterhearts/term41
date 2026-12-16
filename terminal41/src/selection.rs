@@ -477,6 +477,36 @@ mod integration_tests {
     }
 
     #[test]
+    fn viewport_mouse_row_selects_visible_active_rows_after_scrollback() {
+        let mut term = TestTerm::new(10, 3, 100, 16, 8);
+        term.process(b"old\x1b]133;A\x07zero\r\none\r\ntwo\r\nthree\r\nfour");
+
+        assert_eq!(term.active.archive.blocks().len(), 1);
+        assert_eq!(term.active.grid.rows.len(), 5);
+        for (offset, expected) in [
+            (0, [Some("two"), Some("three"), Some("four")]),
+            (1, [Some("one"), Some("two"), Some("three")]),
+            (3, [None, Some("zero"), Some("one")]),
+        ] {
+            term.active.offset = offset;
+            let screen = &term.active;
+            let viewport = &term.viewport;
+            for (viewport_row, expected) in expected.into_iter().enumerate() {
+                let selection =
+                    active_screen_row_at_viewport_row(screen, viewport, false, viewport_row as u32)
+                        .and_then(|row| {
+                            start_selection(screen, viewport, 0, row, SelectionMode::Line)
+                        });
+                assert_eq!(
+                    selection_text(selection.as_ref(), screen).as_deref(),
+                    expected,
+                    "viewport row {viewport_row} at scroll offset {offset}",
+                );
+            }
+        }
+    }
+
+    #[test]
     fn rendered_mouse_selection_can_copy_completed_command_blocks() {
         let mut term = TestTerm::new(10, 5, 100, 16, 8);
         term.process(b"one");

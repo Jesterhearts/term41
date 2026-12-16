@@ -228,14 +228,7 @@ fn grow(
             dst_col,
             s_content,
         );
-        move_markers_in_copied_range(
-            d,
-            s,
-            src_col,
-            src_col + n,
-            dst_col,
-            src_col + n >= s_content,
-        );
+        move_markers_in_copied_range(d, s, src_col, copy_end, dst_col, boundary == s_content);
         dst_col += n;
         src_col += n;
 
@@ -371,15 +364,8 @@ fn shrink(
             }
             if to_copy > 0 {
                 piece.copy_cells_from(continuation, 0..to_copy, filled);
-                move_markers_in_copied_range(
-                    &mut piece,
-                    continuation,
-                    0,
-                    to_copy,
-                    filled,
-                    consumed,
-                );
             }
+            move_markers_in_copied_range(&mut piece, continuation, 0, to_copy, filled, consumed);
             filled += to_copy;
             if consumed {
                 piece.wrapped = continuation.wrapped;
@@ -577,19 +563,20 @@ fn move_markers_in_copied_range(
     src_start: usize,
     src_end: usize,
     dst_start: usize,
-    include_end: bool,
+    consumed: bool,
 ) {
-    move_command_start_in_copied_range(dst, src, src_start, src_end, dst_start, include_end);
-    move_output_start_in_copied_range(dst, src, src_start, src_end, dst_start, include_end);
+    move_command_start_in_copied_range(dst, src, src_start, src_end, dst_start, consumed);
+    move_output_start_in_copied_range(dst, src, src_start, src_end, dst_start, consumed);
 }
 
-fn point_in_copied_range(
+fn copied_marker_column(
     col: usize,
     start: usize,
     end: usize,
-    include_end: bool,
-) -> bool {
-    col >= start && (col < end || (include_end && col == end))
+    consumed: bool,
+) -> Option<usize> {
+    // A marker in discarded padding stays at the end of the copied row.
+    (col >= start && (col < end || consumed)).then(|| col.min(end) - start)
 }
 
 fn move_command_start_in_copied_range(
@@ -598,17 +585,16 @@ fn move_command_start_in_copied_range(
     src_start: usize,
     src_end: usize,
     dst_start: usize,
-    include_end: bool,
+    consumed: bool,
 ) {
     let Some(col) = src.command_start_col else {
         return;
     };
-    let col = col as usize;
-    if !point_in_copied_range(col, src_start, src_end, include_end) {
+    let Some(col) = copied_marker_column(col as usize, src_start, src_end, consumed) else {
         return;
-    }
+    };
     src.command_start_col = None;
-    dst.command_start_col = Some((dst_start + col.saturating_sub(src_start)) as u32);
+    dst.command_start_col = Some((dst_start + col) as u32);
 }
 
 fn move_output_start_in_copied_range(
@@ -617,19 +603,19 @@ fn move_output_start_in_copied_range(
     src_start: usize,
     src_end: usize,
     dst_start: usize,
-    include_end: bool,
+    consumed: bool,
 ) {
     if !src.output_start {
         return;
     }
-    let col = src.output_start_col.unwrap_or(0) as usize;
-    if !point_in_copied_range(col, src_start, src_end, include_end) {
+    let col = src.output_start_col.unwrap_or(0);
+    let Some(col) = copied_marker_column(col as usize, src_start, src_end, consumed) else {
         return;
-    }
+    };
     src.output_start = false;
     src.output_start_col = None;
     dst.output_start = true;
-    dst.output_start_col = Some((dst_start + col.saturating_sub(src_start)) as u32);
+    dst.output_start_col = Some((dst_start + col) as u32);
 }
 
 fn shift_markers_left(

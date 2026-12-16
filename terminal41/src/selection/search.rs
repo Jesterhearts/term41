@@ -14,10 +14,10 @@ use super::coords::absolute_row_to_local;
 use super::model::Selection;
 use super::model::SelectionMode;
 use super::model::SelectionPoint;
+use super::rendered::rendered_view_top;
 use crate::Row;
 use crate::Screen;
 use crate::Viewport;
-use crate::lifecycle_ops;
 use crate::screen;
 
 pub(crate) fn scan_deadline() -> Instant {
@@ -508,7 +508,7 @@ fn search_row(
         let top = viewport.top_index(screen.grid.rows.len());
         return Some((screen.grid.total_popped + top) as u64 + u64::from(row));
     }
-    let top = lifecycle_ops::rendered_view_top(screen, viewport, viewport.rows);
+    let top = rendered_view_top(screen, viewport);
     screen::document_row_for_local_row(screen, viewport, top as usize + row as usize)
 }
 
