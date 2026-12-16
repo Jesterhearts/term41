@@ -51,20 +51,22 @@ fn target(key: &str) -> Option<Target> {
     })
 }
 
-fn intensity(text: &str) -> Option<u8> {
+fn parse_intensity(text: &str) -> Option<f64> {
     let value = text.parse::<f64>().ok()?;
-    value
-        .is_finite()
-        .then(|| (value.clamp(0., 1.) * 255.).round() as u8)
+    value.is_finite().then_some(value)
+}
+
+fn intensity(value: f64) -> u8 {
+    (value.clamp(0., 1.) * 255.).round() as u8
 }
 
 fn rgb(text: &str) -> Option<Srgb<u8>> {
     if let Some(parts) = text.strip_prefix("rgbi:") {
         let mut parts = parts.split('/');
         let color = Srgb::new(
-            intensity(parts.next()?)?,
-            intensity(parts.next()?)?,
-            intensity(parts.next()?)?,
+            intensity(parse_intensity(parts.next()?)?),
+            intensity(parse_intensity(parts.next()?)?),
+            intensity(parse_intensity(parts.next()?)?),
         );
         return parts.next().is_none().then_some(color);
     }
@@ -87,25 +89,32 @@ fn update(
         None => SpecialColor::Inherit,
         Some("") => SpecialColor::Dynamic,
         Some(text) => {
-            let (name, opacity) = text
-                .split_once('@')
-                .map_or((text, None), |(n, a)| (n, Some(a)));
+            let (name, opacity) = match text.split_once('@') {
+                Some((name, opacity)) => {
+                    let Some(opacity) = parse_intensity(opacity) else {
+                        return;
+                    };
+                    (name, Some(opacity))
+                }
+                None => (text, None),
+            };
             let Some(color) = rgb(name) else { return };
+            let rgba = Srgba::new(
+                color.red,
+                color.green,
+                color.blue,
+                intensity(opacity.unwrap_or(1.)),
+            );
             if let Target::Transparent(i) = target {
-                let alpha = opacity.filter(|s| !s.starts_with('-')).and_then(intensity);
-                colors.transparent[i] = Some(alpha.map_or(BackgroundColor::Window(color), |a| {
-                    BackgroundColor::Explicit(Srgba::new(color.red, color.green, color.blue, a))
-                }));
+                let background = if opacity.is_none_or(f64::is_sign_negative) {
+                    BackgroundColor::Window(color)
+                } else {
+                    BackgroundColor::Explicit(rgba)
+                };
+                colors.transparent[i] = Some(background);
                 return;
             }
-            let alpha = match opacity {
-                Some(s) => {
-                    let Some(alpha) = intensity(s) else { return };
-                    alpha
-                }
-                None => 255,
-            };
-            SpecialColor::Color(Srgba::new(color.red, color.green, color.blue, alpha))
+            SpecialColor::Color(rgba)
         }
     };
     match target {
@@ -330,6 +339,30 @@ mod tests {
             b"\x1b]21;transparent_background_color1=rgb:12/34/56@-1;\
             transparent_background_color7=rgb:ff/00/00@1;selection_foreground=rgb:7f/7f/7f;\
             selection_background=rgb:00/00/ff;cursor_text=rgb:ff/ff/ff;visual_bell=rgb:ff/00/00@0\x07");
+    }
+
+    #[test]
+    fn invalid_transparent_opacity_preserves_the_previous_rule() {
+        let mut term = TestTerm::new_80x24();
+        term.process(
+            b"\x1b]21;transparent_background_color1=blue@0.5;transparent_background_color1=?\x07",
+        );
+        let expected = term.take_pending_output();
+        assert_eq!(
+            expected,
+            b"\x1b]21;transparent_background_color1=rgb:00/00/ff@0.5019608\x07"
+        );
+
+        for invalid in ["NaN", "-inf", "-invalid", ""] {
+            term.process(
+                format!(
+                    "\x1b]21;transparent_background_color1=red@{invalid};\
+                     transparent_background_color1=?\x07"
+                )
+                .as_bytes(),
+            );
+            assert_eq!(term.take_pending_output(), expected);
+        }
     }
 
     #[test]
