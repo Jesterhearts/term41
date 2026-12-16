@@ -607,6 +607,7 @@ pub(super) mod tests {
     #[test]
     fn bash_vim_open_above_keeps_the_live_multiline_buffer_and_cursor() {
         use commands41::VimKey;
+        use pty_pipe41::test_support::read_output_until;
 
         use super::super::TabId;
         use super::super::test_support::HookedBashPty;
@@ -696,8 +697,15 @@ pub(super) mod tests {
             assert_eq!((view.text.as_str(), view.cursor), (text, cursor));
             if let Some(probe) = probe {
                 endpoint.writer.write(b"\x1b[99~").unwrap();
-                let output = read_pty_until(&mut reader, probe.as_bytes(), timeout);
-                assert!(output.ends_with(probe.as_bytes()), "{output:?}");
+                // Readline can redraw the prompt in the same read as the probe.
+                let expected = format!("\r\n{probe}\r\n");
+                let has_probe = |output: &[u8]| {
+                    output
+                        .windows(expected.len())
+                        .any(|bytes| bytes == expected.as_bytes())
+                };
+                let output = read_output_until(&mut reader, timeout, |_, output| has_probe(output));
+                assert!(has_probe(&output), "expected {probe:?} in {output:?}");
             }
         }
     }
