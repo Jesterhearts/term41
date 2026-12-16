@@ -46,7 +46,7 @@ pub(super) fn paint_startup_preview(
     true
 }
 
-pub(super) fn paint_cached_background(
+pub(super) fn paint_scaled_wallpaper(
     buffer: &mut [u32],
     width: usize,
     height: usize,
@@ -311,7 +311,7 @@ mod tests {
                 delay: None,
             };
             let mut buffer = [0; 6];
-            paint_cached_background(&mut buffer, window_w, window_h, &frame, 1.0);
+            paint_scaled_wallpaper(&mut buffer, window_w, window_h, &frame, 1.0);
             assert_eq!(buffer, [0xa00000; 6]);
         }
     }
@@ -331,7 +331,7 @@ mod tests {
         ] {
             let mut buffer = [0x0000ff; 3];
             assert_eq!(
-                paint_cached_background(&mut buffer, 3, 1, &frame, dim),
+                paint_scaled_wallpaper(&mut buffer, 3, 1, &frame, dim),
                 dim != 0.0
             );
             assert_eq!(buffer, expected, "dim {dim}");

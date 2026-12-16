@@ -23,7 +23,7 @@ use font41::attrs::CellAttrs;
 use glyph_cache::GlyphCache;
 use image41::background::BackgroundFrame;
 use image41::background::BackgroundPlayback;
-use images::paint_cached_background;
+use images::paint_scaled_wallpaper;
 use images::paint_visible_images;
 use palette::Srgb;
 use raster::blit_glyph;
@@ -91,6 +91,67 @@ struct CachedBackground {
     frame: Option<Arc<BackgroundFrame>>,
     dim: f32,
     startup: bool,
+    scaled: ScaledWallpaper,
+}
+
+// One composited surface per software presenter. A 3840x2160 surface fits.
+const MAX_SCALED_WALLPAPER_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq)]
+struct WallpaperKey {
+    sequence: u64,
+    width: usize,
+    height: usize,
+    dim: f32,
+    backing: u32,
+}
+
+#[derive(Default)]
+struct ScaledWallpaper {
+    key: Option<WallpaperKey>,
+    pixels: Box<[u32]>,
+}
+
+impl ScaledWallpaper {
+    fn store(
+        &mut self,
+        key: WallpaperKey,
+        pixels: &[u32],
+    ) {
+        if size_of_val(pixels) > MAX_SCALED_WALLPAPER_BYTES {
+            *self = Self::default();
+            return;
+        }
+        if self.pixels.len() != pixels.len() {
+            // Release the old surface before allocating at the new size.
+            self.pixels = Box::default();
+            self.pixels = pixels.into();
+        } else {
+            self.pixels.copy_from_slice(pixels);
+        }
+        self.key = Some(key);
+    }
+}
+
+fn paint_live_wallpaper(
+    scaled: &mut ScaledWallpaper,
+    buffer: &mut [u32],
+    frame: &BackgroundFrame,
+    key: WallpaperKey,
+) -> bool {
+    if scaled.key == Some(key) {
+        buffer.copy_from_slice(&scaled.pixels);
+        return true;
+    }
+
+    buffer.fill(key.backing);
+    let painted = paint_scaled_wallpaper(buffer, key.width, key.height, frame, key.dim);
+    if painted {
+        scaled.store(key, buffer);
+    } else {
+        *scaled = ScaledWallpaper::default();
+    }
+    painted
 }
 
 impl CachedBackground {
@@ -101,6 +162,9 @@ impl CachedBackground {
         self.dim = dim;
         self.startup = false;
         self.playback.set_active(dim != 0.0);
+        if dim == 0.0 {
+            self.scaled = ScaledWallpaper::default();
+        }
     }
 
     fn paint(
@@ -108,11 +172,14 @@ impl CachedBackground {
         buffer: &mut [u32],
         width: usize,
         height: usize,
+        backing: u32,
     ) -> (bool, Option<Instant>) {
         if self.dim == 0.0 {
+            buffer.fill(backing);
             return (false, None);
         }
         if self.startup {
+            buffer.fill(backing);
             // The window thread must not wait on decoder state or request
             // animation redraws while the compositor is configuring the window.
             if self.frame.is_none() {
@@ -127,12 +194,29 @@ impl CachedBackground {
             self.frame = Some(frame);
         } else if self.playback.last_sequence() == 0 && !self.playback.is_usable() {
             self.frame = None;
+            self.scaled = ScaledWallpaper::default();
+            buffer.fill(backing);
             return (false, None);
         }
-        let has_wallpaper = self
-            .frame
-            .as_ref()
-            .is_some_and(|frame| paint_cached_background(buffer, width, height, frame, self.dim));
+        let has_wallpaper = if let Some(frame) = &self.frame {
+            // The cache is scoped to one playback. Its sequence identifies the
+            // held frame without keeping another decoder slot pinned.
+            paint_live_wallpaper(
+                &mut self.scaled,
+                buffer,
+                frame,
+                WallpaperKey {
+                    sequence: self.playback.last_sequence(),
+                    width,
+                    height,
+                    dim: self.dim,
+                    backing,
+                },
+            )
+        } else {
+            buffer.fill(backing);
+            false
+        };
         let sampled_at = Instant::now();
         let deadline = self
             .playback
@@ -140,6 +224,20 @@ impl CachedBackground {
             .map(|delay| sampled_at + delay);
         (has_wallpaper, deadline)
     }
+}
+
+fn paint_background(
+    background: Option<&mut CachedBackground>,
+    buffer: &mut [u32],
+    width: usize,
+    height: usize,
+    backing: u32,
+) -> (bool, Option<Instant>) {
+    if let Some(background) = background {
+        return background.paint(buffer, width, height, backing);
+    }
+    buffer.fill(backing);
+    (false, None)
 }
 
 struct StartupFrame {
@@ -249,10 +347,13 @@ impl StartupPresenter {
         let height = NonZeroU32::new(size.height).unwrap_or(NonZeroU32::MIN);
         self.surface.resize(width, height)?;
         let mut buffer = self.surface.buffer_mut()?;
-        buffer.fill(0);
-        if let Some(background) = &mut self.background {
-            background.paint(&mut buffer, width.get() as usize, height.get() as usize);
-        }
+        paint_background(
+            self.background.as_mut(),
+            &mut buffer,
+            width.get() as usize,
+            height.get() as usize,
+            0,
+        );
         window.pre_present_notify();
         buffer.present()
     }
@@ -293,6 +394,7 @@ impl StartupPresenter {
             frame,
             dim,
             startup: true,
+            scaled: ScaledWallpaper::default(),
         });
     }
 
@@ -322,6 +424,7 @@ impl StartupPresenter {
                 frame: None,
                 dim,
                 startup: false,
+                scaled: ScaledWallpaper::default(),
             })
         });
     }
@@ -345,6 +448,7 @@ impl StartupPresenter {
             frame: Some(first),
             dim,
             startup: false,
+            scaled: ScaledWallpaper::default(),
         });
     }
 
@@ -545,10 +649,8 @@ fn paint_frame(
         255,
         false,
     );
-    buffer.fill(pack_rgb(base.color));
-    let (has_wallpaper, background_deadline) = background.map_or((false, None), |background| {
-        background.paint(buffer, width, height)
-    });
+    let (has_wallpaper, background_deadline) =
+        paint_background(background, buffer, width, height, pack_rgb(base.color));
     let tab_sampled_at = Instant::now();
     let tab_tooltip = paint_tab_bar(
         font_system,
@@ -1159,6 +1261,100 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scaled_wallpaper_uses_the_frame_sequence_dimensions_dimming_and_backing() {
+        let frame = BackgroundFrame {
+            width: 2,
+            height: 1,
+            pixels: vec![255, 0, 0, 128, 0, 0, 0, 0],
+            delay: None,
+        };
+        let next = BackgroundFrame {
+            pixels: vec![0, 255, 0, 128, 0, 0, 0, 0],
+            ..frame
+        };
+        let key = WallpaperKey {
+            sequence: 1,
+            width: 2,
+            height: 1,
+            dim: 0.5,
+            backing: 0x0000ff,
+        };
+        for (changed, source) in [
+            (WallpaperKey { sequence: 2, ..key }, &next),
+            (WallpaperKey { width: 3, ..key }, &frame),
+            (WallpaperKey { height: 2, ..key }, &frame),
+            (
+                WallpaperKey {
+                    width: 1,
+                    height: 2,
+                    ..key
+                },
+                &frame,
+            ),
+            (WallpaperKey { dim: 1.0, ..key }, &frame),
+            (
+                WallpaperKey {
+                    backing: 0xffffff,
+                    ..key
+                },
+                &frame,
+            ),
+        ] {
+            let mut scaled = ScaledWallpaper::default();
+            let mut first = [0; 2];
+            assert!(paint_live_wallpaper(&mut scaled, &mut first, &frame, key));
+            assert_eq!(first, [0x40007f, 0x0000ff]);
+            let mut warm = [0xff00ff; 2];
+            assert!(paint_live_wallpaper(&mut scaled, &mut warm, &frame, key));
+            assert_eq!(warm, first);
+
+            let mut expected = vec![changed.backing; changed.width * changed.height];
+            paint_scaled_wallpaper(
+                &mut expected,
+                changed.width,
+                changed.height,
+                source,
+                changed.dim,
+            );
+            assert_ne!(expected, first);
+            let mut redrawn = vec![0; expected.len()];
+            assert!(paint_live_wallpaper(
+                &mut scaled,
+                &mut redrawn,
+                source,
+                changed
+            ));
+            assert_eq!(redrawn, expected);
+        }
+    }
+
+    #[test]
+    fn scaled_wallpaper_drops_the_previous_surface_when_the_window_exceeds_the_limit() {
+        let mut scaled = ScaledWallpaper::default();
+        let key = WallpaperKey {
+            sequence: 1,
+            width: 2,
+            height: 1,
+            dim: 1.0,
+            backing: 0,
+        };
+        scaled.store(key, &[0; 2]);
+        let width = 4097;
+        let height = 2048;
+        let pixels = vec![0; width * height];
+        scaled.store(
+            WallpaperKey {
+                width,
+                height,
+                ..key
+            },
+            &pixels,
+        );
+        assert!(scaled.key.is_none());
+        assert!(scaled.pixels.is_empty());
+    }
+
+    #[test]
     fn startup_paints_the_preview_until_playback_supplies_pixels() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../resources/icon.png");
         let playback = BackgroundPlayback::open_with_activity(&path, false, false).unwrap();
@@ -1175,14 +1371,17 @@ mod tests {
             })),
             dim: 0.5,
             startup: true,
+            scaled: ScaledWallpaper::default(),
         };
         let mut buffer = [0; 2];
-        assert_eq!(background.paint(&mut buffer, 2, 1), (true, None));
+        assert_eq!(background.paint(&mut buffer, 2, 1, 0), (true, None));
         assert_eq!(buffer, [0x643214, 0x3c140a]);
+        assert!(background.scaled.key.is_none());
         let live = background.playback.clone().first_frame().unwrap();
         background.set_dim(0.5);
-        assert!(background.paint(&mut buffer, 2, 1).0);
+        assert!(background.paint(&mut buffer, 2, 1, 0).0);
         assert!(Arc::ptr_eq(background.frame.as_ref().unwrap(), &live));
+        assert_eq!(background.scaled.pixels.as_ref(), &buffer);
     }
 
     #[cfg(feature = "oxideav")]
@@ -1198,16 +1397,19 @@ mod tests {
             frame: Some(first.clone()),
             dim: 0.0,
             startup: false,
+            scaled: ScaledWallpaper::default(),
         };
         let mut buffer = [0; 1];
-        assert_eq!(background.paint(&mut buffer, 1, 1), (false, None));
+        assert_eq!(background.paint(&mut buffer, 1, 1, 0), (false, None));
         assert!(Arc::ptr_eq(background.frame.as_ref().unwrap(), &first));
         background.set_dim(f32::EPSILON / 2.0);
-        let (visible, deadline) = background.paint(&mut buffer, 1, 1);
+        let (visible, deadline) = background.paint(&mut buffer, 1, 1, 0);
         assert!(visible);
         assert!(deadline.is_some());
         background.set_dim(0.0);
-        assert_eq!(background.paint(&mut buffer, 1, 1), (false, None));
+        assert_eq!(background.paint(&mut buffer, 1, 1, 0), (false, None));
+        assert_eq!(buffer, [0]);
+        assert!(background.scaled.pixels.is_empty());
     }
 
     #[test]
