@@ -1,6 +1,11 @@
+use std::fmt;
 use std::str::FromStr;
 
 use serde::Deserialize;
+use serde::Deserializer;
+use serde::de::MapAccess;
+use serde::de::Visitor;
+use serde::de::value::MapAccessDeserializer;
 use utils41::blend_colors;
 
 use crate::palette_crate::Srgb;
@@ -150,11 +155,45 @@ pub(crate) struct ColorsConfig {
     bright: Option<AnsiColors>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
 enum CursorColorsConfig {
     Color(String),
     Table(CursorColors),
+}
+
+impl<'de> Deserialize<'de> for CursorColorsConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CursorColorsVisitor;
+
+        impl<'de> Visitor<'de> for CursorColorsVisitor {
+            type Value = CursorColorsConfig;
+
+            fn expecting(
+                &self,
+                formatter: &mut fmt::Formatter<'_>,
+            ) -> fmt::Result {
+                formatter.write_str("a cursor color string or a cursor colors table")
+            }
+
+            fn visit_str<E: serde::de::Error>(
+                self,
+                color: &str,
+            ) -> Result<Self::Value, E> {
+                Ok(CursorColorsConfig::Color(color.to_owned()))
+            }
+
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<Self::Value, M::Error> {
+                CursorColors::deserialize(MapAccessDeserializer::new(map))
+                    .map(CursorColorsConfig::Table)
+            }
+        }
+
+        // An untagged enum buffers the table, hiding its ignored fields from
+        // serde_ignored.
+        deserializer.deserialize_any(CursorColorsVisitor)
+    }
 }
 
 #[derive(Deserialize, Default)]

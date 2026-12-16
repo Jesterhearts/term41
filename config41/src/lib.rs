@@ -372,6 +372,35 @@ mod tests {
     }
 
     #[test]
+    fn keybindings_accept_a_literal_plus_as_the_key() {
+        use winit::keyboard::Key;
+        use winit::keyboard::ModifiersState;
+
+        let config = parse(
+            r#"keybindings = [
+                { keys = "+", action = "Copy" },
+                { keys = "Ctrl++", action = "Paste" },
+                { keys = "Ctrl + Shift + +", action = "ScrollPageUp" },
+            ]"#,
+        );
+        let plus = Key::Character("+".into());
+        assert_eq!(
+            config.keybindings.lookup(&plus, ModifiersState::empty()),
+            Some(keybindings::Action::Copy)
+        );
+        assert_eq!(
+            config.keybindings.lookup(&plus, ModifiersState::CONTROL),
+            Some(keybindings::Action::Paste)
+        );
+        assert_eq!(
+            config
+                .keybindings
+                .lookup(&plus, ModifiersState::CONTROL | ModifiersState::SHIFT),
+            Some(keybindings::Action::ScrollPageUp)
+        );
+    }
+
+    #[test]
     fn readme_example_applies_the_keybindings_at_the_root() {
         use winit::keyboard::Key;
         use winit::keyboard::ModifiersState;
@@ -978,6 +1007,19 @@ text = "#070707"
         );
         assert_eq!(cfg.palette.cursor, Some(Srgb::new(0x00, 0x9f, 0xff)));
         assert_eq!(cfg.palette.cursor_text, Some(Srgb::new(0x07, 0x07, 0x07)));
+    }
+
+    #[test]
+    fn cursor_table_reports_unknown_fields_and_keeps_valid_colors() {
+        for source in [
+            "[colors.cursor]\ncolour = 'red'\ntext = '#070707'",
+            "[colors]\ncursor = { colour = 'red', text = '#070707' }",
+        ] {
+            assert_eq!(ignored_keys(source), ["colors.cursor.colour"]);
+            let cfg = parse(source);
+            assert_eq!(cfg.palette.cursor, None);
+            assert_eq!(cfg.palette.cursor_text, Some(Srgb::new(0x07, 0x07, 0x07)));
+        }
     }
 
     #[test]

@@ -369,15 +369,21 @@ impl Keybinding {
 }
 
 /// Parse `Ctrl+Shift+V`-style strings into a `(key, mods)` pair. Modifier
-/// names are case-insensitive; the trailing token is the key. Empty input
-/// and unknown tokens return `Err` so misconfiguration is loud rather than
-/// silently dropped.
+/// names are case-insensitive; the trailing token is the key. Use `+` or
+/// `Ctrl++` for a literal plus as the key. Empty input and unknown tokens
+/// return `Err`.
 fn parse_key_combo(s: &str) -> Result<(KeySpec, ModifiersState), String> {
     let parts: Vec<&str> = s.split('+').map(str::trim).collect();
-    if parts.is_empty() || parts.iter().any(|p| p.is_empty()) {
+    let (key_part, mod_parts) = match parts.as_slice() {
+        [mod_parts @ .., "", ""] => ("+", mod_parts),
+        _ => {
+            let (key_part, mod_parts) = parts.split_last().expect("split always yields a token");
+            (*key_part, mod_parts)
+        }
+    };
+    if key_part.is_empty() || mod_parts.iter().any(|part| part.is_empty()) {
         return Err(format!("empty token in keybinding {s:?}"));
     }
-    let (key_part, mod_parts) = parts.split_last().expect("non-empty by guard");
     let mut mods = ModifiersState::empty();
     for part in mod_parts {
         mods |= parse_modifier(part)?;
