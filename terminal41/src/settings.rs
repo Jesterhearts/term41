@@ -84,13 +84,14 @@ impl crate::Terminal {
             set_emoji_compatibility_mode(&mut self.emoji_compatibility_mode, settings.emoji);
         }
         if self.default_status_display != settings.status_display {
-            set_default_status_display(
+            lifecycle_ops::set_default_status_display(
                 &mut self.active,
                 &mut self.stash,
                 &mut self.viewport,
                 &self.palette,
                 &mut self.default_status_display,
                 settings.status_display,
+                Some(&mut self.metadata),
             );
         }
         set_scrollback_policy(
@@ -259,6 +260,7 @@ pub fn set_default_status_display(
         palette,
         default_status_display,
         status_display,
+        None,
     );
 }
 

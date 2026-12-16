@@ -591,6 +591,7 @@ fn recompute_matches(
     viewport: &Viewport,
 ) {
     reset_scan(search);
+    search.on_alt_screen = screen.is_alternate;
     search.matches.clear();
     if search.query.is_empty() {
         return;
@@ -913,6 +914,32 @@ mod tests {
         assert!(!term.search_active());
         assert!(term.search.matches.is_empty());
         assert!(term.search.query.is_empty());
+    }
+
+    #[test]
+    fn synchronous_search_closes_with_an_absolute_selection_on_the_alternate_screen() {
+        let mut term = TestTerm::new(10, 4, 100, 16, 8);
+        term.process(b"\x1b[?1049h\x1b[1U\x1b[Hneedle");
+        let mut search = SearchState::new();
+        open_search(&mut search);
+        assert_eq!(
+            search_append(&mut search, term.active(), term.viewport(), "needle"),
+            0
+        );
+
+        term.update_search(SearchAction::Open);
+        term.update_search(SearchAction::Append("needle"));
+        term.refresh_search_matches(None);
+        assert_eq!(search.matches, term.search.matches);
+        assert_eq!(search.matches[0].row, 4);
+
+        let mut selected = None;
+        close_search(&mut search, &mut selected);
+        assert!(!selected.as_ref().unwrap().rendered);
+        assert_eq!(
+            crate::selection::selection_text(selected.as_ref(), term.active()).as_deref(),
+            Some("needle")
+        );
     }
 
     #[test]

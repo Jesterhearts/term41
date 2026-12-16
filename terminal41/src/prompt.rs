@@ -20,10 +20,19 @@ pub(crate) fn shift_command_metadata(
     metadata: &mut TerminalMetadata,
     shift: &RowShift,
 ) {
-    metadata.current_prompt_row = metadata.current_prompt_row.and_then(|row| shift.map(row));
+    remap_command_metadata(metadata, |row| shift.map(row));
+}
+
+/// Move command metadata with its rows. Retained rows must have unique
+/// destinations. A mapping of `None` drops metadata for that row.
+pub(crate) fn remap_command_metadata(
+    metadata: &mut TerminalMetadata,
+    map: impl Fn(u64) -> Option<u64>,
+) {
+    metadata.current_prompt_row = metadata.current_prompt_row.and_then(&map);
     let mut moved = Vec::new();
     metadata.command_metas.retain(|&prompt, meta| {
-        let Some(dest) = shift.map(prompt) else {
+        let Some(dest) = map(prompt) else {
             return false;
         };
         for (row, col) in [
@@ -31,7 +40,7 @@ pub(crate) fn shift_command_metadata(
             (&mut meta.output_row, &mut meta.output_col),
             (&mut meta.finished_row, &mut meta.finished_col),
         ] {
-            *row = row.and_then(|row| shift.map(row));
+            *row = row.and_then(&map);
             if row.is_none() {
                 *col = None;
             }

@@ -7,8 +7,9 @@ use super::grid::Grid;
 use super::grid::ReflowPosition;
 use super::grid::Viewport;
 use super::insertion_column;
-use super::page_memory::page_memory_active;
+use super::page_memory::page_rows;
 use super::page_memory::resize_page_grid;
+use super::page_memory::resize_page_memory_with_metadata;
 use super::reading_position;
 use super::rendered_scrollback_len;
 use super::resize_status_line;
@@ -50,7 +51,19 @@ pub(crate) fn resize_screen(
     if new_cols != old_cols {
         archived_top = screen.archive.reflow(new_cols, archived_top);
     }
-    if page_memory_active(screen) {
+    if let Some(page_rows) = page_rows(screen) {
+        if new_rows != old_rows {
+            resize_page_memory_with_metadata(
+                screen,
+                &Viewport {
+                    rows: new_rows,
+                    cols: old_cols,
+                    top: 0,
+                },
+                page_rows,
+                metadata,
+            );
+        }
         resize_page_grid(screen, old_cols, new_cols, new_rows);
     } else {
         active_top = resize_scrolling_grid(
@@ -265,6 +278,23 @@ mod tests {
     use super::rendered_scrollback_len;
     use crate::test_support::TestTerm;
     use crate::test_support::place_test_image;
+
+    #[test]
+    fn resize_preserves_origin_mode_cursor_on_an_implicit_blank_row() {
+        for cols in [8, 10] {
+            let mut term = TestTerm::new(8, 6, 100, 16, 8);
+            term.resize(8, 6);
+            assert_eq!(term.active.grid.rows.len(), 1);
+            term.process(b"\x1b[3;6r\x1b[?6h");
+            assert_eq!(term.cursor(), (2, 0));
+
+            term.resize(cols, 7);
+
+            assert_eq!(term.cursor(), (2, 0));
+            term.process(b"X");
+            assert_eq!(term.cell_char(2, 0), 'X');
+        }
+    }
 
     #[test]
     fn shrinking_height_clamps_cursor_on_new_double_width_row() {

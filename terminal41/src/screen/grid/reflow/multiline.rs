@@ -40,6 +40,12 @@ pub(super) fn reflow(
             while !dest.grid.rows[dest.row_index()].sized_text.is_empty() {
                 dest.next_row(false);
             }
+            if dest.col != 0 {
+                // A narrower line could hide text already copied.
+                dest.next_row(true);
+            }
+            let row_index = dest.row_index();
+            dest.grid.rows[row_index].line_attr = row.line_attr;
         }
         continued = row.wrapped;
         reflow_row(row, below, &mut dest, index, positions, &mut mapped);
@@ -109,9 +115,6 @@ fn reflow_row(
         if source.prompt_start {
             target.prompt_start = true;
             target.exit_status = source.exit_status;
-        }
-        if source.line_attr != LineAttr::Normal {
-            target.line_attr = source.line_attr;
         }
     }
     let row_index = dest.row_index();
@@ -229,12 +232,14 @@ impl Destination<'_> {
         width: usize,
     ) {
         loop {
-            if self.col + width > self.width as usize {
+            let row = &self.grid.rows[self.row_index()];
+            let capacity = row.line_attr.display_cols(self.width) as usize;
+            if self.col + width > capacity {
                 self.next_row(true);
                 continue;
             }
             let columns = self.col..self.col + width;
-            let slices = &self.grid.rows[self.row_index()].sized_text;
+            let slices = &row.sized_text;
             let next = slices.partition_point(|slice| slice.columns().end <= self.col);
             if let Some(slice) = slices.get(next).filter(|slice| slice.intersects(&columns)) {
                 self.col = slice.columns().end;
@@ -263,9 +268,30 @@ impl Destination<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::LineAttr;
     use super::Position;
     use super::reflow;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn resize_wraps_multiline_text_at_the_double_width_row_capacity() {
+        let mut term = TestTerm::new(8, 4, 100, 16, 8);
+        term.process(b"\x1b#6ABCDEF\x1b]66;s=2;G\x07");
+
+        term.resize(10, 4);
+
+        assert_eq!(term.row_text(0), "ABCDE     ");
+        assert_eq!(term.visible_row(0).line_attr, LineAttr::DoubleWidth);
+        assert_eq!(term.visible_row(0).wrap_end, Some(5));
+        assert_eq!(
+            term.visible_row(1).cells(),
+            &["F", "G", "", " ", " ", " ", " ", " ", " ", " "]
+        );
+        assert_eq!(term.visible_row(1).line_attr, LineAttr::Normal);
+        assert_eq!(term.visible_row(1).sized_text()[0].columns(), 1..3);
+        assert_eq!(term.visible_row(2).sized_text()[0].columns(), 1..3);
+        assert_eq!(term.cursor(), (1, 3));
+    }
 
     #[test]
     fn long_multiline_segment_retains_only_its_tail_without_changing_layout() {

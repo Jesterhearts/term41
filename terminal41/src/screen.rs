@@ -30,7 +30,9 @@ pub(super) use self::page_memory::ensure_page_memory;
 pub(super) use self::page_memory::page_memory_active;
 pub(super) use self::page_memory::page_rows;
 pub(super) use self::page_memory::page_viewport;
+#[cfg(test)]
 pub(super) use self::page_memory::resize_page_memory;
+pub(super) use self::page_memory::resize_page_memory_with_metadata;
 pub(super) use self::page_memory::select_page;
 pub(super) use self::resize::resize_screen;
 use crate::ColorPalette;
@@ -1158,6 +1160,7 @@ pub(super) fn set_private_mode(
             active.origin_mode = enable;
             // Entering/leaving origin mode homes the cursor per DEC spec.
             active.cursor.row = if enable { active.scroll_top } else { 0 };
+            ensure_cursor_row_exists(active, viewport);
             active.cursor.col = if enable {
                 let cols = crate::parser::current_row_display_cols(active, viewport);
                 active.left_margin.min(cols.saturating_sub(1))

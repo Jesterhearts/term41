@@ -12,6 +12,7 @@ use crate::dec::udk::DecModifierKey;
 use crate::dec::udk::LocalFunctionKeyControl;
 use crate::dec::udk::ModifierKeyControl;
 use crate::dec::udk::UdkState;
+use crate::metadata::TerminalMetadata;
 use crate::screen;
 
 pub(crate) fn macro_feature_enabled(permissions: &FeaturePermissions) -> bool {
@@ -117,6 +118,7 @@ pub(crate) fn apply_status_display_mode(
     cols: u32,
     status_display: StatusDisplayKind,
     palette: &ColorPalette,
+    metadata: Option<&mut TerminalMetadata>,
 ) -> u32 {
     let old_rows = total_rows.saturating_sub(screen::status_line_rows(screen));
     let new_rows = screen::set_status_display(
@@ -128,20 +130,7 @@ pub(crate) fn apply_status_display_mode(
         palette.status_line_bg(),
     );
     if new_rows != old_rows {
-        screen::resize_screen(screen, cols, old_rows, cols, new_rows, None);
-        if screen::page_memory_active(screen)
-            && let Some(page_rows) = screen::page_rows(screen)
-        {
-            screen::resize_page_memory(
-                screen,
-                &Viewport {
-                    rows: new_rows,
-                    cols,
-                    top: 0,
-                },
-                page_rows,
-            );
-        }
+        screen::resize_screen(screen, cols, old_rows, cols, new_rows, metadata);
     }
     new_rows
 }

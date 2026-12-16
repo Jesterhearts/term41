@@ -4,6 +4,8 @@ use super::grid;
 use super::screen_viewport;
 use super::visible_row_index;
 use crate::image::clear_in_range;
+use crate::metadata::TerminalMetadata;
+use crate::prompt::remap_command_metadata;
 
 #[derive(Debug, Clone)]
 pub struct PageMemory {
@@ -101,10 +103,11 @@ pub(crate) fn deactivate_page_memory(
 }
 
 /// Resize existing pages or initialize page memory for an explicit request.
-pub(crate) fn resize_page_memory(
+pub(crate) fn resize_page_memory_with_metadata(
     screen: &mut Screen,
     viewport: &Viewport,
     lines_per_page: u32,
+    metadata: Option<&mut TerminalMetadata>,
 ) {
     let lines_per_page = lines_per_page.max(viewport.rows).max(1);
     let page_count = page_count_for_lines(lines_per_page) as usize;
@@ -134,18 +137,31 @@ pub(crate) fn resize_page_memory(
             }
             grid.ensure_row_count(page0_start + (index + 1) * new_stride, viewport.cols);
         }
-        crate::image::retain_image_roots(&mut screen.images, |image| {
-            let Some(offset) = image.row.checked_sub(page0_start) else {
-                return true;
+        let remap_row = |row: usize| {
+            let Some(offset) = row.checked_sub(page0_start) else {
+                return Some(row);
             };
             let index = offset / old_stride;
             let line = offset % old_stride;
-            if index >= retained_pages || line >= retained_rows {
+            (index < retained_pages && line < retained_rows)
+                .then(|| page0_start + index * new_stride + line)
+        };
+        crate::image::retain_image_roots(&mut screen.images, |image| {
+            let Some(row) = remap_row(image.row) else {
                 return false;
-            }
-            image.row = page0_start + index * new_stride + line;
+            };
+            image.row = row;
             true
         });
+        if let Some(metadata) = metadata {
+            let popped = grid.total_popped as u64;
+            remap_command_metadata(metadata, |absolute| {
+                let Some(local) = absolute.checked_sub(popped) else {
+                    return Some(absolute);
+                };
+                remap_row(usize::try_from(local).ok()?).map(|row| popped + row as u64)
+            });
+        }
     }
     page.lines_per_page = lines_per_page;
     page.page_starts = (0..page_count)
@@ -155,6 +171,14 @@ pub(crate) fn resize_page_memory(
     page.display_top = page
         .display_top
         .min(lines_per_page.saturating_sub(viewport.rows));
+}
+
+pub(crate) fn resize_page_memory(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    lines_per_page: u32,
+) {
+    resize_page_memory_with_metadata(screen, viewport, lines_per_page, None);
 }
 
 pub(crate) fn page_rows(screen: &Screen) -> Option<u32> {
@@ -329,6 +353,35 @@ mod tests {
             .map(|image| (image.row, image.col))
             .collect();
         assert_eq!(anchors, [(0, 1), (25, 1)]);
+    }
+
+    #[test]
+    fn growing_page_stride_moves_shell_integration_rows() {
+        for resize_while_in_alternate in [false, true] {
+            let mut term = TestTerm::new(12, 6, 100, 16, 8);
+            term.process(b"\x1b]133;A\x07first\x1b]133;D;3\x07");
+            term.process(b"\x1b[1U\x1b[H\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07out");
+            assert_eq!(term.metadata.current_prompt_row, Some(6));
+            if resize_while_in_alternate {
+                term.process(b"\x1b[?47h");
+            }
+
+            term.resize(12, 8);
+            if resize_while_in_alternate {
+                term.process(b"\x1b[?47l");
+            }
+            term.process(b"\x1b]133;D;7\x07");
+
+            assert_eq!(term.metadata.current_prompt_row, Some(8));
+            assert!(!term.metadata.command_metas.contains_key(&6));
+            let meta = &term.metadata.command_metas[&8];
+            assert_eq!((meta.command_row, meta.command_col), (Some(8), Some(2)));
+            assert_eq!((meta.output_row, meta.output_col), (Some(9), Some(0)));
+            assert_eq!((meta.finished_row, meta.finished_col), (Some(9), Some(3)));
+            assert_eq!(term.visible_row(0).exit_status, Some(7));
+            term.process(b"\x1b[1V");
+            assert_eq!(term.visible_row(0).exit_status, Some(3));
+        }
     }
 
     #[test]

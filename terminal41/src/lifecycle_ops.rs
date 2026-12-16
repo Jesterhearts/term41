@@ -59,13 +59,32 @@ pub(crate) fn set_default_status_display(
     palette: &ColorPalette,
     default_status_display: &mut StatusDisplayKind,
     status_display: StatusDisplayKind,
+    metadata: Option<&mut TerminalMetadata>,
 ) {
     *default_status_display = status_display;
     let total_rows = total_rows(active, viewport);
     let cols = viewport.cols;
-    viewport.rows =
-        feature::apply_status_display_mode(active, total_rows, cols, status_display, palette);
-    feature::apply_status_display_mode(stash, total_rows, cols, status_display, palette);
+    let (active_metadata, stash_metadata) = if active.is_alternate {
+        (None, metadata)
+    } else {
+        (metadata, None)
+    };
+    viewport.rows = feature::apply_status_display_mode(
+        active,
+        total_rows,
+        cols,
+        status_display,
+        palette,
+        active_metadata,
+    );
+    feature::apply_status_display_mode(
+        stash,
+        total_rows,
+        cols,
+        status_display,
+        palette,
+        stash_metadata,
+    );
 }
 
 pub(crate) fn scroll_viewport_up(
@@ -1518,20 +1537,6 @@ pub(crate) fn resize(
         new_active_rows,
         active_metadata,
     );
-    if screen::page_memory_active(active)
-        && let Some(page_rows) = screen::page_rows(active)
-    {
-        screen::resize_page_memory(
-            active,
-            &Viewport {
-                rows: new_active_rows,
-                cols,
-                top: 0,
-            },
-            page_rows,
-        );
-    }
-
     resize_screen(
         stash,
         old_cols,
@@ -1540,20 +1545,6 @@ pub(crate) fn resize(
         new_stash_rows,
         stash_metadata,
     );
-    if screen::page_memory_active(stash)
-        && let Some(page_rows) = screen::page_rows(stash)
-    {
-        screen::resize_page_memory(
-            stash,
-            &Viewport {
-                rows: new_stash_rows,
-                cols,
-                top: 0,
-            },
-            page_rows,
-        );
-    }
-
     viewport.cols = cols;
     viewport.rows = new_active_rows;
 

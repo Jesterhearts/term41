@@ -572,6 +572,7 @@ pub(crate) fn apply_hard_reset_state(
             viewport.cols,
             *default_status_display,
             palette,
+            None,
         );
         sync_screen_erase_defaults(s, dec_color);
         let rows = total_rows

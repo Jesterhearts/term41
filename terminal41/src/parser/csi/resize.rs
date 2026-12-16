@@ -35,7 +35,10 @@ pub(super) fn apply(
     match action {
         ResizeCsiAction::StatusDisplay(mode) => {
             let ScreenBuffers {
-                active, viewport, ..
+                active,
+                viewport,
+                on_alt_screen,
+                ..
             } = screens;
             let status_display = match mode {
                 1 => StatusDisplayKind::Indicator,
@@ -49,6 +52,7 @@ pub(super) fn apply(
                 viewport.cols,
                 status_display,
                 palette,
+                (!*on_alt_screen).then_some(metadata),
             );
             None
         }
@@ -64,7 +68,7 @@ pub(super) fn apply(
             if VALID_SCREEN_LINE_COUNTS.contains(&lines)
                 && u32::from(lines) != screens.viewport.rows =>
         {
-            Some(resize_screen_lines(screens, u32::from(lines)))
+            Some(resize_screen_lines(screens, metadata, u32::from(lines)))
         }
         ResizeCsiAction::WindowLines(lines) => {
             resize_window_lines(screens, metadata, valid_page_lines(lines)?)
@@ -106,9 +110,15 @@ fn resize_host_columns(
             rows,
             primary.then_some(&mut *metadata),
         );
-        if matches!(page_memory, PageMemoryResize::Fit) && screen::page_memory_active(screen) {
-            let page_rows = screen::page_rows(screen).unwrap_or(rows);
-            screen::resize_page_memory(screen, &Viewport { rows, cols, top: 0 }, page_rows);
+        if matches!(page_memory, PageMemoryResize::Fit)
+            && let Some(page_rows) = screen::page_rows(screen)
+        {
+            screen::resize_page_memory_with_metadata(
+                screen,
+                &Viewport { rows, cols, top: 0 },
+                page_rows,
+                primary.then_some(&mut *metadata),
+            );
         }
     }
     viewport.cols = cols;
@@ -117,12 +127,14 @@ fn resize_host_columns(
 
 fn resize_screen_lines(
     screens: ScreenBuffers<'_>,
+    metadata: &mut TerminalMetadata,
     rows: u32,
 ) -> (u32, u32) {
     let ScreenBuffers {
         active,
         stash,
         viewport,
+        on_alt_screen,
         ..
     } = screens;
     let cols = viewport.cols;
@@ -131,9 +143,9 @@ fn resize_screen_lines(
     // DECSNLS requests main rows. Reserve room for a configured status line
     // even if it is currently hidden.
     let new_total_rows = rows + screen::configured_status_line_rows(active);
-    for screen in [active, stash] {
+    for (screen, primary) in [(active, !*on_alt_screen), (stash, *on_alt_screen)] {
         let (old_rows, new_rows) = screen::fit_resize_rows(screen, old_total_rows, new_total_rows);
-        screen::resize_page_memory(
+        screen::resize_page_memory_with_metadata(
             screen,
             &Viewport {
                 rows: new_rows,
@@ -141,6 +153,7 @@ fn resize_screen_lines(
                 top: 0,
             },
             page_rows,
+            primary.then_some(&mut *metadata),
         );
         screen::resize_screen(screen, cols, old_rows, cols, new_rows, None);
     }
@@ -162,8 +175,16 @@ fn resize_window_lines(
     } = screens;
     // A page can be taller than the window without changing the host size.
     if screen::page_memory_active(active) && rows >= viewport.rows {
-        for screen in [active, stash] {
-            screen::resize_page_memory(screen, viewport, rows);
+        for (screen, primary) in [
+            (&mut *active, !*on_alt_screen),
+            (&mut *stash, *on_alt_screen),
+        ] {
+            screen::resize_page_memory_with_metadata(
+                screen,
+                viewport,
+                rows,
+                primary.then_some(&mut *metadata),
+            );
         }
         return None;
     }
