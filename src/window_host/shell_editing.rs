@@ -6,8 +6,11 @@ use terminal41::ShellHistoryFile;
 use terminal41::ShellIntegrationPhase;
 use terminal41::Terminal;
 
+use super::CommandEditorContext;
 use super::InputEndpoint;
 use super::command_editor_input_context;
+use super::paste::PASTE_TARGET_CHANGED;
+use super::paste::PasteTerminalState;
 use super::shell_edit::InsertionMode;
 use super::shell_edit::ShellEditError;
 
@@ -127,11 +130,20 @@ pub(super) fn invalidate_shell_submission(
 
 pub(crate) enum ShellEditPolicy {
     Local,
-    Paste,
+    Paste(PasteTerminalState),
     Handoff,
     HistoryArrow { allow_handoff: bool },
     ClearDraft,
     KeepVimMode,
+}
+
+impl ShellEditPolicy {
+    fn paste_target_changed(
+        &self,
+        terminal: &Terminal,
+    ) -> bool {
+        matches!(self, Self::Paste(expected) if *expected != PasteTerminalState::capture(terminal))
+    }
 }
 
 pub(crate) fn terminal_paste_pending(target: &InputEndpoint) -> bool {
@@ -151,6 +163,29 @@ pub(crate) fn adopt_shell_input(target: &mut InputEndpoint) {
         &mut target.command_editor,
         &mut target.shell_editing,
     );
+}
+
+pub(super) fn prepare_editor_paste(
+    endpoint: &mut InputEndpoint,
+    expected: Option<PasteTerminalState>,
+) -> Result<Option<(PasteTerminalState, CommandEditorContext)>, &'static str> {
+    let terminal = endpoint.terminal.lock();
+    let target = PasteTerminalState::capture(&terminal);
+    if expected.is_some_and(|expected| expected != target) {
+        return Err(PASTE_TARGET_CHANGED);
+    }
+    let Some(context) = command_editor_input_context(&terminal) else {
+        return Ok(None);
+    };
+    if terminal_paste_pending(endpoint) {
+        return Ok(None);
+    }
+    prepare_shell_input(
+        &terminal,
+        &mut endpoint.command_editor,
+        &mut endpoint.shell_editing,
+    );
+    Ok(shell_editing_active(endpoint).then_some((target, context)))
 }
 
 fn prepare_shell_input(
@@ -367,6 +402,11 @@ pub(crate) fn sync_shell_input(
         return Ok(false);
     }
     let terminal = target.terminal.lock();
+    if policy.paste_target_changed(&terminal) {
+        drop(terminal);
+        restore_shell_editor(target);
+        return Err(PASTE_TARGET_CHANGED);
+    }
     if terminal.shell_prompt_id() != target.shell_editing.prompt {
         drop(terminal);
         restore_shell_editor(target);
@@ -420,7 +460,7 @@ pub(crate) fn sync_shell_input(
             .map(|edit| (edit, view.cursor))
             .or_else(|error| {
                 if error != ShellEditError::RequiresShell
-                    || !matches!(policy, ShellEditPolicy::Paste)
+                    || !matches!(policy, ShellEditPolicy::Paste(_))
                     || view.cursor_style != CommandEditorCursorStyle::Block
                 {
                     return Err(error);
@@ -439,6 +479,11 @@ pub(crate) fn sync_shell_input(
     match edit {
         Ok((mut edit, suffix, cursor_after_edit)) => {
             let mut terminal = target.terminal.lock();
+            if policy.paste_target_changed(&terminal) {
+                drop(terminal);
+                restore_shell_editor(target);
+                return Err(PASTE_TARGET_CHANGED);
+            }
             if terminal.shell_prompt_id() != target.shell_editing.prompt
                 || terminal.modes.bracketed_paste != bracketed_paste
                 || (replace && !terminal.bash_multiline_replay())
@@ -461,7 +506,7 @@ pub(crate) fn sync_shell_input(
             let tracked_newline = matches!(insertion_mode, InsertionMode::BracketedNewline)
                 && edit.bracketed_insertion;
             let written =
-                if (replace || tracked_newline || matches!(policy, ShellEditPolicy::Paste))
+                if (replace || tracked_newline || matches!(policy, ShellEditPolicy::Paste(_)))
                     && has_bytes
                 {
                     let bracketed = edit.bracketed_insertion || !suffix.is_empty();
@@ -489,8 +534,15 @@ pub(crate) fn sync_shell_input(
                 restore_shell_editor(target);
                 return Err("terminal input queue is full or closed");
             }
-            if has_bytes {
+            let paste = matches!(policy, ShellEditPolicy::Paste(_));
+            if paste {
+                terminal.clear_selection();
+                target.route.captured_selection.lock().take();
+            }
+            if has_bytes || paste {
                 crate::reset_viewport_and_invalidate(&mut terminal);
+            }
+            if has_bytes {
                 crate::unpark_thread_if_started(&target.terminal_thread);
             }
             if fish_handoff {
@@ -993,6 +1045,7 @@ pub(super) mod tests {
         let timeout = Duration::from_secs(5);
         endpoint.hooked_shell = Some(hooks41::Shell::Fish);
         adopt_shell_input(&mut endpoint);
+        let paste_target = PasteTerminalState::capture(&endpoint.terminal.lock());
         let settings = EditorSettings::default();
         let command = "echo 'hello'";
 
@@ -1015,7 +1068,14 @@ pub(super) mod tests {
                 &settings,
             );
             let mut view = endpoint.command_editor.view(&settings);
-            assert!(sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Paste).is_err());
+            assert!(
+                sync_shell_input(
+                    &mut endpoint,
+                    &mut view,
+                    ShellEditPolicy::Paste(paste_target)
+                )
+                .is_err()
+            );
             let restored = endpoint.command_editor.view(&settings);
             assert_eq!(
                 (restored.text.as_str(), restored.cursor),
@@ -1029,7 +1089,11 @@ pub(super) mod tests {
         );
         let mut view = endpoint.command_editor.view(&settings);
         assert_eq!(
-            sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Paste),
+            sync_shell_input(
+                &mut endpoint,
+                &mut view,
+                ShellEditPolicy::Paste(paste_target)
+            ),
             Ok(true)
         );
         assert!(submit_shell_input(
@@ -1041,6 +1105,49 @@ pub(super) mod tests {
         assert_eq!(
             read_pty_until(&mut reader, b"\r", timeout),
             b"echo 'hello' 'world'\r"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_editor_paste_cannot_write_to_a_newly_adopted_prompt() {
+        use std::time::Duration;
+
+        use super::super::TabId;
+        use super::super::test_support::capture_pty_input;
+        use super::super::test_support::ready_echo_pty;
+
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("test-token"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
+        let (mut endpoint, _pty, mut reader) = ready_echo_pty(TabId(1), term.inner);
+        let (original, _) = prepare_editor_paste(&mut endpoint, None).unwrap().unwrap();
+
+        // The original paste passed validation, but the shell and editor now
+        // agree on a different prompt before the edit reaches the PTY.
+        terminal41::TerminalProcessor::new().process_bytes(
+            &mut endpoint.terminal.lock(),
+            b"\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07",
+        );
+        let (current, _) = prepare_editor_paste(&mut endpoint, None).unwrap().unwrap();
+        assert!(original != current);
+
+        let settings = EditorSettings::default();
+        apply_input(
+            &mut endpoint.command_editor,
+            EditorInput::Paste("clipboard text".into()),
+            &settings,
+        );
+        let mut view = endpoint.command_editor.view(&settings);
+        assert_eq!(
+            sync_shell_input(&mut endpoint, &mut view, ShellEditPolicy::Paste(original)),
+            Err(PASTE_TARGET_CHANGED)
+        );
+        assert!(endpoint.command_editor.is_empty());
+        assert!(shell_editing_active(&endpoint));
+        assert_eq!(
+            capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5)),
+            b"|"
         );
     }
 

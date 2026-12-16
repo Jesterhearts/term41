@@ -69,7 +69,7 @@ pub(crate) struct PasteTerminalState {
 }
 
 impl PasteTerminalState {
-    fn capture(terminal: &Terminal) -> Self {
+    pub(super) fn capture(terminal: &Terminal) -> Self {
         Self {
             alternate: terminal.on_alt_screen(),
             bracketed: terminal.modes.bracketed_paste,
@@ -78,6 +78,8 @@ impl PasteTerminalState {
         }
     }
 }
+
+pub(super) const PASTE_TARGET_CHANGED: &str = "Paste canceled because the terminal state changed";
 
 pub(crate) struct PendingLocalPaste {
     requested_at: Instant,
@@ -553,17 +555,13 @@ pub(crate) fn finish_local_paste(
                 apply_search_paste(endpoint, &text, keys)
             }
             (LocalPasteTarget::Editor(target), PendingPasteInput::Editor(actions)) => {
-                if PasteTerminalState::capture(&endpoint.terminal.lock()) != target {
-                    Err("Paste canceled because the terminal state changed")
-                } else {
-                    match super::insert_command_editor_text(host, tab_id, text) {
-                        Ok(true) => {
-                            replay_editor_actions(host, tab_id, target, std::mem::take(actions));
-                            return;
-                        }
-                        Ok(false) => Err("Paste canceled because the command editor closed"),
-                        Err(reason) => Err(reason),
+                match super::insert_command_editor_paste(host, tab_id, text, Some(target)) {
+                    Ok(true) => {
+                        replay_editor_actions(host, tab_id, target, std::mem::take(actions));
+                        return;
                     }
+                    Ok(false) => Err("Paste canceled because the command editor closed"),
+                    Err(reason) => Err(reason),
                 }
             }
             (
@@ -813,7 +811,7 @@ fn replay_editor_actions(
                 origin.replayed(),
             ),
             DeferredEditorAction::Paste(text) => {
-                super::insert_command_editor_text(host, tab_id, text)
+                super::insert_command_editor_paste(host, tab_id, text, Some(target))
             }
         };
         match result {

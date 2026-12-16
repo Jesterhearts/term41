@@ -30,7 +30,13 @@ use super::command_palette_view;
 use super::complete_command_palette_selection;
 use super::move_command_palette_selection;
 use super::notify_interaction_changed;
+use super::paste::DeferredEditorAction;
+use super::paste::MAX_EDITOR_PASTE_BYTES;
+use super::paste::PasteTerminalState;
+use super::paste::pending_editor_actions;
 use super::set_command_palette_query;
+use super::shell_editing::ShellEditPolicy;
+use super::shell_editing::prepare_editor_paste;
 use super::show_toast;
 use crate::command_catalog::CatalogKey;
 
@@ -249,6 +255,48 @@ pub(super) fn command_editor_settings_for_view(
     }
     let context = command_editor_view_context(&target.terminal.lock())?;
     prepare_command_editor_settings(host, tab_id, config, context, false)
+}
+
+pub(crate) fn insert_command_editor_text(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    text: String,
+) -> Result<bool, &'static str> {
+    insert_command_editor_paste(host, tab_id, text, None)
+}
+
+pub(super) fn insert_command_editor_paste(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    text: String,
+    expected: Option<PasteTerminalState>,
+) -> Result<bool, &'static str> {
+    let unavailable = "Paste canceled because the command editor closed";
+    let config = command_editor_config(&host.render);
+    if !config.enabled {
+        return Err(unavailable);
+    }
+    let endpoint = host.input.endpoints.get_mut(&tab_id).ok_or(unavailable)?;
+    let (target, context) = prepare_editor_paste(endpoint, expected)?.ok_or(unavailable)?;
+    if let Some(actions) = pending_editor_actions(endpoint) {
+        actions.push(DeferredEditorAction::Paste(text));
+        return Ok(false);
+    }
+
+    // Count the original bytes so newline normalization also stays bounded.
+    if endpoint.command_editor.len_after_insert(text.len()) > MAX_EDITOR_PASTE_BYTES {
+        return Err("Paste exceeds the command editor size limit");
+    }
+    let settings = prepare_command_editor_settings(host, tab_id, &config, context, false)
+        .ok_or(unavailable)?;
+    let endpoint = host.input.endpoints.get_mut(&tab_id).ok_or(unavailable)?;
+    commands41::apply_input(
+        &mut endpoint.command_editor,
+        super::command_editor::editor_paste_input(text),
+        &settings,
+    );
+    let view = command_editor_view(&mut endpoint.command_editor, &settings, config.vim_mode);
+    set_command_editor_view(host, tab_id, view, ShellEditPolicy::Paste(target))
 }
 
 fn editor_command_words(

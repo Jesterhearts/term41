@@ -4,7 +4,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use clip41::ClipboardKind;
-use commands41::apply_input;
 use config41::keybindings::Action;
 use renderer41::GutterCopyAction;
 use renderer41::GutterMenuAction;
@@ -56,17 +55,15 @@ use super::clear_command_editor_selection_for_tab;
 use super::command_editor_config;
 use super::command_editor_mouse_paste_kind;
 use super::command_editor_settings_for_view;
-use super::command_editor_view;
 use super::command_editor_view_open_for_input_tab;
 use super::copy_active_selection_to_clipboard;
 use super::emit_host_input;
 use super::extend_selection_to_mouse;
+use super::insert_command_editor_text;
 use super::layout_snapshot;
-use super::paste::MAX_EDITOR_PASTE_BYTES;
 use super::refresh_selection_autoscroll_direction;
 use super::request_permission;
 use super::send;
-use super::set_command_editor_view;
 use super::settle_permission_modal;
 use super::show_toast;
 use super::stop_selection_drag;
@@ -84,7 +81,6 @@ use crate::renderer;
 use crate::renderer::PermissionChoice;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabContextMenu;
-use crate::reset_viewport_and_invalidate;
 
 pub(crate) fn handle_cursor_moved(
     host: &mut WindowHost,
@@ -255,48 +251,6 @@ pub(crate) fn paste_command_editor_selection(
         return false;
     };
     super::request_editor_paste(host, tab_id, kind)
-}
-
-pub(crate) fn insert_command_editor_text(
-    host: &mut WindowHost,
-    tab_id: TabId,
-    text: String,
-) -> Result<bool, &'static str> {
-    let unavailable = "Paste canceled because the command editor closed";
-    let target = host.input.endpoints.get(&tab_id).ok_or(unavailable)?;
-    if super::command_editor_input_context(&target.terminal.lock()).is_none() {
-        return Err(unavailable);
-    }
-    let config = command_editor_config(&host.render);
-    let settings = command_editor_settings_for_view(host, tab_id, &config).ok_or(unavailable)?;
-    let target = host.input.endpoints.get_mut(&tab_id).ok_or(unavailable)?;
-    if let Some(actions) = super::pending_editor_actions(target) {
-        actions.push(super::DeferredEditorAction::Paste(text));
-        return Ok(false);
-    }
-
-    // Count the original bytes so newline normalization also stays bounded.
-    if target.command_editor.len_after_insert(text.len()) > MAX_EDITOR_PASTE_BYTES {
-        return Err("Paste exceeds the command editor size limit");
-    }
-    apply_input(
-        &mut target.command_editor,
-        super::command_editor::editor_paste_input(text),
-        &settings,
-    );
-    let view = command_editor_view(&mut target.command_editor, &settings, config.vim_mode);
-    {
-        let mut terminal = target.terminal.lock();
-        reset_viewport_and_invalidate(&mut terminal);
-        terminal.clear_selection();
-        target.route.captured_selection.lock().take();
-    }
-    set_command_editor_view(
-        host,
-        tab_id,
-        view,
-        super::shell_editing::ShellEditPolicy::Paste,
-    )
 }
 
 fn permission_button_at(
