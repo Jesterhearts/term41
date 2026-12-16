@@ -809,6 +809,7 @@ pub(crate) struct ModalRuntime {
     pub(crate) confirmation: Option<Confirmation>,
     pub(crate) pending_close_confirmation: Option<Vec<TabId>>,
     pub(crate) recording_close_tabs: Option<TabRecordingClose>,
+    pub(super) recording_close_recorders: Vec<(TabId, RecorderControl)>,
     pub(super) recording_close_failures: Vec<String>,
     #[cfg(any(target_os = "macos", test))]
     pub(crate) quit_recording_review: Option<QuitRecordingReview>,

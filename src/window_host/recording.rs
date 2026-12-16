@@ -183,14 +183,15 @@ pub(crate) fn settle_close_recording(
                 show_failed_recording_close(host, false);
             }
         }
-    } else if let Some(RecordingPopupState::PendingClose { tabs }) = &host.modals.recording_popup
-        && !matches!(result.end, RecordingEnd::Complete)
-        && tabs.iter().any(|id| {
-            host.input
-                .endpoints
-                .get(id)
-                .is_some_and(|endpoint| endpoint.recorder.owns_result(result))
-        })
+    } else if matches!(
+        host.modals.recording_popup,
+        Some(RecordingPopupState::PendingClose { .. })
+    ) && !matches!(result.end, RecordingEnd::Complete)
+        && host
+            .modals
+            .recording_close_recorders
+            .iter()
+            .any(|(_, recorder)| recorder.owns_result(result))
     {
         show_pending_close_failure(host, recording_result_message(result));
     }
@@ -322,6 +323,7 @@ fn show_recording_close(
     title: &str,
     confirm: &str,
 ) {
+    host.modals.recording_close_recorders = close_recorders(host, &tabs);
     host.modals.recording_close_failures.clear();
     host.modals.recording_popup = Some(RecordingPopupState::PendingClose { tabs });
     update_recording_popup_view(
@@ -332,6 +334,20 @@ fn show_recording_close(
             "Esc: keep recording".into(),
         ])),
     );
+}
+
+fn close_recorders(
+    host: &WindowHost,
+    tabs: &[TabId],
+) -> Vec<(TabId, RecorderControl)> {
+    // Keep the recording state alive if a tab exits while close is under
+    // review.
+    tabs.iter()
+        .filter_map(|id| {
+            let endpoint = host.input.endpoints.get(id)?;
+            Some((*id, endpoint.recorder.clone()))
+        })
+        .collect()
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -348,24 +364,15 @@ pub(super) fn review_quit_recordings(
             "Enter: approve for Quit",
         );
     } else {
-        approve_quit_recordings(host, tabs);
+        approve_quit_recordings(host, close_recorders(host, &tabs));
     }
 }
 
 #[cfg(any(target_os = "macos", test))]
 fn approve_quit_recordings(
     host: &mut WindowHost,
-    tabs: Vec<TabId>,
+    recorders: Vec<(TabId, RecorderControl)>,
 ) {
-    // Keep the recorders until commit: a tab can exit while another window
-    // is being reviewed, even though its recording result is still pending.
-    let recorders = tabs
-        .into_iter()
-        .filter_map(|id| {
-            let endpoint = host.input.endpoints.get(&id)?;
-            Some((id, endpoint.recorder.clone()))
-        })
-        .collect();
     host.modals.quit_recording_review = Some(QuitRecordingReview::Approved {
         recorders,
         confirmed_failures: host.modals.recording_close_failures.len(),
@@ -391,28 +398,24 @@ pub(super) fn finalize_quit_recordings(
     else {
         return;
     };
-    let departed_recordings = recorders
-        .iter()
-        .filter(|(id, _)| !tabs.contains(id) || !host.input.endpoints.contains_key(id))
-        .flat_map(|(_, recorder)| recorder.recordings_to_close())
-        .collect();
-    finalize_recordings(host, tabs, departed_recordings, confirmed_failures);
+    finalize_recordings(host, tabs, recorders, confirmed_failures);
 }
 
 pub(crate) fn confirm_recording_close(host: &mut WindowHost) {
     if let Some(RecordingPopupState::PendingClose { tabs }) = &host.modals.recording_popup {
+        let recorders = std::mem::take(&mut host.modals.recording_close_recorders);
         #[cfg(any(target_os = "macos", test))]
         if matches!(
             host.modals.quit_recording_review,
             Some(QuitRecordingReview::Reviewing)
         ) {
-            approve_quit_recordings(host, tabs.clone());
+            approve_quit_recordings(host, recorders);
             return;
         }
         finalize_recordings(
             host,
             tabs.clone(),
-            Vec::new(),
+            recorders,
             host.modals.recording_close_failures.len(),
         );
     }
@@ -421,7 +424,7 @@ pub(crate) fn confirm_recording_close(host: &mut WindowHost) {
 fn finalize_recordings(
     host: &mut WindowHost,
     tabs: Vec<TabId>,
-    mut recordings: Vec<ClosingRecording>,
+    reviewed_recorders: Vec<(TabId, RecorderControl)>,
     confirmed_failures: usize,
 ) {
     for id in &tabs {
@@ -431,6 +434,13 @@ fn finalize_recordings(
             endpoint.recording_start = RecordingStart::Canceled;
         }
     }
+    // Exited tabs have already drained PTY output. Their writers can still be
+    // flushing or waiting for the completion event to be delivered.
+    let mut recordings: Vec<ClosingRecording> = reviewed_recorders
+        .into_iter()
+        .filter(|(id, _)| !tabs.contains(id) || !host.input.endpoints.contains_key(id))
+        .flat_map(|(_, recorder)| recorder.recordings_to_close())
+        .collect();
     for endpoint in tabs.iter().filter_map(|id| host.input.endpoints.get(id)) {
         let closing = endpoint.recorder.recordings_to_close();
         let worker = endpoint.terminal_worker.upgrade();
@@ -520,6 +530,10 @@ fn close_after_recordings(
     host: &mut WindowHost,
     tabs: Vec<TabId>,
 ) {
+    let active_tab_survives = host
+        .input
+        .active_tab
+        .is_some_and(|id| !tabs.contains(&id) && host.input.endpoints.contains_key(&id));
     let close = match host.modals.recording_close_tabs.take() {
         Some(TabRecordingClose::Tab(tab)) => RenderEvent::CloseTabAfterRecordings(tab),
         Some(TabRecordingClose::OtherTabs { keep, tabs }) => {
@@ -538,6 +552,11 @@ fn close_after_recordings(
         host.window.as_ref(),
     );
     super::send(&mut host.render, close);
+    // Removing an endpoint advances the queue, but the renderer may have
+    // already removed every requested tab before completing this close.
+    if active_tab_survives {
+        super::permissions::show_next_permission(host);
+    }
 }
 
 pub(crate) fn recording_result_message(result: &RecordingResult) -> String {
@@ -850,6 +869,79 @@ fn close_waits_for_an_already_queued_flush_failure() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn close_waits_for_an_exited_tabs_pending_flush() {
+    use std::io;
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+    use crate::window_host::WindowMessage;
+
+    struct BlockedFlush(mpsc::Sender<()>, mpsc::Receiver<()>);
+
+    impl Write for BlockedFlush {
+        fn write(
+            &mut self,
+            bytes: &[u8],
+        ) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.send(()).unwrap();
+            self.1.recv_timeout(Duration::from_secs(5)).unwrap();
+            Ok(())
+        }
+    }
+
+    let timeout = Duration::from_secs(5);
+    let (mut host, events) = super::test_support::headless_host();
+    let (send, actions) = mpsc::channel();
+    host.render.event_tx = send;
+    let id = TabId(1);
+    let (mut endpoint, _pty, _reader) =
+        super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+    endpoint.recording_start = RecordingStart::Preparing;
+    host.input.endpoints.insert(id, endpoint);
+    let (flushing, started) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    finish_recording_start(
+        &mut host,
+        id,
+        PreparedRecording::with_test_writer("exited.rec".into(), BlockedFlush(flushing, blocked)),
+    );
+    finalize_recordings_before_close(&mut host, vec![id]);
+    host.input.endpoints[&id]
+        .recorder
+        .finish_session(RecordingEnd::Complete);
+    started.recv_timeout(timeout).unwrap();
+    host.handle_message(WindowMessage::RemoveInputEndpoint(id))
+        .unwrap();
+
+    confirm_recording_close(&mut host);
+    assert!(matches!(
+        host.modals.recording_popup,
+        Some(RecordingPopupState::FinishingWindow { .. })
+    ));
+    assert!(actions.try_recv().is_err());
+    release.send(()).unwrap();
+    let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) =
+        events.recv_timeout(timeout).unwrap()
+    else {
+        panic!("expected the recording to finish");
+    };
+    assert!(matches!(result.end, RecordingEnd::Complete));
+    settle_close_recording(&mut host, &result);
+    assert!(
+        matches!(actions.try_recv(), Ok(RenderEvent::CloseWindowAfterRecordings(tabs)) if tabs == [id])
+    );
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn failure_during_close_confirmation_requires_the_updated_prompt() {
     use std::time::Duration;
 
@@ -858,6 +950,7 @@ fn failure_during_close_confirmation_requires_the_updated_prompt() {
     use winit::keyboard::NamedKey;
 
     use crate::app::AppEvent;
+    use crate::window_host::WindowMessage;
 
     let (mut host, events) = super::test_support::headless_host();
     let (send, actions) = std::sync::mpsc::channel();
@@ -883,6 +976,8 @@ fn failure_during_close_confirmation_requires_the_updated_prompt() {
     acknowledge_recording_prompt(&host);
 
     recorder.finish_session(RecordingEnd::PtyReadFailed);
+    host.handle_message(WindowMessage::RemoveInputEndpoint(id))
+        .unwrap();
     let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) =
         events.recv_timeout(Duration::from_secs(5)).unwrap()
     else {
@@ -908,6 +1003,87 @@ fn failure_during_close_confirmation_requires_the_updated_prompt() {
     assert!(super::input::handle_recording_popup_key(&mut host, &enter));
     assert!(
         matches!(actions.try_recv(), Ok(RenderEvent::CloseWindowAfterRecordings(tabs)) if tabs == [id])
+    );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn close_other_tabs_resumes_permissions_when_no_targets_remain() {
+    use std::time::Duration;
+
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+    use crate::window_host::PermissionRequest;
+    use crate::window_host::WindowMessage;
+
+    let (mut host, events) = super::test_support::headless_host();
+    let (send, actions) = std::sync::mpsc::channel();
+    host.render.event_tx = send;
+    let [keep, closing, survivor] = [TabId(1), TabId(2), TabId(3)];
+    let mut sessions = Vec::new();
+    for id in [keep, closing, survivor] {
+        let (endpoint, pty, reader) =
+            super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+        host.input.endpoints.insert(id, endpoint);
+        sessions.push((pty, reader));
+    }
+    host.input.active_tab = Some(keep);
+    host.input.closing_tabs.insert(closing);
+    host.input
+        .endpoints
+        .get_mut(&closing)
+        .unwrap()
+        .recording_start = RecordingStart::Preparing;
+    finish_recording_start(
+        &mut host,
+        closing,
+        PreparedRecording::with_test_writer("closing.rec".into(), Vec::new()),
+    );
+    finalize_tab_recordings(
+        &mut host,
+        TabRecordingClose::OtherTabs {
+            keep,
+            tabs: vec![closing],
+        },
+    );
+
+    host.handle_message(WindowMessage::RemoveInputEndpoint(keep))
+        .unwrap();
+    host.handle_message(WindowMessage::SetActiveInputTab {
+        tab_id: Some(survivor),
+        focus_request: None,
+    })
+    .unwrap();
+    super::permissions::request_permission(
+        &mut host,
+        survivor,
+        PermissionRequest::OpenLink("https://example.com".into()),
+    );
+    assert!(host.modals.permission_modal.is_none());
+
+    host.input.endpoints[&closing]
+        .recorder
+        .finish_session(RecordingEnd::Complete);
+    host.handle_message(WindowMessage::RemoveInputEndpoint(closing))
+        .unwrap();
+    let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) =
+        events.recv_timeout(Duration::from_secs(5)).unwrap()
+    else {
+        panic!("expected the recording to finish");
+    };
+    settle_close_recording(&mut host, &result);
+    drop(result);
+    confirm_recording_close(&mut host);
+    assert!(matches!(
+        actions.try_recv(),
+        Ok(RenderEvent::CloseOtherTabsAfterRecordings { keep: original, closing: targets })
+            if original == keep && targets == [closing]
+    ));
+    assert!(host.modals.queued_permission_requests.is_empty());
+    assert_eq!(
+        host.modals.permission_modal.as_ref().unwrap().tab_id,
+        survivor
     );
 }
 
@@ -1314,6 +1490,7 @@ pub(crate) fn dismiss_recording_popup(
     window: Option<&Arc<Window>>,
 ) {
     modals.recording_popup = None;
+    modals.recording_close_recorders.clear();
     modals.recording_close_failures.clear();
     render.input_state.lock().recording_popup = None;
     notify_interaction_changed(input, render, startup, window);
