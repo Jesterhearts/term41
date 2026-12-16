@@ -9,7 +9,13 @@ use crate::write_hook;
 
 pub(super) const BASH_HOOK: &str = r#"
 if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
+  # With allexport, Bash exports new functions as well as variables.
+  if [[ $- == *a* ]]; then
+    set +a
+    __term41_restore_allexport=1
+  fi
   __TERM41_SHELL_INTEGRATION_INSTALLED=1
+  builtin export -n __TERM41_SHELL_INTEGRATION_INSTALLED
   __term41_prompt_seen=0
   __term41_command_running=0
   __term41_in_prompt=0
@@ -166,6 +172,8 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     fi
     __term41_ps1_prefix='\[\033]133;A;bash='"$__term41_prompt_serial$__term41_replay"'\007\]'
     PS1="$__term41_ps1_prefix${PS1//"$__term41_suffix"/}$__term41_suffix"
+    # PROMPT_COMMAND can re-export PS1, and allexport can export our assignments.
+    builtin export -n PS1 __term41_ps1_prefix
   }
 
   __term41_prompt_command_end() {
@@ -242,6 +250,7 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       __term41_ps0_prefix='${__term41_command_running:0:$((__term41_command_running=1,0))}'"$__term41_ps0_prefix"
       PS0="$__term41_ps0_prefix$PS0"
     fi
+    builtin export -n PS0 __term41_ps0_prefix
   }
 
   __term41_prompt_decl="$(declare -p PROMPT_COMMAND 2>/dev/null)" || __term41_prompt_decl=
@@ -261,6 +270,10 @@ __term41_prompt_command_end'
   unset __term41_prompt_decl
 
   __term41_update_ps0
+  if [[ ${__term41_restore_allexport:-0} == 1 ]]; then
+    unset __term41_restore_allexport
+    set -a
+  fi
   # Query in the same startup file that loaded the profiles. Sourcing another
   # file can hide their DEBUG trap here when functrace is off.
   if [[ $- == *i* ]] || ! __term41_bash_supports_ps0; then
@@ -394,6 +407,71 @@ mod tests {
         assert!(rc.contains("/etc/profile"));
         assert!(rc.contains(".bash_profile"));
         assert!(rc.contains("__term41_install_debug"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
+    fn relative_tmpdir_hook_loads_from_another_directory() {
+        use std::process::Command;
+
+        const RELATIVE_TMPDIR: &str = "relative hook temp";
+        if std::env::var_os("TMPDIR").as_deref() != Some(OsStr::new(RELATIVE_TMPDIR)) {
+            let root = create_temp_dir().unwrap();
+            fs::create_dir(root.join(RELATIVE_TMPDIR)).unwrap();
+            fs::create_dir(root.join("shell")).unwrap();
+            // Use a subprocess to keep the relative TMPDIR and cwd local to
+            // this test.
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "bash::tests::relative_tmpdir_hook_loads_from_another_directory",
+                    "--include-ignored",
+                ])
+                .env("TMPDIR", RELATIVE_TMPDIR)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            fs::remove_dir_all(root).unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let installed = install_shell_hooks_with_environment(
+            detect_shell_path(Some(OsStr::new("bash"))),
+            HookEnvironment::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let home = std::env::current_dir().unwrap().join("shell");
+        fs::write(
+            home.join(".bash_profile"),
+            "export term41_test_profile=ran\n",
+        )
+        .unwrap();
+        let command = installed.command();
+        let output = Command::new(&command.program)
+            .args(&command.args)
+            .args([
+                "-c",
+                "test \"$term41_test_profile\" = ran && type -t __term41_prompt_command",
+            ])
+            .envs(command.env.iter().map(|(key, value)| (key, value)))
+            .env("HOME", &home)
+            .env_remove("POSIXLY_CORRECT")
+            .env_remove("SHELLOPTS")
+            .env_remove("BASHOPTS")
+            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+            .current_dir(&home)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stdout.ends_with(b"function\n"), "{output:?}");
     }
 
     #[cfg(unix)]
@@ -771,6 +849,54 @@ type -t __term41_prompt_command"#,
                     "{stdout:?}"
                 );
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
+    fn bash_ps0_and_ps1_stay_out_of_nested_shells() {
+        for (mode, settings) in [
+            ("exported", "export PS0 PS1"),
+            ("allexport at startup", "set -a"),
+            (
+                "allexport during prompt redraw",
+                "PROMPT_COMMAND='set -a; PS0=parent-preexec; PS1=parent-prompt'",
+            ),
+        ] {
+            let output = run_interactive_bash(
+                &format!(
+                    "unset PROMPT_COMMAND PS0 \
+                     PS1\n{settings}\nPS0=parent-preexec\nPS1=parent-prompt"
+                ),
+                concat!(
+                    "user_export=preserved\n",
+                    "bash --noprofile --norc -i 2>&1 <<'CHILD'\n",
+                    "printf 'child:%s:%s:%s\\n' \"${PS0-unset}\" ",
+                    "\"${__TERM41_SHELL_INTEGRATION_INSTALLED-unset}\" ",
+                    "\"${user_export-unset}\"\n",
+                    "if declare -F __term41_bash_history_start; then exit 17; fi\n",
+                    "exit 0\nCHILD\n",
+                    "exit $?\n",
+                ),
+            );
+            assert!(output.status.success(), "{mode}: {output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            let export = if mode == "exported" {
+                "unset"
+            } else {
+                "preserved"
+            };
+            assert!(
+                stdout.contains(&format!("child:unset:unset:{export}\n")),
+                "{mode}: {stdout:?}"
+            );
+            assert!(!stdout.contains("parent-prompt"), "{mode}: {stdout:?}");
+            assert!(!stdout.contains("parent-preexec"), "{mode}: {stdout:?}");
+            assert!(!stdout.contains("command not found"), "{mode}: {stdout:?}");
+            assert!(stderr.contains("parent-prompt"), "{mode}: {stderr:?}");
+            assert!(stderr.contains("\x1b]133;A;bash="), "{mode}: {stderr:?}");
         }
     }
 

@@ -252,7 +252,8 @@ fn shell_name(path: &OsStr) -> Option<String> {
 }
 
 fn create_temp_dir() -> io::Result<PathBuf> {
-    let root = std::env::temp_dir();
+    // The shell can start in a different working directory.
+    let root = std::path::absolute(std::env::temp_dir())?;
     #[cfg(unix)]
     let root = if root.to_str().is_none() {
         // Some hook bootstraps are parsed from Unicode shell source.
