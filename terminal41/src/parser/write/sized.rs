@@ -149,62 +149,59 @@ impl SizedWriter<'_> {
         }
 
         screen::ensure_cursor_row_exists(screen, viewport);
-        let cols = main_print_cols(screen, viewport) as usize;
-        if screen.cursor.col as usize + width > cols {
+        let mut fit = WriteFit::new(screen);
+        let cols = fit.print_cols(screen, viewport);
+        let mut wrap_end = None;
+        if fit.col + width > cols {
             if screen.autowrap {
                 let row = screen::active_row_index(screen, viewport);
-                let col = screen.cursor.col as usize;
-                let wrap_end = (col < cols && col >= screen.grid.rows[row].content_len() as usize)
+                let col = fit.col;
+                wrap_end = (col < cols && col >= screen.grid.rows[row].content_len() as usize)
                     .then_some(col);
-                soft_wrap(screen, viewport, self.preserve_scrollback, wrap_end);
+                fit.wrap(screen, viewport);
             } else if width <= cols.saturating_sub(screen.left_margin as usize) {
-                screen.cursor.col = (cols - width) as u32;
+                fit.col = cols - width;
             } else {
                 return;
             }
         }
-        if skip_lower_slices(screen, viewport, width, self.preserve_scrollback).is_none() {
+        if !fit.skip_lower_slices(screen, viewport, width) {
             return;
         }
 
         let height = u32::from(self.size.rows());
-        let bottom = if screen.cursor.row <= screen.scroll_bottom {
+        let bottom = if fit.row <= screen.scroll_bottom {
             screen.scroll_bottom
         } else {
             viewport.rows - 1
         };
-        let extra = (screen.cursor.row + height).saturating_sub(bottom + 1);
+        let extra = (fit.row + height).saturating_sub(bottom + 1);
         let scroll_region = (extra > 0
             && bottom == screen.scroll_bottom
-            && screen::cursor_within_horizontal_margins(screen))
+            && (screen.left_margin..=screen.right_margin).contains(&(fit.col as u32)))
         .then(|| scroll::margin_scroll_region(screen, viewport));
 
         // Check the rows that will carry their line attributes into the write.
         // A rectangular scroll moves only cells. A whole-row scroll moves the
         // attributes too, and any newly created rows have normal attributes.
-        let first_visible = screen::visible_row_index(screen, viewport, 0);
-        let target_row = screen.cursor.row - extra;
+        let target_row = fit.row - extra;
         let (source_start, source_end) = match scroll_region {
-            Some(ScrollRegion::Rows { .. }) => (screen.cursor.row, bottom + 1),
+            Some(ScrollRegion::Rows { .. }) => (fit.row, bottom + 1),
             Some(ScrollRegion::Viewport) => {
-                let exposed = screen.page_memory.as_ref().map_or(0, |page| {
-                    let max_top = page.lines_per_page.saturating_sub(viewport.rows);
-                    extra.min(max_top.saturating_sub(page.display_top))
-                });
-                (screen.cursor.row, bottom + 1 + exposed)
+                let exposed =
+                    extra.min(page_rows_below(screen, viewport).saturating_sub(fit.row_scrolls));
+                (fit.row, bottom + 1 + exposed)
             }
             _ => (target_row, target_row + height),
         };
         if (source_start..source_end).any(|row| {
-            screen
-                .grid
-                .rows
-                .get(first_visible + row as usize)
+            fit.source_row(screen, viewport, row)
                 .is_some_and(|row| row.line_attr != LineAttr::Normal)
         }) {
             return;
         }
 
+        fit.apply(screen, viewport, self.preserve_scrollback, wrap_end);
         if let Some(region) = scroll_region {
             scroll::scroll_up(screen, viewport, region, extra, self.preserve_scrollback);
         }
@@ -283,6 +280,169 @@ impl SizedWriter<'_> {
     }
 }
 
+/// Locate a write before changing cells, wrap markers, or scrollback.
+/// The plan records only the columns from which to wrap and the destination.
+pub(super) struct WriteFit {
+    row: u32,
+    col: usize,
+    row_scrolls: u32,
+    rectangle_cleared: bool,
+    wraps: Vec<usize>,
+    skipped_slice: bool,
+}
+
+impl WriteFit {
+    fn new(screen: &Screen) -> Self {
+        Self {
+            row: screen.cursor.row,
+            col: screen.cursor.col as usize,
+            row_scrolls: 0,
+            rectangle_cleared: false,
+            wraps: Vec::new(),
+            skipped_slice: false,
+        }
+    }
+
+    pub(super) fn relocate_grapheme(
+        screen: &Screen,
+        viewport: &Viewport,
+        col: usize,
+        width: usize,
+        overhang: bool,
+    ) -> Option<(Self, usize)> {
+        let mut fit = Self::new(screen);
+        let mut width = width;
+        if overhang {
+            fit.wrap(screen, viewport);
+            width = width.min(fit.print_cols(screen, viewport).saturating_sub(fit.col));
+        } else {
+            fit.col = col;
+        }
+        (width > 0 && fit.skip_lower_slices(screen, viewport, width)).then_some((fit, width))
+    }
+
+    fn print_cols(
+        &self,
+        screen: &Screen,
+        viewport: &Viewport,
+    ) -> usize {
+        let attr = self
+            .source_row(screen, viewport, self.row)
+            .map_or(LineAttr::Normal, |row| row.line_attr);
+        print_cols_at(screen, attr.display_cols(viewport.cols), self.col as u32) as usize
+    }
+
+    fn source_row<'a>(
+        &self,
+        screen: &'a Screen,
+        viewport: &Viewport,
+        mut row: u32,
+    ) -> Option<&'a Row> {
+        // Whole-row scrolling maps each affected row back to its original
+        // position. The last rows are blank unless the page reveals more rows.
+        if self.row_scrolls != 0 && row >= screen.scroll_top {
+            let below = if matches!(
+                scroll::full_width_scroll_region(screen, viewport),
+                ScrollRegion::Viewport
+            ) {
+                page_rows_below(screen, viewport)
+            } else {
+                0
+            };
+            let last_source = screen.scroll_bottom + below;
+            if row <= last_source {
+                row += self.row_scrolls;
+                if row > last_source {
+                    return None;
+                }
+            }
+        }
+        screen
+            .grid
+            .rows
+            .get(screen::visible_row_index(screen, viewport, row))
+    }
+
+    fn wrap(
+        &mut self,
+        screen: &Screen,
+        viewport: &Viewport,
+    ) {
+        self.wraps.push(self.col);
+        let (col, region) = soft_wrap_destination(screen, viewport, self.col as u32);
+        self.col = col as usize;
+        if self.row == screen.scroll_bottom {
+            if matches!(region, ScrollRegion::Rectangle { .. }) {
+                self.rectangle_cleared = true;
+            } else {
+                self.row_scrolls += 1;
+                self.rectangle_cleared = false;
+            }
+        } else if self.row < viewport.rows - 1 {
+            self.row += 1;
+        }
+    }
+
+    fn skip_lower_slices(
+        &mut self,
+        screen: &Screen,
+        viewport: &Viewport,
+        width: usize,
+    ) -> bool {
+        loop {
+            let cols = self.print_cols(screen, viewport);
+            if self.col + width > cols {
+                return false;
+            }
+            // A rectangular wrap starts at the left edge of the cleared
+            // interval, and the fit check keeps the write inside that interval.
+            if self.rectangle_cleared {
+                return true;
+            }
+            let Some(row) = self.source_row(screen, viewport, self.row) else {
+                return true;
+            };
+            let next = skip_lower_slices_in_row(row, self.col, width, cols);
+            self.skipped_slice |= next != self.col;
+            self.col = next;
+            if next + width <= cols {
+                return true;
+            }
+            if !can_wrap_past_row(screen, viewport, self.row) {
+                return false;
+            }
+            self.wrap(screen, viewport);
+        }
+    }
+
+    pub(super) fn apply(
+        self,
+        screen: &mut Screen,
+        viewport: &Viewport,
+        preserve_scrollback: bool,
+        mut wrap_end: Option<usize>,
+    ) {
+        for col in self.wraps {
+            screen.cursor.col = col as u32;
+            screen::ensure_cursor_row_exists(screen, viewport);
+            soft_wrap(screen, viewport, preserve_scrollback, wrap_end.take());
+        }
+        debug_assert_eq!(screen.cursor.row, self.row);
+        screen.cursor.col = self.col as u32;
+        screen.grid.sized_text_changed |= self.skipped_slice;
+    }
+}
+
+fn page_rows_below(
+    screen: &Screen,
+    viewport: &Viewport,
+) -> u32 {
+    screen.page_memory.as_ref().map_or(0, |page| {
+        page.lines_per_page
+            .saturating_sub(viewport.rows + page.display_top)
+    })
+}
+
 /// Find enough contiguous cells for a write, skipping the reserved cells
 /// in lower slices even when DECAWM is off.
 pub(super) fn skip_lower_slices(
@@ -306,7 +466,7 @@ pub(super) fn skip_lower_slices(
         screen.cursor.col = next_col as u32;
         screen.grid.sized_text_changed = true;
         if next_col + width > cols {
-            if !can_wrap_past_lower_slice(screen, viewport) {
+            if !can_wrap_past_row(screen, viewport, screen.cursor.row) {
                 return None;
             }
             soft_wrap(screen, viewport, preserve_scrollback, None);
@@ -316,11 +476,12 @@ pub(super) fn skip_lower_slices(
     }
 }
 
-pub(super) fn can_wrap_past_lower_slice(
+fn can_wrap_past_row(
     screen: &Screen,
     viewport: &Viewport,
+    row: u32,
 ) -> bool {
-    screen.cursor.row < viewport.rows - 1 || screen.cursor.row == screen.scroll_bottom
+    row < viewport.rows - 1 || row == screen.scroll_bottom
 }
 
 pub(super) fn skip_lower_slices_in_row(
@@ -503,6 +664,31 @@ mod tests {
     }
 
     #[test]
+    fn keycap_growth_stays_at_the_edge_if_the_wrapped_row_is_blocked() {
+        let mut term = TestTerm::new(4, 4, 10, 16, 8);
+        term.process(b"\x1b[?2027h\x1b[3;2H\x1b]66;s=2;A\x07\x1b[1;2r\x1b[3;4H1");
+        term.process("\u{FE0F}".as_bytes());
+
+        assert_eq!(term.visible_row(2).cells()[3], "1\u{FE0F}");
+        assert_eq!(term.visible_row(3).sized_text_at(1).unwrap().row_offset, 1);
+        assert!(!term.visible_row(2).wrapped);
+        assert_eq!(term.cursor(), (2, 4));
+    }
+
+    #[test]
+    fn keycap_growth_wraps_and_scrolls_when_the_destination_can_fit() {
+        let mut term = TestTerm::new(4, 4, 10, 16, 8);
+        term.process(b"\x1b[?2027h\x1b[3;2H\x1b]66;s=2;A\x07\x1b[3;4H1");
+        term.process("\u{FE0F}".as_bytes());
+
+        assert_eq!(term.visible_row(1).cells()[3], " ");
+        assert_eq!(term.visible_row(2).sized_text_at(1).unwrap().row_offset, 1);
+        assert_eq!(term.visible_row(3).cells()[0], "1\u{FE0F}");
+        assert!(term.visible_row(3).cells()[1].is_empty());
+        assert_eq!(term.cursor(), (3, 2));
+    }
+
+    #[test]
     fn overwriting_the_top_and_splitting_a_block_update_all_rows() {
         let mut term = TestTerm::new(10, 4, 10, 16, 8);
         term.process(b"\x1b[?1049h\x1b]66;s=2;A\x07");
@@ -641,6 +827,20 @@ mod tests {
     }
 
     #[test]
+    fn sized_text_wider_than_the_horizontal_margins_does_not_wrap_or_scroll() {
+        for row in [3, 2] {
+            let mut term = TestTerm::new(8, 3, 10, 16, 8);
+            term.process(b"first\r\nsecond\r\nthird\x1b[?69h\x1b[2;4s");
+            term.process(format!("\x1b[{row};2H\x1b]66;w=4;A\x07").as_bytes());
+
+            assert_eq!(term.row_text(0), "first   ");
+            assert_eq!(term.row_text(1), "second  ");
+            assert_eq!(term.row_text(2), "third   ");
+            assert_eq!(term.cursor(), (row - 1, 1));
+        }
+    }
+
+    #[test]
     fn rejected_sized_text_does_not_advance_the_view_into_a_double_width_page_row() {
         let mut term = TestTerm::new(8, 3, 10, 16, 8);
         let viewport = term.inner.viewport;
@@ -654,6 +854,22 @@ mod tests {
         assert_eq!(term.row_text(2), "third   ");
         assert!(term.visible_row(2).sized_text().is_empty());
         assert_eq!(term.cursor(), (2, 1));
+    }
+
+    #[test]
+    fn rejected_sized_text_does_not_wrap_into_a_double_width_page_row() {
+        let mut term = TestTerm::new(8, 3, 10, 16, 8);
+        let viewport = term.inner.viewport;
+        crate::screen::resize_page_memory(&mut term.inner.active, &viewport, 4);
+        term.process(b"first\r\nsecond\r\nthird\x1b[3;8H");
+        term.grid_row_mut(3).line_attr = crate::LineAttr::DoubleWidth;
+
+        term.process(b"\x1b]66;w=2;A\x07");
+
+        assert_eq!(term.row_text(0), "first   ");
+        assert_eq!(term.row_text(2), "third   ");
+        assert!(!term.visible_row(2).wrapped);
+        assert_eq!(term.cursor(), (2, 7));
     }
 
     #[test]

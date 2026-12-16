@@ -163,8 +163,7 @@ impl DrcsStore {
         // An entirely rejected load must leave the old fonts and designation
         // intact.
         let mut accepted = Vec::new();
-        for (idx, glyph) in load.glyphs.into_iter().enumerate() {
-            let slot = load.start_index + idx;
+        for (slot, glyph) in load.glyphs {
             let previous_size = previous_variation
                 .and_then(|variation| variation.glyphs[slot].as_ref())
                 .map_or(0, glyph_storage_bytes);
@@ -278,12 +277,11 @@ enum BufferTarget {
 #[derive(Debug)]
 struct LoadRequest {
     target: BufferTarget,
-    start_index: usize,
     erase_control: u16,
     geometry: DrcsGeometryClass,
     charset_size: CharsetSize,
     designator: Vec<u8>,
-    glyphs: Vec<GlyphPattern>,
+    glyphs: Vec<(usize, GlyphPattern)>,
 }
 
 pub fn translate_byte(
@@ -353,17 +351,15 @@ fn parse_load(
     let full_cell = pt == 2;
     let mut glyphs = vec![];
 
-    for pattern in bitmap_bytes
+    for (offset, pattern) in bitmap_bytes
         .split(|&b| b == b';')
-        .filter(|pattern| !pattern.is_empty())
         .take(charset_len(charset_size) - start_index)
+        .enumerate()
     {
-        glyphs.push(parse_pattern(
-            pattern,
-            glyph_width,
-            glyph_height,
-            full_cell,
-        )?);
+        if !pattern.is_empty() {
+            let glyph = parse_pattern(pattern, glyph_width, glyph_height, full_cell)?;
+            glyphs.push((start_index + offset, glyph));
+        }
     }
     if glyphs.is_empty() {
         return None;
@@ -371,7 +367,6 @@ fn parse_load(
 
     Some(LoadRequest {
         target,
-        start_index,
         erase_control,
         geometry,
         charset_size,
@@ -529,6 +524,18 @@ mod integration_tests {
         let expected = font41::encode_drcs_char(0).unwrap();
         let actual = term.visible_row(0).cells[0].chars().next().unwrap();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn decdld_empty_patterns_do_not_shift_the_following_glyphs() {
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.process(b"\x1bP1;1;1;6;0;2;16;0{ @~;;@\x1b\\");
+
+        let glyphs = term.drcs_render_glyphs();
+        let geometry = DrcsGeometryClass::Col80Line24;
+        assert_eq!(&glyphs[&(geometry, 0)].pixels[..7], &[1, 0, 0, 0, 0, 0, 1]);
+        assert!(!glyphs.contains_key(&(geometry, 1)));
+        assert_eq!(&glyphs[&(geometry, 2)].pixels[..7], &[1, 0, 0, 0, 0, 0, 0]);
     }
 
     #[test]

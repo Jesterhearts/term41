@@ -467,7 +467,6 @@ fn extend_grapheme(
     let end = target_cursor_col(screen, target).unwrap() as usize;
     let cols = target_cols(screen, viewport, target).unwrap() as usize;
     let can_wrap = matches!(target, WriteTarget::Main { .. }) && screen.autowrap;
-    let can_wrap_past_slice = sized::can_wrap_past_lower_slice(screen, viewport);
     let defaults = (
         screen.grid.default_fg,
         screen.grid.default_fg_source,
@@ -527,10 +526,24 @@ fn extend_grapheme(
         col
     };
     let skip_lower_slice = next_col != col;
-    if width == old_width
-        || (overhang && (!can_wrap || width > cols))
-        || (skip_lower_slice && next_col + width > cols && !can_wrap_past_slice)
-    {
+    let style = CellStyle {
+        fg: row.fg[col],
+        fg_index: row.fg_index[col],
+        bg: row.bg[col],
+        bg_index: row.bg_index[col],
+        attrs: row.attrs[col],
+        underline_color: row.underline_color[col],
+        underline_index: row.underline_index[col],
+        link: row.links[col],
+    };
+    let needs_relocation = overhang || skip_lower_slice;
+    let relocation = if needs_relocation && (!overhang || (can_wrap && width <= cols)) {
+        sized::WriteFit::relocate_grapheme(screen, viewport, col, width, overhang)
+    } else {
+        None
+    };
+    if width == old_width || (needs_relocation && relocation.is_none()) {
+        let row = target_row_mut(screen, viewport, target).unwrap();
         row.invalidate_kitty_placeholders();
         row.cells[col] = combined.clone();
         if width == 2 && row.len() == 1 {
@@ -539,26 +552,21 @@ fn extend_grapheme(
             width = old_width;
         }
     } else {
-        let style = CellStyle {
-            fg: row.fg[col],
-            fg_index: row.fg_index[col],
-            bg: row.bg[col],
-            bg_index: row.bg_index[col],
-            attrs: row.attrs[col],
-            underline_color: row.underline_color[col],
-            underline_index: row.underline_index[col],
-            link: row.links[col],
-        };
-        if overhang || skip_lower_slice {
+        if let Some((fit, fitted_width)) = relocation {
+            let row = target_row_mut(screen, viewport, target).unwrap();
             row.clear_expanded_range(col..end, defaults.0, defaults.1, defaults.2, defaults.3);
-            if skip_lower_slice {
-                // Relocate the whole grapheme through the ordinary write path.
-                screen.cursor.col = col as u32;
-            }
-            let Some(fitted_width) = fit_char_to_target(screen, viewport, target, width, Some(col))
-            else {
-                return false;
+            let preserve_scrollback = match target {
+                WriteTarget::Main {
+                    preserve_top_origin_scrollback,
+                } => preserve_top_origin_scrollback,
+                WriteTarget::Status => false,
             };
+            fit.apply(
+                screen,
+                viewport,
+                preserve_scrollback,
+                overhang.then_some(col),
+            );
             width = fitted_width;
             if insert_mode {
                 target_shift_chars(screen, viewport, target, width);
@@ -895,7 +903,7 @@ fn put_char_to_target(
         screen.charset.single_shift = None;
         return;
     }
-    let Some(width) = fit_char_to_target(screen, viewport, target, natural_width, None) else {
+    let Some(width) = fit_char_to_target(screen, viewport, target, natural_width) else {
         return;
     };
 
@@ -1139,9 +1147,20 @@ pub(crate) fn main_print_cols(
     screen: &Screen,
     viewport: &Viewport,
 ) -> u32 {
-    let cols = current_row_display_cols(screen, viewport);
+    print_cols_at(
+        screen,
+        current_row_display_cols(screen, viewport),
+        screen.cursor.col,
+    )
+}
+
+fn print_cols_at(
+    screen: &Screen,
+    cols: u32,
+    col: u32,
+) -> u32 {
     let margin = screen.right_margin.saturating_add(1);
-    if screen.cursor.col < margin || (screen.cursor.col == margin && screen.last_char.is_some()) {
+    if col < margin || (col == margin && screen.last_char.is_some()) {
         cols.min(margin)
     } else {
         cols
@@ -1227,7 +1246,6 @@ fn fit_char_to_target(
     viewport: &Viewport,
     target: WriteTarget,
     width: usize,
-    wrap_end_override: Option<usize>,
 ) -> Option<usize> {
     match target {
         WriteTarget::Main {
@@ -1238,14 +1256,12 @@ fn fit_char_to_target(
             let width = width.min(cols as usize);
             if screen.cursor.col + width as u32 > cols {
                 if screen.autowrap {
-                    let wrap_end = wrap_end_override.or_else(|| {
-                        (screen.cursor.col < cols).then(|| {
-                            let row = screen::active_row_index(screen, viewport);
-                            // Exclude the unused space before the wide glyph,
-                            // but keep written cells if the cursor was moved
-                            // back into this row.
-                            (screen.cursor.col as usize).max(screen.grid.rows[row].printed_len())
-                        })
+                    let wrap_end = (screen.cursor.col < cols).then(|| {
+                        let row = screen::active_row_index(screen, viewport);
+                        // Exclude the unused space before the wide glyph,
+                        // but keep written cells if the cursor was moved
+                        // back into this row.
+                        (screen.cursor.col as usize).max(screen.grid.rows[row].printed_len())
                     });
                     soft_wrap(screen, viewport, preserve_top_origin_scrollback, wrap_end);
                     let width = width.min(
@@ -1575,14 +1591,9 @@ fn soft_wrap(
     wrap_end: Option<usize>,
 ) {
     let viewport = &screen::screen_viewport(screen, viewport);
-    let within_margins = screen.cursor.col <= screen.right_margin.saturating_add(1);
-    screen.cursor.col = if within_margins {
-        screen.left_margin
-    } else {
-        0
-    };
-    let region = scroll::margin_scroll_region(screen, viewport);
-    if within_margins && matches!(region, ScrollRegion::Rectangle { .. }) {
+    let (col, region) = soft_wrap_destination(screen, viewport, screen.cursor.col);
+    screen.cursor.col = col;
+    if matches!(region, ScrollRegion::Rectangle { .. }) {
         if screen.cursor.row == screen.scroll_bottom {
             scroll::scroll_up(screen, viewport, region, 1, preserve_top_origin_scrollback);
         } else if screen.cursor.row < viewport.rows - 1 {
@@ -1599,10 +1610,24 @@ fn soft_wrap(
             .then(|| row.line_attr.display_cols(viewport.cols) as usize)
     });
     if screen.cursor.row == screen.scroll_bottom {
-        let region = scroll::full_width_scroll_region(screen, viewport);
         scroll::scroll_up(screen, viewport, region, 1, preserve_top_origin_scrollback);
     } else if screen.cursor.row < viewport.rows - 1 {
         screen.cursor.row += 1;
+    }
+}
+
+fn soft_wrap_destination(
+    screen: &Screen,
+    viewport: &Viewport,
+    col: u32,
+) -> (u32, ScrollRegion) {
+    if col <= screen.right_margin.saturating_add(1) {
+        (
+            screen.left_margin,
+            scroll::margin_scroll_region(screen, viewport),
+        )
+    } else {
+        (0, scroll::full_width_scroll_region(screen, viewport))
     }
 }
 
