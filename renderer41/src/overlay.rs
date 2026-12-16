@@ -380,9 +380,13 @@ pub fn search_bar(
     let Some(search) = snap.search.as_ref() else {
         return overlay;
     };
-    let Some((prefix, field)) =
-        find_query(&search.query, preedit, snap.viewport_cols as usize, fonts)
-    else {
+    if layout.cell_w <= 0.0 {
+        return overlay;
+    }
+    // A frozen snapshot can still have its original columns after the window
+    // narrows.
+    let cols = ((width / layout.cell_w).floor() as usize).min(snap.viewport_cols as usize);
+    let Some((prefix, field)) = find_query(&search.query, preedit, cols, fonts) else {
         return overlay;
     };
     let counter = match search.match_count {
@@ -398,8 +402,7 @@ pub fn search_bar(
     let color = Srgb::new(220, 220, 220);
     overlay.rect((0.0, y, width, layout.cell_h), Srgb::new(24, 24, 32));
     let counter_col = prefix.len() + field.query_width + field.composition.len();
-    let show_counter =
-        field.query == search.query && counter_col + counter.len() <= snap.viewport_cols as usize;
+    let show_counter = field.query == search.query && counter_col + counter.len() <= cols;
     let mut text = format!("{prefix}{}", field.query);
     if show_counter && field.composition.is_empty() {
         text.push_str(&counter);
@@ -721,6 +724,45 @@ mod tests {
         assert_eq!(selection.0, 18.0 * layout.cell_w);
         assert_eq!(selection.2, 2.0 * layout.cell_w);
         assert_eq!(overlay.ime_anchor.unwrap().0, selection.0);
+    }
+
+    #[test]
+    fn find_fits_the_drawable_width_when_the_snapshot_is_wider() {
+        use terminal41::view::SearchAction;
+
+        let mut fonts = test_fonts();
+        let mut term = terminal41::test_support::TestTerm::new(80, 3, 10, 16, 8);
+        term.update_search(SearchAction::Open);
+        let query = "a".repeat(60) + "suffix";
+        term.update_search(SearchAction::Append(&query));
+        let (_, mut snapshots) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = snapshots.read();
+        let layout = FrameLayout::for_snapshot(&fonts, 12, false, 64, snap);
+        let width = 40.5 * layout.cell_w;
+        let state = crate::PreeditState {
+            text: "\u{754c}".into(),
+            cursor: Some((3, 3)),
+            field: PreeditField::Find,
+        };
+
+        assert_eq!(snap.viewport_cols, 80);
+        for preedit in [None, Some(&state)] {
+            let overlay = terminal_overlay(snap, &layout, width, preedit, &mut fonts);
+            let label = &overlay.labels[0];
+            assert!(label.cells.concat().ends_with("suffix"));
+            if preedit.is_some() {
+                assert_eq!(overlay.labels[1].cells.concat(), state.text);
+            }
+            for label in &overlay.labels {
+                assert!(label.x + label.cells.len() as f32 * layout.cell_w <= width);
+            }
+            let caret = overlay.rects.last().unwrap().rect;
+            let anchor = overlay.ime_anchor.unwrap();
+            assert_eq!(anchor.0, 39.0 * layout.cell_w);
+            assert_eq!(caret.0, anchor.0);
+            assert!(anchor.0 + anchor.2 <= width);
+            assert!(caret.0 + caret.2 <= width);
+        }
     }
 
     #[test]

@@ -492,7 +492,7 @@ pub fn command_completion_layout(
     snap: &TermSnapshot,
     layout: &FrameLayout,
 ) -> Option<CommandCompletionLayout> {
-    let (cursor_row, cursor_col) = snap.cursor?;
+    let (cursor_row, cursor_col) = snap.input_caret?;
     let (x, y, _, _) = cursor_cell_rect(snap, (cursor_row, cursor_col), layout);
     let block_offset_rows = (layout.block_y_offset / layout.cell_h).round().max(0.0) as u32;
     Some(CommandCompletionLayout {
@@ -1104,7 +1104,7 @@ mod row_tests {
     #[test]
     fn command_completion_starts_at_shell_cursor_without_reserved_rows() {
         let mut snap = snapshot(80, 24);
-        snap.cursor = Some((23, 7));
+        snap.input_caret = Some((23, 7));
         let layout = FrameLayout {
             cell_w: 10.0,
             cell_h: 20.0,

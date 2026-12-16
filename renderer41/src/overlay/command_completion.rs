@@ -141,7 +141,7 @@ fn inline_preview_is_clear(
     snap: &TermSnapshot,
     cells: usize,
 ) -> bool {
-    let Some((row, col)) = snap.cursor else {
+    let Some((row, col)) = snap.input_caret else {
         return false;
     };
     snap.rows
@@ -204,7 +204,7 @@ mod tests {
     #[test]
     fn menus_hide_all_completion_paint_without_changing_the_editor_view() {
         let (mut snap, layout, editor) = completion_fixture();
-        snap.cursor = Some((2, 1));
+        snap.input_caret = Some((2, 1));
         let style = CardStyle::new(&snap.palette, layout.cell_h);
         for menu_open in [false, true, false] {
             let visible = Overlays::default()
@@ -234,7 +234,7 @@ mod tests {
     fn recording_confirmation_hides_ghost_text_and_candidates_until_dismissed() {
         let (mut snap, layout, editor) = completion_fixture();
         snap.viewport_cols = 40;
-        snap.cursor = Some((2, 14));
+        snap.input_caret = Some((2, 14));
         let style = CardStyle::new(&snap.palette, layout.cell_h);
         let confirmation = RecordingPopup::new(vec![
             "Start recording this session?".into(),
@@ -290,7 +290,7 @@ mod tests {
     #[test]
     fn terminal_preedit_hides_ghost_text_and_candidates_until_cleared() {
         let (mut snap, layout, editor) = completion_fixture();
-        snap.cursor = Some((3, 1));
+        snap.input_caret = Some((3, 1));
         let style = CardStyle::new(&snap.palette, layout.cell_h);
         let active = PreeditState {
             text: "\u{754c}".into(),
@@ -354,7 +354,7 @@ mod tests {
     #[test]
     fn narrow_popup_clips_wide_labels_and_opens_above_the_bottom_cursor() {
         let (mut snap, layout, editor) = completion_fixture();
-        snap.cursor = Some((3, 3));
+        snap.input_caret = Some((3, 3));
         let style = CardStyle::new(&snap.palette, layout.cell_h);
         let paint = command_completion(&snap, &editor, &layout, &style, &mut test_fonts());
         let [
@@ -391,7 +391,7 @@ mod tests {
     fn short_popup_keeps_the_selected_candidate_off_the_cursor_row() {
         let (mut snap, mut layout, mut editor) = completion_fixture();
         snap.viewport_rows = 2;
-        snap.cursor = Some((0, 3));
+        snap.input_caret = Some((0, 3));
         editor.candidates = ["one", "two", "end"].map(String::from).into();
         editor.candidate_index = 2;
         let style = CardStyle::new(&snap.palette, layout.cell_h);
@@ -488,7 +488,7 @@ mod tests {
     #[test]
     fn existing_popup_keeps_the_active_candidate_without_painting_inline() {
         let (mut snap, layout, mut editor) = completion_fixture();
-        snap.cursor = Some((0, 1));
+        snap.input_caret = Some((0, 1));
         editor.text = "foo  later".into();
         editor.cursor = "foo".len();
         let style = CardStyle::new(&snap.palette, layout.cell_h);
@@ -508,16 +508,18 @@ mod tests {
     }
 
     #[test]
-    fn inline_preview_checks_live_cells_even_at_the_end_of_the_editor_buffer() {
+    fn inline_preview_checks_live_cells_even_when_the_cursor_is_hidden() {
         let (_, layout, mut editor) = completion_fixture();
         editor.text = "cat rep".into();
         editor.cursor = editor.text.len();
         editor.completion = Some("ort".into());
         editor.candidates.clear();
         let mut term = TestTerm::new(16, 4, 0, 16, 8);
-        term.process(b"$ cat rep   right\x1b[1;10H");
+        term.process(b"$ cat rep   right\x1b[1;10H\x1b[?25l");
         let (_, mut snapshots) = terminal_snapshot_buffer(&mut term.inner);
         let snap = snapshots.read();
+        assert_eq!(snap.cursor, None);
+        assert_eq!(snap.input_caret, Some((0, 9)));
         let style = CardStyle::new(&snap.palette, layout.cell_h);
         let paint = command_completion(snap, &editor, &layout, &style, &mut test_fonts());
         assert!(
@@ -535,7 +537,7 @@ mod tests {
     fn single_column_popup_still_displays_a_preview() {
         let (mut snap, layout, mut editor) = completion_fixture();
         snap.viewport_cols = 1;
-        snap.cursor = Some((0, 0));
+        snap.input_caret = Some((0, 0));
         editor.text = " later".into();
         editor.candidates.clear();
         let style = CardStyle::new(&snap.palette, layout.cell_h);
@@ -551,7 +553,7 @@ mod tests {
     fn popup_with_no_spare_rows_preserves_only_the_ghost_preview() {
         let (mut snap, layout, mut editor) = completion_fixture();
         snap.viewport_rows = 1;
-        snap.cursor = Some((0, 3));
+        snap.input_caret = Some((0, 3));
         let style = CardStyle::new(&snap.palette, layout.cell_h);
         let paint = command_completion(&snap, &editor, &layout, &style, &mut test_fonts());
         let [
