@@ -616,6 +616,7 @@ impl CatalogLoads {
 
     fn start_pending(
         &mut self,
+        paths: &WatchPaths,
         read: impl Fn(&Path) -> std::io::Result<Option<Vec<CommandCompletionConfig>>>
         + Clone
         + Send
@@ -637,15 +638,14 @@ impl CatalogLoads {
             let sender = self.sender.clone();
             let read = read.clone();
             let worker_path = path.clone();
+            let watched = match work {
+                CatalogWork::Resolve => None,
+                CatalogWork::Read(_) => paths.completions.get(&path).cloned(),
+            };
             match std::thread::Builder::new()
                 .name("completion-catalog".into())
                 .spawn(move || {
-                    let result = match work {
-                        CatalogWork::Resolve => {
-                            CatalogLoad::Resolved(completion_watch_paths(&worker_path))
-                        }
-                        CatalogWork::Read(_) => CatalogLoad::Loaded(read(&worker_path)),
-                    };
+                    let result = load_watched_catalog(&worker_path, watched.as_ref(), read);
                     let _ = sender.send((worker_path, revision, result));
                 }) {
                 Ok(_) => {
@@ -702,6 +702,36 @@ impl CatalogLoads {
             }
         }
     }
+}
+
+fn load_watched_catalog(
+    path: &Path,
+    watched: Option<&CompletionWatchPaths>,
+    read: impl Fn(&Path) -> std::io::Result<Option<Vec<CommandCompletionConfig>>>,
+) -> CatalogLoad {
+    // A link can change before its directory watch is installed. Return the
+    // new watch paths first so the next read covers edits at the new target.
+    let resolved = completion_watch_paths(path);
+    if watched != Some(&resolved) {
+        return CatalogLoad::Resolved(resolved);
+    }
+
+    // Read the resolved target so a later retarget cannot send the open
+    // through the configured link to a different catalog.
+    if let Some(target) = &resolved.target {
+        return CatalogLoad::Loaded(read(target));
+    }
+
+    // Still report read failures for paths that could not be resolved. If
+    // the path became accessible, install its watches before publishing it.
+    let result = read(path);
+    if matches!(result, Ok(Some(_))) {
+        let refreshed = completion_watch_paths(path);
+        if refreshed != resolved {
+            return CatalogLoad::Resolved(refreshed);
+        }
+    }
+    CatalogLoad::Loaded(result)
 }
 
 fn refresh_watches(
@@ -873,7 +903,7 @@ fn watch_config_events(
             }
             on_change(ConfigChange::default());
         }
-        loads.start_pending(read_catalog);
+        loads.start_pending(&paths, read_catalog);
         let due = [
             publication.deadline(),
             catalog_events.deadline(),
@@ -1060,8 +1090,9 @@ impl ScriptWatchPaths {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 struct CompletionWatchPaths {
+    target: Option<PathBuf>,
     files: BTreeSet<PathBuf>,
     links: BTreeSet<PathBuf>,
     directories: BTreeSet<PathBuf>,
@@ -1096,16 +1127,20 @@ fn collect_link_paths(
 }
 
 fn watched_file_target(path: &Path) -> Option<PathBuf> {
-    path.canonicalize().ok().or_else(|| {
-        let target = path.parent()?.join(std::fs::read_link(path).ok()?);
-        let ancestor = target.parent()?.ancestors().find(|path| path.is_dir())?;
-        Some(
-            ancestor
-                .canonicalize()
-                .ok()?
-                .join(target.strip_prefix(ancestor).ok()?),
-        )
-    })
+    path.canonicalize()
+        .ok()
+        .or_else(|| dangling_file_target(path))
+}
+
+fn dangling_file_target(path: &Path) -> Option<PathBuf> {
+    let target = path.parent()?.join(std::fs::read_link(path).ok()?);
+    let ancestor = target.parent()?.ancestors().find(|path| path.is_dir())?;
+    Some(
+        ancestor
+            .canonicalize()
+            .ok()?
+            .join(target.strip_prefix(ancestor).ok()?),
+    )
 }
 
 fn completion_watch_paths(path: &Path) -> CompletionWatchPaths {
@@ -1116,13 +1151,16 @@ fn completion_watch_paths(path: &Path) -> CompletionWatchPaths {
         let suffix = path.strip_prefix(ancestor).ok()?;
         Some(ancestor.canonicalize().ok()?.join(suffix))
     });
-    let files: BTreeSet<_> = [Some(path.to_owned()), normalized, watched_file_target(path)]
+    let target = path.canonicalize().ok();
+    let watched_target = target.clone().or_else(|| dangling_file_target(path));
+    let files: BTreeSet<_> = [Some(path.to_owned()), normalized, watched_target]
         .into_iter()
         .flatten()
         .collect();
     let directories =
         watch_directories(files.iter().chain(&links).filter_map(|path| path.parent())).collect();
     CompletionWatchPaths {
+        target,
         files,
         links,
         directories,
@@ -1928,6 +1966,96 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn catalog_retargeted_before_watch_installation_is_watched_before_reading() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let config_path = root.path().join("config/config.toml");
+        let routing = root.path().join("routing");
+        let old = root.path().join("old");
+        let new = root.path().join("new");
+        for dir in [&routing, &old, &new] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        let catalog = routing.join("catalog.json");
+        let old_target = old.join("commands.json");
+        let new_target = new.join("commands.json");
+        std::fs::write(&old_target, r#"{"command":"old"}"#).unwrap();
+        std::fs::write(&new_target, r#"{"command":"new"}"#).unwrap();
+        symlink(&old_target, &catalog).unwrap();
+        let files = [catalog.clone()];
+        let mut watcher = watch_config_dir(&config_path, |_| {}).unwrap();
+        let mut loads = CatalogLoads::new();
+        let mut catalogs = CompletionCatalogs::default();
+        let mut paths = WatchPaths::default();
+        let next =
+            |loads: &CatalogLoads| loads.results.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        loads.request(&files, |_| false);
+        loads.start_pending(&paths, |_| panic!("must resolve before reading"));
+        let initial = next(&loads);
+        std::fs::remove_file(&catalog).unwrap();
+        symlink(&new_target, &catalog).unwrap();
+
+        assert_eq!(
+            loads.apply_result(initial, &mut catalogs, &mut paths),
+            (true, false)
+        );
+        paths.refresh(&mut watcher, &config_path, Some(&files));
+        assert!(paths.external_dirs.contains(&old.canonicalize().unwrap()));
+        assert!(!paths.external_dirs.contains(&new.canonicalize().unwrap()));
+
+        loads.start_pending(&paths, |_| {
+            panic!("must watch the new target before reading")
+        });
+        assert_eq!(
+            loads.apply_result(next(&loads), &mut catalogs, &mut paths),
+            (true, false)
+        );
+        paths.refresh(&mut watcher, &config_path, Some(&files));
+        assert!(paths.external_dirs.contains(&new.canonicalize().unwrap()));
+        assert!(catalogs.merge(&files).is_empty());
+
+        let new_target = new_target.canonicalize().unwrap();
+        loads.start_pending(&paths, move |path| {
+            assert_eq!(path, new_target);
+            read_catalog(path)
+        });
+        assert_eq!(
+            loads.apply_result(next(&loads), &mut catalogs, &mut paths),
+            (false, true)
+        );
+        assert_eq!(catalogs.merge(&files)[0].command, "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_read_uses_the_watched_target_if_the_link_changes_after_validation() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = dir.path().join("catalog.json");
+        let old = dir.path().join("old.json");
+        let new = dir.path().join("new.json");
+        std::fs::write(&old, r#"{"command":"old"}"#).unwrap();
+        std::fs::write(&new, r#"{"command":"new"}"#).unwrap();
+        symlink(&old, &catalog).unwrap();
+        let watched = completion_watch_paths(&catalog);
+
+        let result = load_watched_catalog(&catalog, Some(&watched), |path| {
+            std::fs::remove_file(&catalog).unwrap();
+            symlink(&new, &catalog).unwrap();
+            read_catalog(path)
+        });
+
+        assert!(matches!(
+            result,
+            CatalogLoad::Loaded(Ok(Some(entries))) if entries[0].command == "old"
+        ));
+    }
+
     #[test]
     fn repeated_reloads_of_a_blocked_catalog_leave_other_worker_slots_free() {
         let path = PathBuf::from("catalog.json");
@@ -1944,31 +2072,33 @@ mod tests {
         let next =
             |loads: &CatalogLoads| loads.results.recv_timeout(Duration::from_secs(5)).unwrap();
         loads.request(std::slice::from_ref(&path), |_| true);
-        loads.start_pending(|_| panic!("must register watches before reading"));
+        loads.start_pending(&watches, |_| panic!("must register watches before reading"));
         let resolved = next(&loads);
         assert_eq!(
             loads.apply_result(resolved, &mut catalogs, &mut watches),
             (true, false)
         );
-        loads.start_pending(move |_| {
+        loads.start_pending(&watches, move |_| {
             wait.lock().recv_timeout(Duration::from_secs(5)).unwrap();
             Ok(Some(vec![config("old")]))
         });
         for _ in 0..CatalogLoads::MAX_RUNNING {
             loads.request(std::slice::from_ref(&path), |_| true);
-            loads.start_pending(|_| panic!("replacement must wait for the existing worker"));
+            loads.start_pending(&watches, |_| {
+                panic!("replacement must wait for the existing worker")
+            });
             assert_eq!(loads.running.len(), 1);
             assert_eq!(loads.pending.len(), 1);
         }
         loads.request(&[path.clone(), healthy.clone()], |_| false);
-        loads.start_pending(|_| panic!("must register watches before reading"));
+        loads.start_pending(&watches, |_| panic!("must register watches before reading"));
         let resolved = next(&loads);
         assert_eq!(resolved.0, healthy);
         assert_eq!(
             loads.apply_result(resolved, &mut catalogs, &mut watches),
             (true, false)
         );
-        loads.start_pending(move |_| Ok(Some(vec![config("healthy")])));
+        loads.start_pending(&watches, move |_| Ok(Some(vec![config("healthy")])));
         assert_eq!(
             loads.apply_result(next(&loads), &mut catalogs, &mut watches),
             (false, true)
@@ -1981,12 +2111,12 @@ mod tests {
             (false, false)
         );
         assert!(loads.running.is_empty());
-        loads.start_pending(|_| panic!("must register watches before reading"));
+        loads.start_pending(&watches, |_| panic!("must register watches before reading"));
         assert_eq!(
             loads.apply_result(next(&loads), &mut catalogs, &mut watches),
             (true, false)
         );
-        loads.start_pending(move |_| Ok(Some(vec![config("latest")])));
+        loads.start_pending(&watches, move |_| Ok(Some(vec![config("latest")])));
         assert_eq!(
             loads.apply_result(next(&loads), &mut catalogs, &mut watches),
             (false, true)
