@@ -159,8 +159,17 @@ pub(super) fn rect_i32(
     w: f32,
     h: f32,
 ) -> PixelRect {
-    let (x, w) = pixel_span(x, x + w);
-    let (y, h) = pixel_span(y, y + h);
+    rect_from_edges(x, y, x + w, y + h)
+}
+
+pub(super) fn rect_from_edges(
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+) -> PixelRect {
+    let (x, w) = pixel_span(left, right);
+    let (y, h) = pixel_span(top, bottom);
     PixelRect { x, y, w, h }
 }
 

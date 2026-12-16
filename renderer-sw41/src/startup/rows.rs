@@ -5,6 +5,7 @@ use renderer41::frame_state::FrameCursor;
 use renderer41::layout::FrameLayout;
 use renderer41::layout::row_hidden_by_sticky_prompt;
 use renderer41::layout::snapshot_row_y;
+use renderer41::layout::terminal_row_y;
 use renderer41::paint::TextCursor;
 use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::cell_background_spans;
@@ -26,6 +27,7 @@ use super::raster::fill_rect_rgba;
 #[cfg(test)]
 use super::raster::pack_rgb;
 use super::raster::pixel_edge;
+use super::raster::rect_from_edges;
 use super::raster::rect_i32;
 
 pub(super) struct RowPaint<'a> {
@@ -56,6 +58,7 @@ impl VisibleCursor {
 struct DrawableRow<'a> {
     row: &'a RowSnapshot,
     top: f32,
+    bottom: f32,
     cell_w: f32,
     visible_cols: u32,
     block_cursor: Option<(u32, u32)>,
@@ -76,25 +79,39 @@ fn drawable_rows<'a>(
         .status_line_row
         .map_or(surface_bottom, |row| snapshot_row_y(row, snap, layout));
     let block_cursor = cursor.filter(|cursor| cursor.shape == CursorShape::Block);
+    let fixed_layout = FrameLayout {
+        block_y_offset: 0.0,
+        ..*layout
+    };
 
     snap.rows.iter().filter_map(move |row| {
         if row_hidden_by_sticky_prompt(row, snap, layout) {
             return None;
         }
         let index = row.screen_row;
-        let top = snapshot_row_y(index, snap, layout);
-        let bottom = if snap.status_line_row == Some(index) {
+        let is_status = snap.status_line_row == Some(index);
+        let row_layout = if is_status || index == 0 && layout.sticky_prompt_at_top {
+            &fixed_layout
+        } else {
+            layout
+        };
+        let top = terminal_row_y(index, row_layout);
+        let clip_bottom = if is_status {
             surface_bottom
         } else {
             terminal_bottom
         };
         // Shifted rows can fall below the status row.
-        if pixel_edge(top) >= pixel_edge(bottom) {
+        if pixel_edge(top) >= pixel_edge(clip_bottom) {
             return None;
         }
+        // Adjacent rows on the same grid must round their shared edge the same
+        // way.
+        let bottom = terminal_row_y(index + 1, row_layout).min(clip_bottom);
         Some(DrawableRow {
             row,
             top,
+            bottom,
             cell_w: layout.cell_w * f32::from(row.line_attr.text_layout().0.columns_per_cell()),
             visible_cols: visible_row_cols(snap, row),
             block_cursor: block_cursor
@@ -121,6 +138,7 @@ pub(super) fn paint_backgrounds(
         let DrawableRow {
             row,
             top,
+            bottom,
             cell_w,
             visible_cols,
             block_cursor,
@@ -141,7 +159,7 @@ pub(super) fn paint_backgrounds(
                     buffer,
                     width,
                     height,
-                    rect_i32(0., top, gutter_w, layout.cell_h),
+                    rect_from_edges(0., top, gutter_w, bottom),
                     fill.color,
                     fill.alpha,
                 );
@@ -161,7 +179,7 @@ pub(super) fn paint_backgrounds(
                     buffer,
                     width,
                     height,
-                    rect_i32(span.left, top, span.right - span.left, layout.cell_h),
+                    rect_from_edges(span.left, top, span.right, bottom),
                     fill.color,
                     fill.alpha,
                 );
@@ -199,6 +217,7 @@ pub(super) fn paint_content(
             cell_w,
             visible_cols,
             block_cursor,
+            ..
         } = drawable;
         if row.block_separator {
             let (x, y, w, h) = renderer41::decorations::block_separator_span(snap, top, layout);
@@ -294,6 +313,7 @@ fn paint_decorations(
         cell_w,
         visible_cols,
         block_cursor,
+        ..
     } = *drawable;
     for col in 0..visible_cols {
         let attrs = row.attrs[col as usize];

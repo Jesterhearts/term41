@@ -1710,6 +1710,56 @@ mod tests {
     }
 
     #[test]
+    fn fractional_row_backgrounds_cover_the_terminal_and_gutter() {
+        const WIDTH: usize = 80;
+        const HEIGHT: usize = 881;
+        const TAB_HEIGHT: usize = 30;
+        const ROWS: u32 = 42;
+
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        fonts.cell_width = 8;
+        fonts.cell_height = 20;
+        let mut snap = test_snapshot(8, ROWS, &(0..ROWS).collect::<Vec<_>>());
+        snap.cursor = None;
+        let background = Srgb::new(255, 0, 0);
+        for row in &mut snap.rows {
+            let row = Arc::make_mut(row);
+            row.bg.fill(background);
+            row.bg_source.fill(terminal41::ColorSource::Direct);
+        }
+
+        let mut pixels = vec![0; WIDTH * HEIGHT];
+        paint_frame(
+            &mut pixels,
+            winit::dpi::PhysicalSize::new(WIDTH as u32, HEIGHT as u32),
+            &mut fonts,
+            &mut GlyphCache::new(),
+            build_startup_frame(snap, Vec::new(), 0, Duration::ZERO),
+            TerminalFrameMode::Live,
+            Instant::now(),
+            true,
+            None,
+            None,
+            &Overlays::default().resolve(),
+            StartupChrome {
+                tabs: &[TabBarEntry::DropSlot],
+                ..StartupChrome::default()
+            },
+        );
+
+        let expected = pack_rgb(background);
+        for (y, scanline) in pixels
+            .as_chunks::<WIDTH>()
+            .0
+            .iter()
+            .enumerate()
+            .skip(TAB_HEIGHT)
+        {
+            assert_eq!(scanline, &[expected; WIDTH], "scanline {y}");
+        }
+    }
+
+    #[test]
     fn find_paints_below_the_last_match_and_status_row() {
         let mut fonts = FontSystem::new(None, 16.0, 1);
         fonts.cell_width = 8;
