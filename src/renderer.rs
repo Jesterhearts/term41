@@ -1252,10 +1252,9 @@ impl RenderHost {
         &self,
         last_frame_duration: Duration,
     ) -> Option<Duration> {
-        // A GPU retry cannot make progress without a tab to draw. A transfer
-        // or tab launch can wake us, and wait_for_work handles launch
-        // deadlines.
-        let tab = self.active_tab()?;
+        if self.tabs.is_empty() && !self.can_present_empty_window() {
+            return None;
+        }
         let Some(renderer) = self.renderer.as_ref() else {
             return Some(Duration::ZERO);
         };
@@ -1264,6 +1263,13 @@ impl RenderHost {
             return retry;
         }
         let bell = renderer.visual_bell_needs_frame();
+        let Some(tab) = self.active_tab() else {
+            // The empty window can still show wallpaper or a fading bell.
+            return animation_frame_wait(last_frame_duration, bell, false, None)
+                .into_iter()
+                .chain(renderer.background_frame_wait())
+                .min();
+        };
         let output = tab.snapshot_output.lock();
         let snap = output.output_buffer();
         let cursor_blinks = terminal_cursor_blinks(snap);
@@ -1877,8 +1883,64 @@ impl RenderHost {
     // -- Per-frame rendering ------------------------------------------------
 
     #[cfg(feature = "hardware-accelerated")]
+    fn can_present_empty_window(&self) -> bool {
+        // A software frame may have been shown before the GPU took over.
+        self.launch_presented || self.input_state.lock().last_presented_tab.is_some()
+    }
+
+    #[cfg(feature = "hardware-accelerated")]
+    fn render_empty_window(&mut self) {
+        let Some(renderer) = self.renderer.as_mut() else {
+            return;
+        };
+        let Some(acquired) = renderer.acquire_frame() else {
+            return;
+        };
+        let snapshot = empty_window_snapshot(&self.config);
+        let controls = WindowControls {
+            hovered: None,
+            maximized: false,
+            tab_menu: None,
+        };
+        let presented = renderer.render(
+            acquired,
+            &mut self.font_system,
+            self.active_tab_id,
+            &[],
+            &snapshot,
+            &[],
+            self.config.new_tab_text.clone(),
+            &controls,
+            None,
+            &Default::default(),
+            None,
+            false,
+            Instant::now(),
+        );
+        if presented.is_some() {
+            self.record_empty_presentation();
+        }
+    }
+
+    #[cfg(feature = "hardware-accelerated")]
+    fn record_empty_presentation(&mut self) {
+        self.terminal_area_suspended = false;
+        self.last_rendered_tab_id = None;
+        self.last_visible_images = Arc::new([]);
+        self.painted_captured_selection = None;
+        self.tab_spark_visible = false;
+        self.ime_cursor_area = None;
+        let mut state = self.input_state.lock();
+        state.last_presented_tab = None;
+        state.presented_tab_bar = None;
+    }
+
+    #[cfg(feature = "hardware-accelerated")]
     fn render_frame(&mut self) {
         if self.tabs.is_empty() {
+            if self.can_present_empty_window() {
+                self.render_empty_window();
+            }
             return;
         }
 
@@ -2278,6 +2340,40 @@ impl RenderHost {
                 .send_event(WindowMessage::RemoveInputEndpoint(tab.id));
         }
         tab
+    }
+}
+
+#[cfg(feature = "hardware-accelerated")]
+fn empty_window_snapshot(config: &Config) -> terminal41::TermSnapshot {
+    terminal41::TermSnapshot {
+        generation: 0,
+        rows: Vec::new(),
+        total_rows: 0,
+        viewport_rows: 0,
+        viewport_cols: 0,
+        viewport_offset: 0,
+        status_line_row: None,
+        status_display: terminal41::StatusDisplayKind::None,
+        drcs_glyphs: Default::default(),
+        drcs_generation: 0,
+        dec_color: terminal41::dec_color_state_from_palette(&config.palette),
+        palette: config.palette.clone(),
+        runtime_colors: Default::default(),
+        search_active: false,
+        search: None,
+        cursor: None,
+        input_caret: None,
+        cursor_style: config.cursor_style,
+        screen_reverse: false,
+        on_alt_screen: false,
+        command_editor_hidden: true,
+        mouse_tracking: terminal41::MouseTracking::Off,
+        synchronized_update_active: false,
+        synchronized_scene: None,
+        current_title: None,
+        activity: None,
+        // The last terminal may still own the row cache under active_tab_id.
+        reset_cached_rows: true,
     }
 }
 

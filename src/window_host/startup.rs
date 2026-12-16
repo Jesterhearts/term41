@@ -19,6 +19,22 @@ use crate::unpark_thread_if_started;
 
 pub(crate) const MAX_PRESENT_FAILURES: u8 = 3;
 
+#[derive(Debug, PartialEq, Eq)]
+enum SoftwareScene {
+    Terminal(TabId),
+    Background,
+}
+
+fn software_scene(host: &WindowHost) -> Option<SoftwareScene> {
+    startup_displayed_tab(&host.input, &host.render)
+        .map(SoftwareScene::Terminal)
+        .or_else(|| {
+            host.startup
+                .launch_presented
+                .then_some(SoftwareScene::Background)
+        })
+}
+
 fn startup_displayed_tab(
     input: &InputRuntime,
     render: &RenderRuntime,
@@ -76,7 +92,7 @@ pub(crate) fn present_startup_frame(
     host: &mut WindowHost,
     window: &Arc<Window>,
 ) -> bool {
-    let Some(tab_id) = startup_displayed_tab(&host.input, &host.render) else {
+    let Some(scene) = software_scene(host) else {
         return false;
     };
     if !host.startup.launch_presented && host.startup.present_failures >= MAX_PRESENT_FAILURES {
@@ -97,6 +113,25 @@ pub(crate) fn present_startup_frame(
     if size.width == 0 || size.height == 0 {
         return false;
     }
+    let tab_id = match scene {
+        SoftwareScene::Terminal(tab_id) => tab_id,
+        SoftwareScene::Background => {
+            // Use the background-only paint so this does not count as the
+            // software presenter's first terminal frame after a GPU fallback.
+            let delay = presenter
+                .present_initial_surface(window)
+                .inspect_err(|error| {
+                    tracing::warn!("Could not clear the software surface: {error}")
+                })
+                .map(|()| None);
+            if delay.is_ok() {
+                let mut state = host.render.input_state.lock();
+                state.last_presented_tab = None;
+                state.presented_tab_bar = None;
+            }
+            return finish_software_presentation(&mut host.startup, window, delay);
+        }
+    };
     if presenter.sync_loaded_fonts() && host.startup.release_tx.is_none() {
         unpark_thread_if_started(&host.render.thread_handle);
     }
@@ -203,18 +238,28 @@ pub(crate) fn present_startup_frame(
                 .send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
         }
     }
-    host.startup.next_redraw = match delay {
+    finish_software_presentation(&mut host.startup, window, delay)
+}
+
+fn finish_software_presentation<E>(
+    startup: &mut StartupState,
+    window: &Arc<Window>,
+    delay: Result<Option<Instant>, E>,
+) -> bool {
+    let success = delay.is_ok();
+    startup.next_redraw = match delay {
         Ok(deadline) => {
-            host.startup.present_failures = 0;
+            startup.present_failures = 0;
             deadline
         }
         Err(_) => {
-            host.startup.present_failures = host.startup.present_failures.saturating_add(1);
-            let failures = host.startup.present_failures;
-            let retry = present_retry_delay(failures, host.startup.launch_presented);
+            startup.present_failures = startup.present_failures.saturating_add(1);
+            let failures = startup.present_failures;
+            let retry = present_retry_delay(failures, startup.launch_presented);
             if retry.is_none() {
                 tracing::warn!("Stopped retrying the software surface after repeated failures");
             } else if failures >= 2
+                && let Some(presenter) = startup.presenter.as_mut()
                 && let Err(error) = presenter.recreate_surface(window.clone())
                 && failures <= MAX_PRESENT_FAILURES
             {
@@ -251,6 +296,33 @@ fn established_surfaces_keep_retrying_after_the_startup_failure_limit() {
             Some(Duration::from_secs(1))
         );
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn software_draws_background_between_tabs_only_after_launch_presentation() {
+    let (mut host, _) = super::headless_host();
+    let tab_id = TabId(1);
+    assert_eq!(software_scene(&host), None);
+
+    let (endpoint, _pty, _reader) = super::test_pty(
+        tab_id,
+        terminal41::test_support::TestTerm::new_80x24().inner,
+        "exec cat",
+    );
+    host.input.endpoints.insert(tab_id, endpoint);
+    host.input.active_tab = Some(tab_id);
+    assert_eq!(software_scene(&host), Some(SoftwareScene::Terminal(tab_id)));
+
+    host.render.input_state.lock().last_presented_tab = Some(tab_id);
+    host.input.endpoints.remove(&tab_id);
+    host.input.pending_tab_focus = Some(1);
+    assert_eq!(software_scene(&host), None);
+    assert!(!host.startup.launch_presented);
+
+    host.startup.launch_presented = true;
+    assert_eq!(software_scene(&host), Some(SoftwareScene::Background));
+    assert_eq!(host.input.pending_tab_focus, Some(1));
 }
 
 #[cfg(all(test, unix))]

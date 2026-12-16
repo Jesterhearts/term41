@@ -545,6 +545,17 @@ mod tests {
             let [original, replacement] = [TabId(1), TabId(2)];
             let mut renderer = connect_renderer(&mut window, original);
             let (tab, _endpoint, _reader) = test_tab_pty(original, "exec cat");
+            #[cfg(feature = "hardware-accelerated")]
+            let mut painted_rows = {
+                assert!(!renderer.can_present_empty_window());
+                let mut rows = renderer41::row_cache::SnapshotRows::default();
+                rows.update(original, tab.snapshot_output.lock().read());
+                assert!(!rows.rows().is_empty());
+                renderer.input_state.lock().last_presented_tab = Some(original);
+                renderer.last_rendered_tab_id = Some(original);
+                renderer.terminal_area_suspended = true;
+                rows
+            };
             renderer.accept_startup_tabs(vec![tab]);
             let (finish, result) = mpsc::channel();
             renderer.tab_launches.pending = Some(PendingTabLaunch {
@@ -560,6 +571,24 @@ mod tests {
             assert!(renderer.session_tick());
             assert!(renderer.tabs.is_empty());
             assert_eq!(renderer.pending_departures, 0);
+
+            #[cfg(feature = "hardware-accelerated")]
+            {
+                assert!(renderer.can_present_empty_window());
+                let snapshot = crate::renderer::empty_window_snapshot(&renderer.config);
+                assert!(matches!(
+                    painted_rows.update(original, &snapshot),
+                    renderer41::row_cache::RowChanges::Reset
+                ));
+                assert!(painted_rows.rows().is_empty());
+                assert!(snapshot.cursor.is_none());
+                assert!(snapshot.status_line_row.is_none());
+                renderer.record_empty_presentation();
+                assert!(renderer.input_state.lock().last_presented_tab.is_none());
+                assert!(renderer.last_rendered_tab_id.is_none());
+                assert!(!renderer.terminal_area_suspended);
+                assert!(renderer.tab_launches.pending.is_some());
+            }
 
             let result = if succeeds {
                 let (tab, endpoint, _) = test_tab_pty(replacement, "exec cat");
