@@ -76,6 +76,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     let mut renderer =
         Renderer::from_prepared(prepared, surface, size, 0.5, false, VSync::Off, start)
             .expect("create Wayland renderer");
+    assert!(renderer.image_depth.is_none());
     let cell_w = fonts.cell_width as f32;
     let deep_image = VisibleImage {
         name: None,
@@ -115,13 +116,13 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         .as_bytes(),
     );
     terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
-    let mut check_frame = |r: &mut Renderer, snap: &TermSnapshot, ms, col: Option<u32>, repaint| {
+    let mut render_frame = |r: &mut Renderer, snap: &TermSnapshot, ms, images: &[VisibleImage]| {
         let frame = r.acquire_frame().expect("acquire Wayland frame");
         let presented = r.render(
             frame,
             &mut fonts,
             TabId(1),
-            std::slice::from_ref(&deep_image),
+            images,
             snap,
             &[],
             SmolStr::default(),
@@ -133,6 +134,12 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
             start + Duration::from_millis(ms),
         );
         assert!(presented.is_some());
+    };
+    render_frame(&mut renderer, output.read(), 0, &[]);
+    assert!(renderer.image_depth.is_none());
+
+    let mut check_frame = |r: &mut Renderer, snap: &TermSnapshot, ms, col: Option<u32>, repaint| {
+        render_frame(r, snap, ms, std::slice::from_ref(&deep_image));
         let expected = col.map(|col| (col as f32 * cell_w, cell_w));
         let masks = &r.terminal_layer.cell_background_rects[0];
         assert_eq!(masks.len(), usize::from(expected.is_some()), "at {ms} ms");
@@ -141,6 +148,9 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
             assert!((masks[0].w - width).abs() < 1e-5);
         }
         assert!(r.uploads.under_image.is_drawable());
+        let depth = r.image_depth.as_ref().expect("inline image depth");
+        assert_eq!(depth.texture().width(), r.surface_config.width);
+        assert_eq!(depth.texture().height(), r.surface_config.height);
         assert_eq!(r.uploads.surface_clear.has_indices, col.is_some());
         assert_eq!(r.uploads.terminal_clear.has_indices, repaint);
     };
@@ -195,6 +205,14 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         assert!(renderer.background_load.is_none());
         check_frame(&mut renderer, snap, elapsed_ms, Some(2), repaint);
     }
+    renderer.resize(PhysicalSize::new(size.width + 1, size.height));
+    render_frame(&mut renderer, snap, 1005, std::slice::from_ref(&deep_image));
+    let depth = renderer.image_depth.as_ref().expect("resized image depth");
+    assert_eq!(depth.texture().width(), size.width + 1);
+    assert_eq!(depth.texture().height(), size.height);
+
+    render_frame(&mut renderer, snap, 1006, &[]);
+    assert!(renderer.image_depth.is_none());
 }
 
 #[cfg(target_os = "linux")]

@@ -747,7 +747,6 @@ mod tests {
 
         use super::super::frame::*;
         use super::super::geometry::BgGeometry;
-        use super::super::layers::ImageDepthLayer;
         use super::super::layers::TerminalLayer;
         use super::super::uploads::GeometryUpload;
         use super::super::uploads::RendererUploads;
@@ -776,7 +775,7 @@ mod tests {
             &glyph_atlas,
             &image_atlas,
         );
-        let depth = ImageDepthLayer::new(&device, 7, 1);
+        let mut depth = None;
         let mut layer = TerminalLayer::new(
             &device,
             image_atlas.bind_group_layout(),
@@ -1003,6 +1002,7 @@ mod tests {
                     encode_terminal_scene(
                         &mut encoder,
                         &view,
+                        &mut depth,
                         &TerminalScene {
                             device: &device,
                             queue: &queue,
@@ -1011,7 +1011,6 @@ mod tests {
                             layer_pipeline: &layer_pipeline,
                             glyph_pipeline: &glyph,
                             image_pipeline: &image,
-                            image_depth: &depth.view,
                             glyph_atlas: &glyph_atlas,
                             image_atlas: &image_atlas,
                             layer: &layer,

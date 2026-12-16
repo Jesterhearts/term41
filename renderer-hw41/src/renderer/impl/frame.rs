@@ -36,6 +36,7 @@ use super::clip_image_quad;
 use super::dirty_rect_clear_geometry;
 use super::geometry::push_page_quad;
 use super::image_vertex_z;
+use super::layers::create_image_depth_view;
 use super::pipelines::BgPipeline;
 use super::push_rect;
 use super::row_cache::render_terminal_rows;
@@ -611,6 +612,7 @@ pub(super) fn submit_render_passes(
     encode_terminal_scene(
         &mut encoder,
         &view,
+        &mut renderer.image_depth,
         &TerminalScene {
             device: &renderer.device,
             queue: &renderer.queue,
@@ -619,7 +621,6 @@ pub(super) fn submit_render_passes(
             layer_pipeline: &renderer.layer_pipeline,
             glyph_pipeline: &renderer.fg_pipeline,
             image_pipeline: &renderer.image_pipeline,
-            image_depth: &renderer.image_depth.view,
             glyph_atlas: &renderer.glyph_atlas,
             image_atlas: &renderer.image_atlas,
             layer: &renderer.terminal_layer,
@@ -680,7 +681,6 @@ pub(super) struct TerminalScene<'a> {
     pub(super) layer_pipeline: &'a wgpu::RenderPipeline,
     pub(super) glyph_pipeline: &'a wgpu::RenderPipeline,
     pub(super) image_pipeline: &'a wgpu::RenderPipeline,
-    pub(super) image_depth: &'a wgpu::TextureView,
     pub(super) glyph_atlas: &'a GlyphAtlas,
     pub(super) image_atlas: &'a ImageAtlas,
     pub(super) layer: &'a TerminalLayer,
@@ -691,8 +691,17 @@ pub(super) struct TerminalScene<'a> {
 pub(super) fn encode_terminal_scene(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
+    image_depth: &mut Option<wgpu::TextureView>,
     scene: &TerminalScene<'_>,
 ) {
+    let draw_middle_image = scene.layer.ink.is_some() && scene.uploads.middle_image.is_drawable();
+    if !draw_middle_image
+        && !scene.uploads.under_image.is_drawable()
+        && !scene.uploads.over_image.is_drawable()
+    {
+        *image_depth = None;
+    }
+
     {
         let mut pass = color_pass(
             encoder,
@@ -705,14 +714,25 @@ pub(super) fn encode_terminal_scene(
         }
     }
 
-    submit_image_pass(scene, encoder, view, &scene.uploads.under_image);
+    submit_image_pass(
+        scene,
+        encoder,
+        view,
+        image_depth,
+        &scene.uploads.under_image,
+    );
 
-    let draw_middle_image = scene.layer.ink.is_some() && scene.uploads.middle_image.is_drawable();
     if draw_middle_image {
         let mut pass = surface_content_pass(encoder, view);
         draw_cell_backgrounds(&mut pass, scene);
         drop(pass);
-        submit_image_pass(scene, encoder, view, &scene.uploads.middle_image);
+        submit_image_pass(
+            scene,
+            encoder,
+            view,
+            image_depth,
+            &scene.uploads.middle_image,
+        );
     }
 
     {
@@ -744,7 +764,7 @@ pub(super) fn encode_terminal_scene(
         );
     }
 
-    submit_image_pass(scene, encoder, view, &scene.uploads.over_image);
+    submit_image_pass(scene, encoder, view, image_depth, &scene.uploads.over_image);
 }
 
 fn draw_cell_backgrounds<'pass>(
@@ -925,6 +945,7 @@ fn submit_image_pass(
     scene: &TerminalScene<'_>,
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
+    image_depth: &mut Option<wgpu::TextureView>,
     image_upload: &PageGeometryUpload<ImageVertex>,
 ) {
     if !image_upload.is_drawable() {
@@ -936,6 +957,17 @@ fn submit_image_pass(
     let Some(index_buffer) = image_upload.index_buffer.buffer() else {
         return;
     };
+
+    // Image batches share depth within this layer, including streamed atlas
+    // pages. The color-only passes do not need a depth attachment.
+    let size = view.texture().size();
+    if image_depth
+        .as_ref()
+        .is_some_and(|depth| depth.texture().size() != size)
+    {
+        *image_depth = None;
+    }
+    let depth = image_depth.get_or_insert_with(|| create_image_depth_view(scene.device, size));
 
     let ranges = &image_upload.ranges;
     let mut start = 0;
@@ -979,7 +1011,7 @@ fn submit_image_pass(
                 depth_slice: None,
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: scene.image_depth,
+                view: depth,
                 depth_ops: Some(wgpu::Operations {
                     load: if start == 0 {
                         wgpu::LoadOp::Clear(0.0)

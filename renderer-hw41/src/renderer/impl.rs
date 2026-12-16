@@ -81,7 +81,6 @@ use images::ImageQuad;
 use images::clip_image_quad;
 use images::image_vertex_z;
 use layers::IMAGE_DEPTH_FORMAT;
-use layers::ImageDepthLayer;
 use layers::TerminalLayer;
 use pipelines::BgImagePipeline;
 use pipelines::BgPipeline;
@@ -179,7 +178,7 @@ pub struct Renderer {
     cursor_blink_deadline: Instant,
     text_blink_deadline: Option<Instant>,
     terminal_layer: TerminalLayer,
-    image_depth: ImageDepthLayer,
+    image_depth: Option<wgpu::TextureView>,
     uploads: RendererUploads,
 }
 
@@ -647,9 +646,6 @@ impl Renderer {
             surface_config.width,
             surface_config.height,
         );
-        let image_depth =
-            ImageDepthLayer::new(&device, surface_config.width, surface_config.height);
-
         let mut renderer = Self {
             app_started,
             device_lost,
@@ -686,7 +682,7 @@ impl Renderer {
             cursor_blink_deadline: app_started,
             text_blink_deadline: None,
             terminal_layer,
-            image_depth,
+            image_depth: None,
             uploads: RendererUploads::default(),
         };
         renderer.update_screen_size(size);
@@ -718,8 +714,6 @@ impl Renderer {
             size.width,
             size.height,
         );
-        self.image_depth
-            .resize(&self.device, size.width, size.height);
         self.row_geometry_cache.clear();
         if let Some(background) = self.background.as_mut() {
             background.resize(&self.queue, (size.width, size.height));
