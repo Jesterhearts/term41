@@ -279,10 +279,22 @@ fn apply_dcs_action(
             }
         }
         ParsedDcsAction::DefineDrcs { params, payload } => {
-            terminal
-                .protocol
-                .drcs
-                .define(&params, &payload, terminal.protocol.limits);
+            let Some((buffer_id, size)) =
+                terminal
+                    .protocol
+                    .drcs
+                    .define(&params, &payload, terminal.protocol.limits)
+            else {
+                return;
+            };
+            // Designated slots still refer to this buffer after a reload.
+            // Keep the size used for translation and cursor reports in sync.
+            for screen in [&mut terminal.active, &mut terminal.stash] {
+                screen.charset.update_drcs_size(buffer_id, size);
+                if let Some(saved) = screen.saved_cursor.as_mut() {
+                    saved.charset.update_drcs_size(buffer_id, size);
+                }
+            }
         }
         ParsedDcsAction::DefineUserDefinedKeys { params, payload } => {
             apply::define_udk(terminal, params, &payload);

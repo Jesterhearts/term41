@@ -608,7 +608,8 @@ pub(crate) fn restore_deccir(
     let Ok(text) = std::str::from_utf8(payload) else {
         return false;
     };
-    let mut fields = text.split(';');
+    // The final field contains four designators, each of which can end in ';'.
+    let mut fields = text.splitn(10, ';');
     let Some(row) = fields.next().and_then(|s| s.parse::<u32>().ok()) else {
         return false;
     };
@@ -641,10 +642,6 @@ pub(crate) fn restore_deccir(
     let Some(sdesig) = fields.next().map(str::as_bytes) else {
         return false;
     };
-    if fields.next().is_some() {
-        return false;
-    }
-
     let srend_bits = decode_report_byte(*srend.first().unwrap_or(&0x40)).unwrap_or(0);
     let mut attrs = screen.attrs;
     attrs.remove(
@@ -1277,6 +1274,52 @@ mod integration_tests {
             term.process(b"#\x0e#");
             let actual: Vec<_> = term.row_text(0).chars().take(2).collect();
             assert_eq!(actual, [soft94, expected_96]);
+        }
+    }
+
+    #[test]
+    fn decrsps_round_trips_cursor_report_with_semicolon_designator() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1bP1;1{ ;~\x1b\\\x1b+ ;\x1b[2;3H\x1b[1$w");
+        let report = term.take_pending_output();
+        assert_eq!(report, b"\x1bP1$u2;3;1;@;@;@;0;2;@;BB%5 ;\x1b\\");
+        let charset = term.active.charset;
+        let mut restore = b"\x1bP1$t".to_vec();
+        restore.extend_from_slice(report.strip_prefix(b"\x1bP1$u").unwrap());
+
+        term.process(b"\x1b+B\x1b[H");
+        term.process(&restore);
+        assert_eq!(term.active.charset, charset);
+        assert_eq!((term.active.cursor.row, term.active.cursor.col), (1, 2));
+    }
+
+    #[test]
+    fn decrsps_round_trips_cursor_report_after_downloaded_charset_changes_size() {
+        for (before_reload, after_reload) in [
+            (b"".as_slice(), b"".as_slice()),
+            (b"\x1b7\x1b(B", b"\x1b8"),
+            (b"\x1b[?1047h", b"\x1b[?1047l"),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1bP1;1{ @~\x1b\\\x1b( @");
+            term.process(before_reload);
+            term.process(b"\x1bP1;1;1;6;0;2;16;1{ X~\x1b\\");
+            term.process(after_reload);
+            term.process(b"\x1b[2;3H\x1b[1$w");
+            let report = term.take_pending_output();
+            assert_eq!(report, b"\x1bP1$u2;3;1;@;@;@;0;2;A; XB%5%5\x1b\\");
+            let charset = term.active.charset;
+            let mut restore = b"\x1bP1$t".to_vec();
+            restore.extend_from_slice(report.strip_prefix(b"\x1bP1$u").unwrap());
+
+            term.process(b"\x1b(B\x1b[H");
+            term.process(&restore);
+            assert_eq!(term.active.charset, charset);
+            term.process(b"!");
+            assert_eq!(
+                term.visible_row(1).cells()[2].chars().next(),
+                font41::encode_drcs_char(1)
+            );
         }
     }
 

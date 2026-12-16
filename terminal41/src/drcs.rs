@@ -114,14 +114,14 @@ impl DrcsStore {
         params: &[u16],
         payload: &[u8],
         limits: TerminalLimits,
-    ) {
+    ) -> Option<(u8, CharsetSize)> {
         if payload.len() > limits.drcs_payload_bytes {
             warn!("DRCS load payload too large, ignoring");
-            return;
+            return None;
         }
         let Some(load) = parse_load(params, payload) else {
             warn!("Failed to parse DRCS load, ignoring");
-            return;
+            return None;
         };
         let buffer_idx = match load.target {
             BufferTarget::FirstEmpty => self.buffers[..NUMBERED_BUFFER_COUNT]
@@ -132,7 +132,7 @@ impl DrcsStore {
             BufferTarget::Extended => {
                 let Some(index) = self.extended_buffer_index(&load.designator) else {
                     warn!("DRCS store has no free buffer for an oversized matrix");
-                    return;
+                    return None;
                 };
                 index
             }
@@ -179,7 +179,7 @@ impl DrcsStore {
             accepted.push((slot, glyph));
         }
         if accepted.is_empty() {
-            return;
+            return None;
         }
 
         let mut variations = self.buffers[buffer_idx]
@@ -210,6 +210,7 @@ impl DrcsStore {
         self.render_glyphs.take();
         // Snapshots from different tabs can reach the same renderer.
         self.render_generation = NEXT_GLYPH_GENERATION.fetch_add(1, Ordering::Relaxed);
+        Some((buffer_idx as u8, load.charset_size))
     }
 
     fn extended_buffer_index(

@@ -96,6 +96,20 @@ impl CharsetState {
         self.designated[slot.index()]
     }
 
+    pub(crate) fn update_drcs_size(
+        &mut self,
+        buffer_id: u8,
+        size: CharsetSize,
+    ) {
+        for charset in &mut self.designated {
+            if let CharacterSet::Drcs(id, current_size) = charset
+                && *id == buffer_id
+            {
+                *current_size = size;
+            }
+        }
+    }
+
     pub fn set_gl(
         &mut self,
         slot: GraphicSetSlot,
