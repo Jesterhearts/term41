@@ -972,13 +972,14 @@ mod tests {
                             .push(cell_background_cutout(span.left, span.right, 0.0, 1.0).unwrap());
                     }
                 }
-                layer.cell_background_rects = vec![cutouts];
+                layer.cutouts.reset_rows(1, false);
+                layer.cutouts.set_row(0, cutouts);
                 layer.surface_clear_color = surface_clear_color(snap, opacity);
                 upload_surface_cutouts(
                     &device,
                     &queue,
                     &mut uploads.surface_clear,
-                    &layer,
+                    &mut layer,
                     opacity,
                     !deep.batches.is_empty(),
                 );

@@ -118,13 +118,10 @@ pub(super) fn render_terminal_rows(
     let rapid_blink_off = blink_phase_off(elapsed, RAPID_TEXT_BLINK_HALF_PERIOD);
     let mut visible_blink_attrs = CellAttrs::empty();
     let font_generation = font_system.font_generation();
-    if renderer.terminal_layer.needs_full_repaint {
-        renderer.terminal_layer.cell_background_rects.clear();
-    }
     renderer
         .terminal_layer
-        .cell_background_rects
-        .resize_with(rows.len(), Vec::new);
+        .cutouts
+        .reset_rows(rows.len(), renderer.terminal_layer.needs_full_repaint);
 
     for snap_row in rows {
         let row = snap_row.screen_row;
@@ -145,7 +142,10 @@ pub(super) fn render_terminal_rows(
             continue;
         }
         if row_hidden_by_sticky_prompt(snap_row, snap, layout) {
-            renderer.terminal_layer.cell_background_rects[row as usize].clear();
+            renderer
+                .terminal_layer
+                .cutouts
+                .set_row(row as usize, Vec::new());
             push_terminal_dirty_rect(
                 geometry,
                 snap,
@@ -231,7 +231,10 @@ pub(super) fn render_terminal_rows(
             // rows on the next frame.
             renderer.glyph_retries = 0;
         }
-        renderer.terminal_layer.cell_background_rects[row as usize] = cell_background_rect;
+        renderer
+            .terminal_layer
+            .cutouts
+            .set_row(row as usize, cell_background_rect);
         append_cached_row_geometry(geometry, &row_geometry);
         if row as usize >= renderer.row_geometry_cache.len() {
             renderer

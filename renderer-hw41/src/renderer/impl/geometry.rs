@@ -110,7 +110,7 @@ pub(super) struct RowGeometry {
     pub(super) retry_glyphs: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct LayerRect {
     pub(super) x: f32,
     pub(super) y: f32,

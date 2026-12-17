@@ -550,7 +550,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     let mut check_frame = |r: &mut Renderer, snap: &TermSnapshot, ms, col: Option<u32>, repaint| {
         render_frame(r, snap, ms, std::slice::from_ref(&deep_image));
         let expected = col.map(|col| (col as f32 * cell_w, cell_w));
-        let masks = &r.terminal_layer.cell_background_rects[0];
+        let masks = r.terminal_layer.cutouts.row(0);
         assert_eq!(masks.len(), usize::from(expected.is_some()), "at {ms} ms");
         if let Some((left, width)) = expected {
             assert!((masks[0].x - left).abs() < 1e-5);

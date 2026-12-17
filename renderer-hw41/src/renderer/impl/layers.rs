@@ -13,9 +13,93 @@ pub(super) struct TerminalLayer {
     pub(super) height: u32,
     pub(super) format: TextureFormat,
     // Keep the painted bounds while synchronized updates freeze rows.
-    pub(super) cell_background_rects: Vec<Vec<LayerRect>>,
+    pub(super) cutouts: SurfaceCutouts,
     pub(super) surface_clear_color: wgpu::Color,
     pub(super) needs_full_repaint: bool,
+}
+
+#[derive(Default)]
+pub(super) struct SurfaceCutouts {
+    rows: Vec<Vec<LayerRect>>,
+    // None means the GPU buffer no longer describes these rows.
+    uploaded: Option<bool>,
+}
+
+impl SurfaceCutouts {
+    pub(super) fn reset_rows(
+        &mut self,
+        count: usize,
+        repaint: bool,
+    ) {
+        if repaint {
+            self.rows.clear();
+            self.uploaded = None;
+        }
+        if self.rows.len() != count {
+            self.rows.resize_with(count, Vec::new);
+            self.uploaded = None;
+        }
+    }
+
+    pub(super) fn set_row(
+        &mut self,
+        row: usize,
+        rects: Vec<LayerRect>,
+    ) {
+        if self.rows[row] != rects {
+            self.rows[row] = rects;
+            self.uploaded = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn row(
+        &self,
+        row: usize,
+    ) -> &[LayerRect] {
+        &self.rows[row]
+    }
+
+    /// An empty iterator clears a previous draw. None reuses it unchanged.
+    pub(super) fn take_update(
+        &mut self,
+        enabled: bool,
+    ) -> Option<impl Iterator<Item = &LayerRect>> {
+        if self.uploaded.replace(enabled) == Some(enabled) {
+            return None;
+        }
+        let rows = if enabled { self.rows.as_slice() } else { &[] };
+        Some(rows.iter().flatten())
+    }
+}
+
+#[test]
+fn cutout_updates_follow_bounds_and_layer_visibility() {
+    let mut cutouts = SurfaceCutouts::default();
+    let mut rect = LayerRect {
+        x: 0.0,
+        y: 0.0,
+        w: 3.0,
+        h: 4.0,
+    };
+    cutouts.reset_rows(2, true);
+    cutouts.set_row(1, vec![rect]);
+    assert_eq!(cutouts.take_update(true).unwrap().count(), 1);
+    cutouts.reset_rows(2, false);
+    cutouts.set_row(1, vec![rect]);
+    assert!(cutouts.take_update(true).is_none());
+    rect.x = 5.0;
+    cutouts.set_row(1, vec![rect]);
+    assert_eq!(cutouts.take_update(true).unwrap().next().unwrap().x, 5.0);
+    assert_eq!(cutouts.take_update(false).unwrap().count(), 0);
+    assert!(cutouts.take_update(false).is_none());
+    assert_eq!(cutouts.take_update(true).unwrap().count(), 1);
+    cutouts.reset_rows(1, false);
+    assert_eq!(cutouts.take_update(true).unwrap().count(), 0);
+    cutouts.set_row(0, vec![rect]);
+    assert_eq!(cutouts.take_update(true).unwrap().count(), 1);
+    cutouts.reset_rows(1, true);
+    assert_eq!(cutouts.take_update(true).unwrap().count(), 0);
 }
 
 pub(super) struct TerminalTexture {
@@ -73,7 +157,7 @@ impl TerminalLayer {
             width,
             height,
             format,
-            cell_background_rects: Vec::new(),
+            cutouts: SurfaceCutouts::default(),
             surface_clear_color: wgpu::Color::TRANSPARENT,
             needs_full_repaint: true,
         }

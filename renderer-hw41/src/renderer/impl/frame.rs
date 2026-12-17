@@ -411,19 +411,16 @@ pub(super) fn upload_surface_cutouts(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     upload: &mut GeometryUpload,
-    layer: &TerminalLayer,
+    layer: &mut TerminalLayer,
     bg_alpha: u8,
     has_deep_images: bool,
 ) {
     // At partial opacity, the base and cell would otherwise both add alpha.
     let cutouts_needed = bg_alpha < 255 || has_deep_images;
-    let (vertices, indices) = dirty_rect_clear_geometry(
-        layer
-            .cell_background_rects
-            .iter()
-            .flatten()
-            .filter(|_| cutouts_needed),
-    );
+    let Some(rects) = layer.cutouts.take_update(cutouts_needed) else {
+        return;
+    };
+    let (vertices, indices) = dirty_rect_clear_geometry(rects);
     upload.upload(
         device,
         queue,
@@ -458,7 +455,7 @@ pub(super) fn upload_render_geometry(
         device,
         queue,
         &mut renderer.uploads.surface_clear,
-        &renderer.terminal_layer,
+        &mut renderer.terminal_layer,
         renderer.bg_alpha,
         !under_text_image_geometry.batches.is_empty(),
     );
