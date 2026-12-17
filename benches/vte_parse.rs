@@ -9,6 +9,10 @@
 //!
 //! Set `TERM41_BENCH_CORPUS=<path>` to benchmark against an arbitrary file
 //! (e.g. captured output of `ls -laR ~`).
+//!
+//! On Unix, `cargo bench --bench vte_parse -- pty_stream` measures 6 MiB
+//! from `awk` startup through PTY delivery, parsing and scrollback, without
+//! rendering. Both workloads have 65,536 lines of 94 text bytes plus CRLF.
 
 use std::hint::black_box;
 
@@ -119,6 +123,9 @@ fn bench_terminal_corpus(
 }
 
 fn bench_all(c: &mut Criterion) {
+    #[cfg(unix)]
+    bench_pty_stream(c);
+
     let external = load_external_corpus();
     let ascii = ascii_heavy_corpus();
     bench_corpus(c, "ascii_heavy", &ascii);
@@ -138,6 +145,97 @@ fn bench_all(c: &mut Criterion) {
         bench_corpus(c, "external", &bytes);
         bench_terminal_corpus(c, "external", &bytes);
     }
+}
+
+#[cfg(unix)]
+fn bench_pty_stream(c: &mut Criterion) {
+    const LINES: usize = 65_536;
+    const TEXT_BYTES: usize = 94;
+    // The PTY expands each LF to CRLF. Both lines fit within 120 columns.
+    const BYTES: usize = LINES * (TEXT_BYTES + 2);
+
+    let mut group = c.benchmark_group("pty_stream");
+    group.sample_size(10);
+    group.throughput(Throughput::Bytes(BYTES as u64));
+    for (name, text) in [
+        ("ascii", "INFO request completed: cafe Tokyo crab "),
+        ("mixed_utf8", "INFO request completed: café 東京 🦀 "),
+    ] {
+        let mut line = text.repeat(2);
+        line.push_str(&".".repeat(TEXT_BYTES - line.len()));
+        let program = format!(r#"BEGIN {{ for (i = 0; i < {LINES}; i++) print "{line}" }}"#);
+        group.bench_function(name, |b| {
+            b.iter_batched_ref(
+                || (TerminalProcessor::new(), new_terminal()),
+                |(processor, terminal)| {
+                    let received = process_pty_stream(&program, processor, terminal);
+                    assert_eq!(received, BYTES, "unexpected PTY output size");
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+}
+
+#[cfg(unix)]
+fn process_pty_stream(
+    program: &str,
+    processor: &mut TerminalProcessor,
+    terminal: &mut Terminal,
+) -> usize {
+    use std::sync::Arc;
+    use std::sync::OnceLock;
+    use std::thread;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use pty_pipe41::LaunchCommand;
+    use pty_pipe41::MAX_READ_CHUNK;
+    use pty_pipe41::Pty;
+    use pty_pipe41::PtyGeometry;
+    use pty_pipe41::PtyLaunchOptions;
+    use pty_pipe41::PtyOutputEnd;
+
+    let (_pty, _writer, mut reader) = Pty::spawn_with_options(
+        1u64,
+        PtyGeometry {
+            cols: 120,
+            rows: 40,
+            cell_width: 8,
+            cell_height: 16,
+        },
+        PtyLaunchOptions {
+            command: Some(LaunchCommand::Argv(vec!["awk".into(), program.into()])),
+            ..PtyLaunchOptions::default()
+        },
+        Arc::new(OnceLock::from(thread::current())),
+        |_, _| {},
+    )
+    .expect("spawn awk on a PTY");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut buffer = [0; MAX_READ_CHUNK];
+    let mut received = 0;
+    loop {
+        reader.clear_pending();
+        // Check before reading so EOF cannot hide a final buffered chunk.
+        let end = reader.output_end();
+        let len = reader.read(&mut buffer);
+        if len != 0 {
+            black_box(processor.process_bytes(terminal, &buffer[..len]));
+            received += len;
+        } else if let Some(end) = end {
+            assert_eq!(end, PtyOutputEnd::Eof);
+            break;
+        } else {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(!remaining.is_zero(), "PTY stalled after {received} bytes");
+            thread::park_timeout(remaining);
+        }
+    }
+    black_box(processor.finish_input(terminal));
+    received
 }
 
 fn bench_slow_states(c: &mut Criterion) {
