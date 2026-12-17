@@ -200,14 +200,20 @@ pub fn row_blink_attrs(
     snap: &TermSnapshot,
     row: &RowSnapshot,
 ) -> CellAttrs {
+    if !blink_animation_enabled(snap, CellAttrs::BLINK | CellAttrs::RAPID_BLINK) {
+        return CellAttrs::empty();
+    }
+    raw_blink_attrs(&row.attrs[..visible_row_cols(snap, row) as usize])
+}
+
+/// Collect both blink modes independently of the current DEC color policy.
+pub fn raw_blink_attrs(attrs: &[CellAttrs]) -> CellAttrs {
     let blink_mask = CellAttrs::BLINK | CellAttrs::RAPID_BLINK;
     let mut blink_attrs = CellAttrs::empty();
-    for &attrs in &row.attrs[..visible_row_cols(snap, row) as usize] {
-        if blink_animation_enabled(snap, attrs) {
-            blink_attrs |= attrs & blink_mask;
-            if blink_attrs == blink_mask {
-                break;
-            }
+    for &cell in attrs {
+        blink_attrs |= cell & blink_mask;
+        if blink_attrs == blink_mask {
+            break;
         }
     }
     blink_attrs

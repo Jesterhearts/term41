@@ -18,7 +18,7 @@ use renderer41::paint::ImageCoverage;
 use renderer41::paint::ImageCoverageBand;
 use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::cell_background_spans;
-use renderer41::paint::row_blink_attrs;
+use renderer41::paint::raw_blink_attrs;
 use renderer41::row_cache::RowChanges;
 use renderer41::text::raster_glyph_x;
 use renderer41::text::raster_terminal_glyph_y;
@@ -159,6 +159,7 @@ pub(super) fn render_terminal_rows(
             }
             continue;
         }
+        let blink = RowBlinkAttrs::resolve(snap, snap_row, cached.map(|row| row.blink));
         let (cursor_state, blink_key) = if let Some(cached) = frozen_retry {
             // Fill in missing glyphs without advancing the frozen cursor or
             // text blink.
@@ -175,7 +176,7 @@ pub(super) fn render_terminal_rows(
                     })
                 })
                 .unwrap_or(CursorRenderState::Hidden);
-            let blink_attrs = row_blink_attrs(snap, snap_row);
+            let blink_attrs = blink.enabled(snap);
             visible_blink_attrs |= blink_attrs;
             (
                 cursor_state,
@@ -243,6 +244,7 @@ pub(super) fn render_terminal_rows(
         }
         renderer.row_geometry_cache[row as usize] = Some(CachedRowKey {
             key: cache_key,
+            blink,
             deep_image_coverage: coverage.to_vec(),
             fallback: font_system.fallback_since(misses),
             retry_glyphs: row_geometry.retry_glyphs,
@@ -314,9 +316,51 @@ fn row_render_key(
 /// A cache hit holds no atlas references and does not need frame pins.
 pub(super) struct CachedRowKey {
     key: RowRenderKey,
+    blink: RowBlinkAttrs,
     deep_image_coverage: Vec<ImageCoverageBand>,
     fallback: font41::FallbackDependency,
     retry_glyphs: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RowBlinkAttrs {
+    generation: u64,
+    cols: u32,
+    attrs: CellAttrs,
+}
+
+impl RowBlinkAttrs {
+    fn resolve(
+        snap: &TermSnapshot,
+        row: &RowSnapshot,
+        cached: Option<Self>,
+    ) -> Self {
+        let cols = visible_row_cols(snap, row);
+        // Snapshot replacement also invalidates the enclosing geometry cache,
+        // including sticky prompts that share a generation.
+        if let Some(previous) = cached
+            && previous.generation == row.generation
+            && previous.cols == cols
+        {
+            return previous;
+        }
+        Self {
+            generation: row.generation,
+            cols,
+            attrs: raw_blink_attrs(&row.attrs[..cols as usize]),
+        }
+    }
+
+    fn enabled(
+        self,
+        snap: &TermSnapshot,
+    ) -> CellAttrs {
+        if blink_animation_enabled(snap, self.attrs) {
+            self.attrs
+        } else {
+            CellAttrs::empty()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -749,6 +793,31 @@ mod tests {
 
     use super::super::tests::snapshot;
     use super::*;
+
+    #[test]
+    fn cached_blink_tracks_visible_columns_and_live_color_policy() {
+        let mut snap = snapshot(4, 1);
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        row.attrs[0] = CellAttrs::BLINK;
+        row.attrs[2] = CellAttrs::RAPID_BLINK;
+        let both = RowBlinkAttrs::resolve(&snap, &snap.rows[0], None);
+        assert_eq!(
+            both.enabled(&snap),
+            CellAttrs::BLINK | CellAttrs::RAPID_BLINK
+        );
+        snap.dec_color.lookup_table = terminal41::DecColorLookupTable::AlternateWithAttrs;
+        snap.dec_color.alternate_blink_text = false;
+        assert!(both.enabled(&snap).is_empty());
+        snap.dec_color.alternate_blink_text = true;
+        Arc::make_mut(&mut snap.rows[0]).line_attr = LineAttr::DoubleWidth;
+        let narrow = RowBlinkAttrs::resolve(&snap, &snap.rows[0], Some(both));
+        assert_eq!(narrow.enabled(&snap), CellAttrs::BLINK);
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        row.generation += 1;
+        row.attrs[0] = CellAttrs::empty();
+        let cleared = RowBlinkAttrs::resolve(&snap, &snap.rows[0], Some(narrow));
+        assert!(cleared.enabled(&snap).is_empty());
+    }
 
     #[test]
     fn cell_decoration_geometry_follows_the_text_blink_phase() {
