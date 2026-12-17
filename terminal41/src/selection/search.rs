@@ -271,12 +271,9 @@ pub(crate) fn search_selection_cells<'a>(
 ) -> Option<impl Iterator<Item = &'a SmolStr> + use<'a>> {
     let (start, end) = selection.ordered();
     let (rows, local) = if selection.rendered {
-        for (base, block) in screen::completed_document_blocks(screen) {
-            if let Some(local) = start.row.checked_sub(base)
-                && local < block.grid.rows.len() as u64
-            {
-                return selection_cells(&block.grid.rows, local as usize, start, end, cols);
-            }
+        if let Some((base, block)) = screen.archive.blocks_from(start.row).next() {
+            let local = start.row.checked_sub(base)? as usize;
+            return selection_cells(&block.grid.rows, local, start, end, cols);
         }
         let local = start
             .row
@@ -670,7 +667,7 @@ impl SearchLayout {
         start: u64,
     ) -> impl Iterator<Item = (u64, &'a VecDeque<Row>, Range<usize>)> {
         let completed = (start < self.active_start)
-            .then(|| screen::completed_document_blocks(screen))
+            .then(|| screen.archive.blocks_from(start))
             .into_iter()
             .flatten()
             .filter(move |(base, block)| *base + block.grid.rows.len() as u64 > start)

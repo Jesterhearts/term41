@@ -48,7 +48,10 @@ fn rendered_selection_text(
     rendered_row_ref(screen, end.row)?;
 
     let mut out = String::new();
-    for (base, block) in crate::screen::completed_document_blocks(screen) {
+    for (base, block) in screen.archive.blocks_from(start.row) {
+        if base > end.row {
+            break;
+        }
         let separator = base + crate::screen::command_block_rendered_rows_len(block) as u64;
         for abs_row in start.row.max(base)..=end.row.min(separator.saturating_sub(1)) {
             if let Some(row) = block.grid.rows.get((abs_row - base) as usize) {

@@ -272,19 +272,20 @@ pub fn find_prompt_ref_for_screen_row(
     {
         return Some(prompt);
     }
-    let blocks: Vec<_> = screen::completed_document_blocks(screen)
-        .take_while(|(base, _)| *base <= start)
-        .collect();
-    blocks.into_iter().rev().find_map(|(base, block)| {
-        prompts_in_rows(
-            base,
-            &block.grid.rows,
-            screen::command_block_rendered_rows_len(block),
-            None,
-            start,
-        )
-        .next_back()
-    })
+    screen
+        .archive
+        .blocks_through(start)
+        .rev()
+        .find_map(|(base, block)| {
+            prompts_in_rows(
+                base,
+                &block.grid.rows,
+                screen::command_block_rendered_rows_len(block),
+                None,
+                start,
+            )
+            .next_back()
+        })
 }
 
 fn prompts_in_rows(
@@ -497,31 +498,23 @@ fn rendered_row_info(
     screen: &Screen,
     rendered_row: u64,
 ) -> Option<RenderedRowInfo<'_>> {
-    let mut base = screen.archive.row_base();
-    for block in screen.archive.blocks() {
+    if let Some((base, block)) = screen.archive.blocks_from(rendered_row).next() {
         let block_rows = screen::command_block_rendered_rows_len(block) as u64;
-        if rendered_row < base + block_rows {
-            let local = rendered_row.checked_sub(base)?;
-            return Some(RenderedRowInfo {
-                row: &block.grid.rows[local as usize],
-                rows: &block.grid.rows,
-                local: local as usize,
-                len: block_rows as usize,
-                archived_finish: block.finished.map(|point| TextPoint {
-                    row: base + point.row as u64,
-                    col: point.col as u32,
-                }),
-                archived_duration: block.duration,
-            });
-        }
-        base += block_rows;
-        if rendered_row == base {
-            return None;
-        }
-        base += 1;
+        let local = rendered_row.checked_sub(base)? as usize;
+        return Some(RenderedRowInfo {
+            row: block.grid.rows.get(local)?,
+            rows: &block.grid.rows,
+            local,
+            len: block_rows as usize,
+            archived_finish: block.finished.map(|point| TextPoint {
+                row: base + point.row as u64,
+                col: point.col as u32,
+            }),
+            archived_duration: block.duration,
+        });
     }
 
-    let active_base = base + screen.grid.total_popped as u64;
+    let active_base = screen::active_block_document_base(screen);
     let local = rendered_row.checked_sub(active_base)? as usize;
     let active_rows = screen::active_block_rendered_rows_len(screen);
     if local >= active_rows {
@@ -2102,7 +2095,7 @@ mod tests {
         term.process(b"\r\n\x1b]133;A\x07$ ");
         assert!(!term.metadata.command_metas.contains_key(&new_prompt));
         assert_eq!(
-            term.active.archive.blocks().last().unwrap().duration,
+            term.active.archive.blocks().back().unwrap().duration,
             Some(duration)
         );
     }

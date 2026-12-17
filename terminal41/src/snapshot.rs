@@ -388,12 +388,8 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
     let mut rows = Vec::with_capacity(total_rows as usize);
     debug_span!("copying visible rows").in_scope(|| {
         let archive = &terminal.active.archive;
-        let history_visible = (rendered_view_top as usize) < archive.rendered_rows();
-        let mut blocks = history_visible
-            .then(|| crate::screen::completed_document_blocks(&terminal.active))
-            .into_iter()
-            .flatten()
-            .peekable();
+        let first = archive.row_base() + u64::from(rendered_view_top);
+        let mut blocks = archive.blocks_from(first).peekable();
         // rendered_row adds recycled grid rows when computing the document ID.
         let active_base = archive.row_base() + archive.rendered_rows() as u64;
         for row in 0..rendered_terminal_rows {
@@ -408,8 +404,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
                 let view = page_view.as_ref().unwrap_or(&terminal.viewport);
                 snapshot_alternate_row(terminal, view, row, generation)
             } else {
-                let document_row =
-                    archive.row_base() + u64::from(rendered_view_top) + u64::from(row);
+                let document_row = first + u64::from(row);
                 while let Some(&(base, block)) = blocks.peek() {
                     let next =
                         base + crate::screen::command_block_rendered_rows_len(block) as u64 + 1;

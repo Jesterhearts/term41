@@ -2,7 +2,6 @@ use super::CommandBlock;
 use super::Screen;
 use super::Viewport;
 use super::active_block_rendered_rows_len_for_viewport;
-use super::command_block_rendered_rows_len;
 
 /// Document row of the first retained active row. Recycled active rows leave
 /// a gap after the completed blocks so surviving active rows keep their IDs.
@@ -16,15 +15,7 @@ pub(crate) fn active_block_document_base(screen: &Screen) -> u64 {
 pub(crate) fn completed_document_blocks(
     screen: &Screen
 ) -> impl Iterator<Item = (u64, &CommandBlock)> {
-    screen
-        .archive
-        .blocks()
-        .iter()
-        .scan(screen.archive.row_base(), |base, block| {
-            let start = *base;
-            *base += command_block_rendered_rows_len(block) as u64 + 1;
-            Some((start, block))
-        })
+    screen.archive.blocks_from(screen.archive.row_base())
 }
 
 /// Convert a retained document index to an active block index. Completed rows
@@ -71,6 +62,43 @@ mod tests {
     use super::*;
     use crate::selection::active_screen_row_at_viewport_row;
     use crate::test_support::TestTerm;
+
+    fn check_block_index(screen: &Screen) {
+        let archive = &screen.archive;
+        let mut base = archive.row_base();
+        for block in archive.blocks() {
+            let separator = base + block.grid.rows.len() as u64;
+            for row in base..=separator {
+                let (start, found) = archive.blocks_from(row).next().unwrap();
+                assert_eq!(start, base);
+                assert!(std::ptr::eq(found, block));
+                assert_eq!(archive.blocks_through(row).next_back().unwrap().0, base);
+            }
+            base = separator + 1;
+        }
+        assert_eq!(base, archive.row_base() + archive.rendered_rows() as u64);
+        assert!(archive.blocks_from(base).next().is_none());
+    }
+
+    #[test]
+    fn archive_index_tracks_eviction_reflow_and_clear() {
+        let mut term = TestTerm::new(10, 3, 20, 16, 8);
+        for _ in 0..40 {
+            term.process(b"abcdefghi\x1b]133;A\x07");
+            check_block_index(&term.active);
+        }
+        assert!(term.active.archive.row_base() > 0);
+        for cols in [4, 12] {
+            term.resize(cols, 3);
+            assert!(term.active.archive.blocks().len() > 1);
+            check_block_index(&term.active);
+        }
+        term.process(b"\x1b[3J");
+        assert!(term.active.archive.blocks().is_empty());
+        check_block_index(&term.active);
+        term.process(b"more\x1b]133;A\x07");
+        check_block_index(&term.active);
+    }
 
     #[test]
     fn document_rows_preserve_separators_and_skip_evicted_and_recycled_rows() {

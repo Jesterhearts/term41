@@ -41,18 +41,13 @@ pub(super) fn rendered_row_ref(
     screen: &Screen,
     rendered_row: u64,
 ) -> Option<&Row> {
-    let idx = rendered_row;
-    for (base, block) in screen::completed_document_blocks(screen) {
-        let block_rows = screen::command_block_rendered_rows_len(block) as u64;
-        if idx < base + block_rows {
-            let local = idx.checked_sub(base)? as usize;
-            return block.grid.rows.get(local);
-        }
-        if idx == base + block_rows {
-            return None;
-        }
+    if let Some((base, block)) = screen.archive.blocks_from(rendered_row).next() {
+        return block
+            .grid
+            .rows
+            .get(rendered_row.checked_sub(base)? as usize);
     }
-    let local = idx.checked_sub(screen::active_block_document_base(screen))? as usize;
+    let local = rendered_row.checked_sub(screen::active_block_document_base(screen))? as usize;
     screen.grid.rows.get(local)
 }
 

@@ -1901,7 +1901,7 @@ mod integration_tests {
         term.active
             .archive
             .blocks()
-            .first()
+            .front()
             .map_or(0, |block| super::command_block_rendered_rows_len(block) + 1)
     }
 
@@ -2313,7 +2313,7 @@ mod integration_tests {
             assert_eq!(image.clip_bottom_row, None);
 
             term.process(b"\r\x1b]133;A\x07next");
-            let block = term.active.archive.blocks().last().unwrap();
+            let block = term.active.archive.blocks().back().unwrap();
             assert_eq!(block.grid.rows.len(), 3);
             assert_eq!(block.images.len(), 1);
             assert_eq!(term.cursor(), (0, 4));
@@ -2415,7 +2415,7 @@ mod integration_tests {
         );
 
         term.process(b"\x1b]133;A\x07next");
-        let block = term.active.archive.blocks().last().unwrap();
+        let block = term.active.archive.blocks().back().unwrap();
         assert_eq!(block.grid.rows.len(), 4);
         assert_eq!(block.images.len(), 1);
         assert_eq!(term.active.archive.rendered_rows(), 5);

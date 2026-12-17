@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -18,6 +19,8 @@ use crate::selection::SelectionMode;
 
 #[derive(Debug)]
 pub(crate) struct CommandBlock {
+    // Absolute starts survive front eviction. Width reflow recomputes them.
+    base: u64,
     pub grid: Grid,
     pub images: BTreeMap<u64, PlacedImage>,
     pub duration: Option<Duration>,
@@ -34,7 +37,7 @@ pub(crate) fn command_block_rendered_rows_len(block: &CommandBlock) -> usize {
 /// screen; alternate screens keep an empty archive.
 #[derive(Debug, Default)]
 pub(crate) struct CommandArchive {
-    blocks: Vec<CommandBlock>,
+    blocks: VecDeque<CommandBlock>,
     /// Sum of retained block heights, including one separator per block.
     rendered_rows: usize,
     /// Document row of the first retained block. Advance it on eviction so
@@ -54,8 +57,32 @@ struct ArchivedKittyAnchors {
 }
 
 impl CommandArchive {
-    pub(crate) fn blocks(&self) -> &[CommandBlock] {
+    pub(crate) fn blocks(&self) -> &VecDeque<CommandBlock> {
         &self.blocks
+    }
+
+    /// Start with the block containing `row` (including its separator), or
+    /// the first retained block if `row` was evicted.
+    pub(crate) fn blocks_from(
+        &self,
+        row: u64,
+    ) -> impl Iterator<Item = (u64, &CommandBlock)> {
+        let first = if row >= self.row_base + self.rendered_rows as u64 {
+            self.blocks.len()
+        } else if row <= self.row_base {
+            0
+        } else {
+            self.blocks.partition_point(|block| block.base <= row) - 1
+        };
+        self.blocks.range(first..).map(|block| (block.base, block))
+    }
+
+    pub(crate) fn blocks_through(
+        &self,
+        row: u64,
+    ) -> impl DoubleEndedIterator<Item = (u64, &CommandBlock)> {
+        let end = self.blocks.partition_point(|block| block.base <= row);
+        self.blocks.range(..end).map(|block| (block.base, block))
     }
 
     pub(crate) fn rendered_rows(&self) -> usize {
@@ -75,6 +102,7 @@ impl CommandArchive {
     ) {
         let prompt_markers = command_block_prompt_markers(&grid);
         let block = CommandBlock {
+            base: self.row_base + self.rendered_rows as u64,
             grid,
             images,
             duration,
@@ -82,7 +110,7 @@ impl CommandArchive {
             prompt_markers,
         };
         self.rendered_rows += command_block_rendered_rows_len(&block) + 1;
-        self.blocks.push(block);
+        self.blocks.push_back(block);
         *self.kitty_anchors.get_mut() = None;
     }
 
@@ -161,6 +189,7 @@ impl CommandArchive {
         let mut completed_rows = 0;
         let mut new_top = None;
         for block in &mut self.blocks {
+            block.base = self.row_base + completed_rows as u64;
             let old_rows = command_block_rendered_rows_len(block);
             let row_here = old_top.filter(|&row| row <= old_rows);
             let reading_row = row_here.filter(|&row| row < old_rows);
