@@ -35,7 +35,7 @@ fn terminal_texture(
         min_filter: wgpu::FilterMode::Nearest,
         ..Default::default()
     });
-    let texture = create_terminal_layer_texture(device, format, width, height);
+    let texture = create_layer_texture(device, format, width, height, "terminal_layer");
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("terminal_layer"),
@@ -115,14 +115,15 @@ impl TerminalLayer {
     }
 }
 
-pub(super) fn create_terminal_layer_texture(
+pub(super) fn create_layer_texture(
     device: &wgpu::Device,
     format: TextureFormat,
     width: u32,
     height: u32,
+    label: &str,
 ) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("terminal_layer"),
+        label: Some(label),
         size: wgpu::Extent3d {
             width: width.max(1),
             height: height.max(1),

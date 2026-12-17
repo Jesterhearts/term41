@@ -9,11 +9,9 @@ use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
-use std::thread::Thread;
 
 use commands41::CommandEditor;
 use config41::Config;
@@ -35,7 +33,6 @@ use crate::app::WindowEventSender;
 use crate::app::WindowProxy;
 use crate::output_recording::RecorderControl;
 use crate::output_recording::RecordingEnd;
-use crate::unpark_thread_if_started;
 use crate::window_host::InputEndpoint;
 use crate::window_host::SessionShellHistory;
 use crate::window_host::Tab;
@@ -319,7 +316,7 @@ fn queue_permission_requests(
 }
 
 pub(crate) struct SessionView {
-    pub(crate) renderer: Arc<OnceLock<Thread>>,
+    pub(crate) renderer: Arc<term41::RenderWake>,
     pub(crate) startup_redraw: Option<WindowProxy>,
 }
 
@@ -327,7 +324,7 @@ pub(crate) fn notify_snapshot_ready(view: &SessionView) {
     if let Some(proxy) = &view.startup_redraw {
         proxy.send_event(WindowMessage::RequestStartupRedraw);
     }
-    unpark_thread_if_started(&view.renderer);
+    view.renderer.notify();
 }
 
 /// A live session, split by the thread that owns each half.
@@ -411,7 +408,7 @@ pub(crate) fn spawn_session(
     request: SessionRequest,
     config: &Config,
     fonts: &FontSystem,
-    render_thread_handle: Arc<OnceLock<Thread>>,
+    render_thread_handle: Arc<term41::RenderWake>,
     events: WindowEventSender,
 ) -> io::Result<Session> {
     let SessionRequest {
@@ -493,7 +490,7 @@ pub(crate) fn spawn_session(
                 notify_launch_command_exit(child_completion.as_ref(), status.as_ref());
                 *child_route.exit_status.lock() = status.map(|status| status.to_string());
                 child_route.exited.store(true, Ordering::Release);
-                unpark_thread_if_started(&child_route.view.lock().renderer);
+                child_route.view.lock().renderer.notify();
             },
         )
     })?;
@@ -585,7 +582,7 @@ pub(crate) fn spawn_session(
                 }
                 finish_recording.finish_session(RecordingEnd::from(end));
                 drain_route.output_drained.store(true, Ordering::Release);
-                unpark_thread_if_started(&drain_route.view.lock().renderer);
+                drain_route.view.lock().renderer.notify();
             }),
         );
         if result.is_err() {

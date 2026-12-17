@@ -89,6 +89,10 @@ fn becoming_visible_wakes_the_parked_renderer() {
     renderer.thread().unpark();
     renderer.join().unwrap();
     result.unwrap();
+    // Consuming the park token must not lose the redraw if a swapchain
+    // completion wakes the same thread.
+    assert!(host.render.thread_handle.take_redraw());
+    assert!(!host.render.thread_handle.redraw_requested());
 }
 
 #[test]

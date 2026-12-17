@@ -461,12 +461,18 @@ frame. Use `term41_pacing=debug` for buffer stalls alone.
 To locate a slow render call, run
 `RUST_LOG=term41_pacing=trace,term41_render=trace term41 > render.log`. Match `thread` and `frame`
 on a slow `hardware iteration` to the spans for that redraw. Compare `time.busy` for scene setup,
-surface acquisition, background updates, geometry preparation and upload, command encoding,
-submission, and presentation. This time includes blocking waits and nested spans. For example,
-`acquire_frame` includes `get_current_texture`. The renderer picks the latest due wallpaper frame in
-`advance_background` after acquisition, so check the same redraw for a long wait. The `render_frame`
-span includes this update, while `render_us` excludes `background_us`. Detailed tracing adds
-overhead, so capture short runs.
+background updates, geometry preparation and upload, command encoding, submission, and presentation.
+This time includes blocking waits and nested spans. The `render_frame` span includes the wallpaper
+update in `advance_background`, while `render_us` excludes `background_us`.
+
+`acquire_frame` starts a request for a surface image and selects one of two offscreen textures. Look
+for `get_current_texture` on the acquisition thread. Its wait can overlap several redraws. The
+renderer keeps updating the wallpaper and drawing offscreen during that wait. Once an image is
+available, the renderer copies the newest redraw to it and calls `present`. If the image arrives
+late, look for `present_pending` outside `hardware_frame`. This copies the prepared texture without
+another render iteration unless new work or an animation deadline requires a fresh frame. After a
+timeout, animation pauses until the surface responds to a retry. Detailed tracing adds overhead, so
+capture short runs.
 
 When a wallpaper paste uses native clipboard image conversion, term41 accepts up to 128 MiB of RGBA
 pixels. The clipboard helper also caps its memory use during conversion on Linux and Windows. On

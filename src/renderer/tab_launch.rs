@@ -1,11 +1,9 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -76,7 +74,7 @@ fn spawn_tab_launch_worker(
     worker: TabLaunchWorker<'static>,
     focus_request: u64,
     deadline: Instant,
-    wake: Arc<OnceLock<Thread>>,
+    wake: Arc<term41::RenderWake>,
     prepare: impl FnOnce(&dyn Fn() -> std::io::Result<()>) -> std::io::Result<session::Session>
     + Send
     + 'static,
@@ -103,7 +101,7 @@ fn spawn_tab_launch_worker(
             if finished_at < deadline && !worker_canceled.load(Ordering::Acquire) {
                 let _ = finished.send((finished_at, result));
                 drop(worker);
-                crate::unpark_thread_if_started(&wake);
+                wake.notify();
             }
         })?;
     Ok(PendingTabLaunch {

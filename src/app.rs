@@ -34,7 +34,6 @@ use crate::instance::Master;
 use crate::instance::Server;
 use crate::renderer::RenderEvent;
 use crate::session;
-use crate::unpark_thread_if_started;
 use crate::window_host::DetachedTab;
 use crate::window_host::TabAttachment;
 use crate::window_host::TabDestination;
@@ -518,7 +517,7 @@ impl AppHost {
             let thread_handle = host.render.thread_handle.clone();
             self.recover_transfer_endpoints(address, &mut host);
             drop(host);
-            unpark_thread_if_started(&thread_handle);
+            thread_handle.notify();
             self.recover_transfers_to(address);
             self.cancel_moves_from(address);
         }
@@ -809,7 +808,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 self.refresh_pending_wallpapers();
                 for host in self.windows.values() {
                     host.render.config_reload.store(true, Ordering::Release);
-                    unpark_thread_if_started(&host.render.thread_handle);
+                    host.render.thread_handle.notify();
                 }
             }
             AppEvent::StartupWallpaperReady => self.refresh_pending_wallpapers(),

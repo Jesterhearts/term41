@@ -1131,7 +1131,7 @@ impl WindowHost {
                     present_startup_frame(self, &window);
                 }
                 if self.startup.presenter.is_none() {
-                    unpark_thread_if_started(&self.render.thread_handle);
+                    self.render.thread_handle.notify();
                 }
                 return;
             }
@@ -1177,7 +1177,7 @@ impl WindowHost {
                 self.window_occluded = occluded;
                 sync_window_visibility(self);
                 if !occluded {
-                    unpark_thread_if_started(&self.render.thread_handle);
+                    self.render.thread_handle.notify();
                 }
                 return;
             }

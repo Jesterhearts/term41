@@ -27,9 +27,7 @@ pub(crate) fn send(
     ev: RenderEvent,
 ) {
     let _ = render.event_tx.send(ev);
-    if let Some(thread) = render.thread_handle.get() {
-        thread.unpark();
-    }
+    render.thread_handle.notify();
 }
 
 pub(crate) fn active_input_target(input: &mut InputRuntime) -> Option<&mut InputEndpoint> {
@@ -276,9 +274,7 @@ pub(crate) fn notify_interaction_changed(
                 .is_some_and(super::shell_editing_active)
         });
     publish_active_input_snapshot(input);
-    if let Some(thread) = render.thread_handle.get() {
-        thread.unpark();
-    }
+    render.thread_handle.notify();
     if startup.presenter.is_some()
         && let Some(window) = window
     {

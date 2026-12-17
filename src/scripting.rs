@@ -4,13 +4,11 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
-use std::thread::Thread;
 
 use arc_swap::ArcSwap;
 use config41::ScriptPermissions;
@@ -52,7 +50,7 @@ pub fn script_cleanup_pending() -> bool {
 
 struct SupervisorLifetime {
     live: Arc<AtomicBool>,
-    render_thread: Arc<OnceLock<Thread>>,
+    render_thread: Arc<crate::RenderWake>,
 }
 
 impl Drop for SupervisorLifetime {
@@ -60,9 +58,7 @@ impl Drop for SupervisorLifetime {
         self.live.store(false, Ordering::Release);
         LIVE_SUPERVISORS.fetch_sub(1, Ordering::AcqRel);
         // A worker can exit without publishing output to wake the renderer.
-        if let Some(thread) = self.render_thread.get() {
-            thread.unpark();
-        }
+        self.render_thread.notify();
     }
 }
 
@@ -169,7 +165,7 @@ impl ScriptRuntime {
     pub fn discover(
         scripts_dir: Option<PathBuf>,
         permissions: &BTreeMap<String, ScriptPermissions>,
-        render_thread_handle: Arc<OnceLock<Thread>>,
+        render_thread_handle: Arc<crate::RenderWake>,
     ) -> Self {
         let mut runtime = Self::default();
         runtime.reload(scripts_dir, permissions, render_thread_handle);
@@ -180,7 +176,7 @@ impl ScriptRuntime {
         &mut self,
         scripts_dir: Option<PathBuf>,
         permissions: &BTreeMap<String, ScriptPermissions>,
-        render_thread_handle: Arc<OnceLock<Thread>>,
+        render_thread_handle: Arc<crate::RenderWake>,
     ) {
         let disabled = scripts_dir.is_none();
         self.discovery
@@ -359,7 +355,7 @@ fn spawn_script(
     script: ScriptFile,
     worker_source: std::io::Result<String>,
     permissions: ScriptPermissions,
-    render_thread_handle: Arc<OnceLock<Thread>>,
+    render_thread_handle: Arc<crate::RenderWake>,
 ) -> ScriptHandle {
     let (tx, rx) = mpsc::sync_channel(1);
     let output = Arc::new(ArcSwap::from_pointee(ScriptOutput::default()));
@@ -377,10 +373,8 @@ fn spawn_script(
     if let Err(e) = builder.spawn(move || {
         let _lifetime = lifetime;
         let report = |message| {
-            if publish_script_output_if_changed(&thread_output, message)
-                && let Some(thread) = render_thread_handle.get()
-            {
-                thread.unpark();
+            if publish_script_output_if_changed(&thread_output, message) {
+                render_thread_handle.notify();
             }
         };
         if let Err(error) = worker_executable().and_then(|executable| {
@@ -397,11 +391,7 @@ fn spawn_script(
                 permissions,
                 &rx,
                 &report,
-                &|| {
-                    if let Some(thread) = render_thread_handle.get() {
-                        thread.unpark();
-                    }
-                },
+                &|| render_thread_handle.notify(),
             )
         }) {
             report(ScriptOutput {

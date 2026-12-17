@@ -143,7 +143,7 @@ pub(crate) fn apply_terminal_effects(
     }
     if bell && host.input.active_tab == Some(tab_id) {
         host.render.input_state.lock().pending_bell = Some(tab_id);
-        unpark_thread_if_started(&host.render.thread_handle);
+        host.render.thread_handle.notify();
     }
     if let Some(exit) = command_finished {
         super::notifications::command_finished(host, tab_id, Some(exit.into()));

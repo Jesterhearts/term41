@@ -7,7 +7,6 @@ use std::panic::catch_unwind;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
@@ -112,7 +111,7 @@ pub(crate) struct PreparedWindow {
     umask: Option<u16>,
     config: config41::Config,
     font_system: FontSystem,
-    render_thread_handle: Arc<OnceLock<thread::Thread>>,
+    render_thread_handle: Arc<term41::RenderWake>,
     tab_id: TabId,
     position: Option<WindowPosition>,
     command: Option<Option<LaunchCommand>>,
@@ -595,7 +594,7 @@ fn prepare_window(
             config.font_supersampling,
         )
     });
-    let render_thread_handle = Arc::new(OnceLock::new());
+    let render_thread_handle = Arc::default();
     let (tab_id, position, command) = match start {
         WindowStart::Transfer { id, position } => (id, position, None),
         WindowStart::Session(command) => (session::next_tab_id(), None, Some(command)),

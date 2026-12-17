@@ -34,6 +34,13 @@ fn device_loss_wakes_every_registered_render_host() {
 }
 
 #[cfg(target_os = "linux")]
+fn ready_frame(renderer: &mut Renderer) -> AcquiredFrame {
+    let frame = renderer.acquire_frame().expect("start Wayland frame");
+    renderer.acquisition.wait_until_ready();
+    frame
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires a Wayland compositor and graphics adapter"]
 fn wayland_frames() {
@@ -47,6 +54,8 @@ fn wayland_frames() {
         .build()
         .expect("connect to a running Wayland compositor");
     initial_screen_uniform_matches_the_configured_surface(&event_loop);
+    resize_during_acquisition(&event_loop);
+    late_acquisition_presents_only_the_latest_dialog(&event_loop);
     consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes(&event_loop);
     open_menus_emit_no_completion_foreground_or_background_geometry(&event_loop);
     geometry_tests::visible_blinking_text_schedules_its_next_phase(&event_loop);
@@ -55,6 +64,108 @@ fn wayland_frames() {
     frozen_terminal_retries_incomplete_rows(&event_loop);
     terminal_rows_reuse_pixels_after_an_oversized_glyph(&event_loop);
     changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(&event_loop);
+}
+
+#[cfg(target_os = "linux")]
+fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_loop::EventLoop<()>) {
+    use renderer41::Dialog;
+    use renderer41::PermissionModal;
+    use renderer41::card::ConsentGeometry;
+
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    let size = PhysicalSize::new(48 * fonts.cell_width, 14 * fonts.cell_height);
+    let started = Instant::now();
+    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
+    let surface = renderer.surface.clone();
+    let (release, gate) = std::sync::mpsc::channel();
+    renderer.acquisition = acquisition::Acquisition::spawn(move || {
+        gate.recv_timeout(Duration::from_secs(5)).unwrap();
+        surface.get_current_texture()
+    })
+    .unwrap();
+    let consent = ConsentGeometry {
+        cell: (fonts.cell_width as f32, fonts.cell_height as f32),
+        surface: (
+            renderer.surface_config.width as f32,
+            renderer.surface_config.height as f32,
+        ),
+        tab_bar_h: 0.0,
+    };
+    let old = PermissionModal::new("old request".into());
+    let latest = PermissionModal::new("new request".into());
+    let approved = |modal: &PermissionModal| {
+        modal.approval_ready(consent, Instant::now() + Duration::from_secs(1))
+    };
+    let snap = snapshot(48, 14);
+    for modal in [&old, &latest] {
+        let target = renderer.acquire_frame().unwrap();
+        let overlays = Overlays {
+            dialog: Some(Dialog::Permission(modal.clone())),
+            ..Default::default()
+        };
+        assert!(
+            renderer
+                .render(
+                    target,
+                    &mut fonts,
+                    TabId(1),
+                    &[],
+                    &snap,
+                    &[],
+                    SmolStr::default(),
+                    &WindowControls {
+                        hovered: None,
+                        maximized: false,
+                        tab_menu: None
+                    },
+                    None,
+                    overlays,
+                    None,
+                    false,
+                    started,
+                )
+                .is_none()
+        );
+        assert!(renderer.has_pending_frame());
+        assert!(!approved(modal));
+    }
+    release.send(()).unwrap();
+    renderer.acquisition.wait_until_ready();
+    assert!(renderer.present_pending().is_some());
+    assert!(!approved(&old));
+    assert!(approved(&latest));
+    assert!(renderer.present_pending().is_none());
+}
+
+#[cfg(target_os = "linux")]
+fn resize_during_acquisition(event_loop: &winit::event_loop::EventLoop<()>) {
+    let mut renderer = wayland_renderer(
+        event_loop,
+        PhysicalSize::new(80, 64),
+        Instant::now(),
+        PowerPreference::default(),
+    );
+    let first = renderer.acquire_frame().unwrap();
+    let second = renderer.acquire_frame().unwrap();
+    assert_ne!(first.0, second.0);
+    let third = ready_frame(&mut renderer);
+    assert_eq!(first.0, third.0);
+    renderer.resize(PhysicalSize::new(96, 72));
+    let resized = ready_frame(&mut renderer);
+    assert_eq!(resized.0.texture().width(), 96);
+    assert!(!renderer.present_if_ready(&resized.0));
+    assert_eq!(renderer.frame_retry_wait(), Some(Duration::ZERO));
+    let next = ready_frame(&mut renderer);
+    assert!(renderer.present_if_ready(&next.0));
+    assert!(!renderer.finish_acquisition(wgpu::CurrentSurfaceTexture::Timeout, &next.0));
+    assert!(renderer.surface_occluded());
+    assert!(renderer.frame_retry_wait().is_some());
+    let resumed = renderer.acquire_frame().unwrap_or_else(|| {
+        renderer.acquisition.wait_until_ready();
+        renderer.acquire_frame().unwrap()
+    });
+    assert!(renderer.present_if_ready(&resumed.0));
+    assert!(!renderer.surface_occluded());
 }
 
 #[cfg(target_os = "linux")]
@@ -340,7 +451,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
     );
     terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
     let mut render_frame = |r: &mut Renderer, snap: &TermSnapshot, ms, images: &[VisibleImage]| {
-        let frame = r.acquire_frame().expect("acquire Wayland frame");
+        let frame = ready_frame(r);
         let presented = r.render(
             frame,
             &mut fonts,
@@ -351,7 +462,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
             SmolStr::default(),
             &controls,
             None,
-            &Overlays::default(),
+            Overlays::default(),
             None,
             false,
             start + Duration::from_millis(ms),
@@ -689,7 +800,7 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
         tab_bar_h: 0.0,
     };
     let mut render = |renderer: &mut Renderer| {
-        let frame = renderer.acquire_frame().expect("acquire permission frame");
+        let frame = ready_frame(renderer);
         assert!(
             renderer
                 .render(
@@ -702,7 +813,10 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
                     SmolStr::default(),
                     &controls,
                     None,
-                    &overlays,
+                    Overlays {
+                        dialog: Some(Dialog::Permission(modal.clone())),
+                        ..Default::default()
+                    },
                     None,
                     false,
                     started,
@@ -757,7 +871,7 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
     term.process(b"\x1b[2$~\x1b[?25lX");
     let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let mut render = |renderer: &mut Renderer, snap: &TermSnapshot, frozen| {
-        let frame = renderer.acquire_frame().expect("acquire glyph retry frame");
+        let frame = ready_frame(renderer);
         assert!(
             renderer
                 .render(
@@ -774,7 +888,7 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
                         tab_menu: None,
                     },
                     None,
-                    &Overlays::default(),
+                    Overlays::default(),
                     None,
                     frozen,
                     started,
@@ -835,7 +949,7 @@ fn terminal_rows_reuse_pixels_after_an_oversized_glyph(
     let snap = snapshots.read();
     assert_eq!(snap.rows[0].cells[1], font41::encode_drcs_cell(0).unwrap());
     for repaints_rows in [true, false] {
-        let frame = renderer.acquire_frame().expect("acquire glyph frame");
+        let frame = ready_frame(&mut renderer);
         assert!(
             renderer
                 .render(
@@ -852,7 +966,7 @@ fn terminal_rows_reuse_pixels_after_an_oversized_glyph(
                         tab_menu: None,
                     },
                     None,
-                    &Overlays::default(),
+                    Overlays::default(),
                     None,
                     false,
                     started,
@@ -1043,7 +1157,7 @@ fn changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(
     term.process(b"\x1b[?25lAA\r\nBB\r\nCC\r\nDD\r\nEE");
     let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let mut render = |renderer: &mut Renderer, snap: &TermSnapshot| {
-        let frame = renderer.acquire_frame().expect("acquire glyph retry frame");
+        let frame = ready_frame(renderer);
         assert!(
             renderer
                 .render(
@@ -1060,7 +1174,7 @@ fn changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(
                         tab_menu: None,
                     },
                     None,
-                    &Overlays::default(),
+                    Overlays::default(),
                     None,
                     false,
                     started,

@@ -699,7 +699,7 @@ pub(crate) struct RenderRuntime {
     pub(crate) input_state: Arc<Mutex<InputState>>,
     pub(crate) event_tx: mpsc::Sender<RenderEvent>,
     pub(crate) transfer_tx: mpsc::Sender<TabTransfer>,
-    pub(crate) thread_handle: Arc<OnceLock<std::thread::Thread>>,
+    pub(crate) thread_handle: Arc<term41::RenderWake>,
     pub(crate) event_proxy: WindowProxy,
     pub(crate) config_reload: Arc<AtomicBool>,
 }

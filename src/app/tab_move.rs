@@ -10,7 +10,6 @@ use super::launch::WindowStart;
 use super::launch::presentation_failure;
 use super::tab_drop::WindowPosition;
 use crate::session::SessionView;
-use crate::unpark_thread_if_started;
 use crate::window_host::DetachedTab;
 use crate::window_host::TabAttachment;
 use crate::window_host::TabDestination;
@@ -85,7 +84,7 @@ impl AppHost {
         if host.render.transfer_tx.send(transfer).is_err() {
             return false;
         }
-        unpark_thread_if_started(&host.render.thread_handle);
+        host.render.thread_handle.notify();
         true
     }
 
@@ -397,7 +396,7 @@ impl AppHost {
         }
         let host = self.windows.get_mut(&target.id).unwrap();
         host.finish_attached_tab(id, activated_at);
-        unpark_thread_if_started(&host.render.thread_handle);
+        host.render.thread_handle.notify();
         if source != target
             && let Some(window) = &host.window
         {
@@ -409,7 +408,7 @@ impl AppHost {
             self.pending_moves.insert(id, pending);
         } else {
             drop(pending);
-            unpark_thread_if_started(&host.render.thread_handle);
+            host.render.thread_handle.notify();
             self.complete_tab_move(source, target);
         }
     }
@@ -509,7 +508,7 @@ impl AppHost {
             self.complete_tab_move(source, target);
         }
         if let Some(host) = self.live_window(target) {
-            unpark_thread_if_started(&host.render.thread_handle);
+            host.render.thread_handle.notify();
         }
     }
 

@@ -155,7 +155,6 @@ fn only_confirmed_reload_trims_existing_scrollback() {
 #[cfg(all(test, unix))]
 mod tests {
     use std::sync::Arc;
-    use std::sync::OnceLock;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -212,7 +211,7 @@ mod tests {
                 presented: Mutex::default(),
                 captured_selection: Default::default(),
                 view: Mutex::new(crate::session::SessionView {
-                    renderer: Arc::new(OnceLock::new()),
+                    renderer: Arc::default(),
                     startup_redraw: None,
                 }),
                 exited: Default::default(),

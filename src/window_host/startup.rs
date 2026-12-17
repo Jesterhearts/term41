@@ -15,7 +15,6 @@ use crate::renderer::grid::fit_startup_tab;
 use crate::renderer::tab_presentation::InteractionPresentation;
 use crate::renderer::tab_presentation::PresentedTabBar;
 use crate::renderer::tab_presentation::TabBarPresentation;
-use crate::unpark_thread_if_started;
 
 pub(crate) const MAX_PRESENT_FAILURES: u8 = 3;
 
@@ -133,7 +132,7 @@ pub(crate) fn present_startup_frame(
         }
     };
     if presenter.sync_loaded_fonts() && host.startup.release_tx.is_none() {
-        unpark_thread_if_started(&host.render.thread_handle);
+        host.render.thread_handle.notify();
     }
     let Some(tab) = host.input.endpoints.get(&tab_id) else {
         return false;

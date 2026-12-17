@@ -6,12 +6,12 @@ use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
-use std::thread::Thread;
 use std::time::Duration;
 use std::time::SystemTime;
 
@@ -46,7 +46,7 @@ struct Scan {
     unread: VecDeque<ScriptFile>,
     busy: VecDeque<ScriptFile>,
     permissions: BTreeMap<String, ScriptPermissions>,
-    render_thread: Arc<OnceLock<Thread>>,
+    render_thread: Arc<crate::RenderWake>,
 }
 
 struct Listing {
@@ -96,7 +96,7 @@ pub(super) struct ScriptSource {
     pub file: ScriptFile,
     pub source: io::Result<Option<String>>,
     pub permissions: ScriptPermissions,
-    pub render_thread: Arc<OnceLock<Thread>>,
+    pub render_thread: Arc<crate::RenderWake>,
 }
 
 impl Discovery {
@@ -104,7 +104,7 @@ impl Discovery {
         &mut self,
         directory: Option<PathBuf>,
         permissions: &BTreeMap<String, ScriptPermissions>,
-        render_thread: Arc<OnceLock<Thread>>,
+        render_thread: Arc<crate::RenderWake>,
     ) {
         if let Some(scan) = &self.current {
             scan.revision.fetch_add(1, Ordering::AcqRel);
@@ -609,15 +609,13 @@ fn source_generation(path: &Path) -> Option<SourceGeneration> {
 
 fn spawn_io<T: Send + 'static>(
     name: &str,
-    render_thread: Arc<OnceLock<Thread>>,
+    render_thread: Arc<crate::RenderWake>,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<mpsc::Receiver<T>> {
     let (ready, receiver) = mpsc::channel();
     thread::Builder::new().name(name.into()).spawn(move || {
         let _ = ready.send(job());
-        if let Some(thread) = render_thread.get() {
-            thread.unpark();
-        }
+        render_thread.notify();
     })?;
     Ok(receiver)
 }

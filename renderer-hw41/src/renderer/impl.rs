@@ -55,6 +55,7 @@ use crate::renderer::glyph_atlas::GlyphAtlasResources;
 use crate::renderer::image_atlas::ImageAtlas;
 use crate::renderer::image_atlas::ImageAtlasResources;
 
+mod acquisition;
 mod chrome;
 mod cursor;
 mod frame;
@@ -118,13 +119,27 @@ pub struct PresentedFrame {
     pub surface_width: u32,
 }
 
+struct ComposedFrame {
+    source: wgpu::TextureView,
+    overlays: Overlays,
+    presentation: PresentedFrame,
+    dialog_text_complete: bool,
+    geometry: renderer41::card::ConsentGeometry,
+    gutter: f32,
+}
+
 pub struct Renderer {
     app_started: Instant,
     device: wgpu::Device,
     device_lost: Arc<DeviceFailure>,
     surface_failed: bool,
     queue: wgpu::Queue,
-    surface: wgpu::Surface<'static>,
+    acquisition: acquisition::Acquisition,
+    surface: Arc<wgpu::Surface<'static>>,
+    resize_pending: bool,
+    targets: Option<[wgpu::TextureView; 2]>,
+    composed: Option<ComposedFrame>,
+    blitter: wgpu::util::TextureBlitter,
     surface_config: wgpu::SurfaceConfiguration,
     surface_view_format: wgpu::TextureFormat,
 
@@ -180,9 +195,8 @@ pub struct Renderer {
     uploads: RendererUploads,
 }
 
-/// A swapchain image for the next call to [`Renderer::render`] on the
-/// renderer that acquired it.
-pub struct AcquiredFrame(wgpu::SurfaceTexture, wgpu::TextureView);
+/// An offscreen target for the next call to [`Renderer::render`].
+pub struct AcquiredFrame(wgpu::TextureView);
 
 fn surface_size_supported(
     device: &wgpu::Device,
@@ -647,7 +661,16 @@ impl Renderer {
             surface_config.width,
             surface_config.height,
         );
+        let surface = Arc::new(surface);
+        let acquisition = acquisition::Acquisition::new(surface.clone())
+            .inspect_err(|err| error!("gpu: cannot start surface acquisition: {err}"))
+            .ok()?;
         let renderer = Self {
+            acquisition,
+            resize_pending: false,
+            targets: None,
+            composed: None,
+            blitter: wgpu::util::TextureBlitter::new(&device, surface_view_format),
             app_started,
             device_lost,
             surface_failed: false,
@@ -701,9 +724,16 @@ impl Renderer {
             self.surface_failed = true;
             return;
         }
+        if (self.surface_config.width, self.surface_config.height) != (size.width, size.height) {
+            self.targets = None;
+        }
         self.surface_config.width = size.width;
         self.surface_config.height = size.height;
-        self.surface.configure(&self.device, &self.surface_config);
+        // wgpu forbids configuring while a swapchain image is alive.
+        self.resize_pending = self.acquisition.pending();
+        if !self.resize_pending {
+            self.surface.configure(&self.device, &self.surface_config);
+        }
         self.update_screen_size();
         if self.terminal_layer.resize(
             &self.device,
@@ -963,7 +993,7 @@ impl Renderer {
 
     pub fn frame_retry_wait(&self) -> Option<Duration> {
         // Notice a release even if other work consumed the thread's wake.
-        if self.glyph_atlas.capacity_ready() {
+        if self.lost_device_or_surface() || self.glyph_atlas.capacity_ready() {
             return Some(Duration::ZERO);
         }
         self.frame_retry_at
@@ -1012,61 +1042,134 @@ impl Renderer {
         );
     }
 
-    /// Acquire the next swapchain image. This is where vsync blocks - call
-    /// it BEFORE locking the terminal so the lock isn't held during the wait.
-    /// Returns `None` when a frame is unavailable. Outdated surfaces are
-    /// reconfigured here; an unusable surface triggers the software fallback.
+    /// Start one acquisition and rotate offscreen targets without waiting for
+    /// vsync. The queue orders each blit before the next reuse of its source.
     pub fn acquire_frame(&mut self) -> Option<AcquiredFrame> {
+        self.composed = None;
+        if self.lost_device_or_surface() {
+            return None;
+        }
         let _acquire = tracing::trace_span!(target: "term41_render", "acquire_frame").entered();
         self.glyph_atlas.cancel_capacity_wait();
         self.frame_retry_at = None;
+        self.acquisition.request();
+        // Some backends time out instead of reporting an occluded window.
+        // Probe the surface before resuming animation in either case.
+        if self.surface_occluded && !self.resize_pending {
+            match self.acquisition.probe()? {
+                Ok(()) => {}
+                Err(status) => {
+                    self.handle_surface_failure(status);
+                    return None;
+                }
+            }
+        }
         self.surface_occluded = false;
-        let texture = tracing::trace_span!(target: "term41_render", "get_current_texture")
-            .in_scope(|| self.surface.get_current_texture());
+        let targets = self.targets.get_or_insert_with(|| {
+            std::array::from_fn(|_| {
+                layers::create_layer_texture(
+                    &self.device,
+                    self.surface_view_format,
+                    self.surface_config.width,
+                    self.surface_config.height,
+                    "offscreen frame",
+                )
+                .create_view(&Default::default())
+            })
+        });
+        targets.swap(0, 1);
+        Some(AcquiredFrame(targets[0].clone()))
+    }
+
+    fn present_if_ready(
+        &mut self,
+        source: &wgpu::TextureView,
+    ) -> bool {
+        let Some(texture) = self.acquisition.poll() else {
+            return false;
+        };
+        if std::mem::take(&mut self.resize_pending)
+            && !matches!(
+                texture,
+                wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Validation
+            )
+        {
+            // Vulkan can retain a discarded image until its swapchain is
+            // replaced. Reconfigure immediately, before another acquisition.
+            drop(texture);
+            self.surface.configure(&self.device, &self.surface_config);
+            self.frame_retry_at = Some(Instant::now());
+            return false;
+        }
+        self.finish_acquisition(texture, source)
+    }
+
+    fn finish_acquisition(
+        &mut self,
+        texture: wgpu::CurrentSurfaceTexture,
+        source: &wgpu::TextureView,
+    ) -> bool {
         let frame = match texture {
             wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
-            wgpu::CurrentSurfaceTexture::Outdated => {
-                self.surface.configure(&self.device, &self.surface_config);
-                self.frame_retry_at = Some(Instant::now() + Duration::from_millis(16));
-                None
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            status => {
+                self.handle_surface_failure(status);
+                return false;
             }
-            failure @ (wgpu::CurrentSurfaceTexture::Lost
-            | wgpu::CurrentSurfaceTexture::Validation) => {
-                error!("surface error: {failure:?}");
-                self.surface_failed = true;
-                std::thread::current().unpark();
-                None
-            }
-            wgpu::CurrentSurfaceTexture::Timeout => {
-                self.frame_retry_at = Some(Instant::now() + Duration::from_millis(16));
-                None
-            }
-            wgpu::CurrentSurfaceTexture::Occluded => {
-                self.surface_occluded = true;
-                None
-            }
-        };
-        let Some(frame) = frame else {
-            // An expired blink deadline would otherwise retry without parking.
-            let retry_at = Instant::now() + renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
-            self.cursor_blink_deadline = self.cursor_blink_deadline.max(retry_at);
-            self.text_blink_deadline = self
-                .text_blink_deadline
-                .map(|deadline| deadline.max(retry_at));
-            return None;
         };
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
             format: Some(self.surface_view_format),
             ..Default::default()
         });
-        Some(AcquiredFrame(frame, view))
+        let mut encoder = self.device.create_command_encoder(&Default::default());
+        self.blitter.copy(&self.device, &mut encoder, source, &view);
+        let submitted = self.queue.submit([encoder.finish()]).is_some();
+        drop(view);
+        tracing::trace_span!(target: "term41_render", "present")
+            .in_scope(|| self.queue.present(frame));
+        self.surface_failed |= !submitted;
+        !self.lost_device_or_surface()
+    }
+
+    fn handle_surface_failure(
+        &mut self,
+        texture: wgpu::CurrentSurfaceTexture,
+    ) {
+        match texture {
+            failure @ (wgpu::CurrentSurfaceTexture::Lost
+            | wgpu::CurrentSurfaceTexture::Validation) => {
+                error!("surface error: {failure:?}");
+                self.surface_failed = true;
+                std::thread::current().unpark();
+            }
+            wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Timeout => {
+                self.surface_occluded = matches!(texture, wgpu::CurrentSurfaceTexture::Timeout);
+                if matches!(texture, wgpu::CurrentSurfaceTexture::Outdated) {
+                    self.surface.configure(&self.device, &self.surface_config);
+                }
+                self.frame_retry_at = Some(Instant::now() + Duration::from_millis(16));
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                self.surface_occluded = true;
+            }
+            _ => unreachable!("successful acquisition passed to failure handler"),
+        };
+        // An expired blink deadline would otherwise retry without parking.
+        let retry_at = Instant::now() + renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
+        self.cursor_blink_deadline = self.cursor_blink_deadline.max(retry_at);
+        self.text_blink_deadline = self
+            .text_blink_deadline
+            .map(|deadline| deadline.max(retry_at));
     }
 
     pub fn lost_device_or_surface(&self) -> bool {
         self.surface_failed || self.device_lost.failed()
     }
 
+    /// Submit the scene and present it if an image is available. When
+    /// `has_pending_frame` is true, retry with `present_pending` or start a
+    /// newer frame to supersede it. Only a successful presentation returns
+    /// metadata and acknowledges the captured dialog.
     pub fn render(
         &mut self,
         acquired: AcquiredFrame,
@@ -1078,13 +1181,13 @@ impl Renderer {
         new_tab_text: SmolStr,
         controls: &WindowControls,
         gutter_popup: Option<&GutterPopup>,
-        overlays: &Overlays,
+        overlays: Overlays,
         command_editor: Option<&commands41::CommandLineView>,
         suspend_terminal_area: bool,
         blink_sampled_at: Instant,
     ) -> Option<PresentedFrame> {
         let prepare = tracing::trace_span!(target: "term41_render", "prepare_geometry").entered();
-        let overlays = overlays.resolve();
+        let resolved = overlays.resolve();
         let mut layout = frame::frame_layout(self, font_system, tabs, snap);
         let block_y_offset_rows = apply_terminal_layout_offsets(&mut layout, snap);
         if suspend_terminal_area {
@@ -1165,7 +1268,7 @@ impl Renderer {
             controls,
             visible_images,
             gutter_popup,
-            &overlays,
+            &resolved,
             command_editor,
             &layout,
             &deep_image_coverage,
@@ -1174,15 +1277,15 @@ impl Renderer {
         );
         self.terminal_rows = terminal_rows;
         drop(prepare);
-        frame::submit_render_passes(
+        let submitted = frame::submit_render_passes(
             self,
-            (acquired.0, acquired.1),
+            &acquired.0,
             geometry,
             under_text_image_geometry,
             middle_image_geometry,
             over_text_image_geometry,
         );
-        let presented = !self.lost_device_or_surface();
+        self.surface_failed |= !submitted;
         let consent_geometry = renderer41::card::ConsentGeometry {
             cell: (
                 font_system.cell_width as f32,
@@ -1194,24 +1297,69 @@ impl Renderer {
             ),
             tab_bar_h: layout.tab_bar_h,
         };
-        overlays.acknowledge_presentation(
-            presented && dialog_text_complete,
-            consent_geometry,
-            layout.gutter_px,
+        self.image_atlas.end_frame();
+        self.glyph_atlas.end_frame();
+        if !submitted {
+            return None;
+        }
+        self.composed = Some(ComposedFrame {
+            source: acquired.0,
+            overlays,
+            presentation: PresentedFrame {
+                ime_anchor,
+                surface_width: self.surface_config.width,
+            },
+            geometry: consent_geometry,
+            gutter: layout.gutter_px,
+            dialog_text_complete,
+        });
+        self.present_pending()
+    }
+
+    /// A completed acquisition can be consumed without rebuilding the scene.
+    pub fn presentation_ready(&self) -> bool {
+        self.acquisition.ready()
+    }
+
+    pub fn surface_width(&self) -> u32 {
+        self.surface_config.width
+    }
+
+    pub fn has_pending_frame(&self) -> bool {
+        self.composed.is_some()
+    }
+
+    /// Invalidate the scene without canceling the in-flight surface request.
+    pub fn discard_pending_frame(&mut self) {
+        self.composed = None;
+    }
+
+    pub fn loading_background(&self) -> bool {
+        self.background_load.is_some()
+    }
+
+    /// Retry the last submitted frame with the overlays captured for it.
+    pub fn present_pending(&mut self) -> Option<PresentedFrame> {
+        let composed = self.composed.take()?;
+        if !self.present_if_ready(&composed.source) {
+            if self.acquisition.pending() {
+                self.composed = Some(composed);
+            }
+            return None;
+        }
+        composed.overlays.resolve().acknowledge_presentation(
+            composed.dialog_text_complete,
+            composed.geometry,
+            composed.gutter,
             Instant::now(),
         );
-        self.image_atlas.end_frame();
-        let capacity_missed = presented && self.glyph_atlas.capacity_missed();
+        let capacity_missed = self.glyph_atlas.capacity_missed();
         self.frame_retry_at =
             glyph_retry_deadline(&mut self.glyph_retries, capacity_missed, Instant::now());
         if capacity_missed && self.frame_retry_at.is_none() {
             self.glyph_atlas.notify_on_capacity();
         }
-        self.glyph_atlas.end_frame();
-        presented.then_some(PresentedFrame {
-            ime_anchor,
-            surface_width: self.surface_config.width,
-        })
+        Some(composed.presentation)
     }
 
     /// Rebuild this window's layer. Raster keys already include DPI-dependent

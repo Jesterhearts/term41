@@ -593,12 +593,12 @@ pub(super) fn upload_render_geometry(
 
 pub(super) fn submit_render_passes(
     renderer: &mut Renderer,
-    acquired: (wgpu::SurfaceTexture, wgpu::TextureView),
+    view: &wgpu::TextureView,
     geometry: RenderGeometry,
     under_text_image_geometry: ImageGeometry,
     middle_image_geometry: ImageGeometry,
     over_text_image_geometry: ImageGeometry,
-) {
+) -> bool {
     let upload = tracing::trace_span!(target: "term41_render", "upload_geometry").entered();
     upload_render_geometry(
         renderer,
@@ -609,14 +609,13 @@ pub(super) fn submit_render_passes(
     );
     drop(upload);
     let encode = tracing::trace_span!(target: "term41_render", "encode_commands").entered();
-    let (frame, view) = acquired;
     let mut encoder = renderer
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
 
     update_terminal_layer(renderer, &mut encoder);
 
-    encode_terminal_scene(&mut encoder, &view, &TerminalScene::from_renderer(renderer));
+    encode_terminal_scene(&mut encoder, view, &TerminalScene::from_renderer(renderer));
 
     // Finish drawing each layer's text before the next layer's backgrounds
     // so an opaque popup can cover a terminal overlay completely.
@@ -637,7 +636,7 @@ pub(super) fn submit_render_passes(
         .iter()
         .any(|(bg, fg)| bg.has_indices || fg.is_drawable())
     {
-        let mut pass = color_pass(&mut encoder, &view, "overlay_pass", wgpu::LoadOp::Load);
+        let mut pass = color_pass(&mut encoder, view, "overlay_pass", wgpu::LoadOp::Load);
         for (bg, fg) in overlay_layers {
             draw_bg_upload(
                 &mut pass,
@@ -659,9 +658,7 @@ pub(super) fn submit_render_passes(
     let commands = tracing::trace_span!(target: "term41_render", "finish_encoder")
         .in_scope(|| encoder.finish());
     tracing::trace_span!(target: "term41_render", "queue_submit")
-        .in_scope(|| renderer.queue.submit(Some(commands)));
-    tracing::trace_span!(target: "term41_render", "present")
-        .in_scope(|| renderer.queue.present(frame));
+        .in_scope(|| renderer.queue.submit(Some(commands)).is_some())
 }
 
 pub(super) struct TerminalScene<'a> {

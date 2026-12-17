@@ -13,13 +13,13 @@ mod tab_ui;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::Weak;
 use std::sync::atomic::AtomicBool;
 #[cfg(feature = "hardware-accelerated")]
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+#[cfg(feature = "hardware-accelerated")]
 use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -96,7 +96,7 @@ use crate::window_host::report_unhandled_action;
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "hardware-accelerated")] {
-        use renderer_hw41::{AcquiredFrame, Renderer, WindowControls};
+        use renderer_hw41::{AcquiredFrame, PresentedFrame, Renderer, WindowControls};
         use renderer41::{TAB_SPARK_INTERVAL, should_suspend_terminal_area};
         use renderer41::paint::tab_spark_animates;
         use terminal41::VisibleImage;
@@ -109,7 +109,7 @@ const FRAME_DURATION: Duration = Duration::from_millis(1000 / 60);
 
 #[cfg(feature = "hardware-accelerated")]
 fn acquire_with_background(renderer: &mut Renderer) -> Option<(AcquiredFrame, Duration)> {
-    // Vsync can block long enough for a newer wallpaper frame to become due.
+    // Overlap swapchain acquisition with wallpaper upload and composition.
     let acquired = renderer.acquire_frame()?;
     let start =
         tracing::enabled!(target: "term41_pacing", tracing::Level::TRACE).then(Instant::now);
@@ -200,9 +200,20 @@ impl RenderRestartSettings {
     }
 }
 
+#[cfg(feature = "hardware-accelerated")]
+struct TabPresentation {
+    id: TabId,
+    route: Arc<session::SessionRoute>,
+    frame: PreparedTerminalFrame,
+    tab_bar: PresentedTabBar,
+    spark: bool,
+}
+
 pub struct RenderHost {
     #[cfg(feature = "hardware-accelerated")]
     renderer: Option<Renderer>,
+    #[cfg(feature = "hardware-accelerated")]
+    pending_tab: Option<TabPresentation>,
     event_rx: mpsc::Receiver<RenderEvent>,
     transfer_rx: mpsc::Receiver<TabTransfer>,
     config_reload: Arc<AtomicBool>,
@@ -246,7 +257,7 @@ pub struct RenderHost {
     /// Window handle, persisted after the first frame so IME requests
     /// (`set_ime_cursor_area`) can be issued from event handlers.
     window: Option<Arc<Window>>,
-    render_thread_handle: Arc<OnceLock<Thread>>,
+    render_thread_handle: Arc<term41::RenderWake>,
 
     /// Last pixel position/size we handed to `set_ime_cursor_area`. Used to
     /// skip redundant calls - winit queues each one to the main thread, so
@@ -691,7 +702,7 @@ impl RenderHost {
         font_system: FontSystem,
         config: Config,
         input_state: Arc<Mutex<InputState>>,
-        render_thread_handle: Arc<OnceLock<Thread>>,
+        render_thread_handle: Arc<term41::RenderWake>,
         initial_tab_id: TabId,
         launch_directory: Option<PathBuf>,
     ) -> Self {
@@ -703,6 +714,8 @@ impl RenderHost {
         Self {
             #[cfg(feature = "hardware-accelerated")]
             renderer: None,
+            #[cfg(feature = "hardware-accelerated")]
+            pending_tab: None,
             event_rx,
             transfer_rx,
             config_reload,
@@ -818,7 +831,7 @@ impl RenderHost {
             return Ok(());
         };
 
-        prepared.subscribe_device_loss(&self.render_thread_handle);
+        prepared.subscribe_device_loss(self.render_thread_handle.thread_handle());
         #[cfg(target_os = "macos")]
         let surface = {
             let (reply, result) = mpsc::sync_channel(1);
@@ -891,12 +904,30 @@ impl RenderHost {
         let mut last_frame_time = Instant::now();
         loop {
             if !first_frame {
-                self.wait_for_work(self.next_render_wait(last_frame_time.elapsed()));
+                let mut wait = self.next_render_wait(last_frame_time.elapsed());
+                if self.render_thread_handle.redraw_requested()
+                    || (self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(Renderer::presentation_ready)
+                        && (!self.tabs.is_empty() || self.can_present_empty_window()))
+                {
+                    wait = Some(Duration::ZERO);
+                }
+                self.wait_for_work(wait);
             }
-            last_frame_time = Instant::now();
+            let start = Instant::now();
             first_frame = false;
-
-            self.sync_loaded_font_metrics();
+            let redraw = self.render_thread_handle.take_redraw();
+            let fonts_changed = self.sync_loaded_font_metrics();
+            if !redraw && !fonts_changed && self.finish_pending_frame(last_frame_time.elapsed()) {
+                continue;
+            }
+            last_frame_time = start;
+            self.pending_tab = None;
+            if let Some(renderer) = &mut self.renderer {
+                renderer.discard_pending_frame();
+            }
 
             if !self.session_tick() {
                 break;
@@ -1245,7 +1276,7 @@ impl RenderHost {
         self.should_exit
     }
 
-    fn sync_loaded_font_metrics(&mut self) {
+    fn sync_loaded_font_metrics(&mut self) -> bool {
         let generation = self.font_system.font_generation();
         let changed = self.font_system.sync_loaded_fonts();
         let cell_width = self.font_system.cell_width;
@@ -1263,7 +1294,7 @@ impl RenderHost {
             });
         }
         if !changed {
-            return;
+            return false;
         }
         if generation == self.font_system.font_generation() {
             // Fallback only changes text choices. The software presenter
@@ -1271,11 +1302,12 @@ impl RenderHost {
             for tab in &self.tabs {
                 tab.terminal.lock().set_grapheme_fonts(&self.font_system);
             }
-            return;
+            return true;
         }
         self.reset_glyph_atlas();
         self.sync_tab_font_dimensions();
         self.sync_software_layout();
+        true
     }
 
     #[cfg(feature = "hardware-accelerated")]
@@ -1304,12 +1336,23 @@ impl RenderHost {
         let output = tab.snapshot_output.lock();
         let snap = output.output_buffer();
         let cursor_blinks = terminal_cursor_blinks(snap);
-        let terminal_frozen = self.terminal_area_suspended || snap.synchronized_update_active;
+        let (suspended, spark, images) = match &self.pending_tab {
+            Some(tab) => (
+                tab.frame.mode().is_frozen(),
+                tab.spark,
+                &tab.frame.scene.images,
+            ),
+            None => (
+                self.terminal_area_suspended,
+                self.tab_spark_visible,
+                &self.last_visible_images,
+            ),
+        };
+        let terminal_frozen = suspended || snap.synchronized_update_active;
         drop(output);
-        let image = self
-            .last_visible_images
+        let image = images
             .iter()
-            .filter(|_| !self.terminal_area_suspended)
+            .filter(|_| !suspended)
             .filter_map(|image| image.next_frame_in)
             .min();
         terminal_blink_wait(
@@ -1321,7 +1364,7 @@ impl RenderHost {
         .chain(animation_frame_wait(
             last_frame_duration,
             bell,
-            self.tab_spark_visible,
+            spark,
             image,
         ))
         .chain(renderer.background_frame_wait())
@@ -1480,7 +1523,7 @@ impl RenderHost {
         }
         let (sender, receiver) = mpsc::sync_channel(1);
         let (release_staging, staging_released) = mpsc::channel();
-        let render_thread = std::thread::current();
+        let render_thread = self.render_thread_handle.clone();
         let generation = begin_wallpaper_paste();
         let canceled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker_canceled = canceled.clone();
@@ -1493,7 +1536,7 @@ impl RenderHost {
                     .ok()
                     .map(|paste| paste.file.retain_staging());
                 let _ = sender.send(result);
-                render_thread.unpark();
+                render_thread.notify();
                 if let Some(staging) = staging {
                     let _ = staging_released.recv();
                     drop(staging);
@@ -1914,6 +1957,38 @@ impl RenderHost {
     // -- Per-frame rendering ------------------------------------------------
 
     #[cfg(feature = "hardware-accelerated")]
+    fn finish_pending_frame(
+        &mut self,
+        elapsed: Duration,
+    ) -> bool {
+        let Some(renderer) = self.renderer.as_ref() else {
+            return false;
+        };
+        // A single wake can cover both an acquisition and new work. Prefer a
+        // fresh scene when a deadline or an independent loader also fired.
+        if !renderer.has_pending_frame()
+            || !renderer.presentation_ready()
+            || renderer.loading_background()
+            || renderer.lost_device_or_surface()
+            || self.config_reload.load(Ordering::Acquire)
+            || self.tab_launch_wait() == Some(Duration::ZERO)
+            || self.next_render_wait(elapsed) == Some(Duration::ZERO)
+        {
+            return false;
+        }
+        let _span = tracing::trace_span!(target: "term41_render", "present_pending").entered();
+        let tab = self.pending_tab.take();
+        if let Some(presented) = self.renderer.as_mut().and_then(Renderer::present_pending) {
+            if let Some(tab) = tab {
+                self.record_tab_presentation(tab, presented);
+            } else {
+                self.record_empty_presentation();
+            }
+        }
+        true
+    }
+
+    #[cfg(feature = "hardware-accelerated")]
     fn can_present_empty_window(&self) -> bool {
         // A software frame may have been shown before the GPU took over.
         self.launch_presented || self.input_state.lock().last_presented_tab.is_some()
@@ -1939,13 +2014,15 @@ impl RenderHost {
             self.config.new_tab_text.clone(),
             &controls,
             None,
-            &Default::default(),
+            Default::default(),
             None,
             false,
             Instant::now(),
         );
         if presented.is_some() {
             self.record_empty_presentation();
+        } else {
+            self.last_rendered_tab_id = None;
         }
         Some(background)
     }
@@ -2040,9 +2117,7 @@ impl RenderHost {
             frame.captured_selection.as_ref(),
         );
         drop(prepare);
-        // Vulkan can retain an acquired image if we drop it without presenting
-        // it. Prepare the terminal scene first, then check for repaint requests
-        // from installing a new wallpaper before reusing the terminal layer.
+        // Installing a new wallpaper can invalidate the terminal layer.
         let (acquired, background) = acquire_with_background(renderer)?;
         let suspend_terminal_area = should_suspend_terminal_area(
             active_tab_id,
@@ -2077,43 +2152,72 @@ impl RenderHost {
             self.config.new_tab_text.clone(),
             &controls,
             interaction.gutter_popup.as_ref(),
-            &interaction.overlays,
+            interaction.overlays,
             interaction.command_editor.as_ref(),
             suspend_terminal_area,
             frame.scene.blink_sampled_at,
         );
-        frame.commit_if_presented(&tab.route, presented.is_some());
-        if let Some(presented) = presented {
-            self.tab_spark_visible = tab_spark_animates(
+        let width = renderer.surface_width();
+        let presentation = TabPresentation {
+            id: active_tab_id,
+            route: tab.route.clone(),
+            frame,
+            spark: tab_spark_animates(
                 &tab_infos,
-                (presented.surface_width as f32, self.window_size.1 as f32),
+                (width as f32, self.window_size.1 as f32),
                 self.font_system.cell_width as f32,
                 renderer41::layout::tab_bar_height(self.font_system.cell_height) as f32,
-            );
-            self.terminal_area_suspended = frozen;
-            self.last_rendered_tab_id = Some(active_tab_id);
-            let tab_bar = PresentedTabBar::new(
-                presented.surface_width,
+            ),
+            tab_bar: PresentedTabBar::new(
+                width,
                 self.font_system.cell_width,
                 self.font_system.cell_height,
                 tab_slots,
                 &tab_infos,
-            );
-            {
-                let mut state = self.input_state.lock();
-                state.last_presented_tab = Some(active_tab_id);
-                state.presented_tab_bar = Some(tab_bar);
+            ),
+        };
+        if let Some(presented) = presented {
+            self.record_tab_presentation(presentation, presented);
+        } else {
+            // The cached layer may now differ from the last presented scene.
+            self.last_rendered_tab_id = None;
+            if renderer.has_pending_frame() {
+                self.pending_tab = Some(presentation);
             }
-            if frame.acknowledge_launch(&mut self.launch_presented) {
-                tracing::debug!("Presented first GPU frame");
-                self.proxy
-                    .send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
-            }
-            self.last_visible_images = frame.scene.images;
-            self.painted_captured_selection = frame.captured_selection;
-            self.update_ime_cursor_area(presented.ime_anchor);
         }
         Some(background)
+    }
+
+    #[cfg(feature = "hardware-accelerated")]
+    fn record_tab_presentation(
+        &mut self,
+        tab: TabPresentation,
+        presented: PresentedFrame,
+    ) {
+        let TabPresentation {
+            id: active_tab_id,
+            route,
+            frame,
+            tab_bar,
+            spark,
+        } = tab;
+        frame.commit_if_presented(&route, true);
+        self.tab_spark_visible = spark;
+        self.terminal_area_suspended = frame.mode().is_frozen();
+        self.last_rendered_tab_id = Some(active_tab_id);
+        {
+            let mut state = self.input_state.lock();
+            state.last_presented_tab = Some(active_tab_id);
+            state.presented_tab_bar = Some(tab_bar);
+        }
+        if frame.acknowledge_launch(&mut self.launch_presented) {
+            tracing::debug!("Presented first GPU frame");
+            self.proxy
+                .send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
+        }
+        self.last_visible_images = frame.scene.images;
+        self.painted_captured_selection = frame.captured_selection;
+        self.update_ime_cursor_area(presented.ime_anchor);
     }
 
     fn update_script_status(
@@ -3566,7 +3670,7 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
             },
             &config,
             &renderer.font_system,
-            Arc::new(std::sync::OnceLock::from(std::thread::current())),
+            renderer.render_thread_handle.clone(),
             window.render.event_proxy.event_sender(),
         )
         .unwrap();

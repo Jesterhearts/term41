@@ -43,7 +43,7 @@ impl WindowHost {
         }
         state.tab_drop_slot = slot;
         drop(state);
-        crate::unpark_thread_if_started(&self.render.thread_handle);
+        self.render.thread_handle.notify();
         if let Some(window) = &self.window {
             window.request_redraw();
         }
