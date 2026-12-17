@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -7,6 +6,7 @@ use super::directory::DirectoryAction;
 use super::split_key_value;
 use super::split_osc;
 use crate::CommandMeta;
+use crate::CommandMetas;
 use crate::Row;
 use crate::ShellIntegrationPhase;
 use crate::hex;
@@ -801,7 +801,7 @@ pub(super) fn apply(
     on_alt_screen: bool,
     current_prompt_row: &mut Option<u64>,
     shell_integration_phase: &mut ShellIntegrationPhase,
-    command_metas: &mut HashMap<u64, CommandMeta>,
+    command_metas: &mut CommandMetas,
 ) {
     if on_alt_screen {
         return;
@@ -965,7 +965,7 @@ fn parse_osc_633_command_line(args: &[u8]) -> Option<String> {
 pub(super) fn apply_command_line_metadata(
     command_line: String,
     current_prompt_row: Option<u64>,
-    command_metas: &mut HashMap<u64, CommandMeta>,
+    command_metas: &mut CommandMetas,
 ) {
     let Some(prompt_abs) = current_prompt_row else {
         return;

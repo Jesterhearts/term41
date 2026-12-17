@@ -93,6 +93,30 @@ impl std::ops::DerefMut for CommandMetas {
 }
 
 impl CommandMetas {
+    /// Editing a command cannot change the row used to find it.
+    pub fn get_mut(
+        &mut self,
+        row: &u64,
+    ) -> Option<&mut CommandMeta> {
+        self.entries.get_mut(row)
+    }
+
+    /// A prompt can reuse an earlier row after a grid reset.
+    pub fn insert(
+        &mut self,
+        row: u64,
+        meta: CommandMeta,
+    ) -> Option<CommandMeta> {
+        self.retained_from = self.retained_from.min(row);
+        self.entries.insert(row, meta)
+    }
+
+    /// Start a new command block with its own absolute row numbering.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.retained_from = 0;
+    }
+
     pub(crate) fn retire_before(
         &mut self,
         first: u64,
@@ -147,6 +171,7 @@ fn retiring_commands_handles_evictions_and_reused_row_numbers() {
         assert!(commands.contains_key(&5));
     }
     commands.insert(2, CommandMeta::new());
+    assert_eq!(commands.retained_from, 2);
     commands.retire_before(5);
     assert_eq!(commands.len(), 2);
     commands.insert(1, CommandMeta::new());
@@ -154,6 +179,45 @@ fn retiring_commands_handles_evictions_and_reused_row_numbers() {
     assert!(commands.contains_key(&1));
     commands.retire_before(2);
     assert!(!commands.contains_key(&1));
+    commands.clear();
+    assert_eq!(commands.retained_from, 0);
+    assert!(commands.is_empty());
+}
+
+#[test]
+fn shell_markers_preserve_the_eviction_boundary_until_the_grid_restarts() {
+    let mut term = crate::test_support::TestTerm::new(20, 3, 1, 16, 8);
+    term.process(b"\r\n\r\n\r\n\r\n\x1b]133;A\x07$ \x1b]133;B\x07\r");
+    let first = term.active.grid.total_popped as u64;
+    assert!(first > 0);
+    let prompt = term.metadata.current_prompt_row.unwrap();
+    // Dispatch before settlement so a redundant rescan cannot hide a reset.
+    for marker in [
+        b"133;A".as_slice(),
+        b"133;B",
+        b"633;E;echo",
+        b"133;C",
+        b"133;D;0",
+    ] {
+        crate::osc::handle_osc(
+            marker,
+            vtepp::OscTerminator::Bell,
+            &mut term.inner,
+            &mut term.effects,
+        );
+        assert_eq!(term.metadata.command_metas.retained_from, first);
+    }
+    let meta = &term.metadata.command_metas[&prompt];
+    assert_eq!(meta.untrusted_command_line.as_deref(), Some("echo"));
+    assert!(meta.started_at.is_some() && meta.finished_at.is_some());
+
+    // The next prompt needs live output to archive before it resets the grid.
+    term.process(b"\r\n\r\n\r\n\r\noutput");
+    assert!(!term.metadata.command_metas.contains_key(&prompt));
+    term.process(b"\x1b]133;A\x07");
+    assert_eq!(term.metadata.current_prompt_row, Some(0));
+    assert!(term.metadata.command_metas.contains_key(&0));
+    assert_eq!(term.metadata.command_metas.retained_from, 0);
 }
 
 pub(crate) struct CommandMetaPositions {
