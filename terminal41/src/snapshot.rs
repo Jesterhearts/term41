@@ -594,13 +594,41 @@ fn snapshot_grid_row(
 ) -> RowSnapshot {
     let cols = grid_row.line_attr.display_cols(terminal.viewport.cols);
 
-    let text_hit = |c| {
+    let absolute = rendered_row.or(active_absolute_row).unwrap();
+    let mut selected = vec![false; cols as usize];
+    let mut matched = vec![false; cols as usize];
+    let mut active_match = vec![false; cols as usize];
+    let search = &terminal.search;
+    let highlight = search.active && !search.results_pending() && !search.matches.is_empty();
+    if terminal.selection.is_some() || highlight {
+        let limit = if highlight || terminal.search_selection_cells.is_some() {
+            crate::selection::search::searchable_cells(grid_row, terminal.viewport.cols).len()
+                as u32
+        } else {
+            cols
+        };
         let columns_per_cell = u32::from(grid_row.line_attr.text_layout().0.columns_per_cell());
-        let (offset, col) = grid_row.text_hit(c * columns_per_cell);
-        (u64::from(offset), col)
-    };
-    let matched_cols =
-        crate::selection::search::searchable_cells(grid_row, terminal.viewport.cols).len() as u32;
+        for index in 0..cols {
+            let (offset, col) = grid_row.text_hit(index * columns_per_cell);
+            let offset = u64::from(offset);
+            let index = index as usize;
+            let searchable = offset != 0 || col < limit;
+            if let Some(selection) = &terminal.selection
+                && (terminal.search_selection_cells.is_none() || searchable)
+            {
+                selected[index] = rendered_row.is_some_and(|id| {
+                    is_rendered_cell_selected(Some(selection), id.saturating_sub(offset), col)
+                }) || active_absolute_row.is_some_and(|id| {
+                    is_absolute_cell_selected(Some(selection), id.saturating_sub(offset), col)
+                });
+            }
+            if highlight && searchable {
+                let id = absolute.saturating_sub(offset);
+                matched[index] = is_absolute_cell_match(search, id, col);
+                active_match[index] = is_absolute_cell_active_match(search, id, col);
+            }
+        }
+    }
     let mut snapshot = RowSnapshot {
         screen_row: row,
         generation,
@@ -615,69 +643,14 @@ fn snapshot_grid_row(
         has_link: grid_row.links.iter().map(|l| l.is_some()).collect(),
         line_attr: grid_row.line_attr,
         sized_text: grid_row.sized_text.clone(),
-        selected: (0..cols)
-            .map(|c| {
-                let (offset, c) = text_hit(c);
-                if terminal.search_selection_cells.is_some() && offset == 0 && c >= matched_cols {
-                    return false;
-                }
-                rendered_row.is_some_and(|rendered_row| {
-                    is_rendered_cell_selected(
-                        terminal.selection.as_ref(),
-                        rendered_row.saturating_sub(offset),
-                        c,
-                    )
-                }) || active_absolute_row.is_some_and(|absolute_row| {
-                    is_absolute_cell_selected(
-                        terminal.selection.as_ref(),
-                        absolute_row.saturating_sub(offset),
-                        c,
-                    )
-                })
-            })
-            .collect(),
-        matched: (0..cols)
-            .map(|c| {
-                let (offset, c) = text_hit(c);
-                if offset == 0 && c >= matched_cols {
-                    return false;
-                }
-                rendered_row
-                    .or(active_absolute_row)
-                    .is_some_and(|absolute_row| {
-                        is_absolute_cell_match(
-                            &terminal.search,
-                            absolute_row.saturating_sub(offset),
-                            c,
-                        )
-                    })
-            })
-            .collect(),
-        active_match: (0..cols)
-            .map(|c| {
-                let (offset, c) = text_hit(c);
-                if offset == 0 && c >= matched_cols {
-                    return false;
-                }
-                rendered_row
-                    .or(active_absolute_row)
-                    .is_some_and(|absolute_row| {
-                        is_absolute_cell_active_match(
-                            &terminal.search,
-                            absolute_row.saturating_sub(offset),
-                            c,
-                        )
-                    })
-            })
-            .collect(),
+        selected,
+        matched,
+        active_match,
         prompt_start: grid_row.prompt_start,
         exit_status: grid_row.exit_status,
         block_separator: false,
         sticky_prompt: false,
-        selection_row: Some(crate::selection::CapturedRow::new(
-            grid_row,
-            rendered_row.or(active_absolute_row).unwrap(),
-        )),
+        selection_row: Some(crate::selection::CapturedRow::new(grid_row, absolute)),
     };
     normalize_snapshot_row(&mut snapshot, terminal.viewport.cols, &terminal.palette);
     snapshot
@@ -1366,7 +1339,12 @@ mod tests {
         term.update_search(SearchAction::Append("\u{754c}"));
         let snap = snapshot_terminal(&mut term.inner);
         assert_eq!(&snap.rows[0].matched[..3], &[true, true, false]);
+        assert_eq!(snap.rows[0].active_match, snap.rows[0].matched);
         term.update_search(SearchAction::Close);
+        let closed = snapshot_terminal(&mut term.inner);
+        assert_eq!(closed.rows[0].selected, snap.rows[0].matched);
+        assert_eq!(closed.rows[0].matched, [false; 5]);
+        assert_eq!(closed.rows[0].active_match, [false; 5]);
         assert_eq!(
             crate::selection::selection_text(term.selection(), term.active()).as_deref(),
             Some("\u{754c}")
