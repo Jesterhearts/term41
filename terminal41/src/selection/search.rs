@@ -71,6 +71,8 @@ pub struct SearchState {
     // A reflow can invalidate the entire index. Continue rebuilding it in
     // later snapshots rather than holding the terminal lock for a full scan.
     scan: Option<SearchScan>,
+    // Only the last row is likely to grow between successive snapshots.
+    tail: Option<WrappedTail>,
     scan_focus: Option<MatchSpan>,
     active_base: u64,
     results_pending: bool,
@@ -137,6 +139,9 @@ impl SearchState {
             && screen.grid.last_popped_wrapped
             && !screen::page_memory_active(screen);
         self.active_base = layout.active_base;
+        if screen_changed || self.restart || cut_wrapped_line {
+            self.tail = None;
+        }
         if screen_changed || self.restart {
             self.restart = false;
             changed |= !self.matches.is_empty();
@@ -185,7 +190,15 @@ impl SearchState {
                     Some(scan) if start >= scan.next => scan.end = scan.end.max(end),
                     scan => {
                         let end = scan.map_or(end, |scan| scan.end.max(scan.next).max(end));
-                        self.scan = Some(SearchScan::new(&self.query, start..end, true));
+                        let mut next = SearchScan::new(&self.query, start..end, true);
+                        if let Some(tail) = self.tail.take()
+                            && tail.row == start
+                            && start > layout.active_base
+                        {
+                            next.matcher.matched = tail.matched;
+                            next.rewind = false;
+                        }
+                        self.scan = Some(next);
                     }
                 }
             }
@@ -197,6 +210,7 @@ impl SearchState {
                 changed |= replace_matches(&mut self.matches, rows, matches);
             }
             if scan.done {
+                self.tail = scan.tail.take();
                 self.scan = None;
             }
         }
@@ -612,6 +626,7 @@ fn recompute_matches(
     let mut scan = SearchScan::new(&search.query, layout.first..layout.end, false);
     if let Some((_, matches)) = scan.advance(&search.query, screen, viewport, &layout, None) {
         search.matches = matches.into();
+        search.tail = scan.tail;
     }
 }
 
@@ -619,6 +634,7 @@ fn reset_scan(search: &mut SearchState) {
     search.restart = false;
     search.dirty_rows = None;
     search.scan = None;
+    search.tail = None;
     search.scan_focus = None;
     search.active_base = 0;
     search.results_pending = false;
@@ -696,12 +712,21 @@ impl SearchLayout {
 }
 
 #[derive(Debug)]
+struct WrappedTail {
+    row: u64,
+    // The prefix table depends only on the query. The partial match carries
+    // the column positions needed for hits that start in earlier rows.
+    matched: VecDeque<SelectionPoint>,
+}
+
+#[derive(Debug)]
 struct SearchScan {
     next: u64,
     end: u64,
     rewind: bool,
     done: bool,
     matcher: QueryMatcher,
+    tail: Option<WrappedTail>,
 }
 
 impl SearchScan {
@@ -716,6 +741,7 @@ impl SearchScan {
             rewind,
             done: false,
             matcher: QueryMatcher::new(query.as_bytes()),
+            tail: None,
         }
     }
 
@@ -774,7 +800,14 @@ impl SearchScan {
                 if self.next > start && expired() {
                     return Some((start..self.next, matches));
                 }
-                let row = &rows[local.start + (id - base) as usize];
+                let index = local.start + (id - base) as usize;
+                if id + 1 == layout.end && id > layout.active_base && rows[index - 1].wrapped {
+                    self.tail = Some(WrappedTail {
+                        row: id,
+                        matched: self.matcher.matched.clone(),
+                    });
+                }
+                let row = &rows[index];
                 self.matcher
                     .scan_row(query.as_bytes(), id, row, viewport.cols, &mut matches);
                 self.next = id + 1;
@@ -1192,6 +1225,28 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn growing_wrapped_line_needs_only_two_row_budgets_per_append() {
+        let mut term = TestTerm::new(4, 4, 100, 16, 8);
+        term.process(b"aaaaaaaa");
+        term.inner.update_search(SearchAction::Open);
+        term.inner.update_search(SearchAction::Append("aaaaaaa"));
+        term.inner.refresh_search_matches(None);
+        for _ in 0..64 {
+            term.process(b"aaaa");
+            for _ in 0..2 {
+                term.inner.refresh_search_matches(Some(Instant::now()));
+            }
+            assert!(!term.search.scan_pending());
+            let mut reference = SearchState {
+                query: "aaaaaaa".into(),
+                ..SearchState::default()
+            };
+            recompute_matches(&mut reference, term.active(), term.viewport());
+            assert_eq!(term.search.matches, reference.matches);
+        }
     }
 
     #[test]
