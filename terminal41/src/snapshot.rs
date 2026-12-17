@@ -383,8 +383,15 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
 
     let mut rows = Vec::new();
     debug_span!("copying visible rows").in_scope(|| {
-        let mut blocks = crate::screen::completed_document_blocks(&terminal.active).peekable();
-        let mut active_base = terminal.active.archive.row_base();
+        let archive = &terminal.active.archive;
+        let history_visible = (rendered_view_top as usize) < archive.rendered_rows();
+        let mut blocks = history_visible
+            .then(|| crate::screen::completed_document_blocks(&terminal.active))
+            .into_iter()
+            .flatten()
+            .peekable();
+        // rendered_row adds recycled grid rows when computing the document ID.
+        let active_base = archive.row_base() + archive.rendered_rows() as u64;
         for row in 0..rendered_terminal_rows {
             let generation = row_generation(&terminal.snapshot, row);
             if terminal.on_alt_screen {
@@ -394,14 +401,12 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
                 )));
                 continue;
             }
-            let document_row =
-                terminal.active.archive.row_base() + u64::from(rendered_view_top) + u64::from(row);
+            let document_row = archive.row_base() + u64::from(rendered_view_top) + u64::from(row);
             while let Some(&(base, block)) = blocks.peek() {
                 let next = base + crate::screen::command_block_rendered_rows_len(block) as u64 + 1;
                 if document_row < next {
                     break;
                 }
-                active_base = next;
                 blocks.next();
             }
             let rendered =
@@ -1909,6 +1914,19 @@ mod tests {
         term.process("\u{301}".as_bytes());
         term.process(b"\x1b[1 P");
         assert_eq!(term.visible_row(2).cells[3], "d");
+    }
+
+    #[test]
+    fn scrolling_across_the_last_separator_keeps_active_rows_aligned() {
+        let mut term = crate::test_support::TestTerm::new(5, 3, 20, 16, 8);
+        term.process(b"one\x1b]133;A\x07two\x1b]133;A\x07a\r\nb\r\nc");
+        let live = snapshot_terminal(&mut term.inner);
+        assert_eq!(snapshot_row_text(&live.rows[0]), "a    ");
+        term.set_viewport_offset(1);
+        let mixed = snapshot_terminal(&mut term.inner);
+        assert!(mixed.rows[0].block_separator);
+        assert_eq!(mixed.rows[1].selection_row, live.rows[0].selection_row);
+        assert_eq!(mixed.rows[1].cells, live.rows[0].cells);
     }
 
     #[test]
