@@ -121,6 +121,17 @@ impl Rotation {
         mut pixels: Vec<u8>,
     ) -> Vec<u8> {
         debug_assert_eq!(image.format(), PixelFormat::Rgba);
+        // A tightly packed plane already owns exactly the bytes playback
+        // needs. Keep the recycled destination for layouts that need packing.
+        if matches!(self, Self::None | Self::Half)
+            && image.as_packed().is_some_and(|plane| plane.len() == bytes)
+        {
+            let mut packed = image.into_raw();
+            if matches!(self, Self::Half) {
+                packed.as_chunks_mut::<4>().0.reverse();
+            }
+            return packed;
+        }
         let plane = &image.frame().image_planes()[0];
         let (width, height) = (image.width() as usize, image.height() as usize);
         pixels.clear();
@@ -633,6 +644,21 @@ mod tests {
     }
 
     #[test]
+    fn packed_rgba_transfers_the_decoder_allocation() {
+        let pixels = [1, 2, 3, 4, 5, 6, 7, 8];
+        for (rotation, expected) in [
+            (Rotation::None, pixels),
+            (Rotation::Half, [5, 6, 7, 8, 1, 2, 3, 4]),
+        ] {
+            let image = Image::from_rgba8(2, 1, pixels.to_vec()).unwrap();
+            let source = image.as_packed().unwrap().as_ptr();
+            let result = rotation.pack_rgba(image, 8, vec![0; 8]);
+            assert_eq!(result.as_ptr(), source);
+            assert_eq!(result, expected);
+        }
+    }
+
+    #[test]
     fn rotation_packs_padded_non_square_rgba_without_changing_byte_count() {
         let one = 1 << 16;
         let w = 1 << 30;
@@ -676,7 +702,10 @@ mod tests {
             let image = Image::from_video_frame(frame, &params).unwrap();
             let rotation = Rotation::from_matrix(matrix);
             assert_eq!(rotation.dimensions(3, 2), dimensions);
-            let result = rotation.pack_rgba(image, 24, Vec::new());
+            let recycled = vec![0; 24];
+            let buffer = recycled.as_ptr();
+            let result = rotation.pack_rgba(image, 24, recycled);
+            assert_eq!(result.as_ptr(), buffer);
             assert_eq!(result.len(), 24);
             assert_eq!(result.as_chunks::<4>().0, order.map(|index| pixels[index]));
         }
@@ -804,11 +833,9 @@ mod tests {
         // frame 1 of the next loop, not None.
         let f1 = reader.next_frame_looping().expect("frame 1");
         let f2 = reader.next_frame_looping().expect("frame 2");
-        let buffer = f2.0.as_ptr();
         assert_eq!(f2.0.len(), 8);
         let f3 = reader.next_frame_reusing(f2.0).expect("frame 1 of loop 2");
         assert!(!f3.known_opaque);
-        assert_eq!(f3.pixels.as_ptr(), buffer);
         assert_eq!(f1.0.len(), 8, "2×1 RGBA");
         assert_eq!(f3.pixels.len(), 8);
         // Loop restart should land on frame 1 again - same pixel data as f1.
