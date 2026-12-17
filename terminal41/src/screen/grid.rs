@@ -872,6 +872,67 @@ mod tests {
     // ── 1. Scroll region tests ──────────────────────────────────────
 
     #[test]
+    fn scroll_partial_region_across_ring_boundary_reuses_rows() {
+        for down in [false, true] {
+            let (mut grid, vp) =
+                make_grid_with_scrollback(1, 7, &['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H']);
+            for _ in 0..3 {
+                let row = grid.rows.pop_front().unwrap();
+                grid.rows.push_back(row);
+            }
+            assert_eq!(grid.rows.as_slices().0.len(), 5);
+            let discarded = if down { 5..7 } else { 2..4 };
+            let mut buffers = Vec::new();
+            for row in grid.rows.range_mut(discarded) {
+                row.cells.reserve(32);
+                buffers.push(row.cells.as_ptr());
+                row.prompt_start = true;
+                row.wrapped = true;
+                row.line_attr = crate::screen::row::LineAttr::DoubleWidth;
+            }
+            let blanks = if down {
+                grid.scroll_down_in_region(&vp, &mut BTreeMap::new(), 1, 5, 2);
+                assert_eq!(all_chars(&grid), ["D", "E", " ", " ", "F", "G", "H", "C"]);
+                2..4
+            } else {
+                grid.scroll_up_in_region(&vp, &mut BTreeMap::new(), 1, 5, 2);
+                assert_eq!(all_chars(&grid), ["D", "E", "H", "A", "B", " ", " ", "C"]);
+                5..7
+            };
+            assert_eq!(grid.rows.as_slices().0.len(), 5);
+            for row in grid.rows.range(blanks) {
+                assert!(buffers.contains(&row.cells.as_ptr()));
+                assert!(!row.prompt_start && !row.wrapped);
+                assert_eq!(row.line_attr, crate::screen::row::LineAttr::Normal);
+            }
+        }
+    }
+
+    #[test]
+    fn scroll_top_region_recycles_history_and_preserves_tail() {
+        let (mut grid, vp) = make_grid_with_scrollback(1, 5, &['X', 'Y', 'A', 'B', 'C', 'D', 'E']);
+        grid.scrollback_limit = 2;
+        grid.rows[1].wrapped = true;
+        let buffers = [grid.rows[0].cells.as_ptr(), grid.rows[1].cells.as_ptr()];
+        scroll_up_in_region_with_scrollback_policy(
+            &mut grid,
+            &vp,
+            &mut BTreeMap::new(),
+            0,
+            2,
+            2,
+            true,
+        );
+        assert_eq!(all_chars(&grid), ["A", "B", "C", " ", " ", "D", "E"]);
+        assert_eq!(grid.total_popped, 2);
+        assert!(grid.last_popped_wrapped);
+        for row in grid.rows.range(3..5) {
+            assert!(buffers.contains(&row.cells.as_ptr()));
+            assert!(!row.wrapped);
+        }
+    }
+
+    #[test]
     fn scroll_up_region_full_viewport() {
         // Scroll up the full viewport: top row removed, blank inserted at
         // bottom.

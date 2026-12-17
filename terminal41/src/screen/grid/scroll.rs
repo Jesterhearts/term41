@@ -1,6 +1,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::ops::Range;
 
 use super::edit::HorizontalDirection;
@@ -74,11 +75,21 @@ pub(crate) fn scroll_up_in_region_with_scrollback_policy(
     grid.record_scrolled_rows(insert_at..grid.rows.len());
     grid.record_row_shift(insert_at..grid.rows.len(), n as i64, false);
     sized::erase_split_at(grid, insert_at);
-    for _ in 0..n {
-        grid.rows.insert(insert_at, blank_row(grid, viewport.cols));
-    }
-    shift_images_after_insert(images, insert_at, n);
     let popped_before = grid.total_popped;
+    let tail_len = grid.rows.len() - insert_at;
+    for _ in 0..n {
+        grid.push_visible_row(viewport);
+    }
+    // Appending can recycle history. Locate the retained tail from the back
+    // so front trims do not change which rows move below the new blanks.
+    let end = grid.rows.len();
+    shift_rows(
+        &mut grid.rows,
+        end - n - tail_len..end,
+        n,
+        VerticalDirection::Down,
+    );
+    shift_images_after_insert(images, insert_at, n);
     trim_scrollback_to_limit(grid, viewport);
     rebase_images_after_front_trim(images, grid.total_popped - popped_before);
 }
@@ -134,33 +145,66 @@ fn scroll_full_width(
     sized::erase_split_at(grid, bottom + 1);
     grid.clear_predecessor_wrap(top);
 
-    let (remove_at, insert_at, delta) = match direction {
-        VerticalDirection::Up => (top, bottom, -(count as i64)),
+    let (blanks, delta) = match direction {
+        VerticalDirection::Up => (bottom + 1 - count..bottom + 1, -(count as i64)),
         VerticalDirection::Down => {
             // Break a wrap from retained text into the rows being removed.
             grid.clear_predecessor_wrap(split);
-            (bottom, top, count as i64)
+            (top..top + count, count as i64)
         }
     };
     grid.record_row_shift(top..bottom + 1, delta, true);
-    for _ in 0..count {
-        grid.rows.remove(remove_at);
-        grid.rows.insert(insert_at, blank_row(grid, viewport.cols));
+    shift_rows(&mut grid.rows, top..bottom + 1, count, direction);
+    for row in grid.rows.range_mut(blanks) {
+        row.reset_for_reuse(
+            viewport.cols,
+            grid.default_fg,
+            grid.default_fg_source,
+            grid.default_bg,
+            grid.default_bg_source,
+        );
     }
     shift_in_region(images, top, bottom, delta);
 }
 
-fn blank_row(
-    grid: &Grid,
-    cols: u32,
-) -> Row {
-    Row::new_styled(
-        cols,
-        grid.default_fg,
-        grid.default_fg_source,
-        grid.default_bg,
-        grid.default_bg_source,
-    )
+/// Keep retained rows in order. The other rows are blank or about to be reset.
+fn shift_rows(
+    rows: &mut VecDeque<Row>,
+    region: Range<usize>,
+    count: usize,
+    direction: VerticalDirection,
+) {
+    if count == region.len() {
+        return;
+    }
+    let (first, second) = rows.as_mut_slices();
+    let boundary = first.len();
+    let slice = if region.end <= boundary {
+        &mut first[region]
+    } else if region.start >= boundary {
+        &mut second[region.start - boundary..region.end - boundary]
+    } else {
+        // The region crosses the ring boundary. Swap in scroll order to
+        // avoid moving unrelated history to make the deque contiguous.
+        let retained = region.start..region.end - count;
+        match direction {
+            VerticalDirection::Up => {
+                for i in retained {
+                    rows.swap(i, i + count);
+                }
+            }
+            VerticalDirection::Down => {
+                for i in retained.rev() {
+                    rows.swap(i, i + count);
+                }
+            }
+        }
+        return;
+    };
+    match direction {
+        VerticalDirection::Up => slice.rotate_left(count),
+        VerticalDirection::Down => slice.rotate_right(count),
+    }
 }
 
 fn shift_images_after_insert(
