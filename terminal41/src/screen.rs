@@ -179,7 +179,7 @@ pub struct Screen {
     /// their grid has no scrollback.
     pub(crate) offset: u32,
     /// Images placed on this screen, keyed by terminal-local image id.
-    pub(crate) images: BTreeMap<u64, PlacedImage>,
+    pub(crate) images: crate::image::ScreenImages,
     pub(crate) image_cell_size: (u32, u32),
     pub(crate) inline_image_budget: crate::image::InlineImageBudget,
     pub(crate) defer_palette_rows: bool,
@@ -296,7 +296,7 @@ impl Screen {
             left_margin: 0,
             right_margin: cols.saturating_sub(1),
             offset: 0,
-            images: BTreeMap::new(),
+            images: crate::image::ScreenImages::default(),
             image_cell_size: (1, 1),
             inline_image_budget: crate::image::InlineImageBudget::default(),
             defer_palette_rows: false,

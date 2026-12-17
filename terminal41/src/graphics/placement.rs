@@ -278,7 +278,7 @@ fn virtual_descendants_after_placement(
             .find(|block| block.images.contains_key(&id))
             .map(|block| &block.images)
     });
-    std::iter::once(&screen.images)
+    std::iter::once(&*screen.images)
         .chain(from_block)
         .flat_map(|images| {
             images.values().filter(|image| {
@@ -408,7 +408,7 @@ pub(super) fn named_physical_placement<'a>(
         .iter()
         .rev()
         .map(|block| &block.images);
-    std::iter::once(&screen.images)
+    std::iter::once(&*screen.images)
         .chain(archived)
         .find_map(|images| {
             let image = find_physical_placement(images, store, image_id, placement_id)?;

@@ -260,7 +260,7 @@ pub(super) fn remove_detached_screen_placements(
     screen: &mut Screen,
     store: &image41::kitty::KittyImageStore,
 ) -> Vec<u32> {
-    std::iter::once(&mut screen.images)
+    std::iter::once(&mut *screen.images)
         .chain(screen.archive.images_mut())
         .flat_map(|images| remove_detached_placements(images, store))
         .collect()

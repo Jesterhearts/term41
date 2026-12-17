@@ -3,7 +3,6 @@ use super::grid;
 use super::grid::Viewport;
 use super::page_memory_active;
 use super::screen_viewport;
-use crate::image::rebase_images_after_front_trim;
 
 #[derive(Clone, Copy)]
 pub(crate) enum ScrollRegion {
@@ -146,10 +145,9 @@ fn scroll_full_viewport_up(
         for _ in 0..count {
             screen.grid.push_visible_row(viewport);
         }
-        rebase_images_after_front_trim(
-            &mut screen.images,
-            screen.grid.total_popped - popped_before,
-        );
+        screen
+            .images
+            .trim_front(screen.grid.total_popped - popped_before);
     }
 }
 

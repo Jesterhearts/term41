@@ -1447,7 +1447,7 @@ fn target_clear_anchored_cells(
     screen::ensure_cursor_row_exists(screen, viewport);
     let row = screen::active_row_index(screen, viewport);
     grid::sized::erase_intersecting(&mut screen.grid, row, left_col..right_col, false);
-    crate::image::clear_anchored_cells(&mut screen.images, row, row + 1, left_col, right_col);
+    screen.images.clear_written_cells(row, left_col, right_col);
 }
 
 #[inline(always)]

@@ -16,6 +16,9 @@ use crate::screen::grid::Viewport;
 use crate::screen::scroll;
 use crate::screen::scroll::ScrollRegion;
 
+mod anchors;
+pub(crate) use anchors::ScreenImages;
+
 pub const KITTY_UNICODE_PLACEHOLDER: char = '\u{10EEEE}';
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1423,7 +1426,7 @@ pub(super) fn retain_inline_kitty(
     if reclaim != 0 {
         let mut evict = Vec::new();
         // Terminal-local placement IDs increase in insertion order.
-        for (&id, placement) in &screen.images {
+        for (&id, placement) in screen.images.iter() {
             if placement.is_kitty
                 && let PlacedImageData::Inline(inline) = &placement.image
                 && Arc::strong_count(inline) == 1
