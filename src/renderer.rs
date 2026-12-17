@@ -898,11 +898,19 @@ impl RenderHost {
                 self.restore_software_renderer();
                 return Ok(());
             }
+            let _frame = tracing::trace_span!(
+                target: "term41_render",
+                "hardware_frame",
+                thread = ?std::thread::current().id(),
+                frame = frames + 1,
+            )
+            .entered();
             let timing = tracing::enabled!(target: "term41_pacing", tracing::Level::TRACE);
             let background_start = timing.then(Instant::now);
             self.renderer.as_mut().unwrap().advance_background_frame();
             let render_start = timing.then(Instant::now);
-            self.render_frame();
+            tracing::trace_span!(target: "term41_render", "render_frame")
+                .in_scope(|| self.render_frame());
             if let (Some(background), Some(render)) = (background_start, render_start) {
                 let end = Instant::now();
                 tracing::trace!(
@@ -1957,6 +1965,7 @@ impl RenderHost {
             return;
         }
 
+        let prepare = tracing::trace_span!(target: "term41_render", "prepare_scene").entered();
         let active_idx = self
             .tabs
             .iter()
@@ -2037,6 +2046,7 @@ impl RenderHost {
             renderer.terminal_layer_needs_repaint(),
         );
 
+        drop(prepare);
         // Select a complete scene before acquiring the swapchain image. Vulkan
         // can retain an acquired image if we drop it without presenting it,
         // and acquiring can block on vsync.

@@ -1017,10 +1017,13 @@ impl Renderer {
     /// Returns `None` when a frame is unavailable. Outdated surfaces are
     /// reconfigured here; an unusable surface triggers the software fallback.
     pub fn acquire_frame(&mut self) -> Option<AcquiredFrame> {
+        let _acquire = tracing::trace_span!(target: "term41_render", "acquire_frame").entered();
         self.glyph_atlas.cancel_capacity_wait();
         self.frame_retry_at = None;
         self.surface_occluded = false;
-        let frame = match self.surface.get_current_texture() {
+        let texture = tracing::trace_span!(target: "term41_render", "get_current_texture")
+            .in_scope(|| self.surface.get_current_texture());
+        let frame = match texture {
             wgpu::CurrentSurfaceTexture::Success(frame)
             | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Some(frame),
             wgpu::CurrentSurfaceTexture::Outdated => {
@@ -1080,6 +1083,7 @@ impl Renderer {
         suspend_terminal_area: bool,
         blink_sampled_at: Instant,
     ) -> Option<PresentedFrame> {
+        let prepare = tracing::trace_span!(target: "term41_render", "prepare_geometry").entered();
         let overlays = overlays.resolve();
         let mut layout = frame::frame_layout(self, font_system, tabs, snap);
         let block_y_offset_rows = apply_terminal_layout_offsets(&mut layout, snap);
@@ -1169,6 +1173,7 @@ impl Renderer {
             blink_sampled_at,
         );
         self.terminal_rows = terminal_rows;
+        drop(prepare);
         frame::submit_render_passes(
             self,
             (acquired.0, acquired.1),

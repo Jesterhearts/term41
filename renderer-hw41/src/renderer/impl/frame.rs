@@ -599,6 +599,7 @@ pub(super) fn submit_render_passes(
     middle_image_geometry: ImageGeometry,
     over_text_image_geometry: ImageGeometry,
 ) {
+    let upload = tracing::trace_span!(target: "term41_render", "upload_geometry").entered();
     upload_render_geometry(
         renderer,
         &geometry,
@@ -606,6 +607,8 @@ pub(super) fn submit_render_passes(
         &middle_image_geometry,
         &over_text_image_geometry,
     );
+    drop(upload);
+    let encode = tracing::trace_span!(target: "term41_render", "encode_commands").entered();
     let (frame, view) = acquired;
     let mut encoder = renderer
         .device
@@ -652,8 +655,13 @@ pub(super) fn submit_render_passes(
         }
     }
 
-    renderer.queue.submit(Some(encoder.finish()));
-    renderer.queue.present(frame);
+    drop(encode);
+    let commands = tracing::trace_span!(target: "term41_render", "finish_encoder")
+        .in_scope(|| encoder.finish());
+    tracing::trace_span!(target: "term41_render", "queue_submit")
+        .in_scope(|| renderer.queue.submit(Some(commands)));
+    tracing::trace_span!(target: "term41_render", "present")
+        .in_scope(|| renderer.queue.present(frame));
 }
 
 pub(super) struct TerminalScene<'a> {
@@ -950,6 +958,8 @@ fn submit_image_pass(
     while start < ranges.len() {
         let page_index = ranges[start].page_index;
         let (end, overflow) = if ImageAtlas::is_overflow(page_index) {
+            let _overflow =
+                tracing::trace_span!(target: "term41_render", "flush_image_batch").entered();
             let next_encoder = scene
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());

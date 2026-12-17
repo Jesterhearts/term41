@@ -458,6 +458,14 @@ scheduled end. Hardware iterations also report time spent on session work, backg
 rendering, in microseconds. These measure work on the render thread, not when the display showed the
 frame. Use `term41_pacing=debug` for buffer stalls alone.
 
+To locate a slow render call, run
+`RUST_LOG=term41_pacing=trace,term41_render=trace term41 > render.log`. Match `thread` and `frame`
+on a slow `hardware iteration` to the spans for that redraw. Compare `time.busy` for scene setup,
+surface acquisition, geometry preparation and upload, command encoding, submission, and
+presentation. This time includes blocking waits and nested spans. For example, `acquire_frame`
+includes `get_current_texture`. Check the redraws just before a late background pickup, since a
+blocking call can delay the next pickup. Detailed tracing adds overhead, so capture short runs.
+
 When a wallpaper paste uses native clipboard image conversion, term41 accepts up to 128 MiB of RGBA
 pixels. The clipboard helper also caps its memory use during conversion on Linux and Windows. On
 macOS, the size check applies to the pixels returned by the converter.
