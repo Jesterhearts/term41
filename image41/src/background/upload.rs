@@ -60,6 +60,9 @@ impl BackgroundUpload {
         let pixels = frame.pixels.as_chunks::<4>().0;
         self.scratch.clear();
         if self.size == self.source {
+            if frame.known_opaque {
+                return Some(&frame.pixels);
+            }
             let Some(first_translucent) = pixels.iter().position(|pixel| pixel[3] != 255) else {
                 return Some(&frame.pixels);
             };
@@ -170,11 +173,14 @@ mod tests {
     #[test]
     fn wallpaper_upload_borrows_opaque_pixels_and_preserves_the_source() {
         let mut upload = BackgroundUpload::new((2, 1), 2).unwrap();
-        let opaque = frame(2, 1, vec![255; 8]);
-        assert_eq!(
-            upload.premultiplied_pixels(&opaque).unwrap().as_ptr(),
-            opaque.pixels.as_ptr()
-        );
+        for known_opaque in [false, true] {
+            let mut opaque = frame(2, 1, vec![255; 8]);
+            opaque.known_opaque = known_opaque;
+            assert_eq!(
+                upload.premultiplied_pixels(&opaque).unwrap().as_ptr(),
+                opaque.pixels.as_ptr()
+            );
+        }
         let translucent = frame(2, 1, vec![255, 128, 0, 128, 0, 255, 0, 0]);
         assert_eq!(
             upload.premultiplied_pixels(&translucent).unwrap(),
@@ -208,6 +214,7 @@ mod tests {
         pixels: Vec<u8>,
     ) -> BackgroundFrame {
         BackgroundFrame {
+            known_opaque: false,
             pixels,
             width,
             height,

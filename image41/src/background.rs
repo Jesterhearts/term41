@@ -54,6 +54,8 @@ pub fn supports_wallpaper(bytes: Arc<[u8]>) -> bool {
 }
 
 pub struct BackgroundFrame {
+    /// True only when the source guarantees every alpha byte is 255.
+    pub known_opaque: bool,
     pub pixels: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -75,6 +77,7 @@ impl BackgroundFrame {
         )?;
         let pixels = image::imageops::thumbnail(&source, width, height).into_raw();
         Some(BackgroundFrame {
+            known_opaque: false,
             pixels,
             width,
             height,
@@ -824,18 +827,21 @@ fn decode_background(
             return;
         };
         let (width, height) = (reader.width, reader.height);
-        let Some((pixels, delay)) = reader.next_frame() else {
+        let Some(first) = reader.next_into(&mut Vec::new()) else {
             return;
         };
         // The reader produces fixed-size RGBA frames. Reserve at least one
         // slot for large videos, as required by the two-frame startup probe.
-        let capacity = (MAX_AHEAD_BYTES / pixels.len().max(1)).clamp(1, MAX_AHEAD_FRAMES);
-        let second = reader.next_frame();
+        let capacity = (MAX_AHEAD_BYTES / first.pixels.len().max(1)).clamp(1, MAX_AHEAD_FRAMES);
+        let second = reader.next_into(&mut Vec::new());
         let first = BackgroundFrame {
-            pixels,
+            pixels: first.pixels,
+            known_opaque: first.known_opaque,
             width,
             height,
-            delay: second.as_ref().map(|_| delay.max(Duration::from_millis(1))),
+            delay: second
+                .as_ref()
+                .map(|_| first.delay.max(Duration::from_millis(1))),
         };
         if !publish_frame(&worker.0, first) || second.is_none() {
             return;
@@ -857,15 +863,15 @@ fn decode_background(
                 .and_then(Arc::get_mut)
                 .map(|frame| std::mem::take(&mut frame.pixels))
                 .unwrap_or_default();
-            let Some((pixels, delay)) = next.take().or_else(|| reader.next_frame_reusing(recycled))
-            else {
+            let Some(decoded) = next.take().or_else(|| reader.next_frame_reusing(recycled)) else {
                 break;
             };
             let frame = BackgroundFrame {
-                pixels,
+                pixels: decoded.pixels,
+                known_opaque: decoded.known_opaque,
                 width,
                 height,
-                delay: Some(delay.max(Duration::from_millis(1))),
+                delay: Some(decoded.delay.max(Duration::from_millis(1))),
             };
             if !publish_slot(&worker.0, target, frame) {
                 return;
@@ -885,6 +891,7 @@ fn decode_background(
     publish_frame(
         &worker.0,
         BackgroundFrame {
+            known_opaque: false,
             pixels,
             width,
             height,
@@ -956,6 +963,7 @@ mod tests {
     #[test]
     fn startup_preview_preserves_aspect_and_limits_the_long_side() {
         let frame = BackgroundFrame {
+            known_opaque: false,
             width: 2,
             height: 4,
             pixels: [32, 64, 128, 255].repeat(8),
@@ -1188,6 +1196,7 @@ mod tests {
         assert!(publish_frame(
             &shared,
             BackgroundFrame {
+                known_opaque: false,
                 pixels: vec![255, 0, 0, 255],
                 width: 1,
                 height: 1,
@@ -1235,6 +1244,7 @@ mod tests {
             assert!(publish_frame(
                 &shared,
                 BackgroundFrame {
+                    known_opaque: false,
                     pixels: color.repeat(9),
                     width: 9,
                     height: 1,
@@ -1498,6 +1508,7 @@ mod tests {
         delay: Duration,
     ) -> BackgroundFrame {
         BackgroundFrame {
+            known_opaque: false,
             pixels: vec![pixel, 0, 0, 255],
             width: 1,
             height: 1,

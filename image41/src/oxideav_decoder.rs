@@ -64,8 +64,21 @@ struct FrameTiming {
 struct Picture {
     // pack_picture converts every decoded format to RGBA before lookahead.
     image: Image,
+    known_opaque: bool,
     bytes: usize,
     timing: FrameTiming,
+}
+
+pub(crate) struct PackedFrame {
+    pub pixels: Vec<u8>,
+    pub delay: Duration,
+    pub known_opaque: bool,
+}
+
+impl PackedFrame {
+    fn into_pair(self) -> (Vec<u8>, Duration) {
+        (self.pixels, self.delay)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -292,6 +305,8 @@ impl FrameReader {
         }
         // Validate conversion during the first-frame probe. Defer packing
         // until the caller supplies the destination slot, even for lookahead.
+        // Palette entries can carry transparency even without an alpha plane.
+        let known_opaque = !image.format().has_alpha() && !image.format().is_palette();
         let image = if image.format() == PixelFormat::Rgba {
             image
         } else {
@@ -300,6 +315,7 @@ impl FrameReader {
                 .map_err(|e| Error::invalid(e.to_string()))?
         };
         Ok(Picture {
+            known_opaque,
             image,
             bytes,
             timing,
@@ -355,7 +371,7 @@ impl FrameReader {
     fn timed_frame(
         &mut self,
         output: &mut Vec<u8>,
-    ) -> oxideav_core::Result<Option<(Vec<u8>, Duration)>> {
+    ) -> oxideav_core::Result<Option<PackedFrame>> {
         if let Some(error) = self.lookahead_error.take() {
             return Err(error);
         }
@@ -389,17 +405,21 @@ impl FrameReader {
             .rotation
             .pack_rgba(picture.image, picture.bytes, std::mem::take(output));
         self.last_delay = delay;
-        Ok(Some((pixels, delay)))
+        Ok(Some(PackedFrame {
+            pixels,
+            delay,
+            known_opaque: picture.known_opaque,
+        }))
     }
 
     pub fn next_frame(&mut self) -> Option<(Vec<u8>, Duration)> {
-        self.next_into(&mut Vec::new())
+        self.next_into(&mut Vec::new()).map(PackedFrame::into_pair)
     }
 
-    fn next_into(
+    pub(crate) fn next_into(
         &mut self,
         output: &mut Vec<u8>,
-    ) -> Option<(Vec<u8>, Duration)> {
+    ) -> Option<PackedFrame> {
         if self.failed {
             return None;
         }
@@ -412,12 +432,13 @@ impl FrameReader {
 
     pub fn next_frame_looping(&mut self) -> Option<(Vec<u8>, Duration)> {
         self.next_frame_reusing(Vec::new())
+            .map(PackedFrame::into_pair)
     }
 
     pub(crate) fn next_frame_reusing(
         &mut self,
         mut output: Vec<u8>,
-    ) -> Option<(Vec<u8>, Duration)> {
+    ) -> Option<PackedFrame> {
         if let Some(frame) = self.next_into(&mut output) {
             return Some(frame);
         }
@@ -482,7 +503,7 @@ pub fn decode(
     let mut frames: Vec<Frame> = Vec::new();
     loop {
         match reader.timed_frame(&mut Vec::new()) {
-            Ok(Some((pixels, delay))) => frames.push(Frame { pixels, delay }),
+            Ok(Some(PackedFrame { pixels, delay, .. })) => frames.push(Frame { pixels, delay }),
             Ok(None) => break,
             Err(Error::ResourceExhausted(_)) => return None,
             Err(error) => {
@@ -596,6 +617,12 @@ mod tests {
     #[test]
     fn webm_frames_without_packet_durations_keep_their_cadence() {
         let bytes = include_bytes!("../tests/fixtures/vp8-25fps.webm");
+        let mut reader = FrameReader::open(bytes.to_vec()).unwrap();
+        for _ in 0..6 {
+            let frame = reader.next_frame_reusing(Vec::new()).unwrap();
+            assert!(frame.known_opaque);
+            assert!(frame.pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        }
         let image = crate::decode_image(bytes).expect("VP8 video decodes");
         assert_eq!((image.width, image.height), (32, 32));
         assert_eq!(image.frames.len(), 5);
@@ -780,10 +807,11 @@ mod tests {
         let buffer = f2.0.as_ptr();
         assert_eq!(f2.0.len(), 8);
         let f3 = reader.next_frame_reusing(f2.0).expect("frame 1 of loop 2");
-        assert_eq!(f3.0.as_ptr(), buffer);
+        assert!(!f3.known_opaque);
+        assert_eq!(f3.pixels.as_ptr(), buffer);
         assert_eq!(f1.0.len(), 8, "2×1 RGBA");
-        assert_eq!(f3.0.len(), 8);
+        assert_eq!(f3.pixels.len(), 8);
         // Loop restart should land on frame 1 again - same pixel data as f1.
-        assert_eq!(f1.0, f3.0, "first-frame content matches across loops");
+        assert_eq!(f1.0, f3.pixels, "first-frame content matches across loops");
     }
 }

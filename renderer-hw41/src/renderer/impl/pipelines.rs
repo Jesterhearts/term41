@@ -547,6 +547,7 @@ mod tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../resources/icon.png");
         let playback = BackgroundPlayback::open(&path).unwrap();
         let frame = BackgroundFrame {
+            known_opaque: false,
             width: 4,
             height: 1,
             pixels: vec![255, 0, 0, 255, 255, 0, 0, 128, 255, 0, 0, 0, 255, 0, 0, 255],
@@ -665,6 +666,7 @@ mod tests {
             pixel[0] = 255;
         }
         let frame = BackgroundFrame {
+            known_opaque: false,
             width: (limit * 2) as u32,
             height: 3,
             pixels: row.repeat(3),
@@ -794,6 +796,7 @@ mod tests {
             (7, 1),
             playback,
             std::sync::Arc::new(BackgroundFrame {
+                known_opaque: false,
                 width: 1,
                 height: 1,
                 pixels: vec![0, 255, 0, 255],

@@ -516,6 +516,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../resources/icon.png");
     let playback = image41::background::BackgroundPlayback::open(&wallpaper_path).unwrap();
     let first = image41::background::BackgroundFrame {
+        known_opaque: false,
         width: 1,
         height: 1,
         pixels: vec![0, 0, 255, 255],

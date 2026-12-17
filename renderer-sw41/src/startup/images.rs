@@ -330,6 +330,7 @@ mod tests {
                 })
                 .collect();
             let frame = BackgroundFrame {
+                known_opaque: false,
                 width: image_w,
                 height: image_h,
                 pixels,
@@ -344,6 +345,7 @@ mod tests {
     #[test]
     fn zero_opacity_hides_wallpaper_without_changing_nonzero_dimming() {
         let frame = BackgroundFrame {
+            known_opaque: false,
             width: 3,
             height: 1,
             pixels: vec![255, 0, 0, 255, 255, 0, 0, 128, 255, 0, 0, 0],

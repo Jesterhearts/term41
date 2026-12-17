@@ -1208,6 +1208,7 @@ mod tests {
     #[test]
     fn scaled_wallpaper_uses_the_frame_sequence_dimensions_dimming_and_backing() {
         let frame = BackgroundFrame {
+            known_opaque: false,
             width: 2,
             height: 1,
             pixels: vec![255, 0, 0, 128, 0, 0, 0, 0],
@@ -1307,6 +1308,7 @@ mod tests {
             path,
             playback,
             frame: Some(Arc::new(BackgroundFrame {
+                known_opaque: false,
                 width: 4,
                 height: 1,
                 pixels: vec![

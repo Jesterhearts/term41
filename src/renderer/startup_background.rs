@@ -227,6 +227,7 @@ fn read_preview(
     let mut pixels = vec![0; len];
     file.read_exact(&mut pixels).ok()?;
     Some(BackgroundFrame {
+        known_opaque: false,
         pixels,
         width,
         height,
