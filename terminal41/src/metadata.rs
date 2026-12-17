@@ -69,6 +69,49 @@ impl CommandMeta {
     }
 }
 
+/// Per-prompt metadata indexed by absolute row in the primary grid.
+#[derive(Debug, Default)]
+pub struct CommandMetas {
+    entries: HashMap<u64, CommandMeta>,
+    // No key precedes this row. Zero is valid even after an arbitrary edit.
+    retained_from: u64,
+}
+
+impl std::ops::Deref for CommandMetas {
+    type Target = HashMap<u64, CommandMeta>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl std::ops::DerefMut for CommandMetas {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.retained_from = 0;
+        &mut self.entries
+    }
+}
+
+impl CommandMetas {
+    pub(crate) fn retire_before(
+        &mut self,
+        first: u64,
+    ) {
+        if first <= self.retained_from {
+            return;
+        }
+        // Small evictions are common when output fills the scrollback.
+        if first - self.retained_from < self.entries.len() as u64 {
+            for row in self.retained_from..first {
+                self.entries.remove(&row);
+            }
+        } else {
+            self.entries.retain(|&row, _| row >= first);
+        }
+        self.retained_from = first;
+    }
+}
+
 /// Shell/app metadata derived from OSC and window-title sequences.
 #[derive(Debug, Default)]
 pub struct TerminalMetadata {
@@ -86,10 +129,31 @@ pub struct TerminalMetadata {
     pub current_prompt_row: Option<u64>,
     /// Per-prompt metadata (command column, output row, timing) keyed by the
     /// absolute row of the prompt's `A` mark.
-    pub command_metas: HashMap<u64, CommandMeta>,
+    pub command_metas: CommandMetas,
     /// Most recent OSC 133 / OSC 633 phase. Used only as a compatibility hint;
     /// terminal semantics still come from explicit VT input.
     pub shell_integration_phase: ShellIntegrationPhase,
+}
+
+#[test]
+fn retiring_commands_handles_evictions_and_reused_row_numbers() {
+    let mut commands = CommandMetas::default();
+    for row in [0, 3, 5, 8] {
+        commands.insert(row, CommandMeta::new());
+    }
+    for first in [1, 1, 5, 5] {
+        commands.retire_before(first);
+        assert!(commands.keys().all(|&row| row >= first));
+        assert!(commands.contains_key(&5));
+    }
+    commands.insert(2, CommandMeta::new());
+    commands.retire_before(5);
+    assert_eq!(commands.len(), 2);
+    commands.insert(1, CommandMeta::new());
+    commands.retire_before(1);
+    assert!(commands.contains_key(&1));
+    commands.retire_before(2);
+    assert!(!commands.contains_key(&1));
 }
 
 pub(crate) struct CommandMetaPositions {

@@ -668,7 +668,7 @@ impl Terminal {
             (&mut self.active, &mut self.stash)
         };
         let min_abs = primary.grid.total_popped as u64;
-        self.metadata.command_metas.retain(|&abs, _| abs >= min_abs);
+        self.metadata.command_metas.retire_before(min_abs);
         let total_rows = self.viewport.rows
             + screen::status_line_rows(if self.on_alt_screen {
                 alternate

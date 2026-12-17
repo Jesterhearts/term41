@@ -106,6 +106,7 @@ pub use crate::io::mouse::MouseEventKind;
 pub use crate::io::mouse::MouseModifiers;
 pub use crate::io::mouse::MouseTracking;
 pub use crate::metadata::CommandMeta;
+pub use crate::metadata::CommandMetas;
 pub use crate::metadata::ShellIntegrationPhase;
 pub use crate::metadata::TerminalMetadata;
 pub use crate::osc::shell_integration::ShellHistoryFile;
