@@ -898,8 +898,21 @@ impl RenderHost {
                 self.restore_software_renderer();
                 return Ok(());
             }
+            let timing = tracing::enabled!(target: "term41_pacing", tracing::Level::TRACE);
+            let background_start = timing.then(Instant::now);
             self.renderer.as_mut().unwrap().advance_background_frame();
+            let render_start = timing.then(Instant::now);
             self.render_frame();
+            if let (Some(background), Some(render)) = (background_start, render_start) {
+                let end = Instant::now();
+                tracing::trace!(
+                    target: "term41_pacing",
+                    session_us = (background - last_frame_time).as_micros() as u64,
+                    background_us = (render - background).as_micros() as u64,
+                    render_us = (end - render).as_micros() as u64,
+                    "hardware iteration"
+                );
+            }
 
             frames += 1;
             if frames.is_multiple_of(100) {

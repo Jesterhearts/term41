@@ -449,6 +449,15 @@ later launches, it shows that frame while the video starts. If the file changes 
 missing, the window opens without waiting for the decoder. The last preview stays in the user cache
 until another video replaces it or you delete `term41/startup-v1.rgba`.
 
+To check for video stalls, close existing term41 windows so the new process handles the launch. Run
+`RUST_LOG=term41_pacing=trace term41 > pacing.log` with a release build. `publish_late_us` shows how
+long playback waited for a decoded frame after the buffer ran out. `skipped` counts frames a reader
+passed over. Compare `late_us` (how late the reader picked up the current frame) with `budget_us`
+(its intended duration). `late_us` can exceed `budget_us` if the reader picks up a frame after its
+scheduled end. Hardware iterations also report time spent on session work, background updates, and
+rendering, in microseconds. These measure work on the render thread, not when the display showed the
+frame. Use `term41_pacing=debug` for buffer stalls alone.
+
 When a wallpaper paste uses native clipboard image conversion, term41 accepts up to 128 MiB of RGBA
 pixels. The clipboard helper also caps its memory use during conversion on Linux and Windows. On
 macOS, the size check applies to the pixels returned by the converter.

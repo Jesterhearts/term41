@@ -413,6 +413,18 @@ struct ScheduledFrame {
     delay: Option<Duration>,
 }
 
+fn frame_lateness(
+    now: Instant,
+    end: Instant,
+    budget: Duration,
+) -> Duration {
+    if now >= end {
+        budget.saturating_add(now - end)
+    } else {
+        budget.saturating_sub(end - now)
+    }
+}
+
 impl SharedFrames {
     // The state mutex serializes publishers. Readers borrow a schedule only
     // long enough to copy its indices and timing, never during an upload.
@@ -465,14 +477,29 @@ impl SharedFrames {
         state: &FrameState,
         seen: &mut u64,
     ) -> Option<AtomicRef<'a, Arc<BackgroundFrame>>> {
-        let current = state.current_at(Instant::now());
+        let now = Instant::now();
+        let current = state.current_at(now);
         if current.sequence == *seen {
             return None;
         }
-        let slot = self.slots[current.frame?.slot].try_borrow().ok()?;
+        let frame = current.frame?;
+        let slot = self.slots[frame.slot].try_borrow().ok()?;
         // The decoder can retire and reuse a slot between the two borrows.
         if slot.sequence != current.sequence {
             return None;
+        }
+        if *seen != 0
+            && let Some(delay) = frame.delay
+            && let Some(end) = current.next_frame_at
+        {
+            log::trace!(
+                target: "term41_pacing",
+                "background sequence={} skipped={} budget_us={} late_us={}",
+                current.sequence,
+                current.sequence.saturating_sub(*seen).saturating_sub(1),
+                delay.as_micros(),
+                frame_lateness(now, end, delay).as_micros()
+            );
         }
         *seen = current.sequence;
         Some(AtomicRef::map(slot, |entry| {
@@ -700,13 +727,23 @@ fn publish_slot(
         target.slot.frame = Some(Arc::new(frame));
     }
     drop(target);
-    if state.next_frame_at.is_none_or(|deadline| deadline <= now) {
+    let deadline = state.next_frame_at;
+    if deadline.is_none_or(|at| at <= now) {
         // Start a fresh clock on startup or after the decoder fell behind.
         state.present(scheduled, now);
     } else {
         state.upcoming.push(scheduled);
     }
     shared.publish(&state);
+    let sequence = state.sequence;
+    drop(state);
+    if let Some(at) = deadline.filter(|&at| at < now) {
+        log::debug!(
+            target: "term41_pacing",
+            "background buffer empty sequence={sequence} publish_late_us={}",
+            (now - at).as_micros()
+        );
+    }
     true
 }
 
@@ -877,6 +914,17 @@ mod tests {
     use super::SharedFrames;
     use super::is_animated_format;
     use super::publish_frame;
+
+    #[test]
+    fn pickup_lateness_keeps_counting_past_the_frame_deadline() {
+        let start = Instant::now();
+        let budget = Duration::from_millis(33);
+        let end = start + budget;
+        for ms in [0, 12, 33, 98] {
+            let elapsed = Duration::from_millis(ms);
+            assert_eq!(super::frame_lateness(start + elapsed, end, budget), elapsed);
+        }
+    }
 
     #[test]
     fn startup_snapshot_does_not_wait_for_the_decoder_or_start_the_clock() {
