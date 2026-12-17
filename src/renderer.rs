@@ -96,7 +96,7 @@ use crate::window_host::report_unhandled_action;
 
 cfg_if::cfg_if! {
     if #[cfg(feature = "hardware-accelerated")] {
-        use renderer_hw41::{Renderer, WindowControls};
+        use renderer_hw41::{AcquiredFrame, Renderer, WindowControls};
         use renderer41::{TAB_SPARK_INTERVAL, should_suspend_terminal_area};
         use renderer41::paint::tab_spark_animates;
         use terminal41::VisibleImage;
@@ -106,6 +106,17 @@ cfg_if::cfg_if! {
 
 #[cfg(feature = "hardware-accelerated")]
 const FRAME_DURATION: Duration = Duration::from_millis(1000 / 60);
+
+#[cfg(feature = "hardware-accelerated")]
+fn acquire_with_background(renderer: &mut Renderer) -> Option<(AcquiredFrame, Duration)> {
+    // Vsync can block long enough for a newer wallpaper frame to become due.
+    let acquired = renderer.acquire_frame()?;
+    let start =
+        tracing::enabled!(target: "term41_pacing", tracing::Level::TRACE).then(Instant::now);
+    tracing::trace_span!(target: "term41_render", "advance_background")
+        .in_scope(|| renderer.advance_background_frame());
+    Some((acquired, start.map_or(Duration::ZERO, |at| at.elapsed())))
+}
 
 /// Ordered window actions sent to the rendering thread. Terminal bells use
 /// a separate coalesced notification because the PTY can generate them.
@@ -906,18 +917,17 @@ impl RenderHost {
             )
             .entered();
             let timing = tracing::enabled!(target: "term41_pacing", tracing::Level::TRACE);
-            let background_start = timing.then(Instant::now);
-            self.renderer.as_mut().unwrap().advance_background_frame();
             let render_start = timing.then(Instant::now);
-            tracing::trace_span!(target: "term41_render", "render_frame")
-                .in_scope(|| self.render_frame());
-            if let (Some(background), Some(render)) = (background_start, render_start) {
-                let end = Instant::now();
+            let background = tracing::trace_span!(target: "term41_render", "render_frame")
+                .in_scope(|| self.render_frame())
+                .unwrap_or_default();
+            if let Some(render) = render_start {
+                let render_time = render.elapsed().saturating_sub(background);
                 tracing::trace!(
                     target: "term41_pacing",
-                    session_us = (background - last_frame_time).as_micros() as u64,
-                    background_us = (render - background).as_micros() as u64,
-                    render_us = (end - render).as_micros() as u64,
+                    session_us = (render - last_frame_time).as_micros() as u64,
+                    background_us = background.as_micros() as u64,
+                    render_us = render_time.as_micros() as u64,
                     "hardware iteration"
                 );
             }
@@ -1910,13 +1920,9 @@ impl RenderHost {
     }
 
     #[cfg(feature = "hardware-accelerated")]
-    fn render_empty_window(&mut self) {
-        let Some(renderer) = self.renderer.as_mut() else {
-            return;
-        };
-        let Some(acquired) = renderer.acquire_frame() else {
-            return;
-        };
+    fn render_empty_window(&mut self) -> Option<Duration> {
+        let renderer = self.renderer.as_mut()?;
+        let (acquired, background) = acquire_with_background(renderer)?;
         let snapshot = empty_window_snapshot(&self.config);
         let controls = WindowControls {
             hovered: None,
@@ -1941,6 +1947,7 @@ impl RenderHost {
         if presented.is_some() {
             self.record_empty_presentation();
         }
+        Some(background)
     }
 
     #[cfg(feature = "hardware-accelerated")]
@@ -1957,12 +1964,12 @@ impl RenderHost {
     }
 
     #[cfg(feature = "hardware-accelerated")]
-    fn render_frame(&mut self) {
+    fn render_frame(&mut self) -> Option<Duration> {
         if self.tabs.is_empty() {
             if self.can_present_empty_window() {
-                self.render_empty_window();
+                return self.render_empty_window();
             }
-            return;
+            return None;
         }
 
         let prepare = tracing::trace_span!(target: "term41_render", "prepare_scene").entered();
@@ -1975,9 +1982,7 @@ impl RenderHost {
         self.tabs[active_idx].snapshot_output.lock().update();
         let script_output = self.sync_active_tab_script(active_idx);
 
-        let Some(ref mut renderer) = self.renderer else {
-            return;
-        };
+        let renderer = self.renderer.as_mut()?;
         let snapshots: Vec<_> = self
             .tabs
             .iter()
@@ -2034,6 +2039,11 @@ impl RenderHost {
             self.painted_captured_selection.as_ref(),
             frame.captured_selection.as_ref(),
         );
+        drop(prepare);
+        // Vulkan can retain an acquired image if we drop it without presenting
+        // it. Prepare the terminal scene first, then check for repaint requests
+        // from installing a new wallpaper before reusing the terminal layer.
+        let (acquired, background) = acquire_with_background(renderer)?;
         let suspend_terminal_area = should_suspend_terminal_area(
             active_tab_id,
             self.last_rendered_tab_id,
@@ -2046,13 +2056,6 @@ impl RenderHost {
             renderer.terminal_layer_needs_repaint(),
         );
 
-        drop(prepare);
-        // Select a complete scene before acquiring the swapchain image. Vulkan
-        // can retain an acquired image if we drop it without presenting it,
-        // and acquiring can block on vsync.
-        let Some(acquired) = renderer.acquire_frame() else {
-            return;
-        };
         if !frozen {
             frame.scene.blink_sampled_at = Instant::now();
         }
@@ -2110,6 +2113,7 @@ impl RenderHost {
             self.painted_captured_selection = frame.captured_selection;
             self.update_ime_cursor_area(presented.ime_anchor);
         }
+        Some(background)
     }
 
     fn update_script_status(
