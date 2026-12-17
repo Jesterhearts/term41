@@ -267,7 +267,7 @@ pub(crate) fn mark_snapshot_dirty_after(
             let row = after.document_origin + (after.total_popped + row) as u64;
             terminal.search.invalidate_rows(row..row + 1);
         }
-        if let Some(rows) = changed_wrap_rows {
+        if let Some(rows) = &changed_wrap_rows {
             terminal.search.invalidate_rows(
                 after.document_origin + rows.start as u64..after.document_origin + rows.end as u64,
             );
@@ -282,6 +282,8 @@ pub(crate) fn mark_snapshot_dirty_after(
         SnapshotDirtyScope::CursorRows => {}
     }
     if sized_text_changed
+        // Captured selections depend on wrap metadata outside the cursor row.
+        || changed_wrap_rows.is_some()
         || ((before.page_memory || after.page_memory) && scope == SnapshotDirtyScope::All)
         || before.grid_rows_len != after.grid_rows_len
         || before.total_popped != after.total_popped

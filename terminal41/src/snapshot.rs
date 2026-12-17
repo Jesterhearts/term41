@@ -253,6 +253,9 @@ pub type TermSnapshotPublisher = TermSnapshotInput;
 #[derive(Debug, Default)]
 pub(crate) struct SnapshotState {
     row_generations: Vec<u64>,
+    // Only the current viewport's grid rows. Status and pinned prompts are
+    // synthesized separately and can depend on state outside the grid.
+    cached_rows: Vec<Arc<RowSnapshot>>,
     generation: u64,
     shape: Option<SnapshotShape>,
 }
@@ -376,12 +379,13 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
     if reset_cached_rows {
         let generation = terminal.snapshot.next_generation();
         terminal.snapshot.row_generations = vec![generation; total_rows as usize];
+        terminal.snapshot.cached_rows.clear();
         terminal.snapshot.shape = Some(shape);
     } else {
         ensure_snapshot_len(&mut terminal.snapshot, total_rows as usize);
     }
 
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(total_rows as usize);
     debug_span!("copying visible rows").in_scope(|| {
         let archive = &terminal.active.archive;
         let history_visible = (rendered_view_top as usize) < archive.rendered_rows();
@@ -394,26 +398,38 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         let active_base = archive.row_base() + archive.rendered_rows() as u64;
         for row in 0..rendered_terminal_rows {
             let generation = row_generation(&terminal.snapshot, row);
-            if terminal.on_alt_screen {
-                let view = page_view.as_ref().unwrap_or(&terminal.viewport);
-                rows.push(Arc::new(snapshot_alternate_row(
-                    terminal, view, row, generation,
-                )));
+            if let Some(cached) = terminal.snapshot.cached_rows.get(row as usize)
+                && cached.generation == generation
+            {
+                rows.push(Arc::clone(cached));
                 continue;
             }
-            let document_row = archive.row_base() + u64::from(rendered_view_top) + u64::from(row);
-            while let Some(&(base, block)) = blocks.peek() {
-                let next = base + crate::screen::command_block_rendered_rows_len(block) as u64 + 1;
-                if document_row < next {
-                    break;
+            let snapshot = if terminal.on_alt_screen {
+                let view = page_view.as_ref().unwrap_or(&terminal.viewport);
+                snapshot_alternate_row(terminal, view, row, generation)
+            } else {
+                let document_row =
+                    archive.row_base() + u64::from(rendered_view_top) + u64::from(row);
+                while let Some(&(base, block)) = blocks.peek() {
+                    let next =
+                        base + crate::screen::command_block_rendered_rows_len(block) as u64 + 1;
+                    if document_row < next {
+                        break;
+                    }
+                    blocks.next();
                 }
-                blocks.next();
+                let rendered =
+                    rendered_row(terminal, document_row, active_base, blocks.peek().copied());
+                snapshot_rendered_row(terminal, row, generation, rendered)
+            };
+            let snapshot = Arc::new(snapshot);
+            let cache = &mut terminal.snapshot.cached_rows;
+            if let Some(slot) = cache.get_mut(row as usize) {
+                *slot = Arc::clone(&snapshot);
+            } else {
+                cache.push(Arc::clone(&snapshot));
             }
-            let rendered =
-                rendered_row(terminal, document_row, active_base, blocks.peek().copied());
-            rows.push(Arc::new(snapshot_rendered_row(
-                terminal, row, generation, rendered,
-            )));
+            rows.push(snapshot);
         }
     });
 
@@ -1391,6 +1407,28 @@ mod tests {
             );
             assert!(term.trusted_shell_prompt());
             assert_eq!(crate::view::shell_prompt_is_empty(&term.inner), empty);
+        }
+    }
+
+    #[test]
+    fn snapshots_share_only_unchanged_rows_on_both_screens() {
+        for prefix in [b"".as_slice(), b"\x1b[?1049h"] {
+            let mut term = crate::test_support::TestTerm::new(5, 3, 10, 16, 8);
+            term.process(prefix);
+            term.process(b"one\r\ntwo");
+            let before = snapshot_terminal(&mut term.inner);
+            term.process(b"!");
+            let edited = snapshot_terminal(&mut term.inner);
+            assert!(Arc::ptr_eq(&before.rows[0], &edited.rows[0]));
+            assert!(!Arc::ptr_eq(&before.rows[1], &edited.rows[1]));
+            assert_eq!(snapshot_row_text(&before.rows[1]), "two  ");
+            assert_eq!(snapshot_row_text(&edited.rows[1]), "two! ");
+
+            term.update_search(crate::view::SearchAction::Open);
+            term.update_search(crate::view::SearchAction::Append("one"));
+            let searched = snapshot_terminal(&mut term.inner);
+            assert_eq!(searched.rows[0].matched, [true, true, true, false, false]);
+            assert_eq!(edited.rows[0].matched, [false; 5]);
         }
     }
 
