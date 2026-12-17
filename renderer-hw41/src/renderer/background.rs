@@ -383,7 +383,7 @@ impl Background {
         if self.upload_busy && self.dim != 0.0 && self.initial_frame.is_some() {
             return Some(RETRY);
         }
-        let wait = self.playback.next_frame_in()?;
+        let wait = self.playback.next_frame_or_wake()?;
         if wait.is_zero() && self.upload_busy {
             return Some(RETRY);
         }

@@ -91,6 +91,7 @@ impl BackgroundFrame {
 /// frames without stalling each other.
 pub struct BackgroundPlayback {
     source: Arc<PlaybackLease>,
+    subscription: Arc<()>,
     seen: u64,
     active: bool,
 }
@@ -137,6 +138,7 @@ impl BackgroundPlayback {
     ) -> Self {
         let mut playback = Self {
             source,
+            subscription: Arc::new(()),
             seen: 0,
             active: false,
         };
@@ -164,6 +166,13 @@ impl BackgroundPlayback {
                 shared.publish(&state);
             }
         } else {
+            if Arc::weak_count(&self.subscription) != 0 {
+                shared
+                    .waiters
+                    .lock()
+                    .unwrap()
+                    .retain(|(view, _)| view.as_ptr() != Arc::as_ptr(&self.subscription));
+            }
             if state.active == 1 {
                 let now = Instant::now();
                 state.present_due(now);
@@ -312,6 +321,19 @@ impl BackgroundPlayback {
     }
 
     pub fn next_frame_in(&self) -> Option<Duration> {
+        self.frame_wait(false)
+    }
+
+    /// Like `next_frame_in`, but unpark this thread if a starved decoder
+    /// recovers before the retry timeout. Each view has one waiting thread.
+    pub fn next_frame_or_wake(&self) -> Option<Duration> {
+        self.frame_wait(true)
+    }
+
+    fn frame_wait(
+        &self,
+        wake: bool,
+    ) -> Option<Duration> {
         if !self.active {
             return None;
         }
@@ -326,12 +348,26 @@ impl BackgroundPlayback {
         {
             return None;
         }
-        Some(
-            current
-                .next_frame_at
-                .and_then(|deadline| deadline.checked_duration_since(now))
-                .unwrap_or(DECODE_RETRY_INTERVAL),
-        )
+        if let Some(wait) = current
+            .next_frame_at
+            .and_then(|at| at.checked_duration_since(now))
+        {
+            return Some(wait);
+        }
+        if wake {
+            let shared = &self.source.0;
+            let mut waiters = shared.waiters.lock().unwrap();
+            // The publisher installs the schedule before draining waiters.
+            // Recheck under the same lock so a racing publication cannot be
+            // lost.
+            let latest = shared.schedule();
+            if latest.finished || latest.current_at(Instant::now()).sequence != self.seen {
+                return self.next_frame_in();
+            }
+            waiters.retain(|(view, _)| view.as_ptr() != Arc::as_ptr(&self.subscription));
+            waiters.push((Arc::downgrade(&self.subscription), std::thread::current()));
+        }
+        Some(DECODE_RETRY_INTERVAL)
     }
 }
 
@@ -398,6 +434,7 @@ fn source_key(
 #[derive(Default)]
 struct SharedFrames {
     state: Mutex<FrameState>,
+    waiters: Mutex<Vec<(Weak<()>, std::thread::Thread)>>,
     changed: Condvar,
     slots: [AtomicRefCell<Slot>; SLOT_COUNT],
     schedules: [AtomicRefCell<FrameState>; 3],
@@ -429,6 +466,12 @@ fn frame_lateness(
 }
 
 impl SharedFrames {
+    fn wake_waiters(&self) {
+        for (_, thread) in self.waiters.lock().unwrap().drain(..) {
+            thread.unpark();
+        }
+    }
+
     // The state mutex serializes publishers. Readers borrow a schedule only
     // long enough to copy its indices and timing, never during an upload.
     fn publish(
@@ -648,6 +691,7 @@ impl Drop for PlaybackLease {
         let mut state = self.0.state.lock().unwrap();
         state.finished = true;
         self.0.publish(&state);
+        self.0.wake_waiters();
     }
 }
 
@@ -740,6 +784,9 @@ fn publish_slot(
     shared.publish(&state);
     let sequence = state.sequence;
     drop(state);
+    if deadline.is_none_or(|at| at <= now) {
+        shared.wake_waiters();
+    }
     if let Some(at) = deadline.filter(|&at| at < now) {
         log::debug!(
             target: "term41_pacing",
@@ -1206,6 +1253,50 @@ mod tests {
         assert_eq!(retained.first_frame().unwrap().pixels, [255, 0, 0, 255]);
         drop(retained);
         assert!(shared.state.lock().unwrap().finished);
+    }
+
+    #[test]
+    fn recovery_wakes_each_starved_view_once_and_keeps_buffered_frames_on_schedule() {
+        let shared = Arc::new(SharedFrames::default());
+        let source = Arc::new(PlaybackLease(shared.clone()));
+        let mut view = BackgroundPlayback::new(source, true);
+        assert!(publish_frame(&shared, test_frame(10, Duration::ZERO)));
+        view.advance().unwrap();
+        let mut hidden = view.clone();
+        hidden.next_frame_or_wake();
+        hidden.set_active(false);
+        assert!(shared.waiters.lock().unwrap().is_empty());
+
+        let ready = Barrier::new(3);
+        std::thread::scope(|scope| {
+            let workers = [view.clone(), view.clone()].map(|mut window| {
+                let ready = &ready;
+                scope.spawn(move || {
+                    for _ in 0..2 {
+                        assert_eq!(window.next_frame_or_wake(), Some(DECODE_RETRY_INTERVAL));
+                    }
+                    ready.wait();
+                    let start = Instant::now();
+                    while window.next_frame_in() != Some(Duration::ZERO) {
+                        std::thread::park_timeout(Duration::from_secs(5));
+                        assert!(start.elapsed() < Duration::from_secs(5));
+                    }
+                    assert_eq!(window.advance().unwrap().pixels[0], 20);
+                    assert!(window.next_frame_or_wake().unwrap() > Duration::ZERO);
+                })
+            });
+            ready.wait();
+            assert_eq!(shared.waiters.lock().unwrap().len(), 2);
+            assert!(publish_frame(
+                &shared,
+                test_frame(20, Duration::from_secs(60))
+            ));
+            for worker in workers {
+                worker.join().unwrap();
+            }
+        });
+        assert!(shared.waiters.lock().unwrap().is_empty());
+        assert_eq!(view.next_frame_or_wake(), Some(Duration::ZERO));
     }
 
     #[test]
