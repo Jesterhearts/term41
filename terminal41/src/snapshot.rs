@@ -629,14 +629,14 @@ fn snapshot_grid_row(
         // Ordinary rows visit anchors in column order. Lower slices of sized
         // text can jump back to earlier rows, so keep point lookups for those.
         let sequential = grid_row.sized_text.is_empty();
-        let mut matches = if highlight && sequential {
-            let first = search
+        let first = if highlight && sequential {
+            search
                 .matches
-                .partition_point(|span| span.end_row < absolute);
-            &search.matches[first..]
+                .partition_point(|span| span.end_row < absolute)
         } else {
-            &[]
+            search.matches.len()
         };
+        let mut matches = search.matches.range(first..).peekable();
         for index in 0..cols {
             let (offset, col) = grid_row.text_hit(index * columns_per_cell);
             let offset = u64::from(offset);
@@ -654,12 +654,11 @@ fn snapshot_grid_row(
             if highlight && searchable {
                 let id = absolute.saturating_sub(offset);
                 matched[index] = if sequential {
-                    while let Some((span, rest)) = matches.split_first()
-                        && (span.end_row, span.end_col) < (id, col)
-                    {
-                        matches = rest;
-                    }
-                    matches.first().is_some_and(|span| span.contains(id, col))
+                    while matches
+                        .next_if(|span| (span.end_row, span.end_col) < (id, col))
+                        .is_some()
+                    {}
+                    matches.peek().is_some_and(|span| span.contains(id, col))
                 } else {
                     is_absolute_cell_match(search, id, col)
                 };

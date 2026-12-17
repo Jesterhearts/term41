@@ -60,7 +60,7 @@ pub struct SearchState {
     /// Typed query. Empty query produces no matches.
     pub query: String,
     /// All matches in document order.
-    pub matches: Vec<MatchSpan>,
+    pub matches: VecDeque<MatchSpan>,
     /// Index of the "focused" match - the one `next`/`prev` cycle from,
     /// and the one the viewport scrolls to. Ignored when `matches` is empty.
     pub active_idx: usize,
@@ -220,16 +220,30 @@ impl SearchState {
 }
 
 fn replace_matches(
-    matches: &mut Vec<MatchSpan>,
+    matches: &mut VecDeque<MatchSpan>,
     rows: Range<u64>,
     replacement: Vec<MatchSpan>,
 ) -> bool {
     let start = matches.partition_point(|span| span.end_row < rows.start);
     let end = matches.partition_point(|span| span.end_row < rows.end);
-    if matches[start..end] == replacement {
+    if matches.range(start..end).eq(&replacement) {
         return false;
     }
-    matches.splice(start..end, replacement);
+    if end - start == replacement.len() {
+        for (slot, span) in matches.range_mut(start..end).zip(replacement) {
+            *slot = span;
+        }
+        return true;
+    }
+    // Eviction normally drains a prefix and appends new matches at the back.
+    // Only an interior edit needs to move the surviving matches aside.
+    matches.drain(start..end);
+    if !replacement.is_empty() {
+        let tail = matches.len() - start;
+        matches.rotate_right(tail);
+        matches.extend(replacement);
+        matches.rotate_left(tail);
+    }
     true
 }
 
@@ -597,7 +611,7 @@ fn recompute_matches(
     search.active_base = layout.active_base;
     let mut scan = SearchScan::new(&search.query, layout.first..layout.end, false);
     if let Some((_, matches)) = scan.advance(&search.query, screen, viewport, &layout, None) {
-        search.matches = matches;
+        search.matches = matches.into();
     }
 }
 
@@ -1310,6 +1324,28 @@ mod tests {
                 .collect::<Vec<_>>(),
             [2, 3]
         );
+    }
+
+    #[test]
+    fn dense_matches_survive_recycling_and_interior_edits() {
+        let mut term = TestTerm::new(8, 4, 8, 16, 8);
+        term.process(b"aaaaaa\r\n");
+        term.inner.update_search(SearchAction::Open);
+        term.inner.update_search(SearchAction::Append("aa"));
+        for _ in 0..48 {
+            term.process(b"aaaaaa\r\n");
+            term.inner.refresh_search_matches(None);
+        }
+        for edit in [b"\x1b[2;1H\x1b[2K".as_slice(), b"aaaa", b"\x1b[2;1HaaXaaa"] {
+            term.process(edit);
+            term.inner.refresh_search_matches(None);
+            let mut reference = SearchState {
+                query: "aa".into(),
+                ..SearchState::default()
+            };
+            recompute_matches(&mut reference, term.active(), term.viewport());
+            assert_eq!(term.search.matches, reference.matches);
+        }
     }
 
     #[test]
