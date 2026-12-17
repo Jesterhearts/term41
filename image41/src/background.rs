@@ -33,7 +33,9 @@ static SOURCES: LazyLock<Mutex<HashMap<SourceKey, Weak<PlaybackLease>>>> =
 const DECODE_RETRY_INTERVAL: Duration = Duration::from_millis(16);
 const MAX_SOURCE_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DECODED_BYTES: usize = 128 * 1024 * 1024;
-const MAX_AHEAD_FRAMES: usize = 4;
+// Reopening a looping H.264 stream can take over 150 ms before the first
+// picture is ready. Allow about 267 ms at 30 fps, subject to the byte cap.
+const MAX_AHEAD_FRAMES: usize = 8;
 // Current frame, decode-ahead, and one spare for a stalled upload.
 const SLOT_COUNT: usize = MAX_AHEAD_FRAMES + 2;
 #[cfg(feature = "oxideav")]
