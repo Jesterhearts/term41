@@ -211,10 +211,11 @@ impl TerminalSession {
 
     pub fn run_demo(
         &mut self,
-        demo_id: DemoId,
+        selected: &demo::Demo,
         capabilities: &CapabilityReport,
         disposable: bool,
     ) -> io::Result<()> {
+        let demo_id = selected.id;
         if demo_id == DemoId::PasteFocus {
             return self.run_paste_focus_demo();
         }
@@ -227,6 +228,7 @@ impl TerminalSession {
                 | DemoId::SixelLifecycle
                 | DemoId::HyperlinkLifecycle
                 | DemoId::AltScreen
+                | DemoId::ShellMarks
         );
         // These demos can alter settings that survive an alternate screen
         // or cover portions of the primary screen.
@@ -234,6 +236,18 @@ impl TerminalSession {
             || matches!(
                 demo_id,
                 DemoId::Tabs
+                    | DemoId::Grid
+                    | DemoId::Geometry
+                    | DemoId::ClipboardWrite
+                    | DemoId::Colors
+                    | DemoId::Graphics
+                    | DemoId::Animation
+                    | DemoId::InlineImages
+                    | DemoId::Media
+                    | DemoId::Live(demo::Live {
+                        disposable: true,
+                        ..
+                    })
                     | DemoId::OscShell
                     | DemoId::Drcs
                     | DemoId::Macros
@@ -260,13 +274,50 @@ impl TerminalSession {
                      demo.\r\nPress any key to return."
                 )?;
                 out.flush()?;
+            } else if let DemoId::Live(live) = demo_id {
+                let render = |out: &mut CrosstermBackend<Stdout>, chunks: &[String]| {
+                    demo::clear_visible_screen(out)?;
+                    write!(
+                        out,
+                        "\x1b[1m{}\x1b[0m\r\n{}\r\n{}\r\nPress q to return. Recent {}:\r\n\r\n",
+                        selected.title,
+                        selected.summary,
+                        selected.detail,
+                        demo::INPUT_CAPTURE_KIND
+                    )?;
+                    for chunk in chunks {
+                        write!(out, "{chunk}\r\n")?;
+                    }
+                    Ok(())
+                };
+                render(out, &[])?;
+                restore.reset = Some(live.restore);
+                out.write_all(live.setup.as_bytes())?;
+                out.flush()?;
+                capture_demo_input(
+                    out,
+                    &mut self.input,
+                    render,
+                    #[cfg(unix)]
+                    live.utf8_mouse(),
+                )?;
+                restore.restore()?;
+                return self.resume_tui(reset);
             } else {
                 let size = terminal::size()?;
                 let input = &mut self.input;
                 let mut read_reply = |request: &[u8], timeout| {
                     input.read_reply(&Reply::for_request(request)?, Instant::now() + timeout)
                 };
-                restore.reset = reset.then_some("\x1bc");
+                restore.reset = match demo_id {
+                    DemoId::Sync => Some("\x1b[?2026l"),
+                    DemoId::Progress => Some("\x1b]9;4;0\x07\x1b]7501;state=clear:id=selftest\x07"),
+                    DemoId::ShellMarks => Some(concat!(
+                        "\x1b]1337;SetUserVar=selftest41\x07\x1b]1337;CurrentDir=\x07",
+                        "\x1b[23;0t\x1bc"
+                    )),
+                    _ => reset.then_some("\x1bc"),
+                };
                 demo::run_demo(out, demo_id, capabilities, size, &mut read_reply)?;
             }
         }
@@ -300,6 +351,8 @@ impl TerminalSession {
             self.terminal.backend_mut(),
             &mut self.input,
             render_paste_focus_demo,
+            #[cfg(unix)]
+            false,
         )?;
 
         restore.restore()?;
@@ -327,6 +380,8 @@ impl TerminalSession {
             self.terminal.backend_mut(),
             &mut self.input,
             render_mouse_reporting_demo,
+            #[cfg(unix)]
+            false,
         )?;
 
         restore.restore()?;
@@ -1671,11 +1726,15 @@ fn reply_bytes_ignore_key_releases() {
 fn capture_demo_input<W: Write>(
     out: &mut W,
     input: &mut Input,
-    render: fn(&mut W, &[String]) -> io::Result<()>,
+    render: impl Fn(&mut W, &[String]) -> io::Result<()>,
+    #[cfg(unix)] utf8_mouse: bool,
 ) -> io::Result<()> {
     let mut chunks = Vec::new();
     #[cfg(unix)]
-    let mut demo_input = DemoInput::default();
+    let mut demo_input = DemoInput {
+        utf8_mouse,
+        ..DemoInput::default()
+    };
     loop {
         #[cfg(unix)]
         let chunk = {
@@ -1832,6 +1891,8 @@ struct DemoInput {
     utf8: Utf8Boundary,
     paste: Option<PendingPaste>,
     prefix: DemoPrefix,
+    mouse_bytes: u8,
+    utf8_mouse: bool,
 }
 
 #[cfg(unix)]
@@ -1859,7 +1920,10 @@ impl DemoInput {
                 .is_none_or(|paste| now >= paste.idle_until)
         {
             // Give a paste longer than other sequences to resume after a pause.
-            *self = Self::default();
+            *self = Self {
+                utf8_mouse: self.utf8_mouse,
+                ..Self::default()
+            };
         }
         if let Some(paste) = &mut self.paste
             && !bytes.is_empty()
@@ -1870,6 +1934,17 @@ impl DemoInput {
             if let Some(paste) = &mut self.paste {
                 if paste.end.push(byte, PASTE_END).is_some() {
                     self.paste = None;
+                }
+                continue;
+            }
+            // X10 and legacy mouse fields can contain a literal q. UTF-8
+            // tracking uses the same header but sends one scalar per field.
+            if self.mouse_bytes > 0 {
+                self.mouse_bytes -= 1;
+                if self.utf8_mouse && (0xc2..=0xf4).contains(&byte) {
+                    self.mouse_bytes = self
+                        .mouse_bytes
+                        .saturating_add(byte.leading_ones() as u8 - 1);
                 }
                 continue;
             }
@@ -1909,6 +1984,29 @@ impl DemoInput {
                     vtepp::Action::CsiDispatch {
                         params,
                         intermediates,
+                        action: 'M',
+                    } if intermediates.as_slice().is_empty() && params.iter().all(|p| p == [0]) => {
+                        self.mouse_bytes = 3;
+                    }
+                    vtepp::Action::CsiDispatch {
+                        params,
+                        intermediates,
+                        action: 'u',
+                    } if intermediates.as_slice().is_empty()
+                        && matches!(params.iter().next(), Some([113 | 81, ..]))
+                        && params
+                            .iter()
+                            .nth(1)
+                            // Num Lock and Caps Lock add 128 and 64 to the modifier field.
+                            .is_none_or(|p| {
+                                matches!(p, [1 | 65 | 129 | 193] | [1 | 65 | 129 | 193, 1])
+                            }) =>
+                    {
+                        return Some(index + 1);
+                    }
+                    vtepp::Action::CsiDispatch {
+                        params,
+                        intermediates,
                         action: '~',
                     } if intermediates.as_slice().is_empty() && params.iter().eq([&[200][..]]) => {
                         self.paste = Some(PendingPaste {
@@ -1923,6 +2021,28 @@ impl DemoInput {
         }
         None
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn mouse_coordinates_and_kitty_releases_do_not_quit_capture() {
+    let mut input = DemoInput::default();
+    let now = Instant::now();
+    assert_eq!(input.quit_key_end(b"\x1b[M \xe1\xb0q", now), Some(7));
+    input.utf8_mouse = true;
+    for bytes in [
+        b"\x1b[M qQ".as_slice(),
+        b"\x1b[M \xc2",
+        b"\xa0q",
+        b"\x1b[M \xe1\xb0\x80Q",
+        b"\x1b[113;1:3u",
+    ] {
+        assert_eq!(input.quit_key_end(bytes, now), None);
+    }
+    let press = b"\x1b[113;1;113u";
+    assert_eq!(input.quit_key_end(press, now), Some(press.len()));
+    let locked = b"\x1b[113:81;193:1;81u";
+    assert_eq!(input.quit_key_end(locked, now), Some(locked.len()));
 }
 
 #[cfg(all(test, unix))]

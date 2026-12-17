@@ -5,6 +5,9 @@ use std::time::Duration;
 use crate::capabilities::CapabilityReport;
 use crate::termination;
 
+mod extended;
+pub use extended::Live;
+
 pub struct Demo {
     pub title: &'static str,
     pub summary: &'static str,
@@ -38,6 +41,19 @@ pub enum DemoId {
     Macros,
     PageMemory,
     Vt52,
+    Live(Live),
+    TextSizing,
+    Graphics,
+    Animation,
+    InlineImages,
+    Media,
+    Colors,
+    Progress,
+    ShellMarks,
+    ClipboardWrite,
+    Grid,
+    Geometry,
+    Sync,
 }
 
 const DRCS_SAMPLE_SCRIPT: &str = include_str!("../resources/icon.drcs");
@@ -217,6 +233,8 @@ pub fn catalog() -> Vec<Demo> {
         },
     ];
     demos.sort_by_key(|demo| demo.title);
+    // Keep the original keyboard navigation order for scripted PTY sessions.
+    demos.extend(extended::catalog());
     demos
 }
 
@@ -253,6 +271,22 @@ pub fn run_demo(
         DemoId::Macros => run_macro_demo(out, capabilities),
         DemoId::PageMemory => run_page_demo(out, rows, read_reply),
         DemoId::Vt52 => run_vt52_demo(out),
+        DemoId::Live(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Live demos need a terminal input session",
+        )),
+        DemoId::TextSizing => extended::text(out),
+        DemoId::Graphics => extended::graphics(out),
+        DemoId::Animation => extended::animation(out),
+        DemoId::InlineImages => extended::inline_images(out),
+        DemoId::Media => extended::media(out),
+        DemoId::Colors => extended::colors(out),
+        DemoId::Progress => extended::progress(out),
+        DemoId::ShellMarks => extended::shell_marks(out),
+        DemoId::ClipboardWrite => extended::clipboard_write(out),
+        DemoId::Grid => extended::grid(out),
+        DemoId::Geometry => extended::geometry(out),
+        DemoId::Sync => extended::sync(out),
     }?;
     write!(
         out,
@@ -569,6 +603,7 @@ fn run_charset_demo(out: &mut impl Write) -> io::Result<()> {
     line(out, "DEC Technical via G1/SO: \x1b)> \x0Eabc\x0F\x1b(B")?;
     line(out, "\x1b.AISO Latin-1 via G2/SS2: \x1bN!\x1b(B")?;
     line(out, "\x1b+%5DEC Supplemental via G3/SS3: \x1bO0\x1b(B")?;
+    line(out, "G2/G3 locking shifts to GL: \x1bn!\x1bo0\x0f")?;
     line(
         out,
         "NRCM British pound sign: \x1b[?42h\x1b(A#\x1b(B\x1b[?42l",
@@ -578,7 +613,7 @@ fn run_charset_demo(out: &mut impl Write) -> io::Result<()> {
     // Windows console stdout requires UTF-8, even for terminal escape sequences.
     line(out, "8-bit GR reference (shown in UTF-8): \u{00a1}\u{00b0}")?;
     #[cfg(not(windows))]
-    out.write_all(b"8-bit text mode GR sample: \x1b%@\xa1\xb0\x1b%G\r\n")?;
+    out.write_all(b"8-bit GR shifts: \x1b%@\x1b~\xe1\x1b}\xa1\x1b|\xb0\x1b%G\r\n")?;
     Ok(())
 }
 
@@ -1135,6 +1170,21 @@ fn run_alt_screen_demo(out: &mut impl Write) -> io::Result<()> {
     present_step(out)?;
     write!(out, "\r\n\x1b[?1049l")?;
     write!(out, "\r\nBack on the primary screen after 1049l.")?;
+    write!(
+        out,
+        "\r\n\x1b[?1048h\x1b[?47h\x1b[HAlternate marker\x1b[?47l"
+    )?;
+    write!(
+        out,
+        "\x1b[?47h\x1b[3;1HMode 47 should keep the marker above."
+    )?;
+    present_step(out)?;
+    write!(
+        out,
+        "\x1b[?1047l\x1b[?47h\x1b[3;1HMode 1047 should have cleared it."
+    )?;
+    present_step(out)?;
+    write!(out, "\x1b[?47l\x1b[?1048lCursor restored with 1048.")?;
     out.flush()?;
     Ok(())
 }
@@ -1301,11 +1351,12 @@ fn run_vt52_demo(out: &mut impl Write) -> io::Result<()> {
         "Entering VT52 mode, drawing one line, then returning to ANSI and 8-bit C1.",
     )?;
     write!(out, "\x1b[?2l")?;
-    write!(out, "\x1bHVT52 home\x1bY#$cursor addr")?;
+    write!(out, "\x1bHVT52 home\x1bJ\x1bY#$cursor addr\x1bK")?;
+    write!(out, "\x1bB\x1bA\x1bC\x1bD\x1bI\x1bFqqqq\x1bG")?;
     let pause = present_step(out);
     out.write_all(b"\x1b<")?;
     pause?;
-    write!(out, "\r\n\x1b[64;2\"p\x1b G")?;
+    write!(out, "\r\n\x1b[61\"p\x1b[62;1\"p\x1b F\x1b[64;2\"p\x1b G")?;
     line(
         out,
         "Returned to ANSI level 4 with 8-bit C1 negotiation selected.",

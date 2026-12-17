@@ -52,9 +52,7 @@ fn run(disposable: bool) -> io::Result<()> {
         match app.handle_event(event) {
             AppCommand::None | AppCommand::Quit => {}
             AppCommand::RunSelected => {
-                let demo_id = app.selected_demo().id;
-                let caps = app.capabilities().clone();
-                session.run_demo(demo_id, &caps, disposable)?;
+                session.run_demo(app.selected_demo(), app.capabilities(), disposable)?;
             }
             AppCommand::Reprobe => {
                 let capabilities = session.probe_capabilities()?;

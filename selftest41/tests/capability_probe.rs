@@ -70,6 +70,22 @@ fn reprobe_works_after_leaving_the_mouse_reporting_demo() {
 }
 
 #[test]
+fn kitty_keyboard_displays_input_and_pops_flags_before_reprobe() {
+    let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
+    wait_for_output(&mut reader, b"\x1b[c");
+    writer.write(b"\x1b[?64;4;7c").unwrap();
+    wait_for_output(&mut reader, b"Feature");
+    writer.write(b"\x1b[Fkkkkkkkkkkkk\r").unwrap();
+    wait_for_output(&mut reader, b"\x1b[?u");
+    writer.write(b"\x1b[?31u\x1b[97;1:1;97u").unwrap();
+    wait_for_output(&mut reader, b"97;1:1;97u");
+    writer.write(b"\x1b[113;129:1;113ur").unwrap();
+    wait_for_output_after(&mut reader, b"\x1b[<u", b"\x1b[c");
+    writer.write(b"\x1b[?64;4;7cq").unwrap();
+    wait_for_successful_exit(&status);
+}
+
+#[test]
 fn c1_bracketed_paste_keeps_pasted_keys_out_of_the_menu() {
     let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
     wait_for_output_after(&mut reader, b"\x1b[?2004h", b"\x1b[c");
