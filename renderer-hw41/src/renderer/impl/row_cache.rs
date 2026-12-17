@@ -554,12 +554,24 @@ fn append_background_rect(
             cutouts.push(rect);
         }
     }
+    let color = pack_color(&fill.color, fill.alpha);
+    // Background quads use push_rect's corner order. Extend only a shared
+    // edge: overlapping translucent fills must still blend twice.
+    if let Some([_, top_right, _, bottom_right]) = geometry.bg.vertices.last_chunk_mut::<4>()
+        && top_right.color == color
+        && top_right.pos == [rect.x, rect.y]
+        && bottom_right.pos == [rect.x, rect.y + rect.h]
+    {
+        top_right.pos[0] = rect.x + rect.w;
+        bottom_right.pos[0] = rect.x + rect.w;
+        return;
+    }
     push_rect(
         rect.x,
         rect.y,
         rect.w,
         rect.h,
-        pack_color(&fill.color, fill.alpha),
+        color,
         &mut geometry.bg.vertices,
         &mut geometry.bg.indices,
     );
@@ -793,6 +805,59 @@ mod tests {
 
     use super::super::tests::snapshot;
     use super::*;
+
+    #[test]
+    fn background_runs_preserve_cutouts_gaps_and_blending() {
+        let mut geometry = RowGeometry::default();
+        let mut cutouts = Vec::new();
+        let fill = Srgba::new(32, 64, 96, 128);
+        let cell = |x: f32| ClipRect {
+            left: x,
+            right: x + 8.0,
+            top: 0.0,
+            bottom: 16.0,
+        };
+        for col in 0..200 {
+            append_background_rect(
+                cell(col as f32 * 8.0),
+                fill,
+                col < 100,
+                &mut geometry,
+                &mut cutouts,
+            );
+        }
+        assert_eq!(geometry.bg.vertices.len(), 4);
+        assert_eq!(geometry.bg.indices.len(), 6);
+        assert_eq!(geometry.bg.vertices[3].pos, [1600.0, 16.0]);
+        assert_eq!(cutouts.len(), 1);
+        assert_eq!(cutouts[0].w, 800.0);
+
+        let opaque = Srgba::new(32, 64, 96, 255);
+        for (rect, color) in [
+            (cell(1599.0), fill),
+            (cell(1608.0), fill),
+            (cell(1616.0), opaque),
+            (
+                ClipRect {
+                    top: 1.0,
+                    ..cell(1624.0)
+                },
+                opaque,
+            ),
+            (
+                ClipRect {
+                    top: 1.0,
+                    bottom: 15.0,
+                    ..cell(1632.0)
+                },
+                opaque,
+            ),
+        ] {
+            append_background_rect(rect, color, false, &mut geometry, &mut cutouts);
+        }
+        assert_eq!(geometry.bg.vertices.len(), 6 * 4);
+        assert_eq!(geometry.bg.indices.len(), 6 * 6);
+    }
 
     #[test]
     fn cached_blink_tracks_visible_columns_and_live_color_policy() {
