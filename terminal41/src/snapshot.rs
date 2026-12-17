@@ -318,6 +318,7 @@ impl SnapshotState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SnapshotShape {
+    on_alt_screen: bool,
     total_rows: u32,
     viewport_rows: u32,
     rendered_terminal_rows: u32,
@@ -368,6 +369,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
     let terminal_rows = vp_rows;
     let total_rows = terminal_rows + u32::from(status_line_row.is_some());
     let shape = SnapshotShape {
+        on_alt_screen: terminal.on_alt_screen,
         total_rows,
         viewport_rows: terminal_rows,
         rendered_terminal_rows,
@@ -1443,6 +1445,28 @@ mod tests {
             );
             assert!(term.trusted_shell_prompt());
             assert_eq!(crate::view::shell_prompt_is_empty(&term.inner), empty);
+        }
+    }
+
+    #[test]
+    fn switching_screens_resets_cached_rows_even_with_identical_geometry() {
+        let mut term = crate::test_support::TestTerm::new(5, 2, 10, 16, 8);
+        term.process(b"main\r\nend");
+        let main = snapshot_terminal(&mut term.inner);
+        assert_eq!(main.rows.len(), 2);
+
+        for (bytes, expected) in [
+            (b"\x1b[?1049h\x1b[Halt".as_slice(), "alt  "),
+            (b"\x1b[?1049l", "main "),
+        ] {
+            term.process(bytes);
+            let switched = snapshot_terminal(&mut term.inner);
+            assert!(switched.reset_cached_rows);
+            assert_eq!(snapshot_row_text(&switched.rows[0]), expected);
+
+            let unchanged = snapshot_terminal(&mut term.inner);
+            assert!(!unchanged.reset_cached_rows);
+            assert!(Arc::ptr_eq(&switched.rows[0], &unchanged.rows[0]));
         }
     }
 
