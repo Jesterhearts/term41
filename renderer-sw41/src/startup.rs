@@ -66,6 +66,7 @@ use renderer41::layout::terminal_block_y_offset_rows;
 use renderer41::layout::window_grid_dimensions;
 use renderer41::overlay::CompletionPaint;
 use renderer41::overlay::command_completion;
+use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::gutter_marker_rect;
 use renderer41::paint::gutter_marker_rgb;
 use renderer41::paint::row_blink_attrs;
@@ -73,6 +74,7 @@ use renderer41::paint::status_line_chrome_color;
 use renderer41::paint::status_line_marker_glyph;
 use renderer41::paint::status_line_marker_rect;
 use renderer41::paint::tab_spark_animates;
+use renderer41::row_cache::RowChanges;
 use renderer41::row_cache::SnapshotRows;
 use rows::RowPaint;
 use smol_str::SmolStr;
@@ -252,6 +254,7 @@ struct StartupFrame {
 struct TerminalFrameCache {
     frozen: bool,
     rows: SnapshotRows,
+    row_blinks: Vec<Option<CellAttrs>>,
     captured_selection: Option<Arc<terminal41::selection::CapturedSelection>>,
 }
 
@@ -503,7 +506,14 @@ impl StartupPresenter {
             mode,
         );
         let terminal_deadline = (!mode.is_frozen())
-            .then(|| next_startup_redraw_deadline(&frame, self.app_started, sampled_at))
+            .then(|| {
+                next_startup_redraw_deadline(
+                    &frame,
+                    &mut self.terminal.row_blinks,
+                    self.app_started,
+                    sampled_at,
+                )
+            })
             .flatten();
         let snap = &frame.snap;
         if self.drcs_glyphs.as_ref().is_none_or(|glyphs| {
@@ -890,7 +900,17 @@ impl TerminalFrameCache {
         self.frozen = frozen;
         // Only the rows in the snapshot count toward command block height.
         let block_y_offset_rows = terminal_block_y_offset_rows(&snap.rows, &snap);
-        self.rows.update(tab, &snap);
+        match self.rows.update(tab, &snap) {
+            RowChanges::Reset => {
+                self.row_blinks.clear();
+                self.row_blinks.resize(self.rows.rows().len(), None);
+            }
+            RowChanges::Updated(indices) => {
+                for &index in indices {
+                    self.row_blinks[index] = None;
+                }
+            }
+        }
         snap.rows.clear();
         snap.rows.extend_from_slice(self.rows.rows());
         build_startup_frame(
@@ -923,19 +943,14 @@ fn build_startup_frame(
 
 fn next_startup_redraw_deadline(
     frame: &StartupFrame,
+    row_blinks: &mut [Option<CellAttrs>],
     started: Instant,
     frame_time: Instant,
 ) -> Option<Instant> {
     let elapsed = frame_time.duration_since(started);
     let cursor_deadline =
         terminal_cursor_blinks(&frame.snap).then(|| cursor_blink_phase(frame_time, elapsed).1);
-    let text_blink = frame
-        .snap
-        .rows
-        .iter()
-        .fold(CellAttrs::empty(), |attrs, row| {
-            attrs | row_blink_attrs(&frame.snap, row)
-        });
+    let text_blink = visible_blink_attrs(&frame.snap, row_blinks);
     cursor_deadline
         .into_iter()
         .chain(next_text_blink_deadline(frame_time, elapsed, text_blink))
@@ -947,6 +962,27 @@ fn next_startup_redraw_deadline(
                 .map(|delay| frame_time + delay),
         )
         .min()
+}
+
+fn visible_blink_attrs(
+    snap: &TermSnapshot,
+    row_blinks: &mut [Option<CellAttrs>],
+) -> CellAttrs {
+    debug_assert_eq!(snap.rows.len(), row_blinks.len());
+    let both = CellAttrs::BLINK | CellAttrs::RAPID_BLINK;
+    let mut attrs = CellAttrs::empty();
+    // DEC policy can change without replacing any rows. Cache only the raw
+    // flags.
+    if !blink_animation_enabled(snap, both) {
+        return attrs;
+    }
+    for (row, cached) in snap.rows.iter().zip(row_blinks) {
+        attrs |= *cached.get_or_insert_with(|| row_blink_attrs(snap, row));
+        if attrs == both {
+            break;
+        }
+    }
+    attrs
 }
 
 fn paint_gutter_popup(
@@ -1671,9 +1707,50 @@ mod tests {
         snap.cursor_style.blink = true;
         let frame = build_startup_frame(snap, Vec::new(), 0, sampled.duration_since(started));
         assert!(terminal_cursor(&frame.snap, None, frame.cursor_blink_off).is_some());
-        let deadline = next_startup_redraw_deadline(&frame, started, sampled).unwrap();
+        let deadline = next_startup_redraw_deadline(&frame, &mut [None], started, sampled).unwrap();
         assert_eq!(deadline, started + Duration::from_millis(500));
         assert!(deadline < presented);
+    }
+
+    #[test]
+    fn software_redraw_deadlines_follow_cached_rows_and_dec_policy() {
+        let started = Instant::now();
+        let mut cache = TerminalFrameCache::default();
+        let mut deadline = |snap: &TermSnapshot| {
+            let frame = cache.prepare_frame(
+                TabId(1),
+                snap.clone(),
+                Vec::new(),
+                started,
+                started,
+                TerminalFrameMode::Live,
+            );
+            next_startup_redraw_deadline(&frame, &mut cache.row_blinks, started, started)
+        };
+        let mut snap = test_snapshot(4, 3, &[0, 2]);
+        snap.cursor = None;
+        let policy = snap.dec_color.lookup_table;
+        let top = Arc::make_mut(&mut snap.rows[0]);
+        top.sticky_prompt = true;
+        top.attrs[3] = CellAttrs::BLINK;
+        let slow = Some(started + TEXT_BLINK_HALF_PERIOD);
+        let rapid = Some(started + RAPID_TEXT_BLINK_HALF_PERIOD);
+        assert_eq!(deadline(&snap), slow);
+        assert_eq!(deadline(&snap), slow);
+        snap.dec_color.lookup_table = terminal41::DecColorLookupTable::Alternate;
+        assert_eq!(deadline(&snap), None);
+        let bottom = Arc::make_mut(&mut snap.rows[1]);
+        bottom.generation += 1;
+        bottom.attrs[0] = CellAttrs::RAPID_BLINK;
+        assert_eq!(deadline(&snap), None);
+        snap.dec_color.lookup_table = policy;
+        assert_eq!(deadline(&snap), rapid);
+        snap.rows.pop();
+        assert_eq!(deadline(&snap), slow);
+        Arc::make_mut(&mut snap.rows[0]).attrs[3] = CellAttrs::RAPID_BLINK;
+        assert_eq!(deadline(&snap), rapid);
+        snap.viewport_cols = 3;
+        assert_eq!(deadline(&snap), None);
     }
 
     #[test]
@@ -1686,9 +1763,17 @@ mod tests {
         let started = Instant::now();
         let elapsed = Duration::from_millis(240);
         let sampled = started + elapsed;
-        let deadline = |snap: &TermSnapshot| {
-            let frame = build_startup_frame(snap.clone(), Vec::new(), 0, elapsed);
-            next_startup_redraw_deadline(&frame, started, sampled)
+        let mut cache = TerminalFrameCache::default();
+        let mut deadline = |snap: &TermSnapshot| {
+            let frame = cache.prepare_frame(
+                TabId(1),
+                snap.clone(),
+                Vec::new(),
+                started,
+                sampled,
+                TerminalFrameMode::Live,
+            );
+            next_startup_redraw_deadline(&frame, &mut cache.row_blinks, started, sampled)
         };
 
         let snap = output.read();
@@ -1790,7 +1875,7 @@ mod tests {
             paint_visible_images(&mut buffer, 1, 1, &frame.visible_images, &layout, clip);
             assert_eq!(buffer[0], expected);
             assert_eq!(
-                next_startup_redraw_deadline(&frame, now, now).is_some(),
+                next_startup_redraw_deadline(&frame, &mut [], now, now).is_some(),
                 animating
             );
         }

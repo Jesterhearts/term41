@@ -311,6 +311,13 @@ fn paint_decorations(
     } = *drawable;
     for col in 0..visible_cols {
         let attrs = row.attrs[col as usize];
+        if attrs.contains(CellAttrs::HIDDEN)
+            || (!attrs.intersects(
+                CellAttrs::UNDERLINE_MASK | CellAttrs::OVERLINE | CellAttrs::STRIKETHROUGH,
+            ) && !row.has_link[col as usize])
+        {
+            continue;
+        }
         if ((blink_off && attrs.contains(CellAttrs::BLINK))
             || (rapid_blink_off && attrs.contains(CellAttrs::RAPID_BLINK)))
             && blink_animation_enabled(snap, attrs)
@@ -418,6 +425,35 @@ mod tests {
     ) -> VisibleCursor {
         let (row, col) = snap.cursor.unwrap();
         VisibleCursor::new(snap, FrameCursor { row, col, shape })
+    }
+
+    #[test]
+    fn decoration_pass_keeps_links_and_independent_line_styles() {
+        let mut snap = test_snapshot(5, 1, &[0]);
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        row.fg.fill(Srgb::new(255, 255, 255));
+        row.has_link[1] = true;
+        row.attrs[2] = CellAttrs::OVERLINE;
+        row.attrs[3] = CellAttrs::STRIKETHROUGH;
+        row.has_link[4] = true;
+        row.attrs[4] = CellAttrs::HIDDEN;
+        let layout = layout(8.0, 16.0);
+        let paint = RowPaint {
+            snap: &snap,
+            layout: &layout,
+            width: 40,
+            height: 16,
+            has_wallpaper: false,
+        };
+        let mut pixels = [0; 40 * 16];
+        let drawable = drawable_rows(&paint, None).next().unwrap();
+        paint_decorations(&mut pixels, &paint, &drawable, false, false);
+        for (y, line) in pixels.as_chunks::<40>().0.iter().enumerate() {
+            for (col, cell) in line.as_chunks::<8>().0.iter().enumerate() {
+                let drawn = matches!((col, y), (1, 15) | (2, 0) | (3, 7));
+                assert_eq!(*cell, [if drawn { 0xffffff } else { 0 }; 8]);
+            }
+        }
     }
 
     #[test]
