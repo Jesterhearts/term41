@@ -141,7 +141,15 @@ impl TerminalActivity {
         });
     }
 
-    pub(crate) fn clear_transient_programs(&mut self) {
+    pub(crate) fn clear_transient_activity(&mut self) {
+        if self.progress.as_ref().is_some_and(|report| {
+            matches!(
+                report.value.state,
+                ActivityState::Working | ActivityState::Paused
+            )
+        }) {
+            self.apply_progress(ProgressReport::Clear);
+        }
         self.records.retain(|record| {
             !matches!(
                 record.value.state,

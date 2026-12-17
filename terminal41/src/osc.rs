@@ -342,7 +342,7 @@ fn apply_parsed_osc(
                 return;
             }
             if matches!(action, ShellIntegrationAction::PromptStart) {
-                terminal.activity.clear_transient_programs();
+                terminal.activity.clear_transient_activity();
             }
             shell_integration::apply(
                 action,
@@ -481,6 +481,27 @@ mod tests {
                 .activity
                 .unwrap();
             assert_eq!((activity.state, activity.progress), expected);
+        }
+    }
+
+    #[test]
+    fn prompt_clears_unfinished_progress_and_its_saved_percentage() {
+        for prompt in [b"\x1b]133;A\x07".as_slice(), b"\x1b]633;A\x07"] {
+            let mut term = TestTerm::new_80x24();
+            for update in [b"".as_slice(), b"\x1b]9;4;4\x07", b"\x1b]9;4;3\x07"] {
+                term.process(b"\x1b]9;4;1;42\x1b\\");
+                term.process(update);
+                term.process(prompt);
+                assert_eq!(crate::snapshot::snapshot_terminal(&mut term).activity, None);
+            }
+
+            term.process(b"\x1b]9;4;2\x07");
+            term.process(prompt);
+            let result = crate::snapshot::snapshot_terminal(&mut term)
+                .activity
+                .unwrap();
+            assert_eq!(result.state, crate::ActivityState::Error);
+            assert_eq!(result.progress, None);
         }
     }
 

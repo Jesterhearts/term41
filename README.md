@@ -191,7 +191,8 @@ Tab headers show a spinner while work is running and a small bar when a percenta
 Paused, blocked, done, and error states have their own icons. Hover over a tab to see its reported
 status and any message. A new `OSC 9;4` progress report can replace an earlier `OSC 7501` completion
 or error in the tab. A later completion or error can still appear if the program leaves progress
-set.
+set. On the main screen, term41 clears unfinished `OSC 9;4` progress when shell integration reports
+a new prompt (`OSC 133;A` or `OSC 633;A`).
 
 ## Building
 
