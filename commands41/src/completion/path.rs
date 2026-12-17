@@ -3,7 +3,9 @@ use std::collections::BinaryHeap;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::Instant;
+use std::time::SystemTime;
 
 use super::CompletionDirection;
 use crate::CommandEditor;
@@ -20,6 +22,45 @@ use crate::shell_words::shell_segment_words_before;
 
 const POSIX_SINGLE_QUOTED_APOSTROPHE: &str = "'\\''";
 const POSIX_DOUBLE_QUOTED_BANG: &str = "\"'!'\"";
+
+/// One bounded directory listing shared by background workers. Replace it at
+/// the original refresh deadline, even if more prefixes have matched since.
+#[derive(Default)]
+pub struct PathCompletionCache {
+    listing: OnceLock<DirectoryListing>,
+}
+
+struct DirectoryListing {
+    directory: PathBuf,
+    stamp: DirectoryStamp,
+    // Two flat allocations keep eviction cheap on the input thread.
+    names: String,
+    entries: Vec<(usize, fs::FileType)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct DirectoryStamp {
+    modified: SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+fn directory_stamp(directory: &Path) -> Option<DirectoryStamp> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = fs::metadata(directory).ok()?;
+    Some(DirectoryStamp {
+        modified: metadata.modified().ok()?,
+        #[cfg(unix)]
+        identity: (
+            metadata.dev(),
+            metadata.ino(),
+            metadata.ctime(),
+            metadata.ctime_nsec(),
+        ),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathCompletionRequest {
@@ -45,24 +86,40 @@ pub struct PathCompletionResult {
 impl PathCompletionRequest {
     /// Resolve a completion off the input thread with bounded work and results.
     pub fn scan(self) -> PathCompletionResult {
-        self.scan_with_deadline(None)
+        self.scan_with_deadline(None, None)
     }
 
     pub fn scan_until(
         self,
         deadline: Instant,
     ) -> PathCompletionResult {
-        self.scan_with_deadline(Some(deadline))
+        self.scan_with_deadline(Some(deadline), None)
+    }
+
+    /// Reuse raw entries only. Recheck directory metadata and resolve matching
+    /// symlinks on the worker for each request.
+    pub fn scan_until_cached(
+        self,
+        deadline: Instant,
+        cache: &PathCompletionCache,
+    ) -> PathCompletionResult {
+        self.scan_with_deadline(Some(deadline), Some(cache))
     }
 
     fn scan_with_deadline(
         self,
         deadline: Option<Instant>,
+        cache: Option<&PathCompletionCache>,
     ) -> PathCompletionResult {
         const MAX_DIRECTORY_ENTRIES: usize = 100_000;
         const MAX_PATH_CANDIDATES: usize = 256;
-        let candidates =
-            path_completion_candidates(&self, MAX_DIRECTORY_ENTRIES, MAX_PATH_CANDIDATES, deadline);
+        let candidates = path_completion_candidates(
+            &self,
+            MAX_DIRECTORY_ENTRIES,
+            MAX_PATH_CANDIDATES,
+            deadline,
+            cache,
+        );
         PathCompletionResult {
             request: self,
             candidates,
@@ -219,7 +276,7 @@ pub(super) fn path_completion_offer(
     let request = editor.path_completion_request(settings)?;
     let candidates = match &settings.path_completion {
         crate::PathCompletionSource::Inline => {
-            path_completion_candidates(&request, usize::MAX, usize::MAX, None)?
+            path_completion_candidates(&request, usize::MAX, usize::MAX, None, None)?
         }
         crate::PathCompletionSource::Background(result) => {
             let result = result.as_ref().filter(|result| result.request == request)?;
@@ -587,13 +644,44 @@ fn path_completion_candidates(
     max_entries: usize,
     max_candidates: usize,
     deadline: Option<Instant>,
+    cache: Option<&PathCompletionCache>,
 ) -> Option<Vec<PathCompletionCandidate>> {
+    const MAX_CACHED_NAME_BYTES: usize = 4 * 1024 * 1024;
     let expired = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
     if expired() {
         return None;
     }
-    let mut entries = fs::read_dir(&request.directory).ok()?.take(max_entries);
     let mut candidates = BinaryHeap::new();
+    let stamp = cache.and_then(|_| directory_stamp(&request.directory));
+    if let Some(listing) = cache.and_then(|cache| cache.listing.get())
+        && listing.directory == request.directory
+        && Some(&listing.stamp) == stamp.as_ref()
+    {
+        let mut start = 0;
+        for &(end, file_type) in &listing.entries {
+            if expired() {
+                return None;
+            }
+            let name = &listing.names[start..end];
+            start = end;
+            if name.starts_with(&request.entry_prefix) {
+                add_path_candidate(request, name, file_type, &mut candidates, max_candidates);
+            }
+        }
+        return (!expired()).then(|| candidates.into_sorted_vec());
+    }
+    let mut listing = stamp
+        .filter(|_| cache.is_some_and(|cache| cache.listing.get().is_none()))
+        .map(|stamp| DirectoryListing {
+            directory: request.directory.clone(),
+            stamp,
+            names: String::new(),
+            entries: Vec::new(),
+        });
+    if expired() {
+        return None;
+    }
+    let mut entries = fs::read_dir(&request.directory).ok()?.take(max_entries);
     loop {
         if expired() {
             return None;
@@ -603,44 +691,79 @@ fn path_completion_candidates(
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
-        if !name.starts_with(&request.entry_prefix) || crate::has_unsupported_shell_controls(&name)
-        {
+        let matches = name.starts_with(&request.entry_prefix);
+        if (!matches && listing.is_none()) || crate::has_unsupported_shell_controls(&name) {
             continue;
         }
         let Ok(file_type) = entry.file_type() else {
+            listing = None;
             continue;
         };
         if expired() {
             return None;
         }
-        let is_dir = file_type.is_dir() || (file_type.is_symlink() && entry.path().is_dir());
-        let suffix = if is_dir { format!("{name}/") } else { name };
-        let Some(remainder) = suffix.strip_prefix(&request.entry_prefix) else {
-            continue;
-        };
-        let Some(encoded) = encode_path_completion_text(remainder, request) else {
-            continue;
-        };
-        let completed_word = format!(
-            "{}{}{encoded}",
-            request.completed_prefix, request.typed_entry_prefix
-        );
-        if completed_word == request.word || !completed_word.starts_with(&request.word) {
-            continue;
+        if let Some(snapshot) = &mut listing {
+            if snapshot.names.len() + name.len() <= MAX_CACHED_NAME_BYTES {
+                snapshot.names.push_str(&name);
+                snapshot.entries.push((snapshot.names.len(), file_type));
+            } else {
+                // Keep scanning for this prefix without caching a partial
+                // listing.
+                listing = None;
+            }
         }
-        let candidate = PathCompletionCandidate {
-            completed_word,
-            is_dir,
-        };
-        if candidates.len() < max_candidates {
-            candidates.push(candidate);
-        } else if let Some(mut last) = candidates.peek_mut()
-            && candidate < *last
-        {
-            *last = candidate;
+        if matches {
+            add_path_candidate(request, &name, file_type, &mut candidates, max_candidates);
         }
     }
+    if let (Some(cache), Some(listing)) = (cache, listing)
+        && !expired()
+        && directory_stamp(&request.directory).as_ref() == Some(&listing.stamp)
+        && !expired()
+    {
+        let _ = cache.listing.set(listing);
+    }
     (!expired()).then(|| candidates.into_sorted_vec())
+}
+
+fn add_path_candidate(
+    request: &PathCompletionRequest,
+    name: &str,
+    file_type: fs::FileType,
+    candidates: &mut BinaryHeap<PathCompletionCandidate>,
+    max_candidates: usize,
+) {
+    let is_dir =
+        file_type.is_dir() || (file_type.is_symlink() && request.directory.join(name).is_dir());
+    let remainder = &name[request.entry_prefix.len()..];
+    let directory_suffix;
+    let remainder = if is_dir {
+        directory_suffix = format!("{remainder}/");
+        &directory_suffix
+    } else {
+        remainder
+    };
+    let Some(encoded) = encode_path_completion_text(remainder, request) else {
+        return;
+    };
+    let completed_word = format!(
+        "{}{}{encoded}",
+        request.completed_prefix, request.typed_entry_prefix
+    );
+    if completed_word == request.word || !completed_word.starts_with(&request.word) {
+        return;
+    }
+    let candidate = PathCompletionCandidate {
+        completed_word,
+        is_dir,
+    };
+    if candidates.len() < max_candidates {
+        candidates.push(candidate);
+    } else if let Some(mut last) = candidates.peek_mut()
+        && candidate < *last
+    {
+        *last = candidate;
+    }
 }
 
 fn encode_path_completion_text(
@@ -936,13 +1059,56 @@ mod tests {
             EditorInput::Insert("cat ./a-".into()),
             &settings,
         );
-        let scan = editor.path_completion_request(&settings).unwrap().scan();
+        let cache = super::PathCompletionCache::default();
+        let request = editor.path_completion_request(&settings).unwrap();
+        let scan = request.clone().scan_with_deadline(None, Some(&cache));
+        assert_eq!(scan, request.scan());
+        assert_eq!(cache.listing.get().unwrap().entries.len(), 301);
         settings.path_completion = PathCompletionSource::Background(Some(scan.into()));
         assert_eq!(
             editor.view(&settings).candidates,
             ["./a-dir/", "./a-000", "./a-001", "./a-002", "./a-003"],
         );
+        apply_input(&mut editor, EditorInput::Insert("29".into()), &settings);
+        let narrower = editor.path_completion_request(&settings).unwrap();
+        let scan = narrower.clone().scan_with_deadline(None, Some(&cache));
+        assert_eq!(scan, narrower.clone().scan());
+        assert_eq!(scan.candidates.unwrap()[0].completed_word, "./a-290");
+        assert!(
+            narrower
+                .scan_until_cached(super::Instant::now(), &cache)
+                .scan_failed()
+        );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cached_paths_recheck_symlink_targets_and_quote_for_the_current_word() {
+        let root = unique_test_dir("cached-symlink");
+        let dir = root.join("links");
+        fs::create_dir_all(&dir).unwrap();
+        let target = root.join("target");
+        fs::create_dir(&target).unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("some link")).unwrap();
+        let cache = super::PathCompletionCache::default();
+        let scan = |text: &str| {
+            let settings = path_settings(dir.clone());
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert(text.into()), &settings);
+            let request = editor.path_completion_request(&settings).unwrap();
+            let result = request.clone().scan_with_deadline(None, Some(&cache));
+            assert_eq!(result, request.scan());
+            result.candidates.unwrap()[0].completed_word.clone()
+        };
+        assert_eq!(scan("cat ./s"), "./some\\ link/");
+        fs::remove_dir(target).unwrap();
+        assert_eq!(scan("cat './so"), "./some link");
+        fs::rename(&dir, root.join("old")).unwrap();
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("something"), []).unwrap();
+        assert_eq!(scan("cat ./som"), "./something");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use commands41::CommandLineView;
 use commands41::EditorSettings;
+use commands41::PathCompletionCache;
 use commands41::PathCompletionRequest;
 use commands41::PathCompletionResult;
 use commands41::PathCompletionSource;
@@ -561,6 +562,7 @@ impl Drop for PathScanSlot<'_> {
 #[derive(Default)]
 pub(crate) struct PathCompletions {
     desired: Option<(TabId, PathCompletionRequest)>,
+    listing: Option<(Instant, Arc<PathCompletionCache>)>,
     generation: u64,
     in_flight: Option<(u64, Instant)>,
     pending_until: Option<Instant>,
@@ -578,7 +580,14 @@ impl PathCompletions {
     ) {
         let desired = request.map(|request| (id, request));
         if self.desired != desired {
+            let same_directory = matches!((&self.desired, &desired),
+                (Some((old_tab, old)), Some((tab, new)))
+                    if old_tab == tab && old.directory() == new.directory());
+            let listing = self.listing.take();
             self.clear();
+            if same_directory {
+                self.listing = listing;
+            }
             if let Some((_, request)) = &desired {
                 let now = Instant::now();
                 self.unavailable = Some(Arc::new(request.clone().unavailable()));
@@ -591,6 +600,7 @@ impl PathCompletions {
 
     fn clear(&mut self) {
         self.desired = None;
+        self.listing = None;
         self.in_flight = None;
         self.pending_until = None;
         self.unavailable = None;
@@ -666,7 +676,9 @@ impl PathCompletions {
     fn start(
         &mut self,
         now: Instant,
-        scan: impl FnOnce(PathCompletionRequest, Instant) -> PathCompletionResult + Send + 'static,
+        scan: impl FnOnce(PathCompletionRequest, Instant, &PathCompletionCache) -> PathCompletionResult
+        + Send
+        + 'static,
         deliver: impl FnOnce(TabId, u64, PathCompletionResult) + Send + 'static,
     ) -> std::io::Result<()> {
         self.expire(now);
@@ -686,12 +698,24 @@ impl PathCompletions {
             return Ok(());
         };
         let deadline = self.pending_until.unwrap_or(now + PATH_COMPLETION_BUDGET);
+        // A worker must have its full budget before the listing expires.
+        if self
+            .listing
+            .as_ref()
+            .is_some_and(|(expires, _)| *expires < deadline)
+        {
+            self.listing = None;
+        }
+        let (_, cache) = self
+            .listing
+            .get_or_insert_with(|| (now + PATH_COMPLETION_REFRESH, Arc::default()));
+        let cache = Arc::clone(cache);
         self.generation = self.generation.wrapping_add(1);
         let (id, generation, request) = (*id, self.generation, request.clone());
         thread::Builder::new()
             .name("path-completion".into())
             .spawn(move || {
-                let result = scan(request, deadline);
+                let result = scan(request, deadline, &cache);
                 drop(slot);
                 deliver(id, generation, result);
             })?;
@@ -718,7 +742,10 @@ impl PathCompletions {
         if now >= deadline || result.scan_failed() {
             self.defer_retry(now);
         } else {
-            let refresh_at = now + PATH_COMPLETION_REFRESH;
+            let refresh_at = self
+                .listing
+                .as_ref()
+                .map_or(now + PATH_COMPLETION_REFRESH, |(expires, _)| *expires);
             self.in_flight = None;
             // Tab can arrive after the result expires but before the worker
             // starts.
@@ -737,10 +764,65 @@ impl PathCompletions {
         self.in_flight = None;
         self.pending_until = None;
         self.result = None;
+        self.listing = None;
         let delay = Duration::from_millis(100 << self.retries);
         self.retries += 1;
         self.scan_at = (self.retries < MAX_PATH_SCAN_FAILURES).then(|| now + delay);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn path_scan_reuses_a_listing_without_extending_its_refresh_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha"), []).unwrap();
+    let settings = EditorSettings {
+        current_dir: Some(dir.path().to_owned()),
+        path_completion: PathCompletionSource::Background(None),
+        ..Default::default()
+    };
+    let mut editor = commands41::CommandEditor::new();
+    let mut paths = PathCompletions::default();
+    let id = TabId(1);
+    let run = |paths: &mut PathCompletions| {
+        let now = paths.scan_at.unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        paths
+            .start(
+                now,
+                PathCompletionRequest::scan_until_cached,
+                move |id, generation, result| {
+                    send.send((id, generation, result)).unwrap();
+                },
+            )
+            .unwrap();
+        let (id, generation, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(!result.scan_failed() && !result.is_empty());
+        assert!(paths.finish(id, generation, result, now));
+    };
+    commands41::apply_input(
+        &mut editor,
+        commands41::EditorInput::Insert("cat ./a".into()),
+        &settings,
+    );
+    paths.update(id, editor.path_completion_request(&settings));
+    run(&mut paths);
+    let (expires, cache) = paths.listing.clone().unwrap();
+    commands41::apply_input(
+        &mut editor,
+        commands41::EditorInput::Insert("l".into()),
+        &settings,
+    );
+    paths.update(id, editor.path_completion_request(&settings));
+    assert!(matches!(
+        paths.source(id),
+        PathCompletionSource::Background(None)
+    ));
+    run(&mut paths);
+    assert!(Arc::ptr_eq(&cache, &paths.listing.as_ref().unwrap().1));
+    assert_eq!(paths.scan_at, Some(expires));
+    run(&mut paths);
+    assert!(!Arc::ptr_eq(&cache, &paths.listing.as_ref().unwrap().1));
 }
 
 #[cfg(test)]
@@ -772,7 +854,7 @@ fn a_path_scan_can_recover_without_changing_the_request() {
         paths
             .start(
                 now,
-                PathCompletionRequest::scan_until,
+                PathCompletionRequest::scan_until_cached,
                 move |id, generation, result| {
                     send.send((id, generation, result)).unwrap();
                 },
@@ -794,7 +876,7 @@ fn a_path_scan_can_recover_without_changing_the_request() {
     paths
         .start(
             Instant::now(),
-            |_, _| panic!("automatic retries are exhausted"),
+            |_, _, _| panic!("automatic retries are exhausted"),
             |_, _, _| {},
         )
         .unwrap();
@@ -816,7 +898,7 @@ fn a_path_scan_can_recover_without_changing_the_request() {
     paths
         .start(
             now,
-            PathCompletionRequest::scan_until,
+            PathCompletionRequest::scan_until_cached,
             move |id, generation, result| {
                 send.send((id, generation, result)).unwrap();
             },
@@ -865,7 +947,7 @@ fn a_path_scan_refreshes_after_a_rename_without_resetting_an_active_cycle() {
     paths
         .start(
             now,
-            PathCompletionRequest::scan_until,
+            PathCompletionRequest::scan_until_cached,
             move |id, generation, result| {
                 send.send((id, generation, result)).unwrap();
             },
@@ -899,7 +981,7 @@ fn a_path_scan_refreshes_after_a_rename_without_resetting_an_active_cycle() {
     paths
         .start(
             refresh_at,
-            PathCompletionRequest::scan_until,
+            PathCompletionRequest::scan_until_cached,
             move |id, generation, result| {
                 send.send((id, generation, result)).unwrap();
             },
@@ -934,7 +1016,7 @@ fn start_path_completion(host: &mut WindowHost) {
     let now = Instant::now();
     if let Err(error) = host.command.path_completions.start(
         now,
-        PathCompletionRequest::scan_until,
+        PathCompletionRequest::scan_until_cached,
         move |tab_id, generation, result| {
             proxy.send_event(WindowMessage::PathCompletionLoaded {
                 tab_id,
@@ -1240,7 +1322,7 @@ mod tests {
         paths
             .start(
                 now,
-                move |request, _| {
+                move |request, _, _| {
                     reading.send(()).unwrap();
                     waiting.recv_timeout(timeout).unwrap();
                     request.scan()
@@ -1269,7 +1351,7 @@ mod tests {
         paths
             .start(
                 now,
-                |_, _| panic!("same directory still occupies a slot"),
+                |_, _, _| panic!("same directory still occupies a slot"),
                 |_, _, _| {},
             )
             .unwrap();
@@ -1291,7 +1373,7 @@ mod tests {
         paths
             .start(
                 now,
-                PathCompletionRequest::scan_until,
+                PathCompletionRequest::scan_until_cached,
                 move |id, generation, result| {
                     send.send((id, generation, result)).unwrap();
                 },

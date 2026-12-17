@@ -63,6 +63,7 @@ pub struct EditorSettings {
     pub path_completion: PathCompletionSource,
 }
 
+pub use completion::path::PathCompletionCache;
 pub use completion::path::PathCompletionRequest;
 pub use completion::path::PathCompletionResult;
 
