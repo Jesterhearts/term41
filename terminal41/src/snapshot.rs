@@ -629,6 +629,17 @@ fn snapshot_grid_row(
             cols
         };
         let columns_per_cell = u32::from(grid_row.line_attr.text_layout().0.columns_per_cell());
+        // Ordinary rows visit anchors in column order. Lower slices of sized
+        // text can jump back to earlier rows, so keep point lookups for those.
+        let sequential = grid_row.sized_text.is_empty();
+        let mut matches = if highlight && sequential {
+            let first = search
+                .matches
+                .partition_point(|span| span.end_row < absolute);
+            &search.matches[first..]
+        } else {
+            &[]
+        };
         for index in 0..cols {
             let (offset, col) = grid_row.text_hit(index * columns_per_cell);
             let offset = u64::from(offset);
@@ -645,7 +656,16 @@ fn snapshot_grid_row(
             }
             if highlight && searchable {
                 let id = absolute.saturating_sub(offset);
-                matched[index] = is_absolute_cell_match(search, id, col);
+                matched[index] = if sequential {
+                    while let Some((span, rest)) = matches.split_first()
+                        && (span.end_row, span.end_col) < (id, col)
+                    {
+                        matches = rest;
+                    }
+                    matches.first().is_some_and(|span| span.contains(id, col))
+                } else {
+                    is_absolute_cell_match(search, id, col)
+                };
                 active_match[index] = is_absolute_cell_active_match(search, id, col);
             }
         }
@@ -1347,6 +1367,27 @@ mod tests {
         let shown = snapshot_terminal(&mut term.inner);
         assert_eq!(shown.cursor, hidden.input_caret);
         assert_eq!(shown.input_caret, hidden.input_caret);
+    }
+
+    #[test]
+    fn sequential_highlights_match_point_queries_across_wraps_and_gaps() {
+        use crate::view::SearchAction;
+
+        let mut term = crate::test_support::TestTerm::new(5, 4, 10, 16, 8);
+        term.process(b"ababab-ab\r\nabab");
+        term.update_search(SearchAction::Open);
+        term.update_search(SearchAction::Append("ab"));
+        term.inner.refresh_search_matches(None);
+        let snap = snapshot_terminal(&mut term.inner);
+        assert_eq!(snap.search.unwrap().match_count, 6);
+        for row in &snap.rows {
+            for (col, &matched) in row.matched.iter().enumerate() {
+                assert_eq!(
+                    matched,
+                    is_absolute_cell_match(&term.search, u64::from(row.screen_row), col as u32)
+                );
+            }
+        }
     }
 
     #[test]
