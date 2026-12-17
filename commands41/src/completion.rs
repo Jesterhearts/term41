@@ -1,5 +1,7 @@
 pub(crate) mod path;
 
+use std::sync::Arc;
+
 use nucleo_matcher::Config as NucleoConfig;
 use nucleo_matcher::Matcher;
 use nucleo_matcher::Utf32Str;
@@ -385,16 +387,10 @@ fn command_word_completion_matches(
 ) -> Vec<CompletionCandidate> {
     let entries = history::commands(&editor.history, &settings.history_entries);
     let mut catalog = editor.completion_catalog.borrow_mut();
-    if !std::sync::Arc::ptr_eq(&catalog.source, &settings.command_words) {
-        catalog.source = settings.command_words.clone();
-        let mut sorted = settings.command_words.to_vec();
-        sorted.sort_unstable_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
-        catalog.sorted = sorted.into();
-    }
-    let words = command_words(&entries, settings, &catalog.sorted);
+    let words = catalog.words(entries, settings);
     let mut candidates = prefix_then_fuzzy_completion_candidates(
         query,
-        words.iter().copied(),
+        words,
         MAX_COMPLETION_CANDIDATES,
         |candidate| {
             if let Some(path) = settings.command_paths.get(candidate.text) {
@@ -416,13 +412,13 @@ fn command_word_completion_matches(
     candidates
 }
 
-fn command_words<'a>(
-    entries: &'a [history::Candidate],
-    settings: &'a EditorSettings,
-    executables: &'a [String],
-) -> Vec<CommandWord<'a>> {
+fn command_words(
+    entries: Arc<[history::Candidate]>,
+    settings: &EditorSettings,
+    sorted: &[usize],
+) -> CombinedWords {
     let mut seen = std::collections::HashSet::new();
-    history::eligible_candidates(entries, settings.allow_multiline_history)
+    let authored = history::eligible_candidates(&entries, settings.allow_multiline_history)
         .filter_map(|entry| {
             first_command_word(
                 &entry.command,
@@ -437,18 +433,28 @@ fn command_words<'a>(
                 .iter()
                 .map(|entry| entry.command.as_str()),
         )
-        .map(CommandWord::authored)
-        .chain(
-            executables
-                .iter()
-                .filter(|name| !name.chars().any(char::is_control))
-                .map(|text| CommandWord {
-                    text,
-                    literal_executable: true,
-                }),
-        )
-        .filter(|word| !word.text.is_empty() && seen.insert(word.text))
-        .collect()
+        .filter(|&text| !text.is_empty() && seen.insert(text))
+        .map(str::to_owned)
+        .collect();
+    let executables = sorted
+        .iter()
+        .copied()
+        .filter(|&index| !seen.contains(settings.command_words[index].as_str()))
+        .collect();
+    CombinedWords {
+        entries,
+        completion_words: settings.completion_words.clone(),
+        commands: settings
+            .command_completions
+            .iter()
+            .map(|entry| entry.command.clone())
+            .collect(),
+        allow_multiline_history: settings.allow_multiline_history,
+        escape_character: settings.escape_character,
+        syntax: settings.path_completion_syntax,
+        authored,
+        executables,
+    }
 }
 
 fn encode_executable_path(
@@ -611,8 +617,84 @@ fn dedupe_completion_candidates(
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CommandCatalog {
-    source: std::sync::Arc<[String]>,
-    sorted: std::sync::Arc<[String]>,
+    source: Arc<[String]>,
+    sorted: Arc<[usize]>,
+    combined: Option<Arc<CombinedWords>>,
+}
+
+#[derive(Debug)]
+struct CombinedWords {
+    entries: Arc<[history::Candidate]>,
+    completion_words: Vec<String>,
+    commands: Vec<String>,
+    allow_multiline_history: bool,
+    escape_character: char,
+    syntax: crate::PathCompletionSyntax,
+    authored: Vec<String>,
+    executables: Vec<usize>,
+}
+
+impl CombinedWords {
+    fn matches(
+        &self,
+        entries: &Arc<[history::Candidate]>,
+        settings: &EditorSettings,
+    ) -> bool {
+        Arc::ptr_eq(&self.entries, entries)
+            && self.allow_multiline_history == settings.allow_multiline_history
+            && self.escape_character == settings.escape_character
+            && self.syntax == settings.path_completion_syntax
+            && self.completion_words == settings.completion_words
+            && self.commands.iter().eq(settings
+                .command_completions
+                .iter()
+                .map(|entry| &entry.command))
+    }
+}
+
+impl CommandCatalog {
+    fn words(
+        &mut self,
+        entries: Arc<[history::Candidate]>,
+        settings: &EditorSettings,
+    ) -> impl Iterator<Item = CommandWord<'_>> + Clone {
+        // Keep indices into the immutable source so history changes never copy
+        // or re-sort the executable names.
+        if !Arc::ptr_eq(&self.source, &settings.command_words) {
+            self.source = settings.command_words.clone();
+            let mut sorted: Vec<_> = (0..self.source.len())
+                .filter(|&index| {
+                    let name = &self.source[index];
+                    !name.is_empty() && !name.chars().any(char::is_control)
+                })
+                .collect();
+            sorted.sort_unstable_by_key(|&index| {
+                let name = &self.source[index];
+                (name.len(), name)
+            });
+            sorted.dedup_by_key(|index| &self.source[*index]);
+            self.sorted = sorted.into();
+            self.combined = None;
+        }
+        if self
+            .combined
+            .as_ref()
+            .is_some_and(|words| !words.matches(&entries, settings))
+        {
+            self.combined = None;
+        }
+        let words = self
+            .combined
+            .get_or_insert_with(|| Arc::new(command_words(entries, settings, &self.sorted)));
+        words
+            .authored
+            .iter()
+            .map(|text| CommandWord::authored(text))
+            .chain(words.executables.iter().map(|&index| CommandWord {
+                text: &self.source[index],
+                literal_executable: true,
+            }))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -980,6 +1062,82 @@ mod tests {
     use crate::apply_input;
     use crate::set_cursor;
     use crate::test_support::command_settings;
+
+    fn command_names(
+        editor: &CommandEditor,
+        settings: &EditorSettings,
+    ) -> Vec<String> {
+        super::command_word_completion_matches(editor, settings, "zz", false)
+            .into_iter()
+            .map(|candidate| candidate.text)
+            .collect()
+    }
+
+    #[test]
+    fn combined_catalog_reuses_ordered_words_until_command_sources_change() {
+        let editor = CommandEditor::new();
+        let mut settings = command_settings(&["zzb", "zza", "zza", "zz tool", "zz\nbad"]);
+        settings
+            .history_entries
+            .push(HistoryEntry::external("zzhistory arg"));
+        settings.completion_words = vec!["zzhistory".into(), "zz tool".into()];
+        settings.command_completions.push(CommandCompletion {
+            command: "zzstructured".into(),
+            subcommands: vec![],
+        });
+        assert_eq!(
+            command_names(&editor, &settings),
+            ["zzhistory", "zz tool", "zzstructured", "zza", "zzb"]
+        );
+        let cached = editor.completion_catalog.borrow().combined.clone().unwrap();
+        let matches = super::command_word_completion_matches(&editor, &settings, "zzs", false);
+        assert_eq!(matches[0].text, "zzstructured");
+        assert!(std::sync::Arc::ptr_eq(
+            &cached,
+            editor
+                .completion_catalog
+                .borrow()
+                .combined
+                .as_ref()
+                .unwrap()
+        ));
+
+        settings.completion_words[1] = "zzother".into();
+        assert_eq!(command_names(&editor, &settings)[1], "zzother");
+        settings.command_completions[0].command = "zzchanged".into();
+        assert_eq!(command_names(&editor, &settings)[2], "zzchanged");
+        settings.command_words = vec!["zz tool".into(), "zzc".into()].into();
+        assert_eq!(
+            command_names(&editor, &settings),
+            ["zzhistory", "zzother", "zzchanged", "zzc", r"zz\ tool"]
+        );
+    }
+
+    #[test]
+    fn combined_catalog_tracks_history_replacement_and_shell_parsing() {
+        let mut editor = CommandEditor::new();
+        let mut settings = EditorSettings {
+            history_entries: vec![HistoryEntry::external("zzold arg")],
+            ..EditorSettings::default()
+        };
+        assert_eq!(command_names(&editor, &settings), ["zzold"]);
+        settings.history_entries[0] = HistoryEntry::external("X=1 zznew\narg");
+        assert_eq!(command_names(&editor, &settings), ["zznew"]);
+        settings.allow_multiline_history = false;
+        assert!(command_names(&editor, &settings).is_empty());
+        settings.allow_multiline_history = true;
+        assert_eq!(command_names(&editor, &settings), ["zznew"]);
+        settings.path_completion_syntax = PathCompletionSyntax::Nushell;
+        assert!(command_names(&editor, &settings).is_empty());
+        settings.path_completion_syntax = PathCompletionSyntax::ShellEscapes;
+        assert_eq!(command_names(&editor, &settings), ["zznew"]);
+        settings.escape_character = '`';
+        assert!(command_names(&editor, &settings).is_empty());
+        editor.record_submission("zzlocal arg", 1);
+        assert_eq!(command_names(&editor, &settings), ["zzlocal"]);
+        editor.record_submission("zzlater arg", 1);
+        assert_eq!(command_names(&editor, &settings), ["zzlater"]);
+    }
 
     #[test]
     fn quoted_history_word_completion_preserves_the_existing_closing_quote() {
