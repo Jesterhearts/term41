@@ -2,6 +2,8 @@ use std::collections::VecDeque;
 use std::io;
 use std::io::Write;
 use std::ops::Range;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::AtomicU8;
@@ -9,7 +11,6 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::thread::Thread;
 
-use super::IO_RETRY_INTERVAL;
 use super::MAX_READ_CHUNK;
 use super::PtyForeground;
 use super::paste::EditKeyRun;
@@ -140,6 +141,8 @@ struct WriterQueue {
     reserved: usize,
     deferred: Option<HeldInput>,
     active_paste: Option<ActivePaste>,
+    #[cfg(unix)]
+    wake_writer: Option<UnixStream>,
     closed: bool,
     failure: Option<String>,
     on_failure: Option<Box<dyn FnOnce(String) + Send>>,
@@ -154,6 +157,10 @@ enum EnqueueOutcome {
 impl WriterQueue {
     fn close(&mut self) {
         self.closed = true;
+        // Closing the only sender wakes poll even if shutdown precedes the
+        // wait.
+        #[cfg(unix)]
+        drop(self.wake_writer.take());
         self.chunks.clear();
         self.bytes = 0;
         self.deferred = None;
@@ -398,6 +405,15 @@ impl WriterQueue {
             && !active.canceled
         {
             active.canceled = true;
+            #[cfg(unix)]
+            if let Some(wake) = &mut self.wake_writer {
+                // A full nonblocking socket already has a wake pending.
+                if let Err(error) = wake.write_all(&[1])
+                    && error.kind() != io::ErrorKind::WouldBlock
+                {
+                    debug!("Failed to interrupt PTY writer: {error}");
+                }
+            }
             self.bytes -= active.held.bytes.len();
             active.held = HeldInput::default();
             Some(0)
@@ -516,37 +532,73 @@ impl PtyWriter {
         }
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(unix)]
+    pub(super) fn spawn_unix(
+        writer: impl Write + std::os::fd::AsRawFd + Send + 'static
+    ) -> io::Result<Self> {
+        use std::io::Read;
+
+        let (mut wake, sender) = UnixStream::pair()?;
+        sender.set_nonblocking(true)?;
+        let queue = WriterQueue {
+            capacity: MAX_QUEUED_INPUT,
+            wake_writer: Some(sender),
+            ..WriterQueue::default()
+        };
+        Self::spawn_with_input(writer, queue, false, move |writer| {
+            if !super::poll_ready(writer, libc::POLLOUT, &wake)? {
+                // Consume paste interrupts. EOF means the queue has closed.
+                let _ = wake.read(&mut [0; 256])?;
+            }
+            Ok(())
+        })
+    }
+
+    #[cfg(test)]
     pub(super) fn spawn(writer: impl Write + Send + 'static) -> io::Result<Self> {
         Self::spawn_with_capacity(writer, MAX_QUEUED_INPUT)
     }
 
     #[cfg(windows)]
     pub(super) fn spawn_serialized(writer: impl Write + Send + 'static) -> io::Result<Self> {
-        Self::spawn_with_input(writer, MAX_QUEUED_INPUT, true)
+        Self::spawn_with_timeout(writer, MAX_QUEUED_INPUT, true)
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(test)]
     fn spawn_with_capacity(
         writer: impl Write + Send + 'static,
         capacity: usize,
     ) -> io::Result<Self> {
-        Self::spawn_with_input(writer, capacity, false)
+        Self::spawn_with_timeout(writer, capacity, false)
     }
 
-    fn spawn_with_input(
+    #[cfg(any(windows, test))]
+    fn spawn_with_timeout(
         writer: impl Write + Send + 'static,
         capacity: usize,
         serialize_write: bool,
     ) -> io::Result<Self> {
-        let queue = Arc::new(parking_lot::Mutex::new(WriterQueue {
+        let queue = WriterQueue {
             capacity,
             ..WriterQueue::default()
-        }));
+        };
+        Self::spawn_with_input(writer, queue, serialize_write, |_| {
+            thread::park_timeout(super::IO_RETRY_INTERVAL);
+            Ok(())
+        })
+    }
+
+    fn spawn_with_input<W: Write + Send + 'static>(
+        writer: W,
+        queue: WriterQueue,
+        serialize_write: bool,
+        wait_writable: impl FnMut(&W) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<Self> {
+        let queue = Arc::new(parking_lot::Mutex::new(queue));
         let reader = WriterQueueReader(queue.clone());
         let worker = thread::Builder::new()
             .name("pty-writer".into())
-            .spawn(move || pump_writer(writer, reader, serialize_write))?;
+            .spawn(move || pump_writer(writer, reader, serialize_write, wait_writable))?;
         Ok(Self {
             queue,
             pump: worker.thread().clone(),
@@ -811,10 +863,11 @@ impl Drop for WriterQueueReader {
     }
 }
 
-fn pump_writer(
-    mut writer: impl Write,
+fn pump_writer<W: Write>(
+    mut writer: W,
     reader: WriterQueueReader,
     serialize_write: bool,
+    mut wait_writable: impl FnMut(&W) -> io::Result<()>,
 ) {
     'pump: loop {
         let mut queue = reader.0.lock();
@@ -869,7 +922,12 @@ fn pump_writer(
                 Ok(written) => offset += written,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    thread::park_timeout(IO_RETRY_INTERVAL);
+                    if let Err(error) = wait_writable(&writer)
+                        && error.kind() != io::ErrorKind::Interrupted
+                    {
+                        fail_writer(&reader, error);
+                        break 'pump;
+                    }
                 }
                 Err(error) => {
                     fail_writer(&reader, error);
@@ -911,6 +969,87 @@ pub(crate) mod tests {
     use super::*;
     use crate::TEST_TIMEOUT;
     use crate::paste::MAX_PASTE_WRITE;
+
+    #[cfg(unix)]
+    mod unix {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        use super::*;
+
+        struct ObservedSocket {
+            socket: UnixStream,
+            blocked: mpsc::Sender<u8>,
+        }
+
+        impl AsRawFd for ObservedSocket {
+            fn as_raw_fd(&self) -> std::os::fd::RawFd {
+                self.socket.as_raw_fd()
+            }
+        }
+
+        impl Write for ObservedSocket {
+            fn write(
+                &mut self,
+                bytes: &[u8],
+            ) -> io::Result<usize> {
+                let result = self.socket.write(bytes);
+                if let Err(error) = &result
+                    && error.kind() == io::ErrorKind::WouldBlock
+                {
+                    self.blocked.send(bytes[0]).unwrap();
+                }
+                result
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.socket.flush()
+            }
+        }
+
+        fn socket_writer(prefill: bool) -> (PtyWriter, UnixStream, mpsc::Receiver<u8>) {
+            let (mut socket, peer) = UnixStream::pair().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            peer.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            if prefill {
+                loop {
+                    match socket.write(&[0; 4096]) {
+                        Ok(1..) => continue,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        result => panic!("unexpected socket write: {result:?}"),
+                    }
+                }
+            }
+            let (blocked, attempts) = mpsc::channel();
+            let writer = PtyWriter::spawn_unix(ObservedSocket { socket, blocked }).unwrap();
+            (writer, peer, attempts)
+        }
+
+        #[test]
+        fn resumes_at_the_unwritten_byte_when_peer_drains() {
+            let (mut writer, mut peer, attempts) = socket_writer(false);
+            let data: Vec<_> = (0..2 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+            writer.write(&data).unwrap();
+            attempts.recv_timeout(TEST_TIMEOUT).unwrap();
+            let mut received = vec![0; data.len()];
+            peer.read_exact(&mut received).unwrap();
+            assert!(received == data);
+        }
+
+        #[test]
+        fn interrupt_and_shutdown_wake_writer_without_peer_draining() {
+            let (mut writer, _peer, attempts) = socket_writer(true);
+            writer.finish_deferred_paste(b"paste", false).unwrap();
+            assert_eq!(attempts.recv_timeout(TEST_TIMEOUT).unwrap(), b'p');
+            writer.write_interrupt(b"\x03", 0).unwrap();
+            assert_eq!(attempts.recv_timeout(TEST_TIMEOUT).unwrap(), 3);
+            writer.input_shutdown()();
+            assert_eq!(
+                attempts.recv_timeout(TEST_TIMEOUT),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+        }
+    }
 
     #[test]
     fn writer_keeps_messages_in_order_across_partial_writes() {

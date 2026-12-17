@@ -132,6 +132,7 @@ pub const MAX_READ_CHUNK: usize = 64 * 1024;
 // output during huge bursts like `cat bigfile`.
 /// Maximum bytes buffered between the PTY pump thread and terminal thread.
 pub const MAX_BUFFER: usize = MAX_READ_CHUNK * 2; // 128 KB
+#[cfg(any(test, windows))]
 const IO_RETRY_INTERVAL: Duration = Duration::from_millis(20);
 #[cfg(test)]
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -739,7 +740,7 @@ impl Pty {
         let output = Arc::new(parking_lot::Mutex::new(OutputBuffer::default()));
         #[cfg(unix)]
         let (child, pty_writer) = {
-            let pty_writer = PtyWriter::spawn(writer)?;
+            let pty_writer = PtyWriter::spawn_unix(writer)?;
             let child = unix::spawn(cmd, slave, umask)
                 .map_err(|error| spawn_error(cwd.as_deref(), error))?;
             (
@@ -1232,7 +1233,7 @@ fn watch_child(
         }
         #[cfg(target_os = "linux")]
         if let Some((exit, cancel)) = &exit_poll {
-            match poll_input(exit, cancel) {
+            match poll_ready(exit, libc::POLLIN, cancel) {
                 Ok(_) => continue,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => exit_poll = None,
@@ -1301,16 +1302,17 @@ fn cancel_poll(cancel: Option<&std::os::unix::net::UnixStream>) {
 }
 
 #[cfg(unix)]
-fn poll_input(
-    input: &impl std::os::fd::AsRawFd,
+fn poll_ready(
+    io: &impl std::os::fd::AsRawFd,
+    events: libc::c_short,
     cancel: &std::os::unix::net::UnixStream,
 ) -> io::Result<bool> {
     use std::os::fd::AsRawFd;
 
     let mut ready = [
         libc::pollfd {
-            fd: input.as_raw_fd(),
-            events: libc::POLLIN,
+            fd: io.as_raw_fd(),
+            events,
             revents: 0,
         },
         libc::pollfd {
@@ -1349,7 +1351,7 @@ impl PolledReader {
         &mut self,
         buf: &mut [u8],
     ) -> io::Result<Option<usize>> {
-        if !poll_input(&self.reader, &self.wake)? {
+        if !poll_ready(&self.reader, libc::POLLIN, &self.wake)? {
             return Ok(None);
         }
         match self.reader.read(buf) {
