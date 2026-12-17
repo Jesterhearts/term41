@@ -924,6 +924,11 @@ impl RenderHost {
                 continue;
             }
             last_frame_time = start;
+            let wallpaper_only = !redraw
+                && !fonts_changed
+                && self.pending_tab.is_none()
+                && !self.config_reload.load(Ordering::Acquire)
+                && !self.tab_launches.has_pending();
             self.pending_tab = None;
             if let Some(renderer) = &mut self.renderer {
                 renderer.discard_pending_frame();
@@ -950,7 +955,19 @@ impl RenderHost {
             let timing = tracing::enabled!(target: "term41_pacing", tracing::Level::TRACE);
             let render_start = timing.then(Instant::now);
             let background = tracing::trace_span!(target: "term41_render", "render_frame")
-                .in_scope(|| self.render_frame())
+                .in_scope(|| {
+                    if wallpaper_only
+                        && self.last_rendered_tab_id == Some(self.active_tab_id)
+                        && !self.terminal_area_suspended
+                        && !self.tab_spark_visible
+                        && !self.render_thread_handle.redraw_requested()
+                        && let Some(renderer) = self.renderer.as_mut()
+                        && let Some(elapsed) = renderer.render_wallpaper()
+                    {
+                        return Some(elapsed);
+                    }
+                    self.render_frame()
+                })
                 .unwrap_or_default();
             if let Some(render) = render_start {
                 let render_time = render.elapsed().saturating_sub(background);
@@ -1981,7 +1998,7 @@ impl RenderHost {
         if let Some(presented) = self.renderer.as_mut().and_then(Renderer::present_pending) {
             if let Some(tab) = tab {
                 self.record_tab_presentation(tab, presented);
-            } else {
+            } else if self.tabs.is_empty() {
                 self.record_empty_presentation();
             }
         }

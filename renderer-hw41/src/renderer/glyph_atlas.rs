@@ -90,6 +90,9 @@ pub struct GlyphAtlas {
     capacity_wait: Option<Arc<CapacityWait>>,
 }
 
+/// Weak references let idle windows release all atlas space between draws.
+pub(super) struct SceneGlyphs(Vec<(AtlasKey, Weak<Entry>)>);
+
 struct CapacityWait {
     thread: Thread,
     blockers: Vec<Weak<Entry>>,
@@ -369,6 +372,41 @@ impl GlyphAtlas {
 
     pub(super) fn capacity_missed(&self) -> bool {
         self.capacity_missed
+    }
+
+    pub(super) fn scene_glyphs(&self) -> SceneGlyphs {
+        SceneGlyphs(
+            self.frame_pins
+                .iter()
+                .map(|(&key, entry)| (key, Arc::downgrade(entry)))
+                .collect(),
+        )
+    }
+
+    /// Eviction checks the pin count under the shard write lock. Upgrading
+    /// a weak reference alone could race with reuse of the same texture slot.
+    pub(super) fn pin_scene(
+        &mut self,
+        scene: &SceneGlyphs,
+    ) -> bool {
+        for (key, previous) in &scene.0 {
+            let Some(entry) = self.shared.shard(key).try_read().ok().and_then(|shard| {
+                shard
+                    .entries
+                    .get(key)
+                    .filter(|entry| Arc::as_ptr(entry) == previous.as_ptr())
+                    .cloned()
+            }) else {
+                self.end_frame();
+                return false;
+            };
+            let resident = entry.resident.get().unwrap().as_ref().unwrap();
+            if let Some(binding) = &resident.binding {
+                self.bindings[resident.slot.page_index].get_or_insert_with(|| binding.clone());
+            }
+            self.frame_pins.insert(*key, entry);
+        }
+        true
     }
 
     pub(super) fn watch_capacity(&mut self) {
@@ -888,7 +926,11 @@ mod tests {
             a.frame_pins.values().next().unwrap(),
             b.frame_pins.values().next().unwrap()
         ));
+        let scene = a.scene_glyphs();
         queue.submit([]);
+        a.end_frame();
+        assert!(a.pin_scene(&scene));
+        assert!(a.bindings.iter().any(Option::is_some));
         a.end_frame();
         a.begin_frame(2);
         let request = GlyphRasterRequest::unscaled(&second, [0; 3]);
@@ -899,6 +941,7 @@ mod tests {
         queue.submit([]);
         b.end_frame();
         assert!(a.ensure_cached(&device, &queue, &fonts, request).is_ok());
+        assert!(!b.pin_scene(&scene));
         queue.submit([]);
         a.end_frame();
     }

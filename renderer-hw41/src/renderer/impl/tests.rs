@@ -54,6 +54,8 @@ fn wayland_frames() {
         .build()
         .expect("connect to a running Wayland compositor");
     initial_screen_uniform_matches_the_configured_surface(&event_loop);
+    #[cfg(feature = "oxideav")]
+    wallpaper_replays_presented_chrome(&event_loop);
     resize_during_acquisition(&event_loop);
     late_acquisition_presents_only_the_latest_dialog(&event_loop);
     consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes(&event_loop);
@@ -64,6 +66,79 @@ fn wayland_frames() {
     frozen_terminal_retries_incomplete_rows(&event_loop);
     terminal_rows_reuse_pixels_after_an_oversized_glyph(&event_loop);
     changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(&event_loop);
+}
+
+#[cfg(all(target_os = "linux", feature = "oxideav"))]
+fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<()>) {
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    let start = Instant::now();
+    let mut renderer = wayland_renderer(
+        event_loop,
+        PhysicalSize::new(480, 320),
+        start,
+        PowerPreference::default(),
+    );
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../image41/tests/fixtures/vp8-25fps.webm");
+    let mut playback = image41::background::BackgroundPlayback::open(&path).unwrap();
+    let first = playback.first_frame().unwrap();
+    renderer
+        .commit_background(path, 1.0, playback, first, || Ok(true))
+        .unwrap();
+    let mut term =
+        terminal41::test_support::TestTerm::new(30, 8, 0, fonts.cell_height, fonts.cell_width);
+    term.process(b"\x1b[?25lStatic text");
+    let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+    let tabs = [TabBarEntry::Tab(renderer41::TabInfo {
+        label: "Shell",
+        active: true,
+        activity: None,
+        drag_left: None,
+    })];
+    let controls = WindowControls {
+        hovered: None,
+        maximized: false,
+        tab_menu: None,
+    };
+    for _ in 0..2 {
+        let frame = ready_frame(&mut renderer);
+        assert!(
+            renderer
+                .render(
+                    frame,
+                    &mut fonts,
+                    TabId(1),
+                    &[],
+                    output.read(),
+                    &tabs,
+                    SmolStr::default(),
+                    &controls,
+                    None,
+                    Overlays::default(),
+                    None,
+                    false,
+                    start
+                )
+                .is_some()
+        );
+    }
+    assert!(renderer.uploads.fg.is_drawable());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while let Some(wait) = renderer
+        .background_frame_wait()
+        .filter(|wait| !wait.is_zero())
+    {
+        assert!(Instant::now() < deadline);
+        std::thread::park_timeout(wait);
+    }
+    assert!(renderer.render_wallpaper().is_some());
+    if renderer.has_pending_frame() {
+        renderer.acquisition.wait_until_ready();
+        assert!(renderer.present_pending().is_some());
+    }
+    assert!(renderer.reusable.is_some());
+    renderer.invalidate_terminal_rows();
+    assert!(renderer.reusable.is_none());
 }
 
 #[cfg(target_os = "linux")]

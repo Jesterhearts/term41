@@ -608,12 +608,22 @@ pub(super) fn submit_render_passes(
         &over_text_image_geometry,
     );
     drop(upload);
+    submit_scene(renderer, view, true)
+}
+
+pub(super) fn submit_scene(
+    renderer: &mut Renderer,
+    view: &wgpu::TextureView,
+    update_rows: bool,
+) -> bool {
     let encode = tracing::trace_span!(target: "term41_render", "encode_commands").entered();
     let mut encoder = renderer
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
 
-    update_terminal_layer(renderer, &mut encoder);
+    if update_rows {
+        update_terminal_layer(renderer, &mut encoder);
+    }
 
     encode_terminal_scene(&mut encoder, view, &TerminalScene::from_renderer(renderer));
 

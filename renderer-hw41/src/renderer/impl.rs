@@ -52,6 +52,7 @@ use crate::renderer::background::Background;
 use crate::renderer::glyph_atlas::AtlasMiss;
 use crate::renderer::glyph_atlas::GlyphAtlas;
 use crate::renderer::glyph_atlas::GlyphAtlasResources;
+use crate::renderer::glyph_atlas::SceneGlyphs;
 use crate::renderer::image_atlas::ImageAtlas;
 use crate::renderer::image_atlas::ImageAtlasResources;
 
@@ -114,12 +115,15 @@ pub struct WindowControls {
 }
 
 /// A submitted frame whose device and surface were healthy at presentation.
+#[derive(Clone, Copy)]
 pub struct PresentedFrame {
     pub ime_anchor: Option<renderer41::overlay::ImeAnchor>,
     pub surface_width: u32,
 }
 
 struct ComposedFrame {
+    replay: Option<SceneGlyphs>,
+    cursor_blinks: bool,
     source: wgpu::TextureView,
     overlays: Overlays,
     presentation: PresentedFrame,
@@ -139,6 +143,7 @@ pub struct Renderer {
     resize_pending: bool,
     targets: Option<[wgpu::TextureView; 2]>,
     composed: Option<ComposedFrame>,
+    reusable: Option<ComposedFrame>,
     blitter: wgpu::util::TextureBlitter,
     surface_config: wgpu::SurfaceConfiguration,
     surface_view_format: wgpu::TextureFormat,
@@ -670,6 +675,7 @@ impl Renderer {
             resize_pending: false,
             targets: None,
             composed: None,
+            reusable: None,
             blitter: wgpu::util::TextureBlitter::new(&device, surface_view_format),
             app_started,
             device_lost,
@@ -717,6 +723,7 @@ impl Renderer {
         &mut self,
         size: PhysicalSize<u32>,
     ) {
+        self.reusable = None;
         if size.width == 0 || size.height == 0 {
             return;
         }
@@ -780,6 +787,7 @@ impl Renderer {
             return false;
         }
         self.gutter_enabled = enabled;
+        self.reusable = None;
         true
     }
 
@@ -1045,6 +1053,7 @@ impl Renderer {
     /// Start one acquisition and rotate offscreen targets without waiting for
     /// vsync. The queue orders each blit before the next reuse of its source.
     pub fn acquire_frame(&mut self) -> Option<AcquiredFrame> {
+        self.reusable = None;
         self.composed = None;
         if self.lost_device_or_surface() {
             return None;
@@ -1297,12 +1306,31 @@ impl Renderer {
             ),
             tab_bar_h: layout.tab_bar_h,
         };
+        // Image tiles may expire on submission. Dialogs and transient UI
+        // also have independent presentation and interaction lifetimes.
+        let replay = (self.has_wallpaper()
+            && self.has_animated_background()
+            && !self.uploads.terminal_fg.is_drawable()
+            && visible_images.is_empty()
+            && !suspend_terminal_area
+            && !snap.synchronized_update_active
+            && overlays.dialog.is_none()
+            && overlays.toast.is_none()
+            && overlays.preedit.is_none()
+            && gutter_popup.is_none()
+            && controls.tab_menu.is_none()
+            && command_editor.is_none()
+            && !self.glyph_atlas.capacity_missed()
+            && !self.visual_bell_needs_frame())
+        .then(|| self.glyph_atlas.scene_glyphs());
         self.image_atlas.end_frame();
         self.glyph_atlas.end_frame();
         if !submitted {
             return None;
         }
         self.composed = Some(ComposedFrame {
+            replay,
+            cursor_blinks: renderer41::frame_state::terminal_cursor_blinks(snap),
             source: acquired.0,
             overlays,
             presentation: PresentedFrame {
@@ -1314,6 +1342,46 @@ impl Renderer {
             dialog_text_complete,
         });
         self.present_pending()
+    }
+
+    /// Recompose the last presented scene when the host has no new input
+    /// or terminal work. Return None to request normal scene preparation.
+    /// A submitted frame can still await asynchronous surface acquisition.
+    pub fn render_wallpaper(&mut self) -> Option<Duration> {
+        let scene = self.reusable.as_ref()?;
+        if self.loading_background()
+            || self.surface_occluded()
+            || self.frame_retry_wait().is_some()
+            || self.terminal_layer_needs_repaint()
+            || self.visual_bell_needs_frame()
+            || (scene.cursor_blinks && self.cursor_blink_wait().is_zero())
+            || self.text_blink_wait() == Some(Duration::ZERO)
+            || self.background_frame_wait() != Some(Duration::ZERO)
+        {
+            return None;
+        }
+        let mut scene = self.reusable.take()?;
+        if !self.glyph_atlas.pin_scene(scene.replay.as_ref()?) {
+            return None;
+        }
+        let Some(acquired) = self.acquire_frame() else {
+            self.glyph_atlas.end_frame();
+            return Some(Duration::ZERO);
+        };
+        let start =
+            tracing::enabled!(target: "term41_pacing", tracing::Level::TRACE).then(Instant::now);
+        self.advance_background_frame();
+        let elapsed = start.map_or(Duration::ZERO, |at| at.elapsed());
+        scene.source = acquired.0;
+        let submitted = frame::submit_scene(self, &scene.source, false);
+        self.glyph_atlas.end_frame();
+        if submitted {
+            self.composed = Some(scene);
+            self.present_pending();
+        } else {
+            self.surface_failed = true;
+        }
+        Some(elapsed)
     }
 
     /// A completed acquisition can be consumed without rebuilding the scene.
@@ -1359,7 +1427,11 @@ impl Renderer {
         if capacity_missed && self.frame_retry_at.is_none() {
             self.glyph_atlas.notify_on_capacity();
         }
-        Some(composed.presentation)
+        let presented = composed.presentation;
+        if composed.replay.is_some() {
+            self.reusable = Some(composed);
+        }
+        Some(presented)
     }
 
     /// Rebuild this window's layer. Raster keys already include DPI-dependent
@@ -1369,6 +1441,7 @@ impl Renderer {
     }
 
     pub fn invalidate_terminal_rows(&mut self) {
+        self.reusable = None;
         self.terminal_rows.invalidate();
     }
 
