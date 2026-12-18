@@ -16,6 +16,7 @@ use crate::graphics;
 use crate::mode::PrivateMode;
 use crate::parser::BorrowedParams;
 use crate::parser::CsiPreparation;
+use crate::parser::MainCsiAction;
 use crate::parser::ParsedCsiAction;
 use crate::parser::csi_preparation;
 use crate::processing::TerminalAccess;
@@ -389,14 +390,24 @@ fn apply_classified(
             );
             dispatch::PendingApplication::None
         }
-        dispatch::TerminalAction::Csi(action) => {
-            if matches!(
-                action,
-                crate::CsiAction::Parsed(crate::ParsedCsiAction::Main(
-                    crate::parser::MainCsiAction::EraseInDisplay { mode: 2 }
-                ))
-            ) {
-                graphics::erase_visible_kitty_placements(terminal);
+        dispatch::TerminalAction::Csi(mut action) => {
+            if let dispatch::CsiAction::Parsed(ParsedCsiAction::Main(
+                MainCsiAction::EraseInDisplay { mode },
+            )) = &mut action
+            {
+                // Use the same effective erase mode for text and Kitty
+                // placements.
+                if *mode == 22
+                    && !screen::scroll::preserves_top_origin_scrollback(
+                        &terminal.active,
+                        !terminal.on_alt_screen,
+                    )
+                {
+                    *mode = 2;
+                }
+                if *mode == 2 {
+                    graphics::erase_visible_kitty_placements(terminal);
+                }
             }
             crate::control::apply_csi(
                 crate::control::ControlState::new(terminal),

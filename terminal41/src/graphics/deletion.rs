@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use super::CellDimensions;
 use super::animation;
-use super::file::invalidate_pending_physical_displays;
+use super::file::record_spatial_delete;
 use crate::PlacedImage;
 use crate::Screen;
 use crate::Viewport;
@@ -352,7 +352,8 @@ fn delete_spatial_placements(
 }
 
 pub(crate) fn erase_visible_kitty_placements(terminal: &mut crate::Terminal) {
-    invalidate_pending_physical_displays(terminal);
+    let spatial = SpatialDelete::visible(&terminal.active, &terminal.viewport);
+    record_spatial_delete(terminal, &spatial);
     let cell_size = CellDimensions::from_terminal(terminal);
     let screen = &mut terminal.active;
     if !screen.images.values().any(|image| image.is_kitty) {
@@ -365,7 +366,6 @@ pub(crate) fn erase_visible_kitty_placements(terminal: &mut crate::Terminal) {
         &store.placement_index(),
     );
     let rendered_base = lifecycle_ops::image_active_rendered_base(screen);
-    let spatial = SpatialDelete::visible(screen, &terminal.viewport);
     delete_spatial_placements(
         screen,
         store,
@@ -674,6 +674,56 @@ mod tests {
                 .values()
                 .any(|image| image.kitty_image_id == Some(7))
         );
+    }
+
+    #[test]
+    fn kitty_erase_22_matches_full_erase_on_alternate_screen_and_page_memory() {
+        for (setup, return_to_other_page) in [
+            (b"\x1b[?47h".as_slice(), b"\x1b[?47l".as_slice()),
+            (b"\x1b[2 P", b"\x1b[1 P"),
+        ] {
+            for erase in [b"\x1b[2J".as_slice(), b"\x1b[22J"] {
+                let mut term = TestTerm::new(10, 3, 20, 16, 8);
+                term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1,q=2;/wAA/w==\x1b\\");
+                term.process(setup);
+                term.process(b"\x1b[Htext\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,q=2;AP8A/w==\x1b\\");
+                assert_eq!(visible_images(&term).len(), 1);
+                assert_eq!(visible_images(&term)[0].kitty_image_id, Some(8));
+
+                term.process(erase);
+                assert!(
+                    term.row_text(0).trim_end().is_empty(),
+                    "{setup:?}: {erase:?}"
+                );
+                assert!(visible_images(&term).is_empty(), "{setup:?}: {erase:?}");
+                assert_eq!(
+                    term.kitty_images().get(8).unwrap().frames[0].pixels,
+                    [0, 255, 0, 255]
+                );
+
+                term.process(return_to_other_page);
+                let images = visible_images(&term);
+                assert_eq!(images.len(), 1);
+                assert_eq!(images[0].kitty_image_id, Some(7));
+            }
+        }
+    }
+
+    #[test]
+    fn kitty_erase_22_moves_primary_placements_into_scrollback() {
+        let mut term = TestTerm::new(10, 3, 20, 16, 8);
+        // Keep the cursor on the last row so the erased viewport counts as
+        // three rendered rows, even after it is blank.
+        term.process(b"text\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1,q=2;/wAA/w==\x1b\\\x1b[3;1H");
+        term.process(b"\x1b[22J");
+        assert!(term.row_text(0).trim_end().is_empty());
+        assert!(visible_images(&term).is_empty());
+
+        assert_eq!(term.scroll_viewport_up(3), 3);
+        assert_eq!(term.row_text(0).trim_end(), "text");
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].kitty_image_id, Some(7));
     }
 
     #[test]

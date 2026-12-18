@@ -592,30 +592,30 @@ fn apply_main_csi(
                 }
             }
         }
+        // The action dispatcher has already mapped 22 to 2 on screens
+        // that cannot move the erased display into scrollback.
+        MainCsiAction::EraseInDisplay { mode: 22 } => {
+            screen::ensure_cursor_row_exists(screen, &viewport);
+            scroll::scroll_up(
+                screen,
+                &viewport,
+                ScrollRegion::Viewport,
+                viewport.rows,
+                true,
+            );
+        }
         MainCsiAction::EraseInDisplay { mode } => {
             if mode == 3 && screen::page_memory_active(screen) {
                 return;
             }
             screen::ensure_cursor_row_exists(screen, &viewport);
-            if mode == 22
-                && scroll::preserves_top_origin_scrollback(screen, preserve_top_origin_scrollback)
-            {
-                scroll::scroll_up(
-                    screen,
-                    &viewport,
-                    ScrollRegion::Viewport,
-                    viewport.rows,
-                    true,
-                );
-            } else {
-                grid::erase_in_display(
-                    &mut screen.grid,
-                    &screen.cursor,
-                    &viewport,
-                    &mut screen.images,
-                    if mode == 22 { 2 } else { mode },
-                );
-            }
+            grid::erase_in_display(
+                &mut screen.grid,
+                &screen.cursor,
+                &viewport,
+                &mut screen.images,
+                mode,
+            );
         }
         MainCsiAction::EraseInLine { mode } => {
             screen::ensure_cursor_row_exists(screen, &viewport);

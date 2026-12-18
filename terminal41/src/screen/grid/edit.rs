@@ -98,6 +98,18 @@ fn clear_row_range_selective(
     );
 }
 
+fn clear_row_prefix_selective(
+    grid: &mut Grid,
+    row: usize,
+    end: usize,
+) {
+    clear_row_range_selective(grid, row, 0..end);
+    let active_row = &grid.rows[row];
+    if end >= active_row.line_attr.display_cols(active_row.len()) as usize {
+        clear_unprotected_wrap(grid, row);
+    }
+}
+
 pub(crate) fn erase_in_display(
     grid: &mut Grid,
     cursor: &Cursor,
@@ -193,7 +205,7 @@ pub(crate) fn erase_in_display_selective(
             for r in first_visible..active {
                 clear_row_selective(grid, r);
             }
-            clear_row_range_selective(grid, active, 0..col + 1);
+            clear_row_prefix_selective(grid, active, col + 1);
             clear_anchored_cells(images, first_visible, active, 0, cols);
             clear_anchored_cells(images, active, active + 1, 0, col + 1);
         }
@@ -221,10 +233,13 @@ pub(crate) fn erase_in_line_selective(
     match mode {
         0 => {
             clear_row_range_selective(grid, active, col..cols);
+            if col == 0 {
+                clear_unprotected_wrap(grid, active);
+            }
             clear_anchored_cells(images, active, active + 1, col, cols);
         }
         1 => {
-            clear_row_range_selective(grid, active, 0..col + 1);
+            clear_row_prefix_selective(grid, active, col + 1);
             clear_anchored_cells(images, active, active + 1, 0, col + 1);
         }
         2 => {
@@ -434,11 +449,62 @@ mod tests {
     }
 
     #[test]
+    fn selective_erases_covering_a_full_line_break_its_unprotected_wrap() {
+        for erase in [
+            b"\x1b[1;1H\x1b[?0K",
+            b"\x1b[1;4H\x1b[?1K",
+            b"\x1b[1;4H\x1b[?1J",
+        ] {
+            let mut term = TestTerm::new(4, 3, 100, 16, 8);
+            term.process(b"ABCDE");
+            assert!(term.visible_row(0).wrapped);
+            term.process(erase);
+            term.process(b"\x1b[HNEW");
+
+            term.resize(8, 3);
+            assert_eq!(term.row_text(0).trim_end(), "NEW", "{erase:?}");
+            assert_eq!(term.row_text(1).trim_end(), "E", "{erase:?}");
+        }
+    }
+
+    #[test]
+    fn selective_erases_covering_a_full_line_keep_protected_cells_and_their_wrap() {
+        for erase in [
+            b"\x1b[1;1H\x1b[?0K",
+            b"\x1b[1;4H\x1b[?1K",
+            b"\x1b[1;4H\x1b[?1J",
+        ] {
+            let mut term = TestTerm::new(4, 3, 100, 16, 8);
+            term.process(b"\x1b[1\"qA\x1b[0\"qBCDE");
+            term.process(erase);
+            assert!(term.visible_row(0).wrapped, "{erase:?}");
+            assert_eq!(term.row_text(0).trim_end(), "A", "{erase:?}");
+
+            term.resize(8, 3);
+            assert_eq!(term.cell_char(0, 0), 'A', "{erase:?}");
+            assert_eq!(term.cell_char(0, 4), 'E', "{erase:?}");
+        }
+    }
+
+    #[test]
     fn erase_to_cursor_breaks_wrap_at_the_end_of_a_double_width_line() {
         let mut term = TestTerm::new(8, 3, 100, 16, 8);
         term.process(b"\x1b#6ABCDE\x1b[1;4H\x1b[1K");
 
         assert!(!term.visible_row(0).wrapped);
         assert_eq!(term.cell_char(1, 0), 'E');
+    }
+
+    #[test]
+    fn selective_erase_to_cursor_breaks_wrap_at_the_end_of_a_double_width_line() {
+        for erase in [b"\x1b[?1K", b"\x1b[?1J"] {
+            let mut term = TestTerm::new(8, 3, 100, 16, 8);
+            term.process(b"\x1b#6ABCDE\x1b[1;4H");
+            assert!(term.visible_row(0).wrapped);
+            term.process(erase);
+
+            assert!(!term.visible_row(0).wrapped, "{erase:?}");
+            assert_eq!(term.cell_char(1, 0), 'E', "{erase:?}");
+        }
     }
 }

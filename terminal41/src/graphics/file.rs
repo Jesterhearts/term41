@@ -195,11 +195,6 @@ pub(super) fn record_file_requests(
     }
 }
 
-pub(super) fn invalidate_pending_physical_displays(terminal: &mut Terminal) {
-    // A deferred physical display has no placement to remove yet.
-    terminal.images.pending_kitty_displays.clear();
-}
-
 pub(super) fn invalidate_deleted_file_requests(
     terminal: &mut Terminal,
     cmd: &KittyCommand,
@@ -238,14 +233,18 @@ pub(super) fn invalidate_deleted_file_requests(
             .images
             .pending_kitty_displays
             .retain(|display| display.target.strong_count() > 0 && display.z_index != cmd.z_index),
-        0 | b'a' | b'c' | b'p' | b'q' | b'x' | b'y' => record_spatial_delete(terminal, cmd),
+        0 | b'a' | b'c' | b'p' | b'q' | b'x' | b'y' => {
+            let spatial = SpatialDelete::from_command(cmd, &terminal.active, &terminal.viewport)
+                .expect("spatial selector");
+            record_spatial_delete(terminal, &spatial);
+        }
         _ => {}
     }
 }
 
-fn record_spatial_delete(
+pub(super) fn record_spatial_delete(
     terminal: &mut Terminal,
-    cmd: &KittyCommand,
+    spatial: &SpatialDelete,
 ) {
     let cell_size = CellDimensions::from_terminal(terminal);
     let displays = &mut terminal.images.pending_kitty_displays;
@@ -253,8 +252,6 @@ fn record_spatial_delete(
         return;
     }
     let screen = &terminal.active;
-    let spatial =
-        SpatialDelete::from_command(cmd, screen, &terminal.viewport).expect("spatial selector");
     let index = terminal.images.kitty_images.placement_index();
     let rendered_base = lifecycle_ops::image_active_rendered_base(screen);
     let virtual_anchors = std::cell::OnceCell::new();
@@ -1047,7 +1044,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn bulk_kitty_delete_preserves_pending_placements_outside_the_right_edge() {
+    fn bulk_kitty_delete_and_full_erase_preserve_pending_placements_outside_the_right_edge() {
         let raw = write_temp_payload("bulk-offscreen-raw", &[255, 0, 0, 255]);
         let png = write_temp_payload("bulk-offscreen-png", &BASE64.decode(PNG_PIXEL).unwrap());
         for (path, format) in [(&raw, "f=32,s=1,v=1"), (&png, "f=100")] {
@@ -1056,6 +1053,7 @@ pub(super) mod tests {
                 b"\x1b_Ga=d,d=a\x1b\\".as_slice(),
                 b"\x1b_Ga=d,d=A\x1b\\",
                 b"\x1b_Ga=d\x1b\\",
+                b"\x1b[2J",
             ] {
                 let mut term = TestTerm::new(10, 4, 20, 16, 8);
                 term.process(b"\x1b[1;10H");
