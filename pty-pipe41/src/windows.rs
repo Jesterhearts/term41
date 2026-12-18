@@ -17,7 +17,7 @@ use std::thread;
 pub(crate) use launch::Command;
 use parking_lot::Mutex;
 use pipe::Input;
-use pipe::Output;
+pub(super) use pipe::Output;
 use pipe::StopRead;
 use pipe::raw;
 use windows_sys::Win32::Foundation::HANDLE;
@@ -49,8 +49,8 @@ use windows_sys::core::HRESULT;
 use windows_sys::s;
 use windows_sys::w;
 
-use crate::ChildWatcherLifetime;
 use crate::PtyGeometry;
+use crate::child::ChildWatcherLifetime;
 
 type Release = unsafe extern "system" fn(HPCON) -> HRESULT;
 
