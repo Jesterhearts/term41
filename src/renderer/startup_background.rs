@@ -141,6 +141,7 @@ fn publish_preview(
 }
 
 impl StartupBackground {
+    #[cfg(any(feature = "hardware-accelerated", all(test, feature = "oxideav")))]
     pub(crate) fn matches(
         &self,
         path: Option<&Path>,
