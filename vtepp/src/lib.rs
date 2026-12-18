@@ -263,20 +263,11 @@ enum RawAction {
 // SIMD scanner
 // ---------------------------------------------------------------------------
 
-/// Returns the length of the leading run of printable ASCII bytes
-/// (0x20..=0x7E) in `slice`.
-///
-/// Predicate: a byte `b` is printable ASCII iff `b.wrapping_sub(0x20) < 0x5F`
-/// (since 0x7E - 0x20 = 0x5E, which is `< 0x5F`). The wrapping semantics
-/// fold 0x00..=0x1F into a large value that still fails the `< 0x5F` check.
-///
-/// Reused in both [`State::Ground`] (where printable bytes emit
-/// [`Action::PrintAscii`]) and [`State::DcsPassthrough`] (where the same
-/// range forms the bulk of a sixel stream - individual kept-C0 bytes fall
-/// back to the scalar path).
-struct ScanPrintable<'a>(&'a [u8]);
+/// Both scans stop at C0 controls and DEL. Candidate text also allows high
+/// bytes so UTF-8 validation can distinguish C1 controls from continuations.
+struct ScanRun<'a, const ALLOW_HIGH: bool>(&'a [u8]);
 
-impl pulp::WithSimd for ScanPrintable<'_> {
+impl<const ALLOW_HIGH: bool> pulp::WithSimd for ScanRun<'_, ALLOW_HIGH> {
     type Output = usize;
 
     #[inline(always)]
@@ -287,7 +278,6 @@ impl pulp::WithSimd for ScanPrintable<'_> {
         let data = self.0;
         let lanes = S::U8_LANES;
         let base = simd.splat_u8s(0x20);
-        let limit = simd.splat_u8s(0x5F);
 
         let mut i = 0;
         while i + lanes <= data.len() {
@@ -298,61 +288,15 @@ impl pulp::WithSimd for ScanPrintable<'_> {
             // pattern.
             let chunk: S::u8s =
                 unsafe { core::ptr::read_unaligned(data.as_ptr().add(i) as *const S::u8s) };
-            let diff = simd.sub_u8s(chunk, base);
-            let non_printable = simd.greater_than_or_equal_u8s(diff, limit);
-            let first = simd.first_true_m8s(non_printable);
-            if first < lanes {
-                return i + first;
-            }
-            i += lanes;
-        }
-
-        while i < data.len() {
-            let b = data[i];
-            if !(0x20..=0x7E).contains(&b) {
-                return i;
-            }
-            i += 1;
-        }
-        data.len()
-    }
-}
-
-/// Returns the length of the leading run of bytes that are NOT C0 controls
-/// (0x00..=0x1F) and NOT DEL (0x7F).
-///
-/// Everything else - printable ASCII, UTF-8 lead and continuation bytes
-/// (including C1-range continuations 0x80..=0x9F), and high bytes - is
-/// treated as "candidate text." The caller validates UTF-8 structure on
-/// the returned region via [`std::str::from_utf8`], which disambiguates
-/// standalone C1 bytes (invalid UTF-8) from valid continuations.
-struct ScanText<'a>(&'a [u8]);
-
-impl pulp::WithSimd for ScanText<'_> {
-    type Output = usize;
-
-    #[inline(always)]
-    fn with_simd<S: Simd>(
-        self,
-        simd: S,
-    ) -> usize {
-        let data = self.0;
-        let lanes = S::U8_LANES;
-        let splat_0x20 = simd.splat_u8s(0x20);
-        let splat_del = simd.splat_u8s(0x7F);
-
-        let mut i = 0;
-        while i + lanes <= data.len() {
-            // SAFETY: `i + lanes <= data.len()` guarantees the range
-            // `[data.as_ptr().add(i), data.as_ptr().add(i + lanes))` is
-            // in-bounds for reads. `read_unaligned` removes any alignment
-            // requirement, and `S::u8s: Pod` accepts every possible byte
-            // pattern.
-            let chunk: S::u8s =
-                unsafe { core::ptr::read_unaligned(data.as_ptr().add(i) as *const S::u8s) };
-            let is_c0 = simd.less_than_u8s(chunk, splat_0x20);
-            let is_del = simd.equal_u8s(chunk, splat_del);
-            let stop = simd.or_m8s(is_c0, is_del);
+            let stop = if ALLOW_HIGH {
+                let is_c0 = simd.less_than_u8s(chunk, base);
+                let is_del = simd.equal_u8s(chunk, simd.splat_u8s(0x7F));
+                simd.or_m8s(is_c0, is_del)
+            } else {
+                // Wrapping subtraction maps printable ASCII to 0..0x5F.
+                let diff = simd.sub_u8s(chunk, base);
+                simd.greater_than_or_equal_u8s(diff, simd.splat_u8s(0x5F))
+            };
             let first = simd.first_true_m8s(stop);
             if first < lanes {
                 return i + first;
@@ -362,7 +306,7 @@ impl pulp::WithSimd for ScanText<'_> {
 
         while i < data.len() {
             let b = data[i];
-            if b < 0x20 || b == 0x7F {
+            if b < 0x20 || b == 0x7F || (!ALLOW_HIGH && b >= 0x80) {
                 return i;
             }
             i += 1;
@@ -1200,7 +1144,7 @@ impl<'a> Iterator for ParseIter<'a> {
                 let n = self
                     .parser
                     .arch
-                    .dispatch(ScanPrintable(&self.data[start..]));
+                    .dispatch(ScanRun::<false>(&self.data[start..]));
                 if n > 0 {
                     self.pos += n;
                     return Some(Action::PrintAscii(&self.data[start..start + n]));
@@ -1208,7 +1152,7 @@ impl<'a> Iterator for ParseIter<'a> {
             }
 
             // SIMD text fast path: when the current byte in Ground state is a
-            // valid UTF-8 lead (0xC2..=0xF4), use ScanText to find the
+            // valid UTF-8 lead (0xC2..=0xF4), find the
             // extent of the candidate region (everything up to the first
             // C0 control or DEL), then validate UTF-8 structure with
             // std::str::from_utf8 (itself SIMD-optimized).  This
@@ -1223,8 +1167,11 @@ impl<'a> Iterator for ParseIter<'a> {
                 // stops at the first error, so invalid input cannot force
                 // repeated scans of the rest of the chunk.
                 if self.pos >= self.text_scan_end {
-                    self.text_scan_end =
-                        self.pos + self.parser.arch.dispatch(ScanText(&self.data[self.pos..]));
+                    self.text_scan_end = self.pos
+                        + self
+                            .parser
+                            .arch
+                            .dispatch(ScanRun::<true>(&self.data[self.pos..]));
                 }
                 if self.pos < self.text_scan_end {
                     let candidate = &self.data[self.pos..self.text_scan_end];
@@ -1260,7 +1207,7 @@ impl<'a> Iterator for ParseIter<'a> {
                 let n = self
                     .parser
                     .arch
-                    .dispatch(ScanPrintable(&self.data[start..]));
+                    .dispatch(ScanRun::<false>(&self.data[start..]));
                 if n > 0 {
                     let buf = &self.data[start..start + n];
                     self.parser.reset_string_utf8();
@@ -1283,7 +1230,7 @@ impl<'a> Iterator for ParseIter<'a> {
                 let n = self
                     .parser
                     .arch
-                    .dispatch(ScanPrintable(&self.data[start..]));
+                    .dispatch(ScanRun::<false>(&self.data[start..]));
                 if n > 0 {
                     self.parser.reset_string_utf8();
                     self.pos += n;
@@ -1370,6 +1317,27 @@ impl<'a> ParseIter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_boundaries_match_byte_rules_in_vectors_and_tails() {
+        let arch = pulp::Arch::new();
+        let mut data = [b' '; 79];
+        for index in 0..data.len() {
+            for byte in 0..=u8::MAX {
+                data[index] = byte;
+                let end = |stop| if stop { index } else { data.len() };
+                assert_eq!(
+                    arch.dispatch(ScanRun::<false>(&data)),
+                    end(!(32..=126).contains(&byte))
+                );
+                assert_eq!(
+                    arch.dispatch(ScanRun::<true>(&data)),
+                    end(byte.is_ascii_control())
+                );
+            }
+            data[index] = b' ';
+        }
+    }
 
     #[test]
     fn full_csi_parameter_list_does_not_end_with_an_empty_group() {
@@ -1673,7 +1641,7 @@ mod tests {
 
     #[test]
     fn print_text_batches_cjk_run() {
-        // 3-byte CJK characters: the ScanText fast path should batch all of
+        // 3-byte CJK characters: the text fast path should batch all of
         // them into a single PrintText action instead of one Print per char.
         let input = "你好世界";
         let out = collect(input.as_bytes());
@@ -1684,7 +1652,7 @@ mod tests {
     #[test]
     fn print_text_mixed_ascii_and_utf8() {
         // A run that starts with a UTF-8 sequence but also contains ASCII:
-        // the whole thing arrives as one PrintText because ScanText continues
+        // the whole thing arrives as one PrintText because the scan continues
         // through printable ASCII bytes too.
         let input = "é world"; // \xc3\xa9 + b" world"
         let out = collect(input.as_bytes());

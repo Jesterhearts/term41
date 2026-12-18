@@ -250,44 +250,59 @@ pub(super) fn apply_basic_action(
     if !matches!(action, BasicAction::Print8Bit(_)) {
         active.grapheme_continuation = false;
     }
+    if screen::status_line_selected(active) {
+        match action {
+            BasicAction::PrintAscii(run) => {
+                put_status_ascii_run(active, viewport, run, insert_mode)
+            }
+            BasicAction::PrintText(run) => put_status_text_run(active, viewport, run, insert_mode),
+            BasicAction::Print(text) => put_status_printable(active, viewport, text, insert_mode),
+            BasicAction::Print8Bit(byte) => {
+                put_status_8bit_byte(active, viewport, byte, insert_mode)
+            }
+            BasicAction::Execute(byte) => execute_status(active, byte, bell_pending, newline_mode),
+        }
+        return;
+    }
+    let view = screen::screen_viewport(active, viewport);
     match action {
-        BasicAction::PrintAscii(run) => apply_ascii_run(
+        BasicAction::PrintAscii(run) => put_ascii_run_with_scrollback_policy(
             active,
-            viewport,
+            &view,
+            run,
             insert_mode,
             preserve_top_origin_scrollback,
-            run,
         ),
-        BasicAction::PrintText(run) => apply_text_run(
+        BasicAction::PrintText(run) => put_text_run_with_scrollback_policy_and_emoji_compat(
             active,
-            viewport,
+            &view,
+            run,
             insert_mode,
             preserve_top_origin_scrollback,
-            run,
             legacy_emoji_compatibility,
         ),
-        BasicAction::Print(text) => apply_printable(
+        BasicAction::Print(text) => put_printable_with_scrollback_policy_and_emoji_compat(
             active,
-            viewport,
-            insert_mode,
-            preserve_top_origin_scrollback,
+            &view,
             text,
-            legacy_emoji_compatibility,
-        ),
-        BasicAction::Print8Bit(byte) => apply_8bit_byte(
-            active,
-            viewport,
             insert_mode,
             preserve_top_origin_scrollback,
-            byte,
+            legacy_emoji_compatibility,
         ),
-        BasicAction::Execute(byte) => apply_execute(
+        BasicAction::Print8Bit(byte) => put_8bit_byte_with_scrollback_policy(
             active,
-            viewport,
+            &view,
+            byte,
+            insert_mode,
+            preserve_top_origin_scrollback,
+        ),
+        BasicAction::Execute(byte) => execute_with_scrollback_policy(
+            active,
+            &view,
+            byte,
             bell_pending,
             newline_mode,
             preserve_top_origin_scrollback,
-            byte,
         ),
     }
 }
@@ -334,13 +349,16 @@ pub(super) fn apply_vt52_action(
             preserve_top_origin_scrollback,
             None,
         );
+    } else if screen::status_line_selected(active) {
+        put_status_ascii_run(active, viewport, trailing_ascii, insert_mode);
     } else {
-        apply_ascii_run(
+        let view = screen::screen_viewport(active, viewport);
+        put_ascii_run_with_scrollback_policy(
             active,
-            viewport,
+            &view,
+            trailing_ascii,
             insert_mode,
             preserve_top_origin_scrollback,
-            trailing_ascii,
         );
     }
 }
@@ -368,127 +386,6 @@ pub(super) fn apply_osc_action(
         OscAction::ItermGraphics(_) => {
             unreachable!("image actions are dispatched before OSC application")
         }
-    }
-}
-
-pub(super) fn apply_ascii_run(
-    active: &mut Screen,
-    viewport: &Viewport,
-    insert_mode: bool,
-    preserve_top_origin_scrollback: bool,
-    run: &[u8],
-) {
-    if active.active_display == screen::ActiveDisplay::Status
-        && screen::status_line_writable(active)
-    {
-        put_status_ascii_run(active, viewport, run, insert_mode);
-    } else {
-        let view = screen::screen_viewport(active, viewport);
-        put_ascii_run_with_scrollback_policy(
-            active,
-            &view,
-            run,
-            insert_mode,
-            preserve_top_origin_scrollback,
-        );
-    }
-}
-
-pub(super) fn apply_text_run(
-    active: &mut Screen,
-    viewport: &Viewport,
-    insert_mode: bool,
-    preserve_top_origin_scrollback: bool,
-    run: &str,
-    legacy_emoji_compatibility: bool,
-) {
-    if active.active_display == screen::ActiveDisplay::Status
-        && screen::status_line_writable(active)
-    {
-        put_status_text_run(active, viewport, run, insert_mode);
-    } else {
-        let view = screen::screen_viewport(active, viewport);
-        put_text_run_with_scrollback_policy_and_emoji_compat(
-            active,
-            &view,
-            run,
-            insert_mode,
-            preserve_top_origin_scrollback,
-            legacy_emoji_compatibility,
-        );
-    }
-}
-
-pub(super) fn apply_printable(
-    active: &mut Screen,
-    viewport: &Viewport,
-    insert_mode: bool,
-    preserve_top_origin_scrollback: bool,
-    text: SmolStr,
-    legacy_emoji_compatibility: bool,
-) {
-    if active.active_display == screen::ActiveDisplay::Status
-        && screen::status_line_writable(active)
-    {
-        put_status_printable(active, viewport, text, insert_mode);
-    } else {
-        let view = screen::screen_viewport(active, viewport);
-        put_printable_with_scrollback_policy_and_emoji_compat(
-            active,
-            &view,
-            text,
-            insert_mode,
-            preserve_top_origin_scrollback,
-            legacy_emoji_compatibility,
-        );
-    }
-}
-
-pub(super) fn apply_8bit_byte(
-    active: &mut Screen,
-    viewport: &Viewport,
-    insert_mode: bool,
-    preserve_top_origin_scrollback: bool,
-    byte: u8,
-) {
-    if active.active_display == screen::ActiveDisplay::Status
-        && screen::status_line_writable(active)
-    {
-        put_status_8bit_byte(active, viewport, byte, insert_mode);
-    } else {
-        let view = screen::screen_viewport(active, viewport);
-        put_8bit_byte_with_scrollback_policy(
-            active,
-            &view,
-            byte,
-            insert_mode,
-            preserve_top_origin_scrollback,
-        );
-    }
-}
-
-pub(super) fn apply_execute(
-    active: &mut Screen,
-    viewport: &Viewport,
-    bell_pending: &mut bool,
-    newline_mode: bool,
-    preserve_top_origin_scrollback: bool,
-    byte: u8,
-) {
-    if active.active_display == screen::ActiveDisplay::Status
-        && screen::status_line_writable(active)
-    {
-        execute_status(active, byte, bell_pending, newline_mode);
-    } else {
-        let view = screen::screen_viewport(active, viewport);
-        execute_with_scrollback_policy(
-            active,
-            &view,
-            byte,
-            bell_pending,
-            newline_mode,
-            preserve_top_origin_scrollback,
-        );
     }
 }
 
