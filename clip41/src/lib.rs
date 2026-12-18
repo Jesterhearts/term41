@@ -75,8 +75,8 @@ impl WriteOutcome {
     }
 }
 
-pub enum ClipboardRead {
-    Ready(String),
+pub enum ClipboardRead<Text = String> {
+    Ready(Text),
     Pending(PendingText),
 }
 
@@ -132,29 +132,19 @@ pub fn pending_write_deadline() -> Option<std::time::Instant> {
 
 #[derive(Default)]
 struct Selections {
-    clipboard: String,
-    primary: String,
+    clipboard: Arc<String>,
+    primary: Arc<String>,
 }
 
 impl Selections {
     fn slot(
         &mut self,
         kind: ClipboardKind,
-    ) -> &mut String {
+    ) -> &mut Arc<String> {
         match kind {
             ClipboardKind::Clipboard => &mut self.clipboard,
             ClipboardKind::Primary => &mut self.primary,
         }
-    }
-
-    fn set(
-        &mut self,
-        kind: ClipboardKind,
-        text: &str,
-    ) {
-        let slot = self.slot(kind);
-        slot.clear();
-        slot.push_str(text);
     }
 }
 
@@ -201,7 +191,7 @@ impl Clipboard {
                 }
             }
             Backend::InMemory(selections) => {
-                selections.lock().unwrap().set(kind, text);
+                *selections.lock().unwrap().slot(kind) = Arc::new(text.to_owned());
             }
         }
     }
@@ -223,7 +213,10 @@ impl Clipboard {
                     None
                 }
             },
-            Backend::InMemory(selections) => Some(selections.lock().unwrap().slot(kind).clone()),
+            Backend::InMemory(selections) => {
+                let text = selections.lock().unwrap().slot(kind).clone();
+                Some(text.as_ref().clone())
+            }
         }
     }
 
@@ -254,6 +247,19 @@ impl Clipboard {
         kind: ClipboardKind,
         wake: Option<impl FnOnce() + Send + 'static>,
     ) -> Option<ClipboardRead> {
+        match self.begin_shared_read_with_wake(kind, wake)? {
+            ClipboardRead::Ready(text) => Some(ClipboardRead::Ready(text.as_ref().clone())),
+            ClipboardRead::Pending(text) => Some(ClipboardRead::Pending(text)),
+        }
+    }
+
+    /// Like `begin_read_with_wake`, but shares an immutable snapshot of an
+    /// inline result so callers can take it without copying the clipboard.
+    pub fn begin_shared_read_with_wake(
+        &mut self,
+        kind: ClipboardKind,
+        wake: Option<impl FnOnce() + Send + 'static>,
+    ) -> Option<ClipboardRead<Arc<String>>> {
         match self.backend.as_ref() {
             Backend::Real(worker) => {
                 let wake = wake.map(|wake| Box::new(wake) as worker::ReadWake);
@@ -284,7 +290,7 @@ impl Clipboard {
             Backend::Real(worker) => worker::read_text_async(worker, kind, Box::new(callback)),
             Backend::InMemory(selections) => {
                 let text = selections.lock().unwrap().slot(kind).clone();
-                callback(Some(text));
+                callback(Some(text.as_ref().clone()));
                 true
             }
         }
@@ -314,10 +320,7 @@ impl Clipboard {
                 }
             }
             Backend::InMemory(selections) => {
-                selections
-                    .lock()
-                    .unwrap()
-                    .set(ClipboardKind::Primary, &text);
+                *selections.lock().unwrap().slot(ClipboardKind::Primary) = Arc::new(text);
             }
         }
     }
@@ -351,8 +354,9 @@ impl Clipboard {
             Backend::InMemory(selections) => {
                 {
                     let mut selections = selections.lock().unwrap();
+                    let text = Arc::new(text);
                     for kind in kinds {
-                        selections.set(kind, &text);
+                        *selections.slot(kind) = text.clone();
                     }
                 }
                 callback(WriteOutcome::LocalOnly);

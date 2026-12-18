@@ -98,6 +98,22 @@ impl TerminalEffects {
             && self.dropped_iterm_downloads == 0
     }
 
+    pub(crate) fn encode_clipboard_replies(&mut self) {
+        // Keep the ordinary reply stream together up to the first guarded
+        // reply, which the PTY writer must validate separately.
+        let unguarded = self
+            .clipboard_replies
+            .iter()
+            .take_while(|reply| !reply.is_guarded())
+            .count();
+        for reply in self.clipboard_replies.drain(..unguarded) {
+            reply.append_unguarded_to(&mut self.host_bytes);
+        }
+        for reply in &mut self.clipboard_replies {
+            reply.encode();
+        }
+    }
+
     /// Merge another batch while preserving reply order and the latest resize
     /// request. Ring the bell if either batch requests it or the merge drops
     /// a clipboard approval.

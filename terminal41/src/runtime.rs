@@ -160,20 +160,26 @@ pub(crate) async fn run_terminal_task(
                     finish_output_prefix(prefix, end);
                 }
 
-                let consumed = {
+                let (consumed, needs_encoding) = {
                     let mut terminal = terminal.lock();
                     let (consumed, effects) = processor.process(
                         TerminalAccess::Shared(&mut terminal),
                         &buf[offset..read.min(offset + PARSE_SLICE)],
                         Some(&mut budget),
                     );
+                    let needs_encoding = effects
+                        .clipboard_replies
+                        .iter()
+                        .any(crate::io::clipboard::ClipboardReply::needs_encoding);
                     batch_effects
                         .extend_in_pty_order(effects, &mut terminal.pending_clipboard_read);
                     parking_lot::MutexGuard::unlock_fair(terminal);
-                    consumed
+                    (consumed, needs_encoding)
                 };
                 offset += consumed;
-                if budget.exhausted() {
+                // Encoding can take most of a batch on its own. Finish this
+                // batch before collecting any more clipboard text.
+                if needs_encoding || budget.exhausted() {
                     hit_budget = true;
                     break;
                 }
@@ -189,6 +195,7 @@ pub(crate) async fn run_terminal_task(
             batch_effects.extend_in_pty_order(effects, &mut terminal.pending_clipboard_read);
         }
         if !batch_effects.is_empty() {
+            batch_effects.encode_clipboard_replies();
             deliver_effects(batch_effects);
         }
 
@@ -208,6 +215,7 @@ pub(crate) async fn run_terminal_task(
             (deadline, terminal.search.scan_pending())
         };
         if !host_effects.is_empty() {
+            host_effects.encode_clipboard_replies();
             deliver_effects(host_effects);
         }
 
@@ -358,6 +366,68 @@ mod tests {
         );
     }
 
+    #[test]
+    fn worker_delivers_a_large_osc52_reply_in_pty_order() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD as BASE64;
+        use pty_pipe41::test_support::reader_with_ended_output;
+
+        let mut terminal = TestTerm::new_80x24().inner;
+        terminal.clipboard = clip41::Clipboard::in_memory();
+        let text = "\u{e9}a".repeat(256 * 1024) + "b";
+        terminal
+            .clipboard
+            .set(clip41::ClipboardKind::Clipboard, &text);
+        terminal.protocol.feature_permissions.clipboard.read = config41::PermissionPolicy::Allow;
+        terminal.protocol.feature_permissions.clipboard.write = config41::PermissionPolicy::Allow;
+        let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+        let reader = reader_with_ended_output(
+            b"\x1b[5n\x1b]52;c;?\x07\x1b[6n\x1b]52;c;bmV3\x07\x1b]52;c;?\x07",
+            pty_pipe41::PtyOutputEnd::Eof,
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_after_drain = stop.clone();
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let delivered = replies.clone();
+        let now = Instant::now();
+        crate::thread::parser_runtime()
+            .unwrap()
+            .block_on(super::run_terminal_task(
+                &Arc::default(),
+                Arc::new(Mutex::new(terminal)),
+                reader,
+                stop,
+                publisher,
+                &|| {},
+                Box::new(|_| {}),
+                Box::new(move |effects| {
+                    assert!(effects.clipboard_replies.is_empty());
+                    delivered.lock().extend(effects.host_bytes);
+                }),
+                &Mutex::default(),
+                &mut None,
+                &mut Some(Box::new(move |end| {
+                    assert_eq!(
+                        end,
+                        crate::TerminalOutputEnd::Pty(pty_pipe41::PtyOutputEnd::Eof)
+                    );
+                    stop_after_drain.store(true, Ordering::Release);
+                })),
+                || now,
+            ));
+        let replies = replies.lock();
+        let encoded = replies
+            .strip_prefix(b"\x1b[0n\x1b]52;c;")
+            .unwrap()
+            .strip_suffix(b"\x1b\\\x1b[1;1R\x1b]52;c;bmV3\x1b\\")
+            .unwrap();
+        assert_eq!(BASE64.decode(encoded).unwrap(), text.as_bytes());
+    }
+
     #[cfg(unix)]
     #[test]
     fn idle_task_drains_reports_after_clipboard_approval_or_denial() {
@@ -370,6 +440,8 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::task::Poll;
 
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD as BASE64;
         use pty_pipe41::test_support::reader_with_ended_output;
 
         use crate::TerminalEffects;
@@ -382,9 +454,13 @@ mod tests {
         let foreground = pty.foreground();
         let group = foreground.process_group().unwrap();
 
-        for approve in [true, false] {
+        let text = "approved".repeat(64 * 1024);
+        for approved_group in [Some(group), None, Some(group.wrapping_add(1))] {
             let mut terminal = TestTerm::new_80x24().inner;
             terminal.clipboard = clip41::Clipboard::in_memory();
+            terminal
+                .clipboard
+                .set(clip41::ClipboardKind::Clipboard, &text);
             terminal.protocol.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
             let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
             let reader = reader_with_ended_output(
@@ -429,7 +505,7 @@ mod tests {
                 assert_eq!(first.host_bytes, b"\x1b[0n");
                 assert!(first.clipboard_replies.is_empty());
                 let approval = first.clipboard_requests.pop().unwrap();
-                if approve {
+                if let Some(group) = approved_group {
                     approval
                         .approve(Some((foreground.clone(), group)), |_| {})
                         .unwrap();
@@ -441,9 +517,19 @@ mod tests {
                     .expect("clipboard decision did not wake the idle terminal");
             });
             let reply = effects.lock().pop_front().unwrap();
-            if approve {
+            if approved_group == Some(group) {
                 assert!(reply.host_bytes.is_empty());
                 assert_eq!(reply.clipboard_replies.len(), 2);
+                assert!(reply.clipboard_replies[0].is_guarded());
+                let encoded = reply.clipboard_replies[0]
+                    .bytes()
+                    .strip_prefix(b"\x1b]52;c;")
+                    .unwrap()
+                    .strip_suffix(b"\x1b\\")
+                    .unwrap();
+                assert_eq!(BASE64.decode(encoded).unwrap(), text.as_bytes());
+                assert!(!reply.clipboard_replies[1].is_guarded());
+                assert_eq!(reply.clipboard_replies[1].bytes(), b"\x1b[1;1R");
             } else {
                 assert_eq!(reply.host_bytes, b"\x1b[1;1R");
                 assert!(reply.clipboard_replies.is_empty());

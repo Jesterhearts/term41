@@ -28,6 +28,7 @@ const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 // Consent can take arbitrarily long. Keep earlier complete reports if the
 // host generates more replies than we can hold while waiting.
 const MAX_DEFERRED_REPLY_BYTES: usize = 64 * 1024;
+const INLINE_REPLY_TEXT_BYTES: usize = 4096;
 
 #[derive(Debug)]
 struct PendingClipboardRead {
@@ -200,8 +201,40 @@ enum ClipboardReadOrigin {
 }
 
 pub struct ClipboardReply {
-    bytes: Vec<u8>,
+    data: ClipboardReplyData,
     foreground: Option<(pty_pipe41::PtyForeground, u32)>,
+}
+
+enum ClipboardReplyData {
+    Bytes(Vec<u8>),
+    Osc52 {
+        text: Arc<String>,
+        selector: Vec<u8>,
+        c1_mode: C1Mode,
+    },
+}
+
+impl ClipboardReplyData {
+    fn append_to(
+        self,
+        output: &mut Vec<u8>,
+    ) {
+        match self {
+            Self::Bytes(bytes) if output.is_empty() => *output = bytes,
+            Self::Bytes(bytes) => output.extend(bytes),
+            Self::Osc52 {
+                text,
+                selector,
+                c1_mode,
+            } => append_osc52_response(output, &text, &selector, c1_mode),
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        self.append_to(&mut bytes);
+        bytes
+    }
 }
 
 impl std::fmt::Debug for ClipboardReply {
@@ -216,8 +249,39 @@ impl std::fmt::Debug for ClipboardReply {
 impl ClipboardReply {
     pub(crate) fn unguarded(bytes: Vec<u8>) -> Self {
         Self {
-            bytes,
+            data: ClipboardReplyData::Bytes(bytes),
             foreground: None,
+        }
+    }
+
+    pub(crate) fn needs_encoding(&self) -> bool {
+        matches!(self.data, ClipboardReplyData::Osc52 { .. })
+    }
+
+    pub(crate) fn is_guarded(&self) -> bool {
+        self.foreground.is_some()
+    }
+
+    pub(crate) fn append_unguarded_to(
+        self,
+        output: &mut Vec<u8>,
+    ) {
+        debug_assert!(!self.is_guarded());
+        self.data.append_to(output);
+    }
+
+    pub(crate) fn encode(&mut self) {
+        if self.needs_encoding() {
+            let data = std::mem::replace(&mut self.data, ClipboardReplyData::Bytes(Vec::new()));
+            self.data = ClipboardReplyData::Bytes(data.into_bytes());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> &[u8] {
+        match &self.data {
+            ClipboardReplyData::Bytes(bytes) => bytes,
+            ClipboardReplyData::Osc52 { .. } => panic!("clipboard reply has not been encoded"),
         }
     }
 
@@ -225,11 +289,10 @@ impl ClipboardReply {
         self,
         writer: &mut pty_pipe41::PtyWriter,
     ) -> std::io::Result<()> {
+        let bytes = self.data.into_bytes();
         match self.foreground {
-            Some((foreground, group)) => {
-                writer.write_foreground_reply(&self.bytes, foreground, group)
-            }
-            None => writer.write_reply(&self.bytes),
+            Some((foreground, group)) => writer.write_foreground_reply(&bytes, foreground, group),
+            None => writer.write_reply(&bytes),
         }
     }
 }
@@ -272,7 +335,7 @@ fn start_clipboard_read(
         return;
     }
     let wake = reads.wake_target();
-    let read = clipboard.begin_read_with_wake(request.kind, Some(move || wake.notify()));
+    let read = clipboard.begin_shared_read_with_wake(request.kind, Some(move || wake.notify()));
     match read {
         Some(ClipboardRead::Pending(text)) => {
             reads.active = Some(PendingClipboardRead {
@@ -281,7 +344,9 @@ fn start_clipboard_read(
                 deadline,
             });
         }
-        Some(ClipboardRead::Ready(text)) => finish_clipboard_read(reads, request, &text, output),
+        Some(ClipboardRead::Ready(text)) => {
+            finish_clipboard_read(reads, request, Some(text), output);
+        }
         None => {
             reads.retry_at = Some((now + BUSY_RETRY_INTERVAL).min(deadline));
             reads
@@ -375,12 +440,7 @@ pub(crate) fn drain_clipboard_read(
                 reads.active = Some(read);
                 return;
             };
-            finish_clipboard_read(
-                reads,
-                read.request,
-                text.as_deref().unwrap_or_default(),
-                output,
-            );
+            finish_clipboard_read(reads, read.request, text.map(Arc::new), output);
         }
         if reads.retry_at.is_some_and(|retry_at| now < retry_at) {
             return;
@@ -423,7 +483,7 @@ pub(crate) fn drain_clipboard_read(
                 start_clipboard_read(clipboard, reads, request, output);
             }
             QueuedClipboardRequest::Read(request) => {
-                finish_clipboard_read(reads, request, "", output);
+                finish_clipboard_read(reads, request, None, output);
             }
             QueuedClipboardRequest::Write(request) => {
                 finish_queued_write(clipboard, request, permissions.write, now, output);
@@ -436,21 +496,44 @@ pub(crate) fn drain_clipboard_read(
 fn finish_clipboard_read(
     reads: &mut ClipboardReads,
     request: QueuedClipboardRead,
-    text: &str,
+    text: Option<Arc<String>>,
     output: &mut crate::TerminalEffects,
 ) {
-    let encode = || encode_osc52_response(text, &request.selector, request.c1_mode);
-    match &request.origin {
-        ClipboardReadOrigin::Automatic => output.append_host_bytes(encode()),
+    let foreground = match request.origin {
+        ClipboardReadOrigin::Automatic => None,
         ClipboardReadOrigin::Approved(foreground, group)
-            if foreground.process_group() == Some(*group) =>
+            if foreground.process_group() == Some(group) =>
         {
+            Some((foreground, group))
+        }
+        ClipboardReadOrigin::Approved(..) => {
+            reads.release_host_replies(request.following_replies, output);
+            return;
+        }
+    };
+    match text {
+        Some(text) if text.len() > INLINE_REPLY_TEXT_BYTES => {
             output.clipboard_replies.push(ClipboardReply {
-                bytes: encode(),
-                foreground: Some((foreground.clone(), *group)),
+                data: ClipboardReplyData::Osc52 {
+                    text,
+                    selector: request.selector,
+                    c1_mode: request.c1_mode,
+                },
+                foreground,
             });
         }
-        ClipboardReadOrigin::Approved(..) => {}
+        text => {
+            let mut bytes = Vec::new();
+            let text = text.as_ref().map_or("", |text| text.as_str());
+            append_osc52_response(&mut bytes, text, &request.selector, request.c1_mode);
+            match foreground {
+                None => output.append_host_bytes(bytes),
+                Some(foreground) => output.clipboard_replies.push(ClipboardReply {
+                    data: ClipboardReplyData::Bytes(bytes),
+                    foreground: Some(foreground),
+                }),
+            }
+        }
     }
     reads.release_host_replies(request.following_replies, output);
 }
@@ -666,20 +749,24 @@ pub fn copy_to_clipboard(
     clipboard.begin_write(vec![ClipboardKind::Clipboard], text)
 }
 
-fn encode_osc52_response(
+fn append_osc52_response(
+    output: &mut Vec<u8>,
     text: &str,
     response_selector: &[u8],
     c1_mode: C1Mode,
-) -> Vec<u8> {
-    let encoded = BASE64.encode(text.as_bytes());
-    let mut pending_output = Vec::new();
-    conformance::push_osc_prefix(&mut pending_output, c1_mode);
-    pending_output.extend_from_slice(b"52;");
-    pending_output.extend_from_slice(response_selector);
-    pending_output.push(b';');
-    pending_output.extend_from_slice(encoded.as_bytes());
-    conformance::push_st(&mut pending_output, c1_mode);
-    pending_output
+) {
+    let encoded_len = base64::encoded_len(text.len(), true).expect("OSC 52 response fits");
+    output.reserve(encoded_len + response_selector.len() + 8);
+    conformance::push_osc_prefix(output, c1_mode);
+    output.extend_from_slice(b"52;");
+    output.extend_from_slice(response_selector);
+    output.push(b';');
+    let start = output.len();
+    output.resize(start + encoded_len, 0);
+    BASE64
+        .encode_slice(text.as_bytes(), &mut output[start..])
+        .expect("reserved space for the base64 response");
+    conformance::push_st(output, c1_mode);
 }
 
 #[cfg(test)]
@@ -711,6 +798,54 @@ mod tests {
             write,
         };
         term
+    }
+
+    #[test]
+    fn shared_parser_stages_large_osc52_text_before_encoding() {
+        let mut term = clipboard_test_term(PermissionPolicy::Allow);
+        let text = "snapshot".repeat(INLINE_REPLY_TEXT_BYTES) + "!";
+        term.clipboard.set(ClipboardKind::Clipboard, &text);
+        let terminal = Mutex::new(term.inner);
+        let query = b"\x1b G\x9d52;c;?\x9c";
+        let input = [query.as_slice(), b"\x1b[5n"].concat();
+        let (consumed, mut effects) = crate::TerminalProcessor::new().process(
+            crate::processing::TerminalAccess::Shared(&mut terminal.lock()),
+            &input,
+            None,
+        );
+        assert_eq!(consumed, query.len());
+        assert!(effects.host_bytes.is_empty());
+        assert_eq!(effects.clipboard_replies.len(), 1);
+        assert!(effects.clipboard_replies[0].needs_encoding());
+
+        terminal
+            .lock()
+            .clipboard
+            .set(ClipboardKind::Clipboard, "new");
+        effects.encode_clipboard_replies();
+        assert!(effects.clipboard_replies.is_empty());
+        let encoded = effects
+            .host_bytes
+            .strip_prefix(b"\x9d52;c;")
+            .unwrap()
+            .strip_suffix(b"\x9c")
+            .unwrap();
+        assert_eq!(BASE64.decode(encoded).unwrap(), text.as_bytes());
+    }
+
+    #[test]
+    fn standalone_parser_finishes_a_slice_with_a_large_osc52_reply() {
+        let mut term = clipboard_test_term(PermissionPolicy::Allow);
+        let text = "x".repeat(INLINE_REPLY_TEXT_BYTES + 1);
+        term.clipboard.set(ClipboardKind::Clipboard, &text);
+        term.process(b"\x1b]52;c;?\x07\x1b[6n");
+        let replies = term.take_pending_output();
+        let encoded = replies
+            .strip_prefix(b"\x1b]52;c;")
+            .unwrap()
+            .strip_suffix(b"\x1b\\\x1b[1;1R")
+            .unwrap();
+        assert_eq!(BASE64.decode(encoded).unwrap(), text.as_bytes());
     }
 
     #[test]
@@ -901,7 +1036,7 @@ mod tests {
         term.process(b"");
         assert_eq!(term.effects.clipboard_replies.len(), 1);
         assert_eq!(
-            term.effects.clipboard_replies[0].bytes,
+            term.effects.clipboard_replies[0].bytes(),
             b"\x1b]52;c;b2xk\x1b\\"
         );
         assert_eq!(
@@ -917,17 +1052,20 @@ mod tests {
         term.process(b"\x1b[5n\x1b]52;c;?\x07\x1b[6n");
         assert_eq!(term.effects.clipboard_replies.len(), 5);
         assert_eq!(
-            term.effects.clipboard_replies[1].bytes,
+            term.effects.clipboard_replies[1].bytes(),
             b"\x1b]52;c;bmV3\x1b\\"
         );
-        assert_eq!(term.effects.clipboard_replies[2].bytes, b"\x1b[0n");
-        assert_eq!(term.effects.clipboard_replies[3].bytes, b"\x1b]52;p;\x1b\\");
+        assert_eq!(term.effects.clipboard_replies[2].bytes(), b"\x1b[0n");
+        assert_eq!(
+            term.effects.clipboard_replies[3].bytes(),
+            b"\x1b]52;p;\x1b\\"
+        );
         assert!(term.effects.clipboard_replies[0].foreground.is_some());
         assert!(term.effects.clipboard_replies[1].foreground.is_some());
         assert!(term.effects.clipboard_replies[2].foreground.is_none());
         assert!(term.effects.clipboard_replies[3].foreground.is_none());
         assert_eq!(
-            term.effects.clipboard_replies[4].bytes,
+            term.effects.clipboard_replies[4].bytes(),
             b"\x1b[0n\x1b]52;c;bmV3\x1b\\\x1b[1;1R"
         );
         assert!(term.effects.clipboard_replies[4].foreground.is_none());

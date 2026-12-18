@@ -334,6 +334,9 @@ impl TerminalProcessor {
         // replies.
         let mut host_effects = TerminalEffects::default();
         drain_host_reports(terminal, &mut host_effects);
+        if standalone {
+            host_effects.encode_clipboard_replies();
+        }
         let mut effects = TerminalEffects::default();
         let mut root_offset = 0;
         terminal.active.defer_palette_rows = true;
@@ -433,6 +436,20 @@ impl TerminalProcessor {
                         .terminal()
                         .pending_clipboard_read
                         .defer_host_replies(&mut effects, reply_start);
+                }
+                if effects
+                    .clipboard_replies
+                    .last()
+                    .is_some_and(io::clipboard::ClipboardReply::needs_encoding)
+                {
+                    // Later actions write directly to host_bytes. Encode
+                    // before resuming so they cannot overtake this reply.
+                    if standalone {
+                        effects.encode_clipboard_replies();
+                    } else {
+                        yielded = true;
+                        break;
+                    }
                 }
                 if !matches!(pending, dispatch::PendingApplication::None) {
                     break;
