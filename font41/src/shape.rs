@@ -719,18 +719,30 @@ fn cluster_covered(
     coverage: &IntSet<u32>,
     cell: &str,
 ) -> bool {
+    adjacent_coverage(coverage, cell)
+        || (cell.chars().nth(2).is_some() && recomposed_mark_coverage(coverage, cell))
+}
+
+fn codepoint_covered(
+    coverage: &IntSet<u32>,
+    codepoint: u32,
+) -> bool {
     use harfrust::unicode::Decomposed;
-    fn covered(
-        coverage: &IntSet<u32>,
-        cp: u32,
-    ) -> bool {
-        coverage.contains(cp)
-            || match harfrust::unicode::decompose(cp) {
-                Some(Decomposed::Singleton(a)) => covered(coverage, a),
-                Some(Decomposed::Pair(a, b)) => covered(coverage, a) && covered(coverage, b),
-                None => false,
+
+    coverage.contains(codepoint)
+        || match harfrust::unicode::decompose(codepoint) {
+            Some(Decomposed::Singleton(a)) => codepoint_covered(coverage, a),
+            Some(Decomposed::Pair(a, b)) => {
+                codepoint_covered(coverage, a) && codepoint_covered(coverage, b)
             }
-    }
+            None => false,
+        }
+}
+
+fn adjacent_coverage(
+    coverage: &IntSet<u32>,
+    cell: &str,
+) -> bool {
     let mut chars = cell.chars();
     while let Some(ch) = chars.next() {
         if DefaultIgnorableCodePoint::for_char(ch) || ch.is_control() {
@@ -750,7 +762,51 @@ fn cluster_covered(
                 found_composition = true;
             }
         }
-        if !found_composition && !covered(coverage, ch.into()) {
+        if !found_composition && !codepoint_covered(coverage, ch.into()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn recomposed_mark_coverage(
+    coverage: &IntSet<u32>,
+    cell: &str,
+) -> bool {
+    use harfrust::unicode::combining_class;
+    use harfrust::unicode::compose;
+
+    let mut chars = cell.chars().peekable();
+    let mut marks = Vec::new();
+    while let Some(ch) = chars.next() {
+        if DefaultIgnorableCodePoint::for_char(ch) || ch.is_control() {
+            continue;
+        }
+        let mut starter = u32::from(ch);
+        if combining_class(starter) == 0 {
+            while let Some(mark) = chars.next_if(|&ch| combining_class(ch.into()) != 0) {
+                let codepoint = u32::from(mark);
+                marks.push((combining_class(codepoint), codepoint));
+            }
+            marks.sort_by_key(|&(class, _)| class);
+
+            // Harfrust can compose with the starter across a retained mark
+            // of lower combining class. A mark of the same class blocks it.
+            let mut retained_class = 0;
+            for (class, mark) in marks.drain(..) {
+                if retained_class < class
+                    && let Some(composed) = compose(starter, mark)
+                    && coverage.contains(composed)
+                {
+                    starter = composed;
+                } else if codepoint_covered(coverage, mark) {
+                    retained_class = class;
+                } else {
+                    return false;
+                }
+            }
+        }
+        if !codepoint_covered(coverage, starter) {
             return false;
         }
     }
@@ -1292,6 +1348,24 @@ mod tests {
         coverage.insert(0xac00);
         coverage.insert(0x11a8);
         assert!(cluster_covered(&coverage, jamo));
+    }
+
+    #[test]
+    fn system_font_coverage_can_compose_across_a_retained_mark() {
+        let mut coverage = IntSet::empty();
+        for ch in [
+            'a', '\u{00e1}', '\u{0327}', '\u{0323}', '\u{0315}', '\u{0304}',
+        ] {
+            coverage.insert(ch.into());
+        }
+        assert!(cluster_covered(&coverage, "a\u{0327}\u{0301}"));
+        assert!(cluster_covered(&coverage, "a\u{0323}\u{0301}"));
+        assert!(cluster_covered(&coverage, "a\u{0315}\u{0301}"));
+        assert!(!cluster_covered(&coverage, "a\u{0304}\u{0301}"));
+        assert!(!cluster_covered(&coverage, "a\u{034f}\u{0301}"));
+
+        coverage.remove('\u{0327}'.into());
+        assert!(!cluster_covered(&coverage, "a\u{0327}\u{0301}"));
     }
 
     #[test]
