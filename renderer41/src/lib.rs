@@ -6,6 +6,7 @@ pub mod card;
 pub mod decorations;
 pub mod frame_state;
 mod gutter_popup;
+pub mod image;
 pub mod layout;
 pub mod overlay;
 pub mod paint;

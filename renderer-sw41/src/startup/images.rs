@@ -1,4 +1,7 @@
 use image41::background::BackgroundFrame;
+use renderer41::image::needs_area_filter;
+use renderer41::image::sample_area;
+use renderer41::image::source_span;
 use renderer41::layout::ClipRect;
 use renderer41::layout::FrameLayout;
 use terminal41::VisibleImage;
@@ -181,32 +184,25 @@ fn blit_scaled_rgba(
 
     let scale_x = src_w as f32 / dst_w;
     let scale_y = src_h as f32 / dst_h;
-    let area_x = scale_x > 2.0;
-    let area_y = scale_y > 2.0;
+    let area_x = needs_area_filter(src_w, dst_w);
+    let area_y = needs_area_filter(src_h, dst_h);
+    let area_pixels = pixels.as_chunks::<4>().0;
     for y in min_y..max_y {
         let src_y = ((y as f32 + 0.5 - dst_y) * scale_y - 0.5).clamp(0.0, (src_h - 1) as f32);
         let y_span = if area_y {
-            [
-                (y as f32 - dst_y) * scale_y,
-                (y as f32 + 1.0 - dst_y) * scale_y,
-            ]
-            .map(|edge| edge.clamp(0.0, src_h as f32))
+            source_span(y as f64 - f64::from(dst_y), src_h, f64::from(dst_h))
         } else {
-            [src_y, src_y + 1.0]
+            [f64::from(src_y), f64::from(src_y) + 1.0]
         };
         for x in min_x..max_x {
             let src_x = ((x as f32 + 0.5 - dst_x) * scale_x - 0.5).clamp(0.0, (src_w - 1) as f32);
             let [r, g, b, alpha] = if area_x || area_y {
                 let x_span = if area_x {
-                    [
-                        (x as f32 - dst_x) * scale_x,
-                        (x as f32 + 1.0 - dst_x) * scale_x,
-                    ]
-                    .map(|edge| edge.clamp(0.0, src_w as f32))
+                    source_span(x as f64 - f64::from(dst_x), src_w, f64::from(dst_w))
                 } else {
-                    [src_x, src_x + 1.0]
+                    [f64::from(src_x), f64::from(src_x) + 1.0]
                 };
-                sample_area_rgba(pixels, stride, x_span, y_span)
+                sample_area(area_pixels, stride, x_span, y_span).straight_rgba()
             } else {
                 sample_bilinear_rgba(pixels, stride, src_w, src_h, src_x, src_y)
             };
@@ -227,34 +223,6 @@ fn blit_scaled_rgba(
         right: max_x as f32,
         bottom: max_y as f32,
     })
-}
-
-fn sample_area_rgba(
-    pixels: &[u8],
-    stride: usize,
-    [left, right]: [f32; 2],
-    [top, bottom]: [f32; 2],
-) -> [u8; 4] {
-    let mut alpha = 0.0;
-    let mut rgb = [0.0; 3];
-    for y in top.floor() as usize..bottom.ceil() as usize {
-        let dy = bottom.min(y as f32 + 1.0) - top.max(y as f32);
-        for x in left.floor() as usize..right.ceil() as usize {
-            let dx = right.min(x as f32 + 1.0) - left.max(x as f32);
-            let [r, g, b, a] = rgba_at(pixels, stride, x, y);
-            let weighted_alpha = f64::from(a) * f64::from(dx) * f64::from(dy);
-            alpha += weighted_alpha;
-            for (sum, channel) in rgb.iter_mut().zip([r, g, b]) {
-                *sum += f64::from(channel) * weighted_alpha;
-            }
-        }
-    }
-    if alpha == 0.0 {
-        return [0; 4];
-    }
-    let [r, g, b] = rgb.map(|sum| (sum / alpha).round() as u8);
-    let area = f64::from(right - left) * f64::from(bottom - top);
-    [r, g, b, (alpha / area).round() as u8]
 }
 
 fn sample_bilinear_rgba(
@@ -459,6 +427,46 @@ mod tests {
             1.0,
         );
         assert!(buffer.iter().all(|&pixel| pixel == 0xbfbfbf));
+    }
+
+    #[test]
+    fn eight_to_three_minification_uses_destination_pixel_coverage() {
+        let mut stripe = [[0, 0, 0, 255]; 8];
+        stripe[2] = [255; 4];
+        let mut crop = [[0, 255, 0, 0]; 10];
+        crop[0] = [0, 0, 255, 255];
+        crop[3] = [255, 0, 0, 255];
+        crop[9] = [0, 0, 255, 255];
+
+        for (pixels, source_x, expected) in [
+            (stripe.as_slice(), 0, [0x404040, 0x202020, 0]),
+            (crop.as_slice(), 1, [0x4000bf, 0x2000df, 0x0000ff]),
+        ] {
+            for vertical in [false, true] {
+                let (width, height, stride, rows, source) = if vertical {
+                    (1, 3, 1, pixels.len(), [0, source_x, 1, 8])
+                } else {
+                    (3, 1, pixels.len(), 1, [source_x, 0, 8, 1])
+                };
+                let mut buffer = [0x0000ff; 3];
+                blit_scaled_rgba(
+                    &mut buffer,
+                    width,
+                    height,
+                    [0.0, 0.0, width as f32, height as f32],
+                    0.0,
+                    0.0,
+                    width as f32,
+                    height as f32,
+                    stride,
+                    rows,
+                    source,
+                    pixels.as_flattened(),
+                    1.0,
+                );
+                assert_eq!(buffer, expected);
+            }
+        }
     }
 
     #[test]
