@@ -339,7 +339,9 @@ mod tests {
         // Rename the SVG table so the fixture has only CFF outlines.
         let table_count = usize::from(u16::from_be_bytes([data[4], data[5]]));
         let table = data[12..12 + 16 * table_count]
-            .chunks_exact_mut(16)
+            .as_chunks_mut::<16>()
+            .0
+            .iter_mut()
             .find(|entry| &entry[..4] == b"SVG ")
             .unwrap();
         table[..4].copy_from_slice(b"SVG!");
