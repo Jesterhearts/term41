@@ -1137,14 +1137,16 @@ fn trim_global_table(
     tx: &Transaction<'_>,
     limit: usize,
 ) -> Result<usize, HistoryError> {
+    // A standalone count(*) lets SQLite count B-tree entries without stepping
+    // through every retained row. A negative LIMIT would delete all history.
     Ok(tx.execute(
         "\
         DELETE FROM commands_global
         WHERE id IN (
             SELECT id
             FROM commands_global
-            ORDER BY id DESC
-            LIMIT -1 OFFSET ?1
+            ORDER BY id ASC
+            LIMIT max(0, (SELECT count(*) FROM commands_global) - ?1)
         )
         ",
         params![retention_offset(limit)],
@@ -1642,6 +1644,32 @@ mod tests {
         assert_eq!(commands(cwd_entries), ["a3", "a2"]);
         assert_eq!(commands(global_entries), ["b4", "a3", "a2", "a1"]);
         assert_eq!(commands(local_with_fallback), ["a3", "a2", "b4", "a1"]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn global_trim_counts_entries_across_gaps_in_row_ids() {
+        let root = temp_root("global_trim_sparse_ids");
+        let store = open(&root.join("history.sqlite3")).unwrap();
+        for (time, command) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
+            store_at(&store, command, root.clone(), time as u64);
+        }
+        {
+            let mut conn = store.writer.lock();
+            let tx = conn.transaction().unwrap();
+            tx.execute(
+                "DELETE FROM commands_global WHERE command IN ('b', 'd')",
+                [],
+            )
+            .unwrap();
+            assert_eq!(trim_global_table(&tx, usize::MAX).unwrap(), 0);
+            assert_eq!(trim_global_table(&tx, 3).unwrap(), 0);
+            assert_eq!(trim_global_table(&tx, 2).unwrap(), 1);
+            tx.commit().unwrap();
+        }
+        let global = recent_commands(&store, HistoryQuery::cwd(root.join("unused"), 10)).unwrap();
+        assert_eq!(commands(global), ["e", "c"]);
+        drop(store);
         let _ = fs::remove_dir_all(root);
     }
 
