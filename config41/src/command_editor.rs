@@ -232,22 +232,12 @@ fn load_command_completion_file(
     serde_json::from_str(&contents).map_err(CommandCompletionLoadError::Json)
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum CommandCompletionLoadError {
+    #[error(transparent)]
     Io(std::io::Error),
+    #[error(transparent)]
     Json(serde_json::Error),
-}
-
-impl std::fmt::Display for CommandCompletionLoadError {
-    fn fmt(
-        &self,
-        f: &mut std::fmt::Formatter<'_>,
-    ) -> std::fmt::Result {
-        match self {
-            Self::Io(error) => error.fmt(f),
-            Self::Json(error) => error.fmt(f),
-        }
-    }
 }
 
 #[derive(Deserialize)]

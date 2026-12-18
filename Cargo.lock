@@ -690,6 +690,7 @@ dependencies = [
  "smol_str 0.3.7",
  "strum",
  "tempfile",
+ "thiserror 2.0.21",
  "toml",
  "tracing",
  "utils41",
@@ -1676,6 +1677,7 @@ dependencies = [
  "rusqlite",
  "rustix 1.1.6",
  "tether-map",
+ "thiserror 2.0.21",
  "utils41",
 ]
 
@@ -1686,6 +1688,7 @@ dependencies = [
  "getrandom 0.4.4",
  "log",
  "sysinfo",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -4399,6 +4402,7 @@ version = "0.3.1"
 dependencies = [
  "log",
  "rustix 1.1.6",
+ "thiserror 2.0.21",
  "utils41",
  "windows-sys 0.101.0",
 ]

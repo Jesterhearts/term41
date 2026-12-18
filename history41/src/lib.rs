@@ -6,8 +6,6 @@
 //! Callers decide how to schedule those operations.
 
 use std::collections::HashSet;
-use std::error::Error;
-use std::fmt;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -200,33 +198,17 @@ pub enum HistoryEntrySource {
     GlobalFallback,
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum HistoryError {
+    #[error("history I/O error: {0}")]
     Io(std::io::Error),
+    #[error("history database error: {0}")]
     Database(rusqlite::Error),
+    #[error("history timestamp out of SQLite INTEGER range: {0}")]
     TimestampOutOfRange(u64),
+    #[error("unsupported history schema version {0}")]
     UnsupportedSchema(u32),
 }
-
-impl fmt::Display for HistoryError {
-    fn fmt(
-        &self,
-        f: &mut fmt::Formatter<'_>,
-    ) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(f, "history I/O error: {error}"),
-            Self::Database(error) => write!(f, "history database error: {error}"),
-            Self::UnsupportedSchema(version) => {
-                write!(f, "unsupported history schema version {version}")
-            }
-            Self::TimestampOutOfRange(millis) => {
-                write!(f, "history timestamp out of SQLite INTEGER range: {millis}")
-            }
-        }
-    }
-}
-
-impl Error for HistoryError {}
 
 impl HistoryError {
     pub fn is_busy(&self) -> bool {

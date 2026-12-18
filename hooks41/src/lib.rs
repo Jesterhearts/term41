@@ -2,7 +2,6 @@
 
 use std::ffi::OsStr;
 use std::ffi::OsString;
-use std::fmt;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -88,23 +87,11 @@ impl Drop for InstalledHooks {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum HookInstallError {
+    #[error("failed to install shell hooks: {0}")]
     Io(io::Error),
 }
-
-impl fmt::Display for HookInstallError {
-    fn fmt(
-        &self,
-        f: &mut fmt::Formatter<'_>,
-    ) -> fmt::Result {
-        match self {
-            Self::Io(error) => write!(f, "failed to install shell hooks: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for HookInstallError {}
 
 impl From<io::Error> for HookInstallError {
     fn from(error: io::Error) -> Self {

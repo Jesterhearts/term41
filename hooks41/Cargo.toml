@@ -4,9 +4,10 @@ version = "0.3.1"
 edition = "2024"
 
 [dependencies]
-getrandom     = "0.4.4"
-log.workspace = true
-sysinfo       = { version = "0.40.5", default-features = false, features = ["system"] }
+getrandom           = "0.4.4"
+log.workspace       = true
+sysinfo             = { version = "0.40.5", default-features = false, features = ["system"] }
+thiserror.workspace = true
 
 [lints]
 workspace = true

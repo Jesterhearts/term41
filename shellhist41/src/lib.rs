@@ -5,10 +5,8 @@ mod bash;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::env;
-use std::error::Error;
 use std::ffi::OsStr;
 use std::ffi::OsString;
-use std::fmt;
 use std::fs;
 use std::hash::BuildHasher;
 use std::hash::Hash;
@@ -236,37 +234,21 @@ fn is_executable(path: &Path) -> bool {
     metadata.is_file()
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ShellHistoryError {
+    #[error("unsupported shell: {0:?}")]
     UnsupportedShell(Option<OsString>),
+    #[error("failed to run shell history command: {0}")]
     Command(io::Error),
+    #[error("shell history command timed out: {0}")]
     CommandTimedOut(String),
+    #[error("shell history command failed: {0}")]
     CommandFailed(String),
+    #[error("no shell history file could be located")]
     HistoryFileMissing,
+    #[error("failed to read history file {}: {error}", path.display())]
     HistoryFileRead { path: PathBuf, error: io::Error },
 }
-
-impl fmt::Display for ShellHistoryError {
-    fn fmt(
-        &self,
-        f: &mut fmt::Formatter<'_>,
-    ) -> fmt::Result {
-        match self {
-            Self::UnsupportedShell(shell) => write!(f, "unsupported shell: {shell:?}"),
-            Self::Command(error) => write!(f, "failed to run shell history command: {error}"),
-            Self::CommandTimedOut(command) => {
-                write!(f, "shell history command timed out: {command}")
-            }
-            Self::CommandFailed(command) => write!(f, "shell history command failed: {command}"),
-            Self::HistoryFileMissing => write!(f, "no shell history file could be located"),
-            Self::HistoryFileRead { path, error } => {
-                write!(f, "failed to read history file {}: {error}", path.display())
-            }
-        }
-    }
-}
-
-impl Error for ShellHistoryError {}
 
 pub fn load_current_shell_history(
     options: &ShellHistoryOptions

@@ -45,39 +45,18 @@ static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 enum ConfigLoadError {
+    #[error("failed to read {}: {source}", path.display())]
     Read {
         path: PathBuf,
         source: std::io::Error,
     },
+    #[error("failed to parse {}: {source}", path.display())]
     Parse {
         path: PathBuf,
         source: toml::de::Error,
     },
-}
-
-impl std::fmt::Display for ConfigLoadError {
-    fn fmt(
-        &self,
-        f: &mut std::fmt::Formatter<'_>,
-    ) -> std::fmt::Result {
-        match self {
-            Self::Read { path, source } => write!(f, "failed to read {}: {source}", path.display()),
-            Self::Parse { path, source } => {
-                write!(f, "failed to parse {}: {source}", path.display())
-            }
-        }
-    }
-}
-
-impl std::error::Error for ConfigLoadError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Read { source, .. } => Some(source),
-            Self::Parse { source, .. } => Some(source),
-        }
-    }
 }
 
 fn load_from(path: &Path) -> Result<ParsedConfig, ConfigLoadError> {
