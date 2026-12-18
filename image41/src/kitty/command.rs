@@ -28,6 +28,8 @@ pub struct KittyCommand {
     pub image_id: u32,
     /// `I` - image number (client-assigned, terminal maps to an id).
     pub image_number: u32,
+    /// An `i` or `I` field did not contain a complete unsigned decimal value.
+    pub malformed_image_identity: bool,
     /// `p` - placement id.
     pub placement_id: u32,
     /// `s` - source image width in pixels (required for raw formats).
@@ -92,6 +94,7 @@ impl Default for KittyCommand {
             compression: 0,
             image_id: 0,
             image_number: 0,
+            malformed_image_identity: false,
             placement_id: 0,
             width: 0,
             height: 0,
@@ -137,15 +140,16 @@ pub fn parse_command(payload: &[u8]) -> KittyCommand {
     cmd.payload = data.to_vec();
 
     // Parse comma-separated key=value pairs.
-    for kv in control.split(|&b| b == b',') {
-        if let Some(eq) = kv.iter().position(|&b| b == b'=') {
-            let key = &kv[..eq];
-            let val = &kv[eq + 1..];
-            if key.len() == 1 {
-                cmd.has_command_header |= !matches!(key[0], b'a' | b'm' | b'q');
-                cmd.has_explicit_action |= key[0] == b'a';
-                apply_key(&mut cmd, key[0], val);
-            }
+    for field in control.split(|&byte| byte == b',') {
+        let mut parts = field.splitn(2, |&byte| byte == b'=');
+        let key = parts.next().unwrap_or_default();
+        let value = parts.next();
+        if let ([key], Some(value)) = (key, value) {
+            cmd.has_command_header |= !matches!(*key, b'a' | b'm' | b'q');
+            cmd.has_explicit_action |= *key == b'a';
+            apply_key(&mut cmd, *key, value);
+        } else if matches!(key.trim_ascii(), b"i" | b"I") {
+            cmd.malformed_image_identity = true;
         }
     }
 
@@ -182,16 +186,20 @@ fn malformed_delete_field(
     match key {
         b'a' => value != b"d",
         b'd' => !matches!(value, [selector] if selector.is_ascii_alphabetic()),
-        b'i' | b'I' | b'p' | b'r' | b'x' | b'y' => {
-            !value.iter().all(u8::is_ascii_digit)
-                || str::from_utf8(value).map_or(true, |value| value.parse::<u32>().is_err())
-        }
+        b'i' | b'I' | b'p' | b'r' | b'x' | b'y' => parse_decimal_u32(value).is_none(),
         b'z' => {
             value.starts_with(b"+")
                 || str::from_utf8(value).map_or(true, |value| value.parse::<i32>().is_err())
         }
         _ => false,
     }
+}
+
+fn parse_decimal_u32(value: &[u8]) -> Option<u32> {
+    if !value.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    str::from_utf8(value).ok()?.parse().ok()
 }
 
 fn parse_u32(val: &[u8]) -> u32 {
@@ -238,8 +246,11 @@ fn apply_key(
                 cmd.compression = v;
             }
         }
-        b'i' => cmd.image_id = parse_u32(val),
-        b'I' => cmd.image_number = parse_u32(val),
+        b'i' | b'I' => match parse_decimal_u32(val) {
+            Some(id) if key == b'i' => cmd.image_id = id,
+            Some(number) => cmd.image_number = number,
+            None => cmd.malformed_image_identity = true,
+        },
         b'p' => cmd.placement_id = parse_u32(val),
         b's' => cmd.width = parse_u32(val),
         b'v' => cmd.height = parse_u32(val),
@@ -375,6 +386,35 @@ mod tests {
         assert_eq!(cmd.height, 150);
         assert_eq!(cmd.image_id, 42);
         assert_eq!(cmd.payload, b"AAAA");
+    }
+
+    #[test]
+    fn image_identities_require_complete_unsigned_decimal_values() {
+        for command in [
+            b"i=7x".as_slice(),
+            b"i=4294967296",
+            b"i=+7",
+            b"I=-7",
+            b"I=",
+            b"I",
+            b" i=7",
+            b"I =7",
+            b"i=7x,i=7",
+        ] {
+            assert!(
+                parse_command(command).malformed_image_identity,
+                "{command:?}"
+            );
+        }
+        for command in [b"i=0".as_slice(), b"I=0007", b"i=4294967295", b"m=0"] {
+            assert!(
+                !parse_command(command).malformed_image_identity,
+                "{command:?}"
+            );
+        }
+        assert_eq!(parse_command(b"i=7x").image_id, 0);
+        assert_eq!(parse_command(b"I=4294967296").image_number, 0);
+        assert_eq!(parse_command(b"i=4294967295").image_id, u32::MAX);
     }
 
     #[test]

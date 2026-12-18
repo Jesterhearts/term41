@@ -104,7 +104,15 @@ pub(crate) fn handle_kitty_graphics(
     let chunked = &mut terminal.images.kitty_chunked;
     let c1_mode = terminal.modes.c1_mode;
     let pending_output = &mut effects.host_bytes;
-    if parsed.action == 0 || (parsed.action == b'd' && parsed.malformed_delete_selector) {
+    if parsed.action == 0
+        || parsed.malformed_image_identity
+        || (parsed.action == b'd' && parsed.malformed_delete_selector)
+    {
+        if parsed.malformed_image_identity {
+            // A continuation of this rejected upload must not finish an older
+            // one.
+            chunked.clear();
+        }
         send_kitty_response(
             &parsed,
             response_image_id(&parsed),
@@ -497,7 +505,9 @@ fn send_kitty_response_at_frame(
     c1_mode: C1Mode,
     pending_output: &mut Vec<u8>,
 ) {
-    if cmd.quiet >= 2 || (cmd.image_id == 0 && cmd.image_number == 0) {
+    if cmd.quiet >= 2
+        || (cmd.image_id == 0 && cmd.image_number == 0 && !cmd.malformed_image_identity)
+    {
         return;
     }
     if cmd.quiet >= 1 && ok {
@@ -942,6 +952,51 @@ mod tests {
             b"\x1b_Gi=47,I=9;EINVAL\x1b\\\x1b_Gi=47,I=9,p=7;EINVAL\x1b\\"
         );
         assert!(visible_images(&term).is_empty());
+    }
+
+    #[test]
+    fn malformed_kitty_image_identities_preserve_stored_images_and_placements() {
+        let mut term = TestTerm::new_80x24();
+        for identity in ["i=7", "i=4294967295", "I=42", "I=4294967295"] {
+            term.process(
+                format!("\x1b_Ga=T,f=32,s=1,v=1,{identity},U=1,p=9,c=1,r=1,q=2;AAAA/w==\x1b\\")
+                    .as_bytes(),
+            );
+        }
+        let snapshot = |term: &TestTerm| {
+            let store = term.kitty_images();
+            ["i=7", "i=4294967295", "I=42", "I=4294967295"].map(|identity| {
+                let cmd = image41::kitty::parse_command(identity.as_bytes());
+                let id = store.resolve_existing_id(&cmd).unwrap();
+                let placement = store.virtual_placement(id, 9).unwrap();
+                (
+                    id,
+                    store.get(id).unwrap().frames[0].pixels.clone(),
+                    store.image_generation(id),
+                    placement.identity,
+                    placement.generation,
+                )
+            })
+        };
+        let before = snapshot(&term);
+        for identity in ["i=7x", "i=4294967296", "I=42x", "I=4294967296"] {
+            term.process(
+                format!("\x1b_Ga=T,f=32,s=1,v=1,{identity},U=1,p=9,c=2,r=1;/wAA/w==\x1b\\")
+                    .as_bytes(),
+            );
+            assert_eq!(term.take_pending_output(), b"\x1b_Gi=0;EINVAL\x1b\\");
+            assert_eq!(snapshot(&term), before, "{identity}");
+        }
+    }
+
+    #[test]
+    fn malformed_kitty_image_id_cannot_attach_continuations_to_an_older_upload() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7,m=1;/wAA\x1b\\");
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7x,m=1;/wAA\x1b\\");
+        term.process(b"\x1b_Gm=0;/w==\x1b\\");
+        assert_eq!(term.take_pending_output(), b"\x1b_Gi=0;EINVAL\x1b\\");
+        assert!(term.kitty_images().get(7).is_none());
     }
 
     #[test]
