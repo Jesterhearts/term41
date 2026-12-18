@@ -34,8 +34,8 @@ use super::Renderer;
 use super::RowGeometry;
 use super::collect_row_glyphs;
 use super::drcs_geometry_class;
+use super::geometry::BgGeometry;
 use super::geometry::LayerRect;
-use super::geometry::append_cached_row_geometry;
 use super::gutter::append_gutter_marker;
 use super::gutter_fill_bg_for_col0;
 use super::pack_color;
@@ -211,7 +211,7 @@ pub(super) fn render_terminal_rows(
             renderer.surface_config.width,
             renderer.surface_config.height,
         );
-        let mut row_geometry = RowGeometry::default();
+        let mut row_geometry = geometry.begin_row();
         let misses = font_system.fallback_misses();
         let was_incomplete = cached.is_some_and(|row| row.retry_glyphs);
         let cell_background_rect = append_row_geometry(
@@ -236,7 +236,6 @@ pub(super) fn render_terminal_rows(
             .terminal_layer
             .cutouts
             .set_row(row as usize, cell_background_rect);
-        append_cached_row_geometry(geometry, &row_geometry);
         if row as usize >= renderer.row_geometry_cache.len() {
             renderer
                 .row_geometry_cache
@@ -437,7 +436,7 @@ fn append_row_geometry(
     rapid_blink_off: bool,
     layout: &FrameLayout,
     deep_image_coverage: &[ImageCoverageBand],
-    geometry: &mut RowGeometry,
+    geometry: &mut RowGeometry<'_>,
 ) -> Vec<LayerRect> {
     let (y, nominal_bottom) = snapshot_row_y_edges(row, snap, layout);
     if snap_row.block_separator {
@@ -506,13 +505,13 @@ fn append_row_geometry(
             nominal_bottom,
             painted.fg,
             (blink_off, rapid_blink_off),
-            &mut geometry.decorations,
+            geometry.decorations,
         );
     }
 
     append_gutter_marker(snap_row, layout.gutter_px, layout.cell_h, y, geometry);
 
-    append_bar_cursor(snap, snap_row, cursor_state, layout, &mut geometry.cursor);
+    append_bar_cursor(snap, snap_row, cursor_state, layout, geometry.cursor);
 
     append_row_glyphs(
         renderer,
@@ -536,7 +535,7 @@ fn append_background_rect(
     rect: ClipRect,
     fill: Srgba<u8>,
     cut_out_surface: bool,
-    geometry: &mut RowGeometry,
+    geometry: &mut RowGeometry<'_>,
     cutouts: &mut Vec<LayerRect>,
 ) {
     let height = rect.bottom - rect.top;
@@ -557,7 +556,7 @@ fn append_background_rect(
     let color = pack_color(&fill.color, fill.alpha);
     // Background quads use push_rect's corner order. Extend only a shared
     // edge: overlapping translucent fills must still blend twice.
-    if let Some([_, top_right, _, bottom_right]) = geometry.bg.vertices.last_chunk_mut::<4>()
+    if let Some([_, top_right, _, bottom_right]) = geometry.last_background_quad()
         && top_right.color == color
         && top_right.pos == [rect.x, rect.y]
         && bottom_right.pos == [rect.x, rect.y + rect.h]
@@ -585,7 +584,7 @@ fn append_cell_decorations(
     row_bottom: f32,
     fg: Srgba<u8>,
     (blink_off, rapid_blink_off): (bool, bool),
-    geometry: &mut super::geometry::BgGeometry,
+    geometry: &mut BgGeometry,
 ) {
     let attrs = row.attrs[col];
     if ((blink_off && attrs.contains(CellAttrs::BLINK))
@@ -625,7 +624,7 @@ fn append_block_separator_row(
     y: f32,
     layout: &FrameLayout,
     has_background_image: bool,
-    geometry: &mut RowGeometry,
+    geometry: &mut RowGeometry<'_>,
 ) {
     let (x, y, width, thickness) = renderer41::decorations::block_separator_span(snap, y, layout);
     let foreground = renderer41::paint::block_separator_foreground(snap, has_background_image);
@@ -662,7 +661,7 @@ fn append_bar_cursor(
     row: &RowSnapshot,
     cursor: CursorRenderState,
     layout: &FrameLayout,
-    geometry: &mut super::geometry::BgGeometry,
+    geometry: &mut BgGeometry,
 ) {
     if let CursorRenderState::Visible { col, shape, .. } = cursor
         && let Some(([x, y, w, h], color)) =
@@ -694,7 +693,7 @@ fn append_row_glyphs(
     blink_off: bool,
     rapid_blink_off: bool,
     layout: &FrameLayout,
-    geometry: &mut RowGeometry,
+    geometry: &mut RowGeometry<'_>,
 ) {
     let block_cursor = match cursor_state {
         CursorRenderState::Visible {
@@ -781,7 +780,7 @@ fn append_row_glyphs(
         let shear_at = |vy: f32| -> f32 { shear * (baseline_y - vy) };
         let fg_color = pack_color(&glyph.fg.color, glyph.fg.alpha);
         push_fg_quad(
-            &mut geometry.fg,
+            geometry.fg,
             slot.page_index,
             [
                 [glyph_x.start + shear_at(glyph_y.start), glyph_y.start],
@@ -807,8 +806,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn touching_backgrounds_in_different_rows_keep_separate_quads() {
+        let mut frame = RenderGeometry::default();
+        let fill = Srgba::new(32, 64, 96, 128);
+        for left in [0.0, 8.0] {
+            let rect = ClipRect {
+                left,
+                right: left + 8.0,
+                top: 0.0,
+                bottom: 16.0,
+            };
+            append_background_rect(rect, fill, false, &mut frame.begin_row(), &mut Vec::new());
+        }
+        let bg = &frame.terminal_bg;
+        assert_eq!(bg.vertices.len(), 8);
+        assert_eq!(bg.vertices[3].pos, [8.0, 16.0]);
+        assert_eq!(bg.vertices[7].pos, [16.0, 16.0]);
+        assert_eq!(bg.indices.len(), 12);
+        assert!(bg.indices[6..].iter().all(|i| (4..8).contains(i)));
+    }
+
+    #[test]
+    fn rows_share_adjacent_glyph_batches_but_reset_retries() {
+        let mut frame = RenderGeometry::default();
+        let mut first = frame.begin_row();
+        first.retry_glyphs = true;
+        push_fg_quad(first.fg, 2, [[0.0; 2]; 4], [0.0; 4], 1, false);
+        assert!(first.retry_glyphs);
+
+        let second = frame.begin_row();
+        assert!(!second.retry_glyphs);
+        for (page, color) in [(2, 2), (1, 3), (2, 4)] {
+            push_fg_quad(second.fg, page, [[0.0; 2]; 4], [0.0; 4], color, false);
+        }
+        let batches = &frame.terminal_fg.batches;
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].page_index, 2);
+        assert_eq!(batches[0].vertices[0].color, 1);
+        assert_eq!(batches[0].vertices[4].color, 2);
+        assert_eq!(&batches[0].indices[6..], &[4, 5, 6, 6, 5, 7]);
+        assert_eq!(batches[1].page_index, 1);
+        assert_eq!(batches[2].page_index, 2);
+        assert_eq!(batches[2].indices, [0, 1, 2, 2, 1, 3]);
+    }
+
+    #[test]
     fn background_runs_preserve_cutouts_gaps_and_blending() {
-        let mut geometry = RowGeometry::default();
+        let mut frame = RenderGeometry::default();
+        let mut geometry = frame.begin_row();
         let mut cutouts = Vec::new();
         let fill = Srgba::new(32, 64, 96, 128);
         let cell = |x: f32| ClipRect {
@@ -897,7 +942,7 @@ mod tests {
             (CellAttrs::empty(), true, true, 3),
         ] {
             Arc::make_mut(&mut snap.rows[0]).attrs[0] = attrs | decorations;
-            let mut geometry = RowGeometry::default().decorations;
+            let mut geometry = BgGeometry::default();
             append_cell_decorations(
                 &snap,
                 &snap.rows[0],
@@ -929,7 +974,7 @@ mod tests {
         push_terminal_dirty_rect(&mut geometry, &snap, 1, &layout, 8, 4);
         let clear = &geometry.terminal_dirty_rects[0];
         let (top, bottom) = snapshot_row_y_edges(1, &snap, &layout);
-        let mut decorations = RowGeometry::default().decorations;
+        let mut decorations = BgGeometry::default();
 
         append_cell_decorations(
             &snap,
@@ -975,7 +1020,8 @@ mod tests {
             (true, true, [255, 255, 255, 72]),
         ] {
             snap.screen_reverse = reverse;
-            let mut geometry = RowGeometry::default();
+            let mut frame = RenderGeometry::default();
+            let mut geometry = frame.begin_row();
             append_block_separator_row(&snap, 0.0, &layout, has_image, &mut geometry);
             assert!(geometry.bg.vertices.is_empty());
             assert_eq!(geometry.decorations.vertices.len(), 4);
@@ -1029,7 +1075,7 @@ mod tests {
             block_y_offset: 0.0,
             sticky_prompt_at_top: false,
         };
-        let mut geometry = RowGeometry::default().cursor;
+        let mut geometry = BgGeometry::default();
         let row = &snap.rows[0];
         append_bar_cursor(
             &snap,

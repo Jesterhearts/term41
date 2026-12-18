@@ -101,13 +101,20 @@ pub(super) fn push_label_quad(
     );
 }
 
-#[derive(Clone, Default)]
-pub(super) struct RowGeometry {
-    pub(super) bg: BgGeometry,
-    pub(super) decorations: BgGeometry,
-    pub(super) cursor: BgGeometry,
-    pub(super) fg: FgGeometry,
+pub(super) struct RowGeometry<'a> {
+    pub(super) bg: &'a mut BgGeometry,
+    pub(super) decorations: &'a mut BgGeometry,
+    pub(super) cursor: &'a mut BgGeometry,
+    pub(super) fg: &'a mut FgGeometry,
+    bg_start: usize,
     pub(super) retry_glyphs: bool,
+}
+
+impl RowGeometry<'_> {
+    pub(super) fn last_background_quad(&mut self) -> Option<&mut [BgVertex; 4]> {
+        // A row may merge adjacent fills only within its own damage region.
+        self.bg.vertices[self.bg_start..].last_chunk_mut()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -118,52 +125,17 @@ pub(super) struct LayerRect {
     pub(super) h: f32,
 }
 
-pub(super) fn append_bg_geometry(
-    target_vertices: &mut Vec<BgVertex>,
-    target_indices: &mut Vec<u32>,
-    source: &BgGeometry,
-) {
-    let base = target_vertices.len() as u32;
-    target_vertices.extend_from_slice(&source.vertices);
-    target_indices.extend(source.indices.iter().map(|index| base + *index));
-}
-
-pub(super) fn append_fg_geometry(
-    target: &mut FgGeometry,
-    source: &FgGeometry,
-) {
-    for source_batch in &source.batches {
-        let target_batch = batch_for_page(target, source_batch.page_index);
-        let base = target_batch.vertices.len() as u32;
-        target_batch
-            .vertices
-            .extend_from_slice(&source_batch.vertices);
-        target_batch
-            .indices
-            .extend(source_batch.indices.iter().map(|index| base + *index));
+impl RenderGeometry {
+    pub(super) fn begin_row(&mut self) -> RowGeometry<'_> {
+        RowGeometry {
+            bg_start: self.terminal_bg.vertices.len(),
+            bg: &mut self.terminal_bg,
+            decorations: &mut self.terminal_decorations,
+            cursor: &mut self.terminal_cursor,
+            fg: &mut self.terminal_fg,
+            retry_glyphs: false,
+        }
     }
-}
-
-pub(super) fn append_cached_row_geometry(
-    target: &mut RenderGeometry,
-    row: &RowGeometry,
-) {
-    append_bg_geometry(
-        &mut target.terminal_bg_vertices,
-        &mut target.terminal_bg_indices,
-        &row.bg,
-    );
-    append_fg_geometry(&mut target.terminal_fg, &row.fg);
-    append_bg_geometry(
-        &mut target.terminal_decoration_vertices,
-        &mut target.terminal_decoration_indices,
-        &row.decorations,
-    );
-    append_bg_geometry(
-        &mut target.terminal_cursor_vertices,
-        &mut target.terminal_cursor_indices,
-        &row.cursor,
-    );
 }
 
 pub(super) fn dirty_rect_clear_geometry<'a>(
@@ -189,13 +161,10 @@ pub(super) fn dirty_rect_clear_geometry<'a>(
 #[derive(Default)]
 pub(super) struct RenderGeometry {
     pub(super) terminal_dirty_rects: Vec<LayerRect>,
-    pub(super) terminal_bg_vertices: Vec<BgVertex>,
-    pub(super) terminal_bg_indices: Vec<u32>,
+    pub(super) terminal_bg: BgGeometry,
     pub(super) terminal_fg: FgGeometry,
-    pub(super) terminal_decoration_vertices: Vec<BgVertex>,
-    pub(super) terminal_decoration_indices: Vec<u32>,
-    pub(super) terminal_cursor_vertices: Vec<BgVertex>,
-    pub(super) terminal_cursor_indices: Vec<u32>,
+    pub(super) terminal_decorations: BgGeometry,
+    pub(super) terminal_cursor: BgGeometry,
     pub(super) bg_vertices: Vec<BgVertex>,
     pub(super) bg_indices: Vec<u32>,
     pub(super) fg: FgGeometry,

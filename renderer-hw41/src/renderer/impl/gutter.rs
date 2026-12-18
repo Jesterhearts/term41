@@ -26,7 +26,7 @@ pub(super) fn append_gutter_marker(
     gutter_px: f32,
     cell_h: f32,
     row_top: f32,
-    geometry: &mut RowGeometry,
+    geometry: &mut RowGeometry<'_>,
 ) {
     if gutter_px <= 0.0 || !row.prompt_start {
         return;
@@ -61,7 +61,8 @@ mod tests {
     #[test]
     fn gutter_marker_geometry_is_row_local() {
         let mut row = blank_row(0, 4, &ColorPalette::default());
-        let mut geometry = RowGeometry::default();
+        let mut frame = super::super::RenderGeometry::default();
+        let mut geometry = frame.begin_row();
         append_gutter_marker(&row, 12.0, 20.0, 5.0, &mut geometry);
         assert!(geometry.bg.indices.is_empty());
 

@@ -464,24 +464,24 @@ pub(super) fn upload_render_geometry(
         queue,
         "terminal_bg_verts",
         "terminal_bg_idx",
-        &geometry.terminal_bg_vertices,
-        &geometry.terminal_bg_indices,
+        &geometry.terminal_bg.vertices,
+        &geometry.terminal_bg.indices,
     );
     renderer.uploads.terminal_decorations.upload(
         device,
         queue,
         "terminal_decorations_verts",
         "terminal_decorations_idx",
-        &geometry.terminal_decoration_vertices,
-        &geometry.terminal_decoration_indices,
+        &geometry.terminal_decorations.vertices,
+        &geometry.terminal_decorations.indices,
     );
     renderer.uploads.terminal_cursor.upload(
         device,
         queue,
         "terminal_cursor_verts",
         "terminal_cursor_idx",
-        &geometry.terminal_cursor_vertices,
-        &geometry.terminal_cursor_indices,
+        &geometry.terminal_cursor.vertices,
+        &geometry.terminal_cursor.indices,
     );
     renderer.uploads.bg.upload(
         device,
