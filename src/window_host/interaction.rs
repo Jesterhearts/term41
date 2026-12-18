@@ -247,6 +247,19 @@ pub(crate) fn update_gutter_popup(
 }
 
 impl WindowHost {
+    pub(super) fn redraw_interaction(
+        &self,
+        snapshot_tab: Option<TabId>,
+    ) {
+        redraw_interaction(
+            &self.input,
+            &self.render,
+            &self.startup,
+            self.window.as_ref(),
+            snapshot_tab,
+        );
+    }
+
     pub(super) fn notify_interaction_changed(&mut self) {
         notify_interaction_changed(
             &self.input,
@@ -263,6 +276,16 @@ pub(crate) fn notify_interaction_changed(
     startup: &StartupState,
     window: Option<&Arc<Window>>,
 ) {
+    redraw_interaction(input, render, startup, window, input.active_tab);
+}
+
+fn redraw_interaction(
+    input: &InputRuntime,
+    render: &RenderRuntime,
+    startup: &StartupState,
+    window: Option<&Arc<Window>>,
+    snapshot_tab: Option<TabId>,
+) {
     render
         .input_state
         .lock()
@@ -273,23 +296,15 @@ pub(crate) fn notify_interaction_changed(
                 .get(tab_id)
                 .is_some_and(super::shell_editing_active)
         });
-    publish_active_input_snapshot(input);
+    if let Some(target) = snapshot_tab.and_then(|tab| input.endpoints.get(&tab)) {
+        unpark_thread_if_started(&target.terminal_thread);
+    }
     render.thread_handle.notify();
     if startup.presenter.is_some()
         && let Some(window) = window
     {
         window.request_redraw();
     }
-}
-
-pub(crate) fn publish_active_input_snapshot(input: &InputRuntime) {
-    let Some(tab_id) = input.active_tab else {
-        return;
-    };
-    let Some(target) = input.endpoints.get(&tab_id) else {
-        return;
-    };
-    unpark_thread_if_started(&target.terminal_thread);
 }
 
 pub(crate) fn update_history_confirmation_view(

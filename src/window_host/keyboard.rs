@@ -33,7 +33,6 @@ use crate::renderer::kitty_encode_press;
 use crate::renderer::latin_shortcut_letter;
 use crate::renderer::legacy_encode_keypad;
 use crate::renderer::legacy_encode_named;
-use crate::reset_viewport_and_invalidate;
 
 struct KeyboardModes {
     kitty: terminal41::KittyFlags,
@@ -178,7 +177,7 @@ fn deliver_press(
             return;
         }
     };
-    reset_viewport_and_invalidate(&mut target.terminal.lock());
+    let snapshot_tab = return_to_live_view(tab_id, &mut target.terminal.lock());
     let (encoding, release) = match terminal {
         Some(press) => (press.encoding, press.release.zip(reservation)),
         None => (ForwardedKeyEncoding::Sequence(bytes), None),
@@ -192,7 +191,16 @@ fn deliver_press(
             release,
         },
     );
-    host.notify_interaction_changed();
+    host.redraw_interaction(snapshot_tab);
+}
+
+fn return_to_live_view(
+    tab: TabId,
+    terminal: &mut Terminal,
+) -> Option<TabId> {
+    // PTY output wakes the worker independently. Only scrolling back to the
+    // live view needs a new snapshot before the application responds.
+    (terminal.scroll_viewport_down(u32::MAX) != 0).then_some(tab)
 }
 
 fn write_key_press(
@@ -313,7 +321,7 @@ pub(crate) fn handle_key_release(
         show_pty_input_error(host, error);
         return;
     }
-    host.notify_interaction_changed();
+    host.redraw_interaction(None);
 }
 
 pub(super) fn forward_recorded_repeat(
@@ -400,8 +408,8 @@ pub(super) fn forward_recorded_repeat(
         show_pty_input_error(host, error);
         return;
     }
-    reset_viewport_and_invalidate(&mut target.terminal.lock());
-    host.notify_interaction_changed();
+    let snapshot_tab = return_to_live_view(forwarded.tab_id, &mut target.terminal.lock());
+    host.redraw_interaction(snapshot_tab);
 }
 
 fn forwarded_logical_key<'a>(
@@ -571,7 +579,6 @@ mod tests {
 
     #[cfg(unix)]
     use config41::keybindings::Action;
-    #[cfg(unix)]
     use terminal41::test_support::TestTerm;
 
     #[cfg(unix)]
@@ -596,6 +603,47 @@ mod tests {
         newline: false,
         vt52: false,
     };
+    #[test]
+    fn forwarded_key_requests_a_snapshot_only_when_leaving_scrollback() {
+        let tab = TabId(1);
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        for _ in 0..50 {
+            term.process(b"line\r\n");
+        }
+        assert_eq!(return_to_live_view(tab, &mut term.inner), None);
+        assert_eq!(term.inner.scroll_viewport_up(12), 12);
+        assert_eq!(return_to_live_view(tab, &mut term.inner), Some(tab));
+        assert_eq!(view::viewport_offset(term.inner.active()), 0);
+        assert_eq!(return_to_live_view(tab, &mut term.inner), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forwarded_keys_keep_renderer_feedback_at_the_live_bottom() {
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[>11u");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        let _ = host.render.thread_handle.take_redraw();
+        for repeat in [false, true] {
+            press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, repeat);
+            assert!(host.render.thread_handle.take_redraw());
+        }
+        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA));
+        assert!(host.render.thread_handle.take_redraw());
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            b"\x1b[97;1:1u\x1b[97;1:2u\x1b[97;1:3u|"
+        );
+    }
+
     #[test]
     fn legacy_input_preserves_both_characters_of_uncombined_key_text() {
         let encode = |modifiers| {
