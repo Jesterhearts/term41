@@ -261,6 +261,56 @@ fn paste_and_focus_displays_a_lone_escape_after_clipboard_cancellation() {
 }
 
 #[test]
+fn paste_and_focus_stops_before_displaying_an_expired_clipboard_header() {
+    let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
+    cancel_clipboard_query(&mut writer, &mut reader, b"");
+    writer.write(b"xjj\r").unwrap();
+    wait_for_output_after(&mut reader, b"\x1b[1mPaste & Focus\x1b[0m", b"\x1b[?2004h");
+
+    writer.write(b"before\x1b]").unwrap();
+    wait_for_output(&mut reader, b"  before\r\n");
+    // The reply resumes after the two-second recovery deadline. The demo
+    // must stop before either the prefix or the payload reaches its display.
+    thread::sleep(Duration::from_secs(2));
+    let _ = writer.write(b"52;c;lateqqqq\x07");
+    let output = wait_for_output_after(
+        &mut reader,
+        b"\x1b[?1049l",
+        b"restart selftest41 after the terminal finishes sending it",
+    );
+    assert!(!output.windows(5).any(|bytes| bytes == b"\\x1b]"));
+    assert!(!output.windows(8).any(|bytes| bytes == b"lateqqqq"));
+    assert!(
+        status
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .is_err()
+    );
+}
+
+#[test]
+fn paste_and_focus_bounds_its_preview_and_quits_after_a_megabyte_paste() {
+    let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
+    wait_for_output(&mut reader, b"\x1b[c");
+    writer.write(b"\x1b[?63;4;7cjjjjjjjjjjjj\r").unwrap();
+    wait_for_output_after(&mut reader, b"\x1b[1mPaste & Focus\x1b[0m", b"\x1b[?2004h");
+
+    writer.write(b"\x1b[200~").unwrap();
+    for _ in 0..256 {
+        writer.write(&[b'q'; 4096]).unwrap();
+    }
+    writer.write(b"\x1b[201~").unwrap();
+    let output = wait_for_output(&mut reader, b" bytes omitted]");
+    assert!(output.len() < 64 * 1024, "redrew {} bytes", output.len());
+    assert!(!output.windows(1024).any(|bytes| bytes == [b'q'; 1024]));
+
+    // The first key exits the demo. The second must still reach the menu.
+    writer.write(b"qq").unwrap();
+    wait_for_output_after(&mut reader, b"\x1b[?1004;2004r", b"\x1b[?1049l");
+    wait_for_successful_exit(&status);
+}
+
+#[test]
 fn an_unterminated_cancelled_clipboard_reply_exits_and_restores_the_terminal() {
     for (before_cancel, late_reply) in [
         (b"\x1b]52;c;dGVz".as_slice(), b"qqqq".as_slice()),

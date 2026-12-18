@@ -41,6 +41,7 @@ const MAX_CSI_BYTES: usize = 1024;
 const MAX_PASTE_BYTES: usize = 1024 * 1024;
 // Leave room for the longest terminator and one byte to detect overflow.
 const MAX_PASTE_FRAME_BYTES: usize = MAX_PASTE_BYTES + b"\x1b[201~".len() + 1;
+pub(super) const CAPTURE_BATCH_BYTES: usize = 4096;
 
 pub(super) struct Input {
     tty: OwnedFd,
@@ -161,25 +162,45 @@ impl Input {
     ) -> io::Result<Vec<u8>> {
         // Each raw demo starts after a complete menu event. If a resize or
         // timeout preceded the transition, any prefix still comes first.
-        let mut buffered = std::mem::take(&mut self.decoder.prefix);
         self.decoder.escape_deadline = None;
         self.decoder.clipboard_prefix_deadline = None;
-        buffered.extend(self.unread.drain(..));
-        let mut captured = Vec::new();
-        if self.reply_tail.is_pending() {
-            // These bytes precede the reply header consumed by the query.
-            captured = buffered;
-        } else {
-            self.clipboard_capture
-                .append(&mut self.reply_tail, &buffered, &mut captured)?;
+        while let Some(byte) = self.decoder.prefix.pop() {
+            self.unread.push_front(byte);
         }
+
+        let mut captured = Vec::new();
         let mut bytes = [0; 256];
-        while let Some(count) = read_tty(
-            self.tty.as_fd(),
-            &mut bytes,
-            self.clipboard_capture
-                .wait_until(&self.reply_tail, deadline)?,
-        )? {
+        // If a reply tail is already pending, read-ahead precedes its header.
+        let buffered_before_reply = self.reply_tail.is_pending();
+        while !self.unread.is_empty() && captured.len() < CAPTURE_BATCH_BYTES {
+            // Leave room for a rejected header prefix. If the filter starts
+            // draining a reply, process its remaining read-ahead in this batch.
+            let remaining = (CAPTURE_BATCH_BYTES - captured.len())
+                .saturating_sub(self.clipboard_capture.prefix.len())
+                .max(1);
+            let count = self.unread.len().min(bytes.len()).min(remaining);
+            for (slot, byte) in bytes.iter_mut().zip(self.unread.drain(..count)) {
+                *slot = byte;
+            }
+            if buffered_before_reply {
+                captured.extend_from_slice(&bytes[..count]);
+            } else {
+                self.clipboard_capture.append(
+                    &mut self.reply_tail,
+                    &bytes[..count],
+                    &mut captured,
+                )?;
+            }
+        }
+        // Finish the current read even if it crosses the batch size. The demo
+        // scans each batch for quit and keeps only a bounded display preview.
+        while captured.len() < CAPTURE_BATCH_BYTES {
+            let until = self
+                .clipboard_capture
+                .wait_until(&self.reply_tail, deadline)?;
+            let Some(count) = read_tty(self.tty.as_fd(), &mut bytes, until)? else {
+                break;
+            };
             if count == 0 {
                 return Err(input_closed());
             }
@@ -205,7 +226,9 @@ impl Input {
     ) {
         self.unread.extend(bytes);
         let capture = std::mem::take(&mut self.clipboard_capture);
+        let count = bytes.len() + capture.prefix.len();
         self.unread.extend(capture.prefix);
+        self.unread.rotate_right(count);
     }
 }
 
@@ -229,7 +252,9 @@ impl ClipboardCapture {
         &self,
         tail: &ReplyTail,
     ) -> bool {
-        !tail.clipboard_reply_outstanding || matches!(self.prefix.as_slice(), b"\x1b" | b"\x1b]")
+        // After a cancelled query only a lone Escape is still treated as a
+        // key at expiry. A longer header must expire as an incomplete reply.
+        !tail.clipboard_reply_outstanding || self.prefix == b"\x1b"
     }
 
     fn wait_until(
@@ -1201,6 +1226,26 @@ mod tests {
                     .unwrap();
                 assert_eq!(captured, b"\x1b[A\xc3\x9d52;\x1b[O");
             }
+        }
+    }
+
+    #[test]
+    fn raw_capture_returns_post_quit_bytes_before_uncaptured_read_ahead() {
+        let (_terminal, tty) = UnixStream::pair().unwrap();
+        let mut input = Input::from_tty(tty.into()).unwrap();
+        input.unread.resize(CAPTURE_BATCH_BYTES - 2, b'x');
+        input.unread.extend(b"qjk");
+
+        let bytes = input
+            .capture_bytes(Instant::now() + Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(&bytes[CAPTURE_BATCH_BYTES - 2..], b"qj");
+        input.retain_captured_tail(&bytes[CAPTURE_BATCH_BYTES - 1..]);
+        for expected in ['j', 'k'] {
+            assert_eq!(
+                input.poll_event(Duration::ZERO).unwrap(),
+                Some(Event::Key(KeyCode::Char(expected).into()))
+            );
         }
     }
 

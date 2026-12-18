@@ -1737,21 +1737,10 @@ fn capture_demo_input<W: Write>(
     };
     loop {
         #[cfg(unix)]
-        let chunk = {
-            let deadline = Instant::now() + Duration::from_millis(250);
-            let deadline = demo_input
-                .paste
-                .as_ref()
-                .map_or(deadline, |paste| deadline.min(paste.idle_until));
-            let bytes = input.capture_bytes(deadline)?;
-            if let Some(consumed) = demo_input.quit_key_end(&bytes, Instant::now()) {
-                input.retain_captured_tail(&bytes[consumed..]);
-                return Ok(());
-            }
-            if bytes.is_empty() {
-                continue;
-            }
-            demo::format_bytes(&bytes)
+        let chunk = match capture_demo_preview(input, &mut demo_input)? {
+            DemoEvent::Quit => return Ok(()),
+            DemoEvent::Ignore => continue,
+            DemoEvent::Display(chunk) => chunk,
         };
         #[cfg(not(unix))]
         let chunk = match input.poll_event(Duration::from_secs(1))?.map(demo_event) {
@@ -1768,11 +1757,53 @@ fn capture_demo_input<W: Write>(
     }
 }
 
-#[cfg(not(unix))]
 enum DemoEvent {
     Quit,
     Ignore,
     Display(String),
+}
+
+#[cfg(unix)]
+fn capture_demo_preview(
+    input: &mut Input,
+    demo_input: &mut DemoInput,
+) -> io::Result<DemoEvent> {
+    const PREVIEW_BYTES: usize = 256;
+
+    let redraw_at = Instant::now() + Duration::from_millis(250);
+    let mut preview = [0; PREVIEW_BYTES];
+    let mut shown = 0;
+    let mut omitted = 0usize;
+    loop {
+        let deadline = demo_input
+            .paste
+            .as_ref()
+            .map_or(redraw_at, |paste| redraw_at.min(paste.idle_until));
+        let bytes = input.capture_bytes(deadline)?;
+        let now = Instant::now();
+        if let Some(consumed) = demo_input.quit_key_end(&bytes, now) {
+            input.retain_captured_tail(&bytes[consumed..]);
+            return Ok(DemoEvent::Quit);
+        }
+        let count = bytes.len().min(preview.len() - shown);
+        preview[shown..shown + count].copy_from_slice(&bytes[..count]);
+        shown += count;
+        omitted += bytes.len() - count;
+        if bytes.len() < unix_input::CAPTURE_BATCH_BYTES || now >= redraw_at {
+            break;
+        }
+    }
+
+    if shown == 0 {
+        return Ok(DemoEvent::Ignore);
+    }
+    let escaped = preview[..shown].escape_ascii();
+    let chunk = if omitted == 0 {
+        escaped.to_string()
+    } else {
+        format!("{escaped} [... {omitted} bytes omitted]")
+    };
+    Ok(DemoEvent::Display(chunk))
 }
 
 #[cfg(not(unix))]

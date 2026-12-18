@@ -356,22 +356,7 @@ fn format_reply(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::from("<no reply>");
     }
-    let mut out = String::new();
-    for &byte in bytes {
-        out.push_str(&ascii_escape(byte));
-    }
-    out
-}
-
-#[cfg(unix)]
-pub(crate) fn format_bytes(bytes: &[u8]) -> String {
-    format_reply(bytes)
-}
-
-fn ascii_escape(byte: u8) -> String {
-    std::ascii::escape_default(byte)
-        .map(char::from)
-        .collect::<String>()
+    bytes.escape_ascii().to_string()
 }
 
 fn run_identity_demo(
