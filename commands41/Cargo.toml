@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 nucleo-matcher.workspace       = true
 unicode-segmentation.workspace = true
+utils41.workspace              = true
 
 [lints]
 workspace = true

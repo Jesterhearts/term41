@@ -1,5 +1,8 @@
 use std::sync::Arc;
 
+use utils41::ReplayEligibility;
+use utils41::replay_eligibility;
+
 use crate::EditorSelection;
 use crate::undo::UndoHistory;
 
@@ -28,6 +31,13 @@ impl HistoryEntry {
             command: command.into(),
             source: HistorySource::Shell,
         }
+    }
+}
+
+impl crate::CommandEditor {
+    /// Number of local history entries that can overlap with external history.
+    pub fn retained_history_len(&self) -> usize {
+        self.history.local.len()
     }
 }
 
@@ -62,6 +72,7 @@ pub(super) struct Candidate {
     pub(super) command: String,
     pub(super) characters: u32,
     shell_only: bool,
+    single_line: bool,
 }
 
 // Fuzzy matches must contain each query letter and digit. Sharing six bits
@@ -134,13 +145,12 @@ pub(super) fn eligible_candidates(
 ) -> impl Iterator<Item = &Candidate> + Clone {
     candidates
         .iter()
-        .filter(move |entry| allow_multiline || !entry.command.contains(['\n', '\t']))
+        .filter(move |entry| allow_multiline || entry.single_line)
 }
 
 /// Check whether text contains controls other than literal newlines or tabs.
 pub fn has_unsupported_shell_controls(text: &str) -> bool {
-    text.chars()
-        .any(|ch| ch.is_control() && ch != '\n' && ch != '\t')
+    replay_eligibility(text) == ReplayEligibility::UnsupportedControl
 }
 
 fn recall_commands(
@@ -165,17 +175,34 @@ pub(super) fn push(
     command: &str,
     max_history: usize,
 ) {
-    let trimmed = command.trim();
-    if trimmed.is_empty() || history.local.last().is_some_and(|last| last == command) {
+    if matches!(
+        replay_eligibility(command),
+        ReplayEligibility::Blank | ReplayEligibility::UnsupportedControl
+    ) || history.local.last().is_some_and(|last| last == command)
+    {
         return;
     }
     let local = Arc::make_mut(&mut history.local);
+    local.retain(|previous| previous != command);
     local.push(command.to_owned());
     history.candidates.get_mut().take();
     let max_history = max_history.max(1);
-    let excess = local.len().saturating_sub(max_history);
-    if excess > 0 {
-        local.drain(0..excess);
+    if local.len() > max_history {
+        // Keep enough older single-line commands to fill recall even when a
+        // later prompt cannot replay the newer multiline commands.
+        local.reverse();
+        let mut total = 0;
+        let mut single_lines = 0;
+        local.retain(|command| {
+            let single_line = replay_eligibility(command) == ReplayEligibility::SingleLine;
+            if total >= max_history && (!single_line || single_lines >= max_history) {
+                return false;
+            }
+            total += 1;
+            single_lines += usize::from(single_line);
+            true
+        });
+        local.reverse();
     }
 }
 
@@ -216,12 +243,16 @@ fn ensure_candidates(
                 .rev()
                 .map(|entry| (&entry.command, entry.source == HistorySource::Shell)),
         )
-        .filter(|(command, _)| {
-            !command.trim().is_empty()
-                && !has_unsupported_shell_controls(command)
-                && seen.insert(command.as_str())
+        .filter_map(|(command, shell_only)| {
+            let single_line = match replay_eligibility(command) {
+                ReplayEligibility::SingleLine => true,
+                ReplayEligibility::Multiline => false,
+                ReplayEligibility::Blank | ReplayEligibility::UnsupportedControl => return None,
+            };
+            seen.insert(command.as_str())
+                .then_some((command, shell_only, single_line))
         })
-        .map(|(command, shell_only)| Candidate {
+        .map(|(command, shell_only, single_line)| Candidate {
             // Unicode normalization can match ASCII letters absent from the raw
             // text.
             characters: if command.is_ascii() {
@@ -231,6 +262,7 @@ fn ensure_candidates(
             },
             command: command.clone(),
             shell_only,
+            single_line,
         })
         .collect();
     *cache = Some(Arc::new(CachedHistory {
@@ -310,6 +342,36 @@ mod tests {
         ] {
             navigate(&mut editor, input, &entries);
             assert_eq!(editor.buffer, expected);
+        }
+    }
+
+    #[test]
+    fn local_history_keeps_older_single_lines_for_recall() {
+        let mut editor = CommandEditor::new();
+        for command in [
+            "first",
+            "second",
+            "second",
+            "third\nline",
+            "fourth\tword",
+            "bad\x1b",
+        ] {
+            editor.record_submission(command, 2);
+        }
+        for (allow_multiline_history, expected) in [
+            (false, ["second", "first"]),
+            (true, ["fourth\tword", "third\nline"]),
+        ] {
+            let settings = EditorSettings {
+                max_history: 2,
+                allow_multiline_history,
+                ..Default::default()
+            };
+            let mut editor = editor.clone();
+            for command in expected.into_iter().chain([expected[1]]) {
+                apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
+                assert_eq!(editor.buffer, command);
+            }
         }
     }
 

@@ -637,6 +637,7 @@ version = "0.3.1"
 dependencies = [
  "nucleo-matcher",
  "unicode-segmentation",
+ "utils41",
 ]
 
 [[package]]
@@ -1673,6 +1674,7 @@ dependencies = [
  "rusqlite",
  "rustix 1.1.6",
  "tether-map",
+ "utils41",
 ]
 
 [[package]]
@@ -4394,6 +4396,7 @@ version = "0.3.1"
 dependencies = [
  "log",
  "rustix 1.1.6",
+ "utils41",
  "windows-sys 0.101.0",
 ]
 

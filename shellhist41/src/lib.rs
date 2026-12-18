@@ -25,6 +25,9 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use utils41::ReplayEligibility;
+use utils41::replay_eligibility;
+
 const DEFAULT_MAX_ENTRIES: usize = 1000;
 const DEFAULT_TIMEOUT: Duration = Duration::from_millis(750);
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
@@ -94,6 +97,10 @@ pub enum BashHistoryFormat {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellHistoryOptions {
     pub max_entries: usize,
+    /// With `Some`, skip unsupported controls and keep both the newest commands
+    /// and the newest single-line commands. The value is the number of extra
+    /// entries to keep in each group to cover duplicates from other sources.
+    pub replay_headroom: Option<usize>,
     pub timeout: Duration,
     pub prefer_atuin: bool,
     pub bash_history_format: BashHistoryFormat,
@@ -104,6 +111,7 @@ impl Default for ShellHistoryOptions {
     fn default() -> Self {
         Self {
             max_entries: DEFAULT_MAX_ENTRIES,
+            replay_headroom: None,
             timeout: DEFAULT_TIMEOUT,
             prefer_atuin: true,
             bash_history_format: BashHistoryFormat::Unframed,
@@ -369,21 +377,25 @@ fn load_history_file(
         return Err(ShellHistoryError::UnsupportedShell(None));
     }
     let raw = read_history_tail(path, provider, options)?;
-    let commands = match provider {
-        ShellHistorySource::Bash => parse_bash_history(
+    let mut recent = RecentCommands::new(options);
+    let emit = |command: &str| recent.push(command);
+    match provider {
+        ShellHistorySource::Bash => visit_bash_history(
             &raw,
             options.bash_timestamp_marker,
             options.bash_history_format,
+            emit,
         ),
-        ShellHistorySource::Zsh => {
-            parse_zsh_history(&mark_invalid_history_bytes(&decode_zsh_metafied(&raw)))
-        }
+        ShellHistorySource::Zsh => visit_zsh_history(
+            &mark_invalid_history_bytes(&decode_zsh_metafied(&raw)),
+            emit,
+        ),
         ShellHistorySource::PowerShell => {
-            parse_powershell_history(&mark_invalid_history_bytes(&raw))
+            visit_powershell_history(&mark_invalid_history_bytes(&raw), emit);
         }
         _ => unreachable!("file-backed shell validated above"),
-    };
-    Ok(entries(provider, commands, options.max_entries))
+    }
+    Ok(recent.finish(provider))
 }
 
 fn history_file_path(
@@ -615,19 +627,7 @@ fn load_fish_history(
     shell: OsString,
     options: &ShellHistoryOptions,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    let max = options.max_entries.max(1).to_string();
-    let script = format!("history search --reverse --null --max {max}");
-    let output = run_command(
-        context,
-        shell,
-        ["--no-config", "-c", script.as_str()],
-        options.timeout,
-    )?;
-    Ok(entries(
-        ShellHistorySource::Fish,
-        parse_null_or_line_separated_history(&output.stdout),
-        options.max_entries,
-    ))
+    load_command_history(context, &shell, ShellHistorySource::Fish, options)
 }
 
 fn load_reported_fish_history(
@@ -691,7 +691,7 @@ fn load_powershell_history(
         .rfind(|line| !line.is_empty())
         .and_then(|line| context.resolve(Path::new(line)))
         .ok_or(ShellHistoryError::HistoryFileMissing)?;
-    load_powershell_history_file(&history_file, options.max_entries)
+    load_history_file(&history_file, ShellHistorySource::PowerShell, options)
 }
 
 /// Read an effective PSReadLine history path reported by the running shell.
@@ -714,60 +714,197 @@ fn load_atuin_history(
     program: &Path,
     options: &ShellHistoryOptions,
 ) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
-    let limit = options.max_entries.clamp(1, i64::MAX as usize).to_string();
-    // Search selects newest entries first and prints the selected set
-    // oldest first. Its --reverse flag would limit the oldest entries.
-    let output = run_command(
+    load_command_history(
         context,
-        program,
-        [
-            "search",
-            "--limit",
-            &limit,
-            "--print0",
-            "--format",
-            "{command}",
-            "",
-        ],
-        options.timeout,
-    )?;
-    Ok(entries(
+        program.as_os_str(),
         ShellHistorySource::Atuin,
-        parse_null_or_line_separated_history(&output.stdout),
-        options.max_entries,
-    ))
+        options,
+    )
 }
 
-fn entries(
+fn load_command_history(
+    context: ShellHistoryContext<'_>,
+    program: &OsStr,
     source: ShellHistorySource,
-    commands: Vec<String>,
-    max_entries: usize,
-) -> Vec<ShellHistoryEntry> {
-    let mut seen = HashSet::new();
-    let mut out: Vec<_> = commands
-        .iter()
-        .rev()
-        .filter(|command| seen.insert(command.as_str()))
-        .take(max_entries.max(1))
-        .map(|command| ShellHistoryEntry {
-            command: command.clone(),
-            source,
-        })
-        .collect();
-    out.reverse();
-    out
+    options: &ShellHistoryOptions,
+) -> Result<Vec<ShellHistoryEntry>, ShellHistoryError> {
+    let mut limit = options.max_entries.clamp(1, i64::MAX as usize);
+    let started = Instant::now();
+    let mut previous = None;
+    loop {
+        let timeout = options.timeout.saturating_sub(started.elapsed());
+        let requested = limit.to_string();
+        let output = match source {
+            ShellHistorySource::Fish => {
+                let script = format!("history search --reverse --null --max {requested}");
+                run_command(context, program, ["--no-config", "-c", &script], timeout)
+            }
+            ShellHistorySource::Atuin => {
+                // Atuin selects the newest records and prints oldest first.
+                // Its --reverse flag would select the oldest records instead.
+                run_command(
+                    context,
+                    program,
+                    [
+                        "search",
+                        "--limit",
+                        &requested,
+                        "--print0",
+                        "--format",
+                        "{command}",
+                        "",
+                    ],
+                    timeout,
+                )
+            }
+            _ => unreachable!("only Fish and Atuin return command records"),
+        };
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => return previous.ok_or(error),
+        };
+        let mut recent = RecentCommands::new(options);
+        let mut record_count = 0;
+        for record in provider_records(&output.stdout) {
+            record_count += 1;
+            if let Some(command) = record {
+                recent.push(command);
+            }
+        }
+        let desired = recent.limit;
+        let entries = recent.finish(source);
+        let next_limit = limit.saturating_mul(2).max(desired).min(i64::MAX as usize);
+        if options.replay_headroom.is_none()
+            || record_count < limit
+            || entries
+                .iter()
+                .filter(|entry| replay_eligibility(&entry.command) == ReplayEligibility::SingleLine)
+                .count()
+                >= desired
+            || next_limit == limit
+            || started.elapsed() >= options.timeout
+        {
+            return Ok(entries);
+        }
+        // The provider limits raw records, so a full response might still
+        // leave room after filtering. Keep the last successful subset if
+        // the next request hits the time or output-size budget.
+        previous = Some(entries);
+        limit = next_limit;
+    }
 }
 
+struct RecentCommands {
+    commands: Vec<RecentCommand>,
+    limit: usize,
+    keep_single_line_fallback: bool,
+}
+
+struct RecentCommand {
+    text: String,
+    single_line: bool,
+}
+
+impl RecentCommands {
+    fn new(options: &ShellHistoryOptions) -> Self {
+        Self {
+            commands: Vec::new(),
+            limit: options
+                .max_entries
+                .saturating_add(options.replay_headroom.unwrap_or(0))
+                .max(1),
+            keep_single_line_fallback: options.replay_headroom.is_some(),
+        }
+    }
+
+    fn push(
+        &mut self,
+        command: &str,
+    ) {
+        let single_line = if self.keep_single_line_fallback {
+            match replay_eligibility(command) {
+                ReplayEligibility::SingleLine => true,
+                ReplayEligibility::Multiline => false,
+                ReplayEligibility::Blank | ReplayEligibility::UnsupportedControl => return,
+            }
+        } else {
+            false
+        };
+        self.commands.push(RecentCommand {
+            text: command.to_owned(),
+            single_line,
+        });
+        // Compact a batch at a time so a full tail never needs a Vec of all
+        // parsed records, and each scan removes at least half of the batch.
+        let batch_size = if self.keep_single_line_fallback { 4 } else { 2 };
+        if self.commands.len() >= self.limit.saturating_mul(batch_size) {
+            self.compact();
+        }
+    }
+
+    fn compact(&mut self) {
+        self.commands.reverse();
+        let mut seen = HashSet::new();
+        let mut total = 0;
+        let mut single_lines = 0;
+        let keep: Vec<_> = self
+            .commands
+            .iter()
+            .map(|command| {
+                let needed =
+                    total < self.limit || (command.single_line && single_lines < self.limit);
+                if needed && seen.insert(command.text.as_str()) {
+                    total += 1;
+                    single_lines += usize::from(command.single_line);
+                    true
+                } else {
+                    false
+                }
+            })
+            .collect();
+        let mut keep = keep.into_iter();
+        self.commands.retain(|_| keep.next().unwrap());
+        self.commands.reverse();
+    }
+
+    fn finish(
+        mut self,
+        source: ShellHistorySource,
+    ) -> Vec<ShellHistoryEntry> {
+        self.compact();
+        self.commands
+            .into_iter()
+            .map(|command| ShellHistoryEntry {
+                command: command.text,
+                source,
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
 fn parse_bash_history(
     raw: &[u8],
     marker: u8,
     format: BashHistoryFormat,
 ) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut commands = Vec::new();
+    visit_bash_history(raw, marker, format, |command| {
+        commands.push(command.to_owned())
+    });
+    commands
+}
+
+fn visit_bash_history(
+    raw: &[u8],
+    marker: u8,
+    format: BashHistoryFormat,
+    mut emit: impl FnMut(&str),
+) {
     let mut context = bash::LineContext::default();
     let mut push = |record: &[u8]| {
         if let Ok(command) = std::str::from_utf8(record) {
-            push_history_command(&mut out, command);
+            emit_history_command(&mut emit, command);
         }
     };
     let mut seen_timestamp = false;
@@ -804,7 +941,6 @@ fn parse_bash_history(
     {
         push(&record);
     }
-    out
 }
 
 fn complete_history_lines(raw: &str) -> impl Iterator<Item = &str> {
@@ -814,8 +950,17 @@ fn complete_history_lines(raw: &str) -> impl Iterator<Item = &str> {
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
 }
 
+#[cfg(test)]
 fn parse_zsh_history(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
+    visit_zsh_history(raw, |command| out.push(command.to_owned()));
+    out
+}
+
+fn visit_zsh_history(
+    raw: &str,
+    mut emit: impl FnMut(&str),
+) {
     let mut command = String::new();
     for line in complete_history_lines(raw) {
         let line = if command.is_empty() {
@@ -834,11 +979,10 @@ fn parse_zsh_history(raw: &str) -> Vec<String> {
                 .filter(|line| line.trim_end_matches(' ').ends_with('\\'))
                 .unwrap_or(line);
             command.push_str(line);
-            push_history_command(&mut out, &command);
+            emit_history_command(&mut emit, &command);
             command.clear();
         }
     }
-    out
 }
 
 fn zsh_command_start(line: &str) -> &str {
@@ -856,8 +1000,17 @@ fn zsh_command_start(line: &str) -> &str {
         .unwrap_or(line)
 }
 
+#[cfg(test)]
 fn parse_powershell_history(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
+    visit_powershell_history(raw, |command| out.push(command.to_owned()));
+    out
+}
+
+fn visit_powershell_history(
+    raw: &str,
+    mut emit: impl FnMut(&str),
+) {
     let mut command = String::new();
     for line in complete_history_lines(raw) {
         // PSReadLine adds exactly one marker before each embedded newline,
@@ -867,27 +1020,32 @@ fn parse_powershell_history(raw: &str) -> Vec<String> {
             command.push('\n');
         } else {
             command.push_str(line);
-            push_history_command(&mut out, &command);
+            emit_history_command(&mut emit, &command);
             command.clear();
         }
     }
-    out
 }
 
+#[cfg(test)]
 fn parse_null_or_line_separated_history(raw: &[u8]) -> Vec<String> {
+    provider_records(raw).flatten().map(str::to_owned).collect()
+}
+
+fn provider_records(raw: &[u8]) -> impl Iterator<Item = Option<&str>> {
     let delimiter = if raw.contains(&0) { 0 } else { b'\n' };
-    raw.split_inclusive(|&byte| byte == delimiter)
-        .map(|record| {
+    raw.split_inclusive(move |&byte| byte == delimiter)
+        .map(move |record| {
             if delimiter == b'\n' {
                 strip_line_ending(record)
             } else {
                 record.strip_suffix(b"\0").unwrap_or(record)
             }
         })
-        .filter_map(|record| str::from_utf8(record).ok())
-        .filter(|command| !command.trim().is_empty())
-        .map(str::to_owned)
-        .collect()
+        .map(|record| {
+            str::from_utf8(record)
+                .ok()
+                .filter(|command| !command.trim().is_empty())
+        })
 }
 
 fn is_bash_timestamp(
@@ -909,8 +1067,8 @@ fn is_bash_timestamp(
             })
 }
 
-fn push_history_command(
-    out: &mut Vec<String>,
+fn emit_history_command(
+    emit: &mut impl FnMut(&str),
     command: &str,
 ) {
     if command.contains('\0') {
@@ -918,7 +1076,7 @@ fn push_history_command(
         return;
     }
     if !command.trim().is_empty() {
-        out.push(command.to_owned());
+        emit(command);
     }
 }
 
@@ -2186,6 +2344,45 @@ last'";
 
     #[cfg(unix)]
     #[test]
+    fn atuin_replay_history_searches_older_records_when_recent_records_are_multiline() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = env::temp_dir().join(format!("term41-atuin-replay-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let program = root.join("atuin");
+        fs::write(
+            &program,
+            b"#!/bin/sh\n\
+            [ \"$3\" -lt 5 ] || printf 'first\\000'\n\
+            [ \"$3\" -lt 4 ] || printf 'second\\000'\n\
+            [ \"$3\" -lt 3 ] || printf 'older\\nline\\000'\n\
+            printf 'recent\\nline\\000newest\\tword\\000'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let result = load_reported_shell_history(
+            ShellHistoryContext::default(),
+            &ShellHistoryOptions {
+                max_entries: 2,
+                replay_headroom: Some(0),
+                ..Default::default()
+            },
+            Some((&program, ShellHistorySource::Atuin)),
+        );
+        fs::remove_dir_all(root).unwrap();
+        let commands: Vec<_> = result
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.command)
+            .collect();
+        assert_eq!(
+            commands,
+            ["first", "second", "recent\nline", "newest\tword"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn reported_native_history_does_not_disable_an_active_atuin_session() {
         let root =
             std::env::temp_dir().join(format!("term41-atuin-reported-{}", std::process::id()));
@@ -2239,11 +2436,14 @@ last'";
 
     #[test]
     fn limits_to_most_recent_entries() {
-        let entries = entries(
-            ShellHistorySource::Bash,
-            vec!["one".to_owned(), "two".to_owned(), "three".to_owned()],
-            2,
-        );
+        let mut recent = RecentCommands::new(&ShellHistoryOptions {
+            max_entries: 2,
+            ..Default::default()
+        });
+        for command in ["zero", "one", "two", "three"] {
+            recent.push(command);
+        }
+        let entries = recent.finish(ShellHistorySource::Bash);
         assert_eq!(
             entries
                 .into_iter()
@@ -2255,11 +2455,14 @@ last'";
 
     #[test]
     fn dedupes_to_latest_command_position() {
-        let entries = entries(
-            ShellHistorySource::Bash,
-            vec!["one".to_owned(), "two".to_owned(), "one".to_owned()],
-            100,
-        );
+        let mut recent = RecentCommands::new(&ShellHistoryOptions {
+            max_entries: 2,
+            ..Default::default()
+        });
+        for command in ["old", "one", "two", "one", "one"] {
+            recent.push(command);
+        }
+        let entries = recent.finish(ShellHistorySource::Bash);
         assert_eq!(
             entries
                 .into_iter()

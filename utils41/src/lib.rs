@@ -6,6 +6,51 @@
 
 use palette::Srgb;
 
+/// Whether command text can be replayed by the command editor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReplayEligibility {
+    Blank,
+    SingleLine,
+    Multiline,
+    UnsupportedControl,
+}
+
+/// Tabs require the same replay support as newlines. Other control characters
+/// cannot be replayed, even if the text consists entirely of whitespace.
+pub fn replay_eligibility(command: &str) -> ReplayEligibility {
+    let mut single_line = true;
+    let mut has_text = false;
+    for ch in command.chars() {
+        match ch {
+            '\n' | '\t' => single_line = false,
+            ch if ch.is_control() => return ReplayEligibility::UnsupportedControl,
+            _ => has_text = has_text || !ch.is_whitespace(),
+        }
+    }
+    match (has_text, single_line) {
+        (false, _) => ReplayEligibility::Blank,
+        (true, true) => ReplayEligibility::SingleLine,
+        (true, false) => ReplayEligibility::Multiline,
+    }
+}
+
+#[test]
+fn replay_eligibility_distinguishes_blank_text_from_unsupported_controls() {
+    use ReplayEligibility::*;
+
+    for (text, eligibility) in [
+        (" \t\n\u{00a0}", Blank),
+        ("écho 世界", SingleLine),
+        ("echo\tone", Multiline),
+        ("echo\none", Multiline),
+        ("echo\n\x1b", UnsupportedControl),
+        ("\r", UnsupportedControl),
+        ("\u{009b}", UnsupportedControl),
+    ] {
+        assert_eq!(replay_eligibility(text), eligibility, "text: {text:?}");
+    }
+}
+
 /// Linear interpolation between two `f32` values.
 pub fn lerp(
     start: f32,

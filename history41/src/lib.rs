@@ -25,6 +25,8 @@ use rusqlite::Transaction;
 use rusqlite::TransactionBehavior;
 use rusqlite::params;
 use tether_map::LinkedHashMap;
+use utils41::ReplayEligibility;
+use utils41::replay_eligibility;
 
 const MILLIS_PER_SEC: u64 = 1_000;
 const DEFAULT_MAX_ENTRIES_PER_CWD: usize = 200;
@@ -577,19 +579,49 @@ pub fn recent_commands_in_directory(
     query: HistoryQuery,
     key: DirectoryKey,
 ) -> Result<Vec<HistoryEntry>, HistoryError> {
+    recent_commands_matching(store, query, key, RecentCommandSelection::All)
+}
+
+/// Return the newest replayable commands, with enough older single-line entries
+/// to fill the same limit when multiline replay is unavailable.
+pub fn recent_commands_for_replay(
+    store: &HistoryStore,
+    query: HistoryQuery,
+    key: DirectoryKey,
+) -> Result<Vec<HistoryEntry>, HistoryError> {
+    recent_commands_matching(store, query, key, RecentCommandSelection::Replayable)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecentCommandSelection {
+    All,
+    Replayable,
+}
+
+fn recent_commands_matching(
+    store: &HistoryStore,
+    query: HistoryQuery,
+    key: DirectoryKey,
+    selection: RecentCommandSelection,
+) -> Result<Vec<HistoryEntry>, HistoryError> {
     if query.limit == 0 {
         return Ok(Vec::new());
     }
 
     let mut conn = store.reader.lock();
     let transaction = conn.transaction()?;
-    let mut entries = HistoryEntryMap::with_capacity(query.limit.min(1024));
-    append_recent_cwd_entries(&transaction, &key.0, query.limit, &mut entries)?;
-    if query.include_global_fallback && entries.len() < query.limit {
-        append_global_fallback(&transaction, query.limit, &mut entries)?;
+    let mut recent = RecentCommands {
+        entries: HistoryEntryMap::with_capacity(query.limit.min(1024)),
+        limit: query.limit,
+        selection,
+        single_line_count: 0,
+    };
+    append_recent_cwd_entries(&transaction, &key.0, &mut recent)?;
+    if query.include_global_fallback && !recent.is_full() {
+        append_global_fallback(&transaction, &mut recent)?;
     }
     transaction.commit()?;
-    Ok(entries.into_iter().map(|(_, entry)| entry).collect())
+    Ok(recent.entries.into_iter().map(|(_, entry)| entry).collect())
 }
 
 /// A token that changes when another connection commits to this database.
@@ -995,8 +1027,7 @@ fn insert_global_record(
 fn append_recent_cwd_entries(
     conn: &Connection,
     cwd_key: &str,
-    limit: usize,
-    out: &mut HistoryEntryMap,
+    recent: &mut RecentCommands,
 ) -> Result<(), HistoryError> {
     let mut stmt = conn.prepare(
         "\
@@ -1009,13 +1040,12 @@ fn append_recent_cwd_entries(
     let rows = stmt.query_map(params![cwd_key], |row| {
         history_entry_from_row(row, HistoryEntrySource::Cwd)
     })?;
-    append_unique_entries(out, rows, limit)
+    recent.append(rows)
 }
 
 fn append_global_fallback(
     conn: &Connection,
-    limit: usize,
-    out: &mut HistoryEntryMap,
+    recent: &mut RecentCommands,
 ) -> Result<(), HistoryError> {
     let mut stmt = conn.prepare(
         "\
@@ -1027,25 +1057,50 @@ fn append_global_fallback(
     let rows = stmt.query_map([], |row| {
         history_entry_from_row(row, HistoryEntrySource::GlobalFallback)
     })?;
-    append_unique_entries(out, rows, limit)
+    recent.append(rows)
 }
 
-fn append_unique_entries(
-    out: &mut HistoryEntryMap,
-    rows: impl Iterator<Item = rusqlite::Result<HistoryEntry>>,
+struct RecentCommands {
+    entries: HistoryEntryMap,
     limit: usize,
-) -> Result<(), HistoryError> {
-    for row in rows {
-        let entry = row?;
-        if out.get(&entry.command).is_some() {
-            continue;
-        }
-        out.insert(entry.command.clone(), entry);
-        if out.len() >= limit {
-            break;
-        }
+    selection: RecentCommandSelection,
+    single_line_count: usize,
+}
+
+impl RecentCommands {
+    fn is_full(&self) -> bool {
+        self.entries.len() >= self.limit
+            && (self.selection == RecentCommandSelection::All
+                || self.single_line_count >= self.limit)
     }
-    Ok(())
+
+    fn append(
+        &mut self,
+        rows: impl Iterator<Item = rusqlite::Result<HistoryEntry>>,
+    ) -> Result<(), HistoryError> {
+        for row in rows {
+            let entry = row?;
+            let single_line = match self.selection {
+                RecentCommandSelection::All => false,
+                RecentCommandSelection::Replayable => match replay_eligibility(&entry.command) {
+                    ReplayEligibility::SingleLine => true,
+                    ReplayEligibility::Multiline => false,
+                    ReplayEligibility::Blank | ReplayEligibility::UnsupportedControl => continue,
+                },
+            };
+            if (self.entries.len() >= self.limit && !single_line)
+                || self.entries.get(&entry.command).is_some()
+            {
+                continue;
+            }
+            self.single_line_count += usize::from(single_line);
+            self.entries.insert(entry.command.clone(), entry);
+            if self.is_full() {
+                break;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn history_entry_from_row(
@@ -1402,6 +1457,49 @@ mod tests {
                 ),
             ]
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn replay_history_backfills_single_line_entries_from_global_history() {
+        let root = temp_root("replay_history_backfills_single_line_entries_from_global_history");
+        let cwd = root.join("a");
+        let other = root.join("b");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let store = open(&root.join("history.sqlite3")).unwrap();
+        store_at(&store, "older global", other.clone(), 1);
+        store_at(&store, "duplicate", other, 2);
+        store_at(&store, "duplicate", cwd.clone(), 3);
+        store_at(&store, "multi\nline", cwd.clone(), 4);
+        store_at(&store, "with\ttab", cwd.clone(), 5);
+        store_at(&store, "reject\x1b", cwd.clone(), 6);
+
+        assert_eq!(
+            commands(recent_commands(&store, HistoryQuery::cwd(&cwd, 2)).unwrap()),
+            ["reject\x1b", "with\ttab"]
+        );
+
+        let entries = recent_commands_for_replay(
+            &store,
+            HistoryQuery::cwd(&cwd, 2),
+            DirectoryKey::resolve(&cwd),
+        )
+        .unwrap();
+        let entries: Vec<_> = entries
+            .iter()
+            .map(|entry| (entry.command.as_str(), entry.source))
+            .collect();
+        assert_eq!(
+            entries,
+            [
+                ("with\ttab", HistoryEntrySource::Cwd),
+                ("multi\nline", HistoryEntrySource::Cwd),
+                ("duplicate", HistoryEntrySource::Cwd),
+                ("older global", HistoryEntrySource::GlobalFallback),
+            ]
+        );
+        drop(store);
         let _ = fs::remove_dir_all(root);
     }
 

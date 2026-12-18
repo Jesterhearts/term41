@@ -301,6 +301,111 @@ fn reported_history_refresh_drops_deleted_file_entries() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn history_loaders_leave_room_for_usable_and_shell_only_commands() {
+    use std::fmt::Write;
+
+    use commands41::CommandEditor;
+    use commands41::EditorInput;
+    use commands41::EditorSettings;
+    use commands41::apply_input;
+    use terminal41::test_support::TestTerm;
+
+    use crate::app::AppEvent;
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().canonicalize().unwrap();
+    let path = cwd.join("commands.sqlite3");
+    let store = history41::open(&path).unwrap();
+    let config = CommandEditorConfig {
+        deep_history_integration: true,
+        max_history: 2,
+        ..Default::default()
+    };
+    for command in [
+        "shared older",
+        "shared newer",
+        "stored\tolder",
+        "stored\nnewer",
+        "stored\x1bcontrol",
+    ] {
+        let request = history_runtime::store_request(command.into(), cwd.clone(), &config);
+        history41::store_command(&store, request).unwrap();
+    }
+    let shell_file = cwd.join("psreadline.txt");
+    let mut shell_history = String::from("shell only\nshared older\nshared newer\n");
+    for index in 0..12 {
+        writeln!(shell_history, "shell {index}`\nline").unwrap();
+    }
+    shell_history.push_str("shell\tolder\nshell`\nnewer\nshell\x1bcontrol\n");
+    std::fs::write(&shell_file, shell_history).unwrap();
+
+    let (mut host, events) = super::test_support::headless_host();
+    host.render.input_state.lock().command_editor_config = config.clone();
+    *host.command.history_writer.borrow_mut() = history_runtime::spawn_history_writer(path, || {});
+    assert!(host.command.history_writer.borrow().is_some());
+    let id = TabId(1);
+    let mut term = TestTerm::new_80x24();
+    term.set_shell_prompt_token(Some("test"));
+    term.process(
+        format!(
+            "\x1b]133;H;term41=test;file://localhost{}\x07\x1b]133;A\x07\x1b]133;B;term41=test\x07",
+            shell_file.display(),
+        )
+        .as_bytes(),
+    );
+    let (mut endpoint, _pty, _reader) = super::test_support::test_pty(id, term.inner, "exec cat");
+    endpoint.hooked_shell = Some(hooks41::Shell::PowerShell);
+    endpoint.shell_history.environment = Some(Arc::default());
+    host.input.endpoints.insert(id, endpoint);
+
+    assert!(command_editor_history_entries(&mut host, id, &config, Some(&cwd)).is_empty());
+    for _ in 0..2 {
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            AppEvent::Tab(tab, reply @ TabMessage::ShellHistoryLoaded { .. }) => {
+                host.handle_tab_message(tab, reply);
+            }
+            AppEvent::Window(_, reply @ WindowMessage::RecentHistoryLoaded { .. }) => {
+                host.handle_message(reply).unwrap();
+            }
+            _ => panic!("expected a history reply"),
+        }
+    }
+
+    let entries = command_editor_history_entries(&mut host, id, &config, Some(&cwd));
+    let completion_settings = EditorSettings {
+        history_entries: entries.clone(),
+        max_history: config.max_history,
+        allow_multiline_history: true,
+        ..Default::default()
+    };
+    let mut editor = CommandEditor::new();
+    apply_input(
+        &mut editor,
+        EditorInput::Insert("shell ".into()),
+        &completion_settings,
+    );
+    assert_eq!(editor.view(&completion_settings).candidates.len(), 2);
+
+    for (allow_multiline_history, commands) in [
+        (false, ["shared newer", "shell only"]),
+        (true, ["stored\nnewer", "shell\nnewer"]),
+    ] {
+        let settings = EditorSettings {
+            history_entries: entries.clone(),
+            max_history: config.max_history,
+            allow_multiline_history,
+            ..Default::default()
+        };
+        let mut editor = CommandEditor::new();
+        for command in commands.into_iter().chain([commands[1]]) {
+            apply_input(&mut editor, EditorInput::HistoryPrevious, &settings);
+            assert_eq!(editor.view(&settings).text, command);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn atuin_history_tracks_the_verified_provider_directory() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -701,6 +806,15 @@ fn shell_history_entries(
         let proxy = host.render.event_proxy.clone();
         let environment = history.environment.clone();
         let provider = history.provider.clone();
+        // Both replay modes share this snapshot. Persistent and local history
+        // can each retain up to two windows, and their copies win over any
+        // matching shell command. Keep one window past those possible matches.
+        let two_windows = limit.saturating_mul(2);
+        let local = endpoint
+            .command_editor
+            .retained_history_len()
+            .max(two_windows);
+        let replay_headroom = two_windows.saturating_add(local);
         let worker = runtime41::spawn_blocking(move || {
             let context = shellhist41::ShellHistoryContext {
                 environment: environment.as_deref(),
@@ -708,6 +822,7 @@ fn shell_history_entries(
             };
             let mut options = shellhist41::ShellHistoryOptions {
                 max_entries: limit,
+                replay_headroom: Some(replay_headroom),
                 prefer_atuin,
                 ..shellhist41::ShellHistoryOptions::default()
             };
@@ -846,16 +961,12 @@ fn persistent_history_entries(
                         .ok()
                         .and_then(|store| {
                             let query = history41::HistoryQuery::cwd(cwd.clone(), limit);
-                            let result = if let Some(physical) = physical {
-                                history41::recent_commands_in_directory(
-                                    store,
-                                    query,
-                                    history41::DirectoryKey::from_physical_path(&physical),
-                                )
+                            let key = if let Some(physical) = physical {
+                                history41::DirectoryKey::from_physical_path(&physical)
                             } else {
-                                history41::recent_commands(store, query)
+                                history41::DirectoryKey::resolve(&cwd)
                             };
-                            result
+                            history41::recent_commands_for_replay(store, query, key)
                                 .map_err(|error| {
                                     debug!("persistent command history unavailable: {error}")
                                 })
