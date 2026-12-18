@@ -95,10 +95,19 @@ impl CatalogKey {
         _shell: Option<hooks41::Shell>,
     ) -> Self {
         let var = |name| launch_var(environment, name);
+        let path = var("PATH");
+        let uses_working_directory = path
+            .as_deref()
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .any(|dir| !dir.is_absolute())
+            || config.binary_dirs.iter().any(|dir| !dir.is_absolute());
         Self {
             binary_dirs: config.binary_dirs.clone(),
-            path: var("PATH"),
-            working_directory: working_directory.map(Path::to_owned),
+            path,
+            working_directory: working_directory
+                .filter(|_| uses_working_directory)
+                .map(Path::to_owned),
             #[cfg(windows)]
             extensions: var("PATHEXT").or_else(|| Some(".EXE".into())),
             #[cfg(windows)]
@@ -336,6 +345,72 @@ fn command_name<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absolute_search_paths_share_one_scan_and_cached_catalog_across_nine_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let path_dir = root.path().join("path-bin");
+        let config_dir = root.path().join("config-bin");
+        fs::create_dir(&path_dir).unwrap();
+        fs::create_dir(&config_dir).unwrap();
+        write_executable(path_dir.join("path-tool"));
+        write_executable(config_dir.join("config-tool"));
+        let config = CommandEditorConfig {
+            binary_dirs: vec![config_dir],
+            ..Default::default()
+        };
+        let environment = [("PATH".into(), std::env::join_paths([path_dir]).unwrap())];
+        let keys = (0..9)
+            .map(|index| {
+                let cwd = root.path().join(index.to_string());
+                CatalogKey::new(&config, Some(&environment), Some(&cwd), None)
+            })
+            .collect::<Vec<_>>();
+        let mut catalogs = CommandCatalogs::default();
+        let mut requested = Vec::new();
+        for key in &keys {
+            catalogs.get_or_load(key.clone(), |key| {
+                requested.push(key);
+                true
+            });
+        }
+        assert_eq!(requested.len(), 1);
+        catalogs.finish(CommandCatalog::load(requested.pop().unwrap()));
+        for key in keys {
+            let catalog = catalogs.get_or_load(key, |_| panic!("fresh catalog should be shared"));
+            assert_eq!(catalog.names().as_ref(), ["config-tool", "path-tool"]);
+            assert!(catalog.paths().contains_key("config-tool"));
+        }
+    }
+
+    #[test]
+    fn empty_path_components_and_relative_config_dirs_use_the_working_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let config = CommandEditorConfig {
+            binary_dirs: vec!["extra".into()],
+            ..Default::default()
+        };
+        let empty_path = [("PATH".into(), OsString::new())];
+        for cwd in ["first", "second"] {
+            let directory = root.path().join(cwd);
+            fs::create_dir_all(directory.join("extra")).unwrap();
+            write_executable(directory.join(format!("{cwd}-path-tool")));
+            write_executable(directory.join("extra").join(format!("{cwd}-config-tool")));
+            let key = CatalogKey::new(&config, Some(&empty_path), Some(&directory), None);
+            let expected = [format!("{cwd}-config-tool"), format!("{cwd}-path-tool")];
+            assert_eq!(CommandCatalog::load(key).names().as_ref(), &expected);
+
+            let key = CatalogKey::new(&config, Some(&[]), Some(&directory), None);
+            assert_eq!(CommandCatalog::load(key).names().as_ref(), &expected[..1]);
+
+            let config = CommandEditorConfig {
+                binary_dirs: Vec::new(),
+                ..Default::default()
+            };
+            let key = CatalogKey::new(&config, Some(&empty_path), Some(&directory), None);
+            assert_eq!(CommandCatalog::load(key).names().as_ref(), &expected[1..]);
+        }
+    }
 
     #[test]
     fn catalogs_load_independently_and_keep_late_results_with_their_own_key() {

@@ -68,6 +68,7 @@ struct HistoryJob {
     open_deadline: Instant,
     operation: HistoryOperation,
     pending: Option<PendingJob>,
+    requires_existing_database: bool,
 }
 
 impl HistoryJob {
@@ -76,6 +77,7 @@ impl HistoryJob {
             open_deadline: Instant::now() + HISTORY_OPEN_MAX_WAIT,
             operation,
             pending: None,
+            requires_existing_database: false,
         }
     }
 }
@@ -164,7 +166,7 @@ impl HistoryWriter {
         let history_changed = self.history_changed.clone();
         let shutdown_deadline = self.shutdown_deadline.clone();
         let retention = configured_retention(max_entries_per_cwd);
-        self.send_job(HistoryJob::new(Box::new(move |store| {
+        let mut job = HistoryJob::new(Box::new(move |store| {
             let result = match store {
                 Ok(store) => retry_history_write(&shutdown_deadline, || {
                     history41::trim_to_retention(store, retention)
@@ -178,7 +180,10 @@ impl HistoryWriter {
                     warn!("Could not apply the persistent command history limit: {error}")
                 }
             }
-        })))
+        }));
+        // Retention changes alone should not create a database.
+        job.requires_existing_database = true;
+        self.send_job(job)
     }
 
     pub(crate) fn cleanup_cancellation(&self) -> impl FnMut() -> bool + Send + 'static {
@@ -345,15 +350,6 @@ pub(crate) fn schedule_retention_trim(
     history_changed: impl Fn() + Send + Sync + 'static,
 ) {
     if writer.is_none() {
-        match path.metadata() {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => return,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-            Err(error) => {
-                warn!("Could not check the persistent command history database: {error}");
-                return;
-            }
-        }
         *writer = spawn_history_writer(path, history_changed);
     }
     if !writer
@@ -397,6 +393,17 @@ pub(crate) fn spawn_history_writer(
         shutdown_deadline,
         history_changed,
     })
+}
+
+fn history_database_exists(path: &Path) -> bool {
+    match path.metadata() {
+        Ok(metadata) => metadata.is_file(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            warn!("Could not check the persistent command history database: {error}");
+            false
+        }
+    }
 }
 
 async fn run_history_jobs(
@@ -448,6 +455,17 @@ async fn run_history_jobs(
             job
         };
         drop(job.pending.take());
+        if job.requires_existing_database && store.is_none() && !timed_out() {
+            let target = path.clone();
+            match tokio::task::spawn_blocking(move || history_database_exists(&target)).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    error!("Could not check the persistent command history database: {error}");
+                    continue;
+                }
+            }
+        }
         while store.is_none() {
             if timed_out() {
                 break;
@@ -820,14 +838,25 @@ mod tests {
         let data = dir.path().join("data");
         let path = data.join("history.sqlite3");
         let mut writer = None;
-        schedule_retention_trim(&mut writer, path.clone(), 1, || {});
-        assert!(writer.is_none());
+        let (changed, changes) = mpsc::channel();
+        let missing_dir_changed = changed.clone();
+        schedule_retention_trim(&mut writer, path.clone(), 1, move || {
+            let _ = missing_dir_changed.send(());
+        });
+        writer.take().unwrap().drain_and_join_for_test();
         assert!(!data.exists());
 
         std::fs::create_dir(&data).unwrap();
-        schedule_retention_trim(&mut writer, path, 1, || {});
-        assert!(writer.is_none());
+        schedule_retention_trim(&mut writer, path.clone(), 1, move || {
+            let _ = changed.send(());
+        });
+        writer.take().unwrap().drain_and_join_for_test();
         assert_eq!(data.read_dir().unwrap().count(), 0);
+        assert_eq!(changes.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+
+        schedule_retention_trim(&mut writer, path.clone(), 1, || {});
+        wait_for_history_worker(writer.as_ref().unwrap(), HISTORY_TEST_TIMEOUT);
+        assert!(path.is_file());
     }
 
     #[test]

@@ -489,7 +489,7 @@ pub(super) struct X11DropConnection {
 }
 
 #[cfg(target_os = "linux")]
-fn x11_window_id(host: &WindowHost) -> Option<u32> {
+pub(super) fn x11_window_id(host: &WindowHost) -> Option<u32> {
     use winit::raw_window_handle::HasWindowHandle;
     use winit::raw_window_handle::RawWindowHandle;
     match host.window.as_ref()?.window_handle().ok()?.as_raw() {

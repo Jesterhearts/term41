@@ -323,6 +323,8 @@ struct AppHost {
     desktop_tab_drag: Option<tab_preview::DesktopTabDrag>,
     drop_slot_window: Option<WindowAddress>,
     #[cfg(target_os = "linux")]
+    x11_tab_motion: tab_preview::X11TabMotion,
+    #[cfg(target_os = "linux")]
     wayland_tab_drag: Option<wayland_tab_drag::WaylandTabDrag>,
     #[cfg(target_os = "linux")]
     wayland_lock_keys: Option<lock_keys::WaylandLockKeys>,
@@ -430,6 +432,8 @@ impl AppHost {
             drag_preview_fonts: None,
             desktop_tab_drag: None,
             drop_slot_window: None,
+            #[cfg(target_os = "linux")]
+            x11_tab_motion: tab_preview::X11TabMotion::default(),
             #[cfg(target_os = "linux")]
             wayland_tab_drag: None,
             #[cfg(target_os = "linux")]
@@ -815,6 +819,10 @@ impl ApplicationHandler<AppEvent> for AppHost {
             self.handle_pending_window_event(id, event);
             return;
         }
+        #[cfg(target_os = "linux")]
+        let Some(event) = self.coalesce_x11_tab_motion(event_loop, id, event) else {
+            return;
+        };
         if matches!(event.event, WindowEvent::Focused(true)) && self.windows.contains_key(&id) {
             self.focus_serial += 1;
             self.last_focused = Some(id);
@@ -924,6 +932,8 @@ impl ApplicationHandler<AppEvent> for AppHost {
         #[cfg(target_os = "macos")]
         self.advance_quit();
         let now = Instant::now();
+        #[cfg(target_os = "linux")]
+        self.flush_due_x11_tab_motion(event_loop, now);
         self.advance_pending_window_launches(now);
         self.expire_move_preparations(now);
         self.recover_unpresented_moves();
@@ -977,6 +987,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
         #[cfg(target_os = "linux")]
         let deadline = deadline
             .into_iter()
+            .chain(self.x11_tab_motion.deadline())
             .chain(
                 self.wayland_tab_drag
                     .as_ref()
