@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde::Deserializer;
@@ -19,9 +20,9 @@ use crate::expand_path;
 pub struct CommandEditorConfig {
     pub enabled: bool,
     pub vim_mode: bool,
-    pub completions: Vec<String>,
+    pub completions: Arc<[String]>,
     pub completion_files: Vec<PathBuf>,
-    pub command_completions: Vec<CommandCompletionConfig>,
+    pub command_completions: Arc<[CommandCompletionConfig]>,
     pub binary_dirs: Vec<PathBuf>,
     pub merge_extra_dirs: bool,
     pub deep_history_integration: bool,
@@ -34,9 +35,9 @@ impl Default for CommandEditorConfig {
         Self {
             enabled: false,
             vim_mode: false,
-            completions: Vec::new(),
+            completions: Arc::default(),
             completion_files: Vec::new(),
-            command_completions: Vec::new(),
+            command_completions: Arc::default(),
             binary_dirs: default_binary_dirs(),
             merge_extra_dirs: true,
             deep_history_integration: false,
@@ -121,9 +122,9 @@ pub(crate) fn build_command_editor(raw: Option<CommandEditorSettings>) -> Comman
     CommandEditorConfig {
         enabled: settings.enabled.unwrap_or(defaults.enabled),
         vim_mode: settings.vim_mode.unwrap_or(defaults.vim_mode),
-        completions: settings.completions.unwrap_or_default(),
+        completions: settings.completions.unwrap_or_default().into(),
         completion_files,
-        command_completions: Vec::new(),
+        command_completions: Arc::default(),
         binary_dirs,
         merge_extra_dirs,
         deep_history_integration: settings
@@ -191,7 +192,7 @@ impl CompletionCatalogs {
         &mut self,
         editor: &mut CommandEditorConfig,
     ) {
-        editor.command_completions = self.merge(&editor.completion_files);
+        editor.command_completions = self.merge(&editor.completion_files).into();
     }
 
     pub(crate) fn merge(
@@ -634,7 +635,7 @@ mod tests {
 
         assert_eq!(config.completion_files, [path]);
         assert_eq!(
-            config.command_completions,
+            config.command_completions.as_ref(),
             [CommandCompletionConfig {
                 command: "cargo".to_owned(),
                 subcommands: vec![SubcommandCompletionConfig {
@@ -678,7 +679,7 @@ mod tests {
         CompletionCatalogs::default().refresh(&mut config, |_| true);
 
         assert_eq!(
-            config.command_completions,
+            config.command_completions.as_ref(),
             [CommandCompletionConfig {
                 command: "cargo".to_owned(),
                 subcommands: vec![

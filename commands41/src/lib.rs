@@ -44,13 +44,15 @@ pub enum PathCompletionSyntax {
     Nushell,
 }
 
+/// Share unchanged completion and history slices across requests. Replacing
+/// a slice or editing it with `Arc::make_mut` invalidates derived candidates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorSettings {
-    pub completion_words: Vec<String>,
+    pub completion_words: std::sync::Arc<[String]>,
     pub command_words: std::sync::Arc<[String]>,
     pub command_paths: std::sync::Arc<std::collections::BTreeMap<String, String>>,
-    pub command_completions: Vec<CommandCompletion>,
-    pub history_entries: Vec<HistoryEntry>,
+    pub command_completions: std::sync::Arc<[CommandCompletion]>,
+    pub history_entries: std::sync::Arc<[HistoryEntry]>,
     /// Keep the cursor on a character after pastes and IME commits in Vim
     /// normal mode.
     pub vim_mode: bool,
@@ -77,11 +79,11 @@ pub enum PathCompletionSource {
 impl Default for EditorSettings {
     fn default() -> Self {
         Self {
-            completion_words: Vec::new(),
+            completion_words: Default::default(),
             command_words: Default::default(),
             command_paths: Default::default(),
-            command_completions: Vec::new(),
-            history_entries: Vec::new(),
+            command_completions: Default::default(),
+            history_entries: Default::default(),
             vim_mode: false,
             current_dir: None,
             home_dir: std::env::var_os("HOME")

@@ -300,7 +300,7 @@ fn load_catalogs_without_watcher(
         if pending.len() < before {
             let completions = catalogs.merge(files);
             if let Some(config) = current.lock().as_mut() {
-                config.command_editor.command_completions = completions;
+                config.command_editor.command_completions = completions.into();
             }
             on_change(ConfigChange::default());
         }
@@ -905,7 +905,7 @@ fn watch_config_events(
             if let Some(files) = files {
                 let merged = catalogs.merge(&files);
                 if let Some(config) = current.lock().as_mut() {
-                    config.command_editor.command_completions = merged;
+                    config.command_editor.command_completions = merged.into();
                 }
             }
             on_change(ConfigChange::default());
@@ -4326,7 +4326,7 @@ mod tests {
         catalogs.apply(catalog_path.clone(), Some(entries.clone()));
         let previous_editor = crate::CommandEditorConfig {
             completion_files: vec![catalog_path.clone()],
-            command_completions: entries.clone(),
+            command_completions: entries.clone().into(),
             max_persistent_history_per_dir: 50,
             ..Default::default()
         };
@@ -4406,7 +4406,7 @@ mod tests {
         assert!(config.gutter);
         assert_eq!(config.reload, ConfigReload::Confirmed);
         assert_eq!(config.command_editor.max_persistent_history_per_dir, 10);
-        assert_eq!(config.command_editor.command_completions, entries);
+        assert_eq!(config.command_editor.command_completions.as_ref(), entries);
     }
 
     #[cfg(unix)]

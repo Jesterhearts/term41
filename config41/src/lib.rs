@@ -24,7 +24,9 @@ mod runtime;
 mod schema;
 mod security;
 
+pub use command_editor::CommandCompletionConfig;
 pub use command_editor::CommandEditorConfig;
+pub use command_editor::SubcommandCompletionConfig;
 pub use compatibility::CompatibilityConfig;
 pub use compatibility::EmojiCompatibilityMode;
 pub use compatibility::ShellIntegrationConfig;
@@ -748,7 +750,7 @@ max_persistent_history_per_dir = 75
         );
         assert!(cfg.command_editor.enabled);
         assert!(cfg.command_editor.vim_mode);
-        assert_eq!(cfg.command_editor.completions, ["cargo", "git"]);
+        assert_eq!(cfg.command_editor.completions.as_ref(), ["cargo", "git"]);
         assert_eq!(
             cfg.command_editor.completion_files,
             [expand_path(PathBuf::from("~/completions/cargo.json"))]

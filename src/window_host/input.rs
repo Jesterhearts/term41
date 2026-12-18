@@ -2778,7 +2778,8 @@ mod tests {
         }
         renderer.accept_startup_tabs(tabs);
         let mut config = Config::default();
-        config.command_editor.completions = vec!["review41-first".into(), "review41-second".into()];
+        config.command_editor.completions =
+            ["review41-first".into(), "review41-second".into()].into();
         apply_config(&mut renderer, config.clone());
         deliver_window_messages(&mut host, &messages);
         toggle_command_editor(&mut host);
@@ -2812,7 +2813,7 @@ mod tests {
                 assert_eq!(view.candidate_index, 0, "tab {id:?}");
             }
         };
-        config.command_editor.completions.clear();
+        config.command_editor.completions = Default::default();
         apply_config(&mut renderer, config);
         assert_candidates_cleared(&host);
         deliver_window_messages(&mut host, &messages);

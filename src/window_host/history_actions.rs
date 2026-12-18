@@ -279,7 +279,9 @@ fn reported_history_refresh_drops_deleted_file_entries() {
     };
     host.handle_tab_message(tab, reply);
     let offers = command_editor_history_entries(&mut host, id, &config, None);
-    assert_eq!(offers, [HistoryEntry::shell("echo effective")]);
+    assert_eq!(offers.as_ref(), [HistoryEntry::shell("echo effective")]);
+    let repeated = command_editor_history_entries(&mut host, id, &config, None);
+    assert!(Arc::ptr_eq(&offers, &repeated));
 
     std::fs::remove_file(&effective).unwrap();
     host.input
@@ -372,7 +374,7 @@ fn atuin_history_tracks_the_verified_provider_directory() {
     assert!(shell_history_entries(&mut host, id, &config).is_empty());
     host.handle_tab_message(id, receive_reply("echo second"));
     assert_eq!(
-        shell_history_entries(&mut host, id, &config),
+        shell_history_entries(&mut host, id, &config).as_ref(),
         [HistoryEntry::shell("echo second")]
     );
 
@@ -381,7 +383,7 @@ fn atuin_history_tracks_the_verified_provider_directory() {
     assert!(shell_history_entries(&mut host, id, &config).is_empty());
     host.handle_tab_message(id, receive_reply("echo third"));
     assert_eq!(
-        shell_history_entries(&mut host, id, &config),
+        shell_history_entries(&mut host, id, &config).as_ref(),
         [HistoryEntry::shell("echo third")]
     );
 }
@@ -562,26 +564,71 @@ pub(crate) fn scroll_host_history_deletion(
     host.notify_interaction_changed();
 }
 
+/// Keep one merged snapshot for the active pair of history sources.
+#[derive(Default)]
+pub(super) struct MergedHistory {
+    shell: Arc<[HistoryEntry]>,
+    persistent: Arc<[HistoryEntry]>,
+    entries: Arc<[HistoryEntry]>,
+}
+
+impl MergedHistory {
+    fn publish(
+        &mut self,
+        shell: Arc<[HistoryEntry]>,
+        persistent: Arc<[HistoryEntry]>,
+    ) -> Arc<[HistoryEntry]> {
+        if !Arc::ptr_eq(&self.shell, &shell) || !Arc::ptr_eq(&self.persistent, &persistent) {
+            self.entries = if shell.is_empty() {
+                persistent.clone()
+            } else if persistent.is_empty() {
+                shell.clone()
+            } else {
+                shell.iter().chain(persistent.iter()).cloned().collect()
+            };
+            self.shell = shell;
+            self.persistent = persistent;
+        }
+        self.entries.clone()
+    }
+}
+
+#[test]
+fn merged_history_reuses_snapshots_and_tracks_same_length_replacements() {
+    let mut cache = MergedHistory::default();
+    let shell: Arc<[_]> = [HistoryEntry::shell("old shell")].into();
+    let persistent: Arc<[_]> = [HistoryEntry::external("old stored")].into();
+    let first = cache.publish(shell.clone(), persistent.clone());
+    assert!(Arc::ptr_eq(
+        &first,
+        &cache.publish(shell.clone(), persistent.clone())
+    ));
+    let shell: Arc<[_]> = [HistoryEntry::shell("new shell")].into();
+    let second = cache.publish(shell.clone(), persistent);
+    assert_eq!(second[0].command, "new shell");
+    let third = cache.publish(shell.clone(), [HistoryEntry::external("new stored")].into());
+    assert_eq!(third[1].command, "new stored");
+    assert!(Arc::ptr_eq(
+        &shell,
+        &cache.publish(shell.clone(), Arc::default())
+    ));
+}
+
 pub(crate) fn command_editor_history_entries(
     host: &mut WindowHost,
     tab_id: TabId,
     config: &CommandEditorConfig,
     current_dir: Option<&std::path::Path>,
-) -> Vec<HistoryEntry> {
-    let mut entries = shell_history_entries(host, tab_id, config);
+) -> Arc<[HistoryEntry]> {
+    let shell = shell_history_entries(host, tab_id, config);
     let physical = host.input.endpoints.get(&tab_id).and_then(|endpoint| {
         let terminal = endpoint.terminal.lock();
         terminal
             .shell_prompt_directory()
             .map(|(_, physical)| physical.to_owned())
     });
-    entries.extend(persistent_history_entries(
-        host,
-        config,
-        current_dir,
-        physical,
-    ));
-    entries
+    let persistent = persistent_history_entries(host, config, current_dir, physical);
+    host.command.merged_history.publish(shell, persistent)
 }
 
 pub(super) fn update_shell_history_provider(endpoint: &mut InputEndpoint) {
@@ -616,18 +663,18 @@ fn shell_history_entries(
     host: &mut WindowHost,
     tab_id: TabId,
     config: &CommandEditorConfig,
-) -> Vec<HistoryEntry> {
+) -> Arc<[HistoryEntry]> {
     use shellhist41::BashHistoryFormat;
     use shellhist41::ShellHistorySource;
     use terminal41::ShellHistoryFile;
 
     let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) else {
-        return Vec::new();
+        return Arc::default();
     };
     if !config.deep_history_integration {
         endpoint.shell_history.loaded = None;
         endpoint.shell_history.next_load = None;
-        return Vec::new();
+        return Arc::default();
     }
 
     update_shell_history_provider(endpoint);
@@ -644,7 +691,7 @@ fn shell_history_entries(
             })
             .has_atuin_session())
     {
-        return Vec::new();
+        return Arc::default();
     }
     let limit = config.max_history;
     if !history.loading
@@ -764,7 +811,7 @@ fn shell_history_entries(
         .loaded
         .as_ref()
         .filter(|(max, _)| *max == limit)
-        .map_or_else(Vec::new, |(_, entries)| entries.clone())
+        .map_or_else(Arc::default, |(_, entries)| entries.clone())
 }
 
 fn persistent_history_entries(
@@ -772,9 +819,9 @@ fn persistent_history_entries(
     config: &CommandEditorConfig,
     current_dir: Option<&std::path::Path>,
     physical: Option<PathBuf>,
-) -> Vec<HistoryEntry> {
+) -> Arc<[HistoryEntry]> {
     let Some(current_dir) = physical.as_deref().or(current_dir) else {
-        return Vec::new();
+        return Arc::default();
     };
     let limit = config.max_history;
     let cached = host
@@ -782,7 +829,7 @@ fn persistent_history_entries(
         .recent_history
         .as_ref()
         .filter(|recent| recent.cwd == current_dir && recent.limit == limit);
-    let entries = cached.map_or_else(Vec::new, |recent| recent.entries.clone());
+    let entries = cached.map_or_else(Arc::default, |recent| recent.entries.clone());
     let retry_delayed =
         host.command
             .recent_history_retry

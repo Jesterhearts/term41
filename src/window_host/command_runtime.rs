@@ -208,6 +208,7 @@ impl WindowHost {
     pub(crate) fn invalidate_persistent_history(&mut self) {
         super::history_actions::refresh_history_deletion(self);
         self.command.recent_history = None;
+        self.command.merged_history = Default::default();
         self.command.recent_history_retry = None;
         for endpoint in self.input.endpoints.values_mut() {
             endpoint.command_editor.invalidate_history_completions();
@@ -351,7 +352,7 @@ pub(super) fn prepare_command_editor_settings(
         completion_words: config.completions.clone(),
         command_words: catalog.names(),
         command_paths: catalog.paths(),
-        command_completions: command_completion_settings(config),
+        command_completions: host.command.completions.publish(config),
         history_entries,
         vim_mode: config.vim_mode,
         current_dir: context.filesystem_dir,
@@ -1058,7 +1059,28 @@ pub(crate) fn finish_path_completion(
     }
 }
 
-fn command_completion_settings(config: &CommandEditorConfig) -> Vec<commands41::CommandCompletion> {
+#[derive(Default)]
+pub(super) struct ConfiguredCompletions {
+    source: Arc<[config41::CommandCompletionConfig]>,
+    commands: Arc<[commands41::CommandCompletion]>,
+}
+
+impl ConfiguredCompletions {
+    fn publish(
+        &mut self,
+        config: &CommandEditorConfig,
+    ) -> Arc<[commands41::CommandCompletion]> {
+        if !Arc::ptr_eq(&self.source, &config.command_completions) {
+            self.commands = command_completion_settings(config);
+            self.source = config.command_completions.clone();
+        }
+        self.commands.clone()
+    }
+}
+
+fn command_completion_settings(
+    config: &CommandEditorConfig
+) -> Arc<[commands41::CommandCompletion]> {
     config
         .command_completions
         .iter()
@@ -1123,6 +1145,29 @@ mod tests {
     use winit::keyboard::NamedKey;
 
     use super::*;
+
+    #[test]
+    fn configured_completions_reuse_the_snapshot_until_a_nested_argument_changes() {
+        let mut cache = ConfiguredCompletions::default();
+        let mut config = CommandEditorConfig {
+            command_completions: [config41::CommandCompletionConfig {
+                command: "cargo".into(),
+                subcommands: vec![config41::SubcommandCompletionConfig {
+                    name: "test".into(),
+                    arguments: vec!["--lib".into()],
+                }],
+            }]
+            .into(),
+            ..Default::default()
+        };
+        let first = cache.publish(&config);
+        assert!(Arc::ptr_eq(&first, &cache.publish(&config.clone())));
+        Arc::make_mut(&mut config.command_completions)[0].subcommands[0].arguments[0] =
+            "--doc".into();
+        let next = cache.publish(&config);
+        assert_eq!(first[0].subcommands[0].arguments, ["--lib"]);
+        assert_eq!(next[0].subcommands[0].arguments, ["--doc"]);
+    }
 
     #[cfg(unix)]
     #[test]

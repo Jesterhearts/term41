@@ -444,11 +444,7 @@ fn command_words(
     CombinedWords {
         entries,
         completion_words: settings.completion_words.clone(),
-        commands: settings
-            .command_completions
-            .iter()
-            .map(|entry| entry.command.clone())
-            .collect(),
+        commands: settings.command_completions.clone(),
         allow_multiline_history: settings.allow_multiline_history,
         escape_character: settings.escape_character,
         syntax: settings.path_completion_syntax,
@@ -625,8 +621,8 @@ pub(crate) struct CommandCatalog {
 #[derive(Debug)]
 struct CombinedWords {
     entries: Arc<[history::Candidate]>,
-    completion_words: Vec<String>,
-    commands: Vec<String>,
+    completion_words: Arc<[String]>,
+    commands: Arc<[crate::CommandCompletion]>,
     allow_multiline_history: bool,
     escape_character: char,
     syntax: crate::PathCompletionSyntax,
@@ -644,11 +640,8 @@ impl CombinedWords {
             && self.allow_multiline_history == settings.allow_multiline_history
             && self.escape_character == settings.escape_character
             && self.syntax == settings.path_completion_syntax
-            && self.completion_words == settings.completion_words
-            && self.commands.iter().eq(settings
-                .command_completions
-                .iter()
-                .map(|entry| &entry.command))
+            && Arc::ptr_eq(&self.completion_words, &settings.completion_words)
+            && Arc::ptr_eq(&self.commands, &settings.command_completions)
     }
 }
 
@@ -699,8 +692,8 @@ impl CommandCatalog {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CompletionSources {
-    words: Vec<String>,
-    commands: Vec<crate::CommandCompletion>,
+    words: Arc<[String]>,
+    commands: Arc<[crate::CommandCompletion]>,
     allow_multiline_history: bool,
 }
 
@@ -709,11 +702,20 @@ pub(crate) fn sync_completion_sources(
     settings: &EditorSettings,
 ) {
     let previous = &editor.completion_sources;
-    if previous.words != settings.completion_words
-        || previous.commands != settings.command_completions
+    let new_words = !Arc::ptr_eq(&previous.words, &settings.completion_words);
+    let new_commands = !Arc::ptr_eq(&previous.commands, &settings.command_completions);
+    if new_words
+        || new_commands
         || previous.allow_multiline_history != settings.allow_multiline_history
     {
-        clear_completion_state(editor);
+        // An equivalent config reload must preserve the displayed offer.
+        // History updates alone never invalidate what the user saw.
+        if previous.allow_multiline_history != settings.allow_multiline_history
+            || (new_words && previous.words != settings.completion_words)
+            || (new_commands && previous.commands != settings.command_completions)
+        {
+            clear_completion_state(editor);
+        }
         editor.completion_sources = CompletionSources {
             words: settings.completion_words.clone(),
             commands: settings.command_completions.clone(),
@@ -1052,6 +1054,8 @@ fn insert_completion_suffix(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use crate::CommandCompletion;
     use crate::CommandEditor;
     use crate::EditorInput;
@@ -1074,17 +1078,69 @@ mod tests {
     }
 
     #[test]
+    fn equivalent_config_reload_preserves_the_displayed_history_offer() {
+        let settings = |command: &str| EditorSettings {
+            completion_words: ["other".into()].into(),
+            command_completions: [CommandCompletion {
+                command: "tool".into(),
+                subcommands: vec![],
+            }]
+            .into(),
+            history_entries: [HistoryEntry::external(command)].into(),
+            ..Default::default()
+        };
+        let mut editor = CommandEditor::new();
+        let original = settings("cargo test");
+        apply_input(&mut editor, EditorInput::Insert("cargo ".into()), &original);
+        assert_eq!(
+            editor.displayed_view(&original).completion.as_deref(),
+            Some("test")
+        );
+        let updated = settings("cargo check");
+        apply_input(&mut editor, EditorInput::MoveRight, &updated);
+        assert_eq!(editor.view(&updated).text, "cargo test");
+    }
+
+    #[test]
+    fn replacing_a_nested_argument_discards_the_previous_offer() {
+        let mut settings = EditorSettings {
+            command_completions: [CommandCompletion {
+                command: "cargo".into(),
+                subcommands: vec![SubcommandCompletion {
+                    name: "test".into(),
+                    arguments: vec!["--lib".into()],
+                }],
+            }]
+            .into(),
+            ..Default::default()
+        };
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("cargo test --".into()),
+            &settings,
+        );
+        assert_eq!(
+            editor.displayed_view(&settings).completion.as_deref(),
+            Some("lib")
+        );
+        Arc::make_mut(&mut settings.command_completions)[0].subcommands[0].arguments[0] =
+            "--doc".into();
+        apply_input(&mut editor, EditorInput::Complete, &settings);
+        assert_eq!(editor.view(&settings).text, "cargo test --doc");
+    }
+
+    #[test]
     fn combined_catalog_reuses_ordered_words_until_command_sources_change() {
         let editor = CommandEditor::new();
         let mut settings = command_settings(&["zzb", "zza", "zza", "zz tool", "zz\nbad"]);
-        settings
-            .history_entries
-            .push(HistoryEntry::external("zzhistory arg"));
-        settings.completion_words = vec!["zzhistory".into(), "zz tool".into()];
-        settings.command_completions.push(CommandCompletion {
+        settings.history_entries = [HistoryEntry::external("zzhistory arg")].into();
+        settings.completion_words = ["zzhistory".into(), "zz tool".into()].into();
+        settings.command_completions = [CommandCompletion {
             command: "zzstructured".into(),
             subcommands: vec![],
-        });
+        }]
+        .into();
         assert_eq!(
             command_names(&editor, &settings),
             ["zzhistory", "zz tool", "zzstructured", "zza", "zzb"]
@@ -1102,9 +1158,9 @@ mod tests {
                 .unwrap()
         ));
 
-        settings.completion_words[1] = "zzother".into();
+        Arc::make_mut(&mut settings.completion_words)[1] = "zzother".into();
         assert_eq!(command_names(&editor, &settings)[1], "zzother");
-        settings.command_completions[0].command = "zzchanged".into();
+        Arc::make_mut(&mut settings.command_completions)[0].command = "zzchanged".into();
         assert_eq!(command_names(&editor, &settings)[2], "zzchanged");
         settings.command_words = vec!["zz tool".into(), "zzc".into()].into();
         assert_eq!(
@@ -1117,11 +1173,11 @@ mod tests {
     fn combined_catalog_tracks_history_replacement_and_shell_parsing() {
         let mut editor = CommandEditor::new();
         let mut settings = EditorSettings {
-            history_entries: vec![HistoryEntry::external("zzold arg")],
+            history_entries: [HistoryEntry::external("zzold arg")].into(),
             ..EditorSettings::default()
         };
         assert_eq!(command_names(&editor, &settings), ["zzold"]);
-        settings.history_entries[0] = HistoryEntry::external("X=1 zznew\narg");
+        Arc::make_mut(&mut settings.history_entries)[0] = HistoryEntry::external("X=1 zznew\narg");
         assert_eq!(command_names(&editor, &settings), ["zznew"]);
         settings.allow_multiline_history = false;
         assert!(command_names(&editor, &settings).is_empty());
@@ -1142,15 +1198,14 @@ mod tests {
     #[test]
     fn quoted_history_word_completion_preserves_the_existing_closing_quote() {
         for select_candidate in [false, true] {
-            let mut settings = EditorSettings {
-                history_entries: vec![HistoryEntry::external("'custom command' --help")],
+            let mut entries = vec![HistoryEntry::external("'custom command' --help")];
+            if select_candidate {
+                entries.push(HistoryEntry::external("'custard' --help"));
+            }
+            let settings = EditorSettings {
+                history_entries: entries.into(),
                 ..EditorSettings::default()
             };
-            if select_candidate {
-                settings
-                    .history_entries
-                    .push(HistoryEntry::external("'custard' --help"));
-            }
             for input in [EditorInput::Complete, EditorInput::MoveRight] {
                 let mut editor = CommandEditor::new();
                 apply_input(
@@ -1175,7 +1230,7 @@ mod tests {
     #[test]
     fn quoted_history_word_completion_replaces_a_quote_before_the_unquoted_tail() {
         let settings = EditorSettings {
-            history_entries: vec![HistoryEntry::external(r#""$HOME"/bin/tool --help"#)],
+            history_entries: [HistoryEntry::external(r#""$HOME"/bin/tool --help"#)].into(),
             ..EditorSettings::default()
         };
         for input in [EditorInput::Complete, EditorInput::MoveRight] {
@@ -1253,7 +1308,7 @@ mod tests {
             (r#">"my logs" my\ tool test"#, "my", r"my\ tool"),
         ] {
             let settings = EditorSettings {
-                history_entries: vec![HistoryEntry::external(command)],
+                history_entries: [HistoryEntry::external(command)].into(),
                 ..EditorSettings::default()
             };
             let input = format!("echo ok; {prefix}");
@@ -1272,7 +1327,7 @@ mod tests {
     #[test]
     fn tab_accepts_the_entire_selected_static_completion() {
         let settings = EditorSettings {
-            completion_words: vec!["foo/bar".into(), "foo/baz".into()],
+            completion_words: ["foo/bar".into(), "foo/baz".into()].into(),
             ..EditorSettings::default()
         };
         let mut editor = CommandEditor::new();
@@ -1332,7 +1387,7 @@ mod tests {
         let selected = editor.displayed_view(&settings);
         assert_eq!(selected.candidates[selected.candidate_index], "cargo check");
 
-        settings.history_entries = vec![HistoryEntry::external("cargo build")];
+        settings.history_entries = [HistoryEntry::external("cargo build")].into();
         editor.invalidate_history_completions();
         apply_input(&mut editor, EditorInput::Complete, &settings);
         assert_eq!(editor.view(&settings).text, "cargo build");
@@ -1341,13 +1396,14 @@ mod tests {
     #[test]
     fn quoted_executable_path_preserves_backslashes_for_structured_completion() {
         let mut settings = command_settings(&["cargo"]);
-        settings.command_completions = vec![CommandCompletion {
+        settings.command_completions = [CommandCompletion {
             command: "cargo".into(),
             subcommands: vec![SubcommandCompletion {
                 name: "build".into(),
                 arguments: vec!["--release".into()],
             }],
-        }];
+        }]
+        .into();
         for (syntax, escape_character, executable, path) in [
             (
                 PathCompletionSyntax::ShellEscapes,

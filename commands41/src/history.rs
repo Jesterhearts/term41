@@ -53,7 +53,7 @@ pub(super) enum HistoryNavigation {
 
 #[derive(Debug)]
 struct CachedHistory {
-    external: Vec<HistoryEntry>,
+    external: Arc<[HistoryEntry]>,
     entries: Arc<[Candidate]>,
 }
 
@@ -74,7 +74,7 @@ pub(super) fn is_navigating(history: &EditorHistory) -> bool {
 pub(super) fn previous(
     history: &mut EditorHistory,
     current_buffer: &str,
-    external: &[HistoryEntry],
+    external: &Arc<[HistoryEntry]>,
     limit: usize,
     allow_multiline: bool,
 ) -> Option<HistoryNavigation> {
@@ -99,7 +99,7 @@ pub(super) fn previous(
 pub(super) fn next(
     history: &mut EditorHistory,
     current_buffer: &str,
-    external: &[HistoryEntry],
+    external: &Arc<[HistoryEntry]>,
     limit: usize,
     allow_multiline: bool,
 ) -> Option<HistoryNavigation> {
@@ -167,7 +167,7 @@ pub(super) fn push(
 
 pub(super) fn commands(
     history: &EditorHistory,
-    external: &[HistoryEntry],
+    external: &Arc<[HistoryEntry]>,
 ) -> Arc<[Candidate]> {
     ensure_candidates(history, external);
     history
@@ -181,12 +181,12 @@ pub(super) fn commands(
 
 fn ensure_candidates(
     history: &EditorHistory,
-    external: &[HistoryEntry],
+    external: &Arc<[HistoryEntry]>,
 ) {
     let mut cache = history.candidates.borrow_mut();
     if cache
         .as_ref()
-        .is_some_and(|cache| cache.external == external)
+        .is_some_and(|cache| Arc::ptr_eq(&cache.external, external))
     {
         return;
     }
@@ -213,7 +213,7 @@ fn ensure_candidates(
         })
         .collect();
     *cache = Some(Arc::new(CachedHistory {
-        external: external.to_vec(),
+        external: external.clone(),
         entries: entries.into(),
     }));
 }
@@ -232,10 +232,23 @@ mod tests {
         entries: &[HistoryEntry],
     ) {
         let settings = EditorSettings {
-            history_entries: entries.to_vec(),
+            history_entries: entries.into(),
             ..Default::default()
         };
         apply_input(editor, input, &settings);
+    }
+
+    #[test]
+    fn shared_history_reuses_candidates_until_an_entry_changes() {
+        let history = EditorHistory::default();
+        let mut entries: Arc<[_]> = [HistoryEntry::external("old")].into();
+        let first = commands(&history, &entries);
+        assert!(Arc::ptr_eq(&first, &commands(&history, &entries.clone())));
+        Arc::make_mut(&mut entries)[0] = HistoryEntry::shell("new");
+        let next = commands(&history, &entries);
+        assert_eq!(first[0].command, "old");
+        assert_eq!(next[0].command, "new");
+        assert!(next[0].shell_only);
     }
 
     #[test]
@@ -325,7 +338,7 @@ mod tests {
         ];
         let mut history = EditorHistory::default();
         push(&mut history, "local", 4);
-        let candidates = commands(&history, &external);
+        let candidates = commands(&history, &external.into());
         assert_eq!(recall_commands(&candidates, 1, true), ["local"]);
         assert_eq!(
             recall_commands(&candidates, 4, true),
@@ -342,7 +355,8 @@ mod tests {
             &[
                 HistoryEntry::shell("older shell"),
                 HistoryEntry::shell("newer shell"),
-            ],
+            ]
+            .into(),
         );
         assert_eq!(recall_commands(&candidates, 1, true), ["newer shell"]);
         assert_eq!(
@@ -361,7 +375,7 @@ mod tests {
         push(&mut history, "cargo check", 20);
 
         assert_eq!(
-            commands(&history, &external)
+            commands(&history, &external.into())
                 .iter()
                 .map(|entry| entry.command.as_str())
                 .collect::<Vec<_>>(),

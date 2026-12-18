@@ -283,7 +283,7 @@ impl WindowHost {
                                 std::time::Duration::from_secs(5)
                             },
                     ));
-                    endpoint.shell_history.loaded = entries.map(|entries| (limit, entries));
+                    endpoint.shell_history.loaded = entries.map(|entries| (limit, entries.into()));
                     if self.input.active_tab == Some(id) {
                         refresh_command_editor_view(self);
                     }
@@ -526,7 +526,7 @@ impl WindowHost {
                     self.command.recent_history = Some(super::RecentHistory {
                         cwd,
                         limit,
-                        entries,
+                        entries: entries.into(),
                         received_at: Instant::now(),
                     });
                     refresh_command_editor_view(self);

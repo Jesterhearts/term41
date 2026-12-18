@@ -1202,7 +1202,7 @@ mod tests {
         fs::write(root.join("food.txt"), "").unwrap();
         fs::write(root.join("foot.txt"), "").unwrap();
         let settings = EditorSettings {
-            history_entries: vec![HistoryEntry::external("cat food.txt")],
+            history_entries: [HistoryEntry::external("cat food.txt")].into(),
             ..path_settings(root.clone())
         };
         let mut editor = CommandEditor::new();
@@ -1231,13 +1231,14 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("build.rs"), "").unwrap();
         let mut settings = path_settings(root.clone());
-        settings.command_completions = vec![CommandCompletion {
+        settings.command_completions = [CommandCompletion {
             command: "cargo".into(),
             subcommands: vec![SubcommandCompletion {
                 name: "build".into(),
                 arguments: Vec::new(),
             }],
-        }];
+        }]
+        .into();
         for (input, expected) in [
             ("cargo bu", "cargo build"),
             ("cargo ./bu", "cargo ./build.rs"),
@@ -2121,7 +2122,7 @@ mod tests {
         fs::write(root.join("food.txt"), "").unwrap();
         fs::write(root.join("foot.txt"), "").unwrap();
         let settings = EditorSettings {
-            history_entries: vec![HistoryEntry::external("cat foo")],
+            history_entries: [HistoryEntry::external("cat foo")].into(),
             ..path_settings(root.clone())
         };
 

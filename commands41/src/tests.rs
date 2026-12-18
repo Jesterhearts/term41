@@ -55,7 +55,7 @@ fn external_insert_cancels_a_pending_vim_delete() {
 #[test]
 fn imported_history_completes_commands_but_not_arguments() {
     let settings = EditorSettings {
-        history_entries: vec![HistoryEntry::external("cargo test")],
+        history_entries: [HistoryEntry::external("cargo test")].into(),
         ..EditorSettings::default()
     };
     let mut editor = CommandEditor::new();
@@ -159,13 +159,14 @@ fn history_navigation_skips_multiline_commands_when_paste_is_off() {
 fn metadata_for_a_configured_executable_keeps_the_path_and_subcommands() {
     let mut settings = command_settings(&["cargo"]);
     settings.command_paths = std::sync::Arc::new([("cargo".into(), "/tools/cargo".into())].into());
-    settings.command_completions = vec![CommandCompletion {
+    settings.command_completions = [CommandCompletion {
         command: "cargo".into(),
         subcommands: vec![SubcommandCompletion {
             name: "build".into(),
             arguments: vec![],
         }],
-    }];
+    }]
+    .into();
     for (syntax, path) in [
         (crate::PathCompletionSyntax::default(), "\\/tools\\/cargo"),
         (crate::PathCompletionSyntax::Nushell, "^\"/tools/cargo\""),
@@ -223,7 +224,7 @@ fn command_word_completion_filters_unpasteable_history_entries() {
         history_entries: ["uniline\nnext", "unitab\targ", "unicorn benign"]
             .map(HistoryEntry::external)
             .into(),
-        completion_words: vec!["unicycle".into()],
+        completion_words: ["unicycle".into()].into(),
         allow_multiline_history: false,
         ..EditorSettings::default()
     };
@@ -524,7 +525,7 @@ fn history_arrows_restore_draft() {
 fn tab_completion_accepts_one_history_path_element() {
     let mut editor = CommandEditor::new();
     let settings = EditorSettings {
-        history_entries: vec![HistoryEntry::external("cat src/main.rs")],
+        history_entries: [HistoryEntry::external("cat src/main.rs")].into(),
         ..EditorSettings::default()
     };
     apply_input(
@@ -553,7 +554,7 @@ fn tab_completion_accepts_one_history_path_element() {
 fn right_arrow_accepts_full_visible_history_completion() {
     let mut editor = CommandEditor::new();
     let settings = EditorSettings {
-        history_entries: vec![HistoryEntry::external("cat src/main.rs")],
+        history_entries: [HistoryEntry::external("cat src/main.rs")].into(),
         ..EditorSettings::default()
     };
     apply_input(
@@ -607,7 +608,7 @@ fn history_completes_an_entire_quoted_or_escaped_executable_word() {
     ] {
         let mut editor = CommandEditor::new();
         let settings = EditorSettings {
-            history_entries: vec![HistoryEntry::external(history)],
+            history_entries: [HistoryEntry::external(history)].into(),
             ..EditorSettings::default()
         };
         apply_input(&mut editor, EditorInput::Insert(prefix.into()), &settings);
@@ -622,7 +623,7 @@ fn history_completes_an_entire_quoted_or_escaped_executable_word() {
 #[test]
 fn accepting_a_completion_does_not_replace_selected_text_with_only_the_suffix() {
     let settings = EditorSettings {
-        history_entries: vec![HistoryEntry::external("cargo test")],
+        history_entries: [HistoryEntry::external("cargo test")].into(),
         ..EditorSettings::default()
     };
     for input in [EditorInput::Complete, EditorInput::MoveRight] {
@@ -645,11 +646,11 @@ fn accepting_a_completion_does_not_replace_selected_text_with_only_the_suffix() 
 #[test]
 fn right_and_tab_use_the_history_offer_that_was_displayed() {
     let original = EditorSettings {
-        history_entries: vec![HistoryEntry::external("cat src/main.rs")],
+        history_entries: [HistoryEntry::external("cat src/main.rs")].into(),
         ..EditorSettings::default()
     };
     let updated = EditorSettings {
-        history_entries: vec![HistoryEntry::external("cat secret.log")],
+        history_entries: [HistoryEntry::external("cat secret.log")].into(),
         ..EditorSettings::default()
     };
     for (input, expected) in [
@@ -686,7 +687,7 @@ fn tab_does_not_accept_an_offer_that_has_not_been_displayed() {
     assert!(editor.displayed_view(&original).completion.is_none());
 
     let updated = EditorSettings {
-        history_entries: vec![HistoryEntry::external("cat secret.log")],
+        history_entries: [HistoryEntry::external("cat secret.log")].into(),
         ..EditorSettings::default()
     };
     assert_eq!(
@@ -700,11 +701,12 @@ fn tab_does_not_accept_an_offer_that_has_not_been_displayed() {
 fn typing_accepts_history_navigation_before_editing() {
     let mut editor = CommandEditor::new();
     let settings = EditorSettings {
-        history_entries: vec![
+        history_entries: [
             HistoryEntry::external("cargo check"),
             HistoryEntry::external("cargo clippy"),
             HistoryEntry::external("cargo"),
-        ],
+        ]
+        .into(),
         ..EditorSettings::default()
     };
 
@@ -732,10 +734,11 @@ fn typing_accepts_history_navigation_before_editing() {
 fn external_history_entries_participate_in_navigation() {
     let mut editor = CommandEditor::new();
     let settings = EditorSettings {
-        history_entries: vec![
+        history_entries: [
             HistoryEntry::external("cargo check"),
             HistoryEntry::external("cargo test"),
-        ],
+        ]
+        .into(),
         ..EditorSettings::default()
     };
 
@@ -1062,7 +1065,7 @@ fn fuzzy_completion_does_not_match_argument_words() {
 #[test]
 fn fuzzy_history_completion_requires_explicit_selection() {
     let settings = EditorSettings {
-        history_entries: vec![HistoryEntry::external("cargo build --workspace")],
+        history_entries: [HistoryEntry::external("cargo build --workspace")].into(),
         ..EditorSettings::default()
     };
     let mut editor = CommandEditor::new();
@@ -1214,10 +1217,11 @@ fn command_words_complete_after_shell_separator() {
 #[test]
 fn structured_command_completion_completes_target_command() {
     let settings = EditorSettings {
-        command_completions: vec![CommandCompletion {
+        command_completions: [CommandCompletion {
             command: "cargo".to_owned(),
             subcommands: Vec::new(),
-        }],
+        }]
+        .into(),
         ..EditorSettings::default()
     };
     let mut editor = CommandEditor::new();
@@ -1233,7 +1237,7 @@ fn structured_command_completion_completes_target_command() {
 #[test]
 fn structured_command_completion_completes_subcommand() {
     let settings = EditorSettings {
-        command_completions: vec![CommandCompletion {
+        command_completions: [CommandCompletion {
             command: "cargo".to_owned(),
             subcommands: vec![
                 SubcommandCompletion {
@@ -1245,7 +1249,8 @@ fn structured_command_completion_completes_subcommand() {
                     arguments: vec!["--all".to_owned()],
                 },
             ],
-        }],
+        }]
+        .into(),
         ..EditorSettings::default()
     };
     let mut editor = CommandEditor::new();
@@ -1265,13 +1270,14 @@ fn shell_assignments_do_not_hide_command_or_subcommand_completions() {
     use PathCompletionSyntax::ShellEscapes;
 
     let mut settings = command_settings(&["cargo"]);
-    settings.command_completions = vec![CommandCompletion {
+    settings.command_completions = [CommandCompletion {
         command: "cargo".into(),
         subcommands: vec![SubcommandCompletion {
             name: "build".into(),
             arguments: Vec::new(),
         }],
-    }];
+    }]
+    .into();
     for (syntax, text, expected) in [
         (ShellEscapes, "RUST_LOG=info car", Some("go")),
         (
@@ -1299,13 +1305,14 @@ fn shell_assignments_do_not_hide_command_or_subcommand_completions() {
 #[test]
 fn structured_command_completion_completes_subcommand_argument() {
     let settings = EditorSettings {
-        command_completions: vec![CommandCompletion {
+        command_completions: [CommandCompletion {
             command: "cargo".to_owned(),
             subcommands: vec![SubcommandCompletion {
                 name: "build".to_owned(),
                 arguments: vec!["--release".to_owned(), "--workspace".to_owned()],
             }],
-        }],
+        }]
+        .into(),
         ..EditorSettings::default()
     };
     let mut editor = CommandEditor::new();
@@ -1324,13 +1331,14 @@ fn structured_command_completion_completes_subcommand_argument() {
 #[test]
 fn structured_command_completion_resets_after_shell_separator() {
     let settings = EditorSettings {
-        command_completions: vec![CommandCompletion {
+        command_completions: [CommandCompletion {
             command: "cargo".to_owned(),
             subcommands: vec![SubcommandCompletion {
                 name: "build".to_owned(),
                 arguments: vec!["--release".to_owned()],
             }],
-        }],
+        }]
+        .into(),
         ..EditorSettings::default()
     };
     let mut editor = CommandEditor::new();

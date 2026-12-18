@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(snap.rows[3].cells[9..14].concat(), " tail");
         let style = CardStyle::new(&snap.palette, layout.cell_h);
         let settings = EditorSettings {
-            completion_words: vec!["report.txt".into()],
+            completion_words: ["report.txt".into()].into(),
             ..EditorSettings::default()
         };
         let mut editor = CommandEditor::new();

@@ -308,7 +308,7 @@ pub(crate) struct SessionShellHistory {
     pub(crate) environment: Option<LaunchEnvironment>,
     pub(crate) directory: Option<PathBuf>,
     pub(crate) provider: ShellHistoryProvider,
-    pub(crate) loaded: Option<(usize, Vec<HistoryEntry>)>,
+    pub(crate) loaded: Option<(usize, Arc<[HistoryEntry]>)>,
     pub(crate) loading: bool,
     pub(crate) next_load: Option<(usize, Instant)>,
 }
@@ -667,6 +667,8 @@ impl NewTabInput {
 }
 
 pub(crate) struct CommandRuntime {
+    pub(super) completions: super::command_runtime::ConfiguredCompletions,
+    pub(super) merged_history: super::history_actions::MergedHistory,
     pub(crate) path_completions: super::command_runtime::PathCompletions,
     pub(crate) catalogs: crate::command_catalog::CommandCatalogs,
     pub(crate) history_writer: Rc<RefCell<Option<HistoryWriter>>>,
@@ -678,6 +680,8 @@ pub(crate) struct CommandRuntime {
 impl CommandRuntime {
     pub(crate) fn new(history_writer: Rc<RefCell<Option<HistoryWriter>>>) -> Self {
         Self {
+            completions: Default::default(),
+            merged_history: Default::default(),
             path_completions: Default::default(),
             catalogs: Default::default(),
             history_writer,
@@ -691,7 +695,7 @@ impl CommandRuntime {
 pub(crate) struct RecentHistory {
     pub(crate) cwd: PathBuf,
     pub(crate) limit: usize,
-    pub(crate) entries: Vec<HistoryEntry>,
+    pub(crate) entries: Arc<[HistoryEntry]>,
     pub(crate) received_at: Instant,
 }
 

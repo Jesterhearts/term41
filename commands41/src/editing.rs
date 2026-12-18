@@ -685,10 +685,11 @@ mod tests {
     #[test]
     fn recalled_line_can_select_a_fuzzy_completion_or_continue_through_history() {
         let settings = EditorSettings {
-            history_entries: vec![
+            history_entries: [
                 HistoryEntry::external("cargo build"),
                 HistoryEntry::external("cgb"),
-            ],
+            ]
+            .into(),
             ..EditorSettings::default()
         };
         for (arrow, accept, next_history) in [
@@ -746,11 +747,12 @@ mod tests {
     fn editor_at_completable_history_entry() -> (CommandEditor, EditorSettings) {
         let mut editor = CommandEditor::new();
         let settings = EditorSettings {
-            history_entries: vec![
+            history_entries: [
                 HistoryEntry::external("cargo check"),
                 HistoryEntry::external("cargo clippy"),
                 HistoryEntry::external("cargo"),
-            ],
+            ]
+            .into(),
             ..EditorSettings::default()
         };
 
@@ -788,10 +790,11 @@ mod tests {
 
     fn editor_with_selected_history_completion() -> (CommandEditor, EditorSettings) {
         let settings = EditorSettings {
-            history_entries: vec![
+            history_entries: [
                 HistoryEntry::external("cargo clippy --all"),
                 HistoryEntry::external("cargo check --workspace"),
-            ],
+            ]
+            .into(),
             ..EditorSettings::default()
         };
         let mut editor = CommandEditor::new();
