@@ -273,7 +273,7 @@ impl ClipboardReply {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn bytes(&self) -> &[u8] {
         match &self.data {
             ClipboardReplyData::Bytes(bytes) => bytes,

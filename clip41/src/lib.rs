@@ -921,8 +921,7 @@ mod tests {
         std::fs::remove_file(pid_file).unwrap();
         assert_eq!(result, super::RawClipboardRead::Unavailable);
         assert!(started.elapsed() >= Duration::from_secs(1));
-        let pid: u32 = pid.parse().unwrap();
-        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        super::worker_process::assert_child_reaped(pid.parse().unwrap());
     }
 
     #[test]
