@@ -1,4 +1,6 @@
 use image41::background::BackgroundFrame;
+use renderer41::image::AreaSample;
+use renderer41::image::mix_area_bands;
 use renderer41::image::needs_area_filter;
 use renderer41::image::sample_area;
 use renderer41::image::source_span;
@@ -182,39 +184,48 @@ fn blit_scaled_rgba(
         return None;
     }
 
-    let scale_x = src_w as f32 / dst_w;
-    let scale_y = src_h as f32 / dst_h;
-    let area_x = needs_area_filter(src_w, dst_w);
-    let area_y = needs_area_filter(src_h, dst_h);
+    let x = SamplingAxis::new(dst_x, dst_w, src_w);
+    let y = SamplingAxis::new(dst_y, dst_h, src_h);
+    let mut paint = |[x, y]: [usize; 2], [r, g, b, alpha]: [u8; 4]| {
+        let idx = y * width + x;
+        let dim_channel = |channel| (f32::from(channel) * dim).round() as u8;
+        buffer[idx] = blend_rgba_over(
+            buffer[idx],
+            dim_channel(r),
+            dim_channel(g),
+            dim_channel(b),
+            alpha,
+        );
+    };
     let area_pixels = pixels.as_chunks::<4>().0;
-    for y in min_y..max_y {
-        let src_y = ((y as f32 + 0.5 - dst_y) * scale_y - 0.5).clamp(0.0, (src_h - 1) as f32);
-        let y_span = if area_y {
-            source_span(y as f64 - f64::from(dst_y), src_h, f64::from(dst_h))
-        } else {
-            [f64::from(src_y), f64::from(src_y) + 1.0]
-        };
-        for x in min_x..max_x {
-            let src_x = ((x as f32 + 0.5 - dst_x) * scale_x - 0.5).clamp(0.0, (src_w - 1) as f32);
-            let [r, g, b, alpha] = if area_x || area_y {
-                let x_span = if area_x {
-                    source_span(x as f64 - f64::from(dst_x), src_w, f64::from(dst_w))
-                } else {
-                    [f64::from(src_x), f64::from(src_x) + 1.0]
-                };
-                sample_area(area_pixels, stride, x_span, y_span).straight_rgba()
-            } else {
-                sample_bilinear_rgba(pixels, stride, src_w, src_h, src_x, src_y)
+    if (x.area && y.enlarges()) || (y.area && x.enlarges()) {
+        let shrinks_y = y.area;
+        let [shrinking, enlarging] = orient([x, y], shrinks_y);
+        let [outer, inner] = orient([min_x..max_x, min_y..max_y], shrinks_y);
+        for dst in outer {
+            let span = shrinking.span(dst);
+            let sample = |other| {
+                let [x, y] = orient([span, other], shrinks_y);
+                sample_area(area_pixels, stride, x, y)
             };
-            let idx = y * width + x;
-            let dim_channel = |channel| (f32::from(channel) * dim).round() as u8;
-            buffer[idx] = blend_rgba_over(
-                buffer[idx],
-                dim_channel(r),
-                dim_channel(g),
-                dim_channel(b),
-                alpha,
-            );
+            let mut bands = [None; 2];
+            for across in inner.clone() {
+                let rgba = sample_enlarged_band(enlarging.span(across), span, &mut bands, &sample);
+                paint(orient([dst, across], shrinks_y), rgba);
+            }
+        }
+    } else {
+        for dst_y in min_y..max_y {
+            let src_y = y.center(dst_y);
+            let y_span = y.span(dst_y);
+            for dst_x in min_x..max_x {
+                let rgba = if x.area || y.area {
+                    sample_area(area_pixels, stride, x.span(dst_x), y_span).straight_rgba()
+                } else {
+                    sample_bilinear_rgba(pixels, stride, src_w, src_h, x.center(dst_x), src_y)
+                };
+                paint([dst_x, dst_y], rgba);
+            }
         }
     }
     Some(ClipRect {
@@ -223,6 +234,103 @@ fn blit_scaled_rgba(
         right: max_x as f32,
         bottom: max_y as f32,
     })
+}
+
+#[derive(Clone, Copy)]
+struct SamplingAxis {
+    origin: f32,
+    display: f32,
+    source: usize,
+    scale: f32,
+    area: bool,
+}
+
+impl SamplingAxis {
+    fn new(
+        origin: f32,
+        display: f32,
+        source: usize,
+    ) -> Self {
+        Self {
+            origin,
+            display,
+            source,
+            scale: source as f32 / display,
+            area: needs_area_filter(source, display),
+        }
+    }
+
+    fn enlarges(self) -> bool {
+        self.display > self.source as f32
+    }
+
+    fn center(
+        self,
+        pixel: usize,
+    ) -> f32 {
+        ((pixel as f32 + 0.5 - self.origin) * self.scale - 0.5).clamp(0.0, (self.source - 1) as f32)
+    }
+
+    fn span(
+        self,
+        pixel: usize,
+    ) -> [f64; 2] {
+        if self.area {
+            source_span(
+                pixel as f64 - f64::from(self.origin),
+                self.source,
+                f64::from(self.display),
+            )
+        } else {
+            let center = f64::from(self.center(pixel));
+            [center, center + 1.0]
+        }
+    }
+}
+
+fn orient<T>(
+    [first, second]: [T; 2],
+    swap: bool,
+) -> [T; 2] {
+    if swap {
+        [second, first]
+    } else {
+        [first, second]
+    }
+}
+
+fn sample_enlarged_band(
+    [start, end]: [f64; 2],
+    [shrink_start, shrink_end]: [f64; 2],
+    bands: &mut [Option<(usize, AreaSample)>; 2],
+    sample: &impl Fn([f64; 2]) -> AreaSample,
+) -> [u8; 4] {
+    let mut band = |index: usize| {
+        // Consecutive source bands occupy different slots. The coordinates
+        // only move forward, so older bands cannot be needed again.
+        let slot = &mut bands[index % 2];
+        if let Some((cached, value)) = *slot
+            && cached == index
+        {
+            return value;
+        }
+        let edge = index as f64;
+        let value = sample([edge, edge + 1.0]);
+        *slot = Some((index, value));
+        value
+    };
+    let first = start.floor() as usize;
+    let split = first as f64 + 1.0;
+    if end <= split {
+        if start == first as f64 {
+            return band(first).straight_rgba();
+        }
+        return sample([start, end]).straight_rgba();
+    }
+    let weights = [split - start, end - split];
+    let pixels_per_band = shrink_end.ceil() - shrink_start.floor();
+    mix_area_bands([band(first), band(first + 1)], weights, pixels_per_band)
+        .unwrap_or_else(|| sample([start, end]).straight_rgba())
 }
 
 fn sample_bilinear_rgba(
@@ -496,6 +604,83 @@ mod tests {
             1.0,
         );
         assert_eq!(buffer[0], 0x2400db);
+    }
+
+    #[test]
+    fn scaled_rgba_blit_enlarges_thin_images_after_minifying() {
+        let pixels = [255, 0, 0, 255, 0, 255, 0, 0].repeat(4096);
+        for vertical in [false, true] {
+            let [width, height] = orient([1, 2160], vertical);
+            let [source_width, source_height] = orient([8192, 1], vertical);
+            let mut buffer = vec![0x0000ff; width * height];
+            blit_scaled_rgba(
+                &mut buffer,
+                width,
+                height,
+                [0.0, 0.0, width as f32, height as f32],
+                0.0,
+                0.0,
+                width as f32,
+                height as f32,
+                source_width,
+                source_height,
+                [0, 0, source_width, source_height],
+                &pixels,
+                1.0,
+            );
+            assert!(buffer.iter().all(|&pixel| pixel == 0x80007f));
+        }
+    }
+
+    #[test]
+    fn mixed_scaling_matches_area_filter_on_fractional_spans() {
+        for vertical in [false, true] {
+            let [width, height] = orient([2, 8], vertical);
+            let [source_width, source_height] = orient([9, 3], vertical);
+            let mut pixels = Vec::new();
+            for y in 0..source_height {
+                for x in 0..source_width {
+                    let [along, across] = orient([x as u8, y as u8], vertical);
+                    pixels.push([
+                        along * 28,
+                        across * 127,
+                        255 - along * 28,
+                        across * along * 15,
+                    ]);
+                }
+            }
+            let [dst_x, dst_y] = orient([-0.125, 0.375], vertical);
+            let [dst_w, dst_h] = orient([2.25, 9.5], vertical);
+            let mut buffer = [0x0000ff; 16];
+            blit_scaled_rgba(
+                &mut buffer,
+                width,
+                height,
+                [0.0, 0.0, width as f32, height as f32],
+                dst_x,
+                dst_y,
+                dst_w,
+                dst_h,
+                source_width,
+                source_height,
+                [0, 0, source_width, source_height],
+                pixels.as_flattened(),
+                1.0,
+            );
+            for (i, &pixel) in buffer.iter().enumerate() {
+                let [along, across] = orient([i % width, i / width], vertical);
+                let shrink = source_span(along as f64 + 0.125, 9, 2.25);
+                let center = ((across as f32 + 0.125) * (3.0 / 9.5) - 0.5).clamp(0.0, 2.0);
+                let grow = [f64::from(center), f64::from(center) + 1.0];
+                let [x, y] = orient([shrink, grow], vertical);
+                let [r, g, b, a] = sample_area(&pixels, source_width, x, y).straight_rgba();
+                assert_eq!(
+                    pixel,
+                    blend_rgba_over(0x0000ff, r, g, b, a),
+                    "{vertical} at {i}"
+                );
+            }
+        }
     }
 
     #[test]

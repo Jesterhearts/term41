@@ -20,6 +20,7 @@ pub fn source_span(
     [start, start + 1.0].map(|edge| (edge * source / display).clamp(0.0, source))
 }
 
+#[derive(Clone, Copy)]
 pub struct AreaSample {
     weighted_rgb: [f64; 3],
     weighted_alpha: f64,
@@ -49,6 +50,36 @@ impl AreaSample {
             .map(|sum| (sum / rgb_divisor).round() as u8);
         [r, g, b, (self.weighted_alpha / self.area).round() as u8]
     }
+}
+
+/// Combine two adjacent unit-width bands along the other axis. The bands must
+/// cover the same span along the filtered axis. When rounding could depend on
+/// summation order, the caller must sample the full footprint instead.
+pub fn mix_area_bands(
+    [first, second]: [AreaSample; 2],
+    [first_weight, second_weight]: [f64; 2],
+    pixels_per_band: f64,
+) -> Option<[u8; 4]> {
+    let mix = |a, b| a * first_weight + b * second_weight;
+    let alpha = mix(first.weighted_alpha, second.weighted_alpha);
+    if alpha == 0.0 {
+        return Some([0; 4]);
+    }
+    let area = first.area * (first_weight + second_weight);
+    let [r, g, b] =
+        std::array::from_fn(|i| mix(first.weighted_rgb[i], second.weighted_rgb[i]) / alpha);
+    let channels = [r, g, b, alpha / area];
+
+    // All terms are nonnegative. Allow for rounding in both accumulation
+    // orders and in the final divisions, with channels at most 255.
+    let tolerance = 4096.0 * f64::EPSILON * (pixels_per_band + 1.0);
+    if channels
+        .iter()
+        .any(|channel| (channel.fract() - 0.5).abs() <= tolerance)
+    {
+        return None;
+    }
+    Some(channels.map(|channel| channel.round() as u8))
 }
 
 /// Average the area covered by the spans, weighting each color by its alpha.
