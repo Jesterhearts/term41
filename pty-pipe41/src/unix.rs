@@ -168,29 +168,112 @@ pub(super) fn spawn(
 
 fn mark_inherited_fds_close_on_exec(limit: RawFd) -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    if unsafe {
-        libc::syscall(
-            libc::SYS_close_range,
-            3_u32,
-            u32::MAX,
-            libc::CLOSE_RANGE_CLOEXEC,
-        )
-    } == 0
     {
-        return Ok(());
+        if unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        } == 0
+        {
+            return Ok(());
+        }
+        if mark_proc_fds_close_on_exec()? {
+            return Ok(());
+        }
     }
     for fd in 3..limit {
-        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-        if flags == -1 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(libc::EBADF) {
-                return Err(error);
+        mark_fd_close_on_exec(fd)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn mark_proc_fds_close_on_exec() -> io::Result<bool> {
+    // Scan the child's table, including descriptors opened after the parent's
+    // snapshot. open and the raw getdents64 syscall avoid opendir's allocation
+    // and readdir's locking after fork. Keep the exec-error pipe open until
+    // exec.
+    let directory = unsafe {
+        libc::open(
+            c"/proc/self/fd".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if directory == -1 {
+        return Ok(false);
+    }
+    let result = mark_proc_fd_entries_close_on_exec(directory);
+    unsafe { libc::close(directory) };
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn mark_proc_fd_entries_close_on_exec(directory: RawFd) -> io::Result<bool> {
+    // linux_dirent64: inode (8), offset (8), record length (2), type (1), name.
+    const NAME_OFFSET: usize = 19;
+    let mut buffer = [0_u8; 4096];
+    let mut saw_directory = false;
+    loop {
+        let bytes = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                directory,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+            )
+        };
+        let mut entries = match bytes {
+            0 => return Ok(saw_directory),
+            length if length > 0 && length as usize <= buffer.len() => &buffer[..length as usize],
+            _ => return Ok(false),
+        };
+        while entries.len() > NAME_OFFSET {
+            let length = usize::from(u16::from_ne_bytes([entries[16], entries[17]]));
+            if length <= NAME_OFFSET || length > entries.len() {
+                break;
             }
-        } else if flags & libc::FD_CLOEXEC == 0
-            && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1
-        {
-            return Err(io::Error::last_os_error());
+            let Some(nul) = entries[NAME_OFFSET..length]
+                .iter()
+                .position(|&byte| byte == 0)
+            else {
+                break;
+            };
+            let name = &entries[NAME_OFFSET..NAME_OFFSET + nul];
+            if !matches!(name, b"." | b"..") {
+                let Some(fd) = std::str::from_utf8(name)
+                    .ok()
+                    .and_then(|name| name.parse::<RawFd>().ok())
+                else {
+                    return Ok(false);
+                };
+                if fd == directory {
+                    saw_directory = true;
+                } else if fd >= 3 {
+                    mark_fd_close_on_exec(fd)?;
+                }
+            }
+            entries = &entries[length..];
         }
+        if !entries.is_empty() {
+            return Ok(false);
+        }
+    }
+}
+
+fn mark_fd_close_on_exec(fd: RawFd) -> io::Result<()> {
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags == -1 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EBADF) {
+            return Err(error);
+        }
+    } else if flags & libc::FD_CLOEXEC == 0
+        && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == -1
+    {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -434,6 +517,48 @@ fn account_paths() -> Option<(PathBuf, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proc_fd_fallback_marks_descriptors_opened_in_the_child() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let source = file.as_file().as_raw_fd();
+        let mut command = Command::new("/bin/sh");
+        command
+            .args([
+                "-c",
+                r#"
+                for fd in /proc/self/fd/*; do
+                    if [ "$fd" -ef "$1" ]; then exit 1; fi
+                done
+                printf 'child ran'
+                "#,
+                "sh",
+            ])
+            .arg(file.path());
+        unsafe {
+            command.pre_exec(move || {
+                let inherited = libc::fcntl(source, libc::F_DUPFD, 64);
+                if inherited == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if !mark_proc_fds_close_on_exec()? {
+                    return Err(io::Error::from_raw_os_error(libc::ENOSYS));
+                }
+                let flags = libc::fcntl(inherited, libc::F_GETFD);
+                if flags == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if flags & libc::FD_CLOEXEC == 0 {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                Ok(())
+            });
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"child ran");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
