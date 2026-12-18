@@ -1,6 +1,7 @@
 use super::*;
 use crate::test_support::command_settings;
 use crate::test_support::completion_settings;
+use crate::test_support::structured_completions;
 
 // cargo test -p commands41 -r bench_fuzzy_history -- --ignored --nocapture
 #[test]
@@ -198,14 +199,7 @@ fn history_navigation_skips_multiline_commands_when_paste_is_off() {
 fn metadata_for_a_configured_executable_keeps_the_path_and_subcommands() {
     let mut settings = command_settings(&["cargo"]);
     settings.command_paths = std::sync::Arc::new([("cargo".into(), "/tools/cargo".into())].into());
-    settings.command_completions = [CommandCompletion {
-        command: "cargo".into(),
-        subcommands: vec![SubcommandCompletion {
-            name: "build".into(),
-            arguments: vec![],
-        }],
-    }]
-    .into();
+    settings.command_completions = structured_completions("cargo", &[("build", &[])]);
     for (syntax, path) in [
         (crate::PathCompletionSyntax::default(), "\\/tools\\/cargo"),
         (crate::PathCompletionSyntax::Nushell, "^\"/tools/cargo\""),
@@ -1315,11 +1309,7 @@ fn command_words_complete_after_shell_separator() {
 #[test]
 fn structured_command_completion_completes_target_command() {
     let settings = EditorSettings {
-        command_completions: [CommandCompletion {
-            command: "cargo".to_owned(),
-            subcommands: Vec::new(),
-        }]
-        .into(),
+        command_completions: structured_completions("cargo", &[]),
         ..EditorSettings::default()
     };
     let mut editor = CommandEditor::new();
@@ -1335,20 +1325,10 @@ fn structured_command_completion_completes_target_command() {
 #[test]
 fn structured_command_completion_completes_subcommand() {
     let settings = EditorSettings {
-        command_completions: [CommandCompletion {
-            command: "cargo".to_owned(),
-            subcommands: vec![
-                SubcommandCompletion {
-                    name: "build".to_owned(),
-                    arguments: vec!["--release".to_owned()],
-                },
-                SubcommandCompletion {
-                    name: "bench".to_owned(),
-                    arguments: vec!["--all".to_owned()],
-                },
-            ],
-        }]
-        .into(),
+        command_completions: structured_completions(
+            "cargo",
+            &[("build", &["--release"]), ("bench", &["--all"])],
+        ),
         ..EditorSettings::default()
     };
     let mut editor = CommandEditor::new();
@@ -1368,14 +1348,7 @@ fn shell_assignments_do_not_hide_command_or_subcommand_completions() {
     use PathCompletionSyntax::ShellEscapes;
 
     let mut settings = command_settings(&["cargo"]);
-    settings.command_completions = [CommandCompletion {
-        command: "cargo".into(),
-        subcommands: vec![SubcommandCompletion {
-            name: "build".into(),
-            arguments: Vec::new(),
-        }],
-    }]
-    .into();
+    settings.command_completions = structured_completions("cargo", &[("build", &[])]);
     for (syntax, text, expected) in [
         (ShellEscapes, "RUST_LOG=info car", Some("go")),
         (
@@ -1405,14 +1378,7 @@ fn structured_completion_resumes_the_enclosing_command_after_substitution() {
     let settings = EditorSettings {
         escape_character: '\\',
         path_completion_syntax: PathCompletionSyntax::ShellEscapes,
-        command_completions: [CommandCompletion {
-            command: "git".into(),
-            subcommands: vec![SubcommandCompletion {
-                name: "checkout".into(),
-                arguments: vec!["--detach".into()],
-            }],
-        }]
-        .into(),
+        command_completions: structured_completions("git", &[("checkout", &["--detach"])]),
         ..EditorSettings::default()
     };
     for (before, after, suffix) in [
@@ -1450,14 +1416,10 @@ fn structured_completion_resumes_the_enclosing_command_after_substitution() {
 #[test]
 fn structured_command_completion_completes_subcommand_argument() {
     let settings = EditorSettings {
-        command_completions: [CommandCompletion {
-            command: "cargo".to_owned(),
-            subcommands: vec![SubcommandCompletion {
-                name: "build".to_owned(),
-                arguments: vec!["--release".to_owned(), "--workspace".to_owned()],
-            }],
-        }]
-        .into(),
+        command_completions: structured_completions(
+            "cargo",
+            &[("build", &["--release", "--workspace"])],
+        ),
         ..EditorSettings::default()
     };
     let mut editor = CommandEditor::new();
@@ -1476,14 +1438,7 @@ fn structured_command_completion_completes_subcommand_argument() {
 #[test]
 fn structured_command_completion_resets_after_shell_separator() {
     let settings = EditorSettings {
-        command_completions: [CommandCompletion {
-            command: "cargo".to_owned(),
-            subcommands: vec![SubcommandCompletion {
-                name: "build".to_owned(),
-                arguments: vec!["--release".to_owned()],
-            }],
-        }]
-        .into(),
+        command_completions: structured_completions("cargo", &[("build", &["--release"])]),
         ..EditorSettings::default()
     };
     let mut editor = CommandEditor::new();

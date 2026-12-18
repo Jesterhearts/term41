@@ -1,4 +1,26 @@
+use std::sync::Arc;
+
+use crate::CommandCompletion;
 use crate::EditorSettings;
+use crate::SubcommandCompletion;
+
+pub(crate) fn structured_completions(
+    command: &str,
+    subcommands: &[(&str, &[&str])],
+) -> Arc<[CommandCompletion]> {
+    let subcommands = subcommands
+        .iter()
+        .map(|&(name, arguments)| SubcommandCompletion {
+            name: name.into(),
+            arguments: arguments.iter().map(|&arg| arg.into()).collect(),
+        })
+        .collect();
+    [CommandCompletion {
+        command: command.into(),
+        subcommands,
+    }]
+    .into()
+}
 
 pub(crate) fn editor_settings() -> EditorSettings {
     EditorSettings {
