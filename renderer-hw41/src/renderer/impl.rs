@@ -1203,8 +1203,9 @@ impl Renderer {
         let block_y_offset_rows = apply_terminal_layout_offsets(&mut layout, snap);
         // Submission updates the layer before presentation. Compare against
         // the rows it actually contains, even after discarding a composition.
-        let suspend_terminal_area =
-            suspend_terminal_area && !self.terminal_rows.selection_changed(selection);
+        let suspend_terminal_area = suspend_terminal_area
+            && !self.terminal_layer.needs_full_repaint
+            && !self.terminal_rows.selection_changed(selection);
         if suspend_terminal_area {
             row_cache::apply_terminal_snapshot_status_row(self, snap);
         } else {
@@ -1259,12 +1260,12 @@ impl Renderer {
             image_clip,
             None,
         );
-        if !suspend_terminal_area
-            && !middle_image_geometry.batches.is_empty()
-            && self.terminal_layer.ink.is_none()
-        {
-            self.terminal_layer
-                .separate_ink(&self.device, self.image_atlas.bind_group_layout());
+        if self.terminal_layer.update_ink(
+            &self.device,
+            self.image_atlas.bind_group_layout(),
+            !middle_image_geometry.batches.is_empty(),
+            suspend_terminal_area,
+        ) {
             self.row_geometry_cache
                 .iter_mut()
                 .for_each(|row| *row = None);

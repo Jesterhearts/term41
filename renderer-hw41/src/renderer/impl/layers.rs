@@ -163,20 +163,22 @@ impl TerminalLayer {
         }
     }
 
-    /// Keep text in a second texture only once a middle-layer image needs it.
-    pub(super) fn separate_ink(
+    /// A change requires repainting both backgrounds and ink from the rows.
+    /// Keep their current layout while those rows are frozen.
+    pub(super) fn update_ink(
         &mut self,
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
-    ) {
-        self.ink = Some(terminal_texture(
-            device,
-            layout,
-            self.format,
-            self.width,
-            self.height,
-        ));
+        has_middle_images: bool,
+        frozen: bool,
+    ) -> bool {
+        if frozen || self.ink.is_some() == has_middle_images {
+            return false;
+        }
+        self.ink = has_middle_images
+            .then(|| terminal_texture(device, layout, self.format, self.width, self.height));
         self.needs_full_repaint = true;
+        true
     }
 
     /// Returns whether the terminal textures were replaced.
@@ -190,13 +192,52 @@ impl TerminalLayer {
         if self.width == width && self.height == height {
             return false;
         }
-        let has_separate_ink = self.ink.is_some();
+        // The next live frame decides whether the new surface needs ink.
         *self = Self::new(device, layout, self.format, width, height);
-        if has_separate_ink {
-            self.separate_ink(device, layout);
-        }
         true
     }
+}
+
+#[test]
+fn ink_texture_follows_live_middle_images_across_removal_tab_switch_and_resize() {
+    use renderer41::TabId;
+    use renderer41::frame_state::should_suspend_terminal_area;
+
+    let (device, _) = crate::graphics_device();
+    let atlas = crate::renderer::image_atlas::ImageAtlas::new(&device);
+    let layout = atlas.bind_group_layout();
+    let mut layer = TerminalLayer::new(&device, layout, TextureFormat::Rgba8Unorm, 8, 8);
+    let first = TabId(1);
+    let second = TabId(2);
+
+    assert!(layer.update_ink(&device, layout, true, false));
+    assert!(layer.ink.is_some());
+    layer.needs_full_repaint = false;
+    assert!(!layer.update_ink(&device, layout, true, false));
+    let frozen = should_suspend_terminal_area(first, Some(first), true, layer.needs_full_repaint);
+    assert!(frozen);
+    assert!(!layer.update_ink(&device, layout, false, frozen));
+    assert!(layer.ink.is_some());
+    assert!(!layer.needs_full_repaint);
+
+    assert!(layer.update_ink(&device, layout, false, false));
+    assert!(layer.ink.is_none());
+    assert!(layer.needs_full_repaint);
+
+    assert!(layer.update_ink(&device, layout, true, false));
+    layer.needs_full_repaint = false;
+    let frozen = should_suspend_terminal_area(second, Some(first), true, layer.needs_full_repaint);
+    assert!(!frozen);
+    assert!(layer.update_ink(&device, layout, false, frozen));
+    assert!(layer.ink.is_none());
+
+    assert!(layer.update_ink(&device, layout, true, false));
+    layer.needs_full_repaint = false;
+    assert!(layer.resize(&device, layout, 16, 12));
+    assert!(layer.ink.is_none());
+    assert!(layer.needs_full_repaint);
+    assert!(layer.update_ink(&device, layout, true, false));
+    assert!(layer.ink.is_some());
 }
 
 pub(super) fn create_layer_texture(

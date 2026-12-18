@@ -1,5 +1,22 @@
 //! Shared filtering for straight-alpha RGBA image data.
 
+/// Source identity within one tab. Kitty placements of the same revision
+/// share pixels even if their crops or placement ids differ.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ImageSourceId {
+    Inline(u64),
+    Kitty { id: u32, revision: u64 },
+}
+
+impl From<&terminal41::VisibleImage> for ImageSourceId {
+    fn from(image: &terminal41::VisibleImage) -> Self {
+        match image.kitty_image_id.zip(image.kitty_pixel_revision) {
+            Some((id, revision)) => Self::Kitty { id, revision },
+            None => Self::Inline(image.id),
+        }
+    }
+}
+
 pub fn needs_area_filter(
     source: usize,
     display: f32,

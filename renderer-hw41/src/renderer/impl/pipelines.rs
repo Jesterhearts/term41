@@ -735,6 +735,7 @@ mod tests {
     ) {
         use image41::background::BackgroundFrame;
         use image41::background::BackgroundPlayback;
+        use renderer41::image::ImageSourceId;
         use renderer41::layout::ClipRect;
         use renderer41::layout::FrameLayout;
         use renderer41::layout::order_image_layers;
@@ -751,7 +752,6 @@ mod tests {
         use super::super::uploads::upload_image_geometry;
         use crate::renderer::image_atlas::IMAGE_ATLAS_SIZE;
         use crate::renderer::image_atlas::ImagePixels;
-        use crate::renderer::image_atlas::ImageSourceId;
 
         let (device, queue) = crate::graphics_device();
         let (screen_layout, screen) = test_screen(&device, 7);
@@ -949,9 +949,9 @@ mod tests {
                 &geometry.indices,
             );
         };
-        for split_ink in [false, true] {
+        for (split_ink, draw_ink) in [(false, false), (true, true), (false, true)] {
             if split_ink {
-                layer.separate_ink(&device, image_atlas.bind_group_layout());
+                assert!(layer.update_ink(&device, image_atlas.bind_group_layout(), true, false));
                 upload_image_geometry(&device, &queue, &mut uploads.middle_image, &middle);
                 upload_image_geometry(&device, &queue, &mut uploads.over_image, &over);
                 let mut chrome = BgGeometry::default();
@@ -965,6 +965,17 @@ mod tests {
                     &mut chrome.indices,
                 );
                 upload_bg(&mut uploads.bg, &chrome);
+            } else if draw_ink {
+                if stream_images {
+                    // The streaming rejection check below needs the old
+                    // batches.
+                    break;
+                }
+                assert!(layer.update_ink(&device, image_atlas.bind_group_layout(), false, false));
+                let empty = Default::default();
+                upload_image_geometry(&device, &queue, &mut uploads.middle_image, &empty);
+                upload_image_geometry(&device, &queue, &mut uploads.over_image, &empty);
+                upload_bg(&mut uploads.bg, &BgGeometry::default());
             }
             for opacity in [0, 128, 255] {
                 if kitty_alpha && opacity == 255 {
@@ -1019,8 +1030,9 @@ mod tests {
                         &bg.replace,
                         &screen,
                         &uploads.terminal_bg,
+                        wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                     );
-                    if let Some(ink) = &layer.ink {
+                    if draw_ink {
                         let mut white = BgGeometry::default();
                         push_rect(
                             4.0,
@@ -1032,12 +1044,19 @@ mod tests {
                             &mut white.indices,
                         );
                         upload_bg(&mut uploads.terminal_decorations, &white);
+                        let (texture, load) = layer
+                            .ink
+                            .as_ref()
+                            .map_or((&layer.background, wgpu::LoadOp::Load), |ink| {
+                                (ink, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT))
+                            });
                         paint_test_layer(
                             &mut encoder,
-                            &ink.view,
+                            &texture.view,
                             &bg.replace,
                             &screen,
                             &uploads.terminal_decorations,
+                            load,
                         );
                     }
                     assert!(encode_terminal_scene(
@@ -1078,7 +1097,8 @@ mod tests {
                             blue,
                         ]
                     } else {
-                        [base_pixel, red, blue, blue, blue, blue, blue]
+                        let ink = if draw_ink { [255; 4] } else { blue };
+                        [base_pixel, red, blue, blue, ink, blue, blue]
                     };
                     assert_eq!(
                         read_target(&device, &queue, encoder, &target),
@@ -1140,13 +1160,14 @@ mod tests {
         pipeline: &wgpu::RenderPipeline,
         screen: &wgpu::BindGroup,
         upload: &super::super::uploads::GeometryUpload,
+        load: wgpu::LoadOp<wgpu::Color>,
     ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    load,
                     store: wgpu::StoreOp::Store,
                 },
                 depth_slice: None,

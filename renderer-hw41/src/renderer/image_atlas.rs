@@ -9,6 +9,7 @@ use atomic_refcell::AtomicRefCell;
 use evictor::Lru;
 use image41::DecodedImage;
 use renderer41::TabId;
+use renderer41::image::ImageSourceId;
 use renderer41::image::needs_area_filter;
 use renderer41::image::sample_area;
 use renderer41::image::source_span;
@@ -32,21 +33,6 @@ struct ImageKey {
     source: [u32; 4],
     sampled_size: [u32; 2],
     tile_origin: [u32; 2],
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum ImageSourceId {
-    Inline(u64),
-    Kitty { id: u32, revision: u64 },
-}
-
-impl From<&terminal41::VisibleImage> for ImageSourceId {
-    fn from(image: &terminal41::VisibleImage) -> Self {
-        match image.kitty_image_id.zip(image.kitty_pixel_revision) {
-            Some((id, revision)) => Self::Kitty { id, revision },
-            None => Self::Inline(image.id),
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
