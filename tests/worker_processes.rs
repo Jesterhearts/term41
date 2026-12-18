@@ -81,11 +81,9 @@ fn lua_worker_handles_input_and_reports_output_over_its_pipes() {
         }
         drop(send);
         worker.join().unwrap().unwrap();
-        assert_eq!(
-            last.as_ref().and_then(|output| output.title.as_deref()),
-            Some("pipe round trip"),
-            "{last:?}"
-        );
+        let output = last.expect("Lua worker did not report an update");
+        assert_eq!(output.error, None);
+        assert_eq!(output.title.as_deref(), Some("pipe round trip"));
     });
 }
 

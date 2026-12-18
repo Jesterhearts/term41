@@ -9,6 +9,7 @@ use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use pty_pipe41::ExitStatus;
 use pty_pipe41::LaunchCommand;
 use pty_pipe41::Pty;
 use pty_pipe41::PtyGeometry;
@@ -519,18 +520,25 @@ fn assert_reprobe_after_demo(
     wait_for_successful_exit(&status);
 }
 
-fn wait_for_successful_exit(status: &mpsc::Receiver<Result<(), String>>) {
+#[track_caller]
+fn wait_for_exit(status: &mpsc::Receiver<Option<ExitStatus>>) -> ExitStatus {
     status
         .recv_timeout(Duration::from_secs(5))
         .expect("selftest41 did not exit")
-        .unwrap();
+        .expect("selftest41 exit status was unavailable")
 }
 
-fn wait_for_failed_exit(status: &mpsc::Receiver<Result<(), String>>) {
-    status
-        .recv_timeout(Duration::from_secs(5))
-        .expect("selftest41 did not exit")
-        .unwrap_err();
+#[track_caller]
+fn wait_for_successful_exit(status: &mpsc::Receiver<Option<ExitStatus>>) {
+    let exit = wait_for_exit(status);
+    assert!(exit.success(), "{exit}");
+}
+
+#[track_caller]
+fn wait_for_failed_exit(status: &mpsc::Receiver<Option<ExitStatus>>) {
+    let exit = wait_for_exit(status);
+    assert_eq!(exit.signal(), None);
+    assert_eq!(exit.exit_code(), 1);
 }
 
 fn answer_da1(
@@ -564,7 +572,7 @@ fn spawn_selftest(
     Pty,
     PtyWriter,
     PtyReader,
-    mpsc::Receiver<Result<(), String>>,
+    mpsc::Receiver<Option<ExitStatus>>,
 ) {
     let (completed, status) = mpsc::channel();
     let environment = [("TERM".into(), "xterm-256color".into())];
@@ -582,12 +590,7 @@ fn spawn_selftest(
         },
         Arc::new(OnceLock::from(thread::current())),
         move |_, exit| {
-            let result = match exit {
-                Some(exit) if exit.success() => Ok(()),
-                Some(exit) => Err(exit.to_string()),
-                None => Err(String::from("selftest41 exit status was unavailable")),
-            };
-            let _ = completed.send(result);
+            let _ = completed.send(exit);
         },
     )
     .unwrap();

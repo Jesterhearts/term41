@@ -3015,12 +3015,21 @@ printf prefix
                 child: process,
                 reaped: false,
             };
-            thread::sleep(Duration::from_millis(100));
+            // Wait for more than the console startup sequences without draining
+            // the pipe.
+            let deadline = Instant::now() + TEST_TIMEOUT;
+            while output.queued_bytes().unwrap() < 4096 {
+                assert!(
+                    Instant::now() < deadline,
+                    "ConPTY output did not accumulate"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
             drop(child);
-            finished.send(()).unwrap();
             drop((console, output, input));
+            finished.send(()).unwrap();
         });
-        done.recv_timeout(TEST_TIMEOUT).unwrap();
+        done.recv_timeout(TEST_TIMEOUT * 2).unwrap();
         worker.join().unwrap();
     }
 

@@ -157,6 +157,30 @@ pub(crate) struct Output {
 }
 
 impl Output {
+    #[cfg(test)]
+    pub(crate) fn queued_bytes(&self) -> io::Result<u32> {
+        use std::ptr::null_mut;
+
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+        let mut available = 0;
+        // The borrowed pipe stays open. Only the byte count is requested.
+        let ok = unsafe {
+            PeekNamedPipe(
+                raw(&self.pipe),
+                null_mut(),
+                0,
+                null_mut(),
+                &mut available,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(available)
+    }
+
     pub(super) fn open() -> io::Result<(Self, OwnedHandle)> {
         let (pipe, peer) = pipe_pair(false)?;
         Ok((
