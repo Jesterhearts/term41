@@ -20,6 +20,8 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   typeset -g __term41_prompt_suffix="%{"$'\e]133;B\a'"%}"
   typeset -g __term41_rprompt_prefix="%{"$'\e]133;R;start\a'"%}"
   typeset -g __term41_rprompt_suffix="%{"$'\e]133;R;end\a'"%}"
+  'builtin' 'typeset' -g +x __term41_prompt_prefix __term41_prompt_suffix \
+    __term41_rprompt_prefix __term41_rprompt_suffix
 
   __term41_percent_encode() {
     emulate -L zsh
@@ -102,12 +104,19 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
     fi
     __term41_prompt_serial=$((__term41_prompt_serial + 1))
     local __term41_start=$'\e]133;A;zsh='"$__term41_prompt_serial"$'\a'
+    'builtin' 'typeset' +x __term41_start
     if [[ -o prompt_percent ]]; then
       __term41_prompt_prefix="%{$__term41_start%}"
       local __term41_left=${PROMPT-%m%# }
+      'builtin' 'typeset' +x __term41_left
       PROMPT="$__term41_prompt_prefix${__term41_left//"$__term41_prompt_suffix"/}$__term41_prompt_suffix"
       if [[ -n ${RPROMPT:-} && $RPROMPT != *']133;R;'* ]]; then
         RPROMPT="$__term41_rprompt_prefix$RPROMPT$__term41_rprompt_suffix"
+      fi
+      # Keep tagged prompts out of nested shells, even with allexport.
+      'builtin' 'typeset' -g +x PROMPT PS1
+      if [[ ${RPROMPT:-} == *"$__term41_rprompt_prefix"* || ${RPROMPT:-} == *"$__term41_rprompt_suffix"* ]]; then
+        'builtin' 'typeset' -g +x RPROMPT RPS1
       fi
     else
       __term41_prompt_prefix=
@@ -119,6 +128,8 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
         RPROMPT=${RPROMPT//"$__term41_rprompt_suffix"/}
       fi
     fi
+    # allexport can restore the export flag on each assignment.
+    'builtin' 'typeset' -g +x __term41_prompt_prefix
     __term41_zsh_history_filtered=
     __term41_emit_cwd
     if __term41_has_history_filter; then
@@ -385,7 +396,12 @@ exit 0
         fs::write(home.join(".zshenv"), "setopt allexport\n").unwrap();
         fs::write(
             home.join(".zshrc"),
-            "HISTFILE=$HOME/history\nHISTSIZE=100\nSAVEHIST=100\n",
+            r#"HISTFILE=$HOME/history
+HISTSIZE=100
+SAVEHIST=100
+export PROMPT='parent> '
+RPROMPT='right>'
+"#,
         )
         .unwrap();
         fs::write(
@@ -397,6 +413,15 @@ exit 0
         fs::write(
             &parent_input,
             r#"[[ -o allexport ]] || exit 90
+"$TERM41_TEST_PROGRAM" -dfi > /dev/null 2> "$TERM41_TEST_INSTALL/plain-stderr" <<'PLAIN_CHILD' || exit 91
+print -ru2 -- "plain-child:$RPROMPT"
+for parameter in __term41_prompt_prefix __term41_prompt_suffix __term41_rprompt_prefix __term41_rprompt_suffix; do
+  if [[ -v $parameter ]]; then
+    print -ru2 -- "inherited marker: $parameter"
+  fi
+done
+exit 0
+PLAIN_CHILD
 ZDOTDIR="$TERM41_TEST_INSTALL" TERM41_ZSH_HOOK="$TERM41_TEST_INSTALL/term41.zsh" __TERM41_ZDOTDIR_SET=0 "$TERM41_TEST_PROGRAM" -ldi < "$TERM41_TEST_INSTALL/child-input"
 exit $?
 "#,
@@ -421,6 +446,13 @@ exit $?
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         let token = installed.prompt_token().unwrap();
+        let plain_stderr = fs::read_to_string(fixtures.join("plain-stderr")).unwrap();
+        assert!(!plain_stderr.contains("\x1b]133;"), "{plain_stderr:?}");
+        assert!(plain_stderr.contains("plain-child:\n"), "{plain_stderr:?}");
+        assert!(
+            !plain_stderr.contains("inherited marker:"),
+            "{plain_stderr:?}"
+        );
         assert!(stdout.contains("child-output\n"), "{stdout:?}");
         assert_eq!(
             stdout
