@@ -49,6 +49,8 @@ const IDLE_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const CHECK_INTERVAL: Duration = Duration::from_millis(20);
 const MAX_MESSAGE_BYTES: u64 = 128 * 1024;
 
+/// Run one worker until its input closes or supervision fails.
+/// This blocks the calling thread and must run outside a Tokio runtime.
 pub fn supervise(
     executable: &Path,
     script_path: &Path,
@@ -496,6 +498,9 @@ impl Drop for ScriptChild {
     }
 }
 
+/// Handle a worker invocation using arguments after the executable name.
+/// Return `None` for ordinary launches. Otherwise the host should exit with
+/// the returned status, including on malformed worker arguments.
 pub fn run_script_worker(args: &[OsString]) -> Option<std::process::ExitCode> {
     if args.first().is_none_or(|arg| arg != WORKER_ARG) {
         return None;

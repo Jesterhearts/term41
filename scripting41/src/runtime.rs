@@ -1,3 +1,5 @@
+mod discovery;
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -9,18 +11,19 @@ use std::sync::mpsc;
 
 use arc_swap::ArcSwap;
 use config41::ScriptPermissions;
+use discovery::Discovery;
+use discovery::DiscoveryUpdate;
+use discovery::ScriptSource;
 
 use crate::ScriptFile;
 use crate::ScriptInput;
 use crate::ScriptOutput;
 use crate::StatusText;
 use crate::worker;
-mod discovery;
-use discovery::Discovery;
-use discovery::DiscoveryUpdate;
-use discovery::ScriptSource;
+
 static LIVE_SUPERVISORS: AtomicUsize = AtomicUsize::new(0);
 
+/// Whether any script supervisor in this process is still running.
 pub fn script_cleanup_pending() -> bool {
     LIVE_SUPERVISORS.load(Ordering::Acquire) != 0
 }
@@ -104,6 +107,7 @@ impl ScriptHandle {
     }
 }
 
+/// Tracks discovery, worker mailboxes and saved status for one host.
 #[derive(Default)]
 pub struct ScriptRuntime {
     // Name order keeps output priority independent of read completion order.
@@ -113,6 +117,8 @@ pub struct ScriptRuntime {
 }
 
 impl ScriptRuntime {
+    /// Start discovery in the background. A missing directory setting disables
+    /// scripts.
     pub fn discover(
         scripts_dir: Option<PathBuf>,
         permissions: &BTreeMap<String, ScriptPermissions>,
@@ -123,6 +129,7 @@ impl ScriptRuntime {
         runtime
     }
 
+    /// Request a rescan and drop handles with changed permissions immediately.
     pub fn reload(
         &mut self,
         scripts_dir: Option<PathBuf>,
@@ -201,6 +208,9 @@ impl ScriptRuntime {
         }
     }
 
+    /// Collect discovery results and send the current snapshot without waiting
+    /// for replies. The first matching title and status in script name order
+    /// win independently. Worker errors are logged when they change.
     pub fn update(
         &mut self,
         mut input: ScriptInput,
@@ -241,10 +251,12 @@ impl ScriptRuntime {
         delivered
     }
 
+    /// Return true when there are no script handles or pending discovery tasks.
     pub fn is_empty(&self) -> bool {
         self.scripts.is_empty() && !self.discovery.is_pending()
     }
 
+    /// Discard saved status when the host closes a tab.
     pub fn forget_tab(
         &mut self,
         tab_id: u64,
@@ -286,6 +298,8 @@ impl ScriptRuntime {
     }
 }
 
+/// Return the current program's launch path, or an error if it cannot be
+/// located.
 pub fn worker_executable() -> std::io::Result<PathBuf> {
     if cfg!(target_os = "linux") {
         // Resolving the link would lose access to the running image after

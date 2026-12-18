@@ -1,4 +1,9 @@
 //! Discover Lua scripts and run each in a supervised worker process.
+//!
+//! The host doubles as the worker executable. Call [`run_script_worker`] before
+//! starting the UI. In the UI process, call [`ScriptRuntime::update`] when the
+//! active tab changes or a worker wakes the host.
+
 mod runtime;
 mod sandbox;
 mod terminal_api;
@@ -19,9 +24,11 @@ const MAX_SCRIPT_SOURCE_BYTES: usize = 1024 * 1024;
 
 /// Wake the host when a script publishes output or discovery makes progress.
 pub trait ScriptWake: Send + Sync {
+    /// Schedule a host update. Workers can call this from background threads.
     fn notify(&self);
 }
 
+/// Snapshot of the active tab sent to a script.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptInput {
     pub tab_id: u64,
@@ -33,6 +40,7 @@ pub struct ScriptInput {
     pub active_tab_index: usize,
 }
 
+/// A worker reply or the merged display changes returned by the runtime.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptOutput {
     tab_id: u64,
@@ -42,6 +50,7 @@ pub struct ScriptOutput {
     pub error: Option<String>,
 }
 
+/// How to combine script text with the host's status line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StatusText {
     Replace(String),
