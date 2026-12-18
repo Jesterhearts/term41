@@ -127,6 +127,7 @@ pub(crate) fn present_startup_frame(
                 let mut state = host.render.input_state.lock();
                 state.last_presented_tab = None;
                 state.presented_tab_bar = None;
+                state.image_tooltips_possible = false;
             }
             return finish_software_presentation(&mut host.startup, window, delay);
         }
@@ -230,6 +231,7 @@ pub(crate) fn present_startup_frame(
             let mut state = host.render.input_state.lock();
             state.last_presented_tab = Some(tab_id);
             state.presented_tab_bar = Some(tab_bar);
+            state.image_tooltips_possible = frame.image_tooltips_possible();
         }
         if frame.acknowledge_launch(&mut host.startup.launch_presented) {
             host.render

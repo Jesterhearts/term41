@@ -438,6 +438,9 @@ pub(crate) struct InputState {
     pub(crate) gutter_width: u32,
     pub(crate) hovered_tab_bar_button: Option<renderer::TabBarHover>,
     pub(crate) image_hover_pointer: Option<(f32, f32)>,
+    /// Keep tracking motion while either a visible or pending frame can show a
+    /// tooltip.
+    pub(crate) image_tooltips_possible: bool,
     pub(crate) tab_context_menu: Option<TabContextMenu>,
     pub(crate) gutter_popup: Option<renderer::GutterPopup>,
     pub(crate) recording_popup: Option<RecordingPopupView>,
@@ -544,7 +547,7 @@ impl InputState {
         })
     }
 
-    fn tooltip_pointer(&self) -> Option<(f32, f32)> {
+    pub(super) fn tooltip_pointer(&self) -> Option<(f32, f32)> {
         self.image_hover_pointer.filter(|_| {
             self.tab_drag.is_none()
                 && self.tab_drop_slot.is_none()
@@ -1156,6 +1159,7 @@ mod tests {
             gutter_width: 0,
             hovered_tab_bar_button: Some(renderer::TabBarHover::Tab(0)),
             image_hover_pointer: Some((12.0, 40.0)),
+            image_tooltips_possible: true,
             tab_context_menu: None,
             gutter_popup: None,
             recording_popup: None,

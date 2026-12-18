@@ -240,6 +240,7 @@ struct TabPresentation {
     frame: PreparedTerminalFrame,
     tab_bar: PresentedTabBar,
     spark: bool,
+    image_tooltips_possible: bool,
 }
 
 pub struct RenderHost {
@@ -437,6 +438,12 @@ impl PreparedTerminalFrame {
                 interaction.overlays.preedit = None;
             }
         }
+    }
+
+    pub(crate) fn image_tooltips_possible(&self) -> bool {
+        !self.is_pending_snapshot()
+            && self.source != TerminalFrameSource::RetainedAfterWorkerFailure
+            && self.scene.images.iter().any(|image| image.name.is_some())
     }
 
     pub(crate) fn commit_if_presented(
@@ -1234,6 +1241,7 @@ impl RenderHost {
             self.active_tab_id = self.tabs[0].id;
         }
         self.sync_tab_font_dimensions();
+        self.sync_snapshot_visibility();
         self.sync_active_input_tab();
     }
 
@@ -2129,6 +2137,7 @@ impl RenderHost {
         let mut state = self.input_state.lock();
         state.last_presented_tab = None;
         state.presented_tab_bar = None;
+        state.image_tooltips_possible = false;
     }
 
     #[cfg(feature = "hardware-accelerated")]
@@ -2169,17 +2178,6 @@ impl RenderHost {
             script_output.title.as_deref(),
         );
 
-        let mut interaction =
-            InteractionPresentation::capture(&self.input_state.lock(), Some(active_tab_id));
-        let controls = WindowControls {
-            hovered: interaction.hovered_button,
-            maximized: self.window.as_ref().is_some_and(|w| w.is_maximized()),
-            tab_menu: interaction
-                .tab_context_menu
-                .as_ref()
-                .map(|m| (m.x, m.hovered_item)),
-        };
-
         // Check for a newer publication after preparing chrome, without
         // waiting for another snapshot reader.
         let newest = tab
@@ -2198,6 +2196,22 @@ impl RenderHost {
                 .as_ref()
                 .map(|status| (status, self.script_status_generation)),
         );
+        let image_tooltips_possible = frame.image_tooltips_possible();
+        let mut interaction = {
+            let mut state = self.input_state.lock();
+            // A pointer move after this capture must wake the renderer even
+            // before the first frame with a named image reaches the screen.
+            state.image_tooltips_possible |= image_tooltips_possible;
+            InteractionPresentation::capture(&state, Some(active_tab_id))
+        };
+        let controls = WindowControls {
+            hovered: interaction.hovered_button,
+            maximized: self.window.as_ref().is_some_and(|w| w.is_maximized()),
+            tab_menu: interaction
+                .tab_context_menu
+                .as_ref()
+                .map(|m| (m.x, m.hovered_item)),
+        };
         frame.filter_interaction(&mut interaction);
         let mode = frame.mode();
         let frozen = mode.is_frozen();
@@ -2243,6 +2257,7 @@ impl RenderHost {
             id: active_tab_id,
             route: tab.route.clone(),
             frame,
+            image_tooltips_possible,
             spark: tab_spark_animates(
                 &tab_infos,
                 (width as f32, self.window_size.1 as f32),
@@ -2281,6 +2296,7 @@ impl RenderHost {
             frame,
             tab_bar,
             spark,
+            image_tooltips_possible,
         } = tab;
         frame.commit_if_presented(&route, true);
         self.tab_spark_visible = spark;
@@ -2290,6 +2306,7 @@ impl RenderHost {
             let mut state = self.input_state.lock();
             state.last_presented_tab = Some(active_tab_id);
             state.presented_tab_bar = Some(tab_bar);
+            state.image_tooltips_possible = image_tooltips_possible;
         }
         if frame.acknowledge_launch(&mut self.launch_presented) {
             tracing::debug!("Presented first GPU frame");
@@ -2409,7 +2426,15 @@ impl RenderHost {
     }
 
     fn sync_input_state(&mut self) {
+        self.sync_snapshot_visibility();
         self.sync_input_state_with_editor_config(CommandEditorConfigSync::PreserveRuntimeEnabled);
+    }
+
+    fn sync_snapshot_visibility(&self) {
+        for tab in &self.tabs {
+            tab.route
+                .set_snapshot_foreground(tab.id == self.active_tab_id, &tab.snapshot_output);
+        }
     }
 
     fn sync_input_state_with_editor_config(
@@ -2551,6 +2576,8 @@ impl RenderHost {
         close_endpoint: bool,
     ) -> Tab {
         let tab = self.tabs.remove(idx);
+        tab.route
+            .set_snapshot_foreground(true, &tab.snapshot_output);
         self.scripts.forget_tab(tab.id.0);
         if close_endpoint {
             self.proxy
@@ -2603,7 +2630,10 @@ impl Drop for RenderHost {
             if let Some(slot) = slot.upgrade()
                 && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
             {
-                slot.return_from_renderer(self.tabs.remove(index));
+                let tab = self.tabs.remove(index);
+                tab.route
+                    .set_snapshot_foreground(true, &tab.snapshot_output);
+                slot.return_from_renderer(tab);
             }
         }
     }
@@ -2613,7 +2643,6 @@ impl Drop for RenderHost {
 #[test]
 fn startup_snapshot_redraws_switch_to_the_renderer_at_tab_handoff() {
     use crate::app::AppEvent;
-    use crate::session::notify_snapshot_ready;
     use crate::window_host::headless_host;
 
     let (mut host, messages) = headless_host();
@@ -2621,12 +2650,13 @@ fn startup_snapshot_redraws_switch_to_the_renderer_at_tab_handoff() {
     let mut renderer = test_support::connect_renderer(&mut host, id);
     let (tab, endpoint, _reader) = test_support::test_tab_pty(id, "exec cat");
     let route = tab.route.clone();
+    let snapshots = tab.snapshot_output.clone();
     {
         let mut view = route.view.lock();
         view.renderer = host.render.thread_handle.clone();
         view.startup_redraw = Some(host.render.event_proxy.clone());
-        notify_snapshot_ready(&view);
     }
+    route.notify_published_snapshot(&snapshots);
     assert!(matches!(
         messages.try_recv(),
         Ok(AppEvent::Window(_, WindowMessage::RequestStartupRedraw))
@@ -2645,7 +2675,7 @@ fn startup_snapshot_redraws_switch_to_the_renderer_at_tab_handoff() {
 
     host.render.thread_handle.take_request();
     for _ in 0..3 {
-        notify_snapshot_ready(&route.view.lock());
+        route.notify_published_snapshot(&snapshots);
     }
     assert_eq!(
         host.render.thread_handle.take_request(),
@@ -2655,6 +2685,68 @@ fn startup_snapshot_redraws_switch_to_the_renderer_at_tab_handoff() {
         event,
         AppEvent::Window(_, WindowMessage::RequestStartupRedraw)
     )));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn background_snapshots_wake_for_tab_header_changes_and_resume_on_activation() {
+    use term41::Redraw;
+    use terminal41::TerminalProcessor;
+    use terminal41::publish_terminal_snapshot;
+    use terminal41::terminal_snapshot_buffer;
+
+    let (mut host, _) = crate::window_host::headless_host();
+    let [first, second] = [TabId(1), TabId(2)];
+    let mut renderer = test_support::connect_renderer(&mut host, first);
+    let (mut tab, _endpoint, _reader) = test_support::test_tab_pty(second, "exec cat");
+    let (other_tab, _other_endpoint, _other_reader) = test_support::test_tab_pty(first, "exec cat");
+    let (mut publisher, snapshots) = terminal_snapshot_buffer(&mut tab.terminal.lock());
+    tab.snapshot_output = Arc::new(Mutex::new(snapshots));
+    let (terminal, route, output) = (
+        tab.terminal.clone(),
+        tab.route.clone(),
+        tab.snapshot_output.clone(),
+    );
+    route.view.lock().renderer = host.render.thread_handle.clone();
+    renderer.accept_startup_tabs(vec![other_tab, tab]);
+    host.render.thread_handle.take_request();
+
+    let mut processor = TerminalProcessor::new();
+    let mut publish = |bytes: &[u8]| {
+        {
+            let mut terminal = terminal.lock();
+            processor.process_bytes(&mut terminal, bytes);
+            publish_terminal_snapshot(&mut terminal, &mut publisher);
+        }
+        route.notify_published_snapshot(&output);
+        host.render.thread_handle.take_request()
+    };
+    assert_eq!(publish(b"background"), Redraw::None);
+    assert_eq!(publish(b"\x1b]2;Build\x07"), Redraw::Snapshot);
+    assert_eq!(publish(b"\x1b]2;Build\x07"), Redraw::None);
+    assert_eq!(publish(b"\x1b]9;4;1;42\x07"), Redraw::Snapshot);
+    assert_eq!(publish(b" output"), Redraw::None);
+    assert_eq!(publish(b"\x1b]9;4;0\x07"), Redraw::Snapshot);
+
+    renderer.activate_tab_idx(1);
+    {
+        let mut snapshot = output.lock();
+        let snapshot = snapshot.read();
+        assert_eq!(snapshot.current_title.as_deref(), Some("Build"));
+        assert_eq!(snapshot.rows[0].cells[0], "b");
+        assert_eq!(snapshot.rows[0].cells[11], "o");
+    }
+    assert_eq!(publish(b" now active"), Redraw::Snapshot);
+
+    renderer.activate_tab_idx(0);
+    assert_eq!(publish(b" after switching away"), Redraw::None);
+
+    let detached = renderer.take_tab(1, false);
+    let target_wake = Arc::new(term41::RenderWake::default());
+    route.view.lock().renderer = target_wake.clone();
+    assert_eq!(publish(b" during transfer"), Redraw::None);
+    assert_eq!(target_wake.take_request(), Redraw::Snapshot);
+    assert_eq!(detached.id, second);
 }
 
 #[cfg(feature = "hardware-accelerated")]

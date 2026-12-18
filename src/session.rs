@@ -152,6 +152,7 @@ pub(crate) struct SessionRequest {
 /// The terminal and child watcher outlive changes in render ownership.
 pub(crate) struct SessionRoute {
     pub(crate) view: Mutex<SessionView>,
+    pub(crate) background_header: Mutex<Option<TabHeader>>,
     /// The last complete scene survives surface replacement and tab moves.
     pub(crate) presented: Mutex<Option<PresentedTerminalScene>>,
     pub(crate) captured_selection: Mutex<Option<Arc<terminal41::selection::CapturedSelection>>>,
@@ -173,6 +174,40 @@ pub(crate) struct PresentedTerminalScene {
 }
 
 impl SessionRoute {
+    pub(crate) fn set_snapshot_foreground(
+        &self,
+        foreground: bool,
+        snapshots: &Mutex<terminal41::TermSnapshotOutput>,
+    ) {
+        let mut header = self.background_header.lock();
+        if foreground {
+            *header = None;
+        } else if header.is_none() {
+            // The renderer will read at least this publication on the frame
+            // that switches tabs. Later changes must wake it again.
+            *header = Some(TabHeader::from_snapshot(snapshots.lock().read()));
+        }
+    }
+
+    pub(crate) fn notify_published_snapshot(
+        &self,
+        snapshots: &Mutex<terminal41::TermSnapshotOutput>,
+    ) {
+        let mut header = self.background_header.lock();
+        let view = self.view.lock();
+        if view.startup_redraw.is_none()
+            && let Some(previous) = header.as_mut()
+        {
+            let mut output = snapshots.lock();
+            let snapshot = output.read();
+            if previous.title == snapshot.current_title && previous.activity == snapshot.activity {
+                return;
+            }
+            *previous = TabHeader::from_snapshot(snapshot);
+        }
+        notify_snapshot_ready(&view);
+    }
+
     pub(crate) fn commit_presentation(
         &self,
         scene: PresentedTerminalScene,
@@ -320,6 +355,20 @@ pub(crate) struct SessionView {
     pub(crate) startup_redraw: Option<WindowProxy>,
 }
 
+pub(crate) struct TabHeader {
+    title: Option<String>,
+    activity: Option<terminal41::TabActivity>,
+}
+
+impl TabHeader {
+    fn from_snapshot(snapshot: &terminal41::TermSnapshot) -> Self {
+        Self {
+            title: snapshot.current_title.clone(),
+            activity: snapshot.activity.clone(),
+        }
+    }
+}
+
 pub(crate) fn notify_snapshot_ready(view: &SessionView) {
     if let Some(proxy) = &view.startup_redraw {
         proxy.send_event(WindowMessage::RequestStartupRedraw);
@@ -438,6 +487,7 @@ pub(crate) fn spawn_session(
     let terminal_thread = Arc::new(TerminalThread::new());
     let terminal_thread_handle = terminal_thread.wake.clone();
     let route = Arc::new(SessionRoute {
+        background_header: Mutex::default(),
         presented: Mutex::default(),
         captured_selection: Default::default(),
         view: Mutex::new(SessionView {
@@ -517,6 +567,7 @@ pub(crate) fn spawn_session(
     let resize_terminal = terminal.clone();
     let resize_pty = pty.geometry_resize_handle();
     let snapshot_route = route.clone();
+    let published_snapshots = snapshot_output.clone();
     let effects_route = route.clone();
     let drain_route = route.clone();
     let foreground = pty.foreground();
@@ -535,7 +586,7 @@ pub(crate) fn spawn_session(
             pty_reader,
             snapshot_publisher,
             Box::new(move || {
-                notify_snapshot_ready(&snapshot_route.view.lock());
+                snapshot_route.notify_published_snapshot(&published_snapshots);
             }),
             Box::new(move |bytes| {
                 #[cfg(target_os = "linux")]

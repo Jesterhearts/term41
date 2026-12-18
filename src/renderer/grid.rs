@@ -205,6 +205,7 @@ mod tests {
             window_sync_epoch: 0,
             terminal_thread,
             route: Arc::new(crate::session::SessionRoute {
+                background_header: Default::default(),
                 presented: Mutex::default(),
                 captured_selection: Default::default(),
                 view: Mutex::new(crate::session::SessionView {

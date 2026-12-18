@@ -388,6 +388,7 @@ fn test_pty_with_options(
         shell_history: Default::default(),
         launch_umask: None,
         route: Arc::new(crate::session::SessionRoute {
+            background_header: Default::default(),
             presented: Default::default(),
             captured_selection: Default::default(),
             view: crate::session::SessionView {

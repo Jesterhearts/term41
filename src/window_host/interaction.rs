@@ -246,6 +246,16 @@ pub(crate) fn update_gutter_popup(
 }
 
 impl WindowHost {
+    pub(super) fn redraw_pointer(&self) {
+        redraw_interaction(
+            &self.input,
+            &self.render,
+            &self.startup,
+            self.window.as_ref(),
+            None,
+        );
+    }
+
     pub(super) fn redraw_after_forwarded_key(
         &self,
         snapshot_tab: Option<TabId>,

@@ -109,7 +109,7 @@ pub(crate) fn update_permission_hover(
     if modal.hovered != hovered {
         modal.hovered = hovered;
         drop(state);
-        host.notify_interaction_changed();
+        host.redraw_pointer();
     }
 }
 

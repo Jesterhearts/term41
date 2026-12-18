@@ -104,12 +104,14 @@ pub(crate) fn handle_cursor_moved(
         }
         return;
     }
-    let (tab_drag, pointer_moved) = {
+    let (tab_drag, image_hover_changed) = {
         let mut state = host.render.input_state.lock();
-        let pointer = Some((x as f32, y as f32));
-        let pointer_moved = state.image_hover_pointer != pointer;
-        state.image_hover_pointer = pointer;
-        (state.tab_drag, pointer_moved)
+        let old_tooltip = state.tooltip_pointer();
+        state.image_hover_pointer = Some((x as f32, y as f32));
+        (
+            state.tab_drag,
+            state.image_tooltips_possible && old_tooltip != state.tooltip_pointer(),
+        )
     };
     let hit = pointer_hit_at(host);
     let hovered_button = if tab_drag.is_none() && !matches!(hit, PointerHit::Popup(_)) {
@@ -117,9 +119,7 @@ pub(crate) fn handle_cursor_moved(
     } else {
         None
     };
-    if update_hovered_tab_bar_button(&host.render, hovered_button) {
-        host.notify_interaction_changed();
-    }
+    let tab_hover_changed = update_hovered_tab_bar_button(&host.render, hovered_button);
 
     let menu_hover_changed = {
         let mut state = host.render.input_state.lock();
@@ -142,10 +142,13 @@ pub(crate) fn handle_cursor_moved(
         }
         changed
     };
+    let hover_changed = tab_hover_changed || menu_hover_changed || image_hover_changed;
 
     if matches!(hit, PointerHit::Popup(_)) {
         host.mouse.last_motion_position = None;
-        host.notify_interaction_changed();
+        if hover_changed {
+            host.redraw_pointer();
+        }
         return;
     }
 
@@ -155,7 +158,7 @@ pub(crate) fn handle_cursor_moved(
         if in_bar && let Some(w) = &host.window {
             w.set_cursor(winit::window::CursorIcon::Grabbing);
         }
-        host.notify_interaction_changed();
+        host.redraw_pointer();
         return;
     }
 
@@ -164,6 +167,9 @@ pub(crate) fn handle_cursor_moved(
 
     if !active_mouse_tab_is_presented(host) {
         host.mouse.last_motion_position = None;
+        if hover_changed {
+            host.redraw_pointer();
+        }
         return;
     }
 
@@ -179,11 +185,12 @@ pub(crate) fn handle_cursor_moved(
         return;
     }
 
+    if hover_changed {
+        host.redraw_pointer();
+    }
+
     if over_status || matches!(hit, PointerHit::Find(_)) {
         host.mouse.last_motion_position = None;
-        if menu_hover_changed || over_status && pointer_moved {
-            host.notify_interaction_changed();
-        }
         return;
     }
 
@@ -192,9 +199,6 @@ pub(crate) fn handle_cursor_moved(
     {
         let motion_position = mouse_motion_position_key(host, pos);
         if host.mouse.last_motion_position == Some(motion_position) {
-            if pointer_moved {
-                host.notify_interaction_changed();
-            }
             return;
         }
         let buttons = &host.mouse.mouse_buttons;
@@ -236,7 +240,6 @@ pub(crate) fn handle_cursor_moved(
     }
 
     host.mouse.last_motion_position = None;
-    host.notify_interaction_changed();
 }
 
 pub(crate) fn right_click_command_editor(host: &mut WindowHost) -> bool {
@@ -2368,6 +2371,89 @@ mod tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cursor_motion_only_wakes_for_visible_hover_or_selection_changes() {
+        use std::future::Future;
+        use std::task::Context;
+        use std::task::Waker;
+
+        use term41::Redraw;
+
+        use crate::window_host::test_support::headless_host;
+        use crate::window_host::test_support::test_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"some text");
+        let (mut endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
+        let snapshot_wake = Arc::new(tokio::sync::Notify::new());
+        endpoint.terminal_thread = snapshot_wake.clone().into();
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_count = 1;
+            state.last_presented_tab = Some(tab);
+        }
+        let took_snapshot_wake = || {
+            std::pin::pin!(snapshot_wake.notified())
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        };
+        let redraw = host.render.thread_handle.clone();
+        let tab_bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size.1 = tab_bar + 24 * 16;
+        // The main screen bottom-aligns its single rendered row.
+        let text_y = f64::from(host.metrics.window_size.1 - 8);
+        for x in [10.0, 12.0, 16.0] {
+            handle_cursor_moved(&mut host, x, text_y, false);
+            assert_eq!(redraw.take_request(), Redraw::None);
+            assert!(!took_snapshot_wake());
+        }
+        assert_eq!(
+            host.render.input_state.lock().image_hover_pointer,
+            Some((16.0, text_y as f32))
+        );
+
+        let layout = build_tab_bar_layout(1, host.metrics.window_size.0 as f32, 8.0);
+        let button = layout.buttons[2];
+        let chrome_x = f64::from(button.x + button.width / 2.0);
+        handle_cursor_moved(&mut host, chrome_x, 1.0, false);
+        assert_eq!(redraw.take_request(), Redraw::Immediate);
+        handle_cursor_moved(&mut host, chrome_x, 2.0, false);
+        assert_eq!(redraw.take_request(), Redraw::None);
+        assert!(!took_snapshot_wake());
+
+        host.render.input_state.lock().image_tooltips_possible = true;
+        handle_cursor_moved(&mut host, 10.0, text_y, false);
+        assert_eq!(redraw.take_request(), Redraw::Immediate);
+        handle_cursor_moved(&mut host, 12.0, text_y, false);
+        assert_eq!(redraw.take_request(), Redraw::Immediate);
+        handle_cursor_moved(&mut host, 12.0, text_y, false);
+        assert_eq!(redraw.take_request(), Redraw::None);
+        assert!(!took_snapshot_wake());
+
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        assert!(host.mouse.left_drag_active);
+        assert!(
+            host.input.endpoints[&tab]
+                .terminal
+                .lock()
+                .selection()
+                .is_some()
+        );
+        redraw.take_request();
+        took_snapshot_wake();
+        handle_cursor_moved(&mut host, 42.0, text_y, false);
+        assert!(host.mouse.selection_drag_moved);
+        assert_eq!(redraw.take_request(), Redraw::Immediate);
+        assert!(took_snapshot_wake());
+    }
 
     #[test]
     fn palette_click_cancels_if_the_row_changes_or_the_cursor_leaves() {
