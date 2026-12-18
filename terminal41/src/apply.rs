@@ -444,8 +444,10 @@ fn apply_classified(
         terminal.clear_selection();
         terminal.shell_prompt_trust.clear_right_prompt();
     }
-    if terminal.on_alt_screen != was_on_alt_screen {
+    if std::mem::take(&mut terminal.active.switched_or_reset) {
         terminal.images.screen_epoch = terminal.images.screen_epoch.wrapping_add(1);
+    }
+    if terminal.on_alt_screen != was_on_alt_screen {
         terminal.clear_selection();
         terminal.shell_prompt_trust.reset_prompt_for_screen_switch();
     }

@@ -60,17 +60,14 @@ pub(super) fn apply(
         }
         _ if !allow_host_resize => None,
         ResizeCsiAction::Columns(cols @ (80 | 132)) => {
-            let cols = u32::from(cols);
             let old_cols = screens.viewport.cols;
             // DECSCPP selects the column mode without DECCOLM's screen clear.
-            if cols == 132 {
-                // If the host already chose 132 columns, reset to the DEC
-                // default.
-                let reset_cols = if old_cols == 132 { 80 } else { old_cols };
-                modes.deccolm_saved_cols.get_or_insert(reset_cols);
+            let selection = if cols == 132 {
+                ColumnSelection::Wide
             } else {
-                modes.deccolm_saved_cols = None;
-            }
+                ColumnSelection::Standard
+            };
+            let cols = select_columns(selection, old_cols, &mut modes.deccolm_saved_cols);
             if cols == old_cols {
                 return None;
             }
@@ -89,6 +86,36 @@ pub(super) fn apply(
             resize_window_lines(screens, metadata, valid_page_lines(lines)?)
         }
         _ => None,
+    }
+}
+
+enum ColumnSelection {
+    Wide,
+    Standard,
+    Restore,
+}
+
+fn select_columns(
+    selection: ColumnSelection,
+    current_cols: u32,
+    saved_cols: &mut Option<u32>,
+) -> u32 {
+    match selection {
+        ColumnSelection::Wide => {
+            // If the host already chose 132 columns, use the DEC default on
+            // reset. Keep the first saved width until wide mode ends.
+            saved_cols.get_or_insert(if current_cols == 132 {
+                80
+            } else {
+                current_cols
+            });
+            132
+        }
+        ColumnSelection::Standard => {
+            *saved_cols = None;
+            80
+        }
+        ColumnSelection::Restore => saved_cols.take().unwrap_or(80),
     }
 }
 
@@ -238,13 +265,16 @@ pub(super) fn apply_deccolm(
     if !modes.allow_deccolm || enable == modes.deccolm_saved_cols.is_some() {
         return;
     }
-    let old_cols = screens.viewport.cols;
-    let new_cols = if enable {
-        modes.deccolm_saved_cols = Some(old_cols);
-        132
+    let selection = if enable {
+        ColumnSelection::Wide
     } else {
-        modes.deccolm_saved_cols.take().unwrap_or(old_cols)
+        ColumnSelection::Restore
     };
+    let new_cols = select_columns(
+        selection,
+        screens.viewport.cols,
+        &mut modes.deccolm_saved_cols,
+    );
     *pending_resize = Some(resize_host_columns(
         screens,
         metadata,
@@ -332,15 +362,36 @@ mod tests {
     }
 
     #[test]
-    fn deccolm_reset_restores_original_width() {
-        let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.allow_host_resize();
-        term.process(b"\x1b[?40h");
-        term.process(b"\x1b[?3h\x1b[?3h");
-        assert_eq!(term.viewport.cols, 132);
-        term.process(b"\x1b[?3l");
-        assert_eq!(term.viewport.cols, 80);
-        assert_eq!(term.active.cursor.row, 0);
+    fn column_mode_entry_paths_share_the_saved_reset_width() {
+        for (start_cols, reset_cols) in [(80, 80), (100, 100), (132, 80)] {
+            for (enable, clears) in [(b"\x1b[?3h".as_slice(), true), (b"\x1b[132$|", false)] {
+                let mut term = TestTerm::new(start_cols, 24, 100, 16, 8);
+                term.allow_host_resize();
+                term.process(b"\x1b[?40h\x1b[?3$pold");
+                assert_eq!(term.take_pending_output(), b"\x1b[?3;2$y");
+
+                term.process(enable);
+                term.process(b"\x1b[?3$p");
+                assert_eq!(term.viewport.cols, 132);
+                assert_eq!(term.take_pending_output(), b"\x1b[?3;1$y");
+                assert_eq!(
+                    term.take_pending_host_resize(),
+                    (start_cols != 132 || clears).then_some((132, 24))
+                );
+                assert_eq!(term.row_text(0).trim_end(), if clears { "" } else { "old" });
+
+                term.process(b"\x1b[1;1Htext\x1b[?3h\x1b[132$|\x1b[?3$p");
+                assert_eq!(term.take_pending_output(), b"\x1b[?3;1$y");
+                assert_eq!(term.take_pending_host_resize(), None);
+                assert_eq!(term.row_text(0).trim_end(), "text");
+
+                term.process(b"\x1b[?3l\x1b[?3$p");
+                assert_eq!(term.viewport.cols, reset_cols);
+                assert_eq!(term.take_pending_host_resize(), Some((reset_cols, 24)));
+                assert_eq!(term.take_pending_output(), b"\x1b[?3;2$y");
+                assert_eq!(term.cursor(), (0, 0));
+            }
+        }
     }
 
     #[test]
@@ -488,15 +539,20 @@ mod tests {
     }
 
     #[test]
-    fn decscpp_updates_deccolm_mode_at_the_same_width() {
-        let mut term = TestTerm::new(132, 24, 100, 16, 8);
+    fn decscpp_80_selects_80_and_discards_the_saved_width() {
+        let mut term = TestTerm::new(100, 24, 100, 16, 8);
         term.allow_host_resize();
-        term.process(b"\x1b[?40h\x1b[132$|\x1b[?3$p");
-        assert_eq!(term.take_pending_output(), b"\x1b[?3;1$y");
-        assert_eq!(term.take_pending_host_resize(), None);
+        term.process(b"\x1b[?40htext\x1b[132$|");
+        assert_eq!(term.take_pending_host_resize(), Some((132, 24)));
+
+        term.process(b"\x1b[80$|\x1b[?3$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?3;2$y");
+        assert_eq!(term.take_pending_host_resize(), Some((80, 24)));
 
         term.process(b"\x1b[?3l");
-        assert_eq!(term.take_pending_host_resize(), Some((80, 24)));
+        assert_eq!(term.viewport.cols, 80);
+        assert_eq!(term.take_pending_host_resize(), None);
+        assert_eq!(term.row_text(0).trim_end(), "text");
     }
 
     #[test]

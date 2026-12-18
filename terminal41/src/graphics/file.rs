@@ -822,6 +822,35 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn deferred_file_display_is_invalidated_by_repeated_clearing_alt_entry() {
+        let path = write_temp_payload("repeated-alt-entry", &[255, 0, 0, 255]);
+        let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
+        let upload = format!("\x1b_Ga=T,t=f,f=32,s=1,v=1,i=47,C=1;{encoded}\x1b\\");
+        for mode in [47, 1047, 1049] {
+            let mut term = TestTerm::new_80x24();
+            let entry = format!("\x1b[?{mode}h");
+            term.process(entry.as_bytes());
+            term.process(upload.as_bytes());
+            let file = term.effects.kitty_file_requests.pop().unwrap().prepare();
+
+            term.process(entry.as_bytes());
+            assert!(term.on_alt_screen());
+            assert_eq!(term.cursor(), (0, 0));
+
+            let effects = term.inner.apply_prepared_kitty_file(file);
+            if mode == 47 {
+                assert_eq!(effects.host_bytes, b"\x1b_Gi=47;OK\x1b\\");
+                assert_eq!(visible_images(&term).len(), 1);
+            } else {
+                assert_eq!(effects.host_bytes, b"\x1b_Gi=47;ENOENT\x1b\\");
+                assert!(visible_images(&term).is_empty());
+                assert!(term.kitty_images().get(47).is_none());
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn deferred_virtual_upload_survives_cursor_movement() {
         let path = write_temp_payload("virtual-after-cursor-move", &[255, 0, 0, 255]);
         let encoded = BASE64.encode(path.to_string_lossy().as_bytes());

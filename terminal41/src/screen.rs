@@ -147,6 +147,9 @@ pub struct Screen {
     pub(crate) archive: CommandArchive,
     pub(crate) kitty_placements: image41::kitty::KittyPlacementLookup,
     pub(crate) is_alternate: bool,
+    /// Set by buffer switches and alternate entry resets until action
+    /// application invalidates deferred placements.
+    pub(super) switched_or_reset: bool,
     /// Whether `grid` is an explicit shell-integration command block.
     pub(crate) active_command_block_started: bool,
     /// Cursor position within the active visible display.
@@ -282,6 +285,7 @@ impl Screen {
             archive: CommandArchive::default(),
             kitty_placements: Default::default(),
             is_alternate: false,
+            switched_or_reset: false,
             active_command_block_started: false,
             cursor: Cursor::default(),
             fg,
@@ -1079,6 +1083,7 @@ fn reset_alt_entry_state(
     screen: &mut Screen,
     palette: &ColorPalette,
 ) {
+    screen.switched_or_reset = true;
     screen.active_display = ActiveDisplay::Main;
     screen.cursor = Cursor::default();
     screen.fg = screen.grid.default_fg;
@@ -1144,6 +1149,7 @@ fn switch_screen(
     }
     let total_rows = viewport.rows + status_line_rows(active);
     std::mem::swap(active, stash);
+    active.switched_or_reset = true;
     *on_alt = target_alt;
     viewport.rows = total_rows.saturating_sub(status_line_rows(active));
     let view = screen_viewport(active, viewport);
