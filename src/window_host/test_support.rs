@@ -375,6 +375,7 @@ fn test_pty_with_options(
         terminal_thread: thread,
         terminal_worker: Default::default(),
         writer,
+        pending_focus_report: None,
         foreground: pty.foreground(),
         #[cfg(unix)]
         job_watch: None,

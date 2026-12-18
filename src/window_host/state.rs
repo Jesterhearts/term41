@@ -285,6 +285,7 @@ pub(crate) struct InputEndpoint {
     pub(crate) terminal_thread: pty_pipe41::ConsumerWake,
     pub(crate) terminal_worker: std::sync::Weak<terminal41::TerminalThread>,
     pub(crate) writer: PtyWriter,
+    pub(crate) pending_focus_report: Option<super::input::PendingFocusReport>,
     pub(crate) foreground: pty_pipe41::PtyForeground,
     #[cfg(unix)]
     pub(crate) job_watch: Option<super::notifications::JobWatch>,

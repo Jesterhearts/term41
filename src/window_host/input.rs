@@ -1,6 +1,8 @@
 pub(super) mod editor;
 mod modal;
 
+use std::io;
+use std::time::Duration;
 use std::time::Instant;
 
 use config41::keybindings::Action;
@@ -84,9 +86,6 @@ pub(crate) fn emit_host_input(
         apply_host_input(&mut terminal, input)
     };
     target.terminal_thread.notify();
-    if matches!(input, HostInput::FocusChanged { .. }) {
-        return target.writer.write_reply(&effects.host_bytes).is_ok();
-    }
     let bytes = effects.host_bytes;
     if bytes.is_empty() {
         return true;
@@ -164,9 +163,9 @@ pub(crate) fn apply_terminal_effects(
 
 pub(super) fn show_pty_reply_error(
     host: &mut WindowHost,
-    error: std::io::Error,
+    error: io::Error,
 ) {
-    let message = if error.kind() == std::io::ErrorKind::WouldBlock {
+    let message = if error.kind() == io::ErrorKind::WouldBlock {
         "Terminal replies were dropped: the input queue is full"
     } else {
         "Terminal replies were dropped: the writer is closed"
@@ -174,11 +173,62 @@ pub(super) fn show_pty_reply_error(
     show_toast(host, message);
 }
 
-pub(crate) fn report_terminal_focus(
+const FOCUS_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy)]
+pub(crate) struct PendingFocusReport {
+    focused: bool,
+    retry_at: Instant,
+}
+
+pub(super) fn report_terminal_focus(
     target: &mut InputEndpoint,
     focused: bool,
-) {
-    emit_host_input(target, HostInput::FocusChanged { focused }, false);
+    now: Instant,
+) -> io::Result<()> {
+    // Re-read the terminal modes on retry in case the application disabled
+    // focus reports.
+    let effects = apply_host_input(
+        &mut target.terminal.lock(),
+        HostInput::FocusChanged { focused },
+    );
+    target.pending_focus_report = None;
+    match target.writer.write_reply(&effects.host_bytes) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            // The latest transition replaces any earlier report that could not
+            // be queued.
+            target.pending_focus_report = Some(PendingFocusReport {
+                focused,
+                retry_at: now + FOCUS_RETRY_INTERVAL,
+            });
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+pub(super) fn retry_focus_reports(
+    host: &mut WindowHost,
+    now: Instant,
+) -> Option<Instant> {
+    let mut error = None;
+    let mut deadline = None;
+    for target in host.input.endpoints.values_mut() {
+        if let Some(pending) = target.pending_focus_report
+            && now >= pending.retry_at
+            && let Err(failure) = report_terminal_focus(target, pending.focused, now)
+        {
+            error = Some(failure);
+        }
+        if let Some(pending) = target.pending_focus_report {
+            deadline =
+                Some(deadline.map_or(pending.retry_at, |next: Instant| next.min(pending.retry_at)));
+        }
+    }
+    if let Some(error) = error {
+        show_pty_reply_error(host, error);
+    }
+    deadline
 }
 
 fn search_query_key(
@@ -579,6 +629,7 @@ fn handle_key_repeat(
         LocalKeyOwner::Modal(ModalInput::HistoryDeletion) => *key != Key::Named(NamedKey::Enter),
         LocalKeyOwner::Editor(_) | LocalKeyOwner::Terminal(_) => {
             !matches!(key, Key::Named(NamedKey::Enter | NamedKey::Escape))
+                && !plain_control_character_key(local_key, host.keyboard.modifiers, "c")
                 && !plain_control_character_key(local_key, host.keyboard.modifiers, "m")
         }
         _ => true,
@@ -1358,6 +1409,123 @@ mod tests {
             capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
             b"|"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn adding_control_while_c_repeats_does_not_interrupt_the_editor() {
+        use super::super::test_support::capture_pty_input;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("repeat-test"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=repeat-test\x07");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.render.input_state.lock().command_editor_config.enabled = true;
+
+        let press_c = |host: &mut WindowHost, repeat| {
+            press_test_key(host, Key::Character("c".into()), KeyCode::KeyC, repeat);
+        };
+        handle_ime_commit(&mut host, "draft");
+        press_c(&mut host, false);
+        press_c(&mut host, true);
+        handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+        press_c(&mut host, true);
+
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+        assert_eq!(
+            endpoint
+                .command_editor
+                .view(&commands41::EditorSettings::default())
+                .text,
+            "draftcc"
+        );
+        assert_eq!(
+            capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5)),
+            b"draftcc|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_focus_reports_retry_only_the_latest_transition() {
+        use winit::event::WindowEvent;
+
+        use super::super::test_support::capture_pty_input;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+        use super::super::test_support::reserve_remaining_input;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1004h");
+        let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let reservations = reserve_remaining_input(&mut endpoint.writer);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        host.handle_window_event(WindowEvent::Focused(true), false);
+        host.handle_window_event(WindowEvent::Focused(false), false);
+        assert!(!host.input.window_focused);
+        let retry_at = host.input.endpoints[&tab]
+            .pending_focus_report
+            .unwrap()
+            .retry_at;
+        let retry_again_at = retry_focus_reports(&mut host, retry_at).unwrap();
+        assert!(retry_again_at > retry_at);
+        assert!(host.modals.toast_deadline.is_none());
+
+        drop(reservations);
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .pending_focus_report
+            .as_mut()
+            .unwrap()
+            .retry_at = Instant::now();
+        let _ = host.tick();
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+        assert!(endpoint.pending_focus_report.is_none());
+        assert_eq!(
+            capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5)),
+            b"\x1b[O|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn focus_retry_surfaces_a_closed_writer_and_clears_the_pending_report() {
+        use winit::event::WindowEvent;
+
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+        use super::super::test_support::reserve_remaining_input;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1004h");
+        let (mut endpoint, _pty, _reader) = ready_echo_pty(tab, term.inner);
+        let _reservations = reserve_remaining_input(&mut endpoint.writer);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+
+        host.handle_window_event(WindowEvent::Focused(true), false);
+        let endpoint = &host.input.endpoints[&tab];
+        let retry_at = endpoint.pending_focus_report.unwrap().retry_at;
+        endpoint.writer.input_shutdown()();
+
+        assert_eq!(retry_focus_reports(&mut host, retry_at), None);
+        assert!(host.input.endpoints[&tab].pending_focus_report.is_none());
+        assert!(host.input.window_focused);
+        assert!(host.modals.toast_deadline.is_some());
     }
 
     #[cfg(unix)]

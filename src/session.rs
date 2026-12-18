@@ -607,6 +607,7 @@ pub(crate) fn spawn_session(
             terminal_thread: terminal_thread_handle.into(),
             terminal_worker: Arc::downgrade(&terminal_thread),
             writer,
+            pending_focus_report: None,
             foreground,
             #[cfg(unix)]
             job_watch: (!route.retain_on_exit && pty.shell_prompt_token().is_none())

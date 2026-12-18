@@ -42,12 +42,14 @@ use super::handle_mouse_input;
 use super::handle_mouse_wheel;
 use super::input::InputTarget;
 use super::input::handle_ime_commit_for_target;
+use super::input::report_terminal_focus;
 use super::input::resolve_input_target;
+use super::input::retry_focus_reports;
+use super::input::show_pty_reply_error;
 use super::permissions::finish_kitty_file_request;
 use super::permissions::receive_permission_requests;
 use super::present_startup_frame;
 use super::refresh_command_editor_view;
-use super::report_terminal_focus;
 use super::request_due_startup_redraw;
 use super::request_window_size_for_tab;
 use super::run_selection_autoscroll;
@@ -321,7 +323,9 @@ impl WindowHost {
     pub(crate) fn tick(&mut self) -> Option<Instant> {
         request_due_startup_redraw(&mut self.startup, self.window.as_ref());
         run_selection_autoscroll(self);
-        let clipboard_deadline = super::expire_local_pastes(self, Instant::now());
+        let now = Instant::now();
+        let clipboard_deadline = super::expire_local_pastes(self, now);
+        let focus_deadline = retry_focus_reports(self, now);
         let path_completion_deadline = super::command_runtime::tick_path_completion(self);
         let job_deadline = super::notifications::tick(self);
         if self
@@ -338,6 +342,7 @@ impl WindowHost {
             .chain(self.mouse.selection_autoscroll_next)
             .chain(self.modals.toast_deadline)
             .chain(clipboard_deadline)
+            .chain(focus_deadline)
             .chain(path_completion_deadline)
             .chain(job_deadline)
             .min()
@@ -787,8 +792,9 @@ impl WindowHost {
         if self.input.window_focused
             && self.input.active_tab == Some(tab_id)
             && let Some(endpoint) = endpoint.as_mut()
+            && let Err(error) = report_terminal_focus(endpoint, false, Instant::now())
         {
-            report_terminal_focus(endpoint, false);
+            show_pty_reply_error(self, error);
         }
         let dismissed_overlay = {
             let mut state = self.render.input_state.lock();
@@ -1167,7 +1173,7 @@ impl WindowHost {
                         }
                     }
                 }
-                set_window_focus(&mut self.input, f);
+                set_window_focus(self, f);
                 self.notify_interaction_changed();
                 return;
             }
@@ -2529,8 +2535,8 @@ fn set_input_tab(
             update_preedit(host, None);
         }
         if host.input.window_focused {
-            report_tab_focus(&mut host.input, previous, false);
-            report_tab_focus(&mut host.input, tab_id, true);
+            report_tab_focus(host, previous, false);
+            report_tab_focus(host, tab_id, true);
         }
         if let Some(previous) = previous {
             discard_tab_permissions(host, previous);
@@ -2666,22 +2672,25 @@ pub(crate) fn queue_input_tab(
 }
 
 fn set_window_focus(
-    input: &mut InputRuntime,
+    host: &mut WindowHost,
     focused: bool,
 ) {
-    if input.window_focused != focused {
-        input.window_focused = focused;
-        report_tab_focus(input, input.active_tab, focused);
+    if host.input.window_focused != focused {
+        host.input.window_focused = focused;
+        let active_tab = host.input.active_tab;
+        report_tab_focus(host, active_tab, focused);
     }
 }
 
 fn report_tab_focus(
-    input: &mut InputRuntime,
+    host: &mut WindowHost,
     tab_id: Option<TabId>,
     focused: bool,
 ) {
-    if let Some(endpoint) = tab_id.and_then(|id| input.endpoints.get_mut(&id)) {
-        report_terminal_focus(endpoint, focused);
+    if let Some(endpoint) = tab_id.and_then(|id| host.input.endpoints.get_mut(&id))
+        && let Err(error) = report_terminal_focus(endpoint, focused, Instant::now())
+    {
+        show_pty_reply_error(host, error);
     }
 }
 
