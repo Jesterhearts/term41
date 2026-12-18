@@ -14,6 +14,9 @@ use std::io::Write;
 use std::process::Child;
 use std::process::Command;
 use std::process::ExitStatus;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -34,6 +37,42 @@ use support::open_demo;
 const TIMEOUT: Duration = Duration::from_secs(5);
 // Scroll & Wrap has up to eight timed pauses before the stage under test.
 const DEMO_READY_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[test]
+fn repeated_library_sessions_leave_sigterm_with_the_host() {
+    const CHILD: &str = "SELFTEST41_REPEATED_SESSIONS_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let host_signal = Arc::new(AtomicBool::new(false));
+        let signal = signal_hook::consts::SIGTERM;
+        signal_hook::flag::register(signal, Arc::clone(&host_signal)).unwrap();
+        selftest41::run(false).unwrap();
+        signal_hook::low_level::raise(signal).unwrap();
+        assert!(host_signal.load(Ordering::Relaxed));
+        selftest41::run(false).unwrap();
+        return;
+    }
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "repeated_library_sessions_leave_sigterm_with_the_host",
+            "--nocapture",
+        ])
+        .env(CHILD, "1");
+    let (mut master, slave) = open_pty();
+    let mut child = spawn_with_pty(&mut command, &slave);
+    let mut output = Vec::new();
+    wait_for_output(&mut master, &mut output, b"\x1b[c", TIMEOUT);
+    output.clear();
+    master.write_all(b"\x1b[?63;4;7cq").unwrap();
+    wait_for_output(&mut master, &mut output, b"\x1b[c", TIMEOUT);
+    assert!(has_bytes(&output, b"\x1b[?1049l"));
+    output.clear();
+    master.write_all(b"\x1b[?63;4;7cq").unwrap();
+    wait_for_output(&mut master, &mut output, b"\x1b[?1049l", TIMEOUT);
+    assert!(child.wait().success());
+}
 
 #[test]
 fn sigterm_restores_the_terminal_during_menu_and_demo_input() {
@@ -88,43 +127,14 @@ fn sigterm_restores_the_terminal_during_menu_and_demo_input() {
             true,
         ),
     ] {
-        let master = rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
-        rustix::io::fcntl_setfd(&master, FdFlags::CLOEXEC).unwrap();
-        rustix::pty::grantpt(&master).unwrap();
-        rustix::pty::unlockpt(&master).unwrap();
-        let slave = File::from(
-            rustix::fs::open(
-                rustix::pty::ptsname(&master, Vec::new())
-                    .unwrap()
-                    .as_c_str(),
-                OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            )
-            .unwrap(),
-        );
-        rustix::termios::tcsetwinsize(
-            &slave,
-            Winsize {
-                ws_row: 24,
-                ws_col: 80,
-                ws_xpixel: 640,
-                ws_ypixel: 384,
-            },
-        )
-        .unwrap();
+        let (mut master, slave) = open_pty();
         let original = rustix::termios::tcgetattr(&slave).unwrap();
         assert!(original.local_modes.contains(LocalModes::ICANON));
-        let mut child = TestChild(
+        let mut child = spawn_with_pty(
             Command::new(env!("CARGO_BIN_EXE_selftest41"))
-                .args(disposable.then_some("--disposable-terminal"))
-                .env("TERM", "xterm-256color")
-                .stdin(slave.try_clone().unwrap())
-                .stdout(slave.try_clone().unwrap())
-                .stderr(slave.try_clone().unwrap())
-                .spawn()
-                .unwrap(),
+                .args(disposable.then_some("--disposable-terminal")),
+            &slave,
         );
-        let mut master = File::from(master);
         let mut output = Vec::new();
         wait_for_output(&mut master, &mut output, b"\x1b[c", TIMEOUT);
         assert!(has_bytes(&output, b"\x1b[?1049h"));
@@ -159,6 +169,49 @@ fn sigterm_restores_the_terminal_during_menu_and_demo_input() {
         assert_eq!(restored.output_modes, original.output_modes);
         assert_eq!(restored.control_modes, original.control_modes);
     }
+}
+
+fn open_pty() -> (File, File) {
+    let master = rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    rustix::io::fcntl_setfd(&master, FdFlags::CLOEXEC).unwrap();
+    rustix::pty::grantpt(&master).unwrap();
+    rustix::pty::unlockpt(&master).unwrap();
+    let slave = File::from(
+        rustix::fs::open(
+            rustix::pty::ptsname(&master, Vec::new())
+                .unwrap()
+                .as_c_str(),
+            OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap(),
+    );
+    rustix::termios::tcsetwinsize(
+        &slave,
+        Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 640,
+            ws_ypixel: 384,
+        },
+    )
+    .unwrap();
+    (File::from(master), slave)
+}
+
+fn spawn_with_pty(
+    command: &mut Command,
+    slave: &File,
+) -> TestChild {
+    TestChild(
+        command
+            .env("TERM", "xterm-256color")
+            .stdin(slave.try_clone().unwrap())
+            .stdout(slave.try_clone().unwrap())
+            .stderr(slave.try_clone().unwrap())
+            .spawn()
+            .unwrap(),
+    )
 }
 
 struct TestChild(Child);

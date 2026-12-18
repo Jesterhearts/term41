@@ -86,6 +86,19 @@ impl Input {
             poll_console,
         )
     }
+
+    fn poll_demo_event(
+        &mut self,
+        dcs_replies: &[&[u8]],
+    ) -> io::Result<DemoEvent> {
+        console_demo_event(next_console_input(
+            &mut self.reply_tail,
+            &mut self.pending,
+            Instant::now() + Duration::from_secs(1),
+            dcs_replies,
+            poll_console,
+        ))
+    }
 }
 
 #[cfg(not(unix))]
@@ -102,23 +115,67 @@ fn next_console_event(
     reply_tail: &mut ReplyTail,
     pending: &mut VecDeque<Event>,
     deadline: Instant,
-    mut next_event: impl FnMut(Duration) -> io::Result<Option<Event>>,
+    next_event: impl FnMut(Duration) -> io::Result<Option<Event>>,
 ) -> io::Result<Option<Event>> {
+    match next_console_input(reply_tail, pending, deadline, &[], next_event)? {
+        Some(ConsoleInput::Event(event)) => Ok(Some(event)),
+        None => Ok(None),
+        Some(ConsoleInput::Dcs(_)) => unreachable!("the menu does not request DCS replies"),
+    }
+}
+
+#[cfg(any(not(unix), test))]
+enum ConsoleInput {
+    Event(Event),
+    Dcs(Vec<u8>),
+}
+
+#[cfg(any(not(unix), test))]
+fn next_console_input(
+    reply_tail: &mut ReplyTail,
+    pending: &mut VecDeque<Event>,
+    deadline: Instant,
+    dcs_replies: &[&[u8]],
+    mut next_event: impl FnMut(Duration) -> io::Result<Option<Event>>,
+) -> io::Result<Option<ConsoleInput>> {
     loop {
         let until = reply_tail.console_wait_until(deadline)?;
         if let Some(event) = pending.pop_front() {
-            return Ok(Some(event));
+            return Ok(Some(ConsoleInput::Event(event)));
         }
         let event = next_event(until.saturating_duration_since(Instant::now()))?;
         let Some(event) = event else {
             reply_tail.console_wait_until(deadline)?;
             reply_tail.release_expired_console_prefix(pending);
-            return Ok(pending.pop_front());
+            return Ok(pending.pop_front().map(ConsoleInput::Event));
         };
-        if !discard_reply_event(reply_tail, &event)? {
-            reply_tail.retain_console_event(event, pending);
+        if !discard_reply_event(reply_tail, &event)?
+            && let Some(header) = reply_tail.retain_console_event(event, pending, dcs_replies)
+        {
+            let bytes = read_console_dcs(header, pending, next_event)?;
+            return Ok(Some(ConsoleInput::Dcs(bytes)));
         }
     }
+}
+
+#[cfg(any(not(unix), test))]
+fn read_console_dcs(
+    header: Vec<u8>,
+    pending: &mut VecDeque<Event>,
+    mut next_event: impl FnMut(Duration) -> io::Result<Option<Event>>,
+) -> io::Result<Vec<u8>> {
+    let deadline = Instant::now() + REPLY_RECOVERY_TIMEOUT;
+    let mut frame = StringReplyFrame::new(StringReplyKind::Dcs, header);
+    let mut bytes = Vec::new();
+    while Instant::now() < deadline {
+        let Some(event) = next_event(deadline.saturating_duration_since(Instant::now()))? else {
+            break;
+        };
+        if frame.push_console_event(event, &mut bytes, pending) {
+            return frame.finish();
+        }
+    }
+    Err(incomplete_reply_recovery(StringReplyKind::Dcs))
 }
 
 struct RestoreDemoModes {
@@ -301,6 +358,8 @@ impl TerminalSession {
                     render,
                     #[cfg(unix)]
                     live.utf8_mouse(),
+                    #[cfg(not(unix))]
+                    live_dcs_replies(live.id),
                 )?;
                 restore.restore()?;
                 return self.resume_tui(reset);
@@ -354,6 +413,8 @@ impl TerminalSession {
             render_paste_focus_demo,
             #[cfg(unix)]
             false,
+            #[cfg(not(unix))]
+            &[],
         )?;
 
         restore.restore()?;
@@ -383,6 +444,8 @@ impl TerminalSession {
             render_mouse_reporting_demo,
             #[cfg(unix)]
             false,
+            #[cfg(not(unix))]
+            &[],
         )?;
 
         restore.restore()?;
@@ -436,7 +499,10 @@ const REPLY_RECOVERY_TIMEOUT: Duration = Duration::from_secs(2);
 const CONSOLE_ESCAPE_TIMEOUT: Duration = Duration::from_millis(50);
 const CLIPBOARD_HEADER: &[u8] = b"\x1b]52;";
 const CLIPBOARD_REPLY_HEADERS: &[&[u8]] = &[CLIPBOARD_HEADER, b"\x9d52;"];
-const DCS_REPLY_PREFIXES: &[&[u8]] = &[b"0$r", b"1$r", b"1$u", b"2$u", b"1$s", b"2$s"];
+const DECRQSS_REPLIES: &[&[u8]] = &[b"0$r", b"1$r"];
+const DCS_REPLY_PREFIXES: &[&[u8]] = &[
+    b"0$r", b"1$r", b"1$u", b"2$u", b"1$s", b"2$s", b"0+r", b"1+r",
+];
 const DCS_INTRODUCERS: &[&[u8]] = &[b"\x1bP", b"\x90"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -635,7 +701,8 @@ impl ReplyTail {
         &mut self,
         event: Event,
         pending: &mut VecDeque<Event>,
-    ) {
+        dcs_replies: &[&[u8]],
+    ) -> Option<Vec<u8>> {
         // A terminal can answer after the query stops waiting.
         let mut bytes = Vec::new();
         if let Some(prefix) = &self.console_prefix {
@@ -648,12 +715,17 @@ impl ReplyTail {
         if bytes.len() == prefix_len {
             // Resize events and key releases do not interrupt the reply.
             pending.push_back(event);
-            return;
+            return None;
         }
         if let Some((kind, len)) = string_reply_header(&bytes, Utf8Boundary::default())
             && bytes.len() == len
         {
             self.console_prefix = None;
+            if kind == StringReplyKind::Dcs
+                && dcs_replies.iter().any(|prefix| bytes.ends_with(prefix))
+            {
+                return Some(bytes);
+            }
             self.start(kind, StringEnd::default());
         } else if clipboard_header_prefix(&bytes) || dcs_header_prefix(&bytes) {
             self.hold_console_prefix(event, &bytes);
@@ -670,6 +742,7 @@ impl ReplyTail {
                 pending.push_back(event);
             }
         }
+        None
     }
 
     #[cfg(any(not(unix), test))]
@@ -788,6 +861,21 @@ impl StringReplyFrame {
         self.kind.ends(&mut self.end, byte)
     }
 
+    #[cfg(any(not(unix), test))]
+    fn push_console_event(
+        &mut self,
+        event: Event,
+        bytes: &mut Vec<u8>,
+        pending: &mut VecDeque<Event>,
+    ) -> bool {
+        bytes.clear();
+        collect_reply_bytes(bytes, &event);
+        if bytes.is_empty() {
+            pending.push_back(event);
+        }
+        bytes.iter().any(|&byte| self.push(byte))
+    }
+
     fn finish(self) -> io::Result<Vec<u8>> {
         if self.kind == StringReplyKind::Dcs
             && self
@@ -837,7 +925,7 @@ impl Reply {
             b"\x1b[6n" => csi(b"", b"R"),
             b"\x1b[?6n" => csi(b"?", b"R"),
             b"\x1b[41+p" => csi(b"41", b"*q"),
-            b"\x1bP$q\"p\x1b\\" => Self::Dcs(&[b"0$r", b"1$r"]),
+            b"\x1bP$q\"p\x1b\\" => Self::Dcs(DECRQSS_REPLIES),
             b"\x1b[1$w" => Self::Dcs(&[b"1$u"]),
             b"\x1b[2$w" => Self::Dcs(&[b"2$u"]),
             b"\x1b[1$u" => Self::Dcs(&[b"1$s"]),
@@ -1307,20 +1395,13 @@ fn read_terminal_reply_from_events(
         if matches!(reply, Reply::Osc52) && is_clipboard_cancel(&event) {
             reply_tail.recover_clipboard(frame);
             for (_, event) in input {
-                reply_tail.retain_console_event(event, pending);
+                let _ = reply_tail.retain_console_event(event, pending, &[]);
             }
             return Ok(Vec::new());
         }
         if let Some(current) = &mut frame {
-            bytes.clear();
-            collect_reply_bytes(&mut bytes, &event);
-            if bytes.is_empty() {
-                pending.push_back(event);
-            }
-            for &byte in &bytes {
-                if current.push(byte) {
-                    return frame.take().unwrap().finish();
-                }
+            if current.push_console_event(event, &mut bytes, pending) {
+                return frame.take().unwrap().finish();
             }
             continue;
         }
@@ -1351,7 +1432,7 @@ fn read_terminal_reply_from_events(
         .then_some(event)
     });
     for event in retained.chain(buffered) {
-        reply_tail.retain_console_event(event, pending);
+        let _ = reply_tail.retain_console_event(event, pending, &[]);
     }
     Ok(range.map_or_else(Vec::new, |range| bytes[range].to_vec()))
 }
@@ -1745,6 +1826,71 @@ fn console_discards_dcs_replies_that_start_or_finish_after_query_timeout() {
 }
 
 #[test]
+fn console_displays_requested_dcs_replies_in_the_demo_and_suppresses_them_in_the_menu() {
+    for (id, reply, displayed) in [
+        (
+            demo::LiveId::StateQueries,
+            "\x1bP1$r2 q\x1b\\",
+            r"\x1bP1$r2 q\x1b\\",
+        ),
+        (
+            demo::LiveId::DecUserKeys,
+            "\u{0090}0$r+q\u{009c}",
+            r"\x900$r+q\x9c",
+        ),
+        (
+            demo::LiveId::ExtendedReports,
+            "\x1bP1+r544E=787465726D\x1b\\",
+            r"\x1bP1+r544E=787465726D\x1b\\",
+        ),
+    ] {
+        let key = |ch| {
+            Event::Key(
+                if ch == '\x1b' {
+                    KeyCode::Esc
+                } else {
+                    KeyCode::Char(ch)
+                }
+                .into(),
+            )
+        };
+        let mut events = reply
+            .chars()
+            .chain(['q'])
+            .chain(reply.chars())
+            .chain(['j'])
+            .map(key);
+        let mut tail = ReplyTail::default();
+        let mut pending = VecDeque::new();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let dcs_replies = live_dcs_replies(id);
+        let event = console_demo_event(next_console_input(
+            &mut tail,
+            &mut pending,
+            deadline,
+            dcs_replies,
+            |_| Ok(events.next()),
+        ))
+        .unwrap();
+        assert!(matches!(event, DemoEvent::Display(chunk) if chunk == displayed));
+        let event = console_demo_event(next_console_input(
+            &mut tail,
+            &mut pending,
+            deadline,
+            dcs_replies,
+            |_| Ok(events.next()),
+        ))
+        .unwrap();
+        assert!(matches!(event, DemoEvent::Quit));
+        assert_eq!(
+            next_console_event(&mut tail, &mut pending, deadline, |_| Ok(events.next())).unwrap(),
+            Some(key('j'))
+        );
+        assert!(events.next().is_none());
+    }
+}
+
+#[test]
 fn console_replays_ordinary_keys_that_start_like_a_dcs_header() {
     let key = |code: KeyCode| Event::Key(code.into());
     let prefix = [
@@ -1825,6 +1971,7 @@ fn capture_demo_input<W: Write>(
     input: &mut Input,
     render: impl Fn(&mut W, &[String]) -> io::Result<()>,
     #[cfg(unix)] utf8_mouse: bool,
+    #[cfg(not(unix))] dcs_replies: &[&[u8]],
 ) -> io::Result<()> {
     let mut chunks = Vec::new();
     #[cfg(unix)]
@@ -1834,16 +1981,13 @@ fn capture_demo_input<W: Write>(
     };
     loop {
         #[cfg(unix)]
-        let chunk = match capture_demo_preview(input, &mut demo_input)? {
+        let event = capture_demo_preview(input, &mut demo_input)?;
+        #[cfg(not(unix))]
+        let event = input.poll_demo_event(dcs_replies)?;
+        let chunk = match event {
             DemoEvent::Quit => return Ok(()),
             DemoEvent::Ignore => continue,
             DemoEvent::Display(chunk) => chunk,
-        };
-        #[cfg(not(unix))]
-        let chunk = match input.poll_event(Duration::from_secs(1))?.map(demo_event) {
-            Some(DemoEvent::Quit) => return Ok(()),
-            None | Some(DemoEvent::Ignore) => continue,
-            Some(DemoEvent::Display(chunk)) => chunk,
         };
         if chunks.len() == 12 {
             chunks.remove(0);
@@ -1860,13 +2004,25 @@ enum DemoEvent {
     Display(String),
 }
 
+const PREVIEW_BYTES: usize = 256;
+
+fn format_input_preview(
+    bytes: &[u8],
+    omitted: usize,
+) -> String {
+    let escaped = bytes.escape_ascii();
+    if omitted == 0 {
+        escaped.to_string()
+    } else {
+        format!("{escaped} [... {omitted} bytes omitted]")
+    }
+}
+
 #[cfg(unix)]
 fn capture_demo_preview(
     input: &mut Input,
     demo_input: &mut DemoInput,
 ) -> io::Result<DemoEvent> {
-    const PREVIEW_BYTES: usize = 256;
-
     let redraw_at = Instant::now() + Duration::from_millis(250);
     let mut preview = [0; PREVIEW_BYTES];
     let mut shown = 0;
@@ -1894,16 +2050,41 @@ fn capture_demo_preview(
     if shown == 0 {
         return Ok(DemoEvent::Ignore);
     }
-    let escaped = preview[..shown].escape_ascii();
-    let chunk = if omitted == 0 {
-        escaped.to_string()
-    } else {
-        format!("{escaped} [... {omitted} bytes omitted]")
-    };
-    Ok(DemoEvent::Display(chunk))
+    Ok(DemoEvent::Display(format_input_preview(
+        &preview[..shown],
+        omitted,
+    )))
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), test))]
+fn live_dcs_replies(id: demo::LiveId) -> &'static [&'static [u8]] {
+    match id {
+        demo::LiveId::DecUserKeys | demo::LiveId::StateQueries => DECRQSS_REPLIES,
+        demo::LiveId::ExtendedReports => &[b"0+r", b"1+r"],
+        _ => &[],
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn console_demo_event(input: io::Result<Option<ConsoleInput>>) -> io::Result<DemoEvent> {
+    match input {
+        Ok(Some(ConsoleInput::Dcs(bytes))) if !bytes.is_empty() => {
+            let shown = bytes.len().min(PREVIEW_BYTES);
+            Ok(DemoEvent::Display(format_input_preview(
+                &bytes[..shown],
+                bytes.len() - shown,
+            )))
+        }
+        Ok(Some(ConsoleInput::Event(event))) => Ok(demo_event(event)),
+        Ok(_) => Ok(DemoEvent::Ignore),
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+            Ok(DemoEvent::Display("<reply truncated>".to_owned()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(any(not(unix), test))]
 fn demo_event(event: Event) -> DemoEvent {
     match event {
         Event::Key(key) if key.kind == event::KeyEventKind::Release => DemoEvent::Ignore,

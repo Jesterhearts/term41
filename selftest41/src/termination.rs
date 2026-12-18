@@ -19,13 +19,13 @@ use rustix::event::Timespec;
 #[cfg(unix)]
 static REQUESTED: LazyLock<Arc<AtomicBool>> = LazyLock::new(Arc::default);
 
-pub fn install() -> io::Result<()> {
-    #[cfg(unix)]
-    signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&REQUESTED))?;
-    Ok(())
+/// Share the termination flag with the executable's signal handler.
+#[cfg(unix)]
+pub fn sigterm_flag() -> Arc<AtomicBool> {
+    Arc::clone(&REQUESTED)
 }
 
-pub fn requested() -> bool {
+fn requested() -> bool {
     #[cfg(unix)]
     return REQUESTED.load(Ordering::Relaxed);
     #[cfg(not(unix))]

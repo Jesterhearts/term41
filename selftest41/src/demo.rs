@@ -305,12 +305,18 @@ pub(crate) fn clear_visible_screen(out: &mut impl Write) -> io::Result<()> {
 }
 
 fn reset_demo_terminal(out: &mut impl Write) -> io::Result<()> {
+    write_reset(out, b"\x1bc")
+}
+
+fn write_reset(
+    out: &mut impl Write,
+    reset: &[u8],
+) -> io::Result<()> {
+    out.write_all(reset)?;
     // Keep pasted text from being read as keys at the return prompt.
     #[cfg(unix)]
-    let reset = b"\x1bc\x1b[?2004h";
-    #[cfg(not(unix))]
-    let reset = b"\x1bc";
-    out.write_all(reset)
+    out.write_all(b"\x1b[?2004h")?;
+    Ok(())
 }
 
 fn heading(
@@ -519,16 +525,17 @@ fn run_reset_reports_demo(
     present_step(out)?;
     blank(out)?;
     line(out, "Now issuing DECSR with confirmation parameter 41.")?;
-    out.write_all(b"\x1b[41+p")?;
+    let request = b"\x1b[41+p";
+    write_reset(out, request)?;
     present_step(out)?;
-    let reply = read_reply(b"\x1b[41+p", Duration::from_millis(200));
+    let reply = read_reply(request, Duration::from_millis(200));
     clear_screen(out)?;
     heading(out, "Reset & State Restore")?;
     print_query_reply(out, "DECSR reply (reset state was not verified)", reply)?;
     present_step(out)?;
     blank(out)?;
     line(out, "Issuing DECTST power-up self-test form next.")?;
-    out.write_all(b"\x1b[4;1y")?;
+    write_reset(out, b"\x1b[4;1y")?;
     present_step(out)?;
     clear_screen(out)?;
     heading(out, "Reset & State Restore")?;

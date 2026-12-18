@@ -18,19 +18,12 @@ pub use demo::DemoId;
 pub use demo::Live;
 pub use demo::LiveId;
 pub use demo::catalog;
+#[cfg(unix)]
+#[doc(hidden)]
+pub use termination::sigterm_flag;
 
 /// Run the interactive self-test. Pass `true` to allow terminal resets.
 pub fn run(disposable: bool) -> io::Result<()> {
-    termination::install()?;
-    match run_session(disposable) {
-        Err(error) if error.kind() == io::ErrorKind::Interrupted && termination::requested() => {
-            Ok(())
-        }
-        result => result,
-    }
-}
-
-fn run_session(disposable: bool) -> io::Result<()> {
     termination::check()?;
     let mut session = terminal_io::TerminalSession::enter()?;
     let capabilities = session.probe_capabilities()?;

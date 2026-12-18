@@ -138,6 +138,29 @@ fn sixel_lifecycle_ignores_pasted_menu_commands_after_ris() {
     assert_lifecycle_demo_ignores_paste(DemoId::SixelLifecycle, b"ED 2 should clear");
 }
 
+#[test]
+fn reset_reports_restores_bracketed_paste_after_both_resets() {
+    let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
+    wait_for_output(&mut reader, b"\x1b[c");
+    writer.write(b"\x1b[?63;4;7c").unwrap();
+    writer.write(&open_demo(DemoId::ResetReports)).unwrap();
+
+    let mut output = wait_for_output(&mut reader, b"\x1b[41+p\x1b[?2004h");
+    writer.write(b"\x1b[41*q").unwrap();
+    output.extend(wait_for_output_after(
+        &mut reader,
+        b"\x1b[4;1y\x1b[?2004h",
+        b"Press any key to return to selftest41.",
+    ));
+    assert!(
+        String::from_utf8_lossy(&output)
+            .contains(r"DECSR reply (reset state was not verified): \x1b[41*q")
+    );
+
+    assert_pasted_keys_do_not_dismiss_demo(&mut writer, &mut reader);
+    wait_for_successful_exit(&status);
+}
+
 fn assert_lifecycle_demo_ignores_paste(
     id: DemoId,
     clear_step: &[u8],
@@ -159,14 +182,21 @@ fn assert_lifecycle_demo_ignores_paste(
         + 2;
     assert!(output[reset_end..].starts_with(b"\x1b[?2004h"));
 
+    assert_pasted_keys_do_not_dismiss_demo(&mut writer, &mut reader);
+    wait_for_successful_exit(&status);
+}
+
+fn assert_pasted_keys_do_not_dismiss_demo(
+    writer: &mut PtyWriter,
+    reader: &mut PtyReader,
+) {
     // The pasted q and r must do nothing. The following real r dismisses the
     // demo; if the paste dismissed it first, r would query capabilities.
     writer.write(b"\x1b[200~qr\x1b[201~r").unwrap();
-    let mut output = wait_for_output_after(&mut reader, b"\x1bc", b"Feature");
+    let mut output = wait_for_output_after(reader, b"\x1bc", b"Feature");
     writer.write(b"q").unwrap();
-    output.extend(wait_for_output(&mut reader, b"\x1b[?2004l"));
+    output.extend(wait_for_output(reader, b"\x1b[?2004l"));
     assert!(!output.windows(3).any(|bytes| bytes == b"\x1b[c"));
-    wait_for_successful_exit(&status);
 }
 
 #[test]
