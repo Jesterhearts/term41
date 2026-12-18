@@ -101,13 +101,17 @@ fn clamp_cursor_to_row_width(
 #[derive(Debug, Clone, Copy)]
 pub(super) struct BorrowedParams<'a> {
     params: &'a Params,
+    start: usize,
     len: usize,
 }
 
 impl<'a> BorrowedParams<'a> {
     pub(crate) fn from_vte(params: &'a Params) -> Self {
-        let len = params.iter().count();
-        Self { params, len }
+        Self {
+            params,
+            start: 0,
+            len: params.len(),
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -115,18 +119,36 @@ impl<'a> BorrowedParams<'a> {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &'a [u16]> + '_ {
-        self.params.iter()
+        (self.start..self.start + self.len).map(|index| self.params.get(index).unwrap())
     }
 
     pub(crate) fn get(
         &self,
         idx: usize,
     ) -> Option<&'a [u16]> {
-        self.params.iter().nth(idx)
+        if idx >= self.len {
+            return None;
+        }
+        self.params.get(self.start + idx)
     }
 
     pub(crate) fn len(&self) -> usize {
         self.len
+    }
+
+    pub(super) fn split_at(
+        self,
+        index: usize,
+    ) -> (Self, Self) {
+        assert!(index <= self.len);
+        (
+            Self { len: index, ..self },
+            Self {
+                start: self.start + index,
+                len: self.len - index,
+                ..self
+            },
+        )
     }
 }
 
@@ -831,6 +853,21 @@ mod integration_tests {
             term.visible_row(0).cells[..5].concat(),
             "A\u{2500}A\u{2500}\u{00c1}"
         );
+    }
+
+    #[test]
+    fn mixed_utf8_uses_gl_for_ascii_and_gr_only_for_raw_bytes() {
+        for (select_gl, expected) in [
+            (b"".as_slice(), "\u{00f1}qAB\u{03bb}XY\u{2500}"),
+            (b"\x0e", "\u{00f1}\u{2500}AB\u{03bb}XY\u{2500}"),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.process(b"\x1b)0\x1b~");
+            term.process(select_gl);
+            term.process("\u{00f1}qAB\u{03bb}XY".as_bytes());
+            term.process(b"\x1b%@\xf1\x1b%G");
+            assert_eq!(term.visible_row(0).cells[..8].concat(), expected);
+        }
     }
 
     #[test]

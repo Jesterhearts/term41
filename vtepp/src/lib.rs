@@ -58,6 +58,33 @@ pub struct ParamsIter<'a> {
 }
 
 impl Params {
+    /// Return the number of semicolon-separated groups.
+    pub fn len(&self) -> usize {
+        self.num_groups as usize
+    }
+
+    /// Return whether there are no parameter groups.
+    pub fn is_empty(&self) -> bool {
+        self.num_groups == 0
+    }
+
+    /// Return a parameter group by its zero-based index.
+    pub fn get(
+        &self,
+        index: usize,
+    ) -> Option<&[u16]> {
+        if index >= self.len() {
+            return None;
+        }
+        let start = self.group_starts[index] as usize;
+        let end = if index + 1 < self.len() {
+            self.group_starts[index + 1] as usize
+        } else {
+            self.len as usize
+        };
+        Some(&self.values[start..end])
+    }
+
     /// Iterate over parameter groups, yielding one slice per `;`-separated
     /// group. Subparameters split by `:` stay inside the same yielded slice.
     pub fn iter(&self) -> ParamsIter<'_> {
@@ -72,17 +99,9 @@ impl<'a> Iterator for ParamsIter<'a> {
     type Item = &'a [u16];
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.idx >= self.params.num_groups {
-            return None;
-        }
-        let start = self.params.group_starts[self.idx as usize] as usize;
-        let end = if self.idx + 1 < self.params.num_groups {
-            self.params.group_starts[(self.idx + 1) as usize] as usize
-        } else {
-            self.params.len as usize
-        };
+        let group = self.params.get(self.idx as usize)?;
         self.idx += 1;
-        Some(&self.params.values[start..end])
+        Some(group)
     }
 }
 
@@ -1452,6 +1471,27 @@ mod tests {
                 ],
                 "chunk size {chunk_size}"
             );
+        }
+    }
+
+    #[test]
+    fn parameter_group_access_matches_iteration() {
+        let mut parser = Parser::new();
+        for (input, expected) in [
+            (b"\x1b[m".as_slice(), &[][..]),
+            (b"\x1b[12::34;;5m", &[&[12, 0, 34][..], &[0], &[5]]),
+        ] {
+            let Some(Action::CsiDispatch { params, .. }) = parser.parse(input).next() else {
+                panic!("expected CSI");
+            };
+            assert_eq!(params.len(), expected.len());
+            assert_eq!(params.is_empty(), expected.is_empty());
+            assert_eq!(params.iter().collect::<Vec<_>>(), expected);
+            for (i, &group) in expected.iter().enumerate() {
+                assert_eq!(params.get(i), Some(group));
+            }
+            assert_eq!(params.get(expected.len()), None);
+            assert_eq!(params.get(usize::MAX), None);
         }
     }
 

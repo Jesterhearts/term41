@@ -13,8 +13,12 @@ use crate::dispatch;
 use crate::dynamic_color::effective_runtime_palette;
 use crate::feature;
 use crate::graphics;
+use crate::mode::PrivateMode;
+use crate::parser::BorrowedParams;
 use crate::parser::CsiPreparation;
+use crate::parser::ParsedCsiAction;
 use crate::parser::csi_preparation;
+use crate::processing::TerminalAccess;
 use crate::screen;
 use crate::screen::palette_sync::apply_palette_to_screens;
 use crate::snapshot_dirty;
@@ -154,7 +158,7 @@ fn action_preparation(
 /// directly and should not be passed here.
 #[must_use]
 pub(crate) fn apply(
-    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    access: &mut TerminalAccess<'_, '_>,
     mut action: Action<'_>,
     effects: &mut TerminalEffects,
 ) -> dispatch::PendingApplication {
@@ -215,14 +219,6 @@ pub(crate) fn apply(
         &mut terminal.vt52_cursor_addr,
         &mut action,
     );
-    let (csi, scrollback) = action_preparation(&action);
-    if matches!(
-        scrollback,
-        ScrollbackPreparation::Resize | ScrollbackPreparation::Archive
-    ) {
-        access.terminal().settle_scrollback();
-    }
-    let terminal = access.terminal();
     if !private_prompt_marker
         && !matches!(
             action,
@@ -231,6 +227,88 @@ pub(crate) fn apply(
     {
         trace!("Classified action: {:?}", action);
     }
+
+    use dispatch::CsiAction::Parsed;
+    use dispatch::TerminalAction::Csi;
+    let (modes, restore) = match action {
+        Csi(Parsed(ParsedCsiAction::SetPrivateModes {
+            enable: true,
+            modes,
+        })) => (modes, false),
+        Csi(Parsed(ParsedCsiAction::RestorePrivateModes { modes }))
+            if terminal
+                .saved_private_modes
+                .get(&PrivateMode::SynchronizedUpdate)
+                == Some(&true) =>
+        {
+            (modes, true)
+        }
+        _ => return apply_classified(access, action, effects, trusted_prompt_before),
+    };
+    let private_modes_action = |modes| {
+        Csi(Parsed(if restore {
+            ParsedCsiAction::RestorePrivateModes { modes }
+        } else {
+            ParsedCsiAction::SetPrivateModes {
+                enable: true,
+                modes,
+            }
+        }))
+    };
+    let mut remaining = modes;
+    while let Some(index) = synchronized_update_index(remaining) {
+        let (before, rest) = remaining.split_at(index);
+        if !before.is_empty() {
+            apply_classified(
+                access,
+                private_modes_action(before),
+                effects,
+                trusted_prompt_before,
+            );
+        }
+        // The captured scene includes earlier modes in this CSI, after their
+        // screen changes and snapshot invalidation have settled.
+        crate::processing::prepare_synchronized_update(access.terminal());
+        let (begin, after) = rest.split_at(1);
+        apply_classified(
+            access,
+            private_modes_action(begin),
+            effects,
+            trusted_prompt_before,
+        );
+        if after.is_empty() {
+            return dispatch::PendingApplication::None;
+        }
+        remaining = after;
+    }
+    apply_classified(
+        access,
+        private_modes_action(remaining),
+        effects,
+        trusted_prompt_before,
+    )
+}
+
+fn synchronized_update_index(modes: BorrowedParams<'_>) -> Option<usize> {
+    modes
+        .iter()
+        .position(|group| group.first() == Some(&(PrivateMode::SynchronizedUpdate as u16)))
+}
+
+fn apply_classified(
+    access: &mut TerminalAccess<'_, '_>,
+    action: dispatch::TerminalAction<'_>,
+    effects: &mut TerminalEffects,
+    trusted_prompt_before: bool,
+) -> dispatch::PendingApplication {
+    let (csi, scrollback) = action_preparation(&action);
+    if matches!(
+        scrollback,
+        ScrollbackPreparation::Resize | ScrollbackPreparation::Archive
+    ) {
+        access.terminal().settle_scrollback();
+    }
+    let terminal = access.terminal();
     let mut dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
     let dirty_scope = snapshot_dirty::snapshot_dirty_scope(terminal, &action, dirty_before);
     let search_scope = snapshot_dirty::search_dirty_scope(&action, dirty_before);

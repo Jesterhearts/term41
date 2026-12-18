@@ -268,6 +268,18 @@ fn flush_deferred_palette_rows(terminal: &mut Terminal) {
     }
 }
 
+pub(super) fn prepare_synchronized_update(terminal: &mut Terminal) {
+    if host::synchronized_update_active(terminal.modes.synchronized_update_since) {
+        return;
+    }
+
+    terminal.settle_scrollback();
+    flush_deferred_palette_rows(terminal);
+    crate::snapshot::capture_synchronized_scene(terminal);
+    terminal.active.defer_palette_rows = true;
+    terminal.stash.defer_palette_rows = true;
+}
+
 impl Default for TerminalProcessor {
     fn default() -> Self {
         Self::new()
@@ -389,23 +401,6 @@ impl TerminalProcessor {
                     }
                     dcs::HookAccumulation::NotDcs(action) => {
                         use vtepp::Action;
-                        if matches!(&action, Action::CsiDispatch { params, intermediates, action: mode @ ('h' | 'r') }
-                            if intermediates.as_slice() == b"?"
-                                && params.iter().any(|p| p.first() == Some(&2026))
-                                && (*mode == 'h' || access.terminal().saved_private_modes.get(&crate::mode::PrivateMode::SynchronizedUpdate) == Some(&true)))
-                            && !host::synchronized_update_active(
-                                access.terminal().modes.synchronized_update_since,
-                            )
-                        {
-                            // A completed frame can be followed by another
-                            // synchronized update in the same PTY read.
-                            let terminal = access.terminal();
-                            terminal.settle_scrollback();
-                            flush_deferred_palette_rows(terminal);
-                            crate::snapshot::capture_synchronized_scene(terminal);
-                            terminal.active.defer_palette_rows = true;
-                            terminal.stash.defer_palette_rows = true;
-                        }
                         if matches!(&action, Action::ApcDispatch(_))
                             || matches!(&action, Action::OscDispatch(data, _) if data
                                 .strip_prefix(b"1337;")
@@ -551,7 +546,57 @@ mod tests {
     use parking_lot::Mutex;
 
     use super::*;
+    use crate::snapshot::snapshot_terminal;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn synchronized_update_captures_private_modes_in_parameter_order() {
+        for final_byte in ['h', 'r'] {
+            for reverse_before_sync in [false, true] {
+                let (first, second) = if reverse_before_sync {
+                    (5, 2026)
+                } else {
+                    (2026, 5)
+                };
+                let combined = format!("\x1b[?{first};{second}{final_byte}N");
+                let separate = format!("\x1b[?{first}{final_byte}\x1b[?{second}{final_byte}N");
+                for input in [combined, separate] {
+                    let mut term = TestTerm::new_80x24();
+                    if final_byte == 'r' {
+                        term.process(b"\x1b[?5;2026h\x1b[?5;2026s\x1b[?5;2026l");
+                    }
+                    term.process(b"old\r");
+                    term.process(input.as_bytes());
+                    let snapshot = snapshot_terminal(&mut term.inner);
+                    let captured = &snapshot.synchronized_scene.as_ref().unwrap().snapshot;
+                    assert_eq!(&captured.rows[0].cells[..3], &["o", "l", "d"], "{input:?}");
+                    assert_eq!(captured.screen_reverse, reverse_before_sync, "{input:?}");
+                    assert_eq!(&snapshot.rows[0].cells[..3], &["N", "l", "d"], "{input:?}");
+                    assert!(snapshot.screen_reverse, "{input:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn synchronized_update_captures_the_alternate_screen_after_switching() {
+        for input in [
+            b"\x1b[?1049;2026hnew".as_slice(),
+            b"\x1b[?1049h\x1b[?2026hnew",
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.process(b"old");
+            let initial = snapshot_terminal(&mut term.inner);
+            assert_eq!(&initial.rows[0].cells[..3], &["o", "l", "d"]);
+
+            term.process(input);
+            let snapshot = snapshot_terminal(&mut term.inner);
+            let captured = &snapshot.synchronized_scene.as_ref().unwrap().snapshot;
+            assert!(captured.on_alt_screen, "{input:?}");
+            assert_eq!(&captured.rows[0].cells[..3], &[" ", " ", " "], "{input:?}");
+            assert_eq!(&snapshot.rows[0].cells[..3], &["n", "e", "w"], "{input:?}");
+        }
+    }
 
     #[test]
     fn in_band_resize_reports_final_size_after_a_round_trip_in_one_batch() {
