@@ -20,6 +20,7 @@ import sys
 import tempfile
 import time
 import tty
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from Xlib import X, display, protocol
@@ -56,6 +57,7 @@ def flood(path, visual):
             os.waitpid(writer, 0)
 
 
+@contextmanager
 def launch(binary, home, *args, output=subprocess.PIPE, log="info"):
     env = dict(os.environ, RUST_LOG=log, HOME=home, XDG_RUNTIME_DIR=home)
     for name in (
@@ -67,18 +69,50 @@ def launch(binary, home, *args, output=subprocess.PIPE, log="info"):
     ):
         env.pop(name, None)
     env.setdefault("XAUTHORITY", str(Path.home() / ".Xauthority"))
-    return subprocess.Popen(
+    proc = subprocess.Popen(
         [binary, *args], env=env, stderr=subprocess.STDOUT, stdout=output
     )
+    # Popen's context manager waits without a timeout, even on error.
+    try:
+        yield proc
+    finally:
+        try:
+            if proc.poll() is None:
+                kill_and_reap(proc)
+        finally:
+            if proc.stdout is not None:
+                proc.stdout.close()
+
+
+def kill_and_reap(proc):
+    proc.kill()
+    proc.wait(timeout=2)
+
+
+def wait_for_process(proc, timeout):
+    if proc.stdout is not None:
+        return proc.communicate(timeout=timeout)[0]
+    proc.wait(timeout=timeout)
+
+
+def finish_process(proc, exit_timeout, terminate_timeout):
+    try:
+        return wait_for_process(proc, exit_timeout)
+    except subprocess.TimeoutExpired:
+        proc.terminate()
+
+    try:
+        return wait_for_process(proc, terminate_timeout)
+    except subprocess.TimeoutExpired:
+        kill_and_reap(proc)
+        # A descendant may still hold the log pipe open after the child dies.
+        if proc.stdout is not None:
+            return wait_for_process(proc, 2)
 
 
 def first_paint(binary, home):
     with launch(binary, home, "/bin/sh", "-c", "echo ready; sleep 0.15") as proc:
-        try:
-            log = proc.communicate(timeout=1)[0]
-        except subprocess.TimeoutExpired:
-            proc.terminate()
-            log = proc.communicate(timeout=5)[0]
+        log = finish_process(proc, exit_timeout=1, terminate_timeout=5)
         match = re.search(rb"TTFP: (\d+) ms", log)
         if not match:
             raise RuntimeError(f"No first paint: {log[-500:]!r}")
@@ -201,8 +235,8 @@ def measure_freshness(window, progress, log):
 
 
 def measure(args, home):
-    server = display.Display()
     with (
+        closing(display.Display()) as server,
         tempfile.NamedTemporaryFile("r", dir=home) as events,
         tempfile.TemporaryFile(dir=home) as log,
         launch(
@@ -246,11 +280,7 @@ def measure(args, home):
                 )
             send(server, window, "q")
         finally:
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                proc.terminate()
-            server.close()
+            finish_process(proc, exit_timeout=2, terminate_timeout=2)
 
 
 if __name__ == "__main__":
