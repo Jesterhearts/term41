@@ -657,6 +657,7 @@ impl NewTabInput {
         if self.events.len() == 128 {
             self.overflowed = true;
             self.events.retain(NewTabEvent::opens_tab);
+            self.preedit = None;
         }
         if self.events.len() < 128 && (!self.overflowed || event.opens_tab()) {
             self.events.push(event);

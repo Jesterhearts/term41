@@ -82,6 +82,7 @@ use crate::renderer;
 use crate::renderer::PermissionChoice;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabContextMenu;
+use crate::renderer::TabReorderDestination;
 
 pub(crate) fn handle_cursor_moved(
     host: &mut WindowHost,
@@ -1913,7 +1914,7 @@ fn update_tab_drag(
     host: &mut WindowHost,
     in_bar: bool,
 ) {
-    let (tab_id, to_idx) = {
+    let (tab_id, destination) = {
         let mut state = host.render.input_state.lock();
         let Some(drag) = &mut state.tab_drag else {
             return;
@@ -1941,16 +1942,23 @@ fn update_tab_drag(
         ) else {
             return;
         };
-        if to_idx == from_idx {
-            return;
-        }
+        let anchor = state.tab_order[to_idx];
+        let destination = match to_idx.cmp(&from_idx) {
+            std::cmp::Ordering::Less => TabReorderDestination::Before(anchor),
+            std::cmp::Ordering::Greater => TabReorderDestination::After(anchor),
+            std::cmp::Ordering::Equal => return,
+        };
         renderer::move_tab(&mut state.tab_order, from_idx, to_idx);
-        (drag.tab_id, to_idx)
+        (drag.tab_id, destination)
     };
-    if let Some(from_idx) = host.startup.tabs.iter().position(|tab| tab.id == tab_id) {
-        renderer::move_tab(&mut host.startup.tabs, from_idx, to_idx);
-    }
-    send(&mut host.render, RenderEvent::ReorderTab { tab_id, to_idx });
+    renderer::reorder_tab(&mut host.startup.tabs, |tab| tab.id, tab_id, destination);
+    send(
+        &mut host.render,
+        RenderEvent::ReorderTab {
+            tab_id,
+            destination,
+        },
+    );
 }
 
 pub(crate) fn finish_tab_drag(host: &mut WindowHost) {
@@ -2311,6 +2319,8 @@ mod tab_drag_tests {
     #[test]
     fn dragging_the_last_tab_can_reorder_after_an_earlier_tab_exits() {
         let (mut host, _) = super::super::test_support::headless_host();
+        let (sender, events) = std::sync::mpsc::channel();
+        host.render.event_tx = sender;
         let first = TabId(1);
         let second = TabId(2);
         let dragged = TabId(3);
@@ -2331,6 +2341,25 @@ mod tab_drag_tests {
         let state = host.render.input_state.lock();
         assert_eq!(state.tab_order, [dragged, second]);
         assert_eq!(state.tab_drag.unwrap().left_for(dragged), Some(0.0));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(RenderEvent::ReorderTab {
+                tab_id,
+                destination: TabReorderDestination::Before(anchor),
+            }) if tab_id == dragged && anchor == second
+        ));
+        drop(state);
+
+        host.mouse.pos.0 = f64::from(host.metrics.window_size.0);
+        update_tab_drag(&mut host, true);
+        assert_eq!(host.render.input_state.lock().tab_order, [second, dragged]);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(RenderEvent::ReorderTab {
+                tab_id,
+                destination: TabReorderDestination::After(anchor),
+            }) if tab_id == dragged && anchor == second
+        ));
     }
 }
 

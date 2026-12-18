@@ -64,6 +64,7 @@ use crate::INITIAL_COLS;
 use crate::INITIAL_ROWS;
 use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
+use crate::renderer::TabReorderDestination;
 use crate::renderer::compute_gutter_width;
 
 fn initial_window_dimensions(
@@ -305,18 +306,13 @@ impl WindowHost {
         id: TabId,
         before: Option<TabId>,
     ) {
-        let state = self.render.input_state.lock();
-        let Some(from) = state.tab_order.iter().position(|tab| *tab == id) else {
-            return;
-        };
-        let insertion = before
-            .and_then(|id| state.tab_order.iter().position(|tab| *tab == id))
-            .unwrap_or(state.tab_order.len());
-        let to_idx = insertion - usize::from(insertion > from);
-        drop(state);
+        let destination = before.map_or(TabReorderDestination::End, TabReorderDestination::Before);
         send(
             &mut self.render,
-            RenderEvent::ReorderTab { tab_id: id, to_idx },
+            RenderEvent::ReorderTab {
+                tab_id: id,
+                destination,
+            },
         );
     }
 
@@ -712,6 +708,10 @@ impl WindowHost {
     ) {
         let Some(input) = input else { return };
         if input.overflowed {
+            // The discarded input could have changed the composition target.
+            if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
+                self.cancel_stale_ime_owner(ImeOwner::Canceled);
+            }
             show_toast(self, "Input canceled: too many keys while opening the tab");
         }
         // This menu opened after the input was queued. It owns live keys,
@@ -975,7 +975,7 @@ impl WindowHost {
     ) {
         if let Some(input) = &mut self.input.new_tab_input {
             input.preedit = if self.keyboard.ime_owner == Some(ImeOwner::PendingTab) {
-                preedit.take()
+                preedit.take().filter(|_| !input.overflowed)
             } else {
                 None
             };
@@ -1876,6 +1876,65 @@ mod ime_tests {
         for (id, reader) in [(original, &mut original_reader), (new, &mut new_reader)] {
             let writer = &mut host.input.endpoints.get_mut(&id).unwrap().writer;
             assert_eq!(capture_pty_input(writer, reader, timeout), b"|");
+        }
+    }
+
+    #[test]
+    fn pending_tab_overflow_discards_preedit_and_its_late_commit() {
+        let (mut host, _) = headless_host();
+        let [first, second] = [TabId(1), TabId(2)];
+        let (first_endpoint, _first_pty, mut first_reader) =
+            ready_echo_pty(first, TestTerm::new_80x24().inner);
+        let (second_endpoint, _second_pty, mut second_reader) =
+            ready_echo_pty(second, TestTerm::new_80x24().inner);
+
+        open_input_tab(&mut host);
+        for _ in 0..128 {
+            host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
+        }
+        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
+        assert!(host.input.new_tab_input.as_ref().unwrap().preedit.is_some());
+
+        open_input_tab(&mut host);
+        let pending = host.input.new_tab_input.as_ref().unwrap();
+        assert!(pending.overflowed);
+        assert!(pending.preedit.is_none());
+        assert!(matches!(
+            pending.events.as_slice(),
+            [NewTabEvent::OpenFromActiveTab]
+        ));
+        host.handle_window_event(
+            WindowEvent::Ime(Ime::Preedit("updated".into(), None)),
+            false,
+        );
+        assert!(host.input.new_tab_input.as_ref().unwrap().preedit.is_none());
+
+        for (tab_id, endpoint) in [(first, first_endpoint), (second, second_endpoint)] {
+            host.handle_message(WindowMessage::OpenInputTab {
+                focus_request: host.input.pending_tab_focus.unwrap(),
+                tab_id,
+                endpoint: Box::new(endpoint),
+                start_terminal: Box::new(|| Ok(())),
+            })
+            .unwrap();
+        }
+        assert_eq!(host.input.active_tab, Some(second));
+        assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::Canceled));
+        assert!(host.render.input_state.lock().preedit.is_none());
+        host.handle_window_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)), false);
+        host.handle_window_event(WindowEvent::Ime(Ime::Commit("updated".into())), false);
+        host.handle_window_event(WindowEvent::Ime(Ime::Preedit("fresh".into(), None)), false);
+        host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
+
+        for (tab, reader, expected) in [
+            (first, &mut first_reader, b"|".as_slice()),
+            (second, &mut second_reader, b"fresh|".as_slice()),
+        ] {
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(
+                capture_pty_input(writer, reader, Duration::from_secs(5)),
+                expected
+            );
         }
     }
 

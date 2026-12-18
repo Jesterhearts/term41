@@ -116,6 +116,39 @@ fn acquire_with_background(renderer: &mut Renderer) -> Option<(AcquiredFrame, Du
     Some((acquired, start.map_or(Duration::ZERO, |at| at.elapsed())))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TabReorderDestination {
+    Before(TabId),
+    After(TabId),
+    End,
+}
+
+pub(crate) fn reorder_tab<T>(
+    tabs: &mut Vec<T>,
+    id: impl Fn(&T) -> TabId,
+    source: TabId,
+    destination: TabReorderDestination,
+) -> bool {
+    let Some(from_idx) = tabs.iter().position(|tab| id(tab) == source) else {
+        return false;
+    };
+    let insertion = match destination {
+        TabReorderDestination::Before(anchor) | TabReorderDestination::After(anchor) => {
+            let Some(anchor_idx) = tabs.iter().position(|tab| id(tab) == anchor) else {
+                return false;
+            };
+            anchor_idx + usize::from(matches!(destination, TabReorderDestination::After(_)))
+        }
+        TabReorderDestination::End => tabs.len(),
+    };
+    // Removing the source shifts any later insertion point one slot left.
+    move_tab(
+        tabs,
+        from_idx,
+        insertion - usize::from(insertion > from_idx),
+    )
+}
+
 /// Ordered window actions sent to the rendering thread. Terminal bells use
 /// a separate coalesced notification because the PTY can generate them.
 #[derive(Debug)]
@@ -129,7 +162,7 @@ pub(crate) enum RenderEvent {
     SetActiveTab(TabId, u64),
     ReorderTab {
         tab_id: TabId,
-        to_idx: usize,
+        destination: TabReorderDestination,
     },
     CloseTab(TabId),
     DiscardFailedTab(TabId),
@@ -1464,11 +1497,11 @@ impl RenderHost {
                     focus_request: Some(*focus_request),
                 });
             }
-            RenderEvent::ReorderTab { tab_id, to_idx } => {
-                let Some(from_idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) else {
-                    return;
-                };
-                if move_tab(&mut self.tabs, from_idx, *to_idx) {
+            RenderEvent::ReorderTab {
+                tab_id,
+                destination,
+            } => {
+                if reorder_tab(&mut self.tabs, |tab| tab.id, *tab_id, *destination) {
                     self.sync_input_state();
                 }
             }
@@ -3213,6 +3246,43 @@ fn delayed_clear_leaves_a_newer_committed_wallpaper_in_place() {
         event,
         AppEvent::Window(_, WindowMessage::SoftwareBackground { .. })
     )));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn tab_reorder_resolves_the_drop_destination_after_an_exit() {
+    let (mut window, _messages) = crate::window_host::headless_host();
+    let [exiting, dragged, middle, anchor, tail] =
+        [TabId(1), TabId(2), TabId(3), TabId(4), TabId(5)];
+    let mut renderer = test_support::connect_renderer(&mut window, dragged);
+    let tabs = [exiting, dragged, middle, anchor, tail]
+        .into_iter()
+        .map(|id| test_support::test_tab_pty(id, "exec cat").0)
+        .collect();
+    renderer.accept_startup_tabs(tabs);
+
+    window.reorder_dropped_tab(dragged, Some(anchor));
+    renderer.close_tab(0);
+    renderer.drain_render_events();
+    assert_eq!(
+        window.render.input_state.lock().tab_order,
+        [middle, dragged, anchor, tail]
+    );
+
+    window.reorder_dropped_tab(tail, Some(anchor));
+    renderer.close_tab(2);
+    renderer.drain_render_events();
+    assert_eq!(
+        window.render.input_state.lock().tab_order,
+        [middle, dragged, tail]
+    );
+
+    window.reorder_dropped_tab(dragged, None);
+    renderer.drain_render_events();
+    assert_eq!(
+        window.render.input_state.lock().tab_order,
+        [middle, tail, dragged]
+    );
 }
 
 #[cfg(all(test, unix))]
