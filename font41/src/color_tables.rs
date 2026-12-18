@@ -13,7 +13,7 @@ impl ColorTables {
         self.colr || self.svg || self.sbix || self.cbdt
     }
 
-    fn score(self) -> u8 {
+    pub(super) fn score(self) -> u8 {
         // Prefer scalable color outlines when duplicate faces share the same
         // family/style/weight. This keeps a locally installed COLR/SVG Noto
         // Color Emoji ahead of distro bitmap-only CBDT builds.

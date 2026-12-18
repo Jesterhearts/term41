@@ -60,16 +60,7 @@ pub(crate) fn load_family_variant(
     variant_style: VariantStyle,
 ) -> Option<usize> {
     if let fontdb::Family::Name(name) = family {
-        let (id, is_color_hint, is_nerd_symbol_hint) =
-            pick_named_family_face(db, name, weight, style)?;
-        let font_face = loader::lazy_font_face(
-            db,
-            id,
-            is_color_hint,
-            is_nerd_symbol_hint,
-            variant_style.is_bold,
-            variant_style.is_italic,
-        )?;
+        let (id, font_face) = pick_named_family_face(db, name, weight, style, variant_style)?;
         let idx = fonts.len();
         fonts.push(font_face);
         loaded_face_ids.insert(id);
@@ -203,25 +194,41 @@ fn pick_named_family_face(
     name: &str,
     weight: fontdb::Weight,
     style: fontdb::Style,
-) -> Option<(fontdb::ID, bool, bool)> {
-    db.faces()
+    variant_style: VariantStyle,
+) -> Option<(fontdb::ID, Arc<LazyFontFace>)> {
+    let mut candidates: Vec<_> = db
+        .faces()
         .filter(|face| {
             face.weight == weight
                 && face.style == style
                 && face.stretch == fontdb::Stretch::Normal
                 && face.families.iter().any(|family| family.0 == name)
         })
-        .map(|face| {
-            let score = db
-                .with_face_data(face.id, color_table_score)
-                .unwrap_or_default();
-            (face, score)
+        .filter_map(|face| {
+            let score = db.with_face_data(face.id, loader::eligible_font_color_score)??;
+            Some((face, score))
         })
-        .max_by_key(|&(_, score)| score)
-        .map(|(face, score)| {
-            let is_nerd_symbol_hint = nerd_symbol_family_priority(face).is_some();
-            (face.id, score > 0, is_nerd_symbol_hint)
-        })
+        .collect();
+
+    // Try the highest color score first, keeping the last face on equal
+    // scores. Only load now if another eligible face could take its place.
+    let has_alternative = candidates.len() > 1;
+    candidates.sort_by_key(|&(_, score)| score);
+    candidates.into_iter().rev().find_map(|(face, score)| {
+        let is_nerd_symbol_hint = nerd_symbol_family_priority(face).is_some();
+        let font = loader::lazy_font_face(
+            db,
+            face.id,
+            score > 0,
+            is_nerd_symbol_hint,
+            variant_style.is_bold,
+            variant_style.is_italic,
+        )?;
+        if has_alternative {
+            font.load()?;
+        }
+        Some((face.id, font))
+    })
 }
 
 /// Pick the face that should shape a cell with the given attributes, walking
@@ -327,6 +334,20 @@ mod tests {
     use super::*;
     use crate::tests::fixture_face;
 
+    fn cff_without_color(name: &str) -> fontdb::FaceInfo {
+        let mut data = include_bytes!("../resources/fonts/mixed-cff-svg-test.otf").to_vec();
+        // Rename the SVG table so the fixture has only CFF outlines.
+        let table_count = usize::from(u16::from_be_bytes([data[4], data[5]]));
+        let table = data[12..12 + 16 * table_count]
+            .chunks_exact_mut(16)
+            .find(|entry| &entry[..4] == b"SVG ")
+            .unwrap();
+        table[..4].copy_from_slice(b"SVG!");
+        let mut face = fixture_face(name, u16::from(b'A'), false);
+        face.source = fontdb::Source::Binary(Arc::new(data));
+        face
+    }
+
     #[test]
     fn named_face_prefers_color_and_keeps_the_last_equal_score() {
         let mut db = fontdb::Database::new();
@@ -339,9 +360,54 @@ mod tests {
             db.push_face_info(face);
         }
         let later_color = db.faces().nth(1).unwrap().id;
-        assert_eq!(
-            pick_named_family_face(&db, name, fontdb::Weight::NORMAL, fontdb::Style::Normal),
-            Some((later_color, true, false))
+        let (id, face) = pick_named_family_face(
+            &db,
+            name,
+            fontdb::Weight::NORMAL,
+            fontdb::Style::Normal,
+            VariantStyle {
+                is_bold: false,
+                is_italic: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(id, later_color);
+        assert!(face.is_color());
+        assert!(!face.is_nerd_symbol_hint);
+    }
+
+    #[test]
+    fn named_family_uses_truetype_next_to_unsupported_cff_in_either_order() {
+        let name = "Duplicate Font";
+        let truetype = fixture_face(name, u16::from(b'A'), false);
+        let cff = cff_without_color(name);
+        for faces in [[truetype.clone(), cff.clone()], [cff, truetype]] {
+            let mut db = fontdb::Database::new();
+            for face in faces {
+                db.push_face_info(face);
+            }
+
+            let fonts = loader::load_fonts_from_database(Arc::new(db), Some(name));
+            let regular = fonts.face(fonts.families[0].regular).unwrap();
+            assert!(regular.load().unwrap().has_truetype_outlines);
+        }
+    }
+
+    #[test]
+    fn named_family_can_fall_back_when_all_duplicates_are_unsupported() {
+        let mut db = fontdb::Database::new();
+        db.push_face_info(cff_without_color("Duplicate Font"));
+        db.push_face_info(cff_without_color("Duplicate Font"));
+        db.push_face_info(fixture_face("Fallback", u16::from(b'B'), false));
+
+        let fonts =
+            loader::load_fonts_from_database(Arc::new(db), Some("Duplicate Font, Fallback"));
+        assert_eq!(fonts.families.len(), 1);
+        let regular = fonts.families[0].regular;
+        let loaded = fonts.face(regular).unwrap().load().unwrap();
+        assert_ne!(
+            charmap_lookup(&loader::loaded_font_ref(&loaded).unwrap(), 'B'),
+            0
         );
     }
 }

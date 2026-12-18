@@ -23,7 +23,9 @@ use read_fonts::FontRef;
 use read_fonts::TableProvider;
 use read_fonts::collections::IntSet;
 use read_fonts::tables::cmap::CmapIterLimits;
+use read_fonts::tables::head::Head;
 
+use crate::color_tables::ColorTables;
 use crate::color_tables::color_tables;
 use crate::families;
 use crate::families::FamilyVariants;
@@ -736,6 +738,34 @@ pub(crate) fn load_font_candidate<'a>(
     Some(LoadedFontCandidate::Lazy(loaded))
 }
 
+struct EligibleFontTables<'a> {
+    head: Head<'a>,
+    color: ColorTables,
+    has_truetype_outlines: bool,
+}
+
+fn eligible_font_tables<'a>(font: &FontRef<'a>) -> Option<EligibleFontTables<'a>> {
+    let head = font.head().ok()?;
+    if head.units_per_em() == 0 {
+        return None;
+    }
+    let color = color_tables(font);
+    let has_truetype_outlines = font.glyf().is_ok() && font.loca(None).is_ok();
+    (color.any() || has_truetype_outlines).then_some(EligibleFontTables {
+        head,
+        color,
+        has_truetype_outlines,
+    })
+}
+
+pub(super) fn eligible_font_color_score(
+    data: &[u8],
+    face_index: u32,
+) -> Option<u8> {
+    let font = FontRef::from_index(data, face_index).ok()?;
+    Some(eligible_font_tables(&font)?.color.score())
+}
+
 pub(crate) fn load_font(
     data: SharedFontData,
     face_index: u32,
@@ -743,15 +773,14 @@ pub(crate) fn load_font(
     is_italic: bool,
 ) -> Option<LoadedFont> {
     let bytes = font_bytes(&data);
+    let rf = FontRef::from_index(bytes, face_index).ok()?;
+    let EligibleFontTables {
+        head,
+        color,
+        has_truetype_outlines,
+    } = eligible_font_tables(&rf)?;
     let shaping_font = Font::new(data.clone(), face_index)?;
-    let rf = read_fonts::FontRef::from_index(bytes, face_index).ok()?;
-    let head = rf.head().ok()?;
     let units_per_em = head.units_per_em() as f32;
-    let is_color = color_tables(&rf).any();
-    let has_truetype_outlines = rf.glyf().is_ok() && rf.loca(None).is_ok();
-    if units_per_em == 0.0 || (!is_color && !has_truetype_outlines) {
-        return None;
-    }
     let metrics = font_em_metrics(&rf, head);
     let foreground_color = rf.svg().is_ok() || (rf.colr().is_ok() && has_truetype_outlines);
 
@@ -762,7 +791,7 @@ pub(crate) fn load_font(
         shaping_font,
         units_per_em,
         metrics,
-        is_color,
+        is_color: color.any(),
         foreground_color,
         is_bold,
         is_italic,
@@ -863,6 +892,17 @@ mod tests {
     use crate::attrs::CellAttrs;
     use crate::rasterize::MISSING_FONT_INDEX;
     use crate::tests::fixture_face;
+
+    #[test]
+    fn single_named_face_stays_lazy_during_selection() {
+        let mut database = fontdb::Database::new();
+        database.push_face_info(fixture_face("Primary", u16::from(b'A'), false));
+
+        let fonts = load_fonts_from_database(Arc::new(database), Some("Primary"));
+        let regular = fonts.face(fonts.families[0].regular).unwrap();
+        assert!(regular.loaded.get().is_none());
+        assert!(regular.load().is_some());
+    }
 
     #[test]
     fn new_system_refreshes_expired_fallbacks_without_waiting_for_the_scan() {
