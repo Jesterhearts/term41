@@ -247,10 +247,16 @@ pub(crate) fn update_gutter_popup(
 }
 
 impl WindowHost {
-    pub(super) fn redraw_interaction(
+    pub(super) fn redraw_after_forwarded_key(
         &self,
         snapshot_tab: Option<TabId>,
     ) {
+        // Echo wakes the renderer when the terminal publishes it. Only local
+        // changes need a frame before then, including for keys with no echo.
+        let removed_editor = remove_inactive_editors(&self.input, &self.render);
+        if snapshot_tab.is_none() && !removed_editor {
+            return;
+        }
         redraw_interaction(
             &self.input,
             &self.render,
@@ -276,7 +282,24 @@ pub(crate) fn notify_interaction_changed(
     startup: &StartupState,
     window: Option<&Arc<Window>>,
 ) {
+    remove_inactive_editors(input, render);
     redraw_interaction(input, render, startup, window, input.active_tab);
+}
+
+fn remove_inactive_editors(
+    input: &InputRuntime,
+    render: &RenderRuntime,
+) -> bool {
+    let mut state = render.input_state.lock();
+    let views = &mut state.command_editor_views;
+    let before = views.len();
+    views.retain(|tab_id, _| {
+        input
+            .endpoints
+            .get(tab_id)
+            .is_some_and(super::shell_editing_active)
+    });
+    views.len() != before
 }
 
 fn redraw_interaction(
@@ -286,16 +309,6 @@ fn redraw_interaction(
     window: Option<&Arc<Window>>,
     snapshot_tab: Option<TabId>,
 ) {
-    render
-        .input_state
-        .lock()
-        .command_editor_views
-        .retain(|tab_id, _| {
-            input
-                .endpoints
-                .get(tab_id)
-                .is_some_and(super::shell_editing_active)
-        });
     if let Some(target) = snapshot_tab.and_then(|tab| input.endpoints.get(&tab)) {
         unpark_thread_if_started(&target.terminal_thread);
     }

@@ -191,7 +191,7 @@ fn deliver_press(
             release,
         },
     );
-    host.redraw_interaction(snapshot_tab);
+    host.redraw_after_forwarded_key(snapshot_tab);
 }
 
 fn return_to_live_view(
@@ -321,7 +321,7 @@ pub(crate) fn handle_key_release(
         show_pty_input_error(host, error);
         return;
     }
-    host.redraw_interaction(None);
+    host.redraw_after_forwarded_key(None);
 }
 
 pub(super) fn forward_recorded_repeat(
@@ -409,7 +409,7 @@ pub(super) fn forward_recorded_repeat(
         return;
     }
     let snapshot_tab = return_to_live_view(forwarded.tab_id, &mut target.terminal.lock());
-    host.redraw_interaction(snapshot_tab);
+    host.redraw_after_forwarded_key(snapshot_tab);
 }
 
 fn forwarded_logical_key<'a>(
@@ -619,7 +619,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn forwarded_keys_keep_renderer_feedback_at_the_live_bottom() {
+    #[ignore = "counts redraws before the terminal publishes any echo"]
+    fn bench_forwarded_key_redraws() {
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[>11u");
+        let (endpoint, _pty, _reader) = ready_echo_pty(tab, term.inner);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.render.thread_handle.take_redraw();
+        let mut redraws = 0;
+        for _ in 0..100 {
+            for repeat in [false, true] {
+                press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, repeat);
+                redraws += usize::from(host.render.thread_handle.take_redraw());
+            }
+            assert!(
+                host.keyboard
+                    .forwarded_keys
+                    .contains_key(&PhysicalKey::Code(KeyCode::KeyA))
+            );
+            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA));
+            redraws += usize::from(host.render.thread_handle.take_redraw());
+        }
+        eprintln!("{redraws} redraw requests for 300 forwarded events before echo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forwarded_keys_wait_for_echo_at_the_live_bottom() {
         use super::super::test_support::headless_host;
         use super::super::test_support::ready_echo_pty;
 
@@ -633,14 +665,48 @@ mod tests {
         let _ = host.render.thread_handle.take_redraw();
         for repeat in [false, true] {
             press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, repeat);
-            assert!(host.render.thread_handle.take_redraw());
+            assert!(!host.render.thread_handle.take_redraw());
         }
         handle_key_release(&mut host, PhysicalKey::Code(KeyCode::KeyA));
-        assert!(host.render.thread_handle.take_redraw());
+        assert!(!host.render.thread_handle.take_redraw());
         let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
         assert_eq!(
             capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
             b"\x1b[97;1:1u\x1b[97;1:2u\x1b[97;1:3u|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forwarding_redraws_local_changes_without_waiting_for_echo() {
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        term.process(&b"line\r\n".repeat(50));
+        assert_eq!(term.inner.scroll_viewport_up(12), 12);
+        let (endpoint, _pty, _reader) = ready_echo_pty(tab, term.inner);
+        host.input.endpoints.insert(tab, endpoint);
+        host.input.active_tab = Some(tab);
+        host.render.thread_handle.take_redraw();
+        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
+        assert!(host.render.thread_handle.take_redraw());
+        let view = commands41::CommandEditor::new().view(&Default::default());
+        host.render
+            .input_state
+            .lock()
+            .command_editor_views
+            .insert(tab, view);
+        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, true);
+        assert!(host.render.thread_handle.take_redraw());
+        assert!(
+            host.render
+                .input_state
+                .lock()
+                .command_editor_views
+                .is_empty()
         );
     }
 
