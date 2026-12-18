@@ -1,9 +1,9 @@
-use std::fs::File;
-use std::fs::TryLockError;
+mod quota;
+mod retention;
+
 use std::io;
 use std::io::BufWriter;
 use std::io::Write;
-use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Weak;
@@ -13,9 +13,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::sync::mpsc;
-use std::thread;
 use std::time::Duration;
-use std::time::Instant;
 
 use parking_lot::Mutex;
 use time::OffsetDateTime;
@@ -24,20 +22,16 @@ use time::macros::format_description;
 use tokio::sync::mpsc as chunks;
 use tokio::sync::oneshot;
 
+use self::quota::RecordingReservation;
+use self::quota::reserve_recording;
+
 static RECORDING_FILENAME_FORMAT: &[FormatItem<'static>] =
     format_description!("[year]-[month]-[day]T[hour]-[minute]-[second].[subsecond digits:3]");
 const MAX_RECORDING_BYTES: usize = 128 * 1024 * 1024;
-const MAX_RECORDINGS_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_RECORDINGS: usize = 64;
 static NEXT_RECORDING: AtomicU64 = AtomicU64::new(0);
 static PENDING_RECORDINGS: AtomicUsize = AtomicUsize::new(0);
 const RECORDING_QUEUE_CHUNKS: usize = 16;
-const QUOTA_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
-const PENDING_RECORDING_FILE: &str = ".preparing";
-const STAGED_EVICTIONS: &str = ".evicting";
-const LEGACY_EVICTIONS: &str = ".evicted";
-const COMMITTED_EVICTIONS: &str = ".evicted-published";
 
 #[derive(Clone)]
 pub(crate) struct RecorderControl {
@@ -230,25 +224,6 @@ pub(crate) fn recordings_in_progress() -> bool {
     PENDING_RECORDINGS.load(Ordering::Acquire) != 0
 }
 
-struct RecordingQuota {
-    lock: File,
-    directory: PathBuf,
-}
-
-impl Drop for RecordingQuota {
-    fn drop(&mut self) {
-        // A concurrent PTY spawn can briefly inherit the descriptor before
-        // exec.
-        let _ = self.lock.unlock();
-    }
-}
-
-struct RecordingReservation {
-    // Remove an unused reservation before releasing the quota lock.
-    pending: tempfile::TempPath,
-    quota: RecordingQuota,
-}
-
 impl PreparedRecording {
     #[cfg(test)]
     pub(crate) fn with_test_writer(
@@ -280,8 +255,8 @@ impl PreparedRecording {
             // block either the window or the terminal's output thread.
             let destination = path.clone();
             let activation = tokio::task::spawn_blocking(move || {
-                if let Some(RecordingReservation { pending, quota }) = reservation {
-                    prune_recordings(&quota.directory, &destination, pending)?;
+                if let Some(reservation) = reservation {
+                    reservation.publish(&destination)?;
                 }
                 Ok::<_, io::Error>(writer)
             })
@@ -338,55 +313,7 @@ impl RecorderControl {
     }
 
     pub(crate) fn prepare(path: PathBuf) -> io::Result<PreparedRecording> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| io::Error::other("recording path has no parent"))?;
-        let mut directory = std::fs::DirBuilder::new();
-        directory.recursive(true);
-        let mut file = File::options();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            use std::os::unix::fs::OpenOptionsExt;
-            use std::os::unix::fs::PermissionsExt;
-            directory.mode(0o700);
-            file.mode(0o600);
-            directory.create(parent)?;
-            let mode = parent.symlink_metadata()?.permissions().mode();
-            if mode & 0o077 != 0 || !parent.symlink_metadata()?.is_dir() {
-                return Err(io::Error::other("recordings directory must be private"));
-            }
-        }
-        #[cfg(not(unix))]
-        directory.create(parent)?;
-        let quota_lock = File::options()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(parent.join(".quota.lock"))?;
-        lock_recording_quota(&quota_lock, QUOTA_LOCK_TIMEOUT)?;
-        let quota = RecordingQuota {
-            lock: quota_lock,
-            directory: parent.to_owned(),
-        };
-        require_unused_recording_path(&path)?;
-        // Only admitted recordings have a .rec name. If this process died
-        // during preparation, the next quota lock owner can reuse this slot.
-        let pending = quota.directory.join(PENDING_RECORDING_FILE);
-        match std::fs::remove_file(&pending) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let pending = tempfile::TempPath::try_from_path(pending)?;
-        let file = file
-            .create_new(true)
-            .read(true)
-            .write(true)
-            .open(&pending)?;
-        file.lock()?;
-        let reservation = RecordingReservation { pending, quota };
+        let (file, reservation) = reserve_recording(&path)?;
         PreparedRecording::new(path, BufWriter::new(file), Some(reservation))
     }
 
@@ -584,242 +511,6 @@ async fn write_recording(
     }
 }
 
-fn lock_recording_quota(
-    lock: &File,
-    timeout: Duration,
-) -> io::Result<()> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(()),
-            Err(TryLockError::Error(error)) => return Err(error),
-            Err(TryLockError::WouldBlock) => {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "recording quota is busy; try again",
-                    ));
-                }
-                thread::sleep(remaining.min(Duration::from_millis(20)));
-            }
-        }
-    }
-}
-
-fn require_unused_recording_path(path: &Path) -> io::Result<()> {
-    match path.symlink_metadata() {
-        Ok(_) => Err(io::ErrorKind::AlreadyExists.into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-fn prune_recordings(
-    directory: &Path,
-    destination: &Path,
-    pending: tempfile::TempPath,
-) -> io::Result<()> {
-    let staging = directory.join(STAGED_EVICTIONS);
-    let committed = directory.join(COMMITTED_EVICTIONS);
-    restore_recordings(&staging, directory)?;
-    // Older versions moved files here before publishing. There is no reliable
-    // way to tell whether the replacement was published, so keep these files.
-    restore_recordings(&directory.join(LEGACY_EVICTIONS), directory)?;
-    require_unused_recording_path(destination)?;
-    let cleanup = remove_evicted_recordings(&committed);
-    let publish = || {
-        pending
-            .persist_noclobber(destination)
-            .map_err(|error| error.error)
-    };
-
-    let mut total = MAX_RECORDING_BYTES as u64;
-    let mut count = 1;
-    if let Err(error) = &cleanup {
-        warn!(
-            "could not clean up evicted recordings {}: {error}",
-            committed.display()
-        );
-        for entry in committed.read_dir()? {
-            total = total.saturating_add(entry?.metadata()?.len());
-            count += 1;
-        }
-    }
-    let mut reserved = total;
-    let mut completed = Vec::new();
-    for entry in directory.read_dir()? {
-        let entry = entry?;
-        let path = entry.path();
-        if path == destination {
-            return Err(io::Error::from(io::ErrorKind::AlreadyExists));
-        }
-        if path.extension().is_none_or(|ext| ext != "rec") || !entry.file_type()?.is_file() {
-            continue;
-        }
-        count += 1;
-        match completed_recording(&path) {
-            Ok(Some((modified, size))) => {
-                total = total.saturating_add(size);
-                completed.push((modified, path, size));
-                continue;
-            }
-            Ok(None) => {}
-            Err(error) => warn!("could not inspect recording {}: {error}", path.display()),
-        }
-        let bytes = entry
-            .metadata()
-            .map_or(0, |metadata| metadata.len())
-            .max(MAX_RECORDING_BYTES as u64);
-        total = total.saturating_add(bytes);
-        reserved = reserved.saturating_add(bytes);
-    }
-    if total <= MAX_RECORDINGS_BYTES && count <= MAX_RECORDINGS {
-        return publish();
-    }
-    if let Err(error) = cleanup {
-        return Err(io::Error::other(format!(
-            "could not clean up evicted recordings in {}: {error}",
-            committed.display(),
-        )));
-    }
-    if reserved > MAX_RECORDINGS_BYTES || count - completed.len() > MAX_RECORDINGS {
-        return Err(io::Error::other(
-            "active recordings exhaust the recording quota",
-        ));
-    }
-    completed.sort_unstable();
-    std::fs::create_dir(&staging)?;
-    let reservation = stage_evictions(completed, total, count, &staging).and_then(|()| publish());
-    if let Err(error) = reservation {
-        restore_recordings(&staging, directory).map_err(|restore| {
-            io::Error::other(format!(
-                "{error}; restoring {}: {restore}",
-                staging.display()
-            ))
-        })?;
-        return Err(error);
-    }
-
-    // Only mark the staged files safe to delete once the replacement exists.
-    // If interrupted before the rename, the next start restores the old files
-    // and counts both them and the published recording towards the quota.
-    if let Err(error) =
-        std::fs::rename(&staging, &committed).and_then(|()| remove_evicted_recordings(&committed))
-    {
-        warn!(
-            "could not commit or clean up evictions in {}: {error}",
-            directory.display()
-        );
-    }
-    Ok(())
-}
-
-fn stage_evictions(
-    completed: Vec<(std::time::SystemTime, PathBuf, u64)>,
-    mut total: u64,
-    mut count: usize,
-    staging: &Path,
-) -> io::Result<()> {
-    for (_, path, size) in completed {
-        if total <= MAX_RECORDINGS_BYTES && count <= MAX_RECORDINGS {
-            return Ok(());
-        }
-        let Some(name) = path.file_name() else {
-            continue;
-        };
-        // Windows can rename a read-only file but cannot remove it.
-        if cfg!(windows)
-            && path
-                .metadata()
-                .is_ok_and(|metadata| metadata.permissions().readonly())
-        {
-            continue;
-        }
-        match std::fs::rename(&path, staging.join(name)) {
-            Ok(()) => {
-                total -= size;
-                count -= 1;
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                total -= size;
-                count -= 1;
-            }
-            Err(error) => warn!(
-                "could not stage recording {} for removal: {error}",
-                path.display()
-            ),
-        }
-    }
-    if total > MAX_RECORDINGS_BYTES || count > MAX_RECORDINGS {
-        return Err(io::Error::other(
-            "could not free enough space for a new recording",
-        ));
-    }
-    Ok(())
-}
-
-fn remove_evicted_recordings(directory: &Path) -> io::Result<()> {
-    match std::fs::remove_dir_all(directory) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
-fn restore_recordings(
-    staging: &Path,
-    directory: &Path,
-) -> io::Result<()> {
-    let entries = match staging.read_dir() {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        let original = directory.join(entry.file_name());
-        let mut saved = tempfile::TempPath::try_from_path(entry.path())?;
-        // If recovery fails, leave the original in staging for the next try.
-        saved.disable_cleanup(true);
-        let mut destination = original.clone();
-        loop {
-            match saved.persist_noclobber(&destination) {
-                Ok(()) => break,
-                Err(error)
-                    if error.error.kind() == io::ErrorKind::AlreadyExists
-                        || destination.symlink_metadata().is_ok() =>
-                {
-                    saved = error.path;
-                    let id = NEXT_RECORDING.fetch_add(1, Ordering::Relaxed);
-                    let pid = std::process::id();
-                    destination = original.with_file_name(format!("recovered-{pid}-{id}.rec"));
-                }
-                Err(error) => return Err(error.error),
-            }
-        }
-    }
-    std::fs::remove_dir(staging)
-}
-
-fn completed_recording(path: &Path) -> io::Result<Option<(std::time::SystemTime, u64)>> {
-    let file = File::open(path)?;
-    // A shared lock also conflicts with the recorder's exclusive lock, and
-    // works for completed recordings whose write permission has been removed.
-    match file.try_lock_shared() {
-        Ok(()) => {
-            let metadata = file.metadata()?;
-            Ok(Some((
-                metadata
-                    .modified()
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-                metadata.len(),
-            )))
-        }
-        Err(TryLockError::WouldBlock) => Ok(None),
-        Err(TryLockError::Error(error)) => Err(error),
-    }
-}
-
 pub(crate) fn next_recording_path() -> Option<PathBuf> {
     let ts = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
     let stamp = ts
@@ -840,6 +531,11 @@ pub(crate) mod test_support;
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+    #[cfg(unix)]
+    use std::thread;
+    use std::time::Instant;
+
     #[cfg(unix)]
     use pty_pipe41::LaunchCommand;
     #[cfg(unix)]
@@ -847,25 +543,17 @@ mod tests {
     #[cfg(unix)]
     use pty_pipe41::test_support::TEST_GEOMETRY;
 
+    use super::quota::PENDING_RECORDING_FILE;
+    use super::retention::COMMITTED_EVICTIONS;
+    use super::retention::LEGACY_EVICTIONS;
+    use super::retention::MAX_RECORDINGS;
+    use super::retention::MAX_RECORDINGS_BYTES;
+    use super::retention::STAGED_EVICTIONS;
     use super::test_support::blocked_flush;
     use super::test_support::failing_flush;
     use super::*;
 
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-
-    #[test]
-    fn preparing_a_recording_times_out_while_the_quota_has_another_owner() {
-        let temp = tempfile::tempdir().unwrap();
-        let directory = temp.path().join("recordings");
-        let prepared = RecorderControl::prepare(directory.join("held.rec")).unwrap();
-        let destination = directory.join("blocked.rec");
-        let Err(error) = RecorderControl::prepare(destination.clone()) else {
-            panic!("preparation acquired a held lock");
-        };
-        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(!destination.exists());
-        prepared.cancel_and_wait();
-    }
 
     #[cfg(windows)]
     #[test]
@@ -1657,31 +1345,5 @@ mod tests {
             .open(directory.join(".quota.lock"))
             .unwrap();
         quota.try_lock().unwrap();
-    }
-
-    #[test]
-    fn read_only_recordings_use_their_actual_size() {
-        let temp = tempfile::tempdir().unwrap();
-        let directory = temp.path().join("recordings");
-        let active = RecorderControl::prepare(directory.join("active.rec")).unwrap();
-        let mut read_only = Vec::new();
-        for index in 0..8 {
-            let path = directory.join(format!("{index}.rec"));
-            std::fs::write(&path, b"old").unwrap();
-            let mut permissions = path.metadata().unwrap().permissions();
-            read_only.push((path.clone(), permissions.clone()));
-            permissions.set_readonly(true);
-            std::fs::set_permissions(&path, permissions).unwrap();
-            assert_eq!(completed_recording(&path).unwrap().unwrap().1, 3);
-        }
-        assert!(
-            completed_recording(&directory.join(PENDING_RECORDING_FILE))
-                .unwrap()
-                .is_none()
-        );
-        active.cancel_and_wait();
-        for (path, permissions) in read_only {
-            std::fs::set_permissions(path, permissions).unwrap();
-        }
     }
 }
