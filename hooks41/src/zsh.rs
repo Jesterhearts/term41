@@ -240,17 +240,50 @@ mod tests {
     use crate::install_shell_hooks_with_environment;
     use crate::tests::osc133_markers;
 
+    fn zsh_program() -> OsString {
+        std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into())
+    }
+
+    fn install_zsh(zdotdir: Option<&std::ffi::OsStr>) -> crate::InstalledHooks {
+        install_shell_hooks_with_environment(
+            ShellDetection::Supported {
+                shell: Shell::Zsh,
+                path: zsh_program(),
+            },
+            HookEnvironment {
+                zdotdir,
+                ..HookEnvironment::default()
+            },
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    fn interactive_zsh(
+        installed: &crate::InstalledHooks,
+        flags: &str,
+        input: &Path,
+        home: &Path,
+        cwd: &Path,
+    ) -> std::process::Command {
+        let command = installed.command();
+        let mut shell = std::process::Command::new(&command.program);
+        shell
+            .args(&command.args)
+            .arg(flags)
+            .stdin(fs::File::open(input).unwrap())
+            .current_dir(cwd)
+            .env("TERM", "dumb")
+            .env("HOME", home)
+            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+            .envs(command.env.iter().map(|(key, value)| (key, value)));
+        shell
+    }
+
     #[test]
     #[ignore = "requires zsh on PATH or TERM41_TEST_ZSH; run the shell integration tests explicitly"]
     fn hooked_zsh_integrates_first_prompt_after_native_login_files() {
-        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
-        let detection = ShellDetection::Supported {
-            shell: Shell::Zsh,
-            path: program,
-        };
-        let installed = install_shell_hooks_with_environment(detection, HookEnvironment::default())
-            .unwrap()
-            .unwrap();
+        let installed = install_zsh(None);
         let fixtures = installed.temp_dir.as_ref().unwrap();
         let home = fixtures.join("home");
         let original = fixtures.join("original");
@@ -313,30 +346,10 @@ exit 0
         for zdotdir in [None, Some(original.as_os_str())] {
             let renders = config.join("renders");
             fs::write(&renders, "").unwrap();
-            let installed = install_shell_hooks_with_environment(
-                ShellDetection::Supported {
-                    shell: Shell::Zsh,
-                    path: installed.command().program.clone(),
-                },
-                HookEnvironment {
-                    zdotdir,
-                    ..HookEnvironment::default()
-                },
-            )
-            .unwrap()
-            .unwrap();
-            let command = installed.command();
-            let output = std::process::Command::new(&command.program)
-                .args(&command.args)
-                .arg("-i")
-                .stdin(fs::File::open(&input).unwrap())
-                .current_dir(&config)
-                .env("TERM", "dumb")
-                .env("HOME", &home)
+            let installed = install_zsh(zdotdir);
+            let output = interactive_zsh(&installed, "-i", &input, &home, &config)
                 .env("TERM41_TEST_CONFIG", &config)
                 .env("TERM41_TEST_ORIGINAL", &original)
-                .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
-                .envs(command.env.iter().map(|(key, value)| (key, value)))
                 .output()
                 .expect("run zsh login hook test");
             assert!(output.status.success(), "{output:?}");
@@ -391,16 +404,7 @@ exit 0
     #[test]
     #[ignore = "requires Zsh on PATH or TERM41_TEST_ZSH; run the shell integration tests explicitly"]
     fn hooked_zsh_integrates_nested_sessions_with_allexport() {
-        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
-        let installed = install_shell_hooks_with_environment(
-            ShellDetection::Supported {
-                shell: Shell::Zsh,
-                path: program,
-            },
-            HookEnvironment::default(),
-        )
-        .unwrap()
-        .unwrap();
+        let installed = install_zsh(None);
         let fixtures = installed.temp_dir.as_ref().unwrap();
         let home = fixtures.join("home");
         fs::create_dir(&home).unwrap();
@@ -439,19 +443,11 @@ exit $?
         )
         .unwrap();
         let command = installed.command();
-        let output = std::process::Command::new(&command.program)
-            .args(&command.args)
-            .arg("-di")
-            .stdin(fs::File::open(parent_input).unwrap())
-            .current_dir(fixtures)
-            .env("TERM", "dumb")
-            .env("HOME", &home)
+        let output = interactive_zsh(&installed, "-di", &parent_input, &home, fixtures)
             .env("TERM41_TEST_INSTALL", fixtures)
             .env("TERM41_TEST_PROGRAM", &command.program)
-            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
             .env_remove("ATUIN_SESSION")
             .env_remove("ATUIN_HISTORY_ID")
-            .envs(command.env.iter().map(|(key, value)| (key, value)))
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -504,8 +500,7 @@ exit $?
             done
             "#
         );
-        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
-        let output = std::process::Command::new(program)
+        let output = std::process::Command::new(zsh_program())
             .args(["-fc", &script])
             .current_dir(&root)
             .output()
@@ -530,16 +525,7 @@ exit $?
     #[test]
     #[ignore = "requires Zsh on PATH; run the shell integration tests explicitly"]
     fn hooked_zsh_reports_expanded_history_and_unexpanded_aliases() {
-        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
-        let installed = install_shell_hooks_with_environment(
-            ShellDetection::Supported {
-                shell: Shell::Zsh,
-                path: program,
-            },
-            HookEnvironment::default(),
-        )
-        .unwrap()
-        .unwrap();
+        let installed = install_zsh(None);
         let home = installed.temp_dir.as_ref().unwrap();
         let config = home.join("config");
         fs::create_dir(&config).unwrap();
@@ -555,16 +541,7 @@ exit $?
             "echo seed\n!!\nordinary\nprintf '%s' 'line 1\nline 2; %'\nexit 0\n",
         )
         .unwrap();
-        let command = installed.command();
-        let output = std::process::Command::new(&command.program)
-            .args(&command.args)
-            .arg("-di")
-            .stdin(fs::File::open(input).unwrap())
-            .current_dir(home)
-            .env("TERM", "dumb")
-            .env("HOME", &config)
-            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
-            .envs(command.env.iter().map(|(key, value)| (key, value)))
+        let output = interactive_zsh(&installed, "-di", &input, &config, home)
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -677,8 +654,7 @@ exit $?
 
         let mut over_limit = payload.clone();
         over_limit.push(b'x');
-        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
-        let output = std::process::Command::new(program)
+        let output = std::process::Command::new(zsh_program())
             .args(["-fc", &script, "zsh"])
             .args([OsString::from_vec(payload), OsString::from_vec(over_limit)])
             .output()
@@ -690,16 +666,7 @@ exit $?
     #[test]
     #[ignore = "requires Zsh on PATH; run the shell integration tests explicitly"]
     fn zsh_history_hooks_keep_private_commands_out_of_term41_history() {
-        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
-        let installed = install_shell_hooks_with_environment(
-            ShellDetection::Supported {
-                shell: Shell::Zsh,
-                path: program.clone(),
-            },
-            HookEnvironment::default(),
-        )
-        .unwrap()
-        .unwrap();
+        let installed = install_zsh(None);
         let fixtures = installed.temp_dir.as_ref().unwrap();
         let input = fixtures.join("commands");
         fs::write(
@@ -745,7 +712,7 @@ history_filter() {{
                     ),
                 )
                 .unwrap();
-                let mut command = std::process::Command::new(&program);
+                let mut command = std::process::Command::new(&installed.command().program);
                 command
                     .arg("-di")
                     .stdin(fs::File::open(&input).unwrap())
@@ -794,18 +761,8 @@ history_filter() {{
     #[test]
     #[ignore = "requires Zsh on PATH; run the shell integration tests explicitly"]
     fn hooked_zsh_respects_native_history_exclusion_options() {
-        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
-        let installed = install_shell_hooks_with_environment(
-            ShellDetection::Supported {
-                shell: Shell::Zsh,
-                path: program,
-            },
-            HookEnvironment::default(),
-        )
-        .unwrap()
-        .unwrap();
+        let installed = install_zsh(None);
         let fixtures = installed.temp_dir.as_ref().unwrap();
-        let command = installed.command();
         let token = installed.prompt_token().unwrap();
         for (option, excluded) in [
             ("hist_ignore_space", "private-alias"),
@@ -836,15 +793,7 @@ alias private-alias=' print -r -- expanded-private-alias'
                 ),
             )
             .unwrap();
-            let output = std::process::Command::new(&command.program)
-                .args(&command.args)
-                .arg("-di")
-                .stdin(fs::File::open(input).unwrap())
-                .current_dir(&home)
-                .env("TERM", "dumb")
-                .env("HOME", &home)
-                .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
-                .envs(command.env.iter().map(|(key, value)| (key, value)))
+            let output = interactive_zsh(&installed, "-di", &input, &home, &home)
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{option}: {output:?}");
@@ -880,16 +829,8 @@ alias private-alias=' print -r -- expanded-private-alias'
     #[test]
     #[ignore = "requires zsh with zsh/zpty and xterm terminfo"]
     fn zsh_no_prompt_percent_preserves_native_pty_output() {
-        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
-        let installed = install_shell_hooks_with_environment(
-            ShellDetection::Supported {
-                shell: Shell::Zsh,
-                path: program.clone(),
-            },
-            HookEnvironment::default(),
-        )
-        .unwrap()
-        .unwrap();
+        let installed = install_zsh(None);
+        let program = &installed.command().program;
         let home = installed.temp_dir.as_ref().unwrap().join("home");
         fs::create_dir(&home).unwrap();
         fs::write(
@@ -945,10 +886,10 @@ bindkey '^Xr' reset_test_prompt
             read_until $'\e[?2004l'
         "#;
         let run = |hooked| {
-            let mut command = std::process::Command::new(&program);
+            let mut command = std::process::Command::new(program);
             command
                 .args(["-fc", driver, "zsh"])
-                .arg(&program)
+                .arg(program)
                 .env("HOME", &home)
                 .env("TERM", "xterm")
                 .env("COLUMNS", "48")

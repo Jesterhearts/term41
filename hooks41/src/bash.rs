@@ -412,6 +412,34 @@ mod tests {
     use crate::install_shell_hooks_with_environment;
     use crate::tests::osc133_markers;
 
+    #[cfg(unix)]
+    fn install_bash(environment: HookEnvironment<'_>) -> crate::InstalledHooks {
+        install_shell_hooks_with_environment(
+            detect_shell_path(Some(OsStr::new("bash"))),
+            environment,
+        )
+        .unwrap()
+        .unwrap()
+    }
+
+    #[cfg(unix)]
+    fn login_bash(
+        installed: &crate::InstalledHooks,
+        home: &Path,
+    ) -> std::process::Command {
+        let command = installed.command();
+        let mut shell = std::process::Command::new(&command.program);
+        shell
+            .args(&command.args)
+            .env("HOME", home)
+            .env_remove("POSIXLY_CORRECT")
+            .env_remove("SHELLOPTS")
+            .env_remove("BASHOPTS")
+            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+            .envs(command.env.iter().map(|(key, value)| (key, value)));
+        shell
+    }
+
     #[test]
     fn installs_bash_with_temp_startup_file() {
         let installed = install_shell_hooks_with_environment(
@@ -468,31 +496,18 @@ mod tests {
             return;
         }
 
-        let installed = install_shell_hooks_with_environment(
-            detect_shell_path(Some(OsStr::new("bash"))),
-            HookEnvironment::default(),
-        )
-        .unwrap()
-        .unwrap();
+        let installed = install_bash(HookEnvironment::default());
         let home = std::env::current_dir().unwrap().join("shell");
         fs::write(
             home.join(".bash_profile"),
             "export term41_test_profile=ran\n",
         )
         .unwrap();
-        let command = installed.command();
-        let output = Command::new(&command.program)
-            .args(&command.args)
+        let output = login_bash(&installed, &home)
             .args([
                 "-c",
                 "test \"$term41_test_profile\" = ran && type -t __term41_prompt_command",
             ])
-            .envs(command.env.iter().map(|(key, value)| (key, value)))
-            .env("HOME", &home)
-            .env_remove("POSIXLY_CORRECT")
-            .env_remove("SHELLOPTS")
-            .env_remove("BASHOPTS")
-            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
             .current_dir(&home)
             .output()
             .unwrap();
@@ -504,15 +519,10 @@ mod tests {
     #[test]
     #[ignore = "requires bash on PATH; run the shell integration tests explicitly"]
     fn hooked_bash_loads_login_profile_in_native_bash_mode() {
-        let installed = install_shell_hooks_with_environment(
-            detect_shell_path(Some(OsStr::new("bash"))),
-            HookEnvironment {
-                bash_env: Some(OsStr::new("original $ENV")),
-                ..HookEnvironment::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
+        let installed = install_bash(HookEnvironment {
+            bash_env: Some(OsStr::new("original $ENV")),
+            ..HookEnvironment::default()
+        });
         let home = installed.temp_dir.as_ref().unwrap();
         fs::write(
             home.join(".bash_profile"),
@@ -530,20 +540,12 @@ set -e
         let literal_init_path = home.join("$literal-init");
         fs::rename(home.join("bashrc"), &literal_init_path).unwrap();
 
-        let command = installed.command();
-        let output = std::process::Command::new(&command.program)
-            .args(&command.args)
+        let output = login_bash(&installed, home)
             .args([
                 "-c",
                 r#"printf '%s\n' "$TERM41_PROFILE_RAN" "$ENV"; type -t __term41_prompt_command"#,
             ])
-            .env("HOME", home)
-            .env_remove("POSIXLY_CORRECT")
-            .env_remove("SHELLOPTS")
-            .env_remove("BASHOPTS")
             .env_remove("TERM41_PROFILE_RAN")
-            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
-            .envs(command.env.iter().map(|(key, value)| (key, value)))
             .env("__TERM41_BASH_INIT", literal_init_path)
             .output()
             .expect("run bash login hook test");
@@ -555,12 +557,7 @@ set -e
     #[test]
     #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
     fn hooked_bash_preserves_the_login_profiles_debug_trap() {
-        let installed = install_shell_hooks_with_environment(
-            detect_shell_path(Some(OsStr::new("bash"))),
-            HookEnvironment::default(),
-        )
-        .unwrap()
-        .unwrap();
+        let installed = install_bash(HookEnvironment::default());
         let home = installed.temp_dir.as_ref().unwrap();
         fs::write(
             home.join(".bash_profile"),
@@ -573,17 +570,9 @@ trap 'if [[ $BASH_COMMAND == false ]]; then printf "profile DEBUG ran\n"; fi' DE
         .unwrap();
         let input = home.join("commands");
         fs::write(&input, "false\nexit 0\n").unwrap();
-        let command = installed.command();
-        let output = std::process::Command::new(&command.program)
-            .args(&command.args)
+        let output = login_bash(&installed, home)
             .stdin(fs::File::open(input).unwrap())
-            .env("HOME", home)
-            .env_remove("POSIXLY_CORRECT")
-            .env_remove("SHELLOPTS")
-            .env_remove("BASHOPTS")
             .env_remove("PROMPT_COMMAND")
-            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
-            .envs(command.env.iter().map(|(key, value)| (key, value)))
             .output()
             .expect("run bash login hook test");
         assert!(output.status.success(), "{output:?}");
@@ -614,16 +603,11 @@ trap 'if [[ $BASH_COMMAND == false ]]; then printf "profile DEBUG ran\n"; fi' DE
                 "off",
             ),
         ] {
-            let installed = install_shell_hooks_with_environment(
-                detect_shell_path(Some(OsStr::new("bash"))),
-                HookEnvironment {
-                    shellopts: Some(OsStr::new("pipefail")),
-                    bashopts: Some(OsStr::new(bashopts)),
-                    ..HookEnvironment::default()
-                },
-            )
-            .unwrap()
-            .unwrap();
+            let installed = install_bash(HookEnvironment {
+                shellopts: Some(OsStr::new("pipefail")),
+                bashopts: Some(OsStr::new(bashopts)),
+                ..HookEnvironment::default()
+            });
             let home = installed.temp_dir.as_ref().unwrap();
             fs::write(
                 home.join(".bash_profile"),
@@ -641,20 +625,14 @@ TERM41_TEST_BEFORE_RC=$(term41_test_errexit)
             )
             .unwrap();
             fs::write(home.join(".bashrc"), rc).unwrap();
-            let command = installed.command();
-            let output = std::process::Command::new(&command.program)
-                .args(&command.args)
+            let output = login_bash(&installed, home)
                 .args([
                     "-c",
                     r#"printf '%s\n' "$TERM41_TEST_BEFORE_RC" "$(term41_test_errexit)"
 type -t __term41_prompt_command"#,
                 ])
-                .env("HOME", home)
-                .env_remove("POSIXLY_CORRECT")
-                .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
                 .env("SHELLOPTS", "pipefail")
                 .env("BASHOPTS", bashopts)
-                .envs(command.env.iter().map(|(key, value)| (key, value)))
                 .output()
                 .unwrap();
             assert_ne!(output.status.code(), Some(77), "requires Bash 4.4 or newer");
