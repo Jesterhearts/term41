@@ -1387,11 +1387,11 @@ dependencies = [
  "harfrust",
  "icu_properties",
  "log",
- "png",
  "raqote",
  "read-fonts",
  "resvg",
  "smol_str 0.3.7",
+ "utils41",
 ]
 
 [[package]]
@@ -1802,6 +1802,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "png",
  "rustix 1.1.6",
+ "utils41",
  "vtepp",
  "zune-jpeg",
 ]
@@ -5423,6 +5424,7 @@ name = "utils41"
 version = "0.3.1"
 dependencies = [
  "palette",
+ "png",
 ]
 
 [[package]]

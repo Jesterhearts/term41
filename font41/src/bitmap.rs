@@ -13,7 +13,6 @@
 //! embedded bitmaps almost never show up in fonts a terminal would load, and
 //! the outline fallback already renders those glyphs from `glyf`.
 
-use png::Transformations;
 use read_fonts::FontRef;
 use read_fonts::TableProvider;
 use read_fonts::tables::bitmap::BitmapContent;
@@ -137,45 +136,8 @@ fn strike_rank(
     (ppem < target_height, ppem.abs_diff(target_height))
 }
 
-/// Decode PNG bytes into a `tiny_skia::Pixmap`. We route through the `png`
-/// crate rather than tiny_skia's own `decode_png` because we want to drive
-/// the 8-bit + RGBA transformation explicitly - real-world emoji PNGs show up
-/// in every flavor (RGB, palette, 16-bit) and `Transformations::ALPHA |
-/// EXPAND | STRIP_16` normalises them all into 8-bit RGBA in one pass.
 fn decode_png(bytes: &[u8]) -> Option<Pixmap> {
-    // png::Decoder wants Read + Seek; a slice is only Read, so we wrap it.
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    let header = decoder.read_header_info().ok()?;
-    if header.width.checked_mul(header.height)? > MAX_GLYPH_PIXELS {
-        return None;
-    }
-    decoder.set_transformations(
-        Transformations::ALPHA | Transformations::EXPAND | Transformations::STRIP_16,
-    );
-    let mut reader = decoder.read_info().ok()?;
-
-    let mut decoded = vec![0u8; reader.output_buffer_size()?];
-    let frame = reader.next_frame(&mut decoded).ok()?;
-    let width = frame.width;
-    let height = frame.height;
-    decoded.truncate(frame.buffer_size());
-    let mut rgba = match frame.color_type {
-        png::ColorType::Rgba => decoded,
-        png::ColorType::Rgb => decoded
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|&[r, g, b]| [r, g, b, 255])
-            .collect(),
-        png::ColorType::Grayscale => decoded.into_iter().flat_map(|g| [g, g, g, 255]).collect(),
-        png::ColorType::GrayscaleAlpha => decoded
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .flat_map(|&[g, a]| [g, g, g, a])
-            .collect(),
-        png::ColorType::Indexed => return None,
-    };
+    let (width, height, mut rgba) = utils41::decode_png_rgba(bytes, MAX_GLYPH_PIXELS as usize * 4)?;
 
     // png gives us straight (non-premultiplied) RGBA. The atlas (and shader)
     // expect premultiplied RGBA on the color path - matches what raqote

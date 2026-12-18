@@ -6,6 +6,42 @@
 
 use palette::Srgb;
 
+/// Decode the first PNG frame as straight RGBA8. Bound the full canvas
+/// before allocating, even if the frame covers only part of it.
+#[cfg(feature = "png")]
+pub fn decode_png_rgba(
+    data: &[u8],
+    max_bytes: usize,
+) -> Option<(u32, u32, Vec<u8>)> {
+    use png::ColorType;
+    use png::Transformations;
+
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
+    decoder.set_transformations(
+        Transformations::ALPHA | Transformations::EXPAND | Transformations::STRIP_16,
+    );
+    let header = decoder.read_header_info().ok()?;
+    let pixels = (header.width as usize).checked_mul(header.height as usize)?;
+    if pixels > max_bytes / 4 {
+        return None;
+    }
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let frame = reader.next_frame(&mut buf).ok()?;
+    buf.truncate(frame.buffer_size());
+    let rgba = match frame.color_type {
+        ColorType::Rgba => buf,
+        ColorType::GrayscaleAlpha => buf
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&[g, a]| [g, g, g, a])
+            .collect(),
+        _ => return None,
+    };
+    Some((frame.width, frame.height, rgba))
+}
+
 /// Whether command text can be replayed by the command editor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReplayEligibility {

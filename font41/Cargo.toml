@@ -11,11 +11,11 @@ fontdb                   = "0.24.0"
 harfrust                 = "0.16.2"
 icu_properties.workspace = true
 log.workspace            = true
-png.workspace            = true
 raqote                   = { version = "0.8.5", default-features = false }
 read-fonts               = "0.47.0"
 resvg                    = { version = "0.51.0", default-features = false }
 smol_str.workspace       = true
+utils41                  = { workspace = true, features = ["png"] }
 
 [lints]
 workspace = true

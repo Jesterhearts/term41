@@ -5,6 +5,10 @@ edition = "2024"
 
 [dependencies]
 palette.workspace = true
+png               = { workspace = true, optional = true }
+
+[features]
+png = ["dep:png"]
 
 [lints]
 workspace = true

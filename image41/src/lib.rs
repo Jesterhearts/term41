@@ -14,6 +14,8 @@ pub mod oxideav_decoder;
 use std::sync::Arc;
 use std::time::Duration;
 
+use utils41::decode_png_rgba;
+
 /// A single frame of a decoded image. Static images carry exactly one
 /// frame with `delay = Duration::ZERO`; animated images (GIFs today) carry
 /// multiple frames with per-frame presentation delays.
@@ -209,58 +211,6 @@ fn decode_png_bounded(
 ) -> Option<DecodedImage> {
     let (width, height, pixels) = decode_png_rgba(data, max_bytes)?;
     Some(DecodedImage::single_frame(width, height, pixels))
-}
-
-fn decode_png_rgba(
-    data: &[u8],
-    max_bytes: usize,
-) -> Option<(u32, u32, Vec<u8>)> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let info = decoder.read_header_info().ok()?;
-    let width = info.width;
-    let height = info.height;
-    if kitty::rgba_bytes(width, height)? > max_bytes {
-        return None;
-    }
-    let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()?];
-    let frame = reader.next_frame(&mut buf).ok()?;
-    let frame_size = frame.buffer_size();
-
-    let pixels = match frame.color_type {
-        png::ColorType::Rgba => {
-            buf.truncate(frame_size);
-            buf
-        }
-        png::ColorType::Rgb => {
-            let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-            for chunk in buf[..frame_size].as_chunks::<3>().0 {
-                rgba.extend_from_slice(chunk);
-                rgba.push(255);
-            }
-            rgba
-        }
-        png::ColorType::GrayscaleAlpha => {
-            let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-            for chunk in buf[..frame_size].as_chunks::<2>().0 {
-                let g = chunk[0];
-                let a = chunk[1];
-                rgba.extend_from_slice(&[g, g, g, a]);
-            }
-            rgba
-        }
-        png::ColorType::Grayscale => {
-            let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-            for &g in &buf[..frame_size] {
-                rgba.extend_from_slice(&[g, g, g, 255]);
-            }
-            rgba
-        }
-        png::ColorType::Indexed => return None,
-    };
-
-    Some((width, height, pixels))
 }
 
 /// Decode a JPEG into RGBA pixels. JPEG has no alpha channel, so the decoder
@@ -502,6 +452,31 @@ mod tests {
             frame.pixels.as_chunks::<4>().0,
             [3, 0, 4, 1, 5, 2].map(|index| pixels[index])
         );
+    }
+
+    #[test]
+    fn png_normalizes_color_and_depth_without_premultiplying() {
+        use png::BitDepth::*;
+        use png::ColorType::*;
+
+        for (color, depth, input, expected) in [
+            (Grayscale, One, &[128][..], [255; 4]),
+            (GrayscaleAlpha, Eight, &[91, 42], [91, 91, 91, 42]),
+            (Rgb, Eight, &[10, 20, 30], [10, 20, 30, 255]),
+            (Rgba, Sixteen, &[1, 2, 3, 4, 5, 6, 7, 8], [1, 3, 5, 7]),
+        ] {
+            let mut encoded = Vec::new();
+            let mut encoder = png::Encoder::new(&mut encoded, 1, 1);
+            encoder.set_color(color);
+            encoder.set_depth(depth);
+            encoder
+                .write_header()
+                .unwrap()
+                .write_image_data(input)
+                .unwrap();
+            let image = decode_png_bounded(&encoded, 4).unwrap();
+            assert_eq!(image.frames[0].pixels, expected, "{color:?} {depth:?}");
+        }
     }
 
     #[test]
