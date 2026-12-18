@@ -485,6 +485,7 @@ impl TerminalSession {
 
 enum Reply {
     Da1,
+    CursorPosition,
     Csi {
         prefix: Vec<u8>,
         suffix: &'static [u8],
@@ -899,6 +900,31 @@ fn incomplete_clipboard_reply() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "clipboard reply did not terminate")
 }
 
+enum CursorReportKind {
+    Unambiguous,
+    Ambiguous,
+}
+
+fn plain_cursor_report(bytes: &[u8]) -> Option<(CursorReportKind, usize)> {
+    let parameters = bytes
+        .strip_prefix(b"\x1b[")
+        .or_else(|| bytes.strip_prefix(b"\x9b"))?;
+    let end = parameters.iter().position(|&byte| byte == b'R')?;
+    let separator = parameters[..end].iter().position(|&byte| byte == b';')?;
+    let row = &parameters[..separator];
+    let column = &parameters[separator + 1..end];
+    if row.is_empty() || column.is_empty() || !row.iter().chain(column).all(u8::is_ascii_digit) {
+        return None;
+    }
+    // CSI 1;<modifier>R can also be F3 with modifiers.
+    let kind = if row == b"1" {
+        CursorReportKind::Ambiguous
+    } else {
+        CursorReportKind::Unambiguous
+    };
+    Some((kind, bytes.len() - parameters.len() + end + 1))
+}
+
 impl Reply {
     fn expects_string(
         &self,
@@ -922,7 +948,7 @@ impl Reply {
         Ok(match request {
             b"\x1b[c" => Self::Da1,
             b"\x1b[5n" => csi(b"", b"n"),
-            b"\x1b[6n" => csi(b"", b"R"),
+            b"\x1b[6n" => Self::CursorPosition,
             b"\x1b[?6n" => csi(b"?", b"R"),
             b"\x1b[41+p" => csi(b"41", b"*q"),
             b"\x1bP$q\"p\x1b\\" => Self::Dcs(DECRQSS_REPLIES),
@@ -955,13 +981,19 @@ impl Reply {
     ) -> Option<Range<usize>> {
         let (introducer, c1) = match self {
             Self::Da1 => return capabilities::da1_reply_range(bytes, utf8),
-            Self::Csi { .. } => (b"\x1b[", 0x9b),
+            Self::CursorPosition | Self::Csi { .. } => (b"\x1b[", 0x9b),
             Self::Dcs(_) => (b"\x1bP", 0x90),
             Self::Osc52 => (b"\x1b]", 0x9d),
         };
         for (start, body) in utf8.control_starts(bytes, *introducer, c1) {
-            if let Some(len) = self.payload_len(&bytes[body..]) {
-                return Some(start..body + len);
+            let end = match self {
+                Self::CursorPosition => {
+                    plain_cursor_report(&bytes[start..]).map(|(_, len)| start + len)
+                }
+                _ => self.payload_len(&bytes[body..]).map(|len| body + len),
+            };
+            if let Some(end) = end {
+                return Some(start..end);
             }
         }
         None
@@ -974,6 +1006,7 @@ impl Reply {
     ) -> bool {
         match self {
             Self::Da1 => byte == b'c',
+            Self::CursorPosition => byte == b'R',
             Self::Csi { suffix, .. } => suffix.last() == Some(&byte),
             Self::Dcs(_) => matches!(byte, b'\\' | 0x9c),
             Self::Osc52 => matches!(byte, b'\\' | 0x9c | 0x07),
@@ -985,7 +1018,7 @@ impl Reply {
         payload: &[u8],
     ) -> Option<usize> {
         match self {
-            Self::Da1 => unreachable!(),
+            Self::Da1 | Self::CursorPosition => unreachable!(),
             Self::Csi { prefix, suffix } => {
                 let rest = payload.strip_prefix(prefix.as_slice())?;
                 let params = rest
@@ -1050,6 +1083,16 @@ fn csi_and_dcs_matchers_distinguish_utf8_from_standalone_c1() {
     assert_eq!(&bytes[reply.range(&bytes, utf8).unwrap()], dcs);
 }
 
+#[test]
+fn cursor_report_matchers_distinguish_plain_and_private_replies() {
+    let utf8 = Utf8Boundary::default();
+    let plain = Reply::for_request(b"\x1b[6n").unwrap();
+    let private = Reply::for_request(b"\x1b[?6n").unwrap();
+    let bytes = b"\x1b[1;R\x1b[;2R\x1b[1;2;3R\x1b[?1;2;3R\x1b[1;2R";
+    assert_eq!(&bytes[plain.range(bytes, utf8).unwrap()], b"\x1b[1;2R");
+    assert_eq!(&bytes[private.range(bytes, utf8).unwrap()], b"\x1b[?1;2;3R");
+}
+
 // Cap retained input across the whole probe, including pasted bytes.
 // The menu has its own, larger limit for pastes read outside a probe.
 #[cfg(unix)]
@@ -1066,6 +1109,7 @@ fn read_terminal_reply_from_fd(
     discarded_paste: &mut Option<PendingPaste>,
 ) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
+    let mut ambiguous_cursor_report = None;
     let mut frame = None::<StringReplyFrame>;
     let mut utf8 = *stream_utf8;
     // A prior probe or a menu read may have buffered the start of a paste.
@@ -1166,13 +1210,28 @@ fn read_terminal_reply_from_fd(
         if reply.could_end_at(byte[0])
             && let Some(range) = reply.range(&bytes, utf8)
         {
+            if matches!(reply, Reply::CursorPosition)
+                && matches!(
+                    plain_cursor_report(&bytes[range.clone()]),
+                    Some((CursorReportKind::Ambiguous, _))
+                )
+            {
+                // Keep the bytes in input order while waiting for a report
+                // that cannot be a key. A real row-one report can still be
+                // returned if no better match arrives.
+                ambiguous_cursor_report =
+                    Some(unread.len() + range.start..unread.len() + range.end);
+                unread.extend(bytes.drain(..range.end));
+                utf8 = *stream_utf8;
+                continue;
+            }
             unread.extend(&bytes[..range.start]);
             return Ok(bytes[range].to_vec());
         }
     }
     reply_tail.finish_read(reply, deadline, frame)?;
     unread.extend(bytes);
-    Ok(Vec::new())
+    Ok(ambiguous_cursor_report.map_or_else(Vec::new, |range| unread.drain(range).collect()))
 }
 
 #[cfg(all(test, unix))]
@@ -1204,6 +1263,30 @@ fn reading_a_complete_reply_leaves_following_keys_in_the_input_stream() {
         .unwrap();
     input.read_exact(&mut remaining).unwrap();
     assert_eq!(&remaining, after);
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn raw_probe_accepts_a_row_one_report_when_no_other_report_arrives() {
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+
+    let (mut output, input) = UnixStream::pair().unwrap();
+    output.write_all(b"a\x1b[1;2Rq").unwrap();
+    output.shutdown(Shutdown::Write).unwrap();
+    let mut pending = VecDeque::new();
+    let reply = read_terminal_reply_from_fd(
+        input.as_fd(),
+        &Reply::for_request(b"\x1b[6n").unwrap(),
+        Instant::now() + Duration::from_secs(1),
+        &mut pending,
+        &mut ReplyTail::default(),
+        &mut Utf8Boundary::default(),
+        &mut None,
+    )
+    .unwrap();
+    assert_eq!(reply, b"\x1b[1;2R");
+    assert_eq!(pending, *b"aq");
 }
 
 #[cfg(all(test, unix))]

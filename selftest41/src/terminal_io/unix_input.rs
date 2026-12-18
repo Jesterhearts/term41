@@ -16,6 +16,7 @@ use rustix::event::PollFlags;
 use signal_hook::SigId;
 
 use super::CLIPBOARD_REPLY_HEADERS;
+use super::CursorReportKind;
 use super::PASTE_END;
 use super::PASTE_IDLE_TIMEOUT;
 use super::PASTE_START;
@@ -29,6 +30,7 @@ use super::StringReplyKind;
 use super::clipboard_header_prefix;
 use super::dcs_header_prefix;
 use super::discard_paste;
+use super::plain_cursor_report;
 use super::read_terminal_reply_from_fd;
 use super::string_reply_header;
 use crate::reply_bytes::Utf8Boundary;
@@ -574,7 +576,11 @@ impl EventDecoder {
                 continue;
             }
             let csi_boundary = at_csi_boundary(&self.prefix);
-            let parsed = if csi_boundary && is_unambiguous_cursor_report(&self.prefix) {
+            let parsed = if csi_boundary
+                && matches!(
+                    plain_cursor_report(&self.prefix),
+                    Some((CursorReportKind::Unambiguous, _))
+                ) {
                 Ok(None)
             } else {
                 terminput::Event::parse_from(&self.prefix)
@@ -624,27 +630,6 @@ fn clipboard_recovery_timeout(prefix: &[u8]) -> Duration {
     } else {
         REPLY_RECOVERY_TIMEOUT
     }
-}
-
-fn is_unambiguous_cursor_report(prefix: &[u8]) -> bool {
-    let Some(parameters) = prefix
-        .strip_prefix(b"\x1b[")
-        .and_then(|csi| csi.strip_suffix(b"R"))
-    else {
-        return false;
-    };
-    let Ok(parameters) = std::str::from_utf8(parameters) else {
-        return false;
-    };
-    let Some((row, column)) = parameters.split_once(';') else {
-        return false;
-    };
-    // CSI 1;<modifier>R can also be F3 with modifiers.
-    !row.is_empty()
-        && row != "1"
-        && row.bytes().all(|byte| byte.is_ascii_digit())
-        && !column.is_empty()
-        && column.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn at_csi_boundary(prefix: &[u8]) -> bool {
@@ -697,6 +682,37 @@ mod tests {
     use super::super::CLIPBOARD_HEADER;
     use super::super::MAX_PROBE_BYTES;
     use super::*;
+
+    #[test]
+    fn cursor_probe_preserves_shift_f3_for_the_menu() {
+        use std::io::Write;
+
+        for report in [b"\x1b[6;11R".as_slice(), b"\x9b6;11R"] {
+            let (mut terminal, tty) = UnixStream::pair().unwrap();
+            let mut input = Input::from_tty(tty.into()).unwrap();
+            terminal.write_all(b"\x1b[1;2R").unwrap();
+            terminal.write_all(report).unwrap();
+            terminal.write_all(b"q").unwrap();
+            let wait = Duration::from_secs(1);
+            let reply = Reply::for_request(b"\x1b[6n").unwrap();
+
+            assert_eq!(
+                input.read_reply(&reply, Instant::now() + wait).unwrap(),
+                report
+            );
+            assert_eq!(
+                input.poll_event(wait).unwrap(),
+                Some(Event::Key(KeyEvent::new(
+                    KeyCode::F(3),
+                    KeyModifiers::SHIFT
+                )))
+            );
+            assert_eq!(
+                input.poll_event(wait).unwrap(),
+                Some(Event::Key(KeyCode::Char('q').into()))
+            );
+        }
+    }
 
     #[test]
     fn menu_poll_expiration_preserves_a_split_arrow_key() {
