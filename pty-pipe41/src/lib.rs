@@ -439,13 +439,13 @@ impl PtyReader {
     ) -> usize {
         let limit = buf.len().min(MAX_READ_CHUNK);
         let buf = &mut buf[..limit];
-        let read_len = self
-            .output
-            .lock()
-            .bytes
-            .read(buf)
-            .expect("read from memory");
-        if read_len != 0 {
+        let mut output = self.output.lock();
+        // Only a full ring can block the pump. Check before freeing space
+        // under the same lock the pump uses to decide whether to park.
+        let was_full = output.bytes.len() == MAX_BUFFER;
+        let read_len = output.bytes.read(buf).expect("read from memory");
+        drop(output);
+        if was_full && read_len != 0 {
             self.pump_thread.unpark();
         }
         read_len
@@ -1431,38 +1431,27 @@ fn pump_reader(
                 break;
             }
         };
+        let mut buffer = output.lock();
+        // A read still in flight at the deadline cannot publish late bytes.
+        if !matches!(buffer.state, PumpOutput::Reading) {
+            break;
+        }
+        // The consumer may still be parsing or waiting for the terminal
+        // lock. Check the deadline here before accepting another chunk.
+        if let Some((exited, started)) = child_exited_at.get().zip(buffer.consumer_started)
+            && Instant::now() >= hard_exit_drain_deadline(*exited, started)
         {
-            let mut output = output.lock();
-            // A read still in flight at the deadline cannot publish late bytes.
-            if !matches!(output.state, PumpOutput::Reading) {
-                break;
-            }
-            // The consumer may still be parsing or waiting for the terminal
-            // lock. Check the deadline here before accepting another chunk.
-            if let Some((exited, started)) = child_exited_at.get().zip(output.consumer_started)
-                && Instant::now() >= hard_exit_drain_deadline(*exited, started)
-            {
-                disable_input();
-                output.state = PumpOutput::Ended(PtyOutputEnd::DrainTimeout);
-                break;
-            }
-            output.state = PumpOutput::Staged(n);
+            disable_input();
+            buffer.state = PumpOutput::Ended(PtyOutputEnd::DrainTimeout);
+            break;
         }
         let mut remaining = &buf[..n];
-        while !remaining.is_empty() {
+        loop {
             if stop_pump.load(Ordering::Acquire) {
                 return;
             }
 
-            let mut buffer = output.lock();
             let written = (MAX_BUFFER - buffer.bytes.len()).min(remaining.len());
-            if written == 0 {
-                drop(buffer);
-                // Reading or dropping the consumer wakes us. An unpark
-                // before park leaves a token, so neither wake can be lost.
-                thread::park();
-                continue;
-            }
             buffer.bytes.extend(&remaining[..written]);
             remaining = &remaining[written..];
             buffer.state = match (remaining.len(), &buffer.state) {
@@ -1473,11 +1462,19 @@ fn pump_reader(
             };
             drop(buffer);
 
-            if !pending_read.swap(true, Ordering::AcqRel)
+            if written != 0
+                && !pending_read.swap(true, Ordering::AcqRel)
                 && let Some(t) = consumer_thread.get()
             {
                 t.unpark();
             }
+            if remaining.is_empty() {
+                break;
+            }
+            // A staged suffix means the ring was full at unlock. A read
+            // or shutdown before park leaves a wake token for this wait.
+            thread::park();
+            buffer = output.lock();
         }
     }
 }
@@ -3013,22 +3010,9 @@ printf prefix
         worker.join().unwrap();
     }
 
-    #[test]
-    fn closing_a_full_pump_drains_its_staged_chunk() {
-        struct ObservedReads(mpsc::Sender<()>);
-
-        impl Read for ObservedReads {
-            fn read(
-                &mut self,
-                buf: &mut [u8],
-            ) -> io::Result<usize> {
-                buf.fill(b'x');
-                self.0.send(()).unwrap();
-                Ok(buf.len())
-            }
-        }
-
-        let (started_tx, started_rx) = mpsc::channel();
+    fn test_pump(
+        source: impl Read + Send + 'static
+    ) -> (PtyReader, mpsc::Receiver<()>, thread::JoinHandle<()>) {
         let (done_tx, done_rx) = mpsc::channel();
         let pending_read = Arc::new(AtomicBool::new(false));
         let stop_pump = Arc::new(AtomicBool::new(false));
@@ -3040,7 +3024,7 @@ printf prefix
         let pump = thread::spawn(move || {
             pump_reader(
                 Instant::now(),
-                Box::new(ObservedReads(started_tx)),
+                source,
                 Arc::new(OnceLock::from(consumer.clone())),
                 pump_pending_read,
                 pump_stop,
@@ -3051,7 +3035,7 @@ printf prefix
             consumer.unpark();
             done_tx.send(()).unwrap();
         });
-        let mut reader = PtyReader {
+        let reader = PtyReader {
             output,
             child_exited_at: Arc::default(),
             pump_thread: pump.thread().clone(),
@@ -3067,15 +3051,112 @@ printf prefix
             cancel_poll: None,
         };
 
-        // The read after the queue fills has one more chunk to write.
-        for _ in 0..=MAX_BUFFER / MAX_READ_CHUNK {
-            started_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+        (reader, done_rx, pump)
+    }
+
+    // cargo test -p pty-pipe41 --release pump_throughput -- --ignored
+    // --nocapture
+    #[test]
+    #[ignore = "release benchmark for the pump and consumer, excluding native PTY I/O"]
+    fn pump_throughput() {
+        struct Chunks {
+            size: usize,
+            remaining: usize,
         }
+
+        impl Read for Chunks {
+            fn read(
+                &mut self,
+                buf: &mut [u8],
+            ) -> io::Result<usize> {
+                let count = self.size.min(self.remaining);
+                buf[..count].fill(b'x');
+                self.remaining -= count;
+                Ok(count)
+            }
+        }
+
+        for (size, drain, mib) in [
+            (64, MAX_READ_CHUNK, 16),
+            (4096, MAX_READ_CHUNK, 256),
+            (MAX_READ_CHUNK, 4096, 256),
+        ] {
+            let mut samples = Vec::new();
+            for _ in 0..7 {
+                let total = mib * 1024 * 1024;
+                let mut buf = vec![0; drain];
+                let start = Instant::now();
+                let (mut reader, _done, pump) = test_pump(Chunks {
+                    size,
+                    remaining: total,
+                });
+                let mut received = 0;
+                while received < total {
+                    reader.clear_pending();
+                    let n = reader.read(&mut buf);
+                    if n == 0 {
+                        assert!(start.elapsed() < TEST_TIMEOUT);
+                        thread::park_timeout(TEST_TIMEOUT);
+                    }
+                    std::hint::black_box(&buf[..n]);
+                    received += n;
+                }
+                pump.join().unwrap();
+                samples.push(start.elapsed());
+                assert_eq!(received, total);
+                assert_eq!(reader.output_end(), Some(PtyOutputEnd::Eof));
+            }
+            samples.sort();
+            eprintln!(
+                "source={size} drain={drain}: {:.1} MiB/s median, {samples:?}",
+                mib as f64 / samples[3].as_secs_f64()
+            );
+        }
+    }
+
+    fn wait_for_staged(
+        reader: &PtyReader,
+        expected: usize,
+    ) {
         let deadline = Instant::now() + TEST_TIMEOUT;
-        while !matches!(reader.output.lock().state, PumpOutput::Staged(_)) {
+        while !matches!(reader.output.lock().state, PumpOutput::Staged(n) if n == expected) {
             assert!(Instant::now() < deadline, "pump did not stage its read");
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn freeing_one_byte_at_a_time_resumes_the_full_pump() {
+        let bytes: Vec<_> = (0..MAX_BUFFER + 3).map(|i| (i % 251) as u8).collect();
+        let (mut reader, done, pump) = test_pump(io::Cursor::new(bytes.clone()));
+        for remaining in (1..=3).rev() {
+            wait_for_staged(&reader, remaining);
+            let mut byte = [0];
+            assert_eq!(reader.read(&mut byte), 1);
+            assert_eq!(byte[0], bytes[3 - remaining]);
+        }
+        done.recv_timeout(TEST_TIMEOUT).unwrap();
+        pump.join().unwrap();
+        assert_eq!(reader.output_end(), Some(PtyOutputEnd::Eof));
+        assert_eq!(
+            read_output_until(&mut reader, TEST_TIMEOUT, |_, _| false),
+            bytes[3..]
+        );
+    }
+
+    #[test]
+    fn dropping_the_reader_wakes_a_full_pump() {
+        let (reader, done, pump) = test_pump(io::repeat(b'x'));
+        wait_for_staged(&reader, MAX_READ_CHUNK);
+        drop(reader);
+        done.recv_timeout(TEST_TIMEOUT).unwrap();
+        pump.join().unwrap();
+    }
+
+    #[test]
+    fn closing_a_full_pump_drains_its_staged_chunk() {
+        let (mut reader, done_rx, pump) = test_pump(io::repeat(b'x'));
+        wait_for_staged(&reader, MAX_READ_CHUNK);
         let mut bytes = 0;
         reader.drain_buffered(|chunk| {
             assert!(chunk.iter().all(|&byte| byte == b'x'));
