@@ -280,13 +280,6 @@ pub fn gl_charset_requires_translation(
     charset_requires_translation(state.gl_charset(), nrc_mode)
 }
 
-pub fn gr_charset_requires_translation(
-    state: &CharsetState,
-    nrc_mode: bool,
-) -> bool {
-    charset_requires_translation(state.gr_charset(), nrc_mode)
-}
-
 pub fn charset_requires_translation(
     charset: CharacterSet,
     nrc_mode: bool,

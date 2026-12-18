@@ -833,9 +833,8 @@ fn put_text_run_impl(
 
     let bytes = run.as_bytes();
 
-    if charset::gl_charset_requires_translation(&screen.charset, screen.nrc_mode)
-        || charset::gr_charset_requires_translation(&screen.charset, screen.nrc_mode)
-    {
+    // Only the ASCII in a decoded text run can require charset translation.
+    if charset::gl_charset_requires_translation(&screen.charset, screen.nrc_mode) {
         for ch in run.chars() {
             put_printable_impl(
                 screen,

@@ -556,6 +556,8 @@ fn classify_vt52_cursor_action<'a>(
 
     let byte_opt = match action {
         Action::PrintAscii(run) => run.first().copied(),
+        // In a VT52 address, DEL is a space-offset coordinate.
+        Action::Print8Bit(0x7f) => Some(0x7f),
         // CAN and SUB cancel the address instead of supplying a coordinate.
         Action::Execute(0x18 | 0x1a) => None,
         Action::Execute(byte) => Some(*byte),
@@ -925,6 +927,21 @@ mod tests {
             term.process(b"X");
             assert_eq!(term.cell_char(1, 39), 'X');
             assert_eq!(term.cell_char(2, 0), ' ');
+        }
+    }
+
+    #[test]
+    fn vt52_cursor_address_accepts_del_as_column_96() {
+        use crate::test_support::TestTerm;
+
+        let input = b"\x1bY!\x7fX";
+        for split in 0..=input.len() {
+            let mut term = TestTerm::new(132, 24, 100, 16, 8);
+            term.process(b"\x1b[?2l");
+            term.process(&input[..split]);
+            term.process(&input[split..]);
+            assert_eq!(term.cell_char(1, 95), 'X', "split at {split}");
+            assert_eq!(term.cursor(), (1, 96), "split at {split}");
         }
     }
 
