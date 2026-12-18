@@ -84,8 +84,18 @@ wayland-renderer:
           sleep 0.1
         done
         for test_name in $WAYLAND_RENDERER_TESTS; do
-          WGPU_BACKEND=vulkan cargo test --locked -p renderer-hw41 --features vulkan --lib \
-            "$test_name" -- --exact --ignored --nocapture
+          output=$(WGPU_BACKEND=vulkan cargo test --locked -p renderer-hw41 --features vulkan,oxideav --lib \
+            "$test_name" -- --exact --ignored --nocapture 2>&1) || {
+            status=$?
+            printf '%s\n' "$output" >&2
+            exit "$status"
+          }
+          printf '%s\n' "$output"
+          # Libtest can succeed when an exact filter matches nothing.
+          if ! printf '%s\n' "$output" | grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored;'; then
+            echo "Expected exactly one passing Wayland renderer test: $test_name" >&2
+            exit 1
+          fi
         done
       )
 
