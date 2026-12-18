@@ -297,15 +297,25 @@ fn select_frame(
 ) {
     image.current = index;
     image.started_at = now;
-    if image.mode == PlaybackMode::Loading
-        && image.frames[index..]
-            .iter()
-            .all(|frame| frame.gap.is_zero())
+    if image.mode == PlaybackMode::Loading {
+        normalize_loading_playhead(image, now);
+    }
+}
+
+fn normalize_loading_playhead(
+    image: &mut StoredImage,
+    now: Instant,
+) {
+    let index = image.current;
+    if image.frames[index..]
+        .iter()
+        .all(|frame| frame.gap.is_zero())
         && let Some(previous) = image.frames[..index]
             .iter()
             .rposition(|frame| !frame.gap.is_zero())
     {
-        // Seeking into a gapless tail waits after the last timed frame.
+        // Wait on the last timed frame with its gap already expired, so an
+        // appended timed frame can play immediately.
         image.current = previous;
         image.started_at = now - image.frames[previous].gap;
     }
@@ -539,6 +549,7 @@ impl KittyImageStore {
             image.frames[index].gap = frame_gap(cmd.z_index, image.frames[index].gap);
             clamp_elapsed_to_gap(image, index, now);
         }
+        let entering_loading = cmd.width == 2 && image.mode != PlaybackMode::Loading;
         if cmd.width != 0 {
             let mode = match cmd.width {
                 1 => PlaybackMode::Stopped,
@@ -555,6 +566,8 @@ impl KittyImageStore {
             && index != image.current
         {
             select_frame(image, index, now);
+        } else if entering_loading {
+            normalize_loading_playhead(image, now);
         }
         if cmd.height != 0 {
             image.loop_limit = (cmd.height > 1).then_some(u64::from(cmd.height - 1));

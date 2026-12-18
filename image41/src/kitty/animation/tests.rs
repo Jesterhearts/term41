@@ -335,6 +335,27 @@ fn clearing_the_gap_of_a_waiting_loading_frame_keeps_it_visible() {
 }
 
 #[test]
+fn entering_loading_after_selecting_a_gapless_tail_waits_on_the_last_timed_frame() {
+    let now = Instant::now();
+    for start_loading in ["s=2", "s=2,c=3"] {
+        let mut store = store();
+        control(&mut store, "r=1,z=10", now);
+        append(&mut store, [0, 255, 0, 255], "z=20", now);
+        append(&mut store, [255, 255, 255, 255], "z=-1", now);
+        control(&mut store, "s=1,c=3", now);
+        assert_eq!(pixels(&store, now), [255, 255, 255, 255]);
+
+        control(&mut store, start_loading, now);
+        assert_eq!(pixels(&store, now), [0, 255, 0, 255]);
+        assert_eq!(store.presentation(7, now).unwrap().next_frame_in, None);
+
+        let later = now + Duration::from_secs(1);
+        append(&mut store, [0, 0, 255, 255], "z=30", later);
+        assert_eq!(pixels(&store, later), [0, 0, 255, 255]);
+    }
+}
+
+#[test]
 fn loading_waits_without_redraws_and_resumes_when_a_frame_arrives() {
     let now = Instant::now();
     let mut store = store();
