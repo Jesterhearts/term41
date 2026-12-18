@@ -176,6 +176,7 @@ pub fn effective_palette(
     palette
 }
 
+/// Return true only when a valid assignment changed.
 pub fn assign_color(
     state: &mut DecColorState,
     item: u16,
@@ -189,11 +190,15 @@ pub fn assign_color(
         fg: fg as u8,
         bg: bg as u8,
     };
-    match item {
-        TEXT_COLOR_ASSIGNMENT_CLASS => state.text = assignment,
-        WINDOW_FRAME_ASSIGNMENT_CLASS => state.window_frame = assignment,
+    let target = match item {
+        TEXT_COLOR_ASSIGNMENT_CLASS => &mut state.text,
+        WINDOW_FRAME_ASSIGNMENT_CLASS => &mut state.window_frame,
         _ => return false,
+    };
+    if *target == assignment {
+        return false;
     }
+    *target = assignment;
     true
 }
 

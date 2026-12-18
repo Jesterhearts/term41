@@ -678,7 +678,7 @@ fn append_placeholder_references(
     if !index.has_virtual_placements() {
         return;
     }
-    let mut scan = PlaceholderScan::new(index);
+    let mut scan = PlaceholderScan::new(index, screen);
     let rows = screen
         .archive
         .blocks_with_placeholders()
@@ -688,7 +688,7 @@ fn append_placeholder_references(
         if !row.may_have_kitty_placeholder {
             continue;
         }
-        let mut cached = row.kitty_placeholders.lock();
+        let mut cached = row.kitty_placeholders.0.lock();
         let summary = scan.row_summary(row, &mut cached, None);
         referenced.extend(summary.references.iter().copied());
     }
@@ -716,6 +716,7 @@ fn append_unicode_placeholder_images(
         }
         append_unicode_placeholder_images_from_rows(
             visible,
+            screen,
             &mut placements,
             rows.iter()
                 .enumerate()
@@ -776,7 +777,7 @@ pub(super) fn virtual_placement_anchors(
     }
 
     // A placeholder outside the viewport can still anchor a visible child.
-    let mut scan = PlaceholderScan::new(index);
+    let mut scan = PlaceholderScan::new(index, screen);
     let base = image_active_rendered_base(screen);
     let mut anchors = if base != 0 {
         screen.archive.kitty_anchors(cols, &mut scan, &wanted)
@@ -791,6 +792,7 @@ pub(super) fn virtual_placement_anchors(
 /// are relative to the row, so whole-row scrolling can reuse this summary.
 #[derive(Debug)]
 pub(crate) struct KittyPlaceholderSummary {
+    palette_generation: u64,
     revision: u64,
     cols: u32,
     anchors: VirtualAnchors,
@@ -798,6 +800,7 @@ pub(crate) struct KittyPlaceholderSummary {
 }
 
 pub(crate) struct PlaceholderScan<'a> {
+    screen: &'a Screen,
     index: &'a KittyPlacementIndex,
     resolved: PlaceholderLookup<'a>,
 }
@@ -807,8 +810,12 @@ impl<'a> PlaceholderScan<'a> {
         self.index.virtual_revision()
     }
 
-    fn new(index: &'a KittyPlacementIndex) -> Self {
+    fn new(
+        index: &'a KittyPlacementIndex,
+        screen: &'a Screen,
+    ) -> Self {
         Self {
+            screen,
             index,
             resolved: PlaceholderLookup::default(),
         }
@@ -822,7 +829,9 @@ impl<'a> PlaceholderScan<'a> {
     ) -> &'cache KittyPlaceholderSummary {
         let revision = self.virtual_revision();
         if cached.as_ref().is_none_or(|summary| {
-            summary.revision != revision || cols.is_some_and(|cols| cols != summary.cols)
+            summary.palette_generation != self.screen.palette_generation
+                || summary.revision != revision
+                || cols.is_some_and(|cols| cols != summary.cols)
         }) {
             let cols = cols
                 .or(cached.as_ref().map(|summary| summary.cols))
@@ -833,7 +842,8 @@ impl<'a> PlaceholderScan<'a> {
             let mut last_reference = None;
             let mut last_anchor = None;
             for col in 0..row.cells.len() {
-                let Some(cell) = decode_placeholder_cell(row, col, previous.as_ref()) else {
+                let Some(cell) = decode_placeholder_cell(self.screen, row, col, previous.as_ref())
+                else {
                     previous = None;
                     continue;
                 };
@@ -858,6 +868,7 @@ impl<'a> PlaceholderScan<'a> {
                 }
             }
             *cached = Some(Box::new(KittyPlaceholderSummary {
+                palette_generation: self.screen.palette_generation,
                 revision,
                 cols,
                 anchors,
@@ -879,7 +890,7 @@ impl<'a> PlaceholderScan<'a> {
             if !row.may_have_kitty_placeholder {
                 continue;
             }
-            let mut cached = row.kitty_placeholders.lock();
+            let mut cached = row.kitty_placeholders.0.lock();
             let summary = self.row_summary(row, &mut cached, Some(cols));
             for (&parent, &(top, left)) in &summary.anchors {
                 if wanted.is_none_or(|wanted| wanted.contains(&parent)) {
@@ -908,6 +919,7 @@ fn merge_anchor(
 #[allow(clippy::too_many_arguments)]
 fn append_unicode_placeholder_images_from_rows<'a>(
     visible: &mut Vec<VisibleImage>,
+    screen: &Screen,
     placements: &mut HashMap<(u32, u32), Option<VirtualImage>>,
     rows: impl Iterator<Item = (usize, &'a Row)>,
     viewport_top: usize,
@@ -924,6 +936,7 @@ fn append_unicode_placeholder_images_from_rows<'a>(
         }
         let column_scale = u32::from(row.line_attr.text_layout().0.columns_per_cell());
         visit_resolved_placeholders(
+            screen,
             row,
             row.line_attr.display_cols(viewport_cols),
             index,
@@ -999,6 +1012,7 @@ fn append_unicode_placeholder_images_from_rows<'a>(
 }
 
 fn visit_resolved_placeholders<'a>(
+    screen: &Screen,
     row: &Row,
     cols: u32,
     index: &'a KittyPlacementIndex,
@@ -1007,7 +1021,7 @@ fn visit_resolved_placeholders<'a>(
 ) {
     let mut previous = None;
     for col in 0..row.cells.len().min(cols as usize) {
-        let Some(cell) = decode_placeholder_cell(row, col, previous.as_ref()) else {
+        let Some(cell) = decode_placeholder_cell(screen, row, col, previous.as_ref()) else {
             previous = None;
             continue;
         };
@@ -1075,16 +1089,23 @@ struct PlaceholderCell {
 }
 
 fn placeholder_color_id(
+    screen: &Screen,
     source: crate::ColorSource,
     color: palette::Srgb<u8>,
 ) -> u32 {
     match source {
         crate::ColorSource::Indexed(index) => u32::from(index),
-        _ => rgb_id(color),
+        _ => rgb_id(
+            screen
+                .row_palette
+                .as_deref()
+                .map_or(color, |palette| palette.text_fg(color, source)),
+        ),
     }
 }
 
 fn decode_placeholder_cell(
+    screen: &Screen,
     row: &Row,
     col: usize,
     previous: Option<&PlaceholderCell>,
@@ -1103,9 +1124,9 @@ fn decode_placeholder_cell(
         return None;
     }
 
-    let image_id_low = placeholder_color_id(row.fg_index[col], row.fg[col]);
-    let placement_id =
-        row.underline_color[col].map(|color| placeholder_color_id(row.underline_index[col], color));
+    let image_id_low = placeholder_color_id(screen, row.fg_index[col], row.fg[col]);
+    let placement_id = row.underline_color[col]
+        .map(|color| placeholder_color_id(screen, row.underline_index[col], color));
     let same_style = previous
         .is_some_and(|prev| prev.image_id_low == image_id_low && prev.placement_id == placement_id);
     let mut decoded = PlaceholderCell {
@@ -1977,7 +1998,7 @@ mod tests {
         let wanted = HashSet::from([parent]);
         let anchor = |term: &TestTerm, cols| {
             let index = term.active.kitty_placements.read();
-            let mut scan = PlaceholderScan::new(&index);
+            let mut scan = PlaceholderScan::new(&index, &term.active);
             term.active
                 .archive
                 .kitty_anchors(cols, &mut scan, &wanted)

@@ -9,7 +9,6 @@ use parking_lot::Mutex;
 use super::grid;
 use super::grid::Grid;
 use super::grid::ReflowPosition;
-use super::palette_sync::PaletteColorRemap;
 use super::resize::reflow_archived_grid;
 use crate::image::PlacedImage;
 use crate::image::VirtualAnchors;
@@ -325,14 +324,8 @@ impl CommandArchive {
         old_top.map(|_| top_from_end.map_or(0, |distance| completed_rows - distance))
     }
 
-    pub(super) fn remap_palette(
-        &mut self,
-        remap: &PaletteColorRemap<'_>,
-    ) {
+    pub(super) fn invalidate_kitty_anchors(&mut self) {
         *self.kitty_anchors.get_mut() = None;
-        for block in &mut self.blocks {
-            remap.remap_archived_grid(&mut block.grid);
-        }
     }
 
     /// Edit existing image maps. New image-bearing blocks enter via `append`.

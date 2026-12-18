@@ -116,6 +116,7 @@ impl crate::Terminal {
             &self.runtime_colors,
             settings.palette.clone(),
         );
+        crate::screen::palette_sync::flush_palette_rows(self);
         if report_palette_change {
             write_color_scheme_report(
                 &mut self.pending_color_scheme_reports,
@@ -185,11 +186,19 @@ pub fn set_palette(
     runtime_colors: &RuntimeColorOverrides,
     new_palette: ColorPalette,
 ) {
+    if *base_palette == new_palette {
+        return;
+    }
+    let old_table = dec_color.table;
     let old_runtime_palette = runtime_palette(base_palette, runtime_colors);
     let new_runtime_palette = runtime_palette(&new_palette, runtime_colors);
     rebase_theme_entries(dec_color, &old_runtime_palette, &new_runtime_palette);
     *base_palette = new_palette;
-    *palette = effective_palette(&new_runtime_palette, dec_color);
+    let updated = effective_palette(&new_runtime_palette, dec_color);
+    if updated == *palette && old_table == dec_color.table {
+        return;
+    }
+    *palette = updated;
     apply_palette_to_screens(active, stash, palette, dec_color);
 }
 

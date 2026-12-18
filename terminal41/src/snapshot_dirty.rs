@@ -89,7 +89,8 @@ fn mark_indicator_status_row(
 }
 
 pub(crate) fn snapshot_dirty_baseline(terminal: &Terminal) -> SnapshotDirtyBaseline {
-    let status_line_row = view::status_line_row(&terminal.active).map(|_| terminal.viewport.rows);
+    let status_line_row =
+        crate::lifecycle_ops::status_line_row(&terminal.active).map(|_| terminal.viewport.rows);
     SnapshotDirtyBaseline {
         active_display: terminal.active.active_display,
         cursor_row: terminal.active.cursor.row,

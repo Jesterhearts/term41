@@ -1316,7 +1316,8 @@ mod integration_tests {
             term.process(download);
             term.process(restore);
             term.process(b"#\x0e#");
-            let cells = &term.visible_row(0).cells()[..2];
+            let row = term.visible_row(0);
+            let cells = &row.cells()[..2];
             assert_eq!(cells[0].chars().next(), Some(soft94));
             assert_eq!(cells[1].chars().next(), Some(expected_96));
         }

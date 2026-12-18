@@ -194,9 +194,10 @@ pub(crate) fn commit(
     if *overrides == next {
         return;
     }
+    let old_table = dec_color.table;
     let updated = rebase_palette(base_palette, dec_color, overrides, &next);
     *overrides = next;
-    if *palette != updated {
+    if *palette != updated || old_table != dec_color.table {
         *palette = updated;
         apply_palette_to_screens(active, stash, palette, dec_color);
     }

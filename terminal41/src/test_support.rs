@@ -193,7 +193,7 @@ impl TestTerm {
     pub fn visible_row(
         &self,
         row: u32,
-    ) -> &Row {
+    ) -> std::borrow::Cow<'_, Row> {
         view::visible_row(&self.inner.active, &self.inner.viewport, row)
             .expect("test requires a stored visible row")
     }
@@ -378,7 +378,8 @@ impl TestTerm {
             dec_color,
             runtime_colors,
             palette,
-        )
+        );
+        crate::screen::palette_sync::flush_palette_rows(&mut self.inner);
     }
 
     pub fn set_scrollback_policy(

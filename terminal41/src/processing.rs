@@ -247,24 +247,8 @@ impl TerminalAccess<'_, '_> {
     ) -> T {
         match self {
             Self::Exclusive(_) => work(),
-            Self::Shared(guard) => {
-                flush_deferred_palette_rows(guard);
-                let result = MutexGuard::unlocked(guard, work);
-                guard.active.defer_palette_rows = true;
-                guard.stash.defer_palette_rows = true;
-                result
-            }
+            Self::Shared(guard) => MutexGuard::unlocked(guard, work),
         }
-    }
-}
-
-fn flush_deferred_palette_rows(terminal: &mut Terminal) {
-    for screen in [&mut terminal.active, &mut terminal.stash] {
-        crate::screen::palette_sync::flush_palette_rows(
-            screen,
-            &terminal.palette,
-            &terminal.dec_color,
-        );
     }
 }
 
@@ -274,10 +258,7 @@ pub(super) fn prepare_synchronized_update(terminal: &mut Terminal) {
     }
 
     terminal.settle_scrollback();
-    flush_deferred_palette_rows(terminal);
     crate::snapshot::capture_synchronized_scene(terminal);
-    terminal.active.defer_palette_rows = true;
-    terminal.stash.defer_palette_rows = true;
 }
 
 impl Default for TerminalProcessor {
@@ -338,8 +319,6 @@ impl TerminalProcessor {
         }
         let mut effects = TerminalEffects::default();
         let mut root_offset = 0;
-        terminal.active.defer_palette_rows = true;
-        terminal.stash.defer_palette_rows = true;
 
         loop {
             if budget.as_ref().is_some_and(|budget| budget.exhausted()) {
@@ -505,9 +484,11 @@ impl TerminalProcessor {
                 }
             }
         }
-        flush_deferred_palette_rows(access.terminal());
         let terminal = access.terminal();
         terminal.settle_scrollback();
+        if standalone {
+            crate::screen::palette_sync::flush_palette_rows(terminal);
+        }
         let resized = viewport_before != (terminal.viewport.cols, terminal.viewport.rows);
         if resized {
             terminal.snapshot.invalidate_grid();
@@ -563,6 +544,69 @@ mod tests {
     use super::*;
     use crate::snapshot::snapshot_terminal;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn sixel_unlocks_and_parser_slices_leave_palette_work_for_batch_end() {
+        let mut term = TestTerm::new(4, 2, 1024, 16, 8);
+        term.process(b"\x1b[38;5;196mA");
+        term.process(&b"\r\nA".repeat(1025));
+        let shared = Mutex::new(term.inner);
+        let mut terminal = shared.lock();
+        let mut processor = TerminalProcessor::new();
+        let original = terminal.active.grid.rows[0].fg[0];
+        let live_top = terminal.active.grid.rows.len() - 2;
+        assert_eq!(live_top, 1024);
+        for input in [
+            b"\x1b]4;196;#123456\x07\x1bPq\x1b\\",
+            b"\x1b]4;196;#abcdef\x07\x1bPq\x1b\\",
+        ] {
+            processor.process(TerminalAccess::Shared(&mut terminal), input, None);
+            assert_eq!(terminal.active.grid.rows[live_top].fg[0], original);
+            let current = terminal.palette.indexed_color(196);
+            let row = crate::view::visible_row(&terminal.active, &terminal.viewport, 0).unwrap();
+            assert_eq!(row.foregrounds()[0], current);
+            assert_eq!(snapshot_terminal(&mut terminal).rows[0].fg[0], current);
+        }
+        crate::screen::palette_sync::flush_palette_rows(&mut terminal);
+        assert_eq!(
+            terminal.active.grid.rows[live_top].fg[0],
+            palette::Srgb::new(0xab, 0xcd, 0xef)
+        );
+        assert!(
+            terminal
+                .active
+                .grid
+                .rows
+                .range(..live_top)
+                .all(|row| row.fg[0] == original)
+        );
+    }
+
+    #[test]
+    fn identical_dec_colors_keep_the_row_palette_generation() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1bP2$p1;2;10;20;30/2;2;10;20;30\x1b\\\x1b[1;1;0,|");
+        let generation = term.active.palette_generation;
+        let before = snapshot_terminal(&mut term.inner);
+        term.process(b"\x1b[1;1;0,|\x1bP2$p1;2;10;20;30\x1b\\");
+        let after = snapshot_terminal(&mut term.inner);
+        assert!(std::sync::Arc::ptr_eq(&before.rows[0], &after.rows[0]));
+        term.process(b"\x1b[1;2;0,|");
+        assert_eq!(term.dec_color.text.fg, 2);
+        assert_eq!(term.active.palette_generation, generation);
+        term.process(b"\x1bP2$p1;2;30;20;10\x1b\\");
+        assert_ne!(term.active.palette_generation, generation);
+    }
+
+    #[test]
+    fn synchronized_scene_resolves_the_palette_at_capture_time() {
+        let mut term = TestTerm::new(4, 2, 10, 16, 8);
+        term.process(b"\x1b[31mA\x1b]4;1;#123456\x07\x1b[?2026h\x1b]4;1;#abcdef\x07");
+        let snapshot = snapshot_terminal(&mut term.inner);
+        let captured = &snapshot.synchronized_scene.as_ref().unwrap().snapshot;
+        assert_eq!(captured.rows[0].fg[0], palette::Srgb::new(0x12, 0x34, 0x56));
+        assert_eq!(snapshot.rows[0].fg[0], palette::Srgb::new(0xab, 0xcd, 0xef));
+    }
 
     #[test]
     fn synchronized_update_captures_private_modes_in_parameter_order() {

@@ -714,7 +714,8 @@ mod integration_tests {
         assert!(!glyphs.contains_key(&(wide_geometry, 0)));
         assert!(glyphs.contains_key(&(geometry, 1)));
         assert!(glyphs.contains_key(&(geometry, second_buffer)));
-        let actual = &term.visible_row(0).cells()[..4];
+        let row = term.visible_row(0);
+        let actual = &row.cells()[..4];
         let expected =
             [0, second_buffer, second_buffer, 1].map(|id| font41::encode_drcs_cell(id).unwrap());
         assert_eq!(actual, expected);
@@ -733,7 +734,8 @@ mod integration_tests {
         assert!(glyphs.contains_key(&(geometry, 1)));
         assert!(!glyphs.contains_key(&(geometry, 2)));
         assert!(glyphs.contains_key(&(geometry, second_buffer)));
-        let actual = &term.visible_row(0).cells()[..2];
+        let row = term.visible_row(0);
+        let actual = &row.cells()[..2];
         assert_eq!(
             actual,
             [0, second_buffer].map(|id| font41::encode_drcs_cell(id).unwrap())

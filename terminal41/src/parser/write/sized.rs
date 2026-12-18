@@ -745,7 +745,8 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.process("\x1b]66;s=2;e\u{301}🐈\x07\x1b]66;s=8;x\x07".as_bytes());
         assert_eq!(term.cursor_col(), 6);
-        let text = term.visible_row(0).sized_text();
+        let row = term.visible_row(0);
+        let text = row.sized_text();
         assert_eq!(text.len(), 2);
         assert_eq!(text[0].text, "e\u{301}");
         assert_eq!(text[1].columns(), 2..6);
@@ -755,7 +756,8 @@ mod tests {
     fn natural_width_uses_kitty_rules_for_flags_conjuncts_and_selectors() {
         let mut term = TestTerm::new_80x24();
         term.process("\x1b]66;;🇦क्क❤\u{fe0f}\x07".as_bytes());
-        let slices = term.visible_row(0).sized_text();
+        let row = term.visible_row(0);
+        let slices = row.sized_text();
         assert_eq!(
             slices.iter().map(|slice| slice.width).collect::<Vec<_>>(),
             [2, 1, 2]
@@ -768,7 +770,8 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         term.process("\x1b]66;s=2;\u{0600}1\x07".as_bytes());
 
-        let slices = term.visible_row(0).sized_text();
+        let row = term.visible_row(0);
+        let slices = row.sized_text();
         assert_eq!(slices.len(), 1);
         assert_eq!(slices[0].text, "\u{0600}1");
         assert_eq!(slices[0].columns(), 0..2);
@@ -798,7 +801,8 @@ mod tests {
 
                 assert_eq!(term.cursor(), (0, expected_width as u32));
                 for row in 0..2 {
-                    let slice = &term.visible_row(row).sized_text()[0];
+                    let visible = term.visible_row(row);
+                    let slice = &visible.sized_text()[0];
                     assert_eq!(slice.text, "\u{2764}\u{fe0f}");
                     assert_eq!(slice.columns(), 0..expected_width);
                 }
@@ -846,7 +850,8 @@ mod tests {
         assert_eq!(term.cursor(), (0, 2));
         assert_eq!(term.visible_row(0).cells()[4], "B");
         for row in 0..2 {
-            let slices = term.visible_row(row).sized_text();
+            let visible = term.visible_row(row);
+            let slices = visible.sized_text();
             assert_eq!(slices.len(), 2);
             assert_eq!(slices[0].text, "A");
             assert_eq!(slices[0].columns(), 0..2);
@@ -877,7 +882,8 @@ mod tests {
         assert_eq!(term.cursor(), (0, 4));
         assert_eq!(term.visible_row(0).cells()[4], "B");
         for row in 0..2 {
-            let slices = term.visible_row(row).sized_text();
+            let visible = term.visible_row(row);
+            let slices = visible.sized_text();
             assert_eq!(slices.len(), 2);
             assert_eq!(slices[0].columns(), 0..4);
             assert_eq!(slices[1].text, "B");
@@ -893,7 +899,8 @@ mod tests {
 
         assert_eq!(term.cursor(), (0, 5));
         for row in 0..2 {
-            let slice = &term.visible_row(row).sized_text()[0];
+            let visible = term.visible_row(row);
+            let slice = &visible.sized_text()[0];
             assert_eq!(slice.text, "\u{2764}\u{fe0f}");
             assert_eq!(slice.columns(), 3..5);
         }
@@ -1269,7 +1276,8 @@ mod tests {
         term.process(b"\x1b[4;8H\x1b]66;s=3;A\x07");
         assert_eq!(term.cursor(), (1, 10));
         for (offset, row) in (1..4).enumerate() {
-            let slice = &term.visible_row(row).sized_text()[0];
+            let visible = term.visible_row(row);
+            let slice = &visible.sized_text()[0];
             assert_eq!(slice.columns(), 7..10);
             assert_eq!(usize::from(slice.row_offset), offset);
         }

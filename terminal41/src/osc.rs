@@ -1432,13 +1432,49 @@ mod tests {
     fn osc_4_updates_completed_blocks_and_saved_cursor_colors() {
         let mut term = TestTerm::new(8, 3, 10, 16, 8);
         term.process(b"\x1b[38;5;196mold\x1b7\x1b]133;A\x07new");
+        let original = term.palette.indexed_color(196);
         term.process(b"\x1b]4;196;#123456\x07\x1b8");
 
-        assert_eq!(
-            term.active.archive.blocks()[0].grid.rows[0].fg[0],
-            palette::Srgb::new(0x12, 0x34, 0x56)
-        );
+        assert_eq!(term.active.archive.blocks()[0].grid.rows[0].fg[0], original);
+        term.inner.set_viewport_offset(u32::MAX);
+        let snapshot = crate::snapshot::snapshot_terminal(&mut term.inner);
+        assert_eq!(snapshot.rows[0].cells[0], "o");
+        assert_eq!(snapshot.rows[0].fg[0], palette::Srgb::new(0x12, 0x34, 0x56));
         assert_eq!(term.active.fg, palette::Srgb::new(0x12, 0x34, 0x56));
+    }
+
+    #[test]
+    fn scrollback_resolves_latest_colors_and_preserves_direct_colors() {
+        let mut term = TestTerm::new(4, 2, 10, 16, 8);
+        term.process(
+            b"\x1b[38;5;196;48;5;196;58;5;196mA\x1b[38;2;255;0;0;58;2;255;0;0mB\r\none\r\ntwo",
+        );
+        let red = term.palette.indexed_color(196);
+        term.process(b"\x1b]4;196;#123456\x07");
+        term.process(b"\x1b]4;196;#abcdef\x07");
+        assert_eq!(term.active.grid.rows[0].fg[0], red);
+        assert_eq!(term.active.grid.rows[0].underline_color[0], Some(red));
+        term.inner.set_viewport_offset(u32::MAX);
+        let current = palette::Srgb::new(0xab, 0xcd, 0xef);
+        let row = crate::view::visible_row(&term.active, &term.viewport, 0).unwrap();
+        assert_eq!(row.foregrounds()[..2], [current, red]);
+        assert_eq!(row.underline_sources()[0], crate::ColorSource::Indexed(196));
+        let snapshot = crate::snapshot::snapshot_terminal(&mut term.inner);
+        let row = &snapshot.rows[0];
+        assert_eq!(row.fg[..2], [current, red]);
+        assert_eq!(row.bg[..2], [current; 2]);
+        assert_eq!(row.underline_color[..2], [Some(current), Some(red)]);
+        assert_eq!(
+            row.underline_source[..2],
+            [crate::ColorSource::Indexed(196), crate::ColorSource::Direct]
+        );
+        term.resize(2, 5);
+        term.inner.set_viewport_offset(u32::MAX);
+        let snapshot = crate::snapshot::snapshot_terminal(&mut term.inner);
+        assert_eq!(
+            snapshot.rows[0].underline_color[..2],
+            [Some(current), Some(red)]
+        );
     }
 
     #[test]
@@ -1497,6 +1533,22 @@ mod tests {
     }
 
     #[test]
+    fn same_rgb_override_survives_theme_change_without_recoloring_rows() {
+        let mut term = TestTerm::new(4, 2, 10, 16, 8);
+        term.process(b"\x1b[38;5;196mA");
+        let generation = term.active.palette_generation;
+        term.process(b"\x1b]4;196;#ff0000\x07");
+        let mut theme = term.base_palette.clone();
+        let replacement = palette::Srgb::new(1, 2, 3);
+        theme.set_indexed_color(196, replacement);
+        term.set_palette(theme);
+        assert_eq!(term.active.palette_generation, generation);
+        assert_eq!(term.visible_row(0).fg[0], palette::Srgb::new(255, 0, 0));
+        term.process(b"\x1b]104;196\x07");
+        assert_eq!(term.visible_row(0).fg[0], replacement);
+    }
+
+    #[test]
     fn osc_4_keeps_the_dec_color_table_synchronized() {
         let mut term = TestTerm::new(4, 2, 10, 16, 8);
         let original = term.dec_color.table[196];
@@ -1552,12 +1604,12 @@ mod tests {
         let original = term.base_palette.indexed_color(196);
         term.process(b"\x1b]4;196;#010203\x07\x1b[38;5;196mold\r\none\r\ntwo\x1bc");
 
-        let indexed_cells = term
-            .active
-            .grid
+        term.inner.set_viewport_offset(u32::MAX);
+        let snapshot = crate::snapshot::snapshot_terminal(&mut term.inner);
+        let indexed_cells = snapshot
             .rows
             .iter()
-            .flat_map(|row| row.fg.iter().zip(&row.fg_index))
+            .flat_map(|row| row.fg.iter().zip(&row.fg_source))
             .filter(|(_, source)| **source == crate::color::ColorSource::Indexed(196))
             .collect::<Vec<_>>();
         assert!(!indexed_cells.is_empty());

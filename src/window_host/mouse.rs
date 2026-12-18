@@ -1117,7 +1117,7 @@ pub(super) fn handle_terminal_mouse_input(
             let prompt = sticky_prompt_at_pointer(target, &terminal, viewport_row);
             if modifiers.control_key() {
                 let link = if let Some(prompt) = &prompt {
-                    view::hyperlink_in_row(prompt.row, &terminal.hyperlinks, col)
+                    view::hyperlink_in_row(&prompt.row, &terminal.hyperlinks, col)
                 } else {
                     view::rendered_hyperlink_at(
                         terminal.active(),

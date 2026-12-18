@@ -33,8 +33,12 @@ pub(crate) fn restore_dec_color_table(
     terminal: &mut Terminal,
     payload: &[u8],
 ) -> bool {
+    let old_table = terminal.dec_color.table;
     if !restore_color_table(&mut terminal.dec_color, payload) {
         return false;
+    }
+    if old_table == terminal.dec_color.table {
+        return true;
     }
     apply_dec_color_defaults(terminal);
     terminal.snapshot.mark_all();
@@ -313,8 +317,8 @@ fn apply_classified(
     }
     let terminal = access.terminal();
     let mut dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
-    let dirty_scope = snapshot_dirty::snapshot_dirty_scope(terminal, &action, dirty_before);
-    let search_scope = snapshot_dirty::search_dirty_scope(&action, dirty_before);
+    let mut dirty_scope = snapshot_dirty::snapshot_dirty_scope(terminal, &action, dirty_before);
+    let mut search_scope = snapshot_dirty::search_dirty_scope(&action, dirty_before);
     if dirty_scope == SnapshotDirtyScope::CursorRows {
         snapshot_dirty::capture_cursor_row(terminal, &mut dirty_before);
     }
@@ -411,12 +415,27 @@ fn apply_classified(
                     graphics::erase_visible_kitty_placements(terminal);
                 }
             }
-            crate::control::apply_csi(
+            let assigning_color = matches!(
+                action,
+                dispatch::CsiAction::Special(dispatch::SpecialCsi::AssignDecColor { .. })
+            );
+            let text_before = terminal.dec_color.text;
+            let frame_before = terminal.dec_color.window_frame;
+            let pending = crate::control::apply_csi(
                 crate::control::ControlState::new(terminal),
                 action,
                 csi,
                 effects,
-            )
+            );
+            if assigning_color {
+                search_scope = SearchDirtyScope::None;
+                if terminal.dec_color.text == text_before
+                    && terminal.dec_color.window_frame == frame_before
+                {
+                    dirty_scope = SnapshotDirtyScope::None;
+                }
+            }
+            pending
         }
         dispatch::TerminalAction::Esc(action) => {
             let dispatch::EscAction::Parsed(action) = action;

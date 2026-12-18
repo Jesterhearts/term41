@@ -45,6 +45,8 @@ pub struct RowSnapshot {
     pub fg_source: Vec<crate::ColorSource>,
     /// Source identity corresponding to each background color.
     pub bg_source: Vec<crate::ColorSource>,
+    /// Source for each explicit underline color.
+    pub underline_source: Vec<crate::ColorSource>,
     pub underline_color: Vec<Option<Srgb<u8>>>,
     pub has_link: Vec<bool>,
     pub line_attr: LineAttr,
@@ -83,6 +85,7 @@ impl RowSnapshot {
             bg: vec![bg; cols],
             fg_source: vec![color_source; cols],
             bg_source: vec![color_source; cols],
+            underline_source: vec![crate::ColorSource::Direct; cols],
             underline_color: vec![None; cols],
             has_link: vec![false; cols],
             line_attr: LineAttr::Normal,
@@ -428,7 +431,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
     let vp_rows = terminal.viewport.rows;
     let vp_cols = terminal.viewport.cols;
     let search_active = search_active(&terminal.search);
-    let status_line_row = view::status_line_row(&terminal.active).map(|_| vp_rows);
+    let status_line_row = crate::lifecycle_ops::status_line_row(&terminal.active).map(|_| vp_rows);
     let page_view = crate::screen::page_memory_active(&terminal.active)
         .then(|| crate::screen::screen_viewport(&terminal.active, &terminal.viewport));
     let rendered_len = if terminal.on_alt_screen || page_view.is_some() {
@@ -777,6 +780,7 @@ fn snapshot_grid_row(
         bg: grid_row.bg.clone(),
         fg_source: grid_row.fg_index.clone(),
         bg_source: grid_row.bg_index.clone(),
+        underline_source: grid_row.underline_index.clone(),
         underline_color: grid_row.underline_color.clone(),
         has_link: grid_row.links.iter().map(|l| l.is_some()).collect(),
         line_attr: grid_row.line_attr,
@@ -790,6 +794,7 @@ fn snapshot_grid_row(
         sticky_prompt: false,
         selection_row: Some(crate::selection::CapturedRow::new(grid_row, absolute)),
     };
+    crate::screen::palette_sync::resolve_snapshot(&terminal.active, grid_row, &mut snapshot);
     normalize_snapshot_row(&mut snapshot, terminal.viewport.cols, &terminal.palette);
     snapshot
 }
@@ -804,7 +809,7 @@ pub fn snapshot_sticky_prompt(
     let mut snapshot = snapshot_grid_row(
         terminal,
         0,
-        prompt.row,
+        &prompt.row,
         generation,
         prompt.active_absolute_row,
         Some(prompt.rendered_row),
@@ -914,6 +919,7 @@ fn snapshot_status_line_row(
         bg: grid_row.bg.clone(),
         fg_source: grid_row.fg_index.clone(),
         bg_source: grid_row.bg_index.clone(),
+        underline_source: grid_row.underline_index.clone(),
         underline_color: grid_row.underline_color.clone(),
         has_link: grid_row.links.iter().map(|l| l.is_some()).collect(),
         line_attr: grid_row.line_attr,
@@ -951,6 +957,8 @@ fn normalize_snapshot_row(
     row.bg.resize(cols, palette.bg);
     row.fg_source.resize(cols, crate::ColorSource::Default);
     row.bg_source.resize(cols, crate::ColorSource::Default);
+    row.underline_source
+        .resize(cols, crate::ColorSource::Direct);
     row.underline_color.resize(cols, None);
     row.has_link.resize(cols, false);
 }

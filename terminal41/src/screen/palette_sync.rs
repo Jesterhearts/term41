@@ -1,59 +1,45 @@
+use std::borrow::Cow;
+
 use palette::Srgb;
 
 use crate::ColorPalette;
 use crate::DecColorState;
+use crate::Row;
 use crate::Screen;
+use crate::Viewport;
 use crate::color::ColorSource;
+use crate::dec::color::DEC_COLOR_TABLE_SIZE;
 use crate::dec::color::DEFAULT_TEXT_BG_INDEX;
 use crate::dec::color::table_color;
-use crate::screen::grid::Grid;
 
-pub(super) struct PaletteColorRemap<'a> {
-    new_text_fg: Srgb<u8>,
-    new_text_bg: Srgb<u8>,
-    new_status_fg: Srgb<u8>,
-    new_status_bg: Srgb<u8>,
-    palette: &'a ColorPalette,
-    dec_color: &'a DecColorState,
+/// Screen-only readers can resolve retained colors even between PTY slices.
+#[derive(Debug)]
+pub(crate) struct RowPalette {
+    palette: ColorPalette,
+    table: [Srgb<u8>; DEC_COLOR_TABLE_SIZE],
 }
 
-impl<'a> PaletteColorRemap<'a> {
-    pub(super) fn remap_archived_grid(
+impl RowPalette {
+    fn resolve(
         &self,
-        grid: &mut Grid,
-    ) {
-        grid.default_fg = self.text_fg(grid.default_fg, grid.default_fg_source);
-        grid.default_bg = self.text_bg(grid.default_bg, grid.default_bg_source);
-        for row in &mut grid.rows {
-            remap_row_palette_colors(row, self, false);
+        color: Srgb<u8>,
+        source: ColorSource,
+        default: Srgb<u8>,
+    ) -> Srgb<u8> {
+        match source {
+            ColorSource::Default => default,
+            ColorSource::Indexed(index) => self.palette.indexed_color(index),
+            ColorSource::Dec(index) => self.table[index as usize],
+            ColorSource::Direct => color,
         }
     }
 
-    fn new(
-        new_palette: &'a ColorPalette,
-        dec_color: &'a DecColorState,
-    ) -> Self {
-        Self {
-            new_text_fg: new_palette.fg,
-            new_text_bg: new_palette.bg,
-            new_status_fg: new_palette.status_line_fg(),
-            new_status_bg: new_palette.status_line_bg(),
-            palette: new_palette,
-            dec_color,
-        }
-    }
-
-    fn text_fg(
+    pub(crate) fn text_fg(
         &self,
         color: Srgb<u8>,
         source: ColorSource,
     ) -> Srgb<u8> {
-        match source {
-            ColorSource::Default => self.new_text_fg,
-            ColorSource::Indexed(index) => self.palette.indexed_color(index),
-            ColorSource::Dec(index) => table_color(self.dec_color, index),
-            ColorSource::Direct => color,
-        }
+        self.resolve(color, source, self.palette.fg)
     }
 
     fn text_bg(
@@ -61,12 +47,7 @@ impl<'a> PaletteColorRemap<'a> {
         color: Srgb<u8>,
         source: ColorSource,
     ) -> Srgb<u8> {
-        match source {
-            ColorSource::Default => self.new_text_bg,
-            ColorSource::Indexed(index) => self.palette.indexed_color(index),
-            ColorSource::Dec(index) => table_color(self.dec_color, index),
-            ColorSource::Direct => color,
-        }
+        self.resolve(color, source, self.palette.bg)
     }
 
     fn status_fg(
@@ -74,12 +55,7 @@ impl<'a> PaletteColorRemap<'a> {
         color: Srgb<u8>,
         source: ColorSource,
     ) -> Srgb<u8> {
-        match source {
-            ColorSource::Default => self.new_status_fg,
-            ColorSource::Indexed(index) => self.palette.indexed_color(index),
-            ColorSource::Dec(index) => table_color(self.dec_color, index),
-            ColorSource::Direct => color,
-        }
+        self.resolve(color, source, self.palette.status_line_fg())
     }
 
     fn status_bg(
@@ -87,12 +63,7 @@ impl<'a> PaletteColorRemap<'a> {
         color: Srgb<u8>,
         source: ColorSource,
     ) -> Srgb<u8> {
-        match source {
-            ColorSource::Default => self.new_status_bg,
-            ColorSource::Indexed(index) => self.palette.indexed_color(index),
-            ColorSource::Dec(index) => table_color(self.dec_color, index),
-            ColorSource::Direct => color,
-        }
+        self.resolve(color, source, self.palette.status_line_bg())
     }
 }
 
@@ -113,12 +84,23 @@ pub(crate) fn apply_screen_palette(
     new_palette: &ColorPalette,
     dec_color: &DecColorState,
 ) {
-    let remap = PaletteColorRemap::new(new_palette, dec_color);
-    if screen.defer_palette_rows {
-        screen.palette_rows_dirty = true;
-    } else {
-        remap_screen_palette_colors(screen, &remap);
-    }
+    let updated = RowPalette {
+        palette: new_palette.clone(),
+        table: dec_color.table,
+    };
+    let remap = match &mut screen.row_palette {
+        Some(current) => {
+            **current = updated;
+            current
+        }
+        None => screen.row_palette.insert(Box::new(updated)),
+    };
+    screen.palette_generation = screen
+        .palette_generation
+        .checked_add(1)
+        .expect("palette generation exhausted");
+    screen.palette_rows_dirty = true;
+    screen.archive.invalidate_kitty_anchors();
     screen.grid.default_fg = new_palette.fg;
     screen.grid.default_fg_source = ColorSource::Default;
     screen.grid.default_bg = new_palette.bg;
@@ -144,17 +126,6 @@ pub(crate) fn apply_screen_palette(
     }
 }
 
-pub(crate) fn flush_palette_rows(
-    screen: &mut Screen,
-    palette: &ColorPalette,
-    dec_color: &DecColorState,
-) {
-    screen.defer_palette_rows = false;
-    if std::mem::take(&mut screen.palette_rows_dirty) {
-        remap_screen_palette_colors(screen, &PaletteColorRemap::new(palette, dec_color));
-    }
-}
-
 pub(crate) fn sync_screen_erase_defaults(
     screen: &mut Screen,
     dec_color: &DecColorState,
@@ -171,46 +142,105 @@ pub(crate) fn sync_screen_erase_defaults(
     screen.grid.default_bg_source = source;
 }
 
-fn remap_screen_palette_colors(
-    screen: &mut Screen,
-    remap: &PaletteColorRemap,
-) {
-    for row in &mut screen.grid.rows {
-        remap_row_palette_colors(row, remap, false);
+/// Refresh only the live page of each buffer. Scrollback and inactive pages
+/// keep their source indices and resolve into the reader's copy on demand.
+pub(crate) fn flush_palette_rows(terminal: &mut crate::Terminal) {
+    let total = terminal.viewport.rows + super::status_line_rows(&terminal.active);
+    for screen in [&mut terminal.active, &mut terminal.stash] {
+        if !std::mem::take(&mut screen.palette_rows_dirty) {
+            continue;
+        }
+        let viewport = Viewport {
+            rows: total.saturating_sub(super::status_line_rows(screen)),
+            ..terminal.viewport
+        };
+        let len = screen.grid.rows.len();
+        let start = super::screen_viewport(screen, &viewport).top_index(len);
+        let end = len.min(start + viewport.rows as usize);
+        let remap = screen.row_palette.as_deref().expect("dirty palette");
+        for row in screen.grid.rows.range_mut(start..end) {
+            remap_row_palette_colors(row, remap, false);
+            row.palette_generation = screen.palette_generation;
+        }
+        if let Some(status) = screen.status_line.as_mut() {
+            remap_row_palette_colors(&mut status.row, remap, true);
+            status.row.palette_generation = screen.palette_generation;
+        }
     }
-    screen.archive.remap_palette(remap);
-    if let Some(status) = screen.status_line.as_mut() {
-        remap_row_palette_colors(&mut status.row, remap, true);
+}
+
+pub(crate) fn resolved_row<'a>(
+    screen: &Screen,
+    row: &'a Row,
+    status: bool,
+) -> Cow<'a, Row> {
+    if row.palette_generation == screen.palette_generation {
+        return Cow::Borrowed(row);
+    }
+    let mut resolved = row.clone();
+    remap_row_palette_colors(
+        &mut resolved,
+        screen.row_palette.as_deref().expect("changed palette"),
+        status,
+    );
+    resolved.palette_generation = screen.palette_generation;
+    Cow::Owned(resolved)
+}
+
+pub(crate) fn resolve_snapshot(
+    screen: &Screen,
+    row: &Row,
+    snapshot: &mut crate::RowSnapshot,
+) {
+    if row.palette_generation != screen.palette_generation {
+        let palette = screen.row_palette.as_deref().expect("changed palette");
+        resolve_colors(
+            palette,
+            false,
+            (&mut snapshot.fg, &snapshot.fg_source),
+            (&mut snapshot.bg, &snapshot.bg_source),
+            (&mut snapshot.underline_color, &snapshot.underline_source),
+        );
     }
 }
 
 fn remap_row_palette_colors(
     row: &mut crate::Row,
-    remap: &PaletteColorRemap,
+    remap: &RowPalette,
     status_line: bool,
 ) {
     row.invalidate_kitty_placeholders();
-    for (color, index) in row.fg.iter_mut().zip(&row.fg_index) {
-        *color = if status_line {
-            remap.status_fg(*color, *index)
-        } else {
-            remap.text_fg(*color, *index)
-        };
+    resolve_colors(
+        remap,
+        status_line,
+        (&mut row.fg, &row.fg_index),
+        (&mut row.bg, &row.bg_index),
+        (&mut row.underline_color, &row.underline_index),
+    );
+}
+
+fn resolve_colors(
+    remap: &RowPalette,
+    status_line: bool,
+    (fg, fg_index): (&mut [Srgb<u8>], &[ColorSource]),
+    (bg, bg_index): (&mut [Srgb<u8>], &[ColorSource]),
+    (underline, underline_index): (&mut [Option<Srgb<u8>>], &[ColorSource]),
+) {
+    let (default_fg, default_bg) = if status_line {
+        (
+            remap.palette.status_line_fg(),
+            remap.palette.status_line_bg(),
+        )
+    } else {
+        (remap.palette.fg, remap.palette.bg)
+    };
+    for (color, index) in fg.iter_mut().zip(fg_index) {
+        *color = remap.resolve(*color, *index, default_fg);
     }
-    for (color, index) in row.bg.iter_mut().zip(&row.bg_index) {
-        *color = if status_line {
-            remap.status_bg(*color, *index)
-        } else {
-            remap.text_bg(*color, *index)
-        };
+    for (color, index) in bg.iter_mut().zip(bg_index) {
+        *color = remap.resolve(*color, *index, default_bg);
     }
-    for (color, index) in row.underline_color.iter_mut().zip(&row.underline_index) {
-        *color = color.map(|color| {
-            if status_line {
-                remap.status_fg(color, *index)
-            } else {
-                remap.text_fg(color, *index)
-            }
-        });
+    for (color, index) in underline.iter_mut().zip(underline_index) {
+        *color = color.map(|color| remap.resolve(color, *index, default_fg));
     }
 }

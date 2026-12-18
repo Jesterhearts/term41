@@ -613,30 +613,14 @@ fn assign_dec_color(
     fg: u16,
     bg: u16,
 ) {
-    if !assign_color(dec_color, item, fg, bg) {
+    if !assign_color(dec_color, item, fg, bg) || item != TEXT_COLOR_ASSIGNMENT_CLASS {
         return;
     }
-    if item == TEXT_COLOR_ASSIGNMENT_CLASS {
-        apply_dec_color_defaults(
-            active,
-            stash,
-            palette,
-            base_palette,
-            dec_color,
-            runtime_colors,
-        );
+    let updated = effective_runtime_palette(base_palette, runtime_colors, dec_color);
+    if *palette == updated {
+        return;
     }
-}
-
-fn apply_dec_color_defaults(
-    active: &mut Screen,
-    stash: &mut Screen,
-    palette: &mut ColorPalette,
-    base_palette: &ColorPalette,
-    dec_color: &DecColorState,
-    runtime_colors: &RuntimeColorOverrides,
-) {
-    *palette = effective_runtime_palette(base_palette, runtime_colors, dec_color);
+    *palette = updated;
     apply_palette_to_screens(active, stash, palette, dec_color);
 }
 

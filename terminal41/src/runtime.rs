@@ -202,6 +202,7 @@ pub(crate) async fn run_terminal_task(
         let mut host_effects = TerminalEffects::default();
         let (wake_deadline, search_pending) = {
             let mut terminal = terminal.lock();
+            crate::screen::palette_sync::flush_palette_rows(&mut terminal);
             publish_terminal_snapshot(&mut terminal, &mut snapshot_publisher);
             // Host changes can wake the task without any new PTY output.
             drain_host_reports(&mut terminal, &mut host_effects);

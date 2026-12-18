@@ -316,8 +316,9 @@ pub fn status_display_kind(screen: &Screen) -> StatusDisplayKind {
 }
 
 /// Return the visible status line row, if any.
-pub fn status_line_row(screen: &Screen) -> Option<&Row> {
-    lifecycle_ops::status_line_row(screen)
+pub fn status_line_row(screen: &Screen) -> Option<std::borrow::Cow<'_, Row>> {
+    let row = lifecycle_ops::status_line_row(screen)?;
+    Some(screen::palette_sync::resolved_row(screen, row, true))
 }
 
 /// Format the indicator-status text for the current prompt / cwd state.
@@ -356,9 +357,19 @@ pub fn cursor_viewport_row(
     screen::cursor_viewport_row(screen, viewport, on_alt_screen)
 }
 
-/// Return the stored row at the given viewport index (`0` = top).
+/// Return a row with current colors at the given viewport index (`0` = top).
+/// Rows from an older palette are resolved into an owned copy.
 /// Implicit blank rows and indices outside the viewport return `None`.
 pub fn visible_row<'a>(
+    screen: &'a Screen,
+    viewport: &Viewport,
+    screen_row: u32,
+) -> Option<std::borrow::Cow<'a, Row>> {
+    let row = stored_visible_row(screen, viewport, screen_row)?;
+    Some(screen::palette_sync::resolved_row(screen, row, false))
+}
+
+fn stored_visible_row<'a>(
     screen: &'a Screen,
     viewport: &Viewport,
     screen_row: u32,
@@ -381,7 +392,7 @@ pub fn hyperlink_at<'a>(
     if screen_col >= viewport.cols {
         return None;
     }
-    let row = visible_row(screen, viewport, screen_row)?;
+    let row = stored_visible_row(screen, viewport, screen_row)?;
     hyperlink_in_row(row, hyperlinks, screen_col)
 }
 
@@ -528,7 +539,7 @@ pub fn app_keypad(screen: &Screen) -> bool {
 /// [`sticky_prompt_above_view`].
 pub struct StickyPrompt<'a> {
     /// The prompt row itself.
-    pub row: &'a Row,
+    pub row: std::borrow::Cow<'a, Row>,
     /// Its row number in the rendered document.
     pub rendered_row: u64,
     /// Its absolute active-grid row, or `None` for a completed block.
@@ -548,7 +559,7 @@ pub fn sticky_prompt_above_view<'a>(
 ) -> Option<StickyPrompt<'a>> {
     let found = lifecycle_ops::sticky_prompt_above_view(screen, viewport, viewport_rows)?;
     Some(StickyPrompt {
-        row: found.row,
+        row: screen::palette_sync::resolved_row(screen, found.row, false),
         rendered_row: found.rendered_row,
         active_absolute_row: found.active_absolute_row,
     })

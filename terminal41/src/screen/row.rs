@@ -76,8 +76,11 @@ impl CellSpace {
 /// A terminal row stored as struct-of-arrays for cache-friendly access.
 /// Each cell holds a grapheme cluster or the text anchored by an explicit
 /// OSC 66 block. Combining marks are stored alongside their base character.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Row {
+    /// Mixed or newly constructed rows use zero. After a palette change
+    /// only a full remap can certify all cells against the current palette.
+    pub(crate) palette_generation: u64,
     /// Grapheme cluster stored in each cell.
     pub(crate) cells: Vec<SmolStr>,
     /// Printed spaces anchor text; resize padding may be painted but must not
@@ -141,11 +144,21 @@ pub struct Row {
     /// Conservative hint for locating Kitty placeholders in retained rows.
     /// Partial edits may remove the last placeholder without clearing this.
     pub(crate) may_have_kitty_placeholder: bool,
-    pub(crate) kitty_placeholders:
-        parking_lot::Mutex<Option<Box<crate::lifecycle_ops::KittyPlaceholderSummary>>>,
+    pub(crate) kitty_placeholders: PlaceholderCache,
     /// Sorted, non-overlapping block slices. Only the anchor row stores
     /// the block's text in `cells`, so text extraction emits it once.
     pub(crate) sized_text: Vec<TextSlice>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PlaceholderCache(
+    pub(crate) parking_lot::Mutex<Option<Box<crate::lifecycle_ops::KittyPlaceholderSummary>>>,
+);
+
+impl Clone for PlaceholderCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
 }
 
 impl Row {
@@ -153,7 +166,7 @@ impl Row {
     #[inline]
     pub(crate) fn invalidate_kitty_placeholders(&mut self) {
         if self.may_have_kitty_placeholder {
-            *self.kitty_placeholders.get_mut() = None;
+            *self.kitty_placeholders.0.get_mut() = None;
         }
     }
 
@@ -242,6 +255,12 @@ impl Row {
     pub fn bg_sources(&self) -> &[ColorSource] {
         &self.bg_index
     }
+
+    /// Sources for explicit underline colors. Absent colors follow the
+    /// foreground.
+    pub fn underline_sources(&self) -> &[ColorSource] {
+        &self.underline_index
+    }
 }
 
 impl Row {
@@ -263,6 +282,7 @@ impl Row {
     ) -> Self {
         let n = cols as usize;
         Self {
+            palette_generation: 0,
             cells: vec![blank_cell(); n],
             spaces: vec![CellSpace::Erased; n],
             fg: vec![fg; n],
@@ -285,7 +305,7 @@ impl Row {
             has_wide_cells: false,
             clipped_wide: false,
             may_have_kitty_placeholder: false,
-            kitty_placeholders: parking_lot::Mutex::new(None),
+            kitty_placeholders: PlaceholderCache::default(),
         }
     }
 
@@ -811,6 +831,9 @@ impl Row {
                         && other.sized_text_at(src.start).is_none()));
         }
         self.cells[dest.clone()].clone_from_slice(&other.cells[src.clone()]);
+        if self.palette_generation != other.palette_generation {
+            self.palette_generation = 0;
+        }
         self.spaces[dest.clone()].copy_from_slice(&other.spaces[src.clone()]);
         self.fg[dest.clone()].copy_from_slice(&other.fg[src.clone()]);
         self.fg_index[dest.clone()].copy_from_slice(&other.fg_index[src.clone()]);
@@ -845,6 +868,7 @@ impl Row {
         let right_excl = right_excl.min(self.cells.len());
 
         Self {
+            palette_generation: self.palette_generation,
             cells: self.cells[left..right_excl].to_vec(),
             spaces: self.spaces[left..right_excl].to_vec(),
             fg: self.fg[left..right_excl].to_vec(),
@@ -867,7 +891,7 @@ impl Row {
             has_wide_cells: cells_contain_wide(&self.cells[left..right_excl]),
             clipped_wide: left == 0 && right_excl == 1 && self.clipped_wide,
             may_have_kitty_placeholder: self.may_have_kitty_placeholder,
-            kitty_placeholders: parking_lot::Mutex::new(None),
+            kitty_placeholders: PlaceholderCache::default(),
         }
     }
 
@@ -886,6 +910,9 @@ impl Row {
         self.invalidate_kitty_placeholders();
         if dst_start == 0 {
             self.clipped_wide = self.len() == 1 && snap.clipped_wide;
+        }
+        if self.palette_generation != snap.palette_generation {
+            self.palette_generation = 0;
         }
         self.cells[dst_start..dst_start + copy_len].clone_from_slice(&snap.cells[..copy_len]);
         self.spaces[dst_start..dst_start + copy_len].copy_from_slice(&snap.spaces[..copy_len]);

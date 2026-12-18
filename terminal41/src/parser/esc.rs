@@ -612,7 +612,8 @@ mod tests {
         term.process(b"\x1b.A\x1bn#"); // 96-character A is still Latin-1.
         term.process(b"\x1bP2;3;1;6;0;2;16;1{A~\x1b\\");
         term.process(b"\x1b.A#\x1b(A\x0f#"); // Each size now uses its own download.
-        let actual = &term.visible_row(0).cells()[..4];
+        let row = term.visible_row(0);
+        let actual = &row.cells()[..4];
         let soft94 = font41::encode_drcs_cell(2).unwrap();
         let soft96 = font41::encode_drcs_cell(font41::DRCS_GLYPHS_PER_SET + 3).unwrap();
         assert_eq!(actual, [soft94.clone(), "\u{00a3}".into(), soft96, soft94]);
