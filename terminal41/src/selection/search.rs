@@ -351,8 +351,9 @@ pub fn close_search(
         });
     }
     search.active = false;
-    search.query.clear();
-    search.matches.clear();
+    search.query = String::new();
+    search.matches = VecDeque::new();
+    search.dirty_rows = VecDeque::new();
     search.active_idx = 0;
     reset_scan(search);
 }
@@ -1023,6 +1024,28 @@ mod tests {
         assert!(!term.search_active());
         assert!(term.search.matches.is_empty());
         assert!(term.search.query.is_empty());
+    }
+
+    #[test]
+    fn closing_dense_search_releases_match_storage_and_keeps_the_selection() {
+        let mut term = TestTerm::new(128, 4, 100, 16, 8);
+        for _ in 0..64 {
+            term.process(&[b'x'; 128]);
+            term.process(b"\r\n");
+        }
+        term.open_search();
+        term.update_search(SearchAction::Append("x"));
+        term.refresh_search_matches(None);
+        assert_eq!(term.search.matches.len(), 8192);
+        assert!(term.search.matches.capacity() >= 8192);
+
+        term.update_search(SearchAction::Close);
+
+        assert_eq!(term.search.matches.capacity(), 0);
+        assert_eq!(
+            crate::selection::selection_text(term.selection(), term.active()).as_deref(),
+            Some("x")
+        );
     }
 
     #[test]

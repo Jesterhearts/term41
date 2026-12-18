@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use super::Screen;
+use super::active_budget_rows;
 use super::cancel_saved_interior_margin_wrap;
 use super::grid;
 use super::grid::Cursor;
@@ -63,10 +64,6 @@ pub(crate) fn resize_screen(
     let top = reading_position(screen, &old_viewport).map(|position| position.top as usize);
     let completed_rows = screen.archive.rendered_rows();
     let mut active_top = top.and_then(|row| row.checked_sub(completed_rows));
-    let mut archived_top = top.filter(|&row| row < completed_rows);
-    if new_cols != old_cols {
-        archived_top = screen.archive.reflow(new_cols, archived_top);
-    }
     if let Some(page_rows) = page_rows(screen) {
         resize_page_grid(screen, &old_viewport, &new_viewport, page_rows, metadata);
     } else {
@@ -74,6 +71,16 @@ pub(crate) fn resize_screen(
             screen, old_cols, old_rows, new_cols, new_rows, metadata, active_top,
         );
     }
+    let archived_top = top.filter(|&row| row < completed_rows);
+    let archived_top = if new_cols != old_cols {
+        let active_rows = active_budget_rows(screen, &new_viewport);
+        let max_rows = new_rows as usize + screen.grid.scrollback_limit as usize;
+        screen
+            .archive
+            .reflow(new_cols, active_rows, max_rows, archived_top)
+    } else {
+        archived_top
+    };
     if top.is_some() {
         let mapped_top =
             archived_top.unwrap_or(screen.archive.rendered_rows() + active_top.unwrap_or(0));
@@ -180,20 +187,29 @@ fn resize_scrolling_grid(
     reading_index.map(|index| positions[index].row.saturating_sub(popped))
 }
 
-/// Reflow a completed block without the live grid's padding trim or row budget.
+/// Reflow a completed block without trimming its blank padding. If the block
+/// exceeds the row limit, keep its newest rows at the resized width.
 pub(super) fn reflow_archived_grid(
     grid: &mut Grid,
     images: &mut BTreeMap<u64, PlacedImage>,
     new_cols: u32,
+    max_rows: usize,
     reading_row: Option<usize>,
     finished: &mut Option<ReflowPosition>,
 ) -> Option<usize> {
     let mut positions = Vec::new();
     let reading_index = reading_row.map(|row| track_position(&mut positions, row, 0));
     let finished_index = finished.map(|point| track_position(&mut positions, point.row, point.col));
-    reflow_grid_with_images(grid, images, new_cols, usize::MAX, &mut positions);
-    *finished = finished_index.map(|index| positions[index]);
-    reading_index.map(|index| positions[index].row)
+    let popped = reflow_grid_with_images(grid, images, new_cols, max_rows, &mut positions);
+    *finished = finished_index.and_then(|index| {
+        let point = positions[index];
+        let row = point.row.checked_sub(popped)?;
+        (row < grid.rows.len()).then_some(ReflowPosition {
+            row,
+            col: point.col,
+        })
+    });
+    reading_index.map(|index| positions[index].row.saturating_sub(popped))
 }
 
 fn track_position(
@@ -424,6 +440,63 @@ mod tests {
         assert_eq!(rows[text_rows].cells, [" ", " "]);
         let cell_slots = rows.iter().map(|row| row.cells.capacity()).sum::<usize>();
         assert!(cell_slots <= 2 * rows.len());
+    }
+
+    #[test]
+    fn narrowing_oversized_archive_keeps_the_output_tail_and_newer_command() {
+        let mut term = TestTerm::new(120, 4, 64, 16, 8);
+        term.process(b"\x1b]133;A\x07old\x1b]133;C\x07\r\nbefore\x1b]133;D;0\x07");
+        term.process(b"\x1b]133;A\x07big\x1b]133;C\x07\r\n");
+        let discarded_image = place_test_image(&mut term, 1, 0, 16);
+        for _ in 0..12 {
+            term.process(&[b'x'; 120]);
+            term.process(b"\r\n");
+        }
+        term.process(b"TAIL\x1b]133;D;23\x07");
+        let tail_row = super::super::active_row_index(&term.active, &term.viewport);
+        let retained_image = place_test_image(&mut term, tail_row, 2, 16);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07go\x1b]133;C\x07ok\x1b]133;D;7\x07");
+        term.process(b"\x1b]133;A\x07live");
+        assert_eq!(term.active.archive.blocks().len(), 3);
+        let offset = rendered_scrollback_len(&term.active, &term.viewport);
+        term.set_viewport_offset(offset);
+
+        term.resize(1, 4);
+
+        let archive = &term.active.archive;
+        assert_eq!(archive.blocks().len(), 2);
+        assert_eq!(
+            reading_position(&term.active, &term.viewport).unwrap().top,
+            0
+        );
+        let tail = &archive.blocks()[0];
+        let budget = 68;
+        assert_eq!(tail.grid.rows.len(), budget);
+        assert!(tail.grid.rows.capacity() <= 2 * budget);
+        assert!(tail.grid.total_popped > 1_000);
+        assert!(tail.prompt_markers.is_empty());
+        assert_eq!(tail.grid.rows[budget - 4].cells, ["T"]);
+        assert_eq!(tail.grid.rows[budget - 1].cells, ["L"]);
+        let finish = tail.finished.unwrap();
+        assert_eq!((finish.row, finish.col), (budget - 1, 1));
+        assert!(tail.duration.is_some());
+        assert!(!tail.images.contains_key(&discarded_image));
+        let image = &tail.images[&retained_image];
+        assert_eq!((image.row, image.col), (budget - 2, 0));
+
+        let newer = &archive.blocks()[1];
+        let newer_base = archive.row_base() + budget as u64 + 1;
+        assert_eq!(
+            archive.blocks_from(newer_base).next().unwrap().0,
+            newer_base
+        );
+        assert_eq!(newer.prompt_markers, [(0, Some(7))]);
+        assert_eq!(newer.grid.rows[2].command_start_col, Some(0));
+        assert_eq!(newer.grid.rows[4].output_start_col, Some(0));
+        assert_eq!(
+            archive.rendered_rows(),
+            budget + 1 + newer.grid.rows.len() + 1
+        );
     }
 
     #[test]

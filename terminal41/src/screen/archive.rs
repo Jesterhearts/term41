@@ -202,35 +202,63 @@ impl CommandArchive {
     pub(super) fn reflow(
         &mut self,
         new_cols: u32,
-        mut old_top: Option<usize>,
+        active_rows: usize,
+        max_rows: usize,
+        old_top: Option<usize>,
     ) -> Option<usize> {
         *self.kitty_anchors.get_mut() = None;
-        let mut completed_rows = 0;
         self.has_images.take();
-        let mut new_top = None;
-        for block in &mut self.blocks {
-            block.base = self.row_base + completed_rows as u64;
+        let old_top = old_top.map(|row| self.row_base + row as u64);
+        let remaining_budget = max_rows.saturating_sub(active_rows);
+        let mut completed_rows = 0;
+        let mut first = self.blocks.len();
+        let mut new_base = self.row_base + self.rendered_rows as u64;
+        let mut top_from_end = None;
+        // Once the newer blocks fill the budget, the ordinary whole-block
+        // eviction rule would discard every older block. Skip reflowing them.
+        // The block that crosses the budget can contribute at most one more
+        // screen-plus-scrollback budget of text rows and its separator.
+        for block in self.blocks.iter_mut().rev() {
+            if completed_rows >= remaining_budget {
+                break;
+            }
             let old_rows = command_block_rendered_rows_len(block);
-            let row_here = old_top.filter(|&row| row <= old_rows);
+            let row_here = old_top
+                .and_then(|row| row.checked_sub(block.base))
+                .filter(|&row| row <= old_rows as u64)
+                .map(|row| row as usize);
             let reading_row = row_here.filter(|&row| row < old_rows);
+            let popped_before = block.grid.total_popped;
             let mapped_row = reflow_archived_grid(
                 &mut block.grid,
                 &mut block.images,
                 new_cols,
+                max_rows,
                 reading_row,
                 &mut block.finished,
             );
+            let popped = block.grid.total_popped - popped_before;
+            // A marker on an evicted row no longer points to retained text.
             block.prompt_markers = command_block_prompt_markers(&block.grid);
             let new_rows = command_block_rendered_rows_len(block);
+            completed_rows += new_rows + 1;
             if row_here.is_some() {
                 // The separator follows the block's last row at either width.
-                new_top = Some(completed_rows + mapped_row.unwrap_or(new_rows));
+                top_from_end = Some(completed_rows - mapped_row.unwrap_or(new_rows).min(new_rows));
             }
-            old_top = old_top.and_then(|row| row.checked_sub(old_rows + 1));
-            completed_rows += new_rows + 1;
+            first -= 1;
+            new_base = block.base + popped as u64;
+        }
+        self.blocks.drain(..first);
+        self.row_base = new_base;
+        let mut base = new_base;
+        for block in &mut self.blocks {
+            block.base = base;
+            base += command_block_rendered_rows_len(block) as u64 + 1;
         }
         self.rendered_rows = completed_rows;
-        new_top
+        // A view into an evicted block moves to the oldest retained row.
+        old_top.map(|_| top_from_end.map_or(0, |distance| completed_rows - distance))
     }
 
     pub(super) fn remap_palette(
