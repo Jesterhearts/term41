@@ -117,7 +117,7 @@ pub(crate) fn dec_udk_selector(
         return None;
     }
     match key {
-        Key::Named(named) => crate::renderer::function_key_tilde_code(*named),
+        Key::Named(named) => input_encoding41::function_key_tilde_code(*named),
         _ => None,
     }
 }

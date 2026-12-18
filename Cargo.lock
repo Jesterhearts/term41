@@ -1874,6 +1874,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "input-encoding41"
+version = "0.3.1"
+dependencies = [
+ "terminal41",
+ "winit",
+]
+
+[[package]]
 name = "instability"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4824,6 +4832,7 @@ dependencies = [
  "ico",
  "image41",
  "infer",
+ "input-encoding41",
  "log",
  "notify-rust",
  "nucleo-matcher",

@@ -1,3 +1,7 @@
+use input_encoding41::KittyInput;
+use input_encoding41::KittyKeyEventType;
+use input_encoding41::kitty_encode_press;
+use input_encoding41::legacy_encode_named;
 use terminal41::HostInput;
 use terminal41::HostInputEffects;
 use terminal41::HostMouse;
@@ -22,10 +26,6 @@ use super::mouse_modifiers;
 use super::mouse_report_position_on_live_scene;
 use super::mouse_report_scene;
 use super::pointer_hit_at;
-use crate::renderer::KittyInput;
-use crate::renderer::KittyKeyEventType;
-use crate::renderer::kitty_encode_press;
-use crate::renderer::legacy_encode_named;
 use crate::window_host::ModalInput;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;

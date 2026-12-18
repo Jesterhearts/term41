@@ -15,6 +15,7 @@ members = [
   "history41",
   "hooks41",
   "image41",
+  "input-encoding41",
   "pty-pipe41",
   "renderer-hw41",
   "renderer-sw41",
@@ -48,6 +49,7 @@ hooks41              = { path = "hooks41" }
 icu_properties       = "2.4.0"
 image41              = { path = "image41", default-features = false }
 infer                = { version = "0.22.0", default-features = false }
+input-encoding41     = { path = "input-encoding41" }
 libc                 = "0.2.191"
 log                  = "0.4.35"
 nucleo-matcher       = "0.3.1"
@@ -126,6 +128,7 @@ history41.workspace            = true
 hooks41.workspace              = true
 image41.workspace              = true
 infer.workspace                = true
+input-encoding41.workspace     = true
 log.workspace                  = true
 nucleo-matcher.workspace       = true
 open                           = "5.4.5"

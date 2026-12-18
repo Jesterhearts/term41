@@ -3,6 +3,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use clip41::ClipboardKind;
+use input_encoding41::ctrl_byte;
+use input_encoding41::latin_shortcut_letter;
 use smol_str::SmolStr;
 use terminal41::HostInput;
 use terminal41::Terminal;
@@ -31,8 +33,6 @@ use super::input::editor::handle_command_editor_input;
 use super::input::handle_search_key;
 use super::keyboard::discard_unforwarded_input;
 use super::show_toast;
-use crate::renderer::ctrl_byte;
-use crate::renderer::latin_shortcut_letter;
 use crate::reset_viewport_and_invalidate;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

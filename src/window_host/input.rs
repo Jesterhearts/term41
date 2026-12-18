@@ -6,6 +6,10 @@ use std::time::Duration;
 use std::time::Instant;
 
 use config41::keybindings::Action;
+use input_encoding41::KittyInput;
+use input_encoding41::KittyKeyEventType;
+use input_encoding41::kitty_encode_ime_commit;
+use input_encoding41::latin_shortcut_letter;
 use terminal41::HostInput;
 use terminal41::TerminalEffects;
 use terminal41::apply_host_input;
@@ -70,10 +74,6 @@ use super::plain_control_character_key;
 use super::refresh_command_editor_view_for_tab;
 use super::request_window_grid_size;
 use super::show_toast;
-use crate::renderer::KittyInput;
-use crate::renderer::KittyKeyEventType;
-use crate::renderer::kitty_encode_ime_commit;
-use crate::renderer::latin_shortcut_letter;
 use crate::reset_viewport_and_invalidate;
 
 pub(crate) fn emit_host_input(

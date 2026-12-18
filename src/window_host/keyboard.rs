@@ -1,6 +1,15 @@
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use input_encoding41::KittyInput;
+use input_encoding41::KittyKeyEventType;
+use input_encoding41::KittyKeyIdentity;
+use input_encoding41::ctrl_byte;
+use input_encoding41::kitty_encode_input;
+use input_encoding41::kitty_encode_press;
+use input_encoding41::latin_shortcut_letter;
+use input_encoding41::legacy_encode_keypad;
+use input_encoding41::legacy_encode_named;
 use pty_pipe41::InputDelivery;
 use pty_pipe41::WriteReservation;
 use terminal41::Terminal;
@@ -24,15 +33,6 @@ use super::dec_udk_selector;
 use super::paste::cancel_rejected_paste_submit;
 use super::paste::legacy_paste_submit_bytes;
 use super::show_toast;
-use crate::renderer::KittyInput;
-use crate::renderer::KittyKeyEventType;
-use crate::renderer::KittyKeyIdentity;
-use crate::renderer::ctrl_byte;
-use crate::renderer::kitty_encode_input;
-use crate::renderer::kitty_encode_press;
-use crate::renderer::latin_shortcut_letter;
-use crate::renderer::legacy_encode_keypad;
-use crate::renderer::legacy_encode_named;
 
 struct KeyboardModes {
     kitty: terminal41::KittyFlags,
