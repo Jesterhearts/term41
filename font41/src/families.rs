@@ -211,17 +211,16 @@ fn pick_named_family_face(
                 && face.stretch == fontdb::Stretch::Normal
                 && face.families.iter().any(|family| family.0 == name)
         })
-        .max_by_key(|face| {
-            db.with_face_data(face.id, color_table_score)
-                .unwrap_or_default()
-        })
         .map(|face| {
-            let is_color_hint = db
+            let score = db
                 .with_face_data(face.id, color_table_score)
-                .unwrap_or_default()
-                > 0;
+                .unwrap_or_default();
+            (face, score)
+        })
+        .max_by_key(|&(_, score)| score)
+        .map(|(face, score)| {
             let is_nerd_symbol_hint = nerd_symbol_family_priority(face).is_some();
-            (face.id, is_color_hint, is_nerd_symbol_hint)
+            (face.id, score > 0, is_nerd_symbol_hint)
         })
 }
 
@@ -321,4 +320,28 @@ pub(crate) fn cluster_prefers_color(cell: &str) -> bool {
 
 fn has_default_emoji_presentation(c: char) -> bool {
     EmojiPresentation::for_char(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::fixture_face;
+
+    #[test]
+    fn named_face_prefers_color_and_keeps_the_last_equal_score() {
+        let mut db = fontdb::Database::new();
+        let name = "Duplicate Font";
+        let text = fixture_face(name, u16::from(b'A'), false);
+        let mut color = text.clone();
+        let svg = include_bytes!("../resources/fonts/mixed-cff-svg-test.otf");
+        color.source = fontdb::Source::Binary(Arc::new(svg));
+        for face in [color.clone(), color, text] {
+            db.push_face_info(face);
+        }
+        let later_color = db.faces().nth(1).unwrap().id;
+        assert_eq!(
+            pick_named_family_face(&db, name, fontdb::Weight::NORMAL, fontdb::Style::Normal),
+            Some((later_color, true, false))
+        );
+    }
 }

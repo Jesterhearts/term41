@@ -318,7 +318,7 @@ fn shape_with_font_fallback(
         inputs.attrs,
         inputs.foregrounds,
     );
-    let mut preferred_shapes = HashMap::new();
+    let mut full_run_shapes = HashMap::new();
     let mut partial = BTreeMap::new();
     let mut apply_state = ApplyShapedState {
         has_glyph: state.has_glyph,
@@ -333,7 +333,7 @@ fn shape_with_font_fallback(
         &runs,
         ApplyMode::Preferred,
         preferred_fonts,
-        &mut preferred_shapes,
+        &mut full_run_shapes,
         &mut apply_state,
     ) {
         return;
@@ -355,7 +355,7 @@ fn shape_with_font_fallback(
         &runs,
         ApplyMode::Fallback,
         fallback_fonts,
-        &mut preferred_shapes,
+        &mut full_run_shapes,
         &mut apply_state,
     ) {
         return;
@@ -394,12 +394,13 @@ fn shape_with_font_pass(
     runs: &[Range<usize>],
     mode: ApplyMode,
     candidates: impl IntoIterator<Item = (usize, Option<FamilyVariants>)>,
-    preferred_shapes: &mut HashMap<(usize, usize), Buffer>,
+    full_run_shapes: &mut HashMap<(usize, usize), Buffer>,
     state: &mut ApplyShapedState<'_>,
 ) -> bool {
     let preferred_pass = mode == ApplyMode::Preferred;
     let final_font_index = inputs.fonts.final_font_index();
     let metrics = ShapingMetrics::new(font_system);
+    let mut styled_attempts = HashMap::new();
     for (font_idx, styled_family) in candidates {
         if preferred_pass
             && !font_is_useful_for_preferred_pass(
@@ -443,7 +444,8 @@ fn shape_with_font_pass(
                     continue;
                 }
             }
-            if !(usize::from(first)..=usize::from(last)).any(|col| {
+            let columns = usize::from(first)..=usize::from(last);
+            if !columns.clone().any(|col| {
                 let cell = &inputs.cells[col];
                 !state.has_glyph[col]
                     && !cell.is_empty()
@@ -458,7 +460,17 @@ fn shape_with_font_pass(
                 continue;
             }
             let cache_key = (font_idx, run_index);
-            let buffer = if let Some(buffer) = preferred_shapes.remove(&cache_key) {
+            if !preferred_pass
+                && (styled_family.is_some() || styled_attempts.contains_key(&cache_key))
+            {
+                // Coverage only grows. New coverage can make a cluster overlap
+                // and require reshaping its uncovered span.
+                let covered = state.has_glyph[columns].iter().filter(|&&has| has).count();
+                if styled_attempts.insert(cache_key, covered) == Some(covered) {
+                    continue;
+                }
+            }
+            let buffer = if let Some(buffer) = full_run_shapes.remove(&cache_key) {
                 buffer
             } else {
                 let Some(buffer) = shape_range(
@@ -496,9 +508,10 @@ fn shape_with_font_pass(
                     state,
                 );
             }
-            // The unrestricted pass uses the same shaping inputs.
-            if preferred_pass && preferred_shapes.len() < 16 {
-                preferred_shapes.insert(cache_key, buffer);
+            // Later passes can use the same full-run shape even if new
+            // coverage changes which parts of it they can apply.
+            if (preferred_pass || styled_family.is_some()) && full_run_shapes.len() < 16 {
+                full_run_shapes.insert(cache_key, buffer);
             }
         }
 
@@ -1473,6 +1486,64 @@ mod tests {
         );
         assert_eq!(glyphs.len(), 1);
         assert_eq!(glyphs[0].font_index, 2);
+    }
+
+    #[test]
+    fn unsupported_cluster_does_not_retry_the_selected_fallback_with_unchanged_coverage() {
+        let fixture = include_bytes!("../resources/fonts/fallback-ligature-test.ttc");
+        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let faces = FontSet {
+            faces: vec![Arc::new(LazyFontFace::new(
+                fontdb::Source::Binary(Arc::new(fixture)),
+                0,
+                false,
+                false,
+                false,
+                false,
+            ))],
+            families: vec![FamilyVariants {
+                regular: 0,
+                bold: None,
+                italic: None,
+                bold_italic: None,
+            }],
+            ..Default::default()
+        };
+        let cells = [SmolStr::new("\u{0378}")];
+        let (row_text, col_map) = row_text_and_col_map(&cells);
+        let inputs = ShapeFallbackInputs {
+            cells: &cells,
+            row_text: &row_text,
+            col_map: &col_map,
+            fonts: &faces,
+            family_variants: &faces.families,
+            preferred: &[Some(0)],
+            wants_color: &[false],
+            private_use: &[false],
+            attrs: &[CellAttrs::empty()],
+            foregrounds: None,
+            fit_oversized: true,
+        };
+        let mut state = ApplyShapedState {
+            has_glyph: &mut [false],
+            result: &mut Vec::new(),
+            partial: &mut BTreeMap::new(),
+            rejected_oversized: false,
+        };
+        let runs = script_runs(&row_text, &col_map, inputs.attrs, None);
+        let mut full_run_shapes = HashMap::new();
+        assert!(!shape_with_font_pass(
+            &mut fonts,
+            &inputs,
+            &runs,
+            ApplyMode::Fallback,
+            fallback_font_order(&faces.families, faces.final_font_index()),
+            &mut full_run_shapes,
+            &mut state,
+        ));
+        assert!(!state.has_glyph[0]);
+        // The unrestricted attempt would have consumed this buffer.
+        assert!(full_run_shapes.contains_key(&(0, 0)));
     }
 
     #[test]
