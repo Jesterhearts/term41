@@ -66,7 +66,9 @@ pub struct SearchState {
     pub active_idx: usize,
     on_alt_screen: bool,
     // Stable document coordinates let appended output keep its old matches.
-    dirty_rows: Option<Range<u64>>,
+    // Keep the eviction repair separate from edits at the live bottom.
+    // Ranges are ordered, disjoint, and include the successor of each edit.
+    dirty_rows: VecDeque<Range<u64>>,
     restart: bool,
     // A reflow can invalidate the entire index. Continue rebuilding it in
     // later snapshots rather than holding the terminal lock for a full scan.
@@ -95,15 +97,87 @@ impl SearchState {
         rows: Range<u64>,
     ) {
         if !rows.is_empty() && self.active && !self.query.is_empty() && !self.restart {
-            self.dirty_rows = Some(self.dirty_rows.take().map_or_else(
-                || rows.clone(),
-                |dirty| dirty.start.min(rows.start)..dirty.end.max(rows.end),
-            ));
+            // Changing a wrap can also change matches on the following line.
+            self.queue_rows(rows.start..rows.end.saturating_add(1));
         }
     }
 
+    fn queue_rows(
+        &mut self,
+        mut rows: Range<u64>,
+    ) {
+        let first = self
+            .dirty_rows
+            .partition_point(|dirty| dirty.end < rows.start);
+        let end = self
+            .dirty_rows
+            .partition_point(|dirty| dirty.start <= rows.end);
+        if first == end {
+            self.dirty_rows.insert(first, rows);
+            return;
+        }
+        rows.start = rows.start.min(self.dirty_rows[first].start);
+        rows.end = rows.end.max(self.dirty_rows[end - 1].end);
+        self.dirty_rows[first] = rows;
+        self.dirty_rows.drain(first + 1..end);
+    }
+
+    fn discard_before(
+        &mut self,
+        row: u64,
+    ) {
+        while let Some(rows) = self.dirty_rows.front_mut() {
+            if rows.end > row {
+                rows.start = rows.start.max(row);
+                break;
+            }
+            self.dirty_rows.pop_front();
+        }
+    }
+
+    fn prepare_scan(
+        &mut self,
+        layout: &SearchLayout,
+    ) {
+        self.discard_before(layout.first);
+        while self
+            .dirty_rows
+            .back()
+            .is_some_and(|rows| rows.start >= layout.end)
+        {
+            self.dirty_rows.pop_back();
+        }
+        let Some(rows) = self.dirty_rows.front() else {
+            return;
+        };
+        if let Some(scan) = &mut self.scan {
+            if rows.start >= scan.next {
+                if rows.start <= scan.end {
+                    scan.end = scan.end.max(rows.end.min(layout.end));
+                    self.dirty_rows.pop_front();
+                }
+                return;
+            }
+            // An earlier edit can invalidate the partial match. Resume from
+            // the next unscanned row, even past the requested end if the
+            // scan was still following a wrapped line.
+            let remaining = scan.next..scan.end.max(scan.next.saturating_add(1));
+            self.queue_rows(remaining);
+        }
+        let rows = self.dirty_rows.pop_front().unwrap();
+        let mut scan = SearchScan::new(&self.query, rows.start..rows.end.min(layout.end), true);
+        if let Some(tail) = self.tail.take()
+            && tail.row == rows.start
+            && rows.start > layout.active_base
+        {
+            scan.matcher.matched = tail.matched;
+            scan.rewind = false;
+        }
+        self.scan = Some(scan);
+    }
+
     pub(crate) fn scan_pending(&self) -> bool {
-        self.scan.is_some() || self.dirty_rows.is_some()
+        self.scan.is_some() || !self.dirty_rows.is_empty()
     }
 
     pub(crate) fn results_pending(&self) -> bool {
@@ -146,7 +220,7 @@ impl SearchState {
             self.restart = false;
             changed |= !self.matches.is_empty();
             self.matches.clear();
-            self.dirty_rows = None;
+            self.dirty_rows.clear();
             self.scan = Some(SearchScan::new(
                 &self.query,
                 layout.first..layout.end,
@@ -182,36 +256,27 @@ impl SearchState {
             }
         }
         changed |= replace_matches(&mut self.matches, layout.end..u64::MAX, Vec::new());
-        if let Some(rows) = self.dirty_rows.take() {
-            let start = rows.start.max(layout.first);
-            let end = rows.end.saturating_add(1).min(layout.end);
-            if start < end {
-                match self.scan.as_mut() {
-                    Some(scan) if start >= scan.next => scan.end = scan.end.max(end),
-                    scan => {
-                        let end = scan.map_or(end, |scan| scan.end.max(scan.next).max(end));
-                        let mut next = SearchScan::new(&self.query, start..end, true);
-                        if let Some(tail) = self.tail.take()
-                            && tail.row == start
-                            && start > layout.active_base
-                        {
-                            next.matcher.matched = tail.matched;
-                            next.rewind = false;
-                        }
-                        self.scan = Some(next);
-                    }
-                }
-            }
-        }
-        if let Some(scan) = &mut self.scan {
-            if let Some((rows, matches)) =
+        loop {
+            self.prepare_scan(&layout);
+            let Some(scan) = &mut self.scan else {
+                break;
+            };
+            let Some((rows, matches)) =
                 scan.advance(&self.query, screen, viewport, &layout, deadline)
-            {
-                changed |= replace_matches(&mut self.matches, rows, matches);
-            }
-            if scan.done {
+            else {
+                break;
+            };
+            let end = rows.end;
+            changed |= replace_matches(&mut self.matches, rows, matches);
+            let done = scan.done;
+            if done {
                 self.tail = scan.tail.take();
                 self.scan = None;
+            }
+            // Following a wrapped line can cover later queued edits too.
+            self.discard_before(end);
+            if !done || deadline.is_some_and(|time| Instant::now() >= time) {
+                break;
             }
         }
         let pending = self.scan_pending();
@@ -632,7 +697,7 @@ fn recompute_matches(
 
 fn reset_scan(search: &mut SearchState) {
     search.restart = false;
-    search.dirty_rows = None;
+    search.dirty_rows.clear();
     search.scan = None;
     search.tail = None;
     search.scan_focus = None;
@@ -1284,6 +1349,63 @@ mod tests {
                 end_row: 2,
                 end_col: 0
             }]
+        );
+    }
+
+    #[test]
+    fn wrapped_eviction_and_append_skip_unchanged_history() {
+        let mut term = TestTerm::new(4, 4, 128, 16, 8);
+        term.process(b"aaaaaaaa\r\n");
+        term.process("aaa\r\n".repeat(129).as_bytes());
+        term.inner.update_search(SearchAction::Open);
+        term.inner.update_search(SearchAction::Append("aaa"));
+        term.inner.refresh_search_matches(None);
+        let focus = term.search.matches[term.search.active_idx];
+        assert!(focus.row > 2);
+
+        term.process(b"aaa\r\n");
+        assert_eq!(term.active.grid.total_popped, 1);
+        // An expired deadline permits one row. Repair the retained half of
+        // the first line and its successor, then the two live cursor rows.
+        for _ in 0..3 {
+            term.inner.refresh_search_matches(Some(Instant::now()));
+            assert!(term.search.results_pending());
+        }
+        term.inner.refresh_search_matches(Some(Instant::now()));
+        assert!(!term.search.scan_pending());
+        assert_eq!(term.search.matches[term.search.active_idx], focus);
+        let mut reference = SearchState {
+            query: "aaa".into(),
+            ..SearchState::default()
+        };
+        recompute_matches(&mut reference, term.active(), term.viewport());
+        assert_eq!(term.search.matches, reference.matches);
+    }
+
+    #[test]
+    fn earlier_edit_preserves_unfinished_and_queued_search_ranges() {
+        let mut term = TestTerm::new(8, 12, 0, 16, 8);
+        term.process("aaa\r\n".repeat(11).as_bytes());
+        term.inner.update_search(SearchAction::Open);
+        term.inner.update_search(SearchAction::Append("aaa"));
+        term.inner.refresh_search_matches(None);
+        term.inner
+            .search
+            .matches
+            .retain(|span| !matches!(span.row, 0 | 4..=6 | 10));
+        term.inner.search.invalidate_rows(4..7);
+        term.inner.search.invalidate_rows(10..11);
+        term.inner.refresh_search_matches(Some(Instant::now()));
+        term.inner.search.invalidate_rows(0..1);
+        term.inner.refresh_search_matches(None);
+        assert!(!term.search.scan_pending());
+        assert_eq!(
+            term.search
+                .matches
+                .iter()
+                .map(|span| span.row)
+                .collect::<Vec<_>>(),
+            (0..11).collect::<Vec<_>>()
         );
     }
 
