@@ -1452,7 +1452,9 @@ impl AppHost {
         let active_tab = session.as_ref().map(|session| session.tab.id);
         let (tabs, endpoints, start_terminal) = match session {
             Some(session) => {
-                session.tab.route.view.lock().startup_redraw = Some(proxy.clone());
+                if presenter.is_some() {
+                    session.tab.route.view.lock().startup_redraw = Some(proxy.clone());
+                }
                 (
                     vec![session.tab],
                     HashMap::from([(tab_id, session.endpoint)]),

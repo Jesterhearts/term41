@@ -129,6 +129,8 @@ pub(crate) enum WindowLifecycleEvent {
         id: TabId,
         activated_at: Option<u64>,
     },
+    #[cfg(any(target_os = "macos", test))]
+    TabReturned(TabId),
     RenderStopped(Result<(), &'static str>),
     #[cfg(any(target_os = "macos", test))]
     QuitWindowCanceled,
@@ -297,7 +299,7 @@ struct PendingMove {
     target_focus: Option<u64>,
     // The destination renderer returns the tab here if it stops before commit.
     attachment: Option<(WindowAddress, Arc<TabAttachment>)>,
-    waiting_for_presentation: bool,
+    presentation: tab_move::MovePresentation,
 }
 
 struct AppHost {
@@ -475,6 +477,9 @@ impl AppHost {
     fn advance_quit(&mut self) {
         use quit::QuitStep;
 
+        if matches!(self.quit, quit::Quit::Reviewing { .. }) {
+            self.return_unpresented_moves_for_quit();
+        }
         loop {
             let step = self.quit.next_step(
                 self.windows
@@ -645,6 +650,8 @@ impl AppHost {
             (TabAttached { id, activated_at }, Some(_)) => {
                 self.finish_tab_attach(address, id, activated_at);
             }
+            #[cfg(any(target_os = "macos", test))]
+            (TabReturned(id), Some(_)) => self.finish_tab_return(address, id),
             (PickTabDestination(tab), Some(_)) => self.pick_tab_destination(address, tab),
             (_, None) => {}
         }

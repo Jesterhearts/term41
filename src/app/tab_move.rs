@@ -27,6 +27,14 @@ pub(super) enum MoveDestination {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MovePresentation {
+    NotWaiting,
+    Waiting,
+    #[cfg(any(target_os = "macos", test))]
+    Returning,
+}
+
 impl From<TabDestination> for MoveDestination {
     fn from(destination: TabDestination) -> Self {
         match destination {
@@ -133,7 +141,7 @@ impl AppHost {
                     source_focus,
                     target_focus,
                     attachment: None,
-                    waiting_for_presentation: false,
+                    presentation: MovePresentation::NotWaiting,
                 },
             );
         }
@@ -200,6 +208,11 @@ impl AppHost {
             return;
         };
         pending.restore = Some(restore);
+        #[cfg(any(target_os = "macos", test))]
+        if !matches!(self.quit, super::quit::Quit::Idle) {
+            self.restore_tab(id, pending, Arc::new(TabAttachment::new(tab)));
+            return;
+        }
         if tab.terminal_thread.has_failed() && tab.route.presented.lock().is_none() {
             self.restore_tab(id, pending, Arc::new(TabAttachment::new(tab)));
             return;
@@ -236,6 +249,7 @@ impl AppHost {
         tab: Arc<TabAttachment>,
     ) {
         let restore = pending.restore.expect("detached tab has a source position");
+        pending.presentation = MovePresentation::NotWaiting;
         if self.send_transfer(
             pending.source,
             TabTransfer::Attach {
@@ -263,13 +277,12 @@ impl AppHost {
             })
             .collect();
         for id in ids {
-            let mut pending = self.pending_moves.remove(&id).unwrap();
+            let pending = self.pending_moves.remove(&id).unwrap();
             let (_, slot) = pending.attachment.as_ref().unwrap();
             // Taking from the slot also prevents a closing renderer from
             // picking the tab up after we have decided to restore it.
             let tab = slot.recover();
             if let Some(tab) = tab {
-                pending.waiting_for_presentation = false;
                 self.restore_tab(id, pending, Arc::new(TabAttachment::new(tab)));
             } else if closed != pending.source && self.running_renderers.contains(&closed) {
                 // The renderer has the tab and will return it before
@@ -288,7 +301,7 @@ impl AppHost {
         closing: &mut WindowHost,
     ) {
         for (&id, pending) in &self.pending_moves {
-            if !pending.waiting_for_presentation
+            if pending.presentation == MovePresentation::NotWaiting
                 || pending
                     .attachment
                     .as_ref()
@@ -300,11 +313,7 @@ impl AppHost {
                 && source.render.event_proxy.address == pending.source
                 && let Some(endpoint) = closing.take_input_endpoint(id)
             {
-                *endpoint.route.view.lock() = SessionView {
-                    renderer: source.render.thread_handle.clone(),
-                    startup_redraw: None,
-                };
-                source.input.endpoints.insert(id, endpoint);
+                install_moved_endpoint(source, id, endpoint);
                 let _ = source.handle_message(WindowMessage::ShowToast(
                     "The new window closed before displaying the tab. The tab was restored.".into(),
                 ));
@@ -326,7 +335,7 @@ impl AppHost {
             };
             // Before the attachment acknowledgment, its handler still owns
             // closing the tab when it finds the source has gone away.
-            if !pending.waiting_for_presentation {
+            if pending.presentation == MovePresentation::NotWaiting {
                 return true;
             }
             canceled.push((id, *target));
@@ -339,13 +348,10 @@ impl AppHost {
 
     fn remove_moved_endpoint(
         &mut self,
-        source: WindowAddress,
+        address: WindowAddress,
         id: TabId,
     ) -> Option<crate::window_host::InputEndpoint> {
-        let host = self
-            .windows
-            .get_mut(&source.id)
-            .filter(|host| host.render.event_proxy.address == source)?;
+        let host = self.live_window_mut(address)?;
         host.take_input_endpoint(id)
     }
 
@@ -358,6 +364,9 @@ impl AppHost {
         let Some(pending) = self.pending_moves.get(&id) else {
             return;
         };
+        if pending.presentation != MovePresentation::NotWaiting {
+            return;
+        }
         let Some((address, attachment)) = pending.attachment.as_ref() else {
             return;
         };
@@ -379,15 +388,7 @@ impl AppHost {
         if source != target {
             if let Some(endpoint) = self.remove_moved_endpoint(source, id) {
                 let host = self.windows.get_mut(&target.id).unwrap();
-                *endpoint.route.view.lock() = SessionView {
-                    renderer: host.render.thread_handle.clone(),
-                    startup_redraw: host
-                        .startup
-                        .presenter
-                        .as_ref()
-                        .map(|_| host.render.event_proxy.clone()),
-                };
-                host.input.endpoints.insert(id, endpoint);
+                install_moved_endpoint(host, id, endpoint);
             } else {
                 // Explicitly closing the source during a move closes its tab.
                 self.send_transfer(target, TabTransfer::Close(id));
@@ -404,7 +405,7 @@ impl AppHost {
             window.focus_window();
         }
         if waiting_for_presentation {
-            pending.waiting_for_presentation = true;
+            pending.presentation = MovePresentation::Waiting;
             self.pending_moves.insert(id, pending);
         } else {
             drop(pending);
@@ -492,7 +493,8 @@ impl AppHost {
             .iter()
             .filter_map(|(&id, pending)| {
                 let (address, _) = pending.attachment.as_ref()?;
-                (*address == target && pending.waiting_for_presentation).then_some(id)
+                (*address == target && pending.presentation == MovePresentation::Waiting)
+                    .then_some(id)
             })
             .collect();
         for id in ready {
@@ -512,6 +514,56 @@ impl AppHost {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn return_unpresented_moves_for_quit(&mut self) {
+        for (&id, pending) in &mut self.pending_moves {
+            if pending.presentation != MovePresentation::Waiting {
+                continue;
+            }
+            let (target, _) = pending.attachment.as_ref().unwrap();
+            if let Some(host) = self.windows.get_mut(&target.id)
+                && host.render.event_proxy.address == *target
+                && !host.startup.launch_presented
+            {
+                // A minimized window may never submit its first frame. Return
+                // just the moving tab so quit can review every live session.
+                pending.presentation = MovePresentation::Returning;
+                crate::window_host::send(
+                    &mut host.render,
+                    crate::renderer::RenderEvent::ReturnUnpresentedTab(id),
+                );
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn finish_tab_return(
+        &mut self,
+        target: WindowAddress,
+        id: TabId,
+    ) {
+        let Some(pending) = self.pending_moves.get(&id) else {
+            return;
+        };
+        let Some((address, slot)) = &pending.attachment else {
+            return;
+        };
+        if *address != target || pending.presentation != MovePresentation::Returning {
+            return;
+        }
+        let tab = slot.recover();
+        let pending = self.pending_moves.remove(&id).unwrap();
+        let endpoint = self.remove_moved_endpoint(target, id);
+        if let (Some(tab), Some(endpoint)) = (tab, endpoint)
+            && let Some(source) = self.live_window_mut(pending.source)
+        {
+            install_moved_endpoint(source, id, endpoint);
+            self.restore_tab(id, pending, Arc::new(TabAttachment::new(tab)));
+        } else {
+            self.send_transfer(pending.source, TabTransfer::FinishDetach);
+        }
+    }
+
     pub(super) fn recover_unpresented_moves(&mut self) {
         let failed: std::collections::HashMap<_, _> = self
             .pending_moves
@@ -519,7 +571,9 @@ impl AppHost {
             .filter_map(|(&id, pending)| {
                 let (target, _) = pending.attachment.as_ref()?;
                 let host = self.live_window(*target)?;
-                if !pending.waiting_for_presentation || host.startup.launch_presented {
+                if pending.presentation == MovePresentation::NotWaiting
+                    || host.startup.launch_presented
+                {
                     return None;
                 }
                 if let Some(error) = presentation_failure(&host.startup) {
@@ -543,6 +597,20 @@ impl AppHost {
             self.close_window(id, result);
         }
     }
+}
+
+fn install_moved_endpoint(
+    host: &mut WindowHost,
+    id: TabId,
+    endpoint: crate::window_host::InputEndpoint,
+) {
+    // The receiving renderer already owns the tab, even if its window is
+    // still presenting with the software surface.
+    *endpoint.route.view.lock() = SessionView {
+        renderer: host.render.thread_handle.clone(),
+        startup_redraw: None,
+    };
+    host.input.endpoints.insert(id, endpoint);
 }
 
 #[cfg(all(test, unix))]
@@ -825,6 +893,79 @@ mod tests {
         assert!(fixture.app.pending_moves.contains_key(&MOVED));
     }
 
+    #[test]
+    fn quit_recovers_a_move_without_waiting_for_the_destinations_first_frame() {
+        for existing in [false, true] {
+            let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+            if existing {
+                let target = transfer
+                    .app
+                    .windows
+                    .get_mut(&transfer.destination.id)
+                    .unwrap();
+                let (neighbor, _reader) = test_tab(target, NEIGHBOR, "exec cat");
+                target_renderer.accept_startup_tabs(vec![neighbor]);
+                transfer.begin_move_to_existing_window();
+                transfer.queue_existing_window_attachment();
+            } else {
+                transfer.move_to_new_window();
+            }
+            transfer.acknowledge_target_attachment(&mut target_renderer);
+            transfer.app.last_focused = Some(transfer.origin.id);
+            transfer.app.quit.request();
+            transfer.app.advance_quit();
+            assert!(!transfer.app.cancel_quit(transfer.origin));
+
+            target_renderer.drain_render_events();
+            assert!(transfer.target_events.try_iter().any(|event| matches!(
+                event,
+                AppEvent::WindowLifecycle(_, WindowLifecycleEvent::TabReturned(MOVED))
+            )));
+            transfer.app.finish_tab_return(transfer.destination, MOVED);
+            assert!(
+                !transfer.app.windows[&transfer.destination.id]
+                    .startup
+                    .launch_presented
+            );
+            assert!(
+                !transfer.app.windows[&transfer.destination.id]
+                    .input
+                    .endpoints
+                    .contains_key(&MOVED)
+            );
+            if existing {
+                assert_eq!(target_renderer.active_tab_for_test(), Some(NEIGHBOR));
+                assert!(!target_renderer.is_stopping_for_test());
+            } else {
+                assert!(target_renderer.is_stopping_for_test());
+                drop(target_renderer);
+                transfer.app.renderer_stopped(transfer.destination, Ok(()));
+            }
+
+            transfer.finish_restoration(MOVED);
+            transfer.app.advance_quit();
+            assert!(transfer.app.cancel_quit(transfer.origin));
+        }
+    }
+
+    #[test]
+    fn quit_before_detach_acknowledgment_restores_the_tab_without_opening_a_window() {
+        let (mut transfer, _target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        transfer.app.begin_tab_move(
+            transfer.origin,
+            MOVED,
+            TabDestination::NewWindow(None).into(),
+        );
+        transfer.app.quit.request();
+        let detached = transfer.take_detached_tab();
+        transfer
+            .app
+            .attach_detached_tab(transfer.origin, MOVED, Some(detached), |_, _| {
+                panic!("quit should not create a new window for the tab");
+            });
+        transfer.finish_restoration(MOVED);
+    }
+
     struct TransferFixture {
         app: AppHost,
         origin: WindowAddress,
@@ -1074,6 +1215,22 @@ mod tests {
         transfer.queue_existing_window_attachment();
         transfer.acknowledge_target_attachment(&mut target_renderer);
         transfer.assert_completed(transfer.destination, MOVED);
+
+        let source = &transfer.app.windows[&transfer.origin.id]
+            .render
+            .thread_handle;
+        let target = &transfer.app.windows[&transfer.destination.id]
+            .render
+            .thread_handle;
+        source.take_request();
+        target.take_request();
+        crate::session::notify_snapshot_ready(&transfer.route.view.lock());
+        assert_eq!(source.take_request(), term41::Redraw::None);
+        assert_eq!(target.take_request(), term41::Redraw::Snapshot);
+        assert!(!transfer.target_events.try_iter().any(|event| matches!(
+            event,
+            AppEvent::Window(_, WindowMessage::RequestStartupRedraw)
+        )));
     }
 
     #[test]

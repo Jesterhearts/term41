@@ -141,6 +141,8 @@ pub(crate) enum RenderEvent {
     #[cfg(any(target_os = "macos", test))]
     ReviewQuitWindow,
     #[cfg(any(target_os = "macos", test))]
+    ReturnUnpresentedTab(TabId),
+    #[cfg(any(target_os = "macos", test))]
     QuitRecordingsApproved,
     #[cfg(any(target_os = "macos", test))]
     QuitRecordingsCanceled,
@@ -1184,6 +1186,11 @@ impl RenderHost {
         &mut self,
         startup_tabs: Vec<Tab>,
     ) {
+        for tab in &startup_tabs {
+            // The renderer now wakes for snapshots and requests redraws while
+            // the software surface is still presenting.
+            tab.route.view.lock().startup_redraw = None;
+        }
         self.tabs = startup_tabs;
         self.startup_complete = true;
         if self.tabs.is_empty() {
@@ -1473,6 +1480,8 @@ impl RenderHost {
             }
             #[cfg(any(target_os = "macos", test))]
             RenderEvent::ReviewQuitWindow => self.request_quit_review(),
+            #[cfg(any(target_os = "macos", test))]
+            RenderEvent::ReturnUnpresentedTab(id) => self.return_unpresented_tab(*id),
             #[cfg(any(target_os = "macos", test))]
             RenderEvent::QuitRecordingsApproved => self.approve_quit_recordings(),
             #[cfg(any(target_os = "macos", test))]
@@ -2473,6 +2482,25 @@ impl RenderHost {
             .is_some_and(|slot| slot.strong_count() != 0)
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    fn return_unpresented_tab(
+        &mut self,
+        id: TabId,
+    ) {
+        if let Some(slot) = self
+            .uncommitted_attachments
+            .remove(&id)
+            .and_then(|slot| slot.upgrade())
+            && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
+        {
+            let tab = self.take_tab(index, false);
+            slot.return_from_renderer(tab);
+            self.sync_after_tabs_removed(index);
+        }
+        self.proxy
+            .send_lifecycle_event(WindowLifecycleEvent::TabReturned(id));
+    }
+
     fn close_tab(
         &mut self,
         tab_idx: usize,
@@ -2546,6 +2574,54 @@ impl Drop for RenderHost {
             }
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn startup_snapshot_redraws_switch_to_the_renderer_at_tab_handoff() {
+    use crate::app::AppEvent;
+    use crate::session::notify_snapshot_ready;
+    use crate::window_host::headless_host;
+
+    let (mut host, messages) = headless_host();
+    let id = TabId(1);
+    let mut renderer = test_support::connect_renderer(&mut host, id);
+    let (tab, endpoint, _reader) = test_support::test_tab_pty(id, "exec cat");
+    let route = tab.route.clone();
+    {
+        let mut view = route.view.lock();
+        view.renderer = host.render.thread_handle.clone();
+        view.startup_redraw = Some(host.render.event_proxy.clone());
+        notify_snapshot_ready(&view);
+    }
+    assert!(matches!(
+        messages.try_recv(),
+        Ok(AppEvent::Window(_, WindowMessage::RequestStartupRedraw))
+    ));
+    host.input.endpoints.insert(id, endpoint);
+
+    #[cfg(feature = "hardware-accelerated")]
+    {
+        let (release, tabs) = mpsc::sync_channel(1);
+        assert!(release.send(vec![tab]).is_ok());
+        assert_eq!(renderer.prepare_gpu::<()>(&tabs, || None), None);
+        assert!(!renderer.should_exit);
+    }
+    #[cfg(not(feature = "hardware-accelerated"))]
+    renderer.accept_startup_tabs(vec![tab]);
+
+    host.render.thread_handle.take_request();
+    for _ in 0..3 {
+        notify_snapshot_ready(&route.view.lock());
+    }
+    assert_eq!(
+        host.render.thread_handle.take_request(),
+        term41::Redraw::Snapshot
+    );
+    assert!(!messages.try_iter().any(|event| matches!(
+        event,
+        AppEvent::Window(_, WindowMessage::RequestStartupRedraw)
+    )));
 }
 
 #[cfg(feature = "hardware-accelerated")]
