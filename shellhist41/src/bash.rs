@@ -32,7 +32,7 @@ struct LexicalContext {
     scope: Scope,
     quote: Option<Quote>,
     compounds: Vec<Compound>,
-    command_started: bool,
+    command_words: CommandWords,
     redirect_operand_pending: bool,
     prefix: CommandPrefix,
     function_name_pending: bool,
@@ -58,6 +58,19 @@ enum CommandPrefix {
     Coproc,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum CommandWords {
+    #[default]
+    Start,
+    Assignments,
+    Arguments,
+}
+
+enum AssignmentPrefix<'a> {
+    Subscript(&'a [u8]),
+    Operator(&'a [u8]),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Compound {
     If,
@@ -65,7 +78,7 @@ enum Compound {
     Loop,
     Brace,
     Subshell,
-    WordParens,
+    WordParens(CommandWords),
     Test,
     Case(Case),
 }
@@ -201,7 +214,7 @@ impl LineContext {
         mut line: &[u8],
     ) {
         if !self.continued && self.current.quote.is_none() {
-            self.current.command_started = false;
+            self.current.command_words = CommandWords::Start;
             self.current.redirect_operand_pending = false;
             self.current.prefix = CommandPrefix::None;
         }
@@ -223,14 +236,23 @@ impl LineContext {
                     self.current.redirect_operand_pending = false;
                     self.needs_command = false;
                 } else if word_start
-                    && let Some(subscript) = command_array_subscript(&self.current, line)
+                    && let Some(assignment) = assignment_prefix(&self.current, line)
                 {
-                    self.current.command_started = true;
                     self.needs_command = false;
-                    if !self.enter_scope(Scope::ArraySubscript(1)) {
-                        return;
+                    self.current.prefix = CommandPrefix::None;
+                    match assignment {
+                        AssignmentPrefix::Subscript(subscript) => {
+                            self.current.command_words = CommandWords::Arguments;
+                            if !self.enter_scope(Scope::ArraySubscript(1)) {
+                                return;
+                            }
+                            line = subscript;
+                        }
+                        AssignmentPrefix::Operator(operator) => {
+                            self.current.command_words = CommandWords::Assignments;
+                            line = operator;
+                        }
                     }
-                    line = subscript;
                     word_start = false;
                     continue;
                 } else if word_start && self.scan_command_word(line) {
@@ -306,6 +328,9 @@ impl LineContext {
                     b'[' => self.current.scope = Scope::ArraySubscript(depth + 1),
                     b']' if depth == 1 => {
                         self.current = self.outer_contexts.pop().unwrap();
+                        if starts_assignment_operator(line) {
+                            self.current.command_words = CommandWords::Assignments;
+                        }
                         word_start = false;
                         continue;
                     }
@@ -319,7 +344,7 @@ impl LineContext {
                 b'(' if line.starts_with(b"(") => {
                     self.needs_command = false;
                     if word_start {
-                        self.current.command_started = false;
+                        self.current.command_words = CommandWords::Start;
                     }
                     if !self.enter_scope(Scope::Arithmetic(2)) {
                         return;
@@ -329,7 +354,7 @@ impl LineContext {
                 b'(' if line.starts_with(b")") => {
                     // A function header can end before its body starts.
                     line = &line[1..];
-                    self.current.command_started = false;
+                    self.current.command_words = CommandWords::Start;
                     self.needs_command = true;
                 }
                 b'(' => {
@@ -338,21 +363,26 @@ impl LineContext {
                         self.uncertain = true;
                         return;
                     }
-                    let compound = if word_start && !self.current.command_started {
-                        Compound::Subshell
-                    } else {
-                        Compound::WordParens
-                    };
+                    let compound =
+                        if word_start && self.current.command_words == CommandWords::Start {
+                            Compound::Subshell
+                        } else {
+                            let resume = match self.current.command_words {
+                                CommandWords::Assignments => CommandWords::Assignments,
+                                _ => CommandWords::Arguments,
+                            };
+                            Compound::WordParens(resume)
+                        };
                     self.current.compounds.push(compound);
-                    self.current.command_started = false;
+                    self.current.command_words = CommandWords::Start;
                 }
-                b')' if matches!(
-                    self.current.compounds.last(),
-                    Some(Compound::Subshell | Compound::WordParens)
-                ) =>
-                {
-                    self.current.command_started =
-                        self.current.compounds.pop() == Some(Compound::WordParens);
+                b')' if let Some(Compound::WordParens(resume)) = self.current.compounds.last() => {
+                    self.current.command_words = *resume;
+                    self.current.compounds.pop();
+                }
+                b')' if self.current.compounds.last() == Some(&Compound::Subshell) => {
+                    self.current.command_words = CommandWords::Start;
+                    self.current.compounds.pop();
                 }
                 b')' if self.current.compounds.is_empty() && !self.outer_contexts.is_empty() => {
                     self.current = self.outer_contexts.pop().unwrap();
@@ -386,10 +416,10 @@ impl LineContext {
                     );
                     self.needs_command = byte == b'|' || doubled;
                     line = &line[usize::from(doubled)..];
-                    self.current.command_started = false;
+                    self.current.command_words = CommandWords::Start;
                 }
                 b';' => {
-                    self.current.command_started = false;
+                    self.current.command_words = CommandWords::Start;
                     if let Some(compound @ Compound::Case(Case::Body)) =
                         self.current.compounds.last_mut()
                     {
@@ -434,14 +464,14 @@ impl LineContext {
             }
             Some(Compound::Case(Case::Pattern(None))) if word == b"esac" => {
                 self.current.compounds.pop();
-                self.current.command_started = true;
+                self.current.command_words = CommandWords::Arguments;
                 return true;
             }
-            Some(Compound::Case(Case::Pattern(_)) | Compound::WordParens) => return false,
+            Some(Compound::Case(Case::Pattern(_)) | Compound::WordParens(_)) => return false,
             Some(Compound::Test) => {
                 if word == b"]]" {
                     self.current.compounds.pop();
-                    self.current.command_started = false;
+                    self.current.command_words = CommandWords::Start;
                 }
                 return word == b"]]";
             }
@@ -467,7 +497,9 @@ impl LineContext {
             }
             _ => {}
         }
-        if std::mem::replace(&mut self.current.command_started, true) {
+        if std::mem::replace(&mut self.current.command_words, CommandWords::Arguments)
+            != CommandWords::Start
+        {
             return false;
         }
         let compound = self.current.compounds.last_mut();
@@ -509,7 +541,11 @@ impl LineContext {
             b"!" if !rest.starts_with(b"(") => {}
             _ => return false,
         }
-        self.current.command_started = matches!(word, b"for" | b"select" | b"[[");
+        self.current.command_words = if matches!(word, b"for" | b"select" | b"[[") {
+            CommandWords::Arguments
+        } else {
+            CommandWords::Start
+        };
         true
     }
 
@@ -526,7 +562,7 @@ impl LineContext {
         };
         *case = match (byte, depth) {
             (b')', None | Some(0)) => {
-                self.current.command_started = false;
+                self.current.command_words = CommandWords::Start;
                 Case::Body
             }
             (b'(', Some(depth)) => Case::Pattern(Some(depth + 1)),
@@ -547,7 +583,7 @@ impl LexicalContext {
     ) {
         // The target is a word, and a leading redirection also rules out a
         // reserved word as the command name.
-        self.command_started = true;
+        self.command_words = CommandWords::Arguments;
         self.prefix = CommandPrefix::None;
         self.redirect_operand_pending = operand_pending;
     }
@@ -583,18 +619,18 @@ fn word_end(line: &[u8]) -> &[u8] {
         .map_or(&[], |end| &line[end..])
 }
 
-fn command_array_subscript<'a>(
+fn assignment_prefix<'a>(
     context: &LexicalContext,
     line: &'a [u8],
-) -> Option<&'a [u8]> {
-    if context.command_started
+) -> Option<AssignmentPrefix<'a>> {
+    if context.command_words == CommandWords::Arguments
         || context.function_name_pending
         || matches!(
             context.compounds.last(),
             Some(
                 Compound::Case(Case::Subject | Case::In | Case::Pattern(_))
                     | Compound::Test
-                    | Compound::WordParens
+                    | Compound::WordParens(_)
                     | Compound::ForHeader
             )
         )
@@ -608,9 +644,17 @@ fn command_array_subscript<'a>(
     let name_end = rest
         .iter()
         .position(|&byte| byte != b'_' && !byte.is_ascii_alphanumeric())?;
-    // In command position Bash reads a named array subscript before looking
-    // for redirections. In an ordinary argument, `<<` can start a real heredoc.
-    rest[name_end..].strip_prefix(b"[")
+    // Bash reads a named subscript before looking for redirects while the
+    // command name is still pending, even after earlier assignments.
+    let suffix = &rest[name_end..];
+    if let Some(subscript) = suffix.strip_prefix(b"[") {
+        return Some(AssignmentPrefix::Subscript(subscript));
+    }
+    starts_assignment_operator(suffix).then_some(AssignmentPrefix::Operator(suffix))
+}
+
+fn starts_assignment_operator(line: &[u8]) -> bool {
+    matches!(line, [b'=', ..] | [b'+', b'=', ..])
 }
 
 fn substitution_scope(
@@ -657,6 +701,13 @@ fn heredoc_delimiter(mut line: &[u8]) -> (Option<Heredoc>, &[u8]) {
             (None, b'$') if line.starts_with(b"'") => {
                 quoted = true;
                 line = append_ansi_c_quote(&mut delimiter, &line[1..]);
+            }
+            (None, b'$') if line.starts_with(b"\"") => {
+                // Use the source delimiter without looking up shell
+                // translations.
+                quoted = true;
+                quote = Some(b'"');
+                line = &line[1..];
             }
             (None, b'\'' | b'"') => {
                 quote = Some(byte);

@@ -103,15 +103,16 @@ pub(crate) fn build_command_editor(raw: Option<CommandEditorSettings>) -> Comman
         settings.binary_dirs.unwrap_or_default(),
         merge_extra_dirs,
     );
-    let completion_files = settings
-        .completion_files
-        .unwrap_or_default()
-        .into_iter()
-        .map(|path| {
-            let path = expand_path(path);
-            std::path::absolute(&path).unwrap_or(path)
-        })
-        .collect::<Vec<_>>();
+    let completion_files = dedupe_paths(
+        settings
+            .completion_files
+            .unwrap_or_default()
+            .into_iter()
+            .map(|path| {
+                let path = expand_path(path);
+                std::path::absolute(&path).unwrap_or(path)
+            }),
+    );
     let mut completions = settings.completions.unwrap_or_default();
     completions.retain(|text| !has_unsupported_shell_controls(text));
     CommandEditorConfig {
@@ -194,9 +195,15 @@ impl CompletionCatalogs {
         &mut self,
         paths: &[PathBuf],
     ) -> Vec<CommandCompletionConfig> {
-        let configured: HashSet<_> = paths.iter().collect();
+        let mut configured: HashSet<_> = paths.iter().collect();
         self.0.retain(|path, _| configured.contains(path));
-        merge_command_completions(paths.iter().filter_map(|path| self.0.get(path)).flatten())
+        merge_command_completions(
+            paths
+                .iter()
+                .filter(|path| configured.remove(*path))
+                .filter_map(|path| self.0.get(path))
+                .flatten(),
+        )
     }
 }
 
@@ -642,6 +649,24 @@ mod tests {
                 }],
             }]
         );
+    }
+
+    #[test]
+    fn completion_files_deduplicate_resolved_paths_in_first_seen_order() {
+        let root = std::env::current_dir().unwrap();
+        let first = root.join("z-first.json");
+        let second = root.join("a-second.json");
+        let config = build_command_editor(Some(CommandEditorSettings {
+            completion_files: Some(vec![
+                PathBuf::from("z-first.json"),
+                second.clone(),
+                first.clone(),
+                PathBuf::from("a-second.json"),
+            ]),
+            ..Default::default()
+        }));
+
+        assert_eq!(config.completion_files, [first, second]);
     }
 
     #[test]

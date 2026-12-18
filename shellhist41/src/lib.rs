@@ -1422,6 +1422,7 @@ mod tests {
             "cat <<'EOF'\n#123\necho example\n#456\nEOF",
             "cat <<'EOF'\n#1700000000\necho example\n#1700000001\nEOF",
             "cat <<$'EOF'\n#1700000000\necho example\n#1700000001\nEOF",
+            "cat <<$\"EOF\"\n$EOF\n#1700000000\necho payload\n#1700000001\nEOF",
             "cat <<-$'\\x45\\117'\"F\"\n\t#1700000000\necho example\n#1700000001\n\tEOF",
             "cat <<$'EO\\u0046'\ncontinued\\\nEOF",
             "cat <<$'EOF\\0ignored'X\n#1700000000\necho example\n#1700000001\nEOFX",
@@ -1520,10 +1521,15 @@ EOF
     fn bash_array_subscripts_do_not_start_heredocs() {
         for command in [
             "arr[1<<2]=foo",
+            "a[0]=one b[1<<2]=two",
+            "a='one two' b[0]=two c[1<<2]+=three",
+            "a+=(one) b=() c[1<<2]=two",
             "arr[other[1<<2]]=foo",
             "arr[1 + $(\n#1700000000\nprintf 1\n) << 2]=foo",
             "arr[1<<2]=foo cat <<EOF\n#1700000000\nEOF",
             "echo arr[1<<EOF\n#1700000000\nEOF",
+            "a[0]=one echo arr[1<<EOF\n#1700000000\nEOF",
+            "a[1<<2] b[1<<EOF\n#1700000000\nEOF",
         ] {
             let raw = format!("#1700000001\n{command}\n#1700000002\necho next\n");
             assert_eq!(
