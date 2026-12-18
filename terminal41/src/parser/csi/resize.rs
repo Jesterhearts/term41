@@ -35,17 +35,18 @@ pub(super) fn apply(
 ) -> Option<(u32, u32)> {
     match action {
         ResizeCsiAction::StatusDisplay(mode) => {
+            let status_display = match mode {
+                0 => StatusDisplayKind::None,
+                1 => StatusDisplayKind::Indicator,
+                2 => StatusDisplayKind::HostWritable,
+                _ => return None,
+            };
             let ScreenBuffers {
                 active,
                 viewport,
                 on_alt_screen,
                 ..
             } = screens;
-            let status_display = match mode {
-                1 => StatusDisplayKind::Indicator,
-                2 => StatusDisplayKind::HostWritable,
-                _ => StatusDisplayKind::None,
-            };
             let total_rows = lifecycle_ops::total_rows(active, viewport);
             viewport.rows = crate::apply_status_display_mode(
                 active,
@@ -373,6 +374,21 @@ mod tests {
             action,
             ParsedCsiAction::Resize(ResizeCsiAction::StatusDisplay(2))
         )));
+    }
+
+    #[test]
+    fn unsupported_status_display_mode_leaves_the_selected_status_line_intact() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[2$~\x1b[1$}status");
+
+        term.process(b"\x1b[9$~!");
+
+        assert_eq!(term.active.status_display, StatusDisplayKind::HostWritable);
+        assert_eq!(term.active.active_display, screen::ActiveDisplay::Status);
+        assert_eq!((term.viewport.cols, term.viewport.rows), (80, 23));
+        assert_eq!(term.take_pending_host_resize(), None);
+        let status = crate::view::status_line_row(&term.active).unwrap();
+        assert_eq!(status.cells.concat().trim_end(), "status!");
     }
 
     #[test]
