@@ -219,7 +219,7 @@ mod tests {
                     size,
                     fonts,
                     &mut GlyphCache::new(),
-                    &mut terminal.shaped,
+                    terminal,
                     frame,
                     TerminalFrameMode::Live,
                     now,

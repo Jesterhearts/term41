@@ -1,5 +1,13 @@
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::Weak;
+
+use image41::Frame;
 use image41::background::BackgroundFrame;
+use lru::LruCache;
+use renderer41::TabId;
 use renderer41::image::AreaSample;
+use renderer41::image::ImageSourceId;
 use renderer41::image::mix_area_bands;
 use renderer41::image::needs_area_filter;
 use renderer41::image::sample_area;
@@ -82,6 +90,98 @@ pub(super) fn paint_scaled_wallpaper(
     true
 }
 
+const IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+// Limit metadata as well as RGBA storage, even for one-pixel crops.
+const IMAGE_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+
+#[derive(PartialEq, Eq, Hash)]
+struct SampleKey {
+    source_id: ImageSourceId,
+    frame_index: usize,
+    source_size: [u32; 2],
+    crop: [u32; 4],
+    destination: [u32; 4],
+    bounds: [usize; 4],
+}
+
+struct ImageSamples {
+    pixels: Box<[[u8; 4]]>,
+    // Prevent address reuse while the entry is cached. Once the last strong
+    // reference goes away, the frames' pixel buffers are still dropped.
+    _frames: Weak<[Frame]>,
+    bytes: usize,
+}
+
+pub(super) struct ImageCache {
+    tab: Option<TabId>,
+    samples: LruCache<(usize, SampleKey), ImageSamples>,
+    bytes: usize,
+}
+
+impl Default for ImageCache {
+    fn default() -> Self {
+        Self {
+            tab: None,
+            samples: LruCache::new(IMAGE_CACHE_ENTRIES),
+            bytes: 0,
+        }
+    }
+}
+
+impl ImageCache {
+    pub(super) fn set_tab(
+        &mut self,
+        tab: TabId,
+    ) {
+        if self.tab.replace(tab) != Some(tab) {
+            self.samples.clear();
+            self.bytes = 0;
+        }
+    }
+
+    fn sample(
+        &mut self,
+        key: SampleKey,
+        frames: &Arc<[Frame]>,
+        image: &ScaledRgba<'_>,
+    ) -> Option<&[[u8; 4]]> {
+        let [left, top, right, bottom] = image.bounds;
+        let columns = right - left;
+        let len = columns.checked_mul(bottom - top)?;
+        let pixel_bytes = len.checked_mul(size_of::<[u8; 4]>())?;
+        // Arc stores the Frame slice in the allocation held by Weak.
+        let bytes = pixel_bytes.checked_add(size_of_val(frames.as_ref()))?;
+        if bytes > IMAGE_CACHE_BYTES {
+            return None;
+        }
+        // A reset can reuse protocol ids and revisions within the same tab.
+        let key = (Arc::as_ptr(frames).cast::<Frame>().addr(), key);
+        if !self.samples.promote(&key) {
+            while self.bytes + bytes > IMAGE_CACHE_BYTES
+                || self.samples.len() == IMAGE_CACHE_ENTRIES.get()
+            {
+                let (_, oldest) = self.samples.pop_lru().unwrap();
+                self.bytes -= oldest.bytes;
+            }
+            let mut sampled = vec![[0; 4]; len].into_boxed_slice();
+            image.sample(|[x, y], rgba| sampled[(y - top) * columns + (x - left)] = rgba);
+            self.samples.put(
+                key,
+                ImageSamples {
+                    pixels: sampled,
+                    _frames: Arc::downgrade(frames),
+                    bytes,
+                },
+            );
+            self.bytes += bytes;
+        }
+        self.samples
+            .peek_mru()
+            .map(|(_, sampled)| sampled.pixels.as_ref())
+    }
+}
+
+#[cfg(test)]
 pub(super) fn paint_visible_images(
     buffer: &mut [u32],
     width: usize,
@@ -91,6 +191,7 @@ pub(super) fn paint_visible_images(
     content_clip: ClipRect,
 ) {
     paint_images(
+        &mut ImageCache::default(),
         buffer,
         width,
         height,
@@ -102,6 +203,7 @@ pub(super) fn paint_visible_images(
 }
 
 pub(super) fn paint_images(
+    cache: &mut ImageCache,
     buffer: &mut [u32],
     width: usize,
     height: usize,
@@ -124,23 +226,43 @@ pub(super) fn paint_images(
 
         let (dst_x, dst_y, dst_w, dst_h) = layout.image_rect(image);
         let clip = content_clip.for_image(image, layout);
-        let painted = blit_scaled_rgba(
-            buffer,
-            width,
-            height,
+        let crop = image.source_bounds();
+        let destination = [dst_x, dst_y, dst_w, dst_h];
+        let Some(scaled) = ScaledRgba::new(
+            [width, height],
             [clip.left, clip.top, clip.right, clip.bottom],
-            dst_x,
-            dst_y,
-            dst_w,
-            dst_h,
+            destination,
             image.image.width as usize,
             image.image.height as usize,
-            image.source_bounds().map(|edge| edge as usize),
+            crop.map(|edge| edge as usize),
             &frame.pixels,
-            1.0,
-        );
-        if let (Some(rect), Some(coverage)) = (painted, coverage.as_deref_mut()) {
-            coverage.push(rect);
+        ) else {
+            continue;
+        };
+        let key = SampleKey {
+            source_id: image.into(),
+            frame_index: image.frame_index,
+            source_size: [image.image.width, image.image.height],
+            crop,
+            // Keep the exact fractional origin: changing it can shift the
+            // samples without changing the covered destination pixels.
+            destination: destination.map(f32::to_bits),
+            bounds: scaled.bounds,
+        };
+        if let Some(samples) = cache.sample(key, &image.image.frames, &scaled) {
+            // Every frame blends over its own background, text and cursor.
+            let [left, top, right, bottom] = scaled.bounds;
+            for (y, samples) in (top..bottom).zip(samples.chunks_exact(right - left)) {
+                let row = &mut buffer[y * width + left..y * width + right];
+                for (dst, &[r, g, b, a]) in row.iter_mut().zip(samples) {
+                    *dst = blend_rgba_over(*dst, r, g, b, a);
+                }
+            }
+        } else {
+            scaled.paint(buffer, width, 1.0);
+        }
+        if let Some(coverage) = coverage.as_deref_mut() {
+            coverage.push(scaled.coverage());
         }
     }
 }
@@ -149,97 +271,161 @@ fn blit_scaled_rgba(
     buffer: &mut [u32],
     width: usize,
     height: usize,
-    [clip_left, clip_top, clip_right, clip_bottom]: [f32; 4],
+    clip: [f32; 4],
     dst_x: f32,
     dst_y: f32,
     dst_w: f32,
     dst_h: f32,
     stride: usize,
     rows: usize,
-    [source_x, source_y, src_w, src_h]: [usize; 4],
+    crop: [usize; 4],
     pixels: &[u8],
     dim: f32,
 ) -> Option<ClipRect> {
-    if dst_w <= 0.0 || dst_h <= 0.0 {
-        return None;
-    }
-    let expected = stride.saturating_mul(rows).saturating_mul(4);
-    if src_w == 0
-        || src_h == 0
-        || pixels.len() < expected
-        || source_x.saturating_add(src_w) > stride
-        || source_y.saturating_add(src_h) > rows
-    {
-        return None;
-    }
-    let pixels = &pixels[(source_y * stride + source_x) * 4..];
+    let scaled = ScaledRgba::new(
+        [width, height],
+        clip,
+        [dst_x, dst_y, dst_w, dst_h],
+        stride,
+        rows,
+        crop,
+        pixels,
+    )?;
+    scaled.paint(buffer, width, dim);
+    Some(scaled.coverage())
+}
 
-    // A pixel belongs to the quad when its center is within both bounds.
-    let first_pixel = |edge: f32| (edge - 0.5).ceil() as usize;
-    let min_x = first_pixel(dst_x.max(clip_left));
-    let min_y = first_pixel(dst_y.max(clip_top));
-    let max_x = first_pixel((dst_x + dst_w).min(clip_right)).min(width);
-    let max_y = first_pixel((dst_y + dst_h).min(clip_bottom)).min(height);
-    if min_x >= max_x || min_y >= max_y {
-        return None;
-    }
+struct ScaledRgba<'a> {
+    pixels: &'a [u8],
+    stride: usize,
+    axes: [SamplingAxis; 2],
+    bounds: [usize; 4],
+}
 
-    let x = SamplingAxis::new(dst_x, dst_w, src_w);
-    let y = SamplingAxis::new(dst_y, dst_h, src_h);
-    let mut paint = |[x, y]: [usize; 2], [r, g, b, alpha]: [u8; 4]| {
-        let idx = y * width + x;
-        let dim_channel = |channel| (f32::from(channel) * dim).round() as u8;
-        buffer[idx] = blend_rgba_over(
-            buffer[idx],
-            dim_channel(r),
-            dim_channel(g),
-            dim_channel(b),
-            alpha,
-        );
-    };
-    let area_pixels = pixels.as_chunks::<4>().0;
-    if (x.area && y.enlarges()) || (y.area && x.enlarges()) {
-        let shrinks_y = y.area;
-        let [shrinking, enlarging] = orient([x, y], shrinks_y);
-        let [outer, inner] = orient([min_x..max_x, min_y..max_y], shrinks_y);
-        for dst in outer {
-            let span = shrinking.span(dst);
-            let sample = |other| {
-                let [x, y] = orient([span, other], shrinks_y);
-                #[cfg(test)]
-                MIXED_SOURCE_READS.with(|reads| {
-                    let columns = (x[1].ceil() - x[0].floor()) as usize;
-                    let rows = (y[1].ceil() - y[0].floor()) as usize;
-                    reads.set(reads.get() + columns * rows);
-                });
-                sample_area(area_pixels, stride, x, y)
-            };
-            let mut bands = [None; 2];
-            for across in inner.clone() {
-                let rgba = sample_enlarged_band(enlarging.span(across), span, &mut bands, &sample);
-                paint(orient([dst, across], shrinks_y), rgba);
-            }
+impl<'a> ScaledRgba<'a> {
+    fn new(
+        [width, height]: [usize; 2],
+        [clip_left, clip_top, clip_right, clip_bottom]: [f32; 4],
+        [dst_x, dst_y, dst_w, dst_h]: [f32; 4],
+        stride: usize,
+        rows: usize,
+        [source_x, source_y, src_w, src_h]: [usize; 4],
+        pixels: &'a [u8],
+    ) -> Option<Self> {
+        let expected = stride.checked_mul(rows)?.checked_mul(4)?;
+        if dst_w <= 0.0
+            || dst_h <= 0.0
+            || src_w == 0
+            || src_h == 0
+            || pixels.len() < expected
+            || source_x.saturating_add(src_w) > stride
+            || source_y.saturating_add(src_h) > rows
+        {
+            return None;
         }
-    } else {
-        for dst_y in min_y..max_y {
-            let src_y = y.center(dst_y);
-            let y_span = y.span(dst_y);
-            for dst_x in min_x..max_x {
-                let rgba = if x.area || y.area {
-                    sample_area(area_pixels, stride, x.span(dst_x), y_span).straight_rgba()
-                } else {
-                    sample_bilinear_rgba(pixels, stride, src_w, src_h, x.center(dst_x), src_y)
+
+        // A pixel belongs to the quad when its center is within both bounds.
+        let first_pixel = |edge: f32| (edge - 0.5).ceil() as usize;
+        let min_x = first_pixel(dst_x.max(clip_left));
+        let min_y = first_pixel(dst_y.max(clip_top));
+        let max_x = first_pixel((dst_x + dst_w).min(clip_right)).min(width);
+        let max_y = first_pixel((dst_y + dst_h).min(clip_bottom)).min(height);
+        if min_x >= max_x || min_y >= max_y {
+            return None;
+        }
+        Some(Self {
+            pixels: &pixels[(source_y * stride + source_x) * 4..],
+            stride,
+            axes: [
+                SamplingAxis::new(dst_x, dst_w, src_w),
+                SamplingAxis::new(dst_y, dst_h, src_h),
+            ],
+            bounds: [min_x, min_y, max_x, max_y],
+        })
+    }
+
+    fn coverage(&self) -> ClipRect {
+        let [left, top, right, bottom] = self.bounds.map(|edge| edge as f32);
+        ClipRect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn paint(
+        &self,
+        buffer: &mut [u32],
+        width: usize,
+        dim: f32,
+    ) {
+        self.sample(|[x, y], [r, g, b, alpha]| {
+            let idx = y * width + x;
+            let dim_channel = |channel| (f32::from(channel) * dim).round() as u8;
+            buffer[idx] = blend_rgba_over(
+                buffer[idx],
+                dim_channel(r),
+                dim_channel(g),
+                dim_channel(b),
+                alpha,
+            );
+        });
+    }
+
+    fn sample(
+        &self,
+        mut paint: impl FnMut([usize; 2], [u8; 4]),
+    ) {
+        let [min_x, min_y, max_x, max_y] = self.bounds;
+        let [x, y] = self.axes;
+        let Self { pixels, stride, .. } = *self;
+        let area_pixels = pixels.as_chunks::<4>().0;
+        if (x.area && y.enlarges()) || (y.area && x.enlarges()) {
+            let shrinks_y = y.area;
+            let [shrinking, enlarging] = orient([x, y], shrinks_y);
+            let [outer, inner] = orient([min_x..max_x, min_y..max_y], shrinks_y);
+            for dst in outer {
+                let span = shrinking.span(dst);
+                let sample = |other| {
+                    let [x, y] = orient([span, other], shrinks_y);
+                    #[cfg(test)]
+                    MIXED_SOURCE_READS.with(|reads| {
+                        let columns = (x[1].ceil() - x[0].floor()) as usize;
+                        let rows = (y[1].ceil() - y[0].floor()) as usize;
+                        reads.set(reads.get() + columns * rows);
+                    });
+                    sample_area(area_pixels, stride, x, y)
                 };
-                paint([dst_x, dst_y], rgba);
+                let mut bands = [None; 2];
+                for across in inner.clone() {
+                    let rgba =
+                        sample_enlarged_band(enlarging.span(across), span, &mut bands, &sample);
+                    paint(orient([dst, across], shrinks_y), rgba);
+                }
+            }
+        } else {
+            for dst_y in min_y..max_y {
+                let src_y = y.center(dst_y);
+                let y_span = y.span(dst_y);
+                for dst_x in min_x..max_x {
+                    let rgba = if x.area || y.area {
+                        sample_area(area_pixels, stride, x.span(dst_x), y_span).straight_rgba()
+                    } else {
+                        sample_bilinear_rgba(
+                            pixels,
+                            stride,
+                            x.source,
+                            y.source,
+                            x.center(dst_x),
+                            src_y,
+                        )
+                    };
+                    paint([dst_x, dst_y], rgba);
+                }
             }
         }
     }
-    Some(ClipRect {
-        left: min_x as f32,
-        top: min_y as f32,
-        right: max_x as f32,
-        bottom: max_y as f32,
-    })
 }
 
 #[derive(Clone, Copy)]
@@ -340,7 +526,7 @@ fn sample_enlarged_band(
 
 #[cfg(test)]
 thread_local! {
-    static MIXED_SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static MIXED_SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn sample_bilinear_rgba(
@@ -780,8 +966,8 @@ mod tests {
     }
 
     #[test]
-    fn kitty_crop_uses_the_selected_pixel_in_the_software_painter() {
-        let image = VisibleImage {
+    fn kitty_sample_reuse_respects_crop_size_and_reused_ids_and_revisions() {
+        let mut image = VisibleImage {
             name: None,
             source_rect: Some([1, 0, 1, 1]),
             image: image41::DecodedImage::single_frame(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]),
@@ -812,10 +998,89 @@ mod tests {
             block_y_offset: 0.0,
             sticky_prompt_at_top: false,
         };
-        let mut buffer = [0; 2];
         let snap = crate::startup::tests::test_snapshot(1, 1, &[]);
-        let clip = layout.terminal_image_clip(&snap, 2.0, 1.0);
-        paint_visible_images(&mut buffer, 2, 1, &[image], &layout, clip);
-        assert_eq!(buffer, [0x0000ff; 2]);
+        let clip = layout.terminal_image_clip(&snap, 3.0, 1.0);
+        let mut cache = ImageCache::default();
+        cache.set_tab(TabId(1));
+        let paint = |cache: &mut ImageCache, image: &VisibleImage| {
+            let mut buffer = [0; 3];
+            paint_images(
+                cache,
+                &mut buffer,
+                3,
+                1,
+                std::slice::from_ref(image),
+                &layout,
+                clip,
+                None,
+            );
+            buffer
+        };
+        assert_eq!(paint(&mut cache, &image), [0x0000ff, 0x0000ff, 0]);
+
+        image.source_rect = Some([0, 0, 1, 1]);
+        assert_eq!(paint(&mut cache, &image), [0xff0000, 0xff0000, 0]);
+        image.display_width = 3;
+        assert_eq!(paint(&mut cache, &image), [0xff0000; 3]);
+
+        let old_frames = Arc::downgrade(&image.image.frames);
+        image.kitty_pixel_revision = Some(2);
+        image.image = image41::DecodedImage::single_frame(2, 1, vec![0, 255, 0, 255, 0, 0, 0, 0]);
+        assert!(old_frames.upgrade().is_none());
+        assert_eq!(paint(&mut cache, &image), [0x00ff00; 3]);
+        // A reset can create the same id and revision in the same tab.
+        image.kitty_pixel_revision = Some(1);
+        image.image = image41::DecodedImage::single_frame(2, 1, vec![0, 255, 255, 255, 0, 0, 0, 0]);
+        assert_eq!(paint(&mut cache, &image), [0x00ffff; 3]);
+
+        // A writer can also edit the current frames through Arc::make_mut.
+        Arc::make_mut(&mut image.image.frames)[0].pixels[0] = 255;
+        assert_eq!(paint(&mut cache, &image), [0xffffff; 3]);
+
+        cache.set_tab(TabId(2));
+        assert!(cache.samples.is_empty());
+        image.image = image41::DecodedImage::single_frame(2, 1, vec![255, 255, 0, 255, 0, 0, 0, 0]);
+        assert_eq!(paint(&mut cache, &image), [0xffff00; 3]);
+    }
+
+    #[test]
+    fn image_cache_limits_entry_count_and_skips_oversized_samples() {
+        let frames = image41::DecodedImage::single_frame(1, 1, vec![255; 4]).frames;
+        let allocated_bytes = IMAGE_CACHE_ENTRIES.get() * (4 + size_of::<Frame>());
+        let key = |id, bounds| SampleKey {
+            source_id: ImageSourceId::Inline(id),
+            frame_index: 0,
+            source_size: [1, 1],
+            crop: [0, 0, 1, 1],
+            destination: [0.0_f32, 0.0, 1.0, 1.0].map(f32::to_bits),
+            bounds,
+        };
+        let mut image = ScaledRgba {
+            pixels: &[255; 4],
+            stride: 1,
+            axes: [SamplingAxis::new(0.0, 1.0, 1); 2],
+            bounds: [0, 0, 1, 1],
+        };
+        let mut cache = ImageCache::default();
+        for id in 0..=IMAGE_CACHE_ENTRIES.get() as u64 {
+            assert_eq!(
+                cache
+                    .sample(key(id, image.bounds), &frames, &image)
+                    .unwrap(),
+                &[[255; 4]]
+            );
+        }
+        assert_eq!(cache.samples.len(), IMAGE_CACHE_ENTRIES.get());
+        assert_eq!(cache.bytes, allocated_bytes);
+        let allocation = Arc::as_ptr(&frames).cast::<Frame>().addr();
+        assert!(!cache.samples.contains(&(allocation, key(0, image.bounds))));
+
+        image.bounds[2] = IMAGE_CACHE_BYTES / 4 + 1;
+        assert!(
+            cache
+                .sample(key(0, image.bounds), &frames, &image)
+                .is_none()
+        );
+        assert_eq!(cache.bytes, allocated_bytes);
     }
 }
