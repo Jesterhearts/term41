@@ -8,8 +8,8 @@ use std::io::Seek;
 
 use super::BashHistoryFormat;
 use super::MAX_HISTORY_BYTES;
-use super::is_bash_timestamp;
-use super::strip_line_ending;
+use super::file_records::is_bash_timestamp;
+use super::file_records::strip_line_ending;
 
 // Bash's parser has 16 pending heredoc slots per command.
 const MAX_PENDING_HEREDOCS: usize = 16;
