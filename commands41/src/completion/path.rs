@@ -961,7 +961,9 @@ fn escape_double_quoted_path_text(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::Path;
+
+    use tempfile::tempdir;
 
     use crate::CommandCompletion;
     use crate::CommandEditor;
@@ -976,14 +978,23 @@ mod tests {
     use crate::set_cursor;
     use crate::test_support::editor_settings;
 
-    fn path_settings(current_dir: PathBuf) -> EditorSettings {
+    fn editor_with_input(
+        settings: &EditorSettings,
+        text: &str,
+    ) -> CommandEditor {
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert(text.to_owned()), settings);
+        editor
+    }
+
+    fn path_settings(current_dir: &Path) -> EditorSettings {
         EditorSettings {
-            current_dir: Some(current_dir),
+            current_dir: Some(current_dir.to_owned()),
             ..editor_settings()
         }
     }
 
-    fn powershell_path_settings(current_dir: PathBuf) -> EditorSettings {
+    fn powershell_path_settings(current_dir: &Path) -> EditorSettings {
         EditorSettings {
             escape_character: '`',
             ..path_settings(current_dir)
@@ -993,20 +1004,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn path_completion_skips_filenames_with_unsupported_shell_controls() {
-        let dir = unique_test_dir("unsupported-controls");
-        fs::create_dir_all(&dir).unwrap();
+        let dir = tempdir().unwrap();
         for name in ["file\u{1b}", "file\u{85}", "file-ok", "file-other"] {
-            fs::write(dir.join(name), []).unwrap();
+            fs::write(dir.path().join(name), []).unwrap();
         }
-        let settings = path_settings(dir.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat ./file".into()),
-            &settings,
-        );
+        let settings = path_settings(dir.path());
+        let mut editor = editor_with_input(&settings, "cat ./file");
         let view = editor.displayed_view(&settings);
-        fs::remove_dir_all(dir).unwrap();
 
         assert_eq!(view.candidates, ["./file-ok", "./file-other"]);
         assert_eq!(view.completion.as_deref(), Some("-ok"));
@@ -1014,36 +1018,34 @@ mod tests {
 
     #[test]
     fn tilde_completion_uses_the_supplied_home() {
-        let root = unique_test_dir("session-home");
+        let root = tempdir().unwrap();
         for (name, completion) in [("first", "sample"), ("second", "subject")] {
-            let home = root.join(name);
+            let home = root.path().join(name);
             std::fs::create_dir_all(&home).unwrap();
             std::fs::write(home.join(completion), []).unwrap();
             let settings = EditorSettings {
                 home_dir: Some(home),
-                ..powershell_path_settings(root.clone())
+                ..powershell_path_settings(root.path())
             };
             for word in ["cat ~/s", "cat ~//s"]
                 .into_iter()
                 .chain(cfg!(windows).then_some("cat ~\\s"))
             {
-                let mut editor = CommandEditor::new();
-                apply_input(&mut editor, EditorInput::Insert(word.into()), &settings);
+                let editor = editor_with_input(&settings, word);
                 assert_eq!(
                     editor.view(&settings).completion.as_deref(),
                     completion.get(1..)
                 );
             }
         }
-        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn local_tilde_paths_require_a_literal_prefix_in_unix_shells() {
-        let dir = unique_test_dir("local-tilde");
-        fs::create_dir_all(dir.join("~root")).unwrap();
-        fs::write(dir.join("~root/file"), []).unwrap();
-        let settings = path_settings(dir.clone());
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("~root")).unwrap();
+        fs::write(dir.path().join("~root/file"), []).unwrap();
+        let settings = path_settings(dir.path());
         for (word, expected) in [
             ("cat ~r", None),
             ("cat ~root/f", None),
@@ -1051,25 +1053,23 @@ mod tests {
             ("cat \\~r", Some("oot/")),
             ("cat '~r", Some("oot/")),
         ] {
-            let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::Insert(word.into()), &settings);
+            let editor = editor_with_input(&settings, word);
             assert_eq!(
                 editor.view(&settings).completion.as_deref(),
                 expected,
                 "{word}"
             );
         }
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn bash_path_completion_keeps_tildes_in_assignment_like_arguments_literal() {
-        let root = unique_test_dir("assignment-tilde");
-        fs::create_dir_all(root.join("foo=~")).unwrap();
-        fs::write(root.join("foo=~/file"), []).unwrap();
-        fs::create_dir_all(root.join("bar=x:~")).unwrap();
-        let settings = path_settings(root.clone());
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("foo=~")).unwrap();
+        fs::write(root.path().join("foo=~/file"), []).unwrap();
+        fs::create_dir_all(root.path().join("bar=x:~")).unwrap();
+        let settings = path_settings(root.path());
         for (typed, suffix) in [
             ("cat foo", Some("=\\~/")),
             ("cat foo=~", None),
@@ -1081,8 +1081,7 @@ mod tests {
             ("cat bar=x:~", None),
             ("cat bar=x\\:~", Some("/")),
         ] {
-            let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+            let mut editor = editor_with_input(&settings, typed);
             assert_eq!(
                 editor.displayed_view(&settings).completion.as_deref(),
                 suffix,
@@ -1102,18 +1101,17 @@ mod tests {
                 format!("{typed}{}", suffix.unwrap_or_default())
             );
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn bash_path_completion_rejects_active_braces_and_keeps_literals() {
-        let root = unique_test_dir("brace-expansion");
+        let root = tempdir().unwrap();
         for dir in ["{a,b}", "{1..3}", "{a..z..2}", "{{a,b}}", "{a}", "{a,b"] {
-            let dir = root.join("logs").join(dir);
+            let dir = root.path().join("logs").join(dir);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("report"), []).unwrap();
         }
-        let settings = path_settings(root.clone());
+        let settings = path_settings(root.path());
         for (typed, suffix) in [
             ("cat ./logs/{a,b}/re", None),
             ("cat ./logs/{1..3}/re", None),
@@ -1129,8 +1127,7 @@ mod tests {
             ("cat ./logs/{a}/re", Some("port")),
             ("cat ./logs/{a,b/re", Some("port")),
         ] {
-            let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+            let mut editor = editor_with_input(&settings, typed);
             assert_eq!(
                 editor.path_completion_request(&settings).is_some(),
                 suffix.is_some(),
@@ -1142,18 +1139,17 @@ mod tests {
                 "{typed}"
             );
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn background_path_scan_keeps_the_best_candidates_when_full() {
-        let dir = unique_test_dir("bounded-path-results");
-        std::fs::create_dir_all(dir.join("a-dir")).unwrap();
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("a-dir")).unwrap();
         for index in (0..300).rev() {
-            std::fs::write(dir.join(format!("a-{index:03}")), []).unwrap();
+            std::fs::write(dir.path().join(format!("a-{index:03}")), []).unwrap();
         }
         let mut editor = CommandEditor::new();
-        let mut settings = path_settings(dir.clone());
+        let mut settings = path_settings(dir.path());
         settings.path_completion = PathCompletionSource::Background(None);
         apply_input(
             &mut editor,
@@ -1180,23 +1176,21 @@ mod tests {
                 .scan_until_cached(super::Instant::now(), &cache)
                 .scan_failed()
         );
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn cached_paths_recheck_symlink_targets_and_quote_for_the_current_word() {
-        let root = unique_test_dir("cached-symlink");
-        let dir = root.join("links");
+        let root = tempdir().unwrap();
+        let dir = root.path().join("links");
         fs::create_dir_all(&dir).unwrap();
-        let target = root.join("target");
+        let target = root.path().join("target");
         fs::create_dir(&target).unwrap();
         std::os::unix::fs::symlink(&target, dir.join("some link")).unwrap();
         let cache = super::PathCompletionCache::default();
         let scan = |text: &str| {
-            let settings = path_settings(dir.clone());
-            let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::Insert(text.into()), &settings);
+            let settings = path_settings(&dir);
+            let editor = editor_with_input(&settings, text);
             let request = editor.path_completion_request(&settings).unwrap();
             let result = request.clone().scan_with_deadline(None, Some(&cache));
             assert_eq!(result, request.scan());
@@ -1205,20 +1199,18 @@ mod tests {
         assert_eq!(scan("cat ./s"), "./some\\ link/");
         fs::remove_dir(target).unwrap();
         assert_eq!(scan("cat './so"), "./some link");
-        fs::rename(&dir, root.join("old")).unwrap();
+        fs::rename(&dir, root.path().join("old")).unwrap();
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("something"), []).unwrap();
         assert_eq!(scan("cat ./som"), "./something");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn tab_distinguishes_pending_paths_from_completed_scans_without_matches() {
-        let root = unique_test_dir("pending-tab");
-        fs::create_dir_all(&root).unwrap();
+        let root = tempdir().unwrap();
         let mut settings = EditorSettings {
             path_completion: PathCompletionSource::Background(None),
-            ..path_settings(root.clone())
+            ..path_settings(root.path())
         };
         let mut editor = CommandEditor::new();
         assert_eq!(
@@ -1251,7 +1243,7 @@ mod tests {
         );
         assert_eq!(editor.view(&settings).text, "cat ./older");
 
-        fs::write(root.join("older-file"), []).unwrap();
+        fs::write(root.path().join("older-file"), []).unwrap();
         settings.path_completion = PathCompletionSource::Background(Some(request.scan().into()));
         assert_eq!(
             editor.displayed_view(&settings).completion.as_deref(),
@@ -1262,21 +1254,14 @@ mod tests {
             EditOutcome::Updated
         );
         assert_eq!(editor.view(&settings).text, "cat ./older-file");
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn expired_background_path_offer_does_not_consume_tab() {
-        let root = unique_test_dir("expired-path-offer");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("file"), []).unwrap();
-        let mut settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat ./f".into()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("file"), []).unwrap();
+        let mut settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat ./f");
         let request = editor.path_completion_request(&settings).unwrap();
         let result = request.clone().scan();
         settings.path_completion = PathCompletionSource::Background(Some(result.into()));
@@ -1293,25 +1278,18 @@ mod tests {
             EditOutcome::NoCompletion
         );
         assert_eq!(editor.view(&settings).text, "cat ./f");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn tab_accepts_the_displayed_history_match_instead_of_cycling_paths() {
-        let root = unique_test_dir("history-and-path-offers");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("food.txt"), "").unwrap();
-        fs::write(root.join("foot.txt"), "").unwrap();
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("food.txt"), "").unwrap();
+        fs::write(root.path().join("foot.txt"), "").unwrap();
         let settings = EditorSettings {
             history_entries: [HistoryEntry::external("cat food.txt")].into(),
-            ..path_settings(root.clone())
+            ..path_settings(root.path())
         };
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat foo".to_owned()),
-            &settings,
-        );
+        let mut editor = editor_with_input(&settings, "cat foo");
 
         assert_eq!(
             editor.displayed_view(&settings).completion.as_deref(),
@@ -1322,16 +1300,13 @@ mod tests {
             EditOutcome::Updated
         );
         assert_eq!(editor.view(&settings).text, "cat food.txt");
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn completed_path_scan_keeps_subcommands_and_explicit_paths_available() {
-        let root = unique_test_dir("structured-path-scan");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("build.rs"), "").unwrap();
-        let mut settings = path_settings(root.clone());
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("build.rs"), "").unwrap();
+        let mut settings = path_settings(root.path());
         settings.command_completions = [CommandCompletion {
             command: "cargo".into(),
             subcommands: vec![SubcommandCompletion {
@@ -1358,79 +1333,51 @@ mod tests {
             apply_input(&mut editor, EditorInput::MoveRight, &settings);
             assert_eq!(editor.view(&settings).text, expected);
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn completion_matches_relative_file_path() {
-        let root = unique_test_dir("relative-file");
-        fs::create_dir_all(&root).expect("create temp dir");
-        fs::write(root.join("README.md"), "").expect("write temp file");
-        fs::write(root.join("ROADMAP.md"), "").expect("write temp file");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat REA".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("README.md"), "").expect("write temp file");
+        fs::write(root.path().join("ROADMAP.md"), "").expect("write temp file");
+        let settings = path_settings(root.path());
+        let editor = editor_with_input(&settings, "cat REA");
 
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("DME.md"));
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn completion_marks_directory_with_trailing_slash() {
-        let root = unique_test_dir("directory");
-        fs::create_dir_all(root.join("src")).expect("create temp dir");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cd sr".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("src")).expect("create temp dir");
+        let settings = path_settings(root.path());
+        let editor = editor_with_input(&settings, "cd sr");
 
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("c/"));
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn completion_matches_nested_path_prefix() {
-        let root = unique_test_dir("nested");
-        fs::create_dir_all(root.join("src")).expect("create temp dir");
-        fs::write(root.join("src/main.rs"), "").expect("write temp file");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("vim src/ma".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("src")).expect("create temp dir");
+        fs::write(root.path().join("src/main.rs"), "").expect("write temp file");
+        let settings = path_settings(root.path());
+        let editor = editor_with_input(&settings, "vim src/ma");
 
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("in.rs"));
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]
     #[test]
     fn completion_keeps_the_shell_meaning_of_an_unquoted_backslash() {
-        let root = unique_test_dir("unix-escape");
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(root.join("src/main.rs"), "").unwrap();
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert(r"printf '%s' src\ma".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("src")).unwrap();
+        fs::write(root.path().join("src/main.rs"), "").unwrap();
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, r"printf '%s' src\ma");
         assert_eq!(editor.view(&settings).completion, None);
 
-        fs::write(root.join("srcmain.rs"), "").unwrap();
+        fs::write(root.path().join("srcmain.rs"), "").unwrap();
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("in.rs"));
         apply_input(&mut editor, EditorInput::MoveRight, &settings);
         let output = std::process::Command::new("sh")
@@ -1438,44 +1385,31 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(output.stdout, b"srcmain.rs");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(windows)]
     #[test]
     fn completion_matches_nested_backslash_path_prefix() {
-        let root = unique_test_dir("nested-backslash");
-        fs::create_dir_all(root.join("src")).expect("create temp dir");
-        fs::write(root.join("src/main.rs"), "").expect("write temp file");
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("src")).expect("create temp dir");
+        fs::write(root.path().join("src/main.rs"), "").expect("write temp file");
         let settings = EditorSettings {
             escape_character: '`',
-            ..path_settings(root.clone())
+            ..path_settings(root.path())
         };
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("vim src\\ma".to_owned()),
-            &settings,
-        );
+        let mut editor = editor_with_input(&settings, "vim src\\ma");
 
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("in.rs"));
         apply_input(&mut editor, EditorInput::MoveRight, &settings);
         assert_eq!(editor.view(&settings).text, "vim src\\main.rs");
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn completion_ignores_cursor_inside_unquoted_path_word() {
-        let root = unique_test_dir("middle-path");
-        fs::create_dir_all(root.join("some")).expect("create temp dir");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat so/dir".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("some")).expect("create temp dir");
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat so/dir");
         set_cursor(&mut editor, "cat so".len());
 
         assert_eq!(editor.view(&settings).completion, None);
@@ -1486,59 +1420,43 @@ mod tests {
         let view = editor.view(&settings);
         assert_eq!(view.text, "cat so/dir");
         assert_eq!(view.cursor, "cat so/".len());
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn completion_matches_path_inside_double_quotes() {
-        let root = unique_test_dir("double-quoted-path");
-        fs::create_dir_all(&root).expect("create temp dir");
-        fs::write(root.join("foo bar.txt"), "").expect("write temp file");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat \"foo b".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("foo bar.txt"), "").expect("write temp file");
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat \"foo b");
 
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("ar.txt"));
         apply_input(&mut editor, EditorInput::MoveRight, &settings);
         assert_eq!(editor.view(&settings).text, "cat \"foo bar.txt");
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]
     #[test]
     fn completion_preserves_literal_backslashes_inside_double_quotes() {
-        let root = unique_test_dir("double-quoted-backslash-path");
-        fs::create_dir_all(root.join(r"tools\local")).unwrap();
-        fs::write(root.join(r"tools\local/cargo"), "").unwrap();
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert(r#"cat "tools\local/car"#.into()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join(r"tools\local")).unwrap();
+        fs::write(root.path().join(r"tools\local/cargo"), "").unwrap();
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, r#"cat "tools\local/car"#);
 
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("go"));
         apply_input(&mut editor, EditorInput::MoveRight, &settings);
         assert_eq!(editor.view(&settings).text, r#"cat "tools\local/cargo"#);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn fish_double_quoted_completion_preserves_literal_backticks() {
-        let root = unique_test_dir("fish-double-quoted-path");
-        fs::create_dir_all(root.join(r"tools\`local")).unwrap();
-        fs::write(root.join(r"tools\`local/cargo`build!.txt"), []).unwrap();
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join(r"tools\`local")).unwrap();
+        fs::write(root.path().join(r"tools\`local/cargo`build!.txt"), []).unwrap();
         let settings = EditorSettings {
             path_completion_syntax: PathCompletionSyntax::Fish,
-            ..path_settings(root.clone())
+            ..path_settings(root.path())
         };
         let mut editor = CommandEditor::new();
         let prefix = r#"cat "tools\`local/cargo"#;
@@ -1556,56 +1474,44 @@ mod tests {
             r#"cat "tools\`local/cargo`build!.txt""#
         );
         assert_eq!(preview.completion.as_deref(), Some("`build!.txt"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn completion_matches_path_inside_single_quotes() {
-        let root = unique_test_dir("single-quoted-path");
-        fs::create_dir_all(&root).expect("create temp dir");
-        fs::write(root.join("foo bar.txt"), "").expect("write temp file");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat 'foo b".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("foo bar.txt"), "").expect("write temp file");
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat 'foo b");
 
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("ar.txt"));
         apply_input(&mut editor, EditorInput::MoveRight, &settings);
         assert_eq!(editor.view(&settings).text, "cat 'foo bar.txt");
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn leading_redirection_still_completes_the_target_as_a_path() {
-        let root = unique_test_dir("leading-redirection-target");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("output"), []).unwrap();
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(&mut editor, EditorInput::Insert(">out".into()), &settings);
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("output"), []).unwrap();
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, ">out");
         assert_eq!(
             editor.displayed_view(&settings).completion.as_deref(),
             Some("put")
         );
         apply_input(&mut editor, EditorInput::Complete, &settings);
         assert_eq!(editor.view(&settings).text, ">output");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn fish_single_quoted_completion_preserves_literal_backslashes() {
-        let root = unique_test_dir("fish-quoted-path");
-        let dir = root.join(r"foo\\b'ar");
+        let root = tempdir().unwrap();
+        let dir = root.path().join(r"foo\\b'ar");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("file.txt"), []).unwrap();
         let settings = EditorSettings {
             path_completion_syntax: PathCompletionSyntax::Fish,
-            ..path_settings(root.clone())
+            ..path_settings(root.path())
         };
         let completed_dir = r"cat 'foo\\\\b\'ar/";
         for (prefix, tail) in [
@@ -1639,17 +1545,15 @@ mod tests {
                 format!("{completed_dir}file.txt{tail}")
             );
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn path_completion_requires_the_closing_quote_to_end_the_word() {
-        let root = unique_test_dir("contiguous-quoted-path");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("food"), []).unwrap();
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("food"), []).unwrap();
         for settings in [
-            path_settings(root.clone()),
-            powershell_path_settings(root.clone()),
+            path_settings(root.path()),
+            powershell_path_settings(root.path()),
         ] {
             for quote in ['\'', '"'] {
                 let prefix = format!("cat {quote}fo");
@@ -1678,32 +1582,26 @@ mod tests {
                 }
             }
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn quoted_directory_completions_can_be_extended_after_literal_escapes() {
-        let root = unique_test_dir("quoted-directory-escape");
+        let root = tempdir().unwrap();
         for name in ["O'Brien", "S\u{2019}Neill", "Wow!"] {
-            fs::create_dir_all(root.join(name)).unwrap();
-            fs::write(root.join(name).join("file.txt"), []).unwrap();
+            fs::create_dir_all(root.path().join(name)).unwrap();
+            fs::write(root.path().join(name).join("file.txt"), []).unwrap();
         }
 
         for (settings, quote, prefix, encoded_dir) in [
-            (path_settings(root.clone()), '\'', "O", r"O'\''Brien"),
+            (path_settings(root.path()), '\'', "O", r"O'\''Brien"),
+            (powershell_path_settings(root.path()), '\'', "O", "O''Brien"),
             (
-                powershell_path_settings(root.clone()),
-                '\'',
-                "O",
-                "O''Brien",
-            ),
-            (
-                powershell_path_settings(root.clone()),
+                powershell_path_settings(root.path()),
                 '\'',
                 "S",
                 "S\u{2019}\u{2019}Neill",
             ),
-            (path_settings(root.clone()), '"', "Wow", r#"Wow"'!'""#),
+            (path_settings(root.path()), '"', "Wow", r#"Wow"'!'""#),
         ] {
             let typed = format!("cat {quote}{prefix}");
             let completed_dir = format!("cat {quote}{encoded_dir}/");
@@ -1745,21 +1643,14 @@ mod tests {
                 );
             }
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn completion_ignores_cursor_before_escaped_whitespace() {
-        let root = unique_test_dir("escaped-space-middle-path");
-        fs::create_dir_all(&root).expect("create temp dir");
-        fs::write(root.join("foo bar.txt"), "").expect("write temp file");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat foo\\ bar.txt".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("foo bar.txt"), "").expect("write temp file");
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat foo\\ bar.txt");
         set_cursor(&mut editor, "cat foo\\".len());
 
         assert_eq!(editor.view(&settings).completion, None);
@@ -1774,22 +1665,14 @@ mod tests {
         let view = editor.view(&settings);
         assert_eq!(view.text, "cat foo\\ bar.txt");
         assert_eq!(view.cursor, "cat foo\\ ".len());
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn completion_escapes_spaces_in_unquoted_paths() {
-        let root = unique_test_dir("unquoted-space-path");
-        fs::create_dir_all(&root).expect("create temp dir");
-        fs::write(root.join("foo bar.txt"), "").expect("write temp file");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat foo".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("foo bar.txt"), "").expect("write temp file");
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat foo");
 
         assert_eq!(
             editor.view(&settings).completion.as_deref(),
@@ -1797,17 +1680,15 @@ mod tests {
         );
         apply_input(&mut editor, EditorInput::MoveRight, &settings);
         assert_eq!(editor.view(&settings).text, "cat foo\\ bar.txt");
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[cfg(unix)]
     #[test]
     fn completion_escapes_globs_only_where_the_shell_would_expand_them() {
-        let root = unique_test_dir("glob-path");
-        fs::create_dir_all(root.join("dir")).unwrap();
-        fs::write(root.join("dir/data*?[1].txt"), "").unwrap();
-        let settings = path_settings(root.clone());
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("dir")).unwrap();
+        fs::write(root.path().join("dir/data*?[1].txt"), "").unwrap();
+        let settings = path_settings(root.path());
 
         for (typed, completed) in [
             ("cat dir/data", "cat dir/data\\*\\?\\[1\\].txt"),
@@ -1815,49 +1696,39 @@ mod tests {
             ("cat 'dir/data", "cat 'dir/data*?[1].txt"),
             ("cat \"dir/data", "cat \"dir/data*?[1].txt"),
         ] {
-            let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+            let mut editor = editor_with_input(&settings, typed);
             assert_eq!(
                 apply_input(&mut editor, EditorInput::MoveRight, &settings),
                 EditOutcome::Updated
             );
             assert_eq!(editor.view(&settings).text, completed);
         }
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat dir/data*".into()),
-            &settings,
-        );
+        let editor = editor_with_input(&settings, "cat dir/data*");
         assert_eq!(editor.view(&settings).completion, None);
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn completion_preserves_literal_punctuation_in_typed_path_prefixes() {
-        let root = unique_test_dir("literal-prefix-path");
-        fs::create_dir_all(&root).unwrap();
+        let root = tempdir().unwrap();
         for name in ["#file.txt", "a#b.txt", "a~b.txt", "a{b}.txt"] {
-            fs::write(root.join(name), "").unwrap();
+            fs::write(root.path().join(name), "").unwrap();
         }
-        let settings = path_settings(root.clone());
+        let settings = path_settings(root.path());
         for typed in ["cat ./#file", "cat a#b", "cat a~b", "cat a{b}"] {
-            let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+            let mut editor = editor_with_input(&settings, typed);
             assert_eq!(editor.view(&settings).completion.as_deref(), Some(".txt"));
             apply_input(&mut editor, EditorInput::MoveRight, &settings);
             assert_eq!(editor.view(&settings).text, format!("{typed}.txt"));
         }
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn bash_path_completion_requires_a_literal_dollar_in_the_typed_prefix() {
-        let root = unique_test_dir("dollar-path");
-        fs::create_dir_all(root.join("dir$final")).unwrap();
-        fs::write(root.join("dir$final/file.txt"), []).unwrap();
-        fs::write(root.join("report$final.txt"), []).unwrap();
-        let settings = path_settings(root.clone());
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("dir$final")).unwrap();
+        fs::write(root.path().join("dir$final/file.txt"), []).unwrap();
+        fs::write(root.path().join("report$final.txt"), []).unwrap();
+        let settings = path_settings(root.path());
         for (typed, suffix) in [
             ("cat ./report$", None),
             ("cat \"./report$", None),
@@ -1868,8 +1739,7 @@ mod tests {
             ("cat './report$", Some("final.txt")),
             ("cat ./dir\\$final/f", Some("ile.txt")),
         ] {
-            let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+            let mut editor = editor_with_input(&settings, typed);
             assert_eq!(
                 editor.displayed_view(&settings).completion.as_deref(),
                 suffix,
@@ -1883,16 +1753,15 @@ mod tests {
                 assert_eq!(editor.view(&settings).text, typed);
             }
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn bash_path_completion_requires_literal_backticks_in_the_typed_prefix() {
-        let root = unique_test_dir("backtick-path");
-        fs::create_dir_all(root.join("dir`name`")).unwrap();
-        fs::write(root.join("dir`name`/file.txt"), []).unwrap();
-        fs::write(root.join("report`name`.txt"), []).unwrap();
-        let settings = path_settings(root.clone());
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("dir`name`")).unwrap();
+        fs::write(root.path().join("dir`name`/file.txt"), []).unwrap();
+        fs::write(root.path().join("report`name`.txt"), []).unwrap();
+        let settings = path_settings(root.path());
 
         for (typed, suffix) in [
             ("cat ./report`", None),
@@ -1905,8 +1774,7 @@ mod tests {
             ("cat './report`", Some("name`.txt")),
             ("cat ./dir\\`name\\`/f", Some("ile.txt")),
         ] {
-            let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+            let mut editor = editor_with_input(&settings, typed);
             assert_eq!(
                 editor.displayed_view(&settings).completion.as_deref(),
                 suffix,
@@ -1920,16 +1788,15 @@ mod tests {
                 assert_eq!(editor.view(&settings).text, typed);
             }
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn bash_path_completion_requires_literal_bangs_in_the_typed_prefix() {
-        let root = unique_test_dir("bang-path");
-        fs::create_dir_all(root.join("dir!42")).unwrap();
-        fs::write(root.join("dir!42/file.txt"), []).unwrap();
-        fs::write(root.join("report!42.txt"), []).unwrap();
-        let mut settings = path_settings(root.clone());
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("dir!42")).unwrap();
+        fs::write(root.path().join("dir!42/file.txt"), []).unwrap();
+        fs::write(root.path().join("report!42.txt"), []).unwrap();
+        let mut settings = path_settings(root.path());
         for (syntax, typed, suffix) in [
             (PathCompletionSyntax::ShellEscapes, "cat ./report!", None),
             (PathCompletionSyntax::ShellEscapes, "cat \"./report!", None),
@@ -1962,8 +1829,7 @@ mod tests {
             ),
         ] {
             settings.path_completion_syntax = syntax;
-            let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+            let mut editor = editor_with_input(&settings, typed);
             assert_eq!(
                 editor.displayed_view(&settings).completion.as_deref(),
                 suffix,
@@ -1984,7 +1850,7 @@ mod tests {
             );
         }
         if cfg!(unix) {
-            fs::write(root.join(r"report\!42.txt"), []).unwrap();
+            fs::write(root.path().join(r"report\!42.txt"), []).unwrap();
             settings.path_completion_syntax = PathCompletionSyntax::ShellEscapes;
             let mut editor = CommandEditor::new();
             let prefix = r#"cat "./report\!"#;
@@ -2004,34 +1870,27 @@ mod tests {
                 format!("{prefix}42.txt\" tail")
             );
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]
     #[test]
     fn completion_does_not_treat_a_closed_quote_as_protecting_a_glob() {
-        let root = unique_test_dir("closed-quote-glob-path");
-        fs::create_dir_all(root.join("dir\"*")).unwrap();
-        fs::write(root.join("dir\"*/file"), "").unwrap();
-        let settings = path_settings(root.clone());
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("dir\"*")).unwrap();
+        fs::write(root.path().join("dir\"*/file"), "").unwrap();
+        let settings = path_settings(root.path());
 
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat \"dir\"*/fi".into()),
-            &settings,
-        );
+        let editor = editor_with_input(&settings, "cat \"dir\"*/fi");
         assert_eq!(editor.view(&settings).completion, None);
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn powershell_completion_escapes_commas_only_outside_quotes() {
-        let root = unique_test_dir("powershell-comma-path");
-        fs::create_dir_all(root.join("dir,sub")).unwrap();
-        fs::write(root.join("report,final.csv"), "").unwrap();
-        fs::write(root.join("dir,sub/file"), "").unwrap();
-        let settings = powershell_path_settings(root.clone());
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("dir,sub")).unwrap();
+        fs::write(root.path().join("report,final.csv"), "").unwrap();
+        fs::write(root.path().join("dir,sub/file"), "").unwrap();
+        let settings = powershell_path_settings(root.path());
         for (prefix, suffix) in [
             ("Get-Item rep", Some("ort`,final.csv")),
             ("Get-Item 'rep", Some("ort,final.csv")),
@@ -2043,8 +1902,7 @@ mod tests {
             ("Get-Item dir,sub/f", None),
             ("Get-Item dir`,sub/f", Some("ile")),
         ] {
-            let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::Insert(prefix.into()), &settings);
+            let mut editor = editor_with_input(&settings, prefix);
             assert_eq!(
                 editor.displayed_view(&settings).completion.as_deref(),
                 suffix,
@@ -2064,32 +1922,27 @@ mod tests {
                 format!("{prefix}{}", suffix.unwrap_or_default())
             );
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn powershell_completion_omits_wildcard_paths() {
-        let root = unique_test_dir("powershell-wildcard-path");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("data[1].txt"), "").unwrap();
-        let settings = powershell_path_settings(root.clone());
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("data[1].txt"), "").unwrap();
+        let settings = powershell_path_settings(root.path());
 
         for typed in ["cat data", "cat 'data", "cat \"data"] {
-            let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+            let editor = editor_with_input(&settings, typed);
             assert_eq!(editor.view(&settings).completion, None);
         }
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn nushell_completion_requires_quotes_for_wildcard_paths() {
-        let root = unique_test_dir("nushell-wildcard-path");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("data[1].txt"), "").unwrap();
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("data[1].txt"), "").unwrap();
         let settings = EditorSettings {
             path_completion_syntax: PathCompletionSyntax::Nushell,
-            ..path_settings(root.clone())
+            ..path_settings(root.path())
         };
 
         for (typed, expected) in [
@@ -2097,25 +1950,17 @@ mod tests {
             ("ls 'data", Some("[1].txt")),
             ("ls \"data", Some("[1].txt")),
         ] {
-            let mut editor = CommandEditor::new();
-            apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+            let editor = editor_with_input(&settings, typed);
             assert_eq!(editor.view(&settings).completion.as_deref(), expected);
         }
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn completion_uses_configured_escape_for_unquoted_paths() {
-        let root = unique_test_dir("powershell-unquoted-space-path");
-        fs::create_dir_all(&root).expect("create temp dir");
-        fs::write(root.join("foo bar.txt"), "").expect("write temp file");
-        let settings = powershell_path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat foo".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("foo bar.txt"), "").expect("write temp file");
+        let settings = powershell_path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat foo");
 
         assert_eq!(
             editor.view(&settings).completion.as_deref(),
@@ -2123,84 +1968,53 @@ mod tests {
         );
         apply_input(&mut editor, EditorInput::MoveRight, &settings);
         assert_eq!(editor.view(&settings).text, "cat foo` bar.txt");
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn completion_unescapes_typed_unquoted_path_prefix() {
-        let root = unique_test_dir("unescaped-prefix-path");
-        fs::create_dir_all(&root).expect("create temp dir");
-        fs::write(root.join("foo bar.txt"), "").expect("write temp file");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat foo\\ b".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("foo bar.txt"), "").expect("write temp file");
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat foo\\ b");
 
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("ar.txt"));
         apply_input(&mut editor, EditorInput::MoveRight, &settings);
         assert_eq!(editor.view(&settings).text, "cat foo\\ bar.txt");
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn bash_path_completion_keeps_nonbreaking_spaces_inside_the_word() {
-        let root = unique_test_dir("nonbreaking-space");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("report\u{a0}2026.pdf"), []).unwrap();
-        fs::write(root.join("2026.txt"), []).unwrap();
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat report\u{a0}202".into()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("report\u{a0}2026.pdf"), []).unwrap();
+        fs::write(root.path().join("2026.txt"), []).unwrap();
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat report\u{a0}202");
         apply_input(&mut editor, EditorInput::MoveRight, &settings);
         assert_eq!(
             editor.view(&settings).text.replace("\\\u{a0}", "\u{a0}"),
             "cat report\u{a0}2026.pdf"
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn completion_decodes_configured_escape_in_unquoted_path_prefix() {
-        let root = unique_test_dir("powershell-unescaped-prefix-path");
-        fs::create_dir_all(&root).expect("create temp dir");
-        fs::write(root.join("foo bar.txt"), "").expect("write temp file");
-        let settings = powershell_path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat foo` b".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("foo bar.txt"), "").expect("write temp file");
+        let settings = powershell_path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat foo` b");
 
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("ar.txt"));
         apply_input(&mut editor, EditorInput::MoveRight, &settings);
         assert_eq!(editor.view(&settings).text, "cat foo` bar.txt");
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn tab_cycles_multiple_path_matches_without_inserting() {
-        let root = unique_test_dir("cycle");
-        fs::create_dir_all(&root).expect("create temp dir");
-        fs::write(root.join("food.txt"), "").expect("write temp file");
-        fs::write(root.join("foot.txt"), "").expect("write temp file");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat foo".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("food.txt"), "").expect("write temp file");
+        fs::write(root.path().join("foot.txt"), "").expect("write temp file");
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat foo");
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("d.txt"));
 
         assert_eq!(
@@ -2212,19 +2026,16 @@ mod tests {
 
         apply_input(&mut editor, EditorInput::Complete, &settings);
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("d.txt"));
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn tab_cycles_paths_without_losing_the_history_draft_or_its_undo() {
-        let root = unique_test_dir("history-draft-cycle");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("food.txt"), "").unwrap();
-        fs::write(root.join("foot.txt"), "").unwrap();
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("food.txt"), "").unwrap();
+        fs::write(root.path().join("foot.txt"), "").unwrap();
         let settings = EditorSettings {
             history_entries: [HistoryEntry::external("cat foo")].into(),
-            ..path_settings(root.clone())
+            ..path_settings(root.path())
         };
 
         for (tabs, expected_suffix) in [(1, "t.txt"), (2, "d.txt")] {
@@ -2262,28 +2073,20 @@ mod tests {
             );
             assert_eq!(editor.view(&settings).text, "draft");
         }
-
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn tab_cycles_the_paths_that_were_displayed_before_directory_changes() {
-        let root = unique_test_dir("displayed-cycle");
-        fs::create_dir_all(&root).expect("create temp dir");
-        fs::write(root.join("food.txt"), "").expect("write temp file");
-        fs::write(root.join("foot.txt"), "").expect("write temp file");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat foo".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("food.txt"), "").expect("write temp file");
+        fs::write(root.path().join("foot.txt"), "").expect("write temp file");
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat foo");
         assert_eq!(
             editor.displayed_view(&settings).completion.as_deref(),
             Some("d.txt")
         );
-        fs::remove_file(root.join("foot.txt")).expect("remove changed completion candidate");
+        fs::remove_file(root.path().join("foot.txt")).expect("remove changed completion candidate");
 
         assert_eq!(
             apply_input(&mut editor, EditorInput::Complete, &settings),
@@ -2298,24 +2101,16 @@ mod tests {
             EditOutcome::Updated
         );
         assert_eq!(editor.view(&settings).text, "cat foot.txt");
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn path_candidate_list_keeps_the_active_choice_visible() {
-        let root = unique_test_dir("displayed-path-list");
-        fs::create_dir_all(&root).unwrap();
+        let root = tempdir().unwrap();
         for number in 0..7 {
-            fs::write(root.join(format!("file{number}")), "").unwrap();
+            fs::write(root.path().join(format!("file{number}")), "").unwrap();
         }
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat file".to_owned()),
-            &settings,
-        );
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat file");
         editor.displayed_view(&settings);
         for _ in 0..6 {
             apply_input(&mut editor, EditorInput::Complete, &settings);
@@ -2323,23 +2118,15 @@ mod tests {
         let view = editor.displayed_view(&settings);
         assert_eq!(view.completion.as_deref(), Some("6"));
         assert_eq!(view.candidates[view.candidate_index], "file6");
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn right_arrow_accepts_active_path_cycle() {
-        let root = unique_test_dir("cycle-accept");
-        fs::create_dir_all(&root).expect("create temp dir");
-        fs::write(root.join("food.txt"), "").expect("write temp file");
-        fs::write(root.join("foot.txt"), "").expect("write temp file");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat foo".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("food.txt"), "").expect("write temp file");
+        fs::write(root.path().join("foot.txt"), "").expect("write temp file");
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat foo");
         apply_input(&mut editor, EditorInput::Complete, &settings);
 
         assert_eq!(
@@ -2348,22 +2135,14 @@ mod tests {
         );
         assert_eq!(editor.view(&settings).text, "cat foot.txt");
         assert_eq!(editor.view(&settings).completion, None);
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn right_arrow_accepts_a_path_at_a_word_boundary_without_replacing_later_arguments() {
-        let root = unique_test_dir("visible-accept-before-tail");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("report.txt"), "").unwrap();
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat rep tail".into()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("report.txt"), "").unwrap();
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat rep tail");
         set_cursor(&mut editor, "cat rep".len());
         assert_eq!(
             editor.view(&settings).completion.as_deref(),
@@ -2374,22 +2153,15 @@ mod tests {
             EditOutcome::Updated
         );
         assert_eq!(editor.view(&settings).text, "cat report.txt tail");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn right_arrow_accepts_visible_path_completion_without_tab() {
-        let root = unique_test_dir("visible-accept");
-        fs::create_dir_all(&root).expect("create temp dir");
-        fs::write(root.join("food.txt"), "").expect("write temp file");
-        fs::write(root.join("foot.txt"), "").expect("write temp file");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat foo".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("food.txt"), "").expect("write temp file");
+        fs::write(root.path().join("foot.txt"), "").expect("write temp file");
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat foo");
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("d.txt"));
 
         assert_eq!(
@@ -2398,61 +2170,35 @@ mod tests {
         );
         assert_eq!(editor.view(&settings).text, "cat food.txt");
         assert_eq!(editor.view(&settings).completion, None);
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn typing_resets_active_path_cycle() {
-        let root = unique_test_dir("cycle-reset");
-        fs::create_dir_all(&root).expect("create temp dir");
-        fs::write(root.join("food.txt"), "").expect("write temp file");
-        fs::write(root.join("foot.txt"), "").expect("write temp file");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat foo".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("food.txt"), "").expect("write temp file");
+        fs::write(root.path().join("foot.txt"), "").expect("write temp file");
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat foo");
         apply_input(&mut editor, EditorInput::Complete, &settings);
         apply_input(&mut editor, EditorInput::Insert("d".to_owned()), &settings);
 
         assert_eq!(editor.view(&settings).text, "cat food");
         assert_eq!(editor.view(&settings).completion.as_deref(), Some(".txt"));
-
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn tab_cycle_skips_exact_file_match() {
-        let root = unique_test_dir("cycle-exact");
-        fs::create_dir_all(&root).expect("create temp dir");
-        fs::write(root.join("foo"), "").expect("write temp file");
-        fs::write(root.join("food.txt"), "").expect("write temp file");
-        fs::write(root.join("foot.txt"), "").expect("write temp file");
-        let settings = path_settings(root.clone());
-        let mut editor = CommandEditor::new();
-        apply_input(
-            &mut editor,
-            EditorInput::Insert("cat foo".to_owned()),
-            &settings,
-        );
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("foo"), "").expect("write temp file");
+        fs::write(root.path().join("food.txt"), "").expect("write temp file");
+        fs::write(root.path().join("foot.txt"), "").expect("write temp file");
+        let settings = path_settings(root.path());
+        let mut editor = editor_with_input(&settings, "cat foo");
 
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("d.txt"));
         apply_input(&mut editor, EditorInput::Complete, &settings);
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("t.txt"));
         apply_input(&mut editor, EditorInput::Complete, &settings);
         assert_eq!(editor.view(&settings).completion.as_deref(), Some("d.txt"));
-
-        let _ = fs::remove_dir_all(root);
-    }
-
-    fn unique_test_dir(label: &str) -> PathBuf {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system time after epoch")
-            .as_nanos();
-        std::env::temp_dir().join(format!("commands41-{label}-{nonce}"))
     }
 }
