@@ -275,13 +275,18 @@ mod tests {
     #[test]
     fn page_geometry_commands_queue_host_resize() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
+        let initial = crate::snapshot::snapshot_terminal(&mut term.inner);
         term.process(b"\x1b[36*|\x1b[132$|");
+        assert!(!initial.visuals.resized());
         assert_eq!(term.take_pending_host_resize(), None);
         assert_eq!((term.viewport.cols, term.viewport.rows), (80, 24));
         term.allow_host_resize();
         term.process(b"\x1b[36*|");
+        assert!(initial.visuals.resized());
         assert_eq!(term.take_pending_host_resize(), Some((80, 36)));
+        let taller = crate::snapshot::snapshot_terminal(&mut term.inner);
         term.process(b"\x1b[132$|");
+        assert!(taller.visuals.resized());
         assert_eq!(term.take_pending_host_resize(), Some((132, 36)));
     }
 

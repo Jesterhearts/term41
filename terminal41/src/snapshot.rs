@@ -182,13 +182,16 @@ pub struct TermSnapshot {
 }
 
 /// Content that must be sampled from the same grid as the published rows.
-/// Only a host resize invalidates the grid. New output can safely overtake it.
+/// Changes to grid or cell dimensions invalidate the captured geometry.
+/// Ordinary output can safely overtake it.
 #[derive(Clone, Default)]
 pub struct SnapshotVisuals {
     resized: Arc<AtomicBool>,
     /// Set at publication when tracing frame age, before the buffer swap.
     pub published_at: Option<Instant>,
     pub sticky_prompt: Option<Arc<RowSnapshot>>,
+    /// Fallback when the parser has moved ahead. Cropping and animation
+    /// reflect the nominal row pitch and time at capture.
     pub images: Arc<[crate::VisibleImage]>,
     image_pitch: Option<f32>,
 }
@@ -1316,6 +1319,22 @@ mod tests {
             0,
         );
         assert_eq!(&row.cells[..3], &["\u{754c}", "", "A"]);
+    }
+
+    #[test]
+    fn changing_cell_pixels_invalidates_placements_even_with_the_same_grid() {
+        let mut term = crate::test_support::TestTerm::new(8, 3, 0, 16, 8);
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
+        let before = snapshot_terminal(&mut term.inner);
+        assert_eq!(before.visuals.images.len(), 1);
+        let size = (term.inner.cell_width(), term.inner.cell_height());
+        term.inner.set_cell_dimensions(size.0, size.1);
+        assert!(!before.visuals.resized());
+        term.inner.set_cell_dimensions(size.0 + 1, size.1);
+        let after = snapshot_terminal(&mut term.inner);
+        assert_eq!(before.viewport_cols, after.viewport_cols);
+        assert!(before.visuals.resized());
+        assert!(!after.visuals.resized());
     }
 
     #[test]

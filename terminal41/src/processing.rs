@@ -498,11 +498,15 @@ impl TerminalProcessor {
         flush_deferred_palette_rows(access.terminal());
         let terminal = access.terminal();
         terminal.settle_scrollback();
+        let resized = viewport_before != (terminal.viewport.cols, terminal.viewport.rows);
+        if resized {
+            terminal.snapshot.invalidate_grid();
+        }
         // A VT command can change the text area even if the host cannot
         // honor the accompanying window-size request.
         // Mode 2048 may also have reported an intermediate size even if the
         // final viewport matches the one at the start of the batch.
-        if viewport_before != (terminal.viewport.cols, terminal.viewport.rows)
+        if resized
             || (viewport_changed_during_batch && terminal.unreported_text_area_size().is_some())
         {
             effects.text_area_changed = true;
