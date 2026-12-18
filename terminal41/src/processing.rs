@@ -327,7 +327,6 @@ impl TerminalProcessor {
         let standalone = matches!(access, TerminalAccess::Exclusive(_));
         let terminal = access.terminal();
         let viewport_before = (terminal.viewport.cols, terminal.viewport.rows);
-        let mut viewport_changed_during_batch = false;
         // Committed host changes precede the commands in this PTY batch,
         // including commands that disable future reports. Keep their effects
         // separate so later PTY replies cannot bypass guarded clipboard
@@ -411,15 +410,14 @@ impl TerminalProcessor {
                         {
                             access.terminal().settle_scrollback();
                         }
-                        let check_viewport = !viewport_changed_during_batch
-                            && matches!(
-                                &action,
-                                Action::CsiDispatch { .. } | Action::EscDispatch { .. }
-                            );
+                        let can_resize = matches!(
+                            &action,
+                            Action::CsiDispatch { .. } | Action::EscDispatch { .. }
+                        );
                         pending = apply::apply(&mut access, action, &mut effects);
-                        if check_viewport {
+                        if can_resize && !effects.text_area_changed {
                             let viewport = &access.terminal().viewport;
-                            viewport_changed_during_batch =
+                            effects.text_area_changed =
                                 viewport_before != (viewport.cols, viewport.rows);
                         }
                         if matches!(pending, dispatch::PendingApplication::ResetTextEncoding) {
@@ -518,19 +516,19 @@ impl TerminalProcessor {
         // honor the accompanying window-size request.
         // Mode 2048 may also have reported an intermediate size even if the
         // final viewport matches the one at the start of the batch.
-        if resized
-            || (viewport_changed_during_batch && terminal.unreported_text_area_size().is_some())
+        effects.text_area_changed = resized
+            || (effects.text_area_changed && terminal.unreported_text_area_size().is_some());
+        // A live session publishes mode 2048 only after the PTY confirms
+        // the new size. Standalone parser users have no PTY to synchronize.
+        if effects.text_area_changed
+            && standalone
+            && let Some(size) = terminal.record_text_area_resize()
         {
-            effects.text_area_changed = true;
-            // A live session publishes mode 2048 only after the PTY confirms
-            // the new size. Standalone parser users have no PTY to synchronize.
-            if standalone && let Some(size) = terminal.record_text_area_resize() {
-                let reply_start = effects.host_bytes.len();
-                size.write_resize_report(terminal.modes.c1_mode, &mut effects.host_bytes);
-                terminal
-                    .pending_clipboard_read
-                    .defer_host_replies(&mut effects, reply_start);
-            }
+            let reply_start = effects.host_bytes.len();
+            size.write_resize_report(terminal.modes.c1_mode, &mut effects.host_bytes);
+            terminal
+                .pending_clipboard_read
+                .defer_host_replies(&mut effects, reply_start);
         }
         if !host_effects.is_empty() {
             host_effects.extend_in_pty_order(effects, &mut terminal.pending_clipboard_read);
@@ -663,6 +661,58 @@ mod tests {
         let mut effects = TerminalEffects::default();
         drain_host_reports(&mut terminal, &mut effects);
         assert_eq!(effects.host_bytes, b"\x1b[48;24;80;384;640t");
+    }
+
+    #[test]
+    fn in_band_resize_reports_both_sizes_during_private_mode_restore() {
+        for input in [
+            b"\x1b[?47;2048;1047r".as_slice(),
+            b"\x1b[?47r\x1b[?2048r\x1b[?1047r",
+        ] {
+            let mut term = setup_resize_mode_restore();
+
+            term.process(input);
+
+            assert!(!term.on_alt_screen);
+            assert_eq!(term.viewport.rows, 23);
+            assert_eq!(
+                term.take_pending_output(),
+                b"\x1b[48;24;80;384;640t\x1b[48;23;80;368;640t"
+            );
+        }
+    }
+
+    #[test]
+    fn in_band_resize_confirms_final_size_after_private_mode_restore() {
+        for input in [
+            b"\x1b[?47;2048;1047r".as_slice(),
+            b"\x1b[?47r\x1b[?2048r\x1b[?1047r",
+        ] {
+            let terminal = Mutex::new(setup_resize_mode_restore().inner);
+            let mut terminal = terminal.lock();
+            let mut processor = TerminalProcessor::new();
+
+            let (consumed, effects) =
+                processor.process(TerminalAccess::Shared(&mut terminal), input, None);
+
+            assert_eq!(consumed, input.len());
+            assert!(effects.text_area_changed);
+            assert_eq!(effects.host_bytes, b"\x1b[48;24;80;384;640t");
+            assert!(!terminal.on_alt_screen);
+            assert_eq!(terminal.viewport.rows, 23);
+
+            terminal.queue_resize_report();
+            let mut effects = TerminalEffects::default();
+            drain_host_reports(&mut terminal, &mut effects);
+            assert_eq!(effects.host_bytes, b"\x1b[48;23;80;368;640t");
+        }
+    }
+
+    fn setup_resize_mode_restore() -> TestTerm {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[1$~\x1b[?1047s\x1b[?47;2048h\x1b[?47;2048s\x1b[?47;2048l");
+        assert_eq!(term.take_pending_output(), b"\x1b[48;24;80;384;640t");
+        term
     }
 
     #[test]

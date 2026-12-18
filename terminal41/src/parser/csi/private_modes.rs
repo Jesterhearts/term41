@@ -62,7 +62,12 @@ pub(super) fn apply_private_modes(
                 enable
             }
         };
+        let viewport = &*state.screens.viewport;
+        let size_before = (viewport.cols, viewport.rows);
         apply_private_mode(&mut state, mode, enable, effects);
+        let viewport = &*state.screens.viewport;
+        // Mode 2048 can report an intermediate size within one CSI.
+        effects.text_area_changed |= size_before != (viewport.cols, viewport.rows);
     }
 }
 

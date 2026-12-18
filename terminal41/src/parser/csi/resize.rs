@@ -224,13 +224,18 @@ fn resize_window_lines(
     } = screens;
     // A page can be taller than the window without changing the host size.
     if screen::page_memory_active(active) && rows >= viewport.rows {
+        let total_rows = lifecycle_ops::total_rows(active, viewport);
         for (screen, primary) in [
             (&mut *active, !*on_alt_screen),
             (&mut *stash, *on_alt_screen),
         ] {
+            let view = Viewport {
+                rows: total_rows.saturating_sub(screen::status_line_rows(screen)),
+                ..*viewport
+            };
             screen::resize_page_memory_with_metadata(
                 screen,
-                viewport,
+                &view,
                 rows,
                 primary.then_some(&mut *metadata),
             );
@@ -498,6 +503,27 @@ mod tests {
         assert_eq!(term.viewport.rows, 36);
         let status = crate::view::status_line_row(&term.active).unwrap();
         assert_eq!(status.cells.concat().trim_end(), "status");
+    }
+
+    #[test]
+    fn window_line_request_keeps_alternate_pages_separate_with_primary_status_line() {
+        let mut term = TestTerm::new_80x24();
+        term.allow_host_resize();
+        term.process(b"\x1b[2$~\x1b[36*|");
+        assert_eq!(term.take_pending_host_resize(), Some((80, 37)));
+
+        term.process(b"\x1b[36t");
+        assert_eq!(term.viewport.rows, 36);
+        assert_eq!(term.take_pending_host_resize(), None);
+
+        term.process(b"\x1b[?47h");
+        assert_eq!(term.viewport.rows, 37);
+        term.process(b"\x1b[1UB\x1b[1V\x1b[37;1HA");
+        assert_eq!(term.row_text(36).trim_end(), "A");
+        term.process(b"\x1b[1U");
+        assert_eq!(term.row_text(0).trim_end(), "B");
+        term.process(b"\x1b[1V");
+        assert_eq!(term.row_text(36).trim_end(), "A");
     }
 
     #[test]
