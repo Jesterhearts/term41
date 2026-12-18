@@ -14,6 +14,7 @@ use crate::PowerPreference;
 use crate::StatusLineMode;
 use crate::VSync;
 use crate::command_editor::CommandEditorSettings;
+use crate::command_editor::KEEP_ALL_PERSISTENT_HISTORY;
 use crate::command_editor::build_command_editor;
 use crate::compatibility::CompatibilitySettings;
 use crate::compatibility::ShellIntegrationSettings;
@@ -219,7 +220,17 @@ impl ParsedConfig {
         }
         keep_previous!(scrollback_lines; scrollback_lines);
         keep_previous!(max_history; command_editor.max_history);
-        keep_previous!(max_persistent_history_per_dir; command_editor.max_persistent_history_per_dir);
+        if let Some(error) = self.invalid_history.max_persistent_history_per_dir {
+            let key = "command_editor.max_persistent_history_per_dir";
+            let limit = &mut self.config.command_editor.max_persistent_history_per_dir;
+            if let Some(previous) = previous {
+                *limit = previous.command_editor.max_persistent_history_per_dir;
+                warn!("invalid {key} in config: {error}; keeping previous value {limit}");
+            } else {
+                *limit = KEEP_ALL_PERSISTENT_HISTORY;
+                warn!("invalid {key} in config: {error}; keeping all persistent history");
+            }
+        }
         self.config
     }
 }

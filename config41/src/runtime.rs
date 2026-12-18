@@ -17,6 +17,7 @@ use parking_lot::Mutex;
 use crate::Config;
 use crate::command_editor::CommandCompletionConfig;
 use crate::command_editor::CompletionCatalogs;
+use crate::command_editor::KEEP_ALL_PERSISTENT_HISTORY;
 use crate::command_editor::read_catalog;
 use crate::schema::ParsedConfig;
 use crate::schema::parse_config;
@@ -42,7 +43,6 @@ use watch_event::record_config_publication;
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 const MAX_CONFIG_BYTES: u64 = 8 * 1024 * 1024;
-const KEEP_ALL_PERSISTENT_HISTORY: usize = usize::MAX;
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
 
 #[derive(Debug)]
@@ -330,6 +330,7 @@ fn resolve_startup_config(
     };
     let missing = matches!(&parsed, Err(ConfigLoadError::Read { source, .. })
         if source.kind() == ErrorKind::NotFound);
+    let unparseable = matches!(&parsed, Err(ConfigLoadError::Parse { .. }));
     let (mut config, change) = match parsed {
         Ok(parsed) => {
             let change = ConfigChange {
@@ -347,7 +348,7 @@ fn resolve_startup_config(
             (Config::default(), ConfigChange::default())
         }
     };
-    if !confirmed && (!missing || retry) {
+    if unparseable || (!confirmed && (!missing || retry)) {
         // Command writes enforce the live limit too, including against history
         // saved under a higher limit in an earlier session.
         config.command_editor.max_persistent_history_per_dir = KEEP_ALL_PERSISTENT_HISTORY;
@@ -1388,13 +1389,13 @@ mod tests {
         for (text, limit, trim) in [
             (
                 "[command_editor]\nmax_persistent_history_per_dir = 1\n[invalid",
-                default_limit,
+                KEEP_ALL_PERSISTENT_HISTORY,
                 None,
             ),
             ("[command_editor]\nenabled = true", default_limit, None),
             (
                 "[command_editor]\nmax_persistent_history_per_dir = -1",
-                default_limit,
+                KEEP_ALL_PERSISTENT_HISTORY,
                 None,
             ),
             (
@@ -1436,6 +1437,55 @@ mod tests {
         );
         assert_eq!(change.persistent_history_trim, None);
         assert!(!retry);
+    }
+
+    #[test]
+    fn invalid_startup_retention_waits_for_a_valid_confirmed_reload() {
+        let path = Path::new("config.toml");
+        let invalid = "[command_editor]\nmax_persistent_history_per_dir = '5'";
+        let valid = "[command_editor]\nmax_persistent_history_per_dir = 5";
+        let (config, startup, _) = resolve_startup_config(path, Ok(invalid.into()));
+        assert_eq!(startup.persistent_history_trim, None);
+        assert_eq!(
+            config.command_editor.max_persistent_history_per_dir,
+            KEEP_ALL_PERSISTENT_HISTORY
+        );
+        let mut confirmed = config.command_editor.max_persistent_history_per_dir;
+        let current = Mutex::new(Some(config));
+        for (text, confidence, expected_limit, expected_trim) in [
+            (
+                valid,
+                ConfigReload::Unconfirmed,
+                KEEP_ALL_PERSISTENT_HISTORY,
+                None,
+            ),
+            (
+                valid,
+                ConfigReload::Debounced,
+                KEEP_ALL_PERSISTENT_HISTORY,
+                None,
+            ),
+            (
+                invalid,
+                ConfigReload::Confirmed,
+                KEEP_ALL_PERSISTENT_HISTORY,
+                None,
+            ),
+            (valid, ConfigReload::Confirmed, 5, Some(5)),
+        ] {
+            let replacement = parse_loaded_config(path, text).unwrap();
+            let installed = install_config(&current, &mut confirmed, replacement, confidence);
+            assert_eq!(installed.change.persistent_history_trim, expected_trim);
+            let current = current.lock();
+            assert_eq!(
+                current
+                    .as_ref()
+                    .unwrap()
+                    .command_editor
+                    .max_persistent_history_per_dir,
+                expected_limit
+            );
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "windows"))]
@@ -1883,7 +1933,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_history_limits_use_defaults_at_startup() {
+    fn invalid_history_limits_keep_persistent_history_and_use_other_defaults() {
         let path = Path::new("config.toml");
         let parsed = parse_loaded_config(
             path,
@@ -1901,7 +1951,7 @@ mod tests {
         );
         assert_eq!(
             config.command_editor.max_persistent_history_per_dir,
-            defaults.command_editor.max_persistent_history_per_dir
+            KEEP_ALL_PERSISTENT_HISTORY
         );
     }
 

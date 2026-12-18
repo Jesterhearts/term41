@@ -19,6 +19,8 @@ use crate::dedupe_paths;
 use crate::deserialize::HistoryLimit;
 use crate::expand_path;
 
+pub(crate) const KEEP_ALL_PERSISTENT_HISTORY: usize = usize::MAX;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandEditorConfig {
     pub enabled: bool,

@@ -1017,6 +1017,113 @@ pub(crate) fn enqueue_persistent_command_history(
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn invalid_startup_retention_preserves_history_on_write_until_confirmed() {
+    use std::sync::mpsc;
+
+    const TEST_ROOT: &str = "TERM41_TEST_INVALID_HISTORY_RETENTION_ROOT";
+    let Some(root) = std::env::var_os(TEST_ROOT).map(PathBuf::from) else {
+        let root = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "window_host::history_actions::invalid_startup_retention_preserves_history_on_write_until_confirmed",
+            ])
+            .env(TEST_ROOT, root.path())
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    };
+
+    let config_dir = root.join("config/term41");
+    let config_path = config_dir.join("config.toml");
+    let invalid = "[command_editor]\nmax_persistent_history_per_dir = '5'";
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(&config_path, invalid).unwrap();
+
+    let db_path = history_runtime::history_db_path().unwrap();
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let cwd = root.canonicalize().unwrap();
+    let key = history41::DirectoryKey::from_physical_path(&cwd);
+    let defaults = CommandEditorConfig::default();
+    let seed_count = defaults.max_persistent_history_per_dir + 1;
+    let seed_config = CommandEditorConfig {
+        max_persistent_history_per_dir: seed_count,
+        ..defaults.clone()
+    };
+    let store = history41::open(&db_path).unwrap();
+    for index in 0..seed_count {
+        let request =
+            history_runtime::store_request(format!("old {index}"), cwd.clone(), &seed_config);
+        history41::store_command_in_directory(&store, request, key.clone()).unwrap();
+    }
+    drop(store);
+
+    let (changed, changes) = mpsc::channel();
+    let (_, startup) = config41::init_config(move |change| {
+        let _ = changed.send(change);
+    });
+    assert_eq!(startup.persistent_history_trim, None);
+    let (mut host, _events) = super::test_support::headless_host();
+    let mut save = |command: &str, expected_local, expected_global, expected_oldest: &str| {
+        let request = history_runtime::store_request(command.into(), cwd.clone(), &defaults);
+        enqueue_persistent_command_history(&mut host, request, key.clone());
+        super::test_support::drain_history_writer(&host);
+
+        let store = history41::open(&db_path).unwrap();
+        let recent = history41::recent_commands_in_directory(
+            &store,
+            history41::HistoryQuery {
+                cwd: cwd.clone(),
+                limit: seed_count + 3,
+                include_global_fallback: false,
+            },
+            key.clone(),
+        )
+        .unwrap();
+        assert_eq!(recent.len(), expected_local);
+        assert_eq!(recent.first().unwrap().command, command);
+        assert_eq!(recent.last().unwrap().command, expected_oldest);
+        let global = history41::recent_commands(
+            &store,
+            history41::HistoryQuery::cwd(cwd.join("unvisited"), seed_count + 3),
+        )
+        .unwrap();
+        assert_eq!(global.len(), expected_global);
+        assert_eq!(global.first().unwrap().command, command);
+    };
+    save("first write", seed_count + 1, seed_count + 1, "old 0");
+
+    let reload = |contents| {
+        let staged = config_dir.join("staged.toml");
+        std::fs::write(&staged, contents).unwrap();
+        std::fs::rename(staged, &config_path).unwrap();
+        changes.recv_timeout(Duration::from_secs(5)).unwrap()
+    };
+    let change = reload(format!("opacity = 0.5\n{invalid}"));
+    assert_eq!(change.persistent_history_trim, None);
+    assert_eq!(config41::config().opacity, 0.5);
+    save(
+        "after invalid reload",
+        seed_count + 2,
+        seed_count + 2,
+        "old 0",
+    );
+
+    let change = reload("[command_editor]\nmax_persistent_history_per_dir = 1".into());
+    assert_eq!(change.persistent_history_trim, Some(1));
+    save("after confirmed reload", 1, 20, "after confirmed reload");
+}
+
 fn history_writer<'a>(
     writer: &'a mut Option<history_runtime::HistoryWriter>,
     proxy: &WindowProxy,
