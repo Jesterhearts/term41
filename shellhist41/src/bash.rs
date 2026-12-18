@@ -33,6 +33,7 @@ struct LexicalContext {
     quote: Option<Quote>,
     compounds: Vec<Compound>,
     command_started: bool,
+    redirect_operand_pending: bool,
     prefix: CommandPrefix,
     function_name_pending: bool,
     heredocs: VecDeque<Heredoc>,
@@ -161,7 +162,9 @@ impl LineContext {
     }
 
     pub(super) fn tail_is_complete(&self) -> bool {
-        self.can_accept_timestamp() && !self.current.missing_heredoc_delimiter
+        self.can_accept_timestamp()
+            && !self.current.redirect_operand_pending
+            && !self.current.missing_heredoc_delimiter
     }
 
     fn scan_line(
@@ -196,8 +199,9 @@ impl LineContext {
         &mut self,
         mut line: &[u8],
     ) {
-        if !self.continued {
+        if !self.continued && self.current.quote.is_none() {
             self.current.command_started = false;
+            self.current.redirect_operand_pending = false;
             self.current.prefix = CommandPrefix::None;
         }
         self.continued = false;
@@ -212,7 +216,12 @@ impl LineContext {
                     self.continued = true;
                     break;
                 }
-                if word_start && self.scan_command_word(line) {
+                if self.current.redirect_operand_pending
+                    && (!is_word_boundary(byte) || process_substitution_starts(line))
+                {
+                    self.current.redirect_operand_pending = false;
+                    self.needs_command = false;
+                } else if word_start && self.scan_command_word(line) {
                     if self.current.compounds.len() > MAX_COMPOUND_DEPTH {
                         self.uncertain = true;
                         return;
@@ -328,9 +337,26 @@ impl LineContext {
                     word_start = false;
                     continue;
                 }
-                b'>' if line.starts_with(b"|") || line.starts_with(b"&") => line = &line[1..],
-                b'<' if line.starts_with(b"&") => line = &line[1..],
-                b'&' if line.starts_with(b">") => line = &line[1..],
+                b'<' if line.starts_with(b"<") && !line.starts_with(b"<<") => {
+                    let (heredoc, rest) = heredoc_delimiter(&line[1..]);
+                    let missing_delimiter = heredoc.is_none();
+                    self.current.start_redirection(missing_delimiter);
+                    if let Some(heredoc) = heredoc {
+                        if self.current.heredocs.len() == MAX_PENDING_HEREDOCS {
+                            self.uncertain = true;
+                            return;
+                        }
+                        self.current.heredocs.push_back(heredoc);
+                        self.needs_command = false;
+                    } else {
+                        self.current.missing_heredoc_delimiter = true;
+                    }
+                    line = rest;
+                }
+                b'<' | b'>' | b'&' if let Some(rest) = redirect_suffix(byte, line) => {
+                    self.current.start_redirection(true);
+                    line = rest;
+                }
                 b'|' | b'&' => {
                     let doubled = matches!(
                         (byte, line.first()),
@@ -353,17 +379,6 @@ impl LineContext {
                             }
                         }
                     }
-                }
-                b'<' if line.starts_with(b"<<") => line = &line[2..], // Here-string.
-                b'<' if line.starts_with(b"<") => {
-                    let (heredoc, rest) = heredoc_delimiter(&line[1..]);
-                    if heredoc.is_some() && self.current.heredocs.len() == MAX_PENDING_HEREDOCS {
-                        self.uncertain = true;
-                        return;
-                    }
-                    self.current.missing_heredoc_delimiter |= heredoc.is_none();
-                    self.current.heredocs.extend(heredoc);
-                    line = rest;
                 }
                 _ => {}
             }
@@ -501,6 +516,36 @@ impl LineContext {
         // Quotes and escapes can contain literal pattern delimiters.
         matches!(byte, b'(' | b')' | b'|' | b'<' | b'>' | b'&' | b';')
     }
+}
+
+impl LexicalContext {
+    fn start_redirection(
+        &mut self,
+        operand_pending: bool,
+    ) {
+        // The target is a word, and a leading redirection also rules out a
+        // reserved word as the command name.
+        self.command_started = true;
+        self.prefix = CommandPrefix::None;
+        self.redirect_operand_pending = operand_pending;
+    }
+}
+
+fn redirect_suffix(
+    byte: u8,
+    line: &[u8],
+) -> Option<&[u8]> {
+    let len = match (byte, line) {
+        (b'<', [b'<', b'<', ..]) | (b'&', [b'>', b'>', ..]) => 2,
+        (b'<', [b'&' | b'>', ..]) | (b'>', [b'>' | b'|' | b'&', ..]) | (b'&', [b'>', ..]) => 1,
+        (b'<' | b'>', _) => 0,
+        _ => return None,
+    };
+    Some(&line[len..])
+}
+
+fn process_substitution_starts(line: &[u8]) -> bool {
+    matches!(line, [b'<' | b'>', b'(', ..])
 }
 
 fn opens_compound(word: &[u8]) -> bool {

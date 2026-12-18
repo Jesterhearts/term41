@@ -422,6 +422,8 @@ fn decode_path_spelling(
     let bash_expansions = syntax == PathCompletionSyntax::ShellEscapes
         && escape_character == '\\'
         && quote != Some('\'');
+    let bash_braces = bash_expansions && quote.is_none();
+    let mut brace_groups: Vec<BraceGroup> = Vec::new();
     let mut out = String::new();
     let mut raw_dir_end = 0;
     let mut chars = raw.char_indices().peekable();
@@ -452,6 +454,7 @@ fn decode_path_spelling(
         {
             return None;
         }
+        let mut escaped = false;
         if escapes && ch == escape_character {
             let &(_, next) = chars.peek()?;
             let escapes_next =
@@ -466,7 +469,11 @@ fn decode_path_spelling(
                 if ch == '\n' {
                     continue;
                 }
+                escaped = true;
             }
+        }
+        if bash_braces && active_bash_brace_expansion(&mut brace_groups, &out, ch, escaped) {
+            return None;
         }
         if is_path_separator(ch) {
             raw_dir_end = offset + ch.len_utf8();
@@ -474,6 +481,60 @@ fn decode_path_spelling(
         out.push(ch);
     }
     Some((out, raw_dir_end))
+}
+
+struct BraceGroup {
+    has_comma: bool,
+    range_start: Option<usize>,
+}
+
+fn active_bash_brace_expansion(
+    groups: &mut Vec<BraceGroup>,
+    decoded: &str,
+    ch: char,
+    escaped: bool,
+) -> bool {
+    match (escaped, ch) {
+        (false, '}') => groups.pop().is_some_and(|group| {
+            group.has_comma
+                || group
+                    .range_start
+                    .is_some_and(|start| is_bash_brace_range(&decoded[start..]))
+        }),
+        (false, '{') => {
+            // A range cannot contain a nested group, and only commas at
+            // this group's depth separate its alternatives.
+            if let Some(parent) = groups.last_mut() {
+                parent.range_start = None;
+            }
+            groups.push(BraceGroup {
+                has_comma: false,
+                range_start: Some(decoded.len() + 1),
+            });
+            false
+        }
+        _ => {
+            if let Some(group) = groups.last_mut() {
+                group.has_comma |= !escaped && ch == ',';
+                if escaped {
+                    group.range_start = None;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn is_bash_brace_range(text: &str) -> bool {
+    let mut parts = text.split("..");
+    let (Some(first), Some(last)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let integer = |part: &str| part.parse::<i64>().is_ok();
+    let letter = |part: &str| matches!(part.as_bytes(), [b'a'..=b'z' | b'A'..=b'Z']);
+    ((integer(first) && integer(last)) || (letter(first) && letter(last)))
+        && parts.next().is_none_or(integer)
+        && parts.next().is_none()
 }
 
 fn quoted_literal_escape(
@@ -1039,6 +1100,46 @@ mod tests {
             assert_eq!(
                 editor.view(&settings).text,
                 format!("{typed}{}", suffix.unwrap_or_default())
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bash_path_completion_rejects_active_braces_and_keeps_literals() {
+        let root = unique_test_dir("brace-expansion");
+        for dir in ["{a,b}", "{1..3}", "{a..z..2}", "{{a,b}}", "{a}", "{a,b"] {
+            let dir = root.join("logs").join(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("report"), []).unwrap();
+        }
+        let settings = path_settings(root.clone());
+        for (typed, suffix) in [
+            ("cat ./logs/{a,b}/re", None),
+            ("cat ./logs/{1..3}/re", None),
+            ("cat ./logs/{a..z..2}/re", None),
+            ("cat ./logs/{{a,b}}/re", None),
+            ("cat ./logs/{a,\\\nb}/re", None),
+            ("cat ./logs/{1.\\\n.3}/re", None),
+            (r"cat ./logs/\{a,b\}/re", Some("port")),
+            (r"cat ./logs/{a\,b}/re", Some("port")),
+            (r"cat ./logs/{\1..3}/re", Some("port")),
+            ("cat './logs/{a,b}/re", Some("port")),
+            ("cat \"./logs/{a,b}/re", Some("port")),
+            ("cat ./logs/{a}/re", Some("port")),
+            ("cat ./logs/{a,b/re", Some("port")),
+        ] {
+            let mut editor = CommandEditor::new();
+            apply_input(&mut editor, EditorInput::Insert(typed.into()), &settings);
+            assert_eq!(
+                editor.path_completion_request(&settings).is_some(),
+                suffix.is_some(),
+                "{typed}"
+            );
+            assert_eq!(
+                editor.displayed_view(&settings).completion.as_deref(),
+                suffix,
+                "{typed}"
             );
         }
         fs::remove_dir_all(root).unwrap();

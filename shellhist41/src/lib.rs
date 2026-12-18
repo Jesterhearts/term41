@@ -1362,6 +1362,33 @@ mod tests {
     }
 
     #[test]
+    fn bash_redirections_do_not_treat_operands_as_reserved_words() {
+        for command in [
+            "> if printf hello",
+            "<while printf hello",
+            "> file if printf hello",
+            "printf hello | >| case cat",
+            "2>> for printf hello",
+            "&>> until printf hello",
+            "<<< select cat",
+            "3<&0 <> if printf hello",
+            "> \\\nif printf hello",
+            "> 'multi\nline' if printf hello",
+            "> \"$(\n#1700000000\nprintf if\n)\" printf hello",
+        ] {
+            let raw =
+                format!("#1699999999\n{command}\n#1700000001\necho next\n#1700000002\necho last\n");
+            for format in [BashHistoryFormat::Timestamped, BashHistoryFormat::Lines] {
+                assert_eq!(
+                    parse_bash_history(raw.as_bytes(), b'#', format),
+                    [command, "echo next", "echo last"],
+                    "{command}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bash_numeric_heredoc_payload_lines_are_not_timestamps() {
         for heredoc in [
             "cat <<'EOF'\n#123\necho example\n#456\nEOF",
