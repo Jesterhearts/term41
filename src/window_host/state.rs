@@ -444,6 +444,7 @@ pub(crate) struct InputState {
     pub(crate) tab_context_menu: Option<TabContextMenu>,
     pub(crate) gutter_popup: Option<renderer::GutterPopup>,
     pub(crate) recording_popup: Option<RecordingPopupView>,
+    pub(crate) recording_close_priority: bool,
     pub(crate) permission_modal: Option<PermissionModal>,
     pub(crate) command_palette: Option<super::CommandPaletteView>,
     pub(crate) window_picker: Option<super::WindowPicker>,
@@ -472,6 +473,8 @@ impl InputState {
             Some(ModalInput::Permission)
         } else if self.history_confirmation.is_some() {
             Some(ModalInput::Confirmation)
+        } else if self.recording_close_priority && self.recording_popup.is_some() {
+            Some(ModalInput::Recording)
         } else if self.window_picker.is_some() {
             Some(ModalInput::WindowPicker)
         } else if self.command_palette.is_some() {
@@ -844,6 +847,26 @@ pub(crate) struct ModalRuntime {
 }
 
 impl ModalRuntime {
+    pub(super) fn recording_close_pending(&self) -> bool {
+        matches!(
+            self.recording_popup,
+            Some(
+                RecordingPopupState::PendingClose { .. }
+                    | RecordingPopupState::FinishingWindow { .. }
+            )
+        )
+    }
+
+    pub(super) fn blocks_recording_start(&self) -> bool {
+        #[cfg(any(target_os = "macos", test))]
+        if self.quit_recording_review.is_some() {
+            return true;
+        }
+        self.recording_close_pending()
+            || matches!(self.confirmation, Some(Confirmation::CloseWindow(_)))
+            || self.pending_close_confirmation.is_some()
+    }
+
     #[cfg(any(target_os = "macos", test))]
     pub(crate) fn reset_quit_recording_review(&mut self) {
         if self.quit_recording_review.take().is_some() {
@@ -1163,6 +1186,7 @@ mod tests {
             tab_context_menu: None,
             gutter_popup: None,
             recording_popup: None,
+            recording_close_priority: false,
             permission_modal: None,
             command_palette: None,
             window_picker: None,

@@ -3745,6 +3745,99 @@ fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn palette_close_click_does_not_follow_the_active_tab_after_exit() {
+    use winit::event::DeviceId;
+    use winit::event::ElementState;
+    use winit::event::MouseButton;
+    use winit::event::WindowEvent;
+
+    use self::test_support::connect_renderer;
+    use self::test_support::deliver_window_messages;
+    use self::test_support::test_tab_pty;
+    use crate::window_host::headless_host;
+    use crate::window_host::read_pty_until;
+    use crate::window_host::run_local_action;
+    use crate::window_host::set_command_palette_query;
+
+    let (mut window, messages) = headless_host();
+    let [first, second] = [TabId(1), TabId(2)];
+    let mut renderer = connect_renderer(&mut window, first);
+    let (first_tab, first_endpoint, mut first_reader) =
+        test_tab_pty(first, "stty raw -echo; printf ready; read line");
+    let (second_tab, second_endpoint, _second_reader) = test_tab_pty(second, "exec cat");
+    let timeout = Duration::from_secs(5);
+    assert_eq!(
+        read_pty_until(&mut first_reader, b"ready", timeout),
+        b"ready"
+    );
+    window.input.endpoints.insert(first, first_endpoint);
+    window.input.endpoints.insert(second, second_endpoint);
+    renderer.accept_startup_tabs(vec![first_tab, second_tab]);
+    renderer.sync_input_state();
+    deliver_window_messages(&mut window, &messages);
+    assert_eq!(window.input.active_tab, Some(first));
+
+    assert!(run_local_action(
+        &mut window,
+        Action::OpenCommandPalette,
+        first
+    ));
+    let row_y = {
+        let mut state = window.render.input_state.lock();
+        let height = state.cell_height;
+        let palette = state.command_palette.as_mut().unwrap();
+        set_command_palette_query(palette, "Close active tab".into());
+        assert_eq!(palette.items[0].action, Action::CloseActiveTab);
+        renderer41::layout::tab_bar_height(height) + 5 * height + 1
+    };
+    window.handle_window_event(
+        WindowEvent::CursorMoved {
+            device_id: DeviceId::dummy(),
+            position: winit::dpi::PhysicalPosition::new(320.0, f64::from(row_y)),
+        },
+        false,
+    );
+    let mouse = |window: &mut crate::window_host::WindowHost, state| {
+        window.handle_window_event(
+            WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state,
+                button: MouseButton::Left,
+            },
+            false,
+        );
+    };
+    mouse(&mut window, ElementState::Pressed);
+    assert!(window.mouse.palette_pressed_row.is_some());
+
+    window
+        .input
+        .endpoints
+        .get_mut(&first)
+        .unwrap()
+        .writer
+        .write(b"\n")
+        .unwrap();
+    read_pty_until(&mut first_reader, b"", timeout);
+    assert!(first_reader.output_ended());
+    renderer.handle_child_exited(first);
+    deliver_window_messages(&mut window, &messages);
+    assert_eq!(window.input.active_tab, Some(second));
+
+    mouse(&mut window, ElementState::Released);
+    renderer.drain_render_events();
+    deliver_window_messages(&mut window, &messages);
+    assert_eq!(window.input.active_tab, Some(second));
+    assert!(window.input.closing_tabs.is_empty());
+    assert!(window.render.input_state.lock().command_palette.is_some());
+
+    mouse(&mut window, ElementState::Pressed);
+    mouse(&mut window, ElementState::Released);
+    assert!(window.input.closing_tabs.contains(&second));
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
     use std::time::Duration;
 

@@ -95,6 +95,148 @@ fn becoming_visible_wakes_the_parked_renderer() {
     assert!(!host.render.thread_handle.redraw_requested());
 }
 
+#[cfg(unix)]
+#[test]
+fn recording_close_review_takes_over_the_palette_until_escape() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use config41::keybindings::Action;
+    use winit::event::WindowEvent;
+    use winit::keyboard::KeyCode;
+    use winit::keyboard::PhysicalKey;
+
+    use super::test_support::press_test_key;
+    use crate::app::AppEvent;
+    use crate::output_recording::RecorderControl;
+    use crate::output_recording::RecordingEnd;
+    use crate::renderer::test_support::connect_renderer;
+    use crate::renderer::test_support::deliver_window_messages;
+    use crate::renderer::test_support::test_tab_pty;
+
+    let (mut host, messages) = headless_host();
+    let first = crate::session::next_tab_id();
+    let second = crate::session::next_tab_id();
+    let mut renderer = connect_renderer(&mut host, first);
+    let (first_tab, mut first_endpoint, _first_reader) = test_tab_pty(first, "exec cat");
+    let (second_tab, second_endpoint, _second_reader) = test_tab_pty(second, "exec cat");
+    let dir = tempfile::tempdir().unwrap();
+    first_endpoint.shell_history.directory = Some(dir.path().to_owned());
+    first_endpoint.shell_history.environment = Some(
+        vec![
+            ("SHELL".into(), "/bin/sh".into()),
+            ("HOME".into(), dir.path().as_os_str().to_owned()),
+            ("PATH".into(), "/usr/bin:/bin".into()),
+        ]
+        .into(),
+    );
+    let recorder = second_endpoint.recorder.clone();
+    let (finished, result) = mpsc::channel();
+    let path = dir.path().join("recordings").join("second.rec");
+    recorder
+        .start(RecorderControl::prepare(path).unwrap(), move |result| {
+            let _ = finished.send(result);
+        })
+        .unwrap();
+    recorder.write_chunk(b"before the close request");
+    host.input.endpoints.insert(first, first_endpoint);
+    host.input.endpoints.insert(second, second_endpoint);
+    renderer.accept_startup_tabs(vec![first_tab, second_tab]);
+    host.handle_window_event(
+        WindowEvent::Resized(winit::dpi::PhysicalSize::new(800, 600)),
+        false,
+    );
+    renderer.drain_render_events();
+    deliver_window_messages(&mut host, &messages);
+    assert_eq!(host.input.active_tab, Some(first));
+
+    let tap = |host: &mut WindowHost, key, code| {
+        press_test_key(host, Key::Named(key), code, false);
+        handle_key_release(host, PhysicalKey::Code(code));
+    };
+    let query = |host: &mut WindowHost, text: &str| {
+        let mut state = host.render.input_state.lock();
+        let palette = state.command_palette.as_mut().unwrap();
+        set_command_palette_query(palette, text.into());
+        palette.items[0].action
+    };
+    open_command_palette(&mut host);
+    assert_eq!(
+        query(&mut host, "Toggle output recording"),
+        Action::ToggleOutputRecording
+    );
+    host.handle_window_event(WindowEvent::CloseRequested, false);
+    renderer.drain_render_events();
+    deliver_window_messages(&mut host, &messages);
+    {
+        let state = host.render.input_state.lock();
+        let geometry = consent_geometry(&state, host.metrics.window_size);
+        let overlays = state.overlays();
+        assert!(matches!(
+            overlays.dialog,
+            Some(renderer41::Dialog::Confirmation(_))
+        ));
+        overlays.resolve().acknowledge_presentation(
+            true,
+            geometry,
+            state.gutter_width as f32,
+            Instant::now(),
+        );
+    }
+    tap(&mut host, NamedKey::Enter, KeyCode::Enter);
+    renderer.drain_render_events();
+    deliver_window_messages(&mut host, &messages);
+    assert_eq!(modal_input_owner(&host), Some(ModalInput::Recording));
+    assert!(matches!(
+        host.render.input_state.lock().overlays().dialog,
+        Some(renderer41::Dialog::Recording(_))
+    ));
+
+    show_recording_start_popup(&mut host, first, dir.path().join("first.rec"));
+    assert!(matches!(
+        &host.modals.recording_popup,
+        Some(RecordingPopupState::PendingClose { tabs }) if tabs == &[first, second]
+    ));
+    tap(&mut host, NamedKey::Escape, KeyCode::Escape);
+    renderer.drain_render_events();
+    deliver_window_messages(&mut host, &messages);
+    assert!(host.modals.recording_popup.is_none());
+    assert!(recorder.is_capturing());
+    assert_eq!(modal_input_owner(&host), Some(ModalInput::CommandPalette));
+
+    assert_eq!(query(&mut host, "New tab"), Action::NewTab);
+    tap(&mut host, NamedKey::Enter, KeyCode::Enter);
+    let timeout = Duration::from_secs(5);
+    let deadline = Instant::now() + timeout;
+    let opened = loop {
+        renderer.drain_render_events();
+        if let Some(message) = messages.try_iter().find_map(|event| match event {
+            AppEvent::Window(_, message @ WindowMessage::OpenInputTab { .. }) => Some(message),
+            AppEvent::Window(_, WindowMessage::NewInputTabFailed { error, .. }) => {
+                panic!("could not launch a new tab: {error}");
+            }
+            _ => None,
+        }) {
+            break message;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "new tab did not launch after Escape"
+        );
+        std::thread::park_timeout(Duration::from_millis(5));
+    };
+    host.handle_message(opened).unwrap();
+    assert_eq!(host.input.endpoints.len(), 3);
+    let active = host.input.active_tab.unwrap();
+    assert!(![first, second].contains(&active));
+    recorder.stop();
+    assert!(matches!(
+        result.recv_timeout(timeout).unwrap().end,
+        RecordingEnd::Complete
+    ));
+}
+
 #[test]
 fn a_late_history_reply_cannot_open_over_the_palette() {
     let (mut host, _) = headless_host();

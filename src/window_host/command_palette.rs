@@ -9,6 +9,8 @@ use nucleo_matcher::pattern::CaseMatching;
 use nucleo_matcher::pattern::Normalization;
 use nucleo_matcher::pattern::Pattern;
 
+use super::TabId;
+
 #[derive(Clone)]
 pub(crate) struct CommandPaletteItem {
     pub(crate) label: String,
@@ -42,9 +44,11 @@ impl CommandPaletteView {
     pub(super) fn press_row(
         &self,
         row: usize,
+        tab: TabId,
     ) -> CommandPalettePress {
         CommandPalettePress {
             row,
+            tab,
             rows_version: self.rows_version.clone(),
         }
     }
@@ -53,17 +57,22 @@ impl CommandPaletteView {
         &mut self,
         row: usize,
         press: CommandPalettePress,
-    ) -> bool {
-        if press.row != row || !Arc::ptr_eq(&press.rows_version, &self.rows_version) {
-            return false;
+        active_tab: Option<TabId>,
+    ) -> Option<TabId> {
+        if active_tab != Some(press.tab)
+            || press.row != row
+            || !Arc::ptr_eq(&press.rows_version, &self.rows_version)
+        {
+            return None;
         }
         self.selected = row;
-        true
+        Some(press.tab)
     }
 }
 
 pub(crate) struct CommandPalettePress {
     row: usize,
+    tab: TabId,
     rows_version: Arc<()>,
 }
 

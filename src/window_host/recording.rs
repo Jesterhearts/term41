@@ -33,7 +33,11 @@ pub(crate) fn update_recording_popup_view(
         host.modals.invalidate_history_lookup();
         super::stop_selection_drag(&mut host.mouse);
     }
-    host.render.input_state.lock().recording_popup = popup;
+    {
+        let mut state = host.render.input_state.lock();
+        state.recording_close_priority = popup.is_some() && host.modals.recording_close_pending();
+        state.recording_popup = popup;
+    }
     host.notify_interaction_changed();
 }
 
@@ -42,8 +46,7 @@ pub(crate) fn show_recording_start_popup(
     tab_id: TabId,
     path: PathBuf,
 ) {
-    #[cfg(any(target_os = "macos", test))]
-    if host.modals.quit_recording_review.is_some() {
+    if host.modals.blocks_recording_start() {
         return;
     }
     let lines = vec![
@@ -61,8 +64,7 @@ pub(crate) fn prepare_recording_start(
     id: TabId,
     path: PathBuf,
 ) {
-    #[cfg(any(target_os = "macos", test))]
-    if host.modals.quit_recording_review.is_some() {
+    if host.modals.blocks_recording_start() {
         return;
     }
     dismiss_recording_popup(
@@ -1489,6 +1491,10 @@ pub(crate) fn dismiss_recording_popup(
     modals.recording_popup = None;
     modals.recording_close_recorders.clear();
     modals.recording_close_failures.clear();
-    render.input_state.lock().recording_popup = None;
+    {
+        let mut state = render.input_state.lock();
+        state.recording_popup = None;
+        state.recording_close_priority = false;
+    }
     notify_interaction_changed(input, render, startup, window);
 }

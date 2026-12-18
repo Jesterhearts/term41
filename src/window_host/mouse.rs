@@ -502,7 +502,7 @@ fn handle_modal_mouse_input(
     } else if owner == ModalInput::WindowPicker {
         super::handle_window_picker_mouse(host, pressed, button);
     } else if owner == ModalInput::CommandPalette && button == MouseButton::Left {
-        let accepted = {
+        let tab = {
             let mut state = host.render.input_state.lock();
             let cell = (state.cell_width as f32, state.cell_height as f32);
             let size = host.metrics.window_size;
@@ -518,15 +518,18 @@ fn handle_modal_mouse_input(
                 Some((palette, row))
             });
             if pressed {
-                host.mouse.palette_pressed_row = hit.map(|(palette, row)| palette.press_row(row));
-                false
+                host.mouse.palette_pressed_row = hit
+                    .zip(host.input.active_tab)
+                    .map(|((palette, row), tab)| palette.press_row(row, tab));
+                None
             } else {
                 let press = host.mouse.palette_pressed_row.take();
-                hit.zip(press)
-                    .is_some_and(|((palette, row), press)| palette.release_row(row, press))
+                hit.zip(press).and_then(|((palette, row), press)| {
+                    palette.release_row(row, press, host.input.active_tab)
+                })
             }
         };
-        if accepted && let Some(tab_id) = host.input.active_tab {
+        if let Some(tab_id) = tab {
             super::handle_command_palette_key(
                 host,
                 tab_id,
