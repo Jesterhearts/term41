@@ -252,6 +252,8 @@ pub type TermSnapshotPublisher = TermSnapshotInput;
 /// `Row` itself.
 #[derive(Debug, Default)]
 pub(crate) struct SnapshotState {
+    // Empty means every row needs the next snapshot's generation. Keep the
+    // allocation so repeated scrolls between snapshots only clear the length.
     row_generations: Vec<u64>,
     // Only the current viewport's grid rows. Status and pinned prompts are
     // synthesized separately and can depend on state outside the grid.
@@ -274,8 +276,7 @@ impl SnapshotState {
         &mut self,
         row: u32,
     ) {
-        let generation = self.next_generation();
-        self.mark_row_with_generation(row, generation);
+        self.mark_rows(row, row);
     }
 
     fn mark_row_with_generation(
@@ -296,14 +297,18 @@ impl SnapshotState {
         end: u32,
     ) {
         let generation = self.next_generation();
+        if self.row_generations.is_empty() {
+            return;
+        }
         for row in start.min(end)..=start.max(end) {
             self.mark_row_with_generation(row, generation);
         }
     }
 
     pub(crate) fn mark_all(&mut self) {
-        let generation = self.next_generation();
-        self.row_generations.fill(generation);
+        // Live geometry checks must reject the old snapshot immediately.
+        self.next_generation();
+        self.row_generations.clear();
     }
 
     pub(crate) fn published_row(
@@ -379,13 +384,11 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
     };
     let reset_cached_rows = terminal.snapshot.shape != Some(shape);
     if reset_cached_rows {
-        let generation = terminal.snapshot.next_generation();
-        terminal.snapshot.row_generations = vec![generation; total_rows as usize];
+        terminal.snapshot.mark_all();
         terminal.snapshot.cached_rows.clear();
         terminal.snapshot.shape = Some(shape);
-    } else {
-        ensure_snapshot_len(&mut terminal.snapshot, total_rows as usize);
     }
+    ensure_snapshot_len(&mut terminal.snapshot, total_rows as usize);
 
     let mut rows = Vec::with_capacity(total_rows as usize);
     debug_span!("copying visible rows").in_scope(|| {
@@ -1511,6 +1514,30 @@ mod tests {
                 .map(|row| row.generation)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn full_invalidation_defers_row_work_until_the_next_snapshot() {
+        let mut term = crate::test_support::TestTerm::new(8, 3, 10, 16, 8);
+        term.process(b"one\r\ntwo\r\nthree");
+        let first = snapshot_terminal(&mut term.inner);
+        for _ in 0..32 {
+            term.inner.invalidate_snapshot_rows();
+            assert!(!term.inner.matches_render_snapshot(&first));
+        }
+        term.process(b"!");
+        assert!(term.inner.snapshot.row_generations.is_empty());
+        let updated = snapshot_terminal(&mut term.inner);
+        assert!(!updated.reset_cached_rows);
+        assert_eq!(snapshot_row_text(&updated.rows[2]), "three!  ");
+        for (old, new) in first.rows.iter().zip(&updated.rows) {
+            assert_ne!(old.generation, new.generation);
+        }
+        term.process(b"\x1b[31mX\x1b[0m");
+        let edited = snapshot_terminal(&mut term.inner);
+        assert!(Arc::ptr_eq(&updated.rows[0], &edited.rows[0]));
+        assert!(Arc::ptr_eq(&updated.rows[1], &edited.rows[1]));
+        assert_eq!(edited.rows[2].fg_source[6], crate::ColorSource::Indexed(1));
     }
 
     #[test]

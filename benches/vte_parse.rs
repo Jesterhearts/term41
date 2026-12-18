@@ -28,6 +28,8 @@ use criterion::criterion_group;
 use criterion::criterion_main;
 use terminal41::Terminal;
 use terminal41::TerminalProcessor;
+use terminal41::publish_terminal_snapshot;
+use terminal41::terminal_snapshot_buffer;
 use vtepp::Parser;
 
 fn ascii_heavy_corpus() -> Vec<u8> {
@@ -135,6 +137,7 @@ fn bench_all(c: &mut Criterion) {
     bench_corpus(c, "mixed", &mixed);
     bench_terminal_corpus(c, "mixed", &mixed);
     bench_slow_states(c);
+    bench_snapshot_updates(c);
 
     if let Some((path, bytes)) = external {
         eprintln!(
@@ -236,6 +239,31 @@ fn process_pty_stream(
     }
     black_box(processor.finish_input(terminal));
     received
+}
+
+fn bench_snapshot_updates(c: &mut Criterion) {
+    let mut group = c.benchmark_group("snapshot_updates");
+    for (name, bytes) in [
+        ("styled_line", b"\r\x1b[31mstatus\x1b[0m".to_vec()),
+        ("scroll", b"log line\r\n".repeat(256)),
+    ] {
+        for rows in [40, 160] {
+            let mut terminal = new_terminal();
+            terminal.resize(120, rows);
+            let mut processor = TerminalProcessor::new();
+            // The alternate screen keeps the published height fixed across
+            // updates.
+            processor.process_bytes(&mut terminal, b"\x1b[?1049h");
+            let (mut publisher, _output) = terminal_snapshot_buffer(&mut terminal);
+            group.bench_function(BenchmarkId::new(name, rows), |b| {
+                b.iter(|| {
+                    black_box(processor.process_bytes(&mut terminal, black_box(&bytes)));
+                    publish_terminal_snapshot(&mut terminal, &mut publisher);
+                });
+            });
+        }
+    }
+    group.finish();
 }
 
 fn bench_slow_states(c: &mut Criterion) {

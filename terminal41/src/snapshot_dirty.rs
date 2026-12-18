@@ -166,6 +166,11 @@ pub(crate) fn snapshot_dirty_scope(
                 }
             }
         },
+        // SGR changes the style used for future writes, leaving existing cells
+        // intact.
+        dispatch::TerminalAction::Csi(CsiAction::Parsed(ParsedCsiAction::Main(
+            MainCsiAction::SetGraphicsRendition { .. },
+        ))) => SnapshotDirtyScope::None,
         dispatch::TerminalAction::Csi(_)
         | dispatch::TerminalAction::Esc(_)
         | dispatch::TerminalAction::Osc(_)
