@@ -178,7 +178,7 @@ struct PendingSurface {
     start_time: Instant,
     size: StartupSize,
     focus_serial: u64,
-    input_events: Vec<CapturedWindowEvent>,
+    input: StartupInput,
 }
 
 struct StartupSize {
@@ -447,6 +447,29 @@ fn can_replay_startup_input(event: &WindowEvent) -> bool {
     )
 }
 
+#[derive(Default)]
+struct StartupInput {
+    events: Vec<CapturedWindowEvent>,
+    last_was_cursor_move: bool,
+}
+
+impl StartupInput {
+    fn record(
+        &mut self,
+        event: CapturedWindowEvent,
+        replay: bool,
+    ) {
+        let cursor_move = matches!(event.event, WindowEvent::CursorMoved { .. });
+        if replay {
+            if cursor_move && self.last_was_cursor_move {
+                self.events.pop();
+            }
+            self.events.push(event);
+        }
+        self.last_was_cursor_move = replay && cursor_move;
+    }
+}
+
 impl PendingWindow {
     pub(super) fn window(&self) -> &Window {
         &self.surface.window
@@ -457,16 +480,17 @@ impl PendingWindow {
         event: CapturedWindowEvent,
         now: Instant,
     ) {
-        match event.event {
-            _ if can_replay_startup_input(&event.event) => self.surface.input_events.push(event),
+        let replay = match event.event {
+            _ if can_replay_startup_input(&event.event) => true,
             WindowEvent::ScaleFactorChanged {
                 scale_factor,
                 inner_size_writer: ref writer,
             } => match &mut self.phase {
                 WindowLaunchPhase::Configuring(config) => {
                     config.scale_changed(&self.surface, scale_factor, writer.clone(), now);
+                    false
                 }
-                WindowLaunchPhase::StartingSession(_) => self.surface.input_events.push(event),
+                WindowLaunchPhase::StartingSession(_) => true,
             },
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 match &mut self.phase {
@@ -483,6 +507,7 @@ impl PendingWindow {
                             }
                             config.resized(size, now);
                         }
+                        false
                     }
                     WindowLaunchPhase::StartingSession(_) => {
                         self.surface
@@ -490,12 +515,13 @@ impl PendingWindow {
                             .update(self.surface.presenter.as_mut(), false);
                         self.surface.size.resize(size, None);
                         self.surface.repaint();
-                        self.surface.input_events.push(event);
+                        true
                     }
                 }
             }
-            _ => {}
-        }
+            _ => false,
+        };
+        self.surface.input.record(event, replay);
     }
 }
 
@@ -794,7 +820,7 @@ fn create_pending_surface(
         start_time,
         size,
         focus_serial,
-        input_events: Vec::new(),
+        input: StartupInput::default(),
     };
     let mut configuration =
         WindowConfiguration::new(prepared, sizing, native_scale, Instant::now());
@@ -1368,7 +1394,11 @@ impl AppHost {
             render_settings,
             mut size,
             focus_serial,
-            input_events,
+            input:
+                StartupInput {
+                    events: input_events,
+                    ..
+                },
             start_time,
         } = surface;
         let SpawnedSession {
@@ -2195,6 +2225,69 @@ mod tests {
             event.deliver(&mut host, false);
             assert_eq!(host.keyboard.lock_keys, keys);
         }
+    }
+
+    #[test]
+    fn startup_coalesces_only_consecutive_cursor_moves() {
+        use winit::dpi::PhysicalPosition;
+        use winit::event::DeviceId;
+        use winit::event::Ime;
+        use winit::keyboard::ModifiersState;
+
+        let device_id = DeviceId::dummy();
+        let move_to = |x| WindowEvent::CursorMoved {
+            device_id,
+            position: PhysicalPosition::new(x, 40.0),
+        };
+        let events = [
+            move_to(1.0),
+            move_to(2.0),
+            WindowEvent::ModifiersChanged(ModifiersState::CONTROL.into()),
+            move_to(3.0),
+            move_to(4.0),
+            WindowEvent::Ime(Ime::Commit("x".into())),
+            move_to(5.0),
+            move_to(6.0),
+            WindowEvent::CursorLeft { device_id },
+            move_to(7.0),
+            WindowEvent::Resized(PhysicalSize::new(800, 600)),
+            move_to(8.0),
+            move_to(9.0),
+            WindowEvent::CursorLeft { device_id },
+        ];
+        let mut input = StartupInput::default();
+        for event in events {
+            let replay = can_replay_startup_input(&event);
+            input.record(CapturedWindowEvent::capture(event, |_| None), replay);
+        }
+        let (mut host, _) = crate::window_host::headless_host();
+        let replayed: Vec<_> = input
+            .events
+            .into_iter()
+            .map(|event| {
+                event.deliver(&mut host, false);
+                (
+                    host.mouse.pos.0,
+                    host.mouse.position_known,
+                    host.keyboard.modifiers,
+                )
+            })
+            .collect();
+        let ctrl = ModifiersState::CONTROL;
+        assert_eq!(
+            replayed,
+            [
+                (2.0, true, ModifiersState::empty()),
+                (2.0, true, ctrl),
+                (4.0, true, ctrl),
+                (4.0, true, ctrl),
+                (6.0, true, ctrl),
+                (6.0, false, ctrl),
+                (7.0, true, ctrl),
+                (9.0, true, ctrl),
+                (9.0, false, ctrl),
+            ]
+        );
     }
 
     #[test]
