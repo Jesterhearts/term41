@@ -805,28 +805,12 @@ fn close_waits_for_a_manual_stop_already_draining_output() {
 #[cfg(all(test, unix))]
 #[test]
 fn close_waits_for_an_already_queued_flush_failure() {
-    use std::io;
-    use std::io::Write;
     use std::time::Duration;
 
     use terminal41::test_support::TestTerm;
 
     use crate::app::AppEvent;
-
-    struct FailingFlush;
-
-    impl Write for FailingFlush {
-        fn write(
-            &mut self,
-            bytes: &[u8],
-        ) -> io::Result<usize> {
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Err(io::Error::other("test flush failure"))
-        }
-    }
+    use crate::output_recording::test_support::failing_flush;
 
     let (mut host, events) = super::test_support::headless_host();
     let (send, actions) = std::sync::mpsc::channel();
@@ -838,8 +822,10 @@ fn close_waits_for_an_already_queued_flush_failure() {
     let recorder = endpoint.recorder.clone();
     host.input.endpoints.insert(id, endpoint);
     let dir = tempfile::tempdir().unwrap();
-    let prepared =
-        PreparedRecording::with_test_writer(dir.path().join("session.rec"), FailingFlush);
+    let prepared = PreparedRecording::with_test_writer(
+        dir.path().join("session.rec"),
+        failing_flush("test flush failure".into()),
+    );
     finish_recording_start(&mut host, id, prepared);
     recorder.stop();
 
@@ -869,32 +855,14 @@ fn close_waits_for_an_already_queued_flush_failure() {
 #[cfg(all(test, unix))]
 #[test]
 fn close_waits_for_an_exited_tabs_pending_flush() {
-    use std::io;
-    use std::io::Write;
     use std::sync::mpsc;
     use std::time::Duration;
 
     use terminal41::test_support::TestTerm;
 
     use crate::app::AppEvent;
+    use crate::output_recording::test_support::blocked_flush;
     use crate::window_host::WindowMessage;
-
-    struct BlockedFlush(mpsc::Sender<()>, mpsc::Receiver<()>);
-
-    impl Write for BlockedFlush {
-        fn write(
-            &mut self,
-            bytes: &[u8],
-        ) -> io::Result<usize> {
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            self.0.send(()).unwrap();
-            self.1.recv_timeout(Duration::from_secs(5)).unwrap();
-            Ok(())
-        }
-    }
 
     let timeout = Duration::from_secs(5);
     let (mut host, events) = super::test_support::headless_host();
@@ -905,18 +873,17 @@ fn close_waits_for_an_exited_tabs_pending_flush() {
         super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
     endpoint.recording_start = RecordingStart::Preparing;
     host.input.endpoints.insert(id, endpoint);
-    let (flushing, started) = mpsc::channel();
-    let (release, blocked) = mpsc::channel();
+    let (writer, gate) = blocked_flush();
     finish_recording_start(
         &mut host,
         id,
-        PreparedRecording::with_test_writer("exited.rec".into(), BlockedFlush(flushing, blocked)),
+        PreparedRecording::with_test_writer("exited.rec".into(), writer),
     );
     finalize_recordings_before_close(&mut host, vec![id]);
     host.input.endpoints[&id]
         .recorder
         .finish_session(RecordingEnd::Complete);
-    started.recv_timeout(timeout).unwrap();
+    gate.started.recv_timeout(timeout).unwrap();
     host.handle_message(WindowMessage::RemoveInputEndpoint(id))
         .unwrap();
 
@@ -926,7 +893,7 @@ fn close_waits_for_an_exited_tabs_pending_flush() {
         Some(RecordingPopupState::FinishingWindow { .. })
     ));
     assert!(actions.try_recv().is_err());
-    release.send(()).unwrap();
+    gate.release.send(Ok(())).unwrap();
     let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) =
         events.recv_timeout(timeout).unwrap()
     else {
@@ -1359,7 +1326,6 @@ fn escape_preserves_the_same_recording_for_tab_and_window_close() {
 #[test]
 fn failed_recording_close_warns_until_the_remaining_flush_finishes() {
     use std::io;
-    use std::io::Write;
     use std::sync::mpsc;
     use std::time::Duration;
     use std::time::Instant;
@@ -1367,20 +1333,7 @@ fn failed_recording_close_warns_until_the_remaining_flush_finishes() {
     use winit::keyboard::Key;
     use winit::keyboard::NamedKey;
 
-    struct Flush(mpsc::Receiver<io::Result<()>>);
-
-    impl Write for Flush {
-        fn write(
-            &mut self,
-            bytes: &[u8],
-        ) -> io::Result<usize> {
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            self.0.recv_timeout(Duration::from_secs(5)).unwrap()
-        }
-    }
+    use crate::output_recording::test_support::blocked_flush;
 
     let timeout = Duration::from_secs(5);
     let enter = Key::Named(NamedKey::Enter);
@@ -1414,19 +1367,19 @@ fn failed_recording_close_warns_until_the_remaining_flush_finishes() {
         }
         let dir = tempfile::tempdir().unwrap();
         let start_flush = |name| {
-            let (release, wait) = mpsc::channel();
+            let (writer, gate) = blocked_flush();
             let (finish, finished) = mpsc::channel();
             let recorder = RecorderControl::new();
             recorder
                 .start(
-                    PreparedRecording::with_test_writer(dir.path().join(name), Flush(wait))
-                        .unwrap(),
+                    PreparedRecording::with_test_writer(dir.path().join(name), writer).unwrap(),
                     move |result| finish.send(result).unwrap(),
                 )
                 .unwrap();
             let closing = recorder.begin_finish().unwrap();
             recorder.stop();
-            (closing, release, finished)
+            gate.started.recv_timeout(timeout).unwrap();
+            (closing, gate.release, finished)
         };
         let (failed, fail, failure) = start_flush("failed.rec");
         let (remaining, release, finished) = start_flush("remaining.rec");

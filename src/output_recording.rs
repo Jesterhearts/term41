@@ -836,6 +836,9 @@ pub(crate) fn next_recording_path() -> Option<PathBuf> {
 }
 
 #[cfg(test)]
+pub(crate) mod test_support;
+
+#[cfg(test)]
 mod tests {
     #[cfg(unix)]
     use pty_pipe41::LaunchCommand;
@@ -844,6 +847,8 @@ mod tests {
     #[cfg(unix)]
     use pty_pipe41::test_support::TEST_GEOMETRY;
 
+    use super::test_support::blocked_flush;
+    use super::test_support::failing_flush;
     use super::*;
 
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1046,10 +1051,58 @@ mod tests {
         assert_eq!(std::fs::read(path).unwrap(), b"tail");
     }
 
+    #[derive(Clone, Default)]
+    struct CapturedBytes(Arc<Mutex<Vec<u8>>>);
+
+    impl CapturedBytes {
+        fn snapshot(&self) -> Vec<u8> {
+            self.0.lock().clone()
+        }
+    }
+
+    impl Write for CapturedBytes {
+        fn write(
+            &mut self,
+            bytes: &[u8],
+        ) -> io::Result<usize> {
+            self.0.lock().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     struct BlockedWriter {
-        started: mpsc::SyncSender<()>,
+        started: Option<mpsc::Sender<()>>,
         release: mpsc::Receiver<()>,
-        bytes: Arc<Mutex<Vec<u8>>>,
+        bytes: CapturedBytes,
+    }
+
+    struct WriteGate {
+        started: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+        bytes: CapturedBytes,
+    }
+
+    fn blocked_writer() -> (BlockedWriter, WriteGate) {
+        let (started, writing) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let bytes = CapturedBytes::default();
+        let writer = BlockedWriter {
+            started: Some(started),
+            release: wait,
+            bytes: bytes.clone(),
+        };
+        (
+            writer,
+            WriteGate {
+                started: writing,
+                release,
+                bytes,
+            },
+        )
     }
 
     impl Write for BlockedWriter {
@@ -1057,12 +1110,11 @@ mod tests {
             &mut self,
             bytes: &[u8],
         ) -> io::Result<usize> {
-            if self.bytes.lock().is_empty() {
-                self.started.send(()).unwrap();
+            if let Some(started) = self.started.take() {
+                started.send(()).unwrap();
                 self.release.recv_timeout(TIMEOUT).unwrap();
             }
-            self.bytes.lock().extend_from_slice(bytes);
-            Ok(bytes.len())
+            self.bytes.write(bytes)
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -1073,16 +1125,10 @@ mod tests {
     #[test]
     fn slow_writer_never_blocks_output_or_stop() {
         for full in [false, true] {
-            let (started, writing) = mpsc::sync_channel(0);
-            let (release, wait) = mpsc::channel();
-            let bytes = Arc::new(Mutex::new(Vec::new()));
-            let (recorder, completed) = recording_with_writer(BlockedWriter {
-                started,
-                release: wait,
-                bytes: bytes.clone(),
-            });
+            let (writer, gate) = blocked_writer();
+            let (recorder, completed) = recording_with_writer(writer);
             recorder.write_chunk(b"first");
-            writing.recv_timeout(TIMEOUT).unwrap();
+            gate.started.recv_timeout(TIMEOUT).unwrap();
             if full {
                 for _ in 0..=RECORDING_QUEUE_CHUNKS {
                     recorder.write_chunk(b"+");
@@ -1092,17 +1138,17 @@ mod tests {
             }
             recorder.stop();
             assert!(completed.try_recv().is_err());
-            release.send(()).unwrap();
+            gate.release.send(()).unwrap();
             let end = completed.recv_timeout(TIMEOUT).unwrap().end;
             if full {
                 assert!(matches!(end, RecordingEnd::WriterBehind));
                 assert_eq!(
-                    *bytes.lock(),
+                    gate.bytes.snapshot(),
                     format!("first{}", "+".repeat(RECORDING_QUEUE_CHUNKS)).as_bytes()
                 );
             } else {
                 assert!(matches!(end, RecordingEnd::Complete));
-                assert_eq!(*bytes.lock(), b"firstlast");
+                assert_eq!(gate.bytes.snapshot(), b"firstlast");
             }
         }
     }
@@ -1112,21 +1158,8 @@ mod tests {
         use winit::keyboard::Key;
         use winit::keyboard::NamedKey;
 
-        struct FailingFlush(String);
-        impl Write for FailingFlush {
-            fn write(
-                &mut self,
-                bytes: &[u8],
-            ) -> io::Result<usize> {
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Err(io::Error::other(self.0.clone()))
-            }
-        }
         let error = "test flush failure ".repeat(100);
-        let (recorder, completed) = recording_with_writer(FailingFlush(error.clone()));
+        let (recorder, completed) = recording_with_writer(failing_flush(error.clone()));
         recorder.write_chunk(b"recorded");
         let closing = recorder.begin_finish().unwrap();
         closing.finish(RecordingEnd::Complete);
@@ -1184,29 +1217,13 @@ mod tests {
 
     #[test]
     fn abandoning_during_a_blocked_flush_reports_a_partial_recording() {
-        struct GatedFlush(mpsc::Sender<()>, mpsc::Receiver<()>);
-        impl Write for GatedFlush {
-            fn write(
-                &mut self,
-                bytes: &[u8],
-            ) -> io::Result<usize> {
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                self.0.send(()).unwrap();
-                self.1.recv_timeout(TIMEOUT).unwrap();
-                Ok(())
-            }
-        }
-        let (flushing, started) = mpsc::channel();
-        let (release, blocked) = mpsc::channel();
-        let (recorder, completed) = recording_with_writer(GatedFlush(flushing, blocked));
+        let (writer, gate) = blocked_flush();
+        let (recorder, completed) = recording_with_writer(writer);
         let (newcomer, newcomer_completed) = recording_with_writer(Vec::<u8>::new());
         recorder.write_chunk(b"prefix");
         let closing = recorder.begin_finish().unwrap();
         closing.finish(RecordingEnd::Complete);
-        started.recv_timeout(TIMEOUT).unwrap();
+        gate.started.recv_timeout(TIMEOUT).unwrap();
         assert!(closing.is_busy());
         closing.abandon();
         assert!(newcomer.is_busy());
@@ -1222,7 +1239,7 @@ mod tests {
                 .0
                 .load(Ordering::Acquire)
         );
-        release.send(()).unwrap();
+        gate.release.send(Ok(())).unwrap();
         assert!(matches!(
             completed.recv_timeout(TIMEOUT).unwrap().end,
             RecordingEnd::Abandoned
@@ -1258,13 +1275,15 @@ mod tests {
 
     #[test]
     fn size_limit_is_reported_separately_from_manual_stop() {
-        let (recorder, completed) = recording_with_writer(io::sink());
+        let bytes = CapturedBytes::default();
+        let (recorder, completed) = recording_with_writer(bytes.clone());
         recorder.state.lock().active.as_mut().unwrap().remaining = 3;
         recorder.write_chunk(b"limited");
         assert!(matches!(
             completed.recv_timeout(TIMEOUT).unwrap().end,
             RecordingEnd::SizeLimit
         ));
+        assert_eq!(bytes.snapshot(), b"lim");
     }
 
     #[cfg(unix)]
@@ -1297,14 +1316,8 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let (writing, wait_for_write) = mpsc::sync_channel(0);
-        let (allow_write, writer_gate) = mpsc::channel();
-        let (recorder, completed) = recording_with_writer(BlockedWriter {
-            started: writing,
-            release: writer_gate,
-            bytes: bytes.clone(),
-        });
+        let (writer, gate) = blocked_writer();
+        let (recorder, completed) = recording_with_writer(writer);
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal);
         let (captured, wait) = mpsc::channel();
@@ -1330,13 +1343,13 @@ mod tests {
             )
             .unwrap();
         wait.recv_timeout(TIMEOUT).unwrap();
-        wait_for_write.recv_timeout(TIMEOUT).unwrap();
+        gate.started.recv_timeout(TIMEOUT).unwrap();
         drop(worker);
         release.send(()).unwrap();
-        allow_write.send(()).unwrap();
+        gate.release.send(()).unwrap();
         let result = completed.recv_timeout(TIMEOUT).unwrap();
         assert!(matches!(result.end, RecordingEnd::TerminalClosed));
-        assert_eq!(*bytes.lock(), expected);
+        assert_eq!(gate.bytes.snapshot(), expected);
         assert!(
             crate::window_host::recording_result_message(&result).contains("Partial recording")
         );
