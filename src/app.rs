@@ -56,6 +56,7 @@ mod wayland_tab_drag;
 use launch::LocalWindowPreparation;
 use launch::PendingPresentation;
 use launch::PendingWindow;
+use launch::PreparationDeadline;
 use launch::PreparedWindow;
 use launch::SpawnedSession;
 use launch::WindowPreparation;
@@ -297,16 +298,18 @@ struct PendingMove {
     restore: Option<crate::window_host::TabRestore>,
     source_focus: Option<u64>,
     target_focus: Option<u64>,
+    preparation: Option<tab_move::MovePreparation>,
     // The destination renderer returns the tab here if it stops before commit.
     attachment: Option<(WindowAddress, Arc<TabAttachment>)>,
     presentation: tab_move::MovePresentation,
 }
 
 struct AppHost {
-    next_local_preparation: u64,
+    next_window_preparation: u64,
     preparing_local_windows: HashMap<u64, LocalWindowPreparation>,
     local_preparation_workers: Arc<AtomicUsize>,
-    preparing_launches: HashSet<LaunchId>,
+    preparing_launches: HashMap<LaunchId, PreparationDeadline>,
+    broker_preparation_workers: Arc<AtomicUsize>,
     pending_windows: HashMap<WindowId, PendingWindow>,
     pending_presentations: HashMap<WindowAddress, PendingPresentation>,
     server: Option<Server>,
@@ -410,10 +413,11 @@ impl AppHost {
         start_time: Instant,
     ) -> Self {
         Self {
-            next_local_preparation: 0,
+            next_window_preparation: 0,
             preparing_local_windows: HashMap::new(),
             local_preparation_workers: Arc::default(),
-            preparing_launches: HashSet::new(),
+            preparing_launches: HashMap::new(),
+            broker_preparation_workers: Arc::default(),
             pending_windows: HashMap::new(),
             pending_presentations: HashMap::new(),
             server,
@@ -617,7 +621,6 @@ impl AppHost {
 
     fn handle_window_lifecycle(
         &mut self,
-        event_loop: &ActiveEventLoop,
         address: WindowAddress,
         event: WindowLifecycleEvent,
     ) {
@@ -646,7 +649,7 @@ impl AppHost {
                 self.begin_tab_move(address, tab, destination.into());
             }
             (DropTab(tab, position), Some(_)) => self.drop_tab(address, tab, position),
-            (TabDetached(id, tab), Some(_)) => self.finish_tab_detach(event_loop, address, id, tab),
+            (TabDetached(id, tab), Some(_)) => self.finish_tab_detach(address, id, tab),
             (TabAttached { id, activated_at }, Some(_)) => {
                 self.finish_tab_attach(address, id, activated_at);
             }
@@ -842,7 +845,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 self.handle_session_prepared(event_loop, address, spawned);
             }
             AppEvent::WindowLifecycle(address, event) => {
-                self.handle_window_lifecycle(event_loop, address, event);
+                self.handle_window_lifecycle(address, event);
             }
             AppEvent::Window(address, message) => {
                 if let Some(host) = self.live_window_mut(address)
@@ -922,6 +925,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
         self.advance_quit();
         let now = Instant::now();
         self.advance_pending_window_launches(now);
+        self.expire_move_preparations(now);
         self.recover_unpresented_moves();
         let finishing_windows = self.windows_finished();
         let clipboard_pending =
@@ -961,6 +965,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
             .into_iter()
             .chain(self.show_pending_toast())
             .chain(self.next_window_launch_deadline())
+            .chain(self.next_move_preparation_deadline())
             .min();
         let deadline = deadline
             .into_iter()

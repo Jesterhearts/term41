@@ -65,6 +65,7 @@ use crate::window_host::initial_window_size;
 pub(crate) enum WindowPreparation {
     Broker(LaunchId),
     Local(u64),
+    Transfer { tab: TabId, request: u64 },
 }
 
 pub(super) enum WindowRequester {
@@ -113,7 +114,7 @@ pub(crate) struct PreparedWindow {
     font_system: FontSystem,
     render_thread_handle: Arc<term41::RenderWake>,
     tab_id: TabId,
-    position: Option<WindowPosition>,
+    pub(super) position: Option<WindowPosition>,
     command: Option<Option<LaunchCommand>>,
     #[cfg(target_os = "linux")]
     activation: DesktopActivation,
@@ -682,6 +683,7 @@ fn prepare_forwarded_window(
 
 fn prepare_local_window(
     launch: session::SessionLaunch,
+    start: WindowStart,
     stopped: &dyn Fn() -> bool,
     events: WindowEventSender,
 ) -> io::Result<PreparedWindow> {
@@ -691,18 +693,20 @@ fn prepare_local_window(
     }
     Ok(prepare_window(
         launch.cwd,
-        WindowStart::Session(None),
+        start,
         launch.environment,
         launch.umask,
         events,
     ))
 }
 
-const LOCAL_PREPARATION_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const LOCAL_PREPARATION_TIMEOUT: Duration = Duration::from_secs(10);
 const LOCAL_SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LOCAL_PREPARATION_WORKERS: usize = 8;
+const MAX_BROKER_PREPARATION_WORKERS: usize = 8;
 const MAX_SESSION_WORKERS_PER_ORIGIN: usize = 8;
 const CONFIGURE_SETTLE_TIME: Duration = Duration::from_millis(50);
+const PREPARATION_WORKERS_BUSY: &str = "Too many window preparations are still running";
 
 fn requested_window_size(
     prepared: &PreparedWindow,
@@ -1028,9 +1032,16 @@ struct WindowWorkerLifetime(Arc<AtomicUsize>);
 
 impl WindowWorkerLifetime {
     fn reserve_session(workers: &Arc<AtomicUsize>) -> Option<Self> {
+        Self::reserve(workers, MAX_SESSION_WORKERS_PER_ORIGIN)
+    }
+
+    fn reserve(
+        workers: &Arc<AtomicUsize>,
+        limit: usize,
+    ) -> Option<Self> {
         workers
             .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                (count < MAX_SESSION_WORKERS_PER_ORIGIN).then_some(count + 1)
+                (count < limit).then_some(count + 1)
             })
             .ok()?;
         Some(Self(workers.clone()))
@@ -1045,11 +1056,24 @@ impl Drop for WindowWorkerLifetime {
 
 pub(super) struct LocalWindowPreparation {
     requester: WindowProxy,
-    deadline: Instant,
+    task: PreparationDeadline,
+}
+
+pub(super) struct PreparationDeadline {
+    pub(super) deadline: Instant,
     canceled: Arc<AtomicBool>,
 }
 
-impl Drop for LocalWindowPreparation {
+impl PreparationDeadline {
+    pub(super) fn new(deadline: Instant) -> Self {
+        Self {
+            deadline,
+            canceled: Arc::default(),
+        }
+    }
+}
+
+impl Drop for PreparationDeadline {
     fn drop(&mut self) {
         self.canceled.store(true, Ordering::Release);
     }
@@ -1058,13 +1082,18 @@ impl Drop for LocalWindowPreparation {
 fn start_window_preparation(
     preparation: WindowPreparation,
     start_time: Instant,
-    deadline: Instant,
-    canceled: impl Fn() -> bool + Send + 'static,
+    task: &PreparationDeadline,
+    lifetime: WindowWorkerLifetime,
     events: WindowEventSender,
     prepare: impl FnOnce(&dyn Fn() -> bool) -> io::Result<PreparedWindow> + Send + 'static,
 ) -> io::Result<()> {
+    let deadline = task.deadline;
+    let canceled = task.canceled.clone();
     runtime41::spawn_blocking(move || {
-        let stopped = || Instant::now() >= deadline || canceled();
+        // The request can expire while the worker is blocked. Only the worker
+        // can release its slot.
+        let _lifetime = lifetime;
+        let stopped = || Instant::now() >= deadline || canceled.load(Ordering::Acquire);
         if stopped() {
             return;
         }
@@ -1146,17 +1175,28 @@ impl AppHost {
             LaunchStage::Queued,
             LaunchStage::Preparing,
         ) {
+            let Some(lifetime) = WindowWorkerLifetime::reserve(
+                &self.broker_preparation_workers,
+                MAX_BROKER_PREPARATION_WORKERS,
+            ) else {
+                self.reply_to_window_request(
+                    &requester,
+                    LaunchReply::Failed(PREPARATION_WORKERS_BUSY.into()),
+                );
+                return;
+            };
             let events = self.proxy.clone();
+            let task = PreparationDeadline::new(id.deadline);
             match start_window_preparation(
                 WindowPreparation::Broker(id),
                 Instant::now(),
-                id.deadline,
-                || false,
+                &task,
+                lifetime,
                 self.proxy.clone(),
                 move |_| Ok(prepare_forwarded_window(launch, events)),
             ) {
                 Ok(()) => {
-                    self.preparing_launches.insert(id);
+                    self.preparing_launches.insert(id, task);
                 }
                 Err(error) => {
                     self.reply_to_window_request(&requester, LaunchReply::Failed(error.to_string()))
@@ -1175,7 +1215,7 @@ impl AppHost {
         #[cfg(target_os = "macos")]
         self.advance_quit();
         let requester = match preparation {
-            WindowPreparation::Broker(id) if self.preparing_launches.remove(&id) => {
+            WindowPreparation::Broker(id) if self.preparing_launches.remove(&id).is_some() => {
                 WindowRequester::Broker(id)
             }
             WindowPreparation::Local(id) => {
@@ -1183,6 +1223,10 @@ impl AppHost {
                     return;
                 };
                 requester
+            }
+            WindowPreparation::Transfer { tab, request } => {
+                self.finish_move_preparation(event_loop, tab, request, start_time, prepared);
+                return;
             }
             _ => return,
         };
@@ -1316,7 +1360,7 @@ impl AppHost {
     ) {
         let events = self.proxy.clone();
         self.prepare_local_window_async(requester, move |stopped| {
-            prepare_local_window(launch, stopped, events)
+            prepare_local_window(launch, WindowStart::Session(None), stopped, events)
         });
     }
 
@@ -1324,7 +1368,7 @@ impl AppHost {
     pub(super) fn cancel_pending_windows_for_quit(&mut self) {
         self.initial_launch = None;
         self.preparing_local_windows.clear();
-        for id in self.preparing_launches.drain() {
+        for (id, _) in self.preparing_launches.drain() {
             if let Some(server) = &self.server {
                 server.complete(id, LaunchReply::Retry);
             }
@@ -1335,16 +1379,44 @@ impl AppHost {
         }
     }
 
-    pub(super) fn open_window(
+    pub(super) fn start_transfer_preparation(
+        &self,
+        request: u64,
+        id: TabId,
+        position: Option<WindowPosition>,
+        launch: session::SessionLaunch,
+        start_time: Instant,
+        task: &PreparationDeadline,
+    ) -> io::Result<()> {
+        let lifetime = WindowWorkerLifetime::reserve(
+            &self.local_preparation_workers,
+            MAX_LOCAL_PREPARATION_WORKERS,
+        )
+        .ok_or_else(|| io::Error::other(PREPARATION_WORKERS_BUSY))?;
+        let events = self.proxy.clone();
+        start_window_preparation(
+            WindowPreparation::Transfer { tab: id, request },
+            start_time,
+            task,
+            lifetime,
+            self.proxy.clone(),
+            move |stopped| {
+                prepare_local_window(
+                    launch,
+                    WindowStart::Transfer { id, position },
+                    stopped,
+                    events,
+                )
+            },
+        )
+    }
+
+    pub(super) fn open_transfer_window(
         &mut self,
         event_loop: &ActiveEventLoop,
-        cwd: Option<PathBuf>,
-        start: WindowStart,
-        environment: Option<LaunchEnvironment>,
-        umask: Option<u16>,
+        prepared: PreparedWindow,
         start_time: Instant,
     ) -> Result<WindowAddress, Box<dyn std::error::Error>> {
-        let prepared = prepare_window(cwd, start, environment, umask, self.proxy.clone());
         create_pending_surface(
             event_loop,
             prepared,
@@ -1838,7 +1910,7 @@ impl AppHost {
         now: Instant,
     ) {
         let server = self.server.as_ref();
-        self.preparing_launches.retain(|&id| {
+        self.preparing_launches.retain(|&id, _| {
             if now < id.deadline {
                 return true;
             }
@@ -1914,12 +1986,12 @@ impl AppHost {
         self.pending_presentations
             .values()
             .filter_map(PendingPresentation::broker)
-            .chain(self.preparing_launches.iter().copied())
+            .chain(self.preparing_launches.keys().copied())
             .map(|id| id.deadline)
             .chain(
                 self.preparing_local_windows
                     .values()
-                    .map(|pending| pending.deadline),
+                    .map(|pending| pending.task.deadline),
             )
             .chain(
                 self.pending_windows
@@ -1938,35 +2010,30 @@ impl AppHost {
         if self.quit.committed() {
             return;
         }
-        let workers = &self.local_preparation_workers;
-        if workers.load(Ordering::Acquire) >= MAX_LOCAL_PREPARATION_WORKERS {
+        let Some(lifetime) = WindowWorkerLifetime::reserve(
+            &self.local_preparation_workers,
+            MAX_LOCAL_PREPARATION_WORKERS,
+        ) else {
             self.reply_to_window_request(
                 &WindowRequester::Local(requester),
-                LaunchReply::Failed("Too many window preparations are still running".into()),
+                LaunchReply::Failed(PREPARATION_WORKERS_BUSY.into()),
             );
             return;
-        }
-        let id = self.next_local_preparation;
-        self.next_local_preparation += 1;
+        };
+        let id = self.next_window_preparation;
+        self.next_window_preparation += 1;
         let start_time = Instant::now();
         let pending = LocalWindowPreparation {
             requester: requester.clone(),
-            deadline: start_time + LOCAL_PREPARATION_TIMEOUT,
-            canceled: Arc::default(),
+            task: PreparationDeadline::new(start_time + LOCAL_PREPARATION_TIMEOUT),
         };
-        let canceled = pending.canceled.clone();
-        workers.fetch_add(1, Ordering::AcqRel);
-        let lifetime = WindowWorkerLifetime(workers.clone());
         match start_window_preparation(
             WindowPreparation::Local(id),
             start_time,
-            pending.deadline,
-            move || canceled.load(Ordering::Acquire),
+            &pending.task,
+            lifetime,
             self.proxy.clone(),
-            move |stopped| {
-                let _lifetime = lifetime;
-                prepare(stopped)
-            },
+            prepare,
         ) {
             Ok(()) => {
                 self.preparing_local_windows.insert(id, pending);
@@ -1985,7 +2052,7 @@ impl AppHost {
     ) -> Option<WindowRequester> {
         let pending = self.preparing_local_windows.remove(&id)?;
         let requester = WindowRequester::Local(pending.requester.clone());
-        if now < pending.deadline {
+        if now < pending.task.deadline {
             Some(requester)
         } else {
             self.reply_to_window_request(
@@ -2003,7 +2070,7 @@ impl AppHost {
         let expired: Vec<_> = self
             .preparing_local_windows
             .iter()
-            .filter_map(|(&id, pending)| (now >= pending.deadline).then_some(id))
+            .filter_map(|(&id, pending)| (now >= pending.task.deadline).then_some(id))
             .collect();
         for id in expired {
             self.finish_local_preparation(id, now);
@@ -2091,8 +2158,10 @@ mod tests {
             0,
             LocalWindowPreparation {
                 requester,
-                deadline: now + LOCAL_PREPARATION_TIMEOUT,
-                canceled: canceled.clone(),
+                task: PreparationDeadline {
+                    deadline: now + LOCAL_PREPARATION_TIMEOUT,
+                    canceled: canceled.clone(),
+                },
             },
         );
 
@@ -2120,8 +2189,10 @@ mod tests {
             0,
             LocalWindowPreparation {
                 requester,
-                deadline: now,
-                canceled: canceled.clone(),
+                task: PreparationDeadline {
+                    deadline: now,
+                    canceled: canceled.clone(),
+                },
             },
         );
         app.close_window(source.id, Ok(()));
@@ -2133,6 +2204,53 @@ mod tests {
         assert!(app.finish_local_preparation(0, now).is_none());
         assert_eq!(app.exit_status, ExitCode::FAILURE);
         assert!(replies.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_expired_broker_preparation_keeps_its_worker_slot_until_it_exits() {
+        let now = Instant::now();
+        let (events, _) = mpsc::channel();
+        let mut app = AppHost::new(WindowEventSender::Headless(events), None, None, now);
+        let workers = app.broker_preparation_workers.clone();
+        let limit = MAX_BROKER_PREPARATION_WORKERS;
+        let _other_workers: Vec<_> = (1..limit)
+            .map(|_| WindowWorkerLifetime::reserve(&workers, limit).unwrap())
+            .collect();
+        let lifetime = WindowWorkerLifetime::reserve(&workers, limit).unwrap();
+        let deadline = now + LOCAL_PREPARATION_TIMEOUT;
+        let id = LaunchId::with_deadline(deadline);
+        let task = PreparationDeadline::new(deadline);
+        let (events, replies) = mpsc::channel();
+        let (started, running) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        start_window_preparation(
+            WindowPreparation::Broker(id),
+            now,
+            &task,
+            lifetime,
+            WindowEventSender::Headless(events),
+            move |_| {
+                started.send(()).unwrap();
+                blocked.recv_timeout(timeout).unwrap();
+                Err(io::Error::other("late preparation result"))
+            },
+        )
+        .unwrap();
+        app.preparing_launches.insert(id, task);
+        running.recv_timeout(timeout).unwrap();
+
+        app.expire_forwarded_windows(deadline);
+        assert!(app.preparing_launches.is_empty());
+        assert_eq!(app.next_window_launch_deadline(), None);
+        assert!(WindowWorkerLifetime::reserve(&workers, limit).is_none());
+
+        release.send(()).unwrap();
+        assert!(matches!(
+            replies.recv_timeout(timeout),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+        assert!(WindowWorkerLifetime::reserve(&workers, limit).is_some());
     }
 
     #[test]
@@ -2442,8 +2560,11 @@ mod tests {
             Err(io::Error::other("late preparation result"))
         });
         running.recv_timeout(timeout).unwrap();
-        app.preparing_launches
-            .insert(LaunchId::with_deadline(now + LOCAL_PREPARATION_TIMEOUT));
+        let deadline = now + LOCAL_PREPARATION_TIMEOUT;
+        app.preparing_launches.insert(
+            LaunchId::with_deadline(deadline),
+            PreparationDeadline::new(deadline),
+        );
 
         app.quit.request();
         app.advance_quit();
@@ -3319,8 +3440,13 @@ mod tests {
             else {
                 panic!("expected follow-up window launch");
             };
-            let mut follow_up =
-                prepare_local_window(launch, &|| false, wallpaper_test_events()).unwrap();
+            let mut follow_up = prepare_local_window(
+                launch,
+                WindowStart::Session(None),
+                &|| false,
+                wallpaper_test_events(),
+            )
+            .unwrap();
             follow_up
                 .render_thread_handle
                 .set(thread::current())

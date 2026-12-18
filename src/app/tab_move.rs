@@ -6,11 +6,15 @@ use winit::event_loop::ActiveEventLoop;
 use super::AppHost;
 use super::PendingMove;
 use super::WindowAddress;
-use super::launch::WindowStart;
+use super::launch::LOCAL_PREPARATION_TIMEOUT;
+use super::launch::PreparationDeadline;
+use super::launch::PreparedWindow;
 use super::launch::presentation_failure;
 use super::tab_drop::WindowPosition;
+use crate::instance::LaunchReply;
 use crate::session::SessionView;
 use crate::window_host::DetachedTab;
+use crate::window_host::Tab;
 use crate::window_host::TabAttachment;
 use crate::window_host::TabDestination;
 use crate::window_host::TabId;
@@ -25,6 +29,13 @@ pub(super) enum MoveDestination {
         window: WindowAddress,
         before: Option<TabId>,
     },
+}
+
+pub(super) struct MovePreparation {
+    // A late worker can finish after another attempt to move the same tab.
+    request: u64,
+    task: PreparationDeadline,
+    tab: Tab,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -140,6 +151,7 @@ impl AppHost {
                     restore: None,
                     source_focus,
                     target_focus,
+                    preparation: None,
                     attachment: None,
                     presentation: MovePresentation::NotWaiting,
                 },
@@ -149,55 +161,14 @@ impl AppHost {
 
     pub(super) fn finish_tab_detach(
         &mut self,
-        event_loop: &ActiveEventLoop,
         source: WindowAddress,
         id: TabId,
         tab: Option<DetachedTab>,
-    ) {
-        self.attach_detached_tab(source, id, tab, |host, position| {
-            let window = &host.windows[&source.id];
-            let launch = window
-                .input
-                .endpoints
-                .get(&id)
-                .map(|endpoint| crate::window_host::input::launch_from_endpoint(endpoint, None))
-                .unwrap_or_default();
-            let cwd = launch.directory_source.and_then(|source| {
-                source
-                    .foreground
-                    .working_directory()
-                    .or(source.reported)
-                    .or(source.initial)
-                    .or(source.home)
-            });
-            match host.open_window(
-                event_loop,
-                cwd,
-                WindowStart::Transfer { id, position },
-                launch.environment,
-                launch.umask,
-                Instant::now(),
-            ) {
-                Ok(window) => window,
-                Err(error) => {
-                    warn!("failed to open window for moved tab: {error}");
-                    source
-                }
-            }
-        });
-    }
-
-    fn attach_detached_tab(
-        &mut self,
-        source: WindowAddress,
-        id: TabId,
-        tab: Option<DetachedTab>,
-        open_target: impl FnOnce(&mut Self, Option<WindowPosition>) -> WindowAddress,
     ) {
         if self
             .pending_moves
             .get(&id)
-            .is_none_or(|pending| pending.source != source)
+            .is_none_or(|pending| pending.source != source || pending.restore.is_some())
         {
             return;
         }
@@ -213,19 +184,137 @@ impl AppHost {
             self.restore_tab(id, pending, Arc::new(TabAttachment::new(tab)));
             return;
         }
-        if tab.terminal_thread.has_failed() && tab.route.presented.lock().is_none() {
+        if !can_present_moved_tab(&tab) {
             self.restore_tab(id, pending, Arc::new(TabAttachment::new(tab)));
             return;
         }
-        let (target, before, focus_generation) = match pending.destination {
-            MoveDestination::Existing { window, before } => (window, before, pending.target_focus),
-            MoveDestination::NewWindow(position) => (open_target(self, position), None, None),
-        };
-        let tab = Arc::new(TabAttachment::new(tab));
-        if target == source {
-            self.restore_tab(id, pending, tab);
-            return;
+        match pending.destination {
+            MoveDestination::Existing { window, before } => {
+                let focus = pending.target_focus;
+                self.attach_moved_tab(id, pending, tab, window, before, focus);
+            }
+            MoveDestination::NewWindow(position) => {
+                let launch = self
+                    .live_window(source)
+                    .and_then(|host| host.input.endpoints.get(&id))
+                    .map(|endpoint| crate::window_host::input::launch_from_endpoint(endpoint, None))
+                    .unwrap_or_default();
+                let request = self.next_window_preparation;
+                self.next_window_preparation += 1;
+                let start_time = Instant::now();
+                let task = PreparationDeadline::new(start_time + LOCAL_PREPARATION_TIMEOUT);
+                match self
+                    .start_transfer_preparation(request, id, position, launch, start_time, &task)
+                {
+                    Ok(()) => {
+                        pending.preparation = Some(MovePreparation { request, task, tab });
+                        self.pending_moves.insert(id, pending);
+                    }
+                    Err(error) => {
+                        warn!("failed to prepare window for moved tab: {error}");
+                        self.restore_tab(id, pending, Arc::new(TabAttachment::new(tab)));
+                    }
+                }
+            }
         }
+    }
+
+    pub(super) fn finish_move_preparation(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        id: TabId,
+        request: u64,
+        start_time: Instant,
+        prepared: Result<Box<PreparedWindow>, LaunchReply>,
+    ) {
+        let Some((pending, tab, prepared)) =
+            self.resolve_move_preparation(id, request, Instant::now(), prepared)
+        else {
+            return;
+        };
+        match self.open_transfer_window(event_loop, *prepared, start_time) {
+            Ok(target) => self.attach_moved_tab(id, pending, tab, target, None, None),
+            Err(error) => {
+                warn!("failed to open window for moved tab: {error}");
+                self.restore_tab(id, pending, Arc::new(TabAttachment::new(tab)));
+            }
+        }
+    }
+
+    fn resolve_move_preparation(
+        &mut self,
+        id: TabId,
+        request: u64,
+        now: Instant,
+        prepared: Result<Box<PreparedWindow>, LaunchReply>,
+    ) -> Option<(PendingMove, Tab, Box<PreparedWindow>)> {
+        let preparation = self.pending_moves.get(&id)?.preparation.as_ref()?;
+        if preparation.request != request {
+            return None;
+        }
+        let (pending, MovePreparation { task, tab, .. }) = self.take_move_preparation(id);
+        if now >= task.deadline {
+            warn!("timed out preparing window for moved tab");
+        } else {
+            match prepared {
+                Ok(prepared) if can_present_moved_tab(&tab) => {
+                    return Some((pending, tab, prepared));
+                }
+                Ok(_) => {}
+                Err(LaunchReply::Failed(error)) => {
+                    warn!("failed to prepare window for moved tab: {error}");
+                }
+                Err(_) => unreachable!("window preparation only returns failure replies"),
+            }
+        }
+        self.restore_tab(id, pending, Arc::new(TabAttachment::new(tab)));
+        None
+    }
+
+    fn take_move_preparation(
+        &mut self,
+        id: TabId,
+    ) -> (PendingMove, MovePreparation) {
+        let mut pending = self.pending_moves.remove(&id).expect("preparing move");
+        let preparation = pending.preparation.take().expect("active move preparation");
+        (pending, preparation)
+    }
+
+    pub(super) fn next_move_preparation_deadline(&self) -> Option<Instant> {
+        self.pending_moves
+            .values()
+            .filter_map(|pending| Some(pending.preparation.as_ref()?.task.deadline))
+            .min()
+    }
+
+    pub(super) fn expire_move_preparations(
+        &mut self,
+        now: Instant,
+    ) {
+        let expired: Vec<_> = self
+            .pending_moves
+            .iter()
+            .filter_map(|(&id, pending)| {
+                (now >= pending.preparation.as_ref()?.task.deadline).then_some(id)
+            })
+            .collect();
+        for id in expired {
+            let (pending, MovePreparation { tab, .. }) = self.take_move_preparation(id);
+            warn!("timed out preparing window for moved tab");
+            self.restore_tab(id, pending, Arc::new(TabAttachment::new(tab)));
+        }
+    }
+
+    fn attach_moved_tab(
+        &mut self,
+        id: TabId,
+        mut pending: PendingMove,
+        tab: Tab,
+        target: WindowAddress,
+        before: Option<TabId>,
+        focus_generation: Option<u64>,
+    ) {
+        let tab = Arc::new(TabAttachment::new(tab));
         if self.send_transfer(
             target,
             TabTransfer::Attach {
@@ -516,6 +605,15 @@ impl AppHost {
 
     #[cfg(any(target_os = "macos", test))]
     pub(super) fn return_unpresented_moves_for_quit(&mut self) {
+        let preparing: Vec<_> = self
+            .pending_moves
+            .iter()
+            .filter_map(|(&id, pending)| pending.preparation.as_ref().map(|_| id))
+            .collect();
+        for id in preparing {
+            let (pending, MovePreparation { tab, .. }) = self.take_move_preparation(id);
+            self.restore_tab(id, pending, Arc::new(TabAttachment::new(tab)));
+        }
         for (&id, pending) in &mut self.pending_moves {
             if pending.presentation != MovePresentation::Waiting {
                 continue;
@@ -599,6 +697,10 @@ impl AppHost {
     }
 }
 
+fn can_present_moved_tab(tab: &Tab) -> bool {
+    !tab.terminal_thread.has_failed() || tab.route.presented.lock().is_some()
+}
+
 fn install_moved_endpoint(
     host: &mut WindowHost,
     id: TabId,
@@ -625,11 +727,11 @@ mod tests {
     use crate::app::AppEvent;
     use crate::app::WindowEventSender;
     use crate::app::WindowLifecycleEvent;
+    use crate::app::launch::WindowPreparation;
     use crate::renderer::RenderHost;
     use crate::renderer::test_support::connect_renderer;
     use crate::renderer::test_support::fail_terminal_worker;
     use crate::renderer::test_support::test_tab_pty;
-    use crate::window_host::Tab;
     use crate::window_host::TabMessage;
     use crate::window_host::TabRecordingClose;
     use crate::window_host::headless_host;
@@ -805,7 +907,7 @@ mod tests {
                     _ => None,
                 })
                 .unwrap();
-            app.attach_detached_tab(origin, moved, Some(detached), |_, _| unreachable!());
+            app.finish_tab_detach(origin, moved, Some(detached));
             if matches!(select, BeforeAttach | BeforeAttachPending) {
                 select_next(&mut app);
                 if matches!(select, BeforeAttach) {
@@ -960,10 +1062,81 @@ mod tests {
         let detached = transfer.take_detached_tab();
         transfer
             .app
-            .attach_detached_tab(transfer.origin, MOVED, Some(detached), |_, _| {
-                panic!("quit should not create a new window for the tab");
-            });
+            .finish_tab_detach(transfer.origin, MOVED, Some(detached));
+        assert_eq!(transfer.app.next_move_preparation_deadline(), None);
         transfer.finish_restoration(MOVED);
+    }
+
+    #[test]
+    fn timed_out_move_restores_the_tab_and_a_late_result_cannot_complete_its_retry() {
+        let (mut transfer, mut target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        transfer
+            .app
+            .begin_tab_move(transfer.origin, MOVED, MoveDestination::NewWindow(None));
+        let detached = transfer.take_detached_tab();
+        transfer
+            .app
+            .finish_tab_detach(transfer.origin, MOVED, Some(detached));
+        let deadline = transfer.app.next_move_preparation_deadline().unwrap();
+        let (expired, late_result) = transfer.take_prepared_window();
+        transfer.assert_departure_pending();
+
+        transfer.app.expire_move_preparations(deadline);
+        assert_eq!(transfer.app.next_move_preparation_deadline(), None);
+        transfer.finish_restoration(MOVED);
+        assert!(target_renderer.active_tab_for_test().is_none());
+
+        transfer
+            .app
+            .begin_tab_move(transfer.origin, MOVED, MoveDestination::NewWindow(None));
+        let detached = transfer.take_detached_tab();
+        transfer
+            .app
+            .finish_tab_detach(transfer.origin, MOVED, Some(detached));
+        assert!(
+            transfer
+                .app
+                .resolve_move_preparation(MOVED, expired, Instant::now(), late_result)
+                .is_none()
+        );
+        let (request, prepared) = transfer.take_prepared_window();
+        let (pending, tab, _) = transfer
+            .app
+            .resolve_move_preparation(MOVED, request, Instant::now(), prepared)
+            .expect("retry preparation");
+        transfer
+            .app
+            .attach_moved_tab(MOVED, pending, tab, transfer.destination, None, None);
+        transfer.acknowledge_target_attachment(&mut target_renderer);
+        transfer.present_target();
+        transfer.assert_completed(transfer.destination, MOVED);
+    }
+
+    #[test]
+    fn quit_restores_the_tab_before_processing_a_prepared_destination() {
+        let (mut transfer, _target_renderer) = TransferFixture::new(&[MOVED], MOVED);
+        transfer
+            .app
+            .begin_tab_move(transfer.origin, MOVED, MoveDestination::NewWindow(None));
+        let detached = transfer.take_detached_tab();
+        transfer
+            .app
+            .finish_tab_detach(transfer.origin, MOVED, Some(detached));
+        let (request, prepared) = transfer.take_prepared_window();
+        transfer.app.last_focused = Some(transfer.origin.id);
+
+        transfer.app.quit.request();
+        transfer.app.advance_quit();
+        assert_eq!(transfer.app.next_move_preparation_deadline(), None);
+        assert!(
+            transfer
+                .app
+                .resolve_move_preparation(MOVED, request, Instant::now(), prepared)
+                .is_none()
+        );
+        transfer.finish_restoration(MOVED);
+        transfer.app.advance_quit();
+        assert!(transfer.app.cancel_quit(transfer.origin));
     }
 
     struct TransferFixture {
@@ -973,6 +1146,7 @@ mod tests {
         source_renderer: RenderHost,
         source_events: mpsc::Receiver<AppEvent>,
         target_events: mpsc::Receiver<AppEvent>,
+        app_events: mpsc::Receiver<AppEvent>,
         route: Arc<crate::session::SessionRoute>,
         reader: Option<pty_pipe41::PtyReader>,
     }
@@ -982,7 +1156,7 @@ mod tests {
             source_order: &[TabId],
             source_active: TabId,
         ) -> (Self, RenderHost) {
-            let (tx, _) = mpsc::channel();
+            let (tx, app_events) = mpsc::channel();
             let mut app = AppHost::new(WindowEventSender::Headless(tx), None, None, Instant::now());
             let (mut source, mut source_renderer, source_events) = test_window(1, source_active);
             let (target, target_renderer, target_events) = test_window(2, MOVED);
@@ -1021,6 +1195,7 @@ mod tests {
                     source_renderer,
                     source_events,
                     target_events,
+                    app_events,
                     route,
                     reader: Some(reader),
                 },
@@ -1052,9 +1227,8 @@ mod tests {
         fn queue_existing_window_attachment(&mut self) {
             let detached = self.take_detached_tab();
             self.app
-                .attach_detached_tab(self.origin, MOVED, Some(detached), |_, _| {
-                    panic!("an existing-window move must not create a window");
-                });
+                .finish_tab_detach(self.origin, MOVED, Some(detached));
+            assert_eq!(self.app.next_move_preparation_deadline(), None);
         }
 
         fn move_to_new_window(&mut self) {
@@ -1068,21 +1242,44 @@ mod tests {
             position: Option<WindowPosition>,
         ) {
             let detached = self.take_detached_tab();
-            let destination = self.destination;
-            let mut opened = false;
-            // The native window requires an active event loop. Supply its
-            // headless stand-in at the same point in the detach handler.
-            self.app.attach_detached_tab(
-                self.origin,
-                MOVED,
-                Some(detached),
-                |_, actual_position| {
-                    assert_eq!(actual_position, position);
-                    opened = true;
-                    destination
-                },
-            );
-            assert!(opened);
+            self.prepare_new_window_attachment(detached, position);
+        }
+
+        fn prepare_new_window_attachment(
+            &mut self,
+            detached: DetachedTab,
+            position: Option<WindowPosition>,
+        ) {
+            self.app
+                .finish_tab_detach(self.origin, MOVED, Some(detached));
+            let (request, prepared) = self.take_prepared_window();
+            let (pending, tab, prepared) = self
+                .app
+                .resolve_move_preparation(MOVED, request, Instant::now(), prepared)
+                .expect("prepared window");
+            assert_eq!(prepared.position, position);
+            self.app
+                .attach_moved_tab(MOVED, pending, tab, self.destination, None, None);
+        }
+
+        fn take_prepared_window(&self) -> (u64, Result<Box<PreparedWindow>, LaunchReply>) {
+            loop {
+                let event = self
+                    .app_events
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("window preparation result");
+                if let AppEvent::LaunchPrepared(
+                    WindowPreparation::Transfer {
+                        tab: MOVED,
+                        request,
+                    },
+                    _,
+                    prepared,
+                ) = event
+                {
+                    return (request, prepared);
+                }
+            }
         }
 
         fn take_detached_tab(&mut self) -> DetachedTab {
@@ -1504,9 +1701,7 @@ mod tests {
                 })
                 .unwrap();
             target_renderer.drain_render_events();
-            transfer
-                .app
-                .attach_detached_tab(transfer.origin, MOVED, Some(detached), |_, _| destination);
+            transfer.prepare_new_window_attachment(detached, None);
             transfer.acknowledge_target_attachment(&mut target_renderer);
             transfer.assert_departure_pending();
             assert_ne!(terminal.lock().viewport().cols, old_snapshot.viewport_cols);
@@ -1552,9 +1747,8 @@ mod tests {
         transfer.fail_worker_at(transfer.origin, &detached.tab.terminal_thread);
         transfer
             .app
-            .attach_detached_tab(transfer.origin, MOVED, Some(detached), |_, _| {
-                panic!("cannot present the tab in a new window")
-            });
+            .finish_tab_detach(transfer.origin, MOVED, Some(detached));
+        assert_eq!(transfer.app.next_move_preparation_deadline(), None);
         transfer.finish_restoration(MOVED);
     }
 
