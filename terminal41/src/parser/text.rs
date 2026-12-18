@@ -35,25 +35,12 @@ pub(crate) fn execute_with_scrollback_policy(
         AsciiControlBytes::LineFeed
         | AsciiControlBytes::VerticalTab
         | AsciiControlBytes::FormFeed => {
-            screen::ensure_cursor_row_exists(screen, viewport);
-            let abs_row = screen::active_row_index(screen, viewport);
-            if screen
-                .grid
-                .rows
-                .get(abs_row)
-                .is_some_and(|row| row.wrapped || row.wrap_end.is_some())
-            {
-                screen.grid.track_selection_row(abs_row);
-                let row = &mut screen.grid.rows[abs_row];
-                row.wrapped = false;
-                row.wrap_end = None;
-            }
-            screen.cursor.col = super::visible_cursor_column(screen, viewport);
-            if newline_mode {
-                screen.cursor.col = carriage_return_column(screen);
-            }
-            advance_line(screen, viewport, preserve_top_origin_scrollback);
-            screen.last_char = None;
+            advance_line(
+                screen,
+                viewport,
+                newline_mode,
+                preserve_top_origin_scrollback,
+            );
         }
         AsciiControlBytes::CarriageReturn => {
             screen.cursor.col = carriage_return_column(screen);
@@ -87,22 +74,41 @@ pub(crate) fn execute_with_scrollback_policy(
 pub(super) fn advance_line(
     screen: &mut Screen,
     viewport: &Viewport,
+    carriage_return: bool,
     preserve_top_origin_scrollback: bool,
 ) {
+    screen::ensure_cursor_row_exists(screen, viewport);
+    let abs_row = screen::active_row_index(screen, viewport);
+    if screen
+        .grid
+        .rows
+        .get(abs_row)
+        .is_some_and(|row| row.wrapped || row.wrap_end.is_some())
+    {
+        screen.grid.track_selection_row(abs_row);
+        let row = &mut screen.grid.rows[abs_row];
+        row.wrapped = false;
+        row.wrap_end = None;
+    }
+    screen.cursor.col = super::visible_cursor_column(screen, viewport);
+    if carriage_return {
+        screen.cursor.col = carriage_return_column(screen);
+    }
     if screen.cursor.row == screen.scroll_bottom {
-        if !screen::cursor_within_horizontal_margins(screen) {
-            return;
+        if screen::cursor_within_horizontal_margins(screen) {
+            let region = scroll::margin_scroll_region(screen, viewport);
+            if let scroll::ScrollRegion::Rows { bottom, .. } = region {
+                // An explicit line advance does not continue into the fixed
+                // footer.
+                screen.grid.clear_scroll_bottom_wrap(viewport, bottom);
+            }
+            scroll::scroll_up(screen, viewport, region, 1, preserve_top_origin_scrollback);
         }
-        let region = scroll::margin_scroll_region(screen, viewport);
-        if let scroll::ScrollRegion::Rows { bottom, .. } = region {
-            // An explicit line advance does not continue into the fixed footer.
-            screen.grid.clear_scroll_bottom_wrap(viewport, bottom);
-        }
-        scroll::scroll_up(screen, viewport, region, 1, preserve_top_origin_scrollback);
     } else if screen.cursor.row < viewport.rows - 1 {
         screen.cursor.row += 1;
         clamp_cursor_to_row_width(screen, viewport);
     }
+    screen.last_char = None;
 }
 
 pub(super) fn carriage_return_column(screen: &Screen) -> u32 {

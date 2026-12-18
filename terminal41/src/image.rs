@@ -1518,6 +1518,9 @@ pub(crate) fn advance_cursor_after_inline_image(
             } else {
                 screen::screen_viewport(screen, viewport)
             };
+            if let ScrollRegion::Rows { bottom, .. } = region {
+                screen.grid.clear_scroll_bottom_wrap(&view, bottom);
+            }
             scroll::scroll_up(screen, &view, region, count, !screen.is_alternate);
         }
     }
@@ -1828,6 +1831,32 @@ mod tests {
 
         assert!(!term.active.images.contains_key(&id_a));
         assert!(term.active.images.contains_key(&id_b));
+    }
+
+    #[test]
+    fn kitty_cursor_scroll_breaks_the_wrap_into_a_fixed_footer() {
+        use crate::selection::SelectionMode;
+        use crate::selection::extend_selection;
+        use crate::selection::selection_text;
+        use crate::selection::start_selection;
+
+        let mut term = TestTerm::new(4, 4, 100, 16, 8);
+        term.process(b"\x1b[3;1HABCDE\x1b[2;3r\x1b[3;1H");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        assert_eq!(term.cursor(), (2, 1));
+        term.process(b"\x1b[3;1HXYZ");
+
+        for width in [4, 8] {
+            term.resize(width, 4);
+            let start =
+                start_selection(&term.active, &term.viewport, 0, 1, SelectionMode::Char).unwrap();
+            let selection = extend_selection(&start, &term.active, &term.viewport, 0, 3);
+            assert_eq!(
+                selection_text(selection.as_ref(), &term.active).as_deref(),
+                Some("ABCD\nXYZ\nE"),
+                "width {width}"
+            );
+        }
     }
 
     #[test]

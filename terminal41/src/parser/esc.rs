@@ -280,36 +280,12 @@ fn apply_esc_line_attr(
     }
 }
 
-fn apply_esc_index(
-    screen: &mut Screen,
-    screen_view: &Viewport,
-    preserve_top_origin_scrollback: bool,
-) {
-    super::text::advance_line(screen, screen_view, preserve_top_origin_scrollback);
-}
-
 fn cancel_cursor_wrap(
     screen: &mut Screen,
     viewport: &Viewport,
 ) {
     screen::ensure_cursor_row_exists(screen, viewport);
     screen.cursor.col = visible_cursor_column(screen, viewport);
-}
-
-fn apply_esc_next_line(
-    screen: &mut Screen,
-    screen_view: &Viewport,
-    preserve_top_origin_scrollback: bool,
-) {
-    super::text::execute_with_scrollback_policy(
-        screen,
-        screen_view,
-        b'\n',
-        &mut false,
-        true,
-        preserve_top_origin_scrollback,
-    );
-    clamp_cursor_to_row_width(screen, screen_view);
 }
 
 fn apply_esc_reverse_index(
@@ -440,14 +416,13 @@ pub(crate) fn esc_apply(
             screen::restore_cursor_slot(screen, &screen_view, palette);
             sync_screen_erase_defaults(screen, dec_color);
         }
-        ParsedEscAction::Index => {
-            cancel_cursor_wrap(screen, viewport);
+        ParsedEscAction::Index | ParsedEscAction::NextLine => {
             let screen_view = screen::screen_viewport(screen, viewport);
-            apply_esc_index(screen, &screen_view, !on_alt_screen);
-        }
-        ParsedEscAction::NextLine => {
-            let screen_view = screen::screen_viewport(screen, viewport);
-            apply_esc_next_line(screen, &screen_view, !on_alt_screen);
+            let carriage_return = matches!(action, ParsedEscAction::NextLine);
+            super::text::advance_line(screen, &screen_view, carriage_return, !on_alt_screen);
+            if carriage_return {
+                clamp_cursor_to_row_width(screen, &screen_view);
+            }
         }
         ParsedEscAction::SetTabStop => {
             let col = visible_cursor_column(screen, viewport) as usize;
@@ -1163,18 +1138,25 @@ mod tests {
     }
 
     #[test]
-    fn nel_breaks_a_previous_soft_wrap_when_copying_rows() {
+    fn explicit_line_advances_break_a_previous_soft_wrap_when_copying_rows() {
         use crate::selection::Selection;
         use crate::selection::SelectionMode;
         use crate::selection::SelectionPoint;
         use crate::selection::selection_text;
         use crate::test_support::TestTerm;
 
-        for nel in [b"\x1bE".as_slice(), b"\x1b G\x85"] {
+        for (advance, col) in [
+            (b"\n".as_slice(), 3),
+            (b"\x1bD", 3),
+            (b"\x1b G\x84", 3),
+            (b"\x1bE", 0),
+            (b"\x1b G\x85", 0),
+        ] {
             let mut term = TestTerm::new(4, 3, 100, 16, 8);
             term.process(b"ABCDE\x1b[H1234");
-            term.process(nel);
-            term.process(b"XYZ");
+            term.process(advance);
+            assert_eq!(term.cursor(), (1, col), "advance {advance:?}");
+            term.process(b"\rXYZ");
             let anchor = SelectionPoint { row: 0, col: 0 };
             let selection = Selection {
                 anchor,
@@ -1183,10 +1165,14 @@ mod tests {
                 rendered: false,
                 origin: anchor,
             };
-            assert_eq!(
-                selection_text(Some(&selection), term.active()).as_deref(),
-                Some("1234\nXYZ")
-            );
+            for width in [4, 8] {
+                term.resize(width, 3);
+                assert_eq!(
+                    selection_text(Some(&selection), term.active()).as_deref(),
+                    Some("1234\nXYZ"),
+                    "advance {advance:?}, width {width}"
+                );
+            }
         }
     }
 
