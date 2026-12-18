@@ -246,7 +246,8 @@ impl ProcessClipboard {
         kind: ClipboardKind,
         deadline: Instant,
     ) -> Result<String, Error> {
-        let bytes = self.exchange_before(vec![READ_TEXT, encode_selection(kind)], deadline)?;
+        let mut bytes = self.exchange_before(vec![READ_TEXT, encode_selection(kind)], deadline)?;
+        bytes.remove(0);
         String::from_utf8(bytes).map_err(platform_error)
     }
 
@@ -270,17 +271,19 @@ impl ProcessClipboard {
         deadline: Instant,
     ) -> Result<ClipboardImage, Error> {
         let mut response = io::Cursor::new(self.exchange_before(vec![READ_IMAGE], deadline)?);
+        response.set_position(1); // The exchange already validated the status byte.
         let width = read_u32(&mut response).map_err(platform_error)?;
         let height = read_u32(&mut response).map_err(platform_error)?;
         let mut rgba = response.into_inner();
-        rgba.drain(..8);
+        let payload_len = rgba.len() - IMAGE_REPLY_HEADER_BYTES;
         if (width as usize)
             .checked_mul(height as usize)
             .and_then(|pixels| pixels.checked_mul(4))
-            != Some(rgba.len())
+            != Some(payload_len)
         {
             return Err(platform_error("Invalid clipboard image dimensions"));
         }
+        rgba.drain(..IMAGE_REPLY_HEADER_BYTES);
         Ok(ClipboardImage {
             width,
             height,
@@ -292,6 +295,8 @@ impl ProcessClipboard {
         self.failed
     }
 
+    // Keep the validated status byte so each caller can remove its entire
+    // header in one move, even for large image replies.
     fn exchange_before(
         &mut self,
         request: Vec<u8>,
@@ -307,10 +312,7 @@ impl ProcessClipboard {
                 platform_error(error)
             })?;
         match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Ok(mut frame)) if frame.first() == Some(&OK) => {
-                frame.remove(0);
-                Ok(frame)
-            }
+            Ok(Ok(frame)) if frame.first() == Some(&OK) => Ok(frame),
             Ok(Ok(frame)) if frame.first() == Some(&UNAVAILABLE) => Err(Error::ContentNotAvailable),
             Ok(Ok(frame)) if frame.first() == Some(&IMAGE_TOO_LARGE) => Err(image_too_large()),
             Ok(Ok(frame)) if frame.first() == Some(&OCCUPIED) => Err(Error::ClipboardOccupied),
@@ -811,10 +813,33 @@ mod tests {
             requests.recv_timeout(Duration::from_secs(3)).unwrap();
         assert_eq!(request, [READ_IMAGE]);
         assert_eq!(transport_deadline, deadline);
-        reply
-            .send(Ok(vec![OK, 1, 0, 0, 0, 1, 0, 0, 0, 20, 40, 60, 255]))
-            .unwrap();
-        assert_eq!(read.join().unwrap().unwrap().rgba, [20, 40, 60, 255]);
+        let pixels = [20, 40, 60, 255, 70, 80, 90, 128, 100, 110, 120, 0];
+        let mut frame = vec![OK, 3, 0, 0, 0, 1, 0, 0, 0];
+        frame.extend(pixels);
+        reply.send(Ok(frame)).unwrap();
+        let image = read.join().unwrap().unwrap();
+        assert_eq!((image.width, image.height), (3, 1));
+        assert_eq!(image.rgba, pixels);
+    }
+
+    #[test]
+    fn image_replies_reject_short_headers_and_inconsistent_payloads() {
+        let (mut worker, peer) = scripted_test_worker(&[
+            (b"\x03", b"\x00\x01\x00\x00\x00"),
+            (
+                b"\x03",
+                b"\x00\x02\x00\x00\x00\x01\x00\x00\x00\x14\x28\x3c\xff",
+            ),
+        ]);
+        for _ in 0..2 {
+            assert!(
+                worker
+                    .get_image(Instant::now() + crate::worker::REQUEST_TIMEOUT)
+                    .is_err()
+            );
+            assert!(!worker.failed());
+        }
+        peer.join().unwrap();
     }
 
     #[test]
