@@ -2,6 +2,45 @@ use super::*;
 use crate::test_support::command_settings;
 use crate::test_support::completion_settings;
 
+// cargo test -p commands41 -r bench_fuzzy_history -- --ignored --nocapture
+#[test]
+#[ignore = "release timing benchmark"]
+fn bench_fuzzy_history() {
+    for size in [200, 10_000] {
+        let settings = EditorSettings {
+            history_entries: (0..size)
+                .map(|i| HistoryEntry::external(format!("cargo test --package module-{i:05}")))
+                .collect(),
+            ..EditorSettings::default()
+        };
+        for queries in [
+            &["ctm"][..],
+            &["ct", "ctm", "ctm9", "ctm99"],
+            &["xyz", "xyzq"],
+        ] {
+            let mut editor = CommandEditor::new();
+            let mut display = |query: &str| {
+                editor.buffer.clear();
+                editor.buffer.push_str(query);
+                editor.cursor = query.len();
+                std::hint::black_box(editor.displayed_view(&settings));
+            };
+            display(queries[0]);
+            let rounds = 2_000_000 / size / queries.len();
+            let start = std::time::Instant::now();
+            for _ in 0..rounds {
+                for query in queries {
+                    display(query);
+                }
+            }
+            eprintln!(
+                "{size} {queries:?}: {:?}/view",
+                start.elapsed() / (rounds * queries.len()) as u32
+            );
+        }
+    }
+}
+
 #[test]
 fn insertion_before_a_combining_mark_leaves_the_cursor_after_the_grapheme() {
     let mut editor = CommandEditor::new();

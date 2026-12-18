@@ -369,14 +369,33 @@ fn command_history_completion_candidates(
     query: &str,
 ) -> Vec<CompletionCandidate> {
     let entries = history::commands(&editor.history, &settings.history_entries);
+    let limit = settings.max_history.min(MAX_COMPLETION_CANDIDATES);
+    let mut catalog = editor.completion_catalog.borrow_mut();
+    if let Some(previous) = &catalog.history
+        && Arc::ptr_eq(&previous.entries, &entries)
+        && previous.allow_multiline == settings.allow_multiline_history
+        && previous.limit == limit
+        && previous.query == query
+    {
+        return previous.matches.clone();
+    }
+    let required = if query.is_ascii() {
+        history::ascii_mask(query)
+    } else {
+        0
+    };
     let candidates = history::eligible_candidates(&entries, settings.allow_multiline_history)
+        .filter(|entry| entry.characters & required == required)
         .map(|entry| CommandWord::authored(&entry.command));
-    prefix_then_fuzzy_completion_candidates(
-        query,
-        candidates,
-        settings.max_history.min(MAX_COMPLETION_CANDIDATES),
-        |_| false,
-    )
+    let matches = prefix_then_fuzzy_completion_candidates(query, candidates, limit, |_| false);
+    catalog.history = Some(Arc::new(HistoryMatches {
+        entries,
+        allow_multiline: settings.allow_multiline_history,
+        limit,
+        query: query.to_owned(),
+        matches: matches.clone(),
+    }));
+    matches
 }
 
 fn command_word_completion_matches(
@@ -613,9 +632,19 @@ fn dedupe_completion_candidates(
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CommandCatalog {
+    history: Option<Arc<HistoryMatches>>,
     source: Arc<[String]>,
     sorted: Arc<[usize]>,
     combined: Option<Arc<CombinedWords>>,
+}
+
+#[derive(Debug)]
+struct HistoryMatches {
+    entries: Arc<[history::Candidate]>,
+    allow_multiline: bool,
+    limit: usize,
+    query: String,
+    matches: Vec<CompletionCandidate>,
 }
 
 #[derive(Debug)]
@@ -1066,6 +1095,68 @@ mod tests {
     use crate::apply_input;
     use crate::set_cursor;
     use crate::test_support::command_settings;
+
+    #[test]
+    fn history_filter_preserves_full_ranking_across_edits_and_source_changes() {
+        let mut settings = EditorSettings {
+            history_entries: [
+                "cargo test",
+                "CARGO TEST",
+                "cargo\ttest",
+                "cat tree",
+                "checkout",
+                "ct prefix",
+                "ct",
+                "caf\u{e9} test",
+                "cafe\u{301} test",
+                "git checkout",
+                "module-39",
+                "module-93",
+            ]
+            .map(HistoryEntry::external)
+            .into(),
+            ..Default::default()
+        };
+        let mut editor = CommandEditor::new();
+        let check = |editor: &CommandEditor, settings: &EditorSettings, query| {
+            let entries = super::history::commands(&editor.history, &settings.history_entries);
+            let all =
+                super::history::eligible_candidates(&entries, settings.allow_multiline_history)
+                    .map(|entry| super::CommandWord::authored(&entry.command));
+            let expected = super::prefix_then_fuzzy_completion_candidates(
+                query,
+                all,
+                settings.max_history.min(super::MAX_COMPLETION_CANDIDATES),
+                |_| false,
+            );
+            let ranked = |items: Vec<super::CompletionCandidate>| {
+                items
+                    .into_iter()
+                    .map(|item| (item.is_fuzzy(), item.text))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                ranked(super::command_history_completion_candidates(
+                    editor, settings, query
+                )),
+                ranked(expected),
+                "{query}"
+            );
+        };
+        for query in [
+            "ct", "ct", "cte", "ct", "c t", "cet", "c\u{e9}t", "xyz", "m39", "m90", "ct",
+        ] {
+            check(&editor, &settings, query);
+        }
+        settings.allow_multiline_history = false;
+        check(&editor, &settings, "ct");
+        settings.max_history = 1;
+        check(&editor, &settings, "ct");
+        settings.history_entries = [HistoryEntry::external("cut")].into();
+        check(&editor, &settings, "ct");
+        super::history::push(&mut editor.history, "ct local", 1);
+        check(&editor, &settings, "ct");
+    }
 
     fn command_names(
         editor: &CommandEditor,

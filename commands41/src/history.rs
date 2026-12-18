@@ -60,7 +60,21 @@ struct CachedHistory {
 #[derive(Debug)]
 pub(super) struct Candidate {
     pub(super) command: String,
+    pub(super) characters: u32,
     shell_only: bool,
+}
+
+// Fuzzy matches must contain each query letter and digit. Sharing six bits
+// among ten digits only sends extra candidates to the full matcher.
+pub(super) fn ascii_mask(text: &str) -> u32 {
+    text.bytes().fold(0, |mask, byte| {
+        let bit = match byte.to_ascii_lowercase() {
+            letter @ b'a'..=b'z' => letter - b'a',
+            digit @ b'0'..=b'9' => 26 + (digit - b'0') % 6,
+            _ => return mask,
+        };
+        mask | (1 << bit)
+    })
 }
 
 pub(super) fn clear(history: &mut EditorHistory) {
@@ -208,6 +222,13 @@ fn ensure_candidates(
                 && seen.insert(command.as_str())
         })
         .map(|(command, shell_only)| Candidate {
+            // Unicode normalization can match ASCII letters absent from the raw
+            // text.
+            characters: if command.is_ascii() {
+                ascii_mask(command)
+            } else {
+                u32::MAX
+            },
             command: command.clone(),
             shell_only,
         })
