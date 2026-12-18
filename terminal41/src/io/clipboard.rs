@@ -13,11 +13,12 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use clip41::Clipboard;
 use clip41::ClipboardKind;
 use clip41::ClipboardRead;
+use clip41::ClipboardWrite;
 use clip41::PendingText;
+use clip41::WriteAdmissionError;
 use clip41::WriteOutcome;
 use config41::ClipboardPermissions;
 use config41::PermissionPolicy;
-use parking_lot::Mutex;
 use tokio::sync::Notify;
 use vte_mode41::C1Mode;
 
@@ -34,7 +35,6 @@ const INLINE_REPLY_TEXT_BYTES: usize = 4096;
 struct PendingClipboardRead {
     text: PendingText,
     request: QueuedClipboardRead,
-    deadline: Instant,
 }
 
 #[derive(Debug)]
@@ -47,12 +47,8 @@ struct QueuedClipboardRead {
     following_replies: Vec<u8>,
 }
 
-type WriteCompleted = Box<dyn FnOnce(WriteOutcome) + Send>;
-
 struct QueuedClipboardWrite {
-    kinds: Vec<ClipboardKind>,
-    text: String,
-    completed: Option<WriteCompleted>,
+    write: ClipboardWrite,
     deadline: Option<Instant>,
 }
 
@@ -132,7 +128,7 @@ impl ClipboardReads {
     pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
         self.active
             .as_ref()
-            .map(|read| read.text.deadline().min(read.deadline))
+            .map(|read| read.text.deadline())
             .or(self.retry_at)
     }
 
@@ -291,8 +287,10 @@ impl ClipboardReply {
     ) -> std::io::Result<()> {
         let bytes = self.data.into_bytes();
         match self.foreground {
-            Some((foreground, group)) => writer.write_foreground_reply(&bytes, foreground, group),
-            None => writer.write_reply(&bytes),
+            Some((foreground, group)) => {
+                writer.write_owned_foreground_reply(bytes, foreground, group)
+            }
+            None => writer.write_owned_reply(bytes),
         }
     }
 }
@@ -335,14 +333,11 @@ fn start_clipboard_read(
         return;
     }
     let wake = reads.wake_target();
-    let read = clipboard.begin_shared_read_with_wake(request.kind, Some(move || wake.notify()));
+    let read =
+        clipboard.begin_shared_read_before(request.kind, Some(move || wake.notify()), deadline);
     match read {
         Some(ClipboardRead::Pending(text)) => {
-            reads.active = Some(PendingClipboardRead {
-                text,
-                request,
-                deadline,
-            });
+            reads.active = Some(PendingClipboardRead { text, request });
         }
         Some(ClipboardRead::Ready(text)) => {
             finish_clipboard_read(reads, request, Some(text), output);
@@ -362,20 +357,50 @@ pub(crate) fn begin_clipboard_write(
     kinds: Vec<ClipboardKind>,
     text: String,
 ) -> bool {
-    if !reads.is_busy() {
-        return clipboard.begin_write(kinds, text);
-    }
-    // The clipboard worker cannot order writes behind reads it has not seen.
-    reads.enqueue(QueuedClipboardRequest::Write(QueuedClipboardWrite {
+    let write = ClipboardWrite {
         kinds,
         text,
         completed: None,
-        deadline: reads.operation_deadline(),
-    }))
+    };
+    let deadline = reads.operation_deadline();
+    if reads.is_busy() {
+        // The clipboard worker cannot order writes behind reads it has not
+        // seen.
+        return reads.enqueue(QueuedClipboardRequest::Write(QueuedClipboardWrite {
+            write,
+            deadline,
+        }));
+    }
+    let now = Instant::now();
+    let deadline = deadline.unwrap_or(now + REQUEST_TIMEOUT);
+    match clipboard.try_write_text_before(write, deadline) {
+        Ok(()) => true,
+        Err((WriteAdmissionError::Busy, write)) => {
+            retry_queued_write(reads, write, now, deadline);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn retry_queued_write(
+    reads: &mut ClipboardReads,
+    write: ClipboardWrite,
+    now: Instant,
+    deadline: Instant,
+) {
+    reads.retry_at = Some((now + BUSY_RETRY_INTERVAL).min(deadline));
+    reads
+        .waiting
+        .push_front(QueuedClipboardRequest::Write(QueuedClipboardWrite {
+            write,
+            deadline: Some(deadline),
+        }));
 }
 
 fn finish_queued_write(
     clipboard: &mut Clipboard,
+    reads: &mut ClipboardReads,
     request: QueuedClipboardWrite,
     policy: PermissionPolicy,
     now: Instant,
@@ -383,36 +408,26 @@ fn finish_queued_write(
 ) {
     let permitted = match policy {
         PermissionPolicy::Allow => true,
-        PermissionPolicy::Ask => request.completed.is_some(),
+        PermissionPolicy::Ask => request.write.completed.is_some(),
         PermissionPolicy::Deny => false,
     };
-    if !permitted || request.deadline.is_some_and(|deadline| now >= deadline) {
-        if let Some(completed) = request.completed {
-            completed(WriteOutcome::Failed);
-        } else if permitted {
-            output.bell = true;
+    let deadline = request.deadline.unwrap_or(now + REQUEST_TIMEOUT);
+    let failed = if permitted {
+        match clipboard.try_write_text_before(request.write, deadline) {
+            Ok(()) => return,
+            Err((WriteAdmissionError::Busy, write)) => {
+                retry_queued_write(reads, write, now, deadline);
+                return;
+            }
+            Err((_, write)) => write,
         }
-        return;
-    }
-
-    let Some(completed) = request.completed else {
-        output.bell |= !clipboard.begin_write(request.kinds, request.text);
-        return;
+    } else {
+        request.write
     };
-    // Unlike a direct approval, a deferred rejection has no caller waiting
-    // for the result. Keep the callback available if the backend rejects it.
-    let completion = Arc::new(Mutex::new(Some(completed)));
-    let worker_completion = Arc::clone(&completion);
-    if !clipboard.write_text_async(request.kinds, request.text, move |outcome| {
-        let callback = worker_completion.lock().take();
-        if let Some(callback) = callback {
-            callback(outcome);
-        }
-    }) {
-        let callback = completion.lock().take();
-        if let Some(callback) = callback {
-            callback(WriteOutcome::Failed);
-        }
+    if let Some(completed) = failed.completed {
+        completed(WriteOutcome::Failed);
+    } else if permitted {
+        output.bell = true;
     }
 }
 
@@ -432,7 +447,7 @@ pub(crate) fn drain_clipboard_read(
     loop {
         let now = Instant::now();
         if let Some(read) = reads.active.take() {
-            let text = if !permitted(&read.request) || now >= read.deadline {
+            let text = if !permitted(&read.request) || now >= read.text.deadline() {
                 None
             } else if let Poll::Ready(text) = read.text.poll() {
                 text
@@ -486,7 +501,7 @@ pub(crate) fn drain_clipboard_read(
                 finish_clipboard_read(reads, request, None, output);
             }
             QueuedClipboardRequest::Write(request) => {
-                finish_queued_write(clipboard, request, permissions.write, now, output);
+                finish_queued_write(clipboard, reads, request, permissions.write, now, output);
             }
             QueuedClipboardRequest::Approval(_) => unreachable!("approval has no nested approval"),
         }
@@ -640,9 +655,11 @@ impl ClipboardApproval {
             }
             ClipboardRequest::Write { kinds, text } => {
                 QueuedClipboardRequest::Write(QueuedClipboardWrite {
-                    kinds,
-                    text,
-                    completed: Some(Box::new(write_completed)),
+                    write: ClipboardWrite {
+                        kinds,
+                        text,
+                        completed: Some(Box::new(write_completed)),
+                    },
                     deadline: None,
                 })
             }
@@ -772,6 +789,7 @@ fn append_osc52_response(
 #[cfg(test)]
 mod tests {
     use clip41::Clipboard;
+    use parking_lot::Mutex;
 
     use super::*;
     use crate::test_support::TestTerm;
@@ -905,6 +923,108 @@ mod tests {
             term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
             Some("new")
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn saturated_osc52_writes_retry_in_order_behind_a_delayed_read() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        const CHILD_TEST: &str = "TERM41_TEST_SATURATED_OSC52_WRITES";
+        if std::env::var_os(CHILD_TEST).is_none() {
+            // Configure the real clipboard worker in an isolated process.
+            assert!(
+                Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "io::clipboard::tests::saturated_osc52_writes_retry_in_order_behind_a_delayed_read"])
+                    .env(CHILD_TEST, "1")
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        }
+
+        let script =
+            std::env::temp_dir().join(format!("term41-osc52-worker-{}", std::process::id()));
+        let release_read = script.with_extension("release-read");
+        let release_write = script.with_extension("release-write");
+        struct WorkerFiles([std::path::PathBuf; 3]);
+        impl Drop for WorkerFiles {
+            fn drop(&mut self) {
+                clip41::shutdown_platform_workers();
+                for path in &self.0 {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+        let _files = WorkerFiles([script.clone(), release_read.clone(), release_write.clone()]);
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+set -eu
+skip() { dd bs=1 count=$1 of=/dev/null 2>/dev/null; }
+await() { while [ ! -f "$0.$1" ]; do sleep 0.005; done; }
+skip 5
+printf '\001\000\000\000\000'
+skip 6
+await release-read
+printf '\004\000\000\000\000old'
+for expected in one two end; do
+    skip 6
+    test "$(dd bs=1 count=3 2>/dev/null)" = "$expected"
+    if [ "$expected" = one ]; then await release-write; fi
+    printf '\001\000\000\000\000'
+done
+skip 6
+printf '\004\000\000\000\000end'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        clip41::configure_platform_worker(script);
+
+        let mut term = clipboard_test_term(PermissionPolicy::Allow);
+        term.clipboard = Clipboard::new();
+        term.process(b"\x1b]52;c;?\x07");
+        assert!(term.pending_clipboard_read.active.is_some());
+        term.process(b"\x1b]52;c;b25l\x07\x1b]52;c;dHdv\x07\x1b]52;c;ZW5k\x07\x1b]52;c;?\x07");
+        assert_eq!(term.pending_clipboard_read.waiting.len(), 4);
+        let Some(QueuedClipboardRequest::Write(third)) = term.pending_clipboard_read.waiting.get(2)
+        else {
+            panic!("expected the third write");
+        };
+        let third_deadline = third.deadline.unwrap();
+        assert!(term.take_pending_output().is_empty());
+        fs::write(&release_read, []).unwrap();
+
+        let timeout = Instant::now() + Duration::from_secs(3);
+        loop {
+            term.process(b"");
+            assert!(!term.effects.bell);
+            let pending = &term.pending_clipboard_read;
+            if pending.retry_at.is_some() {
+                assert!(matches!(
+                    pending.waiting.front(),
+                    Some(QueuedClipboardRequest::Write(request))
+                        if request.write.text == "end" && request.deadline == Some(third_deadline)
+                ));
+                break;
+            }
+            assert!(Instant::now() < timeout, "the third write never retried");
+            std::thread::park_timeout(BUSY_RETRY_INTERVAL);
+        }
+        assert_eq!(term.take_pending_output(), b"\x1b]52;c;b2xk\x1b\\");
+        fs::write(release_write, []).unwrap();
+
+        while term.pending_clipboard_read.is_busy() {
+            assert!(Instant::now() < timeout, "clipboard requests never drained");
+            term.process(b"");
+            assert!(!term.effects.bell);
+            std::thread::park_timeout(BUSY_RETRY_INTERVAL);
+        }
+        assert_eq!(term.take_pending_output(), b"\x1b]52;c;ZW5k\x1b\\");
     }
 
     #[test]
@@ -1122,9 +1242,11 @@ mod tests {
             let mut reads = ClipboardReads::default();
             assert!(
                 reads.enqueue(QueuedClipboardRequest::Write(QueuedClipboardWrite {
-                    kinds: vec![ClipboardKind::Clipboard],
-                    text: "new".into(),
-                    completed: None,
+                    write: ClipboardWrite {
+                        kinds: vec![ClipboardKind::Clipboard],
+                        text: "new".into(),
+                        completed: None,
+                    },
                     deadline: Some(deadline),
                 }))
             );

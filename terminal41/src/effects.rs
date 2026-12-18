@@ -52,9 +52,16 @@ impl TerminalEffects {
         &mut self,
         bytes: Vec<u8>,
     ) {
+        if bytes.is_empty() {
+            return;
+        }
         if self.clipboard_replies.is_empty() {
-            self.host_bytes.extend(bytes);
-        } else if !bytes.is_empty() {
+            if self.host_bytes.is_empty() {
+                self.host_bytes = bytes;
+            } else {
+                self.host_bytes.extend(bytes);
+            }
+        } else {
             self.clipboard_replies
                 .push(ClipboardReply::unguarded(bytes));
         }

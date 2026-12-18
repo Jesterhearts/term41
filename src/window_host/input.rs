@@ -123,7 +123,7 @@ pub(crate) fn apply_terminal_effects(
         dropped_iterm_downloads,
     } = effects;
     // Stop at the first rejected reply so a later response cannot overtake it.
-    let reply_result = target.writer.write_reply(&host_bytes).and_then(|()| {
+    let reply_result = target.writer.write_owned_reply(host_bytes).and_then(|()| {
         clipboard_replies
             .into_iter()
             .try_for_each(|reply| reply.enqueue(&mut target.writer))
@@ -193,7 +193,7 @@ pub(super) fn report_terminal_focus(
         HostInput::FocusChanged { focused },
     );
     target.pending_focus_report = None;
-    match target.writer.write_reply(&effects.host_bytes) {
+    match target.writer.write_owned_reply(effects.host_bytes) {
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             // The latest transition replaces any earlier report that could not
             // be queued.

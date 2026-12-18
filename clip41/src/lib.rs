@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::mpsc;
 use std::task::Poll;
+use std::time::Instant;
 
 use arboard::Clipboard as ArboardClipboard;
 
@@ -72,6 +73,33 @@ impl WriteOutcome {
             (Self::System, _) | (_, Self::System) => Self::System,
             (Self::LocalOnly, Self::LocalOnly) => Self::LocalOnly,
         }
+    }
+}
+
+/// An ordered write that can be returned intact if the worker is busy.
+pub struct ClipboardWrite {
+    pub kinds: Vec<ClipboardKind>,
+    pub text: String,
+    pub completed: Option<Box<dyn FnOnce(WriteOutcome) + Send>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteAdmissionError {
+    Busy,
+    Stopped,
+    Expired,
+}
+
+impl std::fmt::Display for WriteAdmissionError {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Busy => "previous clipboard request is still running",
+            Self::Stopped => "clipboard worker stopped",
+            Self::Expired => "clipboard request timed out",
+        })
     }
 }
 
@@ -260,14 +288,26 @@ impl Clipboard {
         kind: ClipboardKind,
         wake: Option<impl FnOnce() + Send + 'static>,
     ) -> Option<ClipboardRead<Arc<String>>> {
+        self.begin_shared_read_before(kind, wake, Instant::now() + worker::REQUEST_TIMEOUT)
+    }
+
+    /// Begin a read with a deadline that includes time already spent waiting
+    /// in the caller's queue.
+    pub fn begin_shared_read_before(
+        &mut self,
+        kind: ClipboardKind,
+        wake: Option<impl FnOnce() + Send + 'static>,
+        deadline: Instant,
+    ) -> Option<ClipboardRead<Arc<String>>> {
+        if Instant::now() >= deadline {
+            return None;
+        }
         match self.backend.as_ref() {
             Backend::Real(worker) => {
                 let wake = wake.map(|wake| Box::new(wake) as worker::ReadWake);
-                let receiver = worker::begin_get_text(worker, kind, wake, true).ok()?;
-                Some(ClipboardRead::Pending(PendingText {
-                    receiver,
-                    deadline: std::time::Instant::now() + worker::REQUEST_TIMEOUT,
-                }))
+                let receiver =
+                    worker::begin_get_text_before(worker, kind, wake, true, deadline).ok()?;
+                Some(ClipboardRead::Pending(PendingText { receiver, deadline }))
             }
             Backend::InMemory(selections) => {
                 let text = selections.lock().unwrap().slot(kind).clone();
@@ -338,31 +378,53 @@ impl Clipboard {
         text: String,
         callback: impl FnOnce(WriteOutcome) + Send + 'static,
     ) -> bool {
-        if kinds.is_empty() {
-            callback(WriteOutcome::System);
-            return true;
+        let write = ClipboardWrite {
+            kinds,
+            text,
+            completed: Some(Box::new(callback)),
+        };
+        if let Err((error, _)) =
+            self.try_write_text_before(write, Instant::now() + worker::REQUEST_TIMEOUT)
+        {
+            warn!("clipboard set failed: {error}");
+            return false;
+        }
+        true
+    }
+
+    /// Try to submit a write without blocking. On rejection, return the
+    /// original text and callback without invoking it. A retry should use the
+    /// same deadline, which also limits the platform write.
+    pub fn try_write_text_before(
+        &mut self,
+        write: ClipboardWrite,
+        deadline: Instant,
+    ) -> Result<(), (WriteAdmissionError, ClipboardWrite)> {
+        if Instant::now() >= deadline {
+            return Err((WriteAdmissionError::Expired, write));
+        }
+        if write.kinds.is_empty() {
+            if let Some(completed) = write.completed {
+                completed(WriteOutcome::System);
+            }
+            return Ok(());
         }
         match self.backend.as_ref() {
-            Backend::Real(worker) => {
-                if let Err(error) =
-                    worker::begin_set_selections(worker, kinds, text, Box::new(callback))
-                {
-                    warn!("clipboard set failed: {error}");
-                    return false;
-                }
-            }
+            Backend::Real(worker) => worker::try_set_selections_before(worker, write, deadline),
             Backend::InMemory(selections) => {
                 {
                     let mut selections = selections.lock().unwrap();
-                    let text = Arc::new(text);
-                    for kind in kinds {
+                    let text = Arc::new(write.text);
+                    for kind in write.kinds {
                         *selections.slot(kind) = text.clone();
                     }
                 }
-                callback(WriteOutcome::LocalOnly);
+                if let Some(completed) = write.completed {
+                    completed(WriteOutcome::LocalOnly);
+                }
+                Ok(())
             }
         }
-        true
     }
 
     /// Read the system clipboard as raw RGBA pixel data. Returns `None`
@@ -673,7 +735,7 @@ mod raw_children {
         let _ = shutdown.join().unwrap();
         assert!(opener.join().unwrap().is_none());
         assert!(closed_before_spawn);
-        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        crate::worker_process::assert_child_reaped(pid);
     }
 }
 

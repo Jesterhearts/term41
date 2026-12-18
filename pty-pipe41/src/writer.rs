@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
 use std::io::Write;
@@ -225,7 +226,7 @@ impl WriterQueue {
 
     fn enqueue(
         &mut self,
-        data: &[u8],
+        data: &mut Cow<'_, [u8]>,
         bypass_deferred: bool,
         permitted: &mut Option<Box<dyn Fn() -> bool + Send>>,
         delivery: Option<&InputDelivery>,
@@ -257,10 +258,10 @@ impl WriterQueue {
             deferred.bytes.extend_from_slice(data);
             return Ok(EnqueueOutcome::Deferred(deferred.delivery.clone()));
         }
-        // If input is rejected or deferred, the caller drops the unused
-        // callback after unlocking.
+        // Keep unused owned data and callbacks with the caller so rejection
+        // and deferral drop them after unlocking.
         self.push(
-            data,
+            std::mem::take(data),
             permitted.take(),
             held_delivery.cloned().unwrap_or_default(),
         );
@@ -350,7 +351,7 @@ impl WriterQueue {
                 },
             );
         } else {
-            self.push(data, None, InputDelivery::default());
+            self.push(Cow::Borrowed(data), None, InputDelivery::default());
         }
         self.reserved += release_bytes;
         Ok(())
@@ -450,7 +451,7 @@ impl WriterQueue {
 
     fn push(
         &mut self,
-        bytes: &[u8],
+        bytes: Cow<'_, [u8]>,
         permitted: Option<Box<dyn Fn() -> bool + Send>>,
         delivery: InputDelivery,
     ) {
@@ -458,7 +459,8 @@ impl WriterQueue {
             return;
         }
         self.bytes += bytes.len();
-        if let Some(last) = self.chunks.back_mut()
+        if let Cow::Borrowed(bytes) = bytes
+            && let Some(last) = self.chunks.back_mut()
             && permitted.is_none()
             && last.permitted.is_none()
             && last.paste.is_none()
@@ -469,7 +471,7 @@ impl WriterQueue {
             last.bytes.extend_from_slice(bytes);
         } else {
             self.chunks.push_back(WriterChunk {
-                bytes: bytes.to_vec(),
+                bytes: bytes.into_owned(),
                 permitted,
                 paste: None,
                 delivery,
@@ -618,7 +620,7 @@ impl PtyWriter {
         &mut self,
         data: &[u8],
     ) -> io::Result<InputDelivery> {
-        self.enqueue(data, false, None, None, None)
+        self.enqueue(Cow::Borrowed(data), false, None, None, None)
     }
 
     pub fn write_followup(
@@ -627,8 +629,14 @@ impl PtyWriter {
         data: &[u8],
         bypass_deferred: bool,
     ) -> io::Result<()> {
-        self.enqueue(data, bypass_deferred, None, Some(delivery), None)
-            .map(|_| ())
+        self.enqueue(
+            Cow::Borrowed(data),
+            bypass_deferred,
+            None,
+            Some(delivery),
+            None,
+        )
+        .map(|_| ())
     }
 
     pub fn reserve_write(
@@ -649,7 +657,7 @@ impl PtyWriter {
         data: &[u8],
         reply: bool,
     ) -> io::Result<()> {
-        self.enqueue(data, reply, None, None, Some(reservation))
+        self.enqueue(Cow::Borrowed(data), reply, None, None, Some(reservation))
             .map(|_| ())
     }
 
@@ -659,8 +667,14 @@ impl PtyWriter {
         reservation: WriteReservation,
         data: &[u8],
     ) -> io::Result<()> {
-        self.enqueue(data, true, None, Some(delivery), Some(reservation))
-            .map(|_| ())
+        self.enqueue(
+            Cow::Borrowed(data),
+            true,
+            None,
+            Some(delivery),
+            Some(reservation),
+        )
+        .map(|_| ())
     }
 
     /// Queue a terminal-generated reply without waiting for a pending paste.
@@ -668,10 +682,26 @@ impl PtyWriter {
         &mut self,
         data: &[u8],
     ) -> io::Result<()> {
-        if data.is_empty() {
+        self.enqueue_reply(Cow::Borrowed(data), None)
+    }
+
+    /// Queue a terminal-generated reply by transferring its buffer.
+    pub fn write_owned_reply(
+        &mut self,
+        data: Vec<u8>,
+    ) -> io::Result<()> {
+        self.enqueue_reply(Cow::Owned(data), None)
+    }
+
+    fn enqueue_reply(
+        &mut self,
+        data: Cow<'_, [u8]>,
+        permitted: Option<Box<dyn Fn() -> bool + Send>>,
+    ) -> io::Result<()> {
+        if data.is_empty() && permitted.is_none() {
             return Ok(());
         }
-        self.enqueue(data, true, None, None, None).map(|_| ())
+        self.enqueue(data, true, permitted, None, None).map(|_| ())
     }
 
     /// Deliver a sensitive reply only while its recipient is in the foreground.
@@ -682,14 +712,24 @@ impl PtyWriter {
         foreground: PtyForeground,
         group: u32,
     ) -> io::Result<()> {
-        self.enqueue(
-            data,
-            true,
+        self.enqueue_reply(
+            Cow::Borrowed(data),
             Some(Box::new(move || foreground.process_group() == Some(group))),
-            None,
-            None,
         )
-        .map(|_| ())
+    }
+
+    /// Transfer a sensitive reply's buffer and check its recipient before
+    /// each native write, as with [`Self::write_foreground_reply`].
+    pub fn write_owned_foreground_reply(
+        &mut self,
+        data: Vec<u8>,
+        foreground: PtyForeground,
+        group: u32,
+    ) -> io::Result<()> {
+        self.enqueue_reply(
+            Cow::Owned(data),
+            Some(Box::new(move || foreground.process_group() == Some(group))),
+        )
     }
 
     #[cfg(all(test, windows))]
@@ -698,13 +738,19 @@ impl PtyWriter {
         data: &[u8],
         permitted: impl Fn() -> bool + Send + 'static,
     ) -> io::Result<()> {
-        self.enqueue(data, false, Some(Box::new(permitted)), None, None)
-            .map(|_| ())
+        self.enqueue(
+            Cow::Borrowed(data),
+            false,
+            Some(Box::new(permitted)),
+            None,
+            None,
+        )
+        .map(|_| ())
     }
 
     fn enqueue(
         &mut self,
-        data: &[u8],
+        mut data: Cow<'_, [u8]>,
         bypass_deferred: bool,
         mut permitted: Option<Box<dyn Fn() -> bool + Send>>,
         delivery: Option<&InputDelivery>,
@@ -723,7 +769,7 @@ impl PtyWriter {
                 .as_mut()
                 .map(|reservation| std::mem::take(&mut reservation.bytes));
             queue.enqueue(
-                data,
+                &mut data,
                 bypass_deferred,
                 &mut permitted,
                 delivery,
@@ -1126,7 +1172,7 @@ pub(crate) mod tests {
         writer.write(b"abc").unwrap();
         writer.begin_deferred_write().unwrap();
         writer.write(b"def").unwrap();
-        writer.write_reply(b"reply").unwrap();
+        writer.write_owned_reply(b"reply".to_vec()).unwrap();
         for expected in b"abcreply" {
             assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), *expected);
         }
@@ -1165,20 +1211,56 @@ pub(crate) mod tests {
         })
         .unwrap();
         writer
-            .enqueue(b"drop", true, Some(Box::new(|| false)), None, None)
+            .enqueue_reply(Cow::Owned(b"drop".to_vec()), Some(Box::new(|| false)))
             .unwrap();
         writer
-            .enqueue(
-                b"private text",
-                true,
+            .enqueue_reply(
+                Cow::Owned(b"private text".to_vec()),
                 Some(Box::new(move || recipient_present.load(Ordering::Acquire))),
-                None,
-                None,
             )
             .unwrap();
         writer.write_reply(b"!").unwrap();
         assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), b'p');
         assert_eq!(received.recv_timeout(TEST_TIMEOUT).unwrap(), b'!');
+    }
+
+    #[test]
+    fn owned_replies_keep_their_allocations_and_count_toward_capacity() {
+        let bytes_per_reply = MAX_READ_CHUNK + 1;
+        let mut writer = PtyWriter {
+            queue: Arc::new(parking_lot::Mutex::new(WriterQueue {
+                capacity: 2 * bytes_per_reply + 1,
+                ..WriterQueue::default()
+            })),
+            pump: Arc::new(Notify::new()),
+            #[cfg(windows)]
+            worker: None,
+        };
+        writer.begin_deferred_write().unwrap();
+        writer.write(b"x").unwrap();
+        let ordinary = vec![b'a'; bytes_per_reply];
+        let guarded = vec![b'b'; bytes_per_reply];
+        let ordinary_ptr = ordinary.as_ptr();
+        let guarded_ptr = guarded.as_ptr();
+
+        writer.write_owned_reply(ordinary).unwrap();
+        writer
+            .enqueue_reply(Cow::Owned(guarded), Some(Box::new(|| false)))
+            .unwrap();
+        assert_eq!(
+            writer.write_owned_reply(vec![b'c']).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(writer.cancel_deferred_write());
+        writer.write_owned_reply(vec![b'c']).unwrap();
+
+        let queue = writer.queue.lock();
+        assert_eq!(queue.chunks[0].bytes.as_ptr(), ordinary_ptr);
+        assert!(queue.chunks[0].permitted.is_none());
+        assert_eq!(queue.chunks[1].bytes.as_ptr(), guarded_ptr);
+        let guard = queue.chunks[1].permitted.as_ref().unwrap();
+        assert!(!guard());
+        assert_eq!(queue.chunks[2].bytes, b"c");
     }
 
     #[test]

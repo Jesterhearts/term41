@@ -133,14 +133,18 @@ fn shutdown_children(
         let _ = child.kill();
     }
     raw_children.extend(platform_children);
-    raw_children.retain_mut(child_still_running);
-    if !raw_children.is_empty() {
+    reap_children(raw_children);
+}
+
+fn reap_children(mut children: Vec<Child>) {
+    children.retain_mut(child_still_running);
+    if !children.is_empty() {
         // A child can take longer to exit after a kill, for example if it is
         // waiting in the kernel. The application can exit while we reap it.
         let _ = std::thread::Builder::new()
             .name("clipboard-reaper".into())
             .spawn(move || {
-                for mut child in raw_children {
+                for mut child in children {
                     let _ = child.wait();
                 }
             });
@@ -160,7 +164,7 @@ fn stop_child(child: &WorkerChild) {
 
 pub(super) fn kill_and_reap(mut child: Child) {
     let _ = child.kill();
-    let _ = child.wait();
+    reap_children(vec![child]);
 }
 
 /// Use a subprocess of the application to enforce clipboard deadlines.
@@ -644,6 +648,19 @@ fn open_test_worker(script: &str) -> ProcessClipboard {
 }
 
 #[cfg(all(test, target_os = "linux"))]
+pub(super) fn assert_child_reaped(pid: u32) {
+    let path = PathBuf::from(format!("/proc/{pid}"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "clipboard child {pid} was not reaped"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
@@ -684,7 +701,7 @@ mod tests {
             Err(Error::Unknown { description }) if description == "Clipboard worker is shutting down"
         ));
         assert!(completed_before_spawn);
-        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert_child_reaped(pid);
     }
 
     #[test]
@@ -912,7 +929,7 @@ printf '\005\000\000\000\002lost'
         stop_child(&child);
         assert!(child.child.lock().unwrap().is_none());
         assert!(read.join().unwrap().is_err());
-        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        assert_child_reaped(pid);
     }
 
     #[test]
@@ -938,6 +955,22 @@ printf '\005\000\000\000\002lost'
             child.id()
         };
         drop(worker);
-        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+        let mut next = open_test_worker(
+            r"
+dd bs=1 count=5 of=/dev/null
+printf '\001\000\000\000\000'
+dd bs=1 count=6 of=/dev/null
+printf '\003\000\000\000\000ok'
+",
+        );
+        assert_eq!(
+            next.get(
+                ClipboardKind::Clipboard,
+                Instant::now() + crate::worker::REQUEST_TIMEOUT
+            )
+            .unwrap(),
+            "ok"
+        );
+        assert_child_reaped(pid);
     }
 }

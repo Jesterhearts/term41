@@ -17,6 +17,8 @@ use arboard::Clipboard as ArboardClipboard;
 
 use super::ClipboardImage;
 use super::ClipboardKind;
+use super::ClipboardWrite;
+use super::WriteAdmissionError;
 use super::WriteOutcome;
 use super::get_real;
 use super::set_real;
@@ -32,13 +34,12 @@ thread_local! {
 type Reply<T> = SyncSender<Result<T, arboard::Error>>;
 type TextCallback = Box<dyn FnOnce(Option<String>) + Send>;
 pub(super) type ReadWake = Box<dyn FnOnce() + Send>;
-pub(super) type WriteCallback = Box<dyn FnOnce(super::WriteOutcome) + Send>;
 
 enum Request {
     GetText(ClipboardKind, Reply<String>, Option<ReadWake>, Instant),
     ReadText(ClipboardKind, TextCallback, Instant),
     SetText(ClipboardKind, String, Reply<()>, Instant),
-    SetSelections(Vec<ClipboardKind>, String, WriteCallback, Instant),
+    SetSelections(ClipboardWrite, Instant),
     SetPrimarySelection(String, Instant),
     GetImage(Reply<ClipboardImage>, Instant),
     #[cfg(target_os = "linux")]
@@ -53,7 +54,7 @@ impl Request {
     fn write_info(&self) -> Option<WriteInfo> {
         let (kinds, deadline) = match self {
             Self::SetText(kind, _, _, deadline) => (std::slice::from_ref(kind), deadline),
-            Self::SetSelections(kinds, _, _, deadline) => (kinds.as_slice(), deadline),
+            Self::SetSelections(write, deadline) => (write.kinds.as_slice(), deadline),
             Self::SetPrimarySelection(_, deadline) => (&[ClipboardKind::Primary][..], deadline),
             _ => return None,
         };
@@ -383,19 +384,24 @@ fn run(
                 next = finish_request(&idle, after_write);
                 let _ = reply.send(result);
             }
-            Request::SetSelections(kinds, text, callback, deadline) => {
-                let outcome = kinds
+            Request::SetSelections(write, deadline) => {
+                let outcome = write
+                    .kinds
                     .into_iter()
                     .map(|kind| {
-                        backend.set(kind, &text, deadline).unwrap_or_else(|error| {
-                            log::warn!("clipboard set failed: {error}");
-                            WriteOutcome::Failed
-                        })
+                        backend
+                            .set(kind, &write.text, deadline)
+                            .unwrap_or_else(|error| {
+                                log::warn!("clipboard set failed: {error}");
+                                WriteOutcome::Failed
+                            })
                     })
                     .reduce(WriteOutcome::combine)
                     .unwrap_or(WriteOutcome::System);
                 next = finish_request(&idle, after_write);
-                complete_callback(callback, outcome);
+                if let Some(completed) = write.completed {
+                    complete_callback(completed, outcome);
+                }
             }
             Request::SetPrimarySelection(text, deadline) => {
                 backend.set_primary_before(&text, deadline);
@@ -524,11 +530,22 @@ fn admit(
     request: Request,
     read_after_write: bool,
 ) -> Result<(), String> {
+    try_admit(worker, request, read_after_write).map_err(|(error, _)| error.to_string())
+}
+
+fn try_admit(
+    worker: &ClipboardWorker,
+    request: Request,
+    read_after_write: bool,
+) -> Result<(), (WriteAdmissionError, Request)> {
     let mut state = worker.after_write.lock().unwrap();
-    let idle = worker.idle.lock().unwrap().try_recv();
     let now = Instant::now();
+    if matches!(&request, Request::SetSelections(_, deadline) if now >= *deadline) {
+        return Err((WriteAdmissionError::Expired, request));
+    }
+    let idle = worker.idle.lock().unwrap().try_recv();
     if matches!(idle, Err(mpsc::TryRecvError::Empty))
-        && let Request::SetSelections(_, _, _, deadline) = &request
+        && let Request::SetSelections(_, deadline) = &request
         && state
             .active_write
             .as_ref()
@@ -581,15 +598,22 @@ fn admit(
         });
         return Ok(());
     }
-    idle.map_err(|error| match error {
-        mpsc::TryRecvError::Empty => "previous clipboard request is still running".to_owned(),
-        mpsc::TryRecvError::Disconnected => "clipboard worker stopped".to_owned(),
-    })?;
+    if let Err(error) = idle {
+        let error = match error {
+            mpsc::TryRecvError::Empty => WriteAdmissionError::Busy,
+            mpsc::TryRecvError::Disconnected => WriteAdmissionError::Stopped,
+        };
+        return Err((error, request));
+    }
     let write = request.write_info();
     worker
         .requests
         .try_send(request)
-        .map_err(|_| "clipboard worker stopped".to_owned())?;
+        .map_err(|error| match error {
+            mpsc::TrySendError::Full(request) | mpsc::TrySendError::Disconnected(request) => {
+                (WriteAdmissionError::Stopped, request)
+            }
+        })?;
     if let Some(write) = &write {
         state.write_deadline = Some(write.deadline);
     }
@@ -629,16 +653,32 @@ pub(super) fn get_text(
     receive(reply_rx, REQUEST_TIMEOUT)
 }
 
-pub(super) fn begin_get_text(
+fn begin_get_text(
     worker: &ClipboardWorker,
     kind: ClipboardKind,
     wake: Option<ReadWake>,
     read_after_write: bool,
 ) -> Result<Receiver<Result<String, arboard::Error>>, String> {
+    begin_get_text_before(
+        worker,
+        kind,
+        wake,
+        read_after_write,
+        Instant::now() + REQUEST_TIMEOUT,
+    )
+}
+
+pub(super) fn begin_get_text_before(
+    worker: &ClipboardWorker,
+    kind: ClipboardKind,
+    wake: Option<ReadWake>,
+    read_after_write: bool,
+    deadline: Instant,
+) -> Result<Receiver<Result<String, arboard::Error>>, String> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
     admit(
         worker,
-        Request::GetText(kind, reply_tx, wake, Instant::now() + REQUEST_TIMEOUT),
+        Request::GetText(kind, reply_tx, wake, deadline),
         read_after_write,
     )?;
     Ok(reply_rx)
@@ -685,16 +725,17 @@ pub(super) fn set_text(
     receive(reply_rx, deadline.saturating_duration_since(Instant::now()))
 }
 
-pub(super) fn begin_set_selections(
+pub(super) fn try_set_selections_before(
     worker: &ClipboardWorker,
-    kinds: Vec<ClipboardKind>,
-    text: String,
-    callback: WriteCallback,
-) -> Result<(), String> {
-    send(
-        worker,
-        Request::SetSelections(kinds, text, callback, Instant::now() + REQUEST_TIMEOUT),
-    )
+    write: ClipboardWrite,
+    deadline: Instant,
+) -> Result<(), (WriteAdmissionError, ClipboardWrite)> {
+    try_admit(worker, Request::SetSelections(write, deadline), false).map_err(|(error, request)| {
+        let Request::SetSelections(write, _) = request else {
+            unreachable!("admission rejected a different clipboard request");
+        };
+        (error, write)
+    })
 }
 
 pub(super) fn set_primary_selection(
@@ -735,6 +776,24 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::super::worker_process::scripted_test_worker;
     use super::*;
+
+    fn begin_set_selections(
+        worker: &ClipboardWorker,
+        kinds: Vec<ClipboardKind>,
+        text: String,
+        completed: Box<dyn FnOnce(WriteOutcome) + Send>,
+    ) -> Result<(), WriteAdmissionError> {
+        try_set_selections_before(
+            worker,
+            ClipboardWrite {
+                kinds,
+                text,
+                completed: Some(completed),
+            },
+            Instant::now() + REQUEST_TIMEOUT,
+        )
+        .map_err(|(error, _)| error)
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -1102,7 +1161,9 @@ mod tests {
         let kind = ClipboardKind::Clipboard;
         begin_set_selections(&worker, vec![kind], "local copy".into(), Box::new(|_| {})).unwrap();
         let read = begin_get_text(&worker, kind, None, true).unwrap();
-        let Request::SetSelections(_, text, _, deadline) = requests.recv().unwrap() else {
+        let Request::SetSelections(ClipboardWrite { text, .. }, deadline) =
+            requests.recv().unwrap()
+        else {
             panic!("expected the copy first");
         };
         let mut backend = WorkerBackend {
@@ -1328,7 +1389,9 @@ mod tests {
             ..Default::default()
         };
         begin_set_selections(&worker, vec![kind], "first".into(), Box::new(|_| {})).unwrap();
-        let Request::SetSelections(_, first, _, _) = requests.recv().unwrap() else {
+        let Request::SetSelections(ClipboardWrite { text: first, .. }, _) =
+            requests.recv().unwrap()
+        else {
             panic!("first write")
         };
         begin_set_selections(&worker, vec![kind], "second".into(), Box::new(|_| {})).unwrap();
@@ -1340,7 +1403,7 @@ mod tests {
         backend
             .set(kind, &first, Instant::now() + REQUEST_TIMEOUT)
             .unwrap();
-        let Some((Request::SetSelections(_, second, _, _), _)) =
+        let Some((Request::SetSelections(ClipboardWrite { text: second, .. }, _), _)) =
             finish_request(&idle, &worker.after_write)
         else {
             panic!("second write")
@@ -1376,7 +1439,14 @@ mod tests {
         let copy_deadline = deadline + REQUEST_TIMEOUT;
         send(
             &worker,
-            Request::SetSelections(vec![kind], "copy".into(), Box::new(|_| {}), copy_deadline),
+            Request::SetSelections(
+                ClipboardWrite {
+                    kinds: vec![kind],
+                    text: "copy".into(),
+                    completed: None,
+                },
+                copy_deadline,
+            ),
         )
         .unwrap();
         assert_eq!(worker.pending_write_deadline(), Some(copy_deadline));
@@ -1396,7 +1466,7 @@ mod tests {
         ));
         assert!(matches!(
             finish(),
-            Some((Request::SetSelections(kinds, text, _, at), false))
+            Some((Request::SetSelections(ClipboardWrite { kinds, text, .. }, at), false))
                 if kinds == [kind] && text == "copy" && at == copy_deadline
         ));
         assert!(matches!(
@@ -1437,7 +1507,7 @@ mod tests {
                 Box::new(|_| panic!("a rejected copy must not call back")),
             )
             .unwrap_err(),
-            "previous clipboard request is still running"
+            WriteAdmissionError::Busy
         );
         assert!(matches!(
             finish_request(&idle, &worker.after_write),
@@ -1740,7 +1810,9 @@ mod tests {
         .unwrap();
         let read = begin_get_text(&worker, ClipboardKind::Clipboard, None, true).unwrap();
         assert!(matches!(read.try_recv(), Err(mpsc::TryRecvError::Empty)));
-        let Request::SetSelections(_, written, _, _) = requests.recv().unwrap() else {
+        let Request::SetSelections(ClipboardWrite { text: written, .. }, _) =
+            requests.recv().unwrap()
+        else {
             panic!("expected write request");
         };
         let Some((Request::GetText(kind, reply, _, _), true)) =
@@ -1776,7 +1848,9 @@ mod tests {
             kind,
             Box::new(move |text| send.send(text).unwrap())
         ));
-        let Request::SetSelections(_, written, _, _) = requests.recv().unwrap() else {
+        let Request::SetSelections(ClipboardWrite { text: written, .. }, _) =
+            requests.recv().unwrap()
+        else {
             panic!("expected the copy first");
         };
         assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
