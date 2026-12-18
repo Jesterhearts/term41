@@ -2384,6 +2384,22 @@ fn set_mouse_grid(
     }
 }
 
+#[cfg(all(test, unix))]
+fn install_active_tab(
+    host: &mut WindowHost,
+    tab: TabId,
+    endpoint: InputEndpoint,
+    gutter_width: u32,
+) {
+    assert!(host.input.endpoints.is_empty());
+    host.input.endpoints.insert(tab, endpoint);
+    host.input.active_tab = Some(tab);
+    set_mouse_grid(host, 1, None);
+    let mut state = host.render.input_state.lock();
+    state.tab_order = vec![tab];
+    state.gutter_width = gutter_width;
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -2892,16 +2908,7 @@ mod tests {
         term.update_search(view::SearchAction::Open);
         let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
         let terminal = endpoint.terminal.clone();
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
-        {
-            let mut state = host.render.input_state.lock();
-            state.tab_order = vec![tab];
-            state.tab_count = 1;
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.gutter_width = 12;
-        }
+        install_active_tab(&mut host, tab, endpoint, 12);
         let find_top = f64::from(renderer41::layout::tab_bar_height(16) + 4 * 16);
         host.metrics.window_size = (172, find_top as u32 + 16);
         let click = |host: &mut WindowHost| {
@@ -3035,16 +3042,7 @@ mod tests {
         assert_eq!(term.viewport().rows, 1);
         let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
         let terminal = endpoint.terminal.clone();
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
-        {
-            let mut state = host.render.input_state.lock();
-            state.tab_order = vec![tab];
-            state.tab_count = 1;
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.gutter_width = 12;
-        }
+        install_active_tab(&mut host, tab, endpoint, 12);
         let tab_bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (140, tab_bar + 32);
         let text_y = f64::from(tab_bar + 8);
@@ -3118,16 +3116,7 @@ mod tests {
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
         let timeout = Duration::from_secs(5);
         let terminal = endpoint.terminal.clone();
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
-        {
-            let mut state = host.render.input_state.lock();
-            state.tab_order = vec![tab];
-            state.tab_count = 1;
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.gutter_width = 12;
-        }
+        install_active_tab(&mut host, tab, endpoint, 12);
         let tab_bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (172, tab_bar + 67);
         let status_top = f64::from(tab_bar) + 3.0 * 16.75;
@@ -3336,17 +3325,10 @@ mod tests {
         let tab = TabId(1);
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1007h");
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        install_active_tab(&mut host, tab, endpoint, 8);
         let timeout = Duration::from_secs(5);
 
-        {
-            let mut state = host.render.input_state.lock();
-            state.tab_order = vec![tab];
-            state.tab_count = 1;
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.gutter_width = 8;
-        }
         let tab_bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (88, tab_bar + 48);
         let terminal = host.input.endpoints[&tab].terminal.clone();
@@ -3407,16 +3389,10 @@ mod tests {
         term.clipboard = clip41::Clipboard::in_memory();
         term.process(b"\x1b]133;A\x07one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1002h\x1b[?1006h");
         assert_eq!(term.scroll_viewport_up(1), 1);
-        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        install_active_tab(&mut host, tab, endpoint, 0);
         let timeout = Duration::from_secs(5);
 
-        {
-            let mut state = host.render.input_state.lock();
-            state.tab_order = vec![tab];
-            state.tab_count = 1;
-            state.cell_width = 8;
-            state.cell_height = 16;
-        }
         let tab_bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (80, tab_bar + 48);
         let click = |host: &mut WindowHost, y: u32| {
@@ -3489,16 +3465,8 @@ mod displayed_selection_tests {
         term.clipboard = clip41::Clipboard::in_memory();
         term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
         let (endpoint, _pty, _reader) = test_pty(tab, term.inner, "exec cat");
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_order = vec![tab];
-            state.tab_count = 1;
-            state.last_presented_tab = Some(tab);
-        }
+        install_active_tab(&mut host, tab, endpoint, 0);
+        host.render.input_state.lock().last_presented_tab = Some(tab);
         host.metrics.window_size = (640, 408);
         let right_click = |host: &mut WindowHost| {
             handle_mouse_input(host, true, MouseButton::Right, false);
