@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::io::Read;
@@ -5,7 +6,10 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+use std::time::Duration;
 
 use image41::background::BackgroundFrame;
 use image41::background::BackgroundPlayback;
@@ -16,6 +20,42 @@ use crate::app::WindowEventSender;
 
 // One raw RGBA frame avoids image decompression on the window thread.
 const MAX_SIDE: u32 = 1280;
+const MAX_PREVIEW_WORKERS: usize = 4;
+const CAPTURE_RETRY: Duration = Duration::from_millis(16);
+const DECODER_RETRY: Duration = Duration::from_millis(100);
+
+static PREVIEW_WORKERS: parking_lot::Mutex<PreviewWorkers> =
+    parking_lot::Mutex::new(PreviewWorkers {
+        queued: VecDeque::new(),
+        running: 0,
+    });
+
+struct PreviewWorkers {
+    queued: VecDeque<PreviewRequest>,
+    running: usize,
+}
+
+struct PreviewRequest {
+    path: PathBuf,
+    events: WindowEventSender,
+    sender: mpsc::Sender<StartupBackground>,
+    canceled: Arc<AtomicBool>,
+}
+
+struct PendingPreview {
+    result: mpsc::Receiver<StartupBackground>,
+    canceled: Arc<AtomicBool>,
+}
+
+impl Drop for PendingPreview {
+    fn drop(&mut self) {
+        self.canceled.store(true, Ordering::Release);
+        PREVIEW_WORKERS
+            .lock()
+            .queued
+            .retain(|request| !Arc::ptr_eq(&self.canceled, &request.canceled));
+    }
+}
 
 pub(crate) struct StartupBackground {
     pub(super) path: PathBuf,
@@ -26,7 +66,7 @@ pub(crate) struct StartupBackground {
 pub(crate) struct StartupWallpaper {
     path: Option<PathBuf>,
     opacity: f32,
-    pending: mpsc::Receiver<StartupBackground>,
+    pending: Option<PendingPreview>,
     background: Option<StartupBackground>,
     events: WindowEventSender,
 }
@@ -53,8 +93,8 @@ impl StartupWallpaper {
         let path = enabled_path(config);
         let changed = if self.path.as_deref() != path {
             self.path = path.map(Path::to_path_buf);
-            // A worker from an earlier configuration cannot publish to the new
-            // receiver.
+            // Discard the old request before queueing its replacement.
+            drop(self.pending.take());
             self.pending = prepare(path, self.events.clone());
             self.background.take().is_some()
         } else {
@@ -69,7 +109,10 @@ impl StartupWallpaper {
         presenter: Option<&mut StartupPresenter>,
         settings_changed: bool,
     ) -> bool {
-        let prepared = self.pending.try_iter().last();
+        let prepared = self
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.result.try_iter().last());
         let changed = settings_changed || prepared.is_some();
         if let Some(prepared) = prepared {
             self.background = Some(prepared);
@@ -100,29 +143,69 @@ fn enabled_path(config: &config41::Config) -> Option<&Path> {
 fn prepare(
     path: Option<&Path>,
     events: WindowEventSender,
-) -> mpsc::Receiver<StartupBackground> {
-    let (sender, result) = mpsc::channel();
-    if cfg!(feature = "oxideav")
-        && let Some(path) = path.map(Path::to_path_buf)
-        && let Err(error) = std::thread::Builder::new()
-            .name("wallpaper-preview".into())
-            .spawn(move || {
-                // Do not persist clipboard contents or cover a pasted
-                // wallpaper.
-                if super::pasted_background::find_pasted_background().is_some() {
-                    return;
-                }
-                let cache = dirs::cache_dir().map(|dir| dir.join("term41/startup-v1.rgba"));
-                if let Err(error) = prepare_preview(path, cache.as_deref(), |background| {
-                    publish_preview(&sender, &events, background)
-                }) {
-                    tracing::debug!("Could not prepare startup wallpaper: {error}");
-                }
-            })
-    {
-        tracing::warn!("Could not start wallpaper preview worker: {error}");
+) -> Option<PendingPreview> {
+    if !cfg!(feature = "oxideav") {
+        return None;
     }
-    result
+    let path = path?.to_path_buf();
+    let (sender, result) = mpsc::channel();
+    let canceled = Arc::new(AtomicBool::new(false));
+    let mut workers = PREVIEW_WORKERS.lock();
+    // Each live window can queue one request. Closing the window or replacing
+    // its wallpaper removes that request and cancels any in-flight wait.
+    workers.queued.push_back(PreviewRequest {
+        path,
+        events,
+        sender,
+        canceled: canceled.clone(),
+    });
+    if workers.running < MAX_PREVIEW_WORKERS {
+        match std::thread::Builder::new()
+            .name("wallpaper-preview".into())
+            .spawn(prepare_queued_previews)
+        {
+            Ok(_) => workers.running += 1,
+            Err(error) => {
+                tracing::warn!("Could not start wallpaper preview worker: {error}");
+                if workers.running == 0 {
+                    workers.queued.pop_back();
+                    return None;
+                }
+            }
+        }
+    }
+    Some(PendingPreview { result, canceled })
+}
+
+fn prepare_queued_previews() {
+    loop {
+        let request = {
+            let mut workers = PREVIEW_WORKERS.lock();
+            let Some(request) = workers.queued.pop_front() else {
+                workers.running -= 1;
+                return;
+            };
+            request
+        };
+        let PreviewRequest {
+            path,
+            events,
+            sender,
+            canceled,
+        } = request;
+        // Do not persist clipboard contents or cover a pasted wallpaper.
+        if canceled.load(Ordering::Acquire)
+            || super::pasted_background::find_pasted_background().is_some()
+        {
+            continue;
+        }
+        let cache = dirs::cache_dir().map(|dir| dir.join("term41/startup-v1.rgba"));
+        if let Err(error) = prepare_preview(path, cache.as_deref(), &canceled, |background| {
+            !canceled.load(Ordering::Acquire) && publish_preview(&sender, &events, background)
+        }) {
+            tracing::debug!("Could not prepare startup wallpaper: {error}");
+        }
+    }
 }
 
 fn publish_preview(
@@ -166,10 +249,25 @@ impl StartupBackground {
 fn prepare_preview(
     path: PathBuf,
     cache: Option<&Path>,
+    canceled: &AtomicBool,
     mut publish: impl FnMut(StartupBackground) -> bool,
 ) -> io::Result<()> {
-    let (capture, first) = mpsc::channel();
-    let (playback, key) = BackgroundPlayback::open_for_startup(&path, capture)?;
+    let (playback, key, first) = loop {
+        if canceled.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let (capture, first) = mpsc::channel();
+        match BackgroundPlayback::open_for_startup(&path, capture) {
+            Ok((playback, key)) => break (playback, key, first),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(DECODER_RETRY);
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    if canceled.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let preview = cache.and_then(|file| read_preview(file, key)).map(Arc::new);
     if preview.is_some() {
         publish(StartupBackground {
@@ -187,23 +285,45 @@ fn prepare_preview(
     }) {
         return Ok(());
     }
-    let captured = first.recv().ok();
-    let decoded = captured.clone().or_else(|| playback.clone().first_frame());
+    let captured = wait_for_capture(&first, canceled);
+    let captured_first = captured.is_some();
+    let decoded = captured.or_else(|| playback.clone().first_frame_until_canceled(canceled));
+    if canceled.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let Some(preview) = decoded.and_then(|frame| frame.preview(MAX_SIDE)) else {
         return Ok(());
     };
     let preview = Arc::new(preview);
-    publish(StartupBackground {
-        path,
-        playback,
-        preview: Some(preview.clone()),
-    });
+    if canceled.load(Ordering::Acquire)
+        || !publish(StartupBackground {
+            path,
+            playback,
+            preview: Some(preview.clone()),
+        })
+    {
+        return Ok(());
+    }
     // A shared decoder may already have advanced. Cache only a captured first
     // frame.
-    if let Some(cache) = cache.filter(|_| captured.is_some()) {
+    if let Some(cache) = cache.filter(|_| captured_first && !canceled.load(Ordering::Acquire)) {
         save_preview(cache, key, &preview)?;
     }
     Ok(())
+}
+
+fn wait_for_capture(
+    first: &mpsc::Receiver<Arc<BackgroundFrame>>,
+    canceled: &AtomicBool,
+) -> Option<Arc<BackgroundFrame>> {
+    while !canceled.load(Ordering::Acquire) {
+        match first.recv_timeout(CAPTURE_RETRY) {
+            Ok(frame) => return Some(frame),
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    None
 }
 
 fn read_preview(
@@ -268,12 +388,15 @@ fn cold_wallpaper_preview_wakes_the_window_once_it_can_paint() {
     let mut wallpaper = StartupWallpaper {
         path: Some(path.clone()),
         opacity: 0.5,
-        pending,
+        pending: Some(PendingPreview {
+            result: pending,
+            canceled: Arc::new(AtomicBool::new(false)),
+        }),
         background: None,
         events: events.clone(),
     };
 
-    prepare_preview(path, None, |background| {
+    prepare_preview(path, None, &AtomicBool::new(false), |background| {
         let ready = background.preview.is_some();
         assert!(publish_preview(&sender, &events, background));
         if !ready {
@@ -303,6 +426,7 @@ fn pending_window_updates_opacity_and_discards_stale_wallpaper() {
     )
     .unwrap();
     let (sender, pending) = mpsc::channel();
+    let canceled = Arc::new(AtomicBool::new(false));
     let mut config = config41::Config {
         background_image: Some(path.clone()),
         background_opacity: 0.6,
@@ -311,13 +435,19 @@ fn pending_window_updates_opacity_and_discards_stale_wallpaper() {
     let mut wallpaper = StartupWallpaper {
         path: Some(path.clone()),
         opacity: config.background_opacity,
-        pending,
+        pending: Some(PendingPreview {
+            result: pending,
+            canceled: canceled.clone(),
+        }),
         background: None,
         events: WindowEventSender::Headless(mpsc::channel().0),
     };
     let load = || {
         let (sender, receiver) = mpsc::channel();
-        prepare_preview(path.clone(), None, |preview| sender.send(preview).is_ok()).unwrap();
+        prepare_preview(path.clone(), None, &AtomicBool::new(false), |preview| {
+            sender.send(preview).is_ok()
+        })
+        .unwrap();
         receiver.recv().unwrap()
     };
     assert!(sender.send(load()).is_ok());
@@ -331,6 +461,7 @@ fn pending_window_updates_opacity_and_discards_stale_wallpaper() {
     let stale = load();
     config.background_image = Some(dir.path().join("new.webp"));
     assert!(wallpaper.reconcile(&config));
+    assert!(canceled.load(Ordering::Acquire));
     assert!(sender.send(stale).is_err());
     wallpaper.update(None, true);
     assert!(wallpaper.background.is_none());
@@ -354,9 +485,12 @@ fn preview_survives_restart_but_not_truncation_or_source_replacement() {
     .unwrap();
     let launch = || {
         let (sender, result) = mpsc::channel();
-        prepare_preview(source.clone(), Some(&cache), |preview| {
-            sender.send(preview).is_ok()
-        })
+        prepare_preview(
+            source.clone(),
+            Some(&cache),
+            &AtomicBool::new(false),
+            |preview| sender.send(preview).is_ok(),
+        )
         .unwrap();
         result.recv().unwrap()
     };
@@ -380,4 +514,30 @@ fn preview_survives_restart_but_not_truncation_or_source_replacement() {
     std::fs::write(&cache, bytes).unwrap();
     std::fs::write(&source, b"replacement").unwrap();
     assert!(launch().preview.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn dropping_pending_preview_cancels_wait_even_with_a_live_capture_sender() {
+    let canceled = Arc::new(AtomicBool::new(false));
+    let (_sender, result) = mpsc::channel();
+    let pending = PendingPreview {
+        result,
+        canceled: canceled.clone(),
+    };
+    let (capture, first) = mpsc::channel();
+    let (ready, started) = mpsc::channel();
+    let (done, finished) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        ready.send(()).unwrap();
+        done.send(wait_for_capture(&first, &canceled).is_none())
+            .unwrap();
+    });
+
+    started.recv().unwrap();
+    drop(pending);
+    let canceled_before_capture_disconnected = finished.recv_timeout(Duration::from_secs(2));
+    drop(capture);
+    worker.join().unwrap();
+    assert_eq!(canceled_before_capture_disconnected, Ok(true));
 }

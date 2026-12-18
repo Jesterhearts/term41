@@ -90,6 +90,8 @@ use winit::window::Window;
 struct CachedBackground {
     path: PathBuf,
     playback: BackgroundPlayback,
+    // Keep one frame for repainting at a new size or over a new backing.
+    // This owned frame can outlive its slot in the shared decoder.
     frame: Option<Arc<BackgroundFrame>>,
     dim: f32,
     startup: bool,

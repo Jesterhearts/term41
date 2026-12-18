@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 use config41::Config;
 use image41::background::BackgroundFrame;
 use image41::background::BackgroundPlayback;
+use image41::background::MAX_SOURCE_BYTES;
 
 static NEXT_PASTE: AtomicU64 = AtomicU64::new(0);
 static PASTE_FILES: parking_lot::Mutex<PasteFiles> = parking_lot::Mutex::new(PasteFiles {
@@ -201,13 +202,46 @@ pub(super) fn read_wallpaper_paste(
     generation: u64,
     canceled: &AtomicBool,
 ) -> std::io::Result<PreparedWallpaperPaste> {
-    let bytes = clipboard_wallpaper()?;
-    if canceled.load(Ordering::Acquire) {
-        return Err(std::io::ErrorKind::Interrupted.into());
-    }
+    check_paste_canceled(canceled)?;
     let destination = pasted_background_dir()
         .map(|dir| dir.join(SAVED_WALLPAPER))
         .ok_or_else(|| std::io::Error::other("no data directory is available"))?;
+    if let Some(bytes) = clip41::get_raw_image_bytes()
+        && infer::get(&bytes).is_some()
+        && let Some(prepared) = prepare_wallpaper_bytes(generation, &destination, bytes, canceled)?
+    {
+        return Ok(prepared);
+    }
+
+    check_paste_canceled(canceled)?;
+    let image = clip41::Clipboard::new()
+        .read_image()
+        .map_err(std::io::Error::other)?;
+    let mut bytes = Vec::new();
+    encode_png_rgba(&mut bytes, image.width, image.height, &image.rgba)?;
+    drop(image);
+    prepare_wallpaper_bytes(generation, &destination, bytes, canceled)?
+        .ok_or_else(|| std::io::Error::other("could not decode the pasted wallpaper"))
+}
+
+fn check_paste_canceled(canceled: &AtomicBool) -> std::io::Result<()> {
+    if canceled.load(Ordering::Acquire) {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    Ok(())
+}
+
+/// A decoder rejection lets the caller try clipboard pixels instead.
+fn prepare_wallpaper_bytes(
+    generation: u64,
+    destination: &Path,
+    bytes: Vec<u8>,
+    canceled: &AtomicBool,
+) -> std::io::Result<Option<PreparedWallpaperPaste>> {
+    check_paste_canceled(canceled)?;
+    if bytes.len() > MAX_SOURCE_BYTES {
+        return Ok(None);
+    }
     let dir = destination
         .parent()
         .expect("pasted background is inside the data directory");
@@ -228,40 +262,62 @@ pub(super) fn read_wallpaper_paste(
     let paste = WallpaperPaste {
         generation,
         staging: Arc::new(StagedWallpaper(staging)),
-        destination,
+        destination: destination.to_path_buf(),
     };
     let written = std::io::Write::write_all(&mut file, &bytes);
     drop(file);
+    drop(bytes);
     written?;
-    if canceled.load(Ordering::Acquire) {
-        return Err(std::io::ErrorKind::Interrupted.into());
-    }
+    check_paste_canceled(canceled)?;
     let mut playback = BackgroundPlayback::open_with_activity(&paste.staging.0, false, false)?;
-    let first = playback
-        .first_frame_until_canceled(canceled)
-        .ok_or_else(|| std::io::Error::other("could not decode the pasted wallpaper"))?;
-    Ok(PreparedWallpaperPaste {
+    let first = playback.first_frame_until_canceled(canceled);
+    check_paste_canceled(canceled)?;
+    Ok(first.map(|first| PreparedWallpaperPaste {
         file: paste,
         playback,
         first,
-    })
+    }))
 }
 
-fn clipboard_wallpaper() -> std::io::Result<std::sync::Arc<[u8]>> {
-    if let Some(bytes) = clip41::get_raw_image_bytes()
-        && infer::get(&bytes).is_some()
-    {
-        let bytes = std::sync::Arc::<[u8]>::from(bytes);
-        if image41::background::supports_wallpaper(bytes.clone()) {
-            return Ok(bytes);
-        }
-    }
-    let image = clip41::Clipboard::new()
-        .read_image()
-        .map_err(std::io::Error::other)?;
-    let mut data = Vec::new();
-    encode_png_rgba(&mut data, image.width, image.height, &image.rgba)?;
-    Ok(data.into())
+#[cfg(test)]
+#[test]
+fn rejected_wallpaper_can_fall_back_and_reuse_the_prepared_decoder() {
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join(SAVED_WALLPAPER);
+    let canceled = AtomicBool::new(false);
+    let mut bytes = Vec::new();
+    let rgba = [1, 2, 3, 255];
+    encode_png_rgba(&mut bytes, 1, 1, &rgba).unwrap();
+    let truncated = bytes[..8].to_vec();
+    assert!(infer::get(&truncated).is_some());
+    assert!(
+        prepare_wallpaper_bytes(1, &destination, truncated, &canceled)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    let prepared = prepare_wallpaper_bytes(1, &destination, bytes.clone(), &canceled)
+        .unwrap()
+        .unwrap();
+    assert_eq!(prepared.first.pixels, rgba);
+    assert_eq!(prepared.playback.last_sequence(), 1);
+    prepared
+        .playback
+        .rename_source(&prepared.file.staging.0, &destination)
+        .unwrap();
+    let mut reopened = BackgroundPlayback::open(&destination).unwrap();
+    assert!(reopened.shares_source(&prepared.playback.source()));
+    assert!(Arc::ptr_eq(
+        &reopened.first_frame().unwrap(),
+        &prepared.first
+    ));
+    assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+    canceled.store(true, Ordering::Release);
+    assert!(matches!(
+        prepare_wallpaper_bytes(1, &destination, bytes, &canceled),
+        Err(error) if error.kind() == std::io::ErrorKind::Interrupted
+    ));
 }
 
 #[cfg(test)]
