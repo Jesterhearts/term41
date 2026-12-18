@@ -647,11 +647,12 @@ mod tests {
             redraws += usize::from(host.render.thread_handle.take_redraw());
         }
         eprintln!("{redraws} redraw requests for 300 forwarded events before echo");
+        assert_eq!(redraws, 0);
     }
 
     #[cfg(unix)]
     #[test]
-    fn forwarded_keys_wait_for_echo_at_the_live_bottom() {
+    fn forwarded_keys_skip_immediate_redraw_at_the_live_bottom() {
         use super::super::test_support::headless_host;
         use super::super::test_support::ready_echo_pty;
 
@@ -674,6 +675,58 @@ mod tests {
             capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
             b"\x1b[97;1:1u\x1b[97;1:2u\x1b[97;1:3u|"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_echo_wakes_the_renderer_at_the_live_bottom() {
+        use super::super::test_support::headless_host;
+        use crate::session::SessionRequest;
+        use crate::session::spawn_session;
+
+        let (mut host, _messages) = headless_host();
+        let id = TabId(1);
+        let wake = host.render.thread_handle.clone();
+        wake.set(std::thread::current()).unwrap();
+        let session = spawn_session(
+            SessionRequest {
+                id,
+                cols: 80,
+                rows: 24,
+                command: Some(pty_pipe41::LaunchCommand::Argv(
+                    ["/bin/sh", "-c", "stty raw -echo && printf R && exec cat"]
+                        .map(Into::into)
+                        .into(),
+                )),
+                cwd: None,
+                environment: None,
+                umask: None,
+                window_sync_epoch: 0,
+            },
+            &config41::Config::default(),
+            &font41::FontSystem::new(None, 16.0, 1),
+            wake.clone(),
+            host.render.event_proxy.event_sender(),
+        )
+        .unwrap();
+        let snapshots = session.endpoint.snapshot_output.clone();
+        host.input.endpoints.insert(id, session.endpoint);
+        host.input.active_tab = Some(id);
+        (session.start_terminal)().unwrap();
+        let wait_for_cell = |col: usize, expected: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if wake.take_redraw() && snapshots.lock().read().rows[0].cells[col] == expected {
+                    return;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(!remaining.is_zero(), "no redraw with {expected} at {col}");
+                std::thread::park_timeout(remaining);
+            }
+        };
+        wait_for_cell(0, "R");
+        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
+        wait_for_cell(1, "a");
     }
 
     #[cfg(unix)]
