@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+#[cfg(test)]
 use std::thread;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -154,7 +155,7 @@ impl Discovery {
         let directory = scan.directory.clone();
         // Listing only needs names. Following even one symlink here could
         // prevent subsequent listings from reaching any other script.
-        match spawn_io("lua-discovery", scan.render_thread.clone(), move || {
+        match spawn_io(scan.render_thread.clone(), move || {
             list_script_files(&directory)
         }) {
             Ok(entries) => self.listings.push(Listing {
@@ -321,9 +322,7 @@ impl Discovery {
             scan.unread.append(&mut scan.busy);
         } else if self.retry_ready.is_none() && !scan.busy.is_empty() {
             // One wakeup for all busy paths, without using a source read slot.
-            match spawn_io("lua-source-retry", scan.render_thread.clone(), || {
-                thread::sleep(BUSY_READ_RETRY);
-            }) {
+            match retry_timer(scan.render_thread.clone()) {
                 Ok(timer) => self.retry_ready = Some(timer),
                 Err(error) => {
                     log::warn!("could not schedule Lua source retry: {error}");
@@ -355,7 +354,7 @@ impl Discovery {
             }
             let path = file.path.clone();
             let read_source = read_source.clone();
-            match spawn_io("lua-source", scan.render_thread.clone(), move || {
+            match spawn_io(scan.render_thread.clone(), move || {
                 read_script_source(&path, read_source)
             }) {
                 Ok(result) => self.reads.push(SourceRead {
@@ -399,7 +398,7 @@ impl Scan {
                 .map(|handle| handle.live.clone()),
             _ => None,
         };
-        spawn_io("lua-source-check", render_thread.clone(), move || {
+        spawn_io(render_thread.clone(), move || {
             let mut result = if result.generation.is_some() {
                 result.check(&file.path)
             } else {
@@ -607,13 +606,22 @@ fn source_generation(path: &Path) -> Option<SourceGeneration> {
     })
 }
 
+fn retry_timer(render_thread: Arc<crate::RenderWake>) -> io::Result<mpsc::Receiver<()>> {
+    let (ready, receiver) = mpsc::channel();
+    runtime41::io_runtime()?.spawn(async move {
+        tokio::time::sleep(BUSY_READ_RETRY).await;
+        let _ = ready.send(());
+        render_thread.notify();
+    });
+    Ok(receiver)
+}
+
 fn spawn_io<T: Send + 'static>(
-    name: &str,
     render_thread: Arc<crate::RenderWake>,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> io::Result<mpsc::Receiver<T>> {
     let (ready, receiver) = mpsc::channel();
-    thread::Builder::new().name(name.into()).spawn(move || {
+    runtime41::spawn_blocking(move || {
         let _ = ready.send(job());
         render_thread.notify();
     })?;

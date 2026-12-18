@@ -990,7 +990,7 @@ fn send_reported_mouse_button(
             return None;
         }
     };
-    crate::unpark_thread_if_started(&target.terminal_thread);
+    target.terminal_thread.notify();
     host.notify_interaction_changed();
     Some(sent)
 }

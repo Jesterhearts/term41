@@ -20,7 +20,6 @@ use crate::renderer;
 use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabContextMenu;
-use crate::unpark_thread_if_started;
 
 pub(crate) fn send(
     render: &mut RenderRuntime,
@@ -310,7 +309,7 @@ fn redraw_interaction(
     snapshot_tab: Option<TabId>,
 ) {
     if let Some(target) = snapshot_tab.and_then(|tab| input.endpoints.get(&tab)) {
-        unpark_thread_if_started(&target.terminal_thread);
+        target.terminal_thread.notify();
     }
     render.thread_handle.notify();
     if startup.presenter.is_some()

@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::thread;
 
 use winit::window::Window;
 
@@ -90,13 +89,11 @@ pub(crate) fn prepare_recording_start(
     target.recording_start = RecordingStart::Preparing;
     let preparation = crate::output_recording::RecordingActivity::new();
     let proxy = host.render.event_proxy.clone();
-    let spawn = thread::Builder::new()
-        .name("recording-start".to_owned())
-        .spawn(move || {
-            let prepared = RecorderControl::prepare(path);
-            proxy.send_tab_event(id, TabMessage::RecordingReady(prepared));
-            drop(preparation);
-        });
+    let spawn = runtime41::spawn_blocking(move || {
+        let prepared = RecorderControl::prepare(path);
+        proxy.send_tab_event(id, TabMessage::RecordingReady(prepared));
+        drop(preparation);
+    });
     if let Err(error) = spawn {
         finish_recording_start(host, id, Err(error));
     }

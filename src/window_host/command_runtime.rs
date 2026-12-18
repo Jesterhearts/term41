@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -320,13 +319,11 @@ fn editor_command_words(
     drop(terminal);
     let proxy = host.render.event_proxy.clone();
     host.command.catalogs.get_or_load(key, |key| {
-        thread::Builder::new()
-            .name("command-catalog".into())
-            .spawn(move || {
-                let catalog = crate::command_catalog::CommandCatalog::load(key);
-                proxy.send_event(WindowMessage::CommandCatalogLoaded(catalog));
-            })
-            .is_ok()
+        runtime41::spawn_blocking(move || {
+            let catalog = crate::command_catalog::CommandCatalog::load(key);
+            proxy.send_event(WindowMessage::CommandCatalogLoaded(catalog));
+        })
+        .is_ok()
     })
 }
 
@@ -713,13 +710,11 @@ impl PathCompletions {
         let cache = Arc::clone(cache);
         self.generation = self.generation.wrapping_add(1);
         let (id, generation, request) = (*id, self.generation, request.clone());
-        thread::Builder::new()
-            .name("path-completion".into())
-            .spawn(move || {
-                let result = scan(request, deadline, &cache);
-                drop(slot);
-                deliver(id, generation, result);
-            })?;
+        runtime41::spawn_blocking(move || {
+            let result = scan(request, deadline, &cache);
+            drop(slot);
+            deliver(id, generation, result);
+        })?;
         self.scan_at = None;
         self.in_flight = Some((generation, deadline));
         Ok(())

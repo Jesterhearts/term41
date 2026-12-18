@@ -10,7 +10,6 @@ use winit::keyboard::NamedKey;
 
 use super::is_standalone_modifier;
 use crate::reset_tab_viewport_and_invalidate;
-use crate::unpark_thread_if_started;
 use crate::window_host::InputEndpoint;
 use crate::window_host::LocalPasteDestination;
 use crate::window_host::TabId;
@@ -202,7 +201,7 @@ pub(in crate::window_host) fn handle_command_editor_input(
                 let result = shell_editing::interrupt_shell_editor(target, prompt);
                 discard_unforwarded_input((&mut host.keyboard, &mut host.mouse), tab_id);
                 if result.is_ok() {
-                    unpark_thread_if_started(&target.terminal_thread);
+                    target.terminal_thread.notify();
                     None
                 } else {
                     write_error = Some("Could not cancel: terminal input is full or closed");

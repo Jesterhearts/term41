@@ -5,10 +5,8 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
-use std::thread::Thread;
 use std::time::Instant;
 
 use commands41::CommandEditor;
@@ -260,7 +258,7 @@ pub(crate) struct Tab {
     pub(crate) id: TabId,
     pub(crate) terminal: Arc<Mutex<Terminal>>,
     pub(crate) snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
-    /// Signal the terminal thread to stop before dropping the PTY.
+    /// Signal the terminal task to stop before dropping the PTY.
     pub(crate) terminal_thread: Arc<TerminalThread>,
     pub(crate) pty: Pty,
     pub(crate) window_sync_epoch: u64,
@@ -284,7 +282,7 @@ pub(crate) enum RecordingStart {
 pub(crate) struct InputEndpoint {
     pub(crate) snapshot_output: Arc<Mutex<TermSnapshotOutput>>,
     pub(crate) terminal: Arc<Mutex<Terminal>>,
-    pub(crate) terminal_thread: Arc<OnceLock<Thread>>,
+    pub(crate) terminal_thread: pty_pipe41::ConsumerWake,
     pub(crate) terminal_worker: std::sync::Weak<terminal41::TerminalThread>,
     pub(crate) writer: PtyWriter,
     pub(crate) foreground: pty_pipe41::PtyForeground,

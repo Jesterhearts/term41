@@ -309,6 +309,27 @@ windows in this process. This does not edit the file. Choose `Restore default lo
 RUST_LOG=info cargo run --release
 ```
 
+### Startup and input latency
+
+Unix tabs share Tokio workers for PTY reads, writes, and child exit. Windows keeps dedicated workers
+for blocking ConPTY reads and writes. Terminal parsing runs on a separate Tokio runtime so a flood
+of output cannot occupy the workers that deliver input. Each tab processes bytes in order and
+releases the terminal lock between slices. Window events, rendering, and surface acquisition keep
+their own threads.
+
+On Linux with X11 or XWayland, measure startup and input latency with a release build. Finish any
+builds and tests before timing. The benchmark opens temporary windows with a separate configuration.
+
+```sh
+cargo build --release --bin term41
+uv run --with python-xlib scripts/bench_input.py target/release/term41 --hz 60
+```
+
+Set `--hz` to your display refresh rate. The script records ten first paints, then sends keys and
+Ctrl+C while another process continuously writes to the same PTY. It reports the write rate and the
+time from X11 event submission to the foreground process reading a byte or handling SIGINT. Display
+scanout and physical keyboard latency are outside this measurement.
+
 ## Command Line
 
 `term41 [--] [COMMAND [ARG ...]]` starts a shell by default or launches a program with the specified

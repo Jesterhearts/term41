@@ -1,6 +1,7 @@
 use std::sync::LazyLock;
-use std::sync::mpsc;
 use std::time::Instant;
+
+use tokio::sync::mpsc;
 
 use super::InputRuntime;
 use super::TabId;
@@ -8,38 +9,41 @@ use super::WindowHost;
 
 // Desktop services can block. Bound the backlog if the service stops
 // responding.
-static NOTIFICATIONS: LazyLock<mpsc::SyncSender<String>> = LazyLock::new(|| {
-    let (sender, receiver) = mpsc::sync_channel::<String>(8);
-    if let Err(error) = std::thread::Builder::new()
-        .name("notifications".into())
-        .spawn(move || deliver_notifications(receiver))
-    {
-        log::warn!("Could not start notification worker: {error}");
+static NOTIFICATIONS: LazyLock<mpsc::Sender<String>> = LazyLock::new(|| {
+    let (sender, receiver) = mpsc::channel::<String>(8);
+    match runtime41::io_runtime() {
+        Ok(runtime) => {
+            runtime.spawn(deliver_notifications(receiver));
+        }
+        Err(error) => log::warn!("Could not start notification worker: {error}"),
     }
     sender
 });
 
 #[cfg(not(target_os = "linux"))]
-fn deliver_notifications(receiver: mpsc::Receiver<String>) {
-    for message in receiver {
-        if let Err(error) = notify_rust::Notification::new()
-            .appname("term41")
-            .summary("term41")
-            .body(&message)
-            .show()
-        {
-            log::warn!("Could not show command notification: {error}");
-        }
+async fn deliver_notifications(mut receiver: mpsc::Receiver<String>) {
+    while let Some(message) = receiver.recv().await {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(error) = notify_rust::Notification::new()
+                .appname("term41")
+                .summary("term41")
+                .body(&message)
+                .show()
+            {
+                log::warn!("Could not show command notification: {error}");
+            }
+        })
+        .await;
     }
 }
 
 #[cfg(target_os = "linux")]
-fn deliver_notifications(receiver: mpsc::Receiver<String>) {
+async fn deliver_notifications(mut receiver: mpsc::Receiver<String>) {
     // GNOME removes an application's notifications when the original D-Bus
     // sender disconnects. Keep one connection for the life of the worker.
     let mut connection = None;
-    for message in receiver {
-        if let Err(error) = zbus::block_on(show_notification(&mut connection, &message)) {
+    while let Some(message) = receiver.recv().await {
+        if let Err(error) = show_notification(&mut connection, &message).await {
             log::warn!("Could not show command notification: {error}");
         }
     }

@@ -7,28 +7,47 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::thread;
-use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
+use futures_util::FutureExt;
 use parking_lot::Mutex;
 use pty_pipe41::PtyOutputEnd;
 use pty_pipe41::PtyReader;
+use tokio::runtime::Builder;
+use tokio::runtime::Runtime;
+use tokio::sync::Notify;
 
 use crate::TermSnapshotPublisher;
 use crate::Terminal;
 use crate::TerminalEffects;
 use crate::runtime;
 
-/// Handle to a running terminal thread. Signals the thread to stop on drop.
+// Keep terminal parsing off the PTY reactor. Each task owns one parser
+// and yields between batches so busy tabs share a bounded number of CPUs.
+pub(crate) fn parser_runtime() -> std::io::Result<&'static Runtime> {
+    static PARSERS: OnceLock<std::io::Result<Runtime>> = OnceLock::new();
+    PARSERS
+        .get_or_init(|| {
+            let cpus = std::thread::available_parallelism().map_or(2, usize::from);
+            Builder::new_multi_thread()
+                .worker_threads(cpus.clamp(2, 4))
+                .enable_time()
+                .thread_name("term-parser")
+                .build()
+        })
+        .as_ref()
+        .map_err(|err| std::io::Error::new(err.kind(), err.to_string()))
+}
+
+/// Handle to a terminal task. Signals the task to stop on drop.
 pub struct TerminalThread {
     starting: AtomicBool,
     stop: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     output_prefix: Arc<Mutex<VecDeque<OutputPrefixRequest>>>,
-    /// Thread handle populated by the terminal thread after it starts.
-    pub thread_handle: Arc<OnceLock<Thread>>,
+    /// Shared with the PTY and the window host before the task starts.
+    pub wake: Arc<Notify>,
 }
 
 pub(crate) struct OutputPrefixRequest {
@@ -56,7 +75,7 @@ fn cancel_output_prefixes(
 pub enum TerminalOutputEnd {
     /// The worker consumed the remaining buffered output from the PTY reader.
     Pty(PtyOutputEnd),
-    /// The terminal thread handle was dropped before normal output completion.
+    /// The terminal task handle was dropped before normal output completion.
     Closed,
     /// The worker failed before it could finish delivering output.
     WorkerFailed,
@@ -69,22 +88,24 @@ impl Default for TerminalThread {
 }
 
 impl TerminalThread {
-    /// Create a fresh `OnceLock` that the terminal thread will populate with
-    /// its `Thread` handle. Pass a clone to
-    /// [`pty_pipe41::Pty::spawn_with_options`] so the PTY reader can unpark the
-    /// terminal thread.
+    /// Pass a clone of `wake` to the PTY to signal incoming output.
     pub fn new() -> Self {
         Self {
             starting: AtomicBool::new(false),
             stop: Arc::new(AtomicBool::new(false)),
             failed: Arc::new(AtomicBool::new(false)),
             output_prefix: Arc::default(),
-            thread_handle: Arc::new(OnceLock::new()),
+            wake: Arc::default(),
         }
     }
 
     pub fn has_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
+    }
+
+    /// The window handles startup errors separately from task failures.
+    pub fn failed_after_start(&self) -> bool {
+        self.has_failed() && self.starting.load(Ordering::Acquire)
     }
 
     /// Deliver the PTY prefix buffered when the worker handles this request,
@@ -116,13 +137,10 @@ impl TerminalThread {
             finish: Box::new(finish),
         });
         drop(queue);
-        if let Some(thread) = self.thread_handle.get() {
-            thread.unpark();
-        }
+        self.wake.notify_one();
     }
 
-    /// Spawn the terminal thread. `thread_handle` must be the same `OnceLock`
-    /// used to launch the PTY for this tab.
+    /// Spawn the terminal task for the PTY launched with this handle.
     pub fn spawn(
         &self,
         name: String,
@@ -169,7 +187,7 @@ impl TerminalThread {
             deliver_effects,
             Box::new(move |end| output_drained(end == PtyOutputEnd::DrainTimeout)),
         ) {
-            error!("Could not start terminal thread: {error}");
+            error!("Could not start terminal task: {error}");
         }
     }
 
@@ -215,58 +233,60 @@ impl TerminalThread {
         deliver_effects: Box<dyn Fn(TerminalEffects) + Send + Sync>,
         output_drained: Box<dyn FnOnce(TerminalOutputEnd) + Send>,
     ) -> std::io::Result<()> {
-        if self.thread_handle.get().is_some() || self.starting.swap(true, Ordering::AcqRel) {
-            return Err(std::io::Error::other("terminal thread already running"));
+        if self.starting.swap(true, Ordering::AcqRel) {
+            return Err(std::io::Error::other("terminal task already running"));
         }
         self.failed.store(false, Ordering::Release);
 
         let stop = self.stop.clone();
         let failed = self.failed.clone();
-        let handle_ = self.thread_handle.clone();
+        let wake = self.wake.clone();
         let output_prefix = self.output_prefix.clone();
 
-        let result = thread::Builder::new()
-            .name(name.clone())
-            .spawn(move || {
-                handle_
-                    .set(thread::current())
-                    .expect("set terminal thread handle");
-                // Recovery can still finish the output and any active prefix request.
-                let mut output_drained = Some(output_drained);
-                let mut prefix = None;
-                let result = catch_unwind(AssertUnwindSafe(|| {
-                    runtime::run_terminal_thread(
-                        terminal,
-                        pty_reader,
-                        stop,
-                        snapshot_publisher,
-                        &*snapshot_ready,
-                        tee_read,
-                        deliver_effects,
-                        &output_prefix,
-                        &mut prefix,
-                        &mut output_drained,
-                        Instant::now,
-                    );
-                }));
-                if result.is_err() {
-                    failed.store(true, Ordering::Release);
-                    error!(target: "term41::user_notification", "{name} stopped after an unexpected failure");
-                    if let Some(notify) = output_drained.take() {
-                        let _ = catch_unwind(AssertUnwindSafe(|| notify(TerminalOutputEnd::WorkerFailed)));
-                    }
-                    cancel_output_prefixes(&output_prefix, prefix, PtyOutputEnd::ReadFailed);
-                    let _ = catch_unwind(AssertUnwindSafe(snapshot_ready));
-                } else {
-                    cancel_output_prefixes(&output_prefix, prefix, PtyOutputEnd::DrainTimeout);
+        let runtime = match parser_runtime() {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                self.starting.store(false, Ordering::Release);
+                self.failed.store(true, Ordering::Release);
+                cancel_output_prefixes(&self.output_prefix, None, PtyOutputEnd::ReadFailed);
+                return Err(err);
+            }
+        };
+        runtime.spawn(async move {
+            // Recovery can still finish the output and any active prefix
+            // request.
+            let mut output_drained = Some(output_drained);
+            let mut prefix = None;
+            let task = runtime::run_terminal_task(
+                &wake,
+                terminal,
+                pty_reader,
+                stop,
+                snapshot_publisher,
+                &*snapshot_ready,
+                tee_read,
+                deliver_effects,
+                &output_prefix,
+                &mut prefix,
+                &mut output_drained,
+                Instant::now,
+            );
+            if AssertUnwindSafe(task).catch_unwind().await.is_err() {
+                failed.store(true, Ordering::Release);
+                error!(
+                    target: "term41::user_notification",
+                    "{name} stopped after an unexpected failure"
+                );
+                if let Some(notify) = output_drained.take() {
+                    let _ =
+                        catch_unwind(AssertUnwindSafe(|| notify(TerminalOutputEnd::WorkerFailed)));
                 }
-            });
-        if let Err(err) = result {
-            self.failed.store(true, Ordering::Release);
-            cancel_output_prefixes(&self.output_prefix, None, PtyOutputEnd::ReadFailed);
-            self.starting.store(false, Ordering::Release);
-            return Err(err);
-        }
+                cancel_output_prefixes(&output_prefix, prefix, PtyOutputEnd::ReadFailed);
+                let _ = catch_unwind(AssertUnwindSafe(snapshot_ready));
+            } else {
+                cancel_output_prefixes(&output_prefix, prefix, PtyOutputEnd::DrainTimeout);
+            }
+        });
         Ok(())
     }
 }
@@ -276,8 +296,8 @@ impl Drop for TerminalThread {
         self.stop.store(true, Ordering::Release);
         if !self.starting.load(Ordering::Acquire) {
             cancel_output_prefixes(&self.output_prefix, None, PtyOutputEnd::DrainTimeout);
-        } else if let Some(t) = self.thread_handle.get() {
-            t.unpark();
+        } else {
+            self.wake.notify_one();
         }
     }
 }

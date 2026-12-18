@@ -1180,8 +1180,7 @@ impl RenderHost {
                     && (tab.route.output_drained.load(Ordering::Acquire)
                         // A worker that never started is removed by the window
                         // after it has replayed any queued tab opens.
-                        || (tab.terminal_thread.thread_handle.get().is_some()
-                            && tab.terminal_thread.has_failed()))
+                        || tab.terminal_thread.failed_after_start())
                     && !tab.route.reported_exit.swap(true, Ordering::AcqRel)
             })
         {
@@ -1888,7 +1887,7 @@ impl RenderHost {
                     && let Some(tab) = self.tabs.iter().find(|tab| tab.id == popup.tab_id)
                 {
                     tab.terminal.lock().clear_selection();
-                    crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
+                    tab.terminal_thread.wake.notify_one();
                 }
             }
             #[cfg(feature = "hardware-accelerated")]
@@ -3473,12 +3472,8 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
         let mut terminal = TestTerm::new_80x24().inner;
         let (publisher, _) = terminal41::terminal_snapshot_buffer(&mut terminal);
         let worker = Arc::new(terminal41::TerminalThread::new());
-        let (endpoint, pty, reader) = test_pty_with_wakeup(
-            id,
-            terminal,
-            "printf ready; exec cat",
-            worker.thread_handle.clone(),
-        );
+        let (endpoint, pty, reader) =
+            test_pty_with_wakeup(id, terminal, "printf ready; exec cat", worker.wake.clone());
         if id == ids[0] {
             let (finished, timeout) = mpsc::channel();
             worker
@@ -3498,6 +3493,7 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
                 terminal41::TerminalOutputEnd::WorkerFailed
             );
             assert!(worker.has_failed());
+            assert!(worker.failed_after_start());
         }
         renderer.tabs.push(Tab {
             id,

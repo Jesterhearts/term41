@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -702,102 +701,98 @@ fn shell_history_entries(
         let proxy = host.render.event_proxy.clone();
         let environment = history.environment.clone();
         let provider = history.provider.clone();
-        let worker = thread::Builder::new()
-            .name("shell-history".into())
-            .spawn(move || {
-                let context = shellhist41::ShellHistoryContext {
-                    environment: environment.as_deref(),
-                    cwd: provider.directory.as_deref(),
-                };
-                let mut options = shellhist41::ShellHistoryOptions {
-                    max_entries: limit,
-                    prefer_atuin,
-                    ..shellhist41::ShellHistoryOptions::default()
-                };
-                match &provider.reported {
-                    Some(ShellHistoryFile::Bash(_)) => {
-                        options.bash_history_format = BashHistoryFormat::Timestamped;
-                    }
-                    Some(ShellHistoryFile::BashLines(_)) => {
-                        options.bash_history_format = BashHistoryFormat::Lines;
-                    }
-                    Some(ShellHistoryFile::BashCustom {
-                        timestamp_marker,
-                        history_lines,
-                        ..
-                    }) => {
-                        options.bash_timestamp_marker = *timestamp_marker;
-                        options.bash_history_format = if *history_lines {
-                            BashHistoryFormat::Lines
-                        } else {
-                            BashHistoryFormat::Timestamped
-                        };
-                    }
-                    Some(ShellHistoryFile::BashUnframed {
-                        timestamp_marker, ..
-                    }) => {
-                        options.bash_timestamp_marker = *timestamp_marker;
-                        options.bash_history_format = BashHistoryFormat::Unframed;
-                    }
-                    _ => {}
+        let worker = runtime41::spawn_blocking(move || {
+            let context = shellhist41::ShellHistoryContext {
+                environment: environment.as_deref(),
+                cwd: provider.directory.as_deref(),
+            };
+            let mut options = shellhist41::ShellHistoryOptions {
+                max_entries: limit,
+                prefer_atuin,
+                ..shellhist41::ShellHistoryOptions::default()
+            };
+            match &provider.reported {
+                Some(ShellHistoryFile::Bash(_)) => {
+                    options.bash_history_format = BashHistoryFormat::Timestamped;
                 }
-                let entries = match &provider.reported {
-                    Some(ShellHistoryFile::PowerShell(path)) => {
-                        shellhist41::load_reported_shell_history(
-                            context,
-                            &options,
-                            Some((path, ShellHistorySource::PowerShell)),
-                        )
-                    }
-                    Some(
-                        ShellHistoryFile::Bash(path)
-                        | ShellHistoryFile::BashLines(path)
-                        | ShellHistoryFile::BashUnframed { path, .. }
-                        | ShellHistoryFile::BashCustom { path, .. },
-                    ) => shellhist41::load_reported_shell_history(
-                        context,
-                        &options,
-                        Some((path, ShellHistorySource::Bash)),
-                    ),
-                    Some(ShellHistoryFile::Zsh(path)) => shellhist41::load_reported_shell_history(
-                        context,
-                        &options,
-                        Some((path, ShellHistorySource::Zsh)),
-                    ),
-                    Some(ShellHistoryFile::Fish(path)) => shellhist41::load_reported_shell_history(
-                        context,
-                        &options,
-                        Some((path, ShellHistorySource::Fish)),
-                    ),
-                    Some(ShellHistoryFile::Atuin(path)) => {
-                        shellhist41::load_reported_shell_history(
-                            context,
-                            &options,
-                            Some((path, ShellHistorySource::Atuin)),
-                        )
-                    }
-                    Some(ShellHistoryFile::Disabled) => {
-                        shellhist41::load_reported_shell_history(context, &options, None)
-                    }
-                    None => shellhist41::load_shell_history(context, &options),
+                Some(ShellHistoryFile::BashLines(_)) => {
+                    options.bash_history_format = BashHistoryFormat::Lines;
                 }
-                .map(|entries| {
-                    entries
-                        .into_iter()
-                        .map(|entry| HistoryEntry::shell(entry.command))
-                        .collect()
-                })
-                .inspect_err(|error| debug!("command editor deep history unavailable: {error}"))
-                .ok();
-                proxy.send_tab_event(
-                    tab_id,
-                    TabMessage::ShellHistoryLoaded {
-                        limit,
-                        provider,
-                        entries,
-                    },
-                );
-            });
+                Some(ShellHistoryFile::BashCustom {
+                    timestamp_marker,
+                    history_lines,
+                    ..
+                }) => {
+                    options.bash_timestamp_marker = *timestamp_marker;
+                    options.bash_history_format = if *history_lines {
+                        BashHistoryFormat::Lines
+                    } else {
+                        BashHistoryFormat::Timestamped
+                    };
+                }
+                Some(ShellHistoryFile::BashUnframed {
+                    timestamp_marker, ..
+                }) => {
+                    options.bash_timestamp_marker = *timestamp_marker;
+                    options.bash_history_format = BashHistoryFormat::Unframed;
+                }
+                _ => {}
+            }
+            let entries = match &provider.reported {
+                Some(ShellHistoryFile::PowerShell(path)) => {
+                    shellhist41::load_reported_shell_history(
+                        context,
+                        &options,
+                        Some((path, ShellHistorySource::PowerShell)),
+                    )
+                }
+                Some(
+                    ShellHistoryFile::Bash(path)
+                    | ShellHistoryFile::BashLines(path)
+                    | ShellHistoryFile::BashUnframed { path, .. }
+                    | ShellHistoryFile::BashCustom { path, .. },
+                ) => shellhist41::load_reported_shell_history(
+                    context,
+                    &options,
+                    Some((path, ShellHistorySource::Bash)),
+                ),
+                Some(ShellHistoryFile::Zsh(path)) => shellhist41::load_reported_shell_history(
+                    context,
+                    &options,
+                    Some((path, ShellHistorySource::Zsh)),
+                ),
+                Some(ShellHistoryFile::Fish(path)) => shellhist41::load_reported_shell_history(
+                    context,
+                    &options,
+                    Some((path, ShellHistorySource::Fish)),
+                ),
+                Some(ShellHistoryFile::Atuin(path)) => shellhist41::load_reported_shell_history(
+                    context,
+                    &options,
+                    Some((path, ShellHistorySource::Atuin)),
+                ),
+                Some(ShellHistoryFile::Disabled) => {
+                    shellhist41::load_reported_shell_history(context, &options, None)
+                }
+                None => shellhist41::load_shell_history(context, &options),
+            }
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|entry| HistoryEntry::shell(entry.command))
+                    .collect()
+            })
+            .inspect_err(|error| debug!("command editor deep history unavailable: {error}"))
+            .ok();
+            proxy.send_tab_event(
+                tab_id,
+                TabMessage::ShellHistoryLoaded {
+                    limit,
+                    provider,
+                    entries,
+                },
+            );
+        });
         match worker {
             Ok(_) => history.loading = true,
             Err(error) => {

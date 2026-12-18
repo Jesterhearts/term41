@@ -8,6 +8,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
+#[cfg(test)]
 use std::thread;
 
 use arc_swap::ArcSwap;
@@ -362,48 +363,52 @@ fn spawn_script(
     let thread_output = output.clone();
     let script_path = script.path.clone();
     let source = worker_source.as_ref().ok().cloned();
-    let thread_name = format!("lua-script-{}", script.name);
-    let builder = thread::Builder::new().name(thread_name);
     LIVE_SUPERVISORS.fetch_add(1, Ordering::AcqRel);
     let live = Arc::new(AtomicBool::new(true));
     let lifetime = SupervisorLifetime {
         live: live.clone(),
         render_thread: render_thread_handle.clone(),
     };
-    if let Err(e) = builder.spawn(move || {
-        let _lifetime = lifetime;
-        let report = |message| {
-            if publish_script_output_if_changed(&thread_output, message) {
-                render_thread_handle.notify();
+    if let Err(e) = runtime41::io_runtime().map(|runtime| {
+        runtime.spawn(async move {
+            let _lifetime = lifetime;
+            let report = |message| {
+                if publish_script_output_if_changed(&thread_output, message) {
+                    render_thread_handle.notify();
+                }
+            };
+            if let Err(error) = async {
+                let executable = worker_executable()?;
+                let source = worker_source.map_err(|error| {
+                    std::io::Error::other(format!(
+                        "could not read script {}: {error}",
+                        script_path.display()
+                    ))
+                })?;
+                worker::supervise_async(
+                    &executable,
+                    &script_path,
+                    source,
+                    permissions,
+                    move || rx.try_recv(),
+                    &report,
+                    &|| render_thread_handle.notify(),
+                )
+                .await
             }
-        };
-        if let Err(error) = worker_executable().and_then(|executable| {
-            let source = worker_source.map_err(|error| {
-                std::io::Error::other(format!(
-                    "could not read script {}: {error}",
-                    script_path.display()
-                ))
-            })?;
-            worker::supervise(
-                &executable,
-                &script_path,
-                source,
-                permissions,
-                &rx,
-                &report,
-                &|| render_thread_handle.notify(),
-            )
-        }) {
-            report(ScriptOutput {
-                error: Some(error.to_string()),
-                ..ScriptOutput::default()
-            });
-        }
+            .await
+            {
+                report(ScriptOutput {
+                    error: Some(error.to_string()),
+                    ..ScriptOutput::default()
+                });
+            }
+        })
     }) {
         publish_script_output(
             &output,
             ScriptOutput {
-                error: Some(format!("failed to spawn script thread: {e}")),
+                error: Some(format!("failed to start script task: {e}")),
                 ..ScriptOutput::default()
             },
         );

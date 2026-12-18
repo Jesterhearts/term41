@@ -27,7 +27,7 @@ pub fn reader_with_ended_output(
 ) -> PtyReader {
     assert!(bytes.len() <= MAX_BUFFER);
     PtyReader {
-        pump_thread: thread::current(),
+        pump_wake: Default::default(),
         #[cfg(all(test, windows))]
         pump: None,
         stop_pump: Arc::default(),
@@ -42,8 +42,6 @@ pub fn reader_with_ended_output(
         disable_input: None,
         close_legacy_console: None,
         cancel_native_read: None,
-        #[cfg(unix)]
-        cancel_poll: None,
     }
 }
 

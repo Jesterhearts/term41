@@ -84,11 +84,11 @@ fn finish_tab_resize(
 ) {
     if let Err(error) = tab.pty.resize_to(pty_geometry(terminal)) {
         warn!("could not resize PTY for tab {}: {error}", tab.id.0);
-        crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
+        tab.terminal_thread.wake.notify_one();
         return;
     }
     terminal.queue_resize_report();
-    crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
+    tab.terminal_thread.wake.notify_one();
 }
 
 pub(super) fn retry_tab_pty_size(tab: &Tab) {
@@ -108,7 +108,7 @@ pub(crate) fn apply_tab_settings(
     if before != (terminal.viewport().cols, terminal.viewport().rows) {
         finish_tab_resize(tab, &mut terminal);
     } else {
-        crate::unpark_thread_if_started(&tab.terminal_thread.thread_handle);
+        tab.terminal_thread.wake.notify_one();
     }
 }
 
@@ -191,7 +191,7 @@ mod tests {
                 )),
                 ..PtyLaunchOptions::default()
             },
-            terminal_thread.thread_handle.clone(),
+            terminal_thread.wake.clone(),
             |_, _| {},
         )
         .unwrap();

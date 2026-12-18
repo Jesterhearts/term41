@@ -16,13 +16,12 @@ use std::io;
 use std::io::Read;
 use std::io::Write;
 use std::net::Ipv4Addr;
-use std::net::Shutdown;
 use std::net::SocketAddr;
 use std::net::TcpStream;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Weak;
+#[cfg(test)]
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -32,6 +31,12 @@ use parking_lot::Mutex;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream as Client;
+use tokio::sync::Notify;
+use tokio::sync::oneshot;
+use tokio::time::timeout;
 
 const RETRY_INTERVAL: Duration = Duration::from_millis(25);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(250);
@@ -118,11 +123,12 @@ impl LaunchStage {
 
 struct PendingLaunch {
     stage: LaunchStage,
-    reply: mpsc::SyncSender<LaunchReply>,
+    reply: oneshot::Sender<LaunchReply>,
 }
 
 struct Admission {
     closed: bool,
+    shutdown: Arc<Notify>,
     next_id: u64,
     launch_timeout: Duration,
     pending: HashMap<LaunchId, PendingLaunch>,
@@ -132,6 +138,7 @@ impl Default for Admission {
     fn default() -> Self {
         Self {
             closed: false,
+            shutdown: Arc::default(),
             next_id: 0,
             launch_timeout: LAUNCH_TIMEOUT,
             pending: HashMap::new(),
@@ -140,6 +147,11 @@ impl Default for Admission {
 }
 
 impl Admission {
+    fn close(&mut self) {
+        self.closed = true;
+        self.shutdown.notify_one();
+    }
+
     fn complete(
         &mut self,
         id: LaunchId,
@@ -180,14 +192,13 @@ impl Admission {
 }
 
 pub(crate) struct Server {
-    shutdown: mio::Waker,
     admission: Arc<Mutex<Admission>>,
-    worker: Option<thread::JoinHandle<()>>,
+    worker: Option<tokio::task::JoinHandle<()>>,
 }
 
 struct ClientWorker {
-    thread: thread::JoinHandle<()>,
-    unverified: Weak<Mutex<Option<TcpStream>>>,
+    task: tokio::task::JoinHandle<()>,
+    unverified: Arc<Mutex<bool>>,
 }
 
 fn unconfirmed_launch_message(error: impl std::fmt::Display) -> String {
@@ -439,11 +450,13 @@ fn listen_at(
     notify: impl Fn(LaunchId, Launch) -> bool + Send + Sync + 'static,
     listener_stopped: impl FnOnce() + Send + 'static,
 ) -> io::Result<Server> {
-    let mut listener = mio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
-    let mut poll = mio::Poll::new()?;
-    poll.registry()
-        .register(&mut listener, mio::Token(0), mio::Interest::READABLE)?;
-    let shutdown = mio::Waker::new(poll.registry(), mio::Token(1))?;
+    let runtime = runtime41::io_runtime()?;
+    let listener = std::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+    listener.set_nonblocking(true)?;
+    let listener = {
+        let _guard = runtime.enter();
+        tokio::net::TcpListener::from_std(listener)?
+    };
     let addr = listener.local_addr()?;
     // Each side proves it read the private endpoint file. An old port
     // can be reused by an unrelated process after a master crashes.
@@ -463,21 +476,15 @@ fn listen_at(
     windows::create_endpoint(endpoint_path)?.write_all(&endpoint)?;
     let admission = Arc::new(Mutex::new(Admission::default()));
     let worker_admission = admission.clone();
-    let worker = thread::Builder::new()
-        .name("instance-listener".into())
-        .spawn(move || {
-            serve(
-                move |ready| poll.poll(ready, Some(Duration::from_secs(1))),
-                listener,
-                client_token,
-                server_token,
-                worker_admission,
-                notify,
-                listener_stopped,
-            )
-        })?;
+    let worker = runtime.spawn(serve(
+        async move || listener.accept().await.map(|(client, _)| client),
+        client_token,
+        server_token,
+        worker_admission,
+        notify,
+        listener_stopped,
+    ));
     let server = Server {
-        shutdown,
         admission,
         worker: Some(worker),
     };
@@ -507,9 +514,8 @@ fn connect(path: &Path) -> io::Result<TcpStream> {
     Ok(stream)
 }
 
-fn serve(
-    mut wait_for_connections: impl FnMut(&mut mio::Events) -> io::Result<()>,
-    listener: mio::net::TcpListener,
+async fn serve(
+    accept: impl AsyncFn() -> io::Result<Client>,
     client_token: [u8; TOKEN_BYTES],
     server_token: [u8; TOKEN_BYTES],
     admission: Arc<Mutex<Admission>>,
@@ -517,53 +523,36 @@ fn serve(
     listener_stopped: impl FnOnce(),
 ) {
     let notify = Arc::new(notify);
+    let shutdown = admission.lock().shutdown.clone();
     let mut workers: Vec<ClientWorker> = Vec::new();
-    let mut ready = mio::Events::with_capacity(2);
     while !admission.lock().closed {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let stream = TcpStream::from(stream);
-                if stream.set_nonblocking(false).is_err() {
+        let connection = tokio::select! {
+            _ = shutdown.notified() => break,
+            connection = accept() => connection,
+        };
+        match connection {
+            Ok(stream) => {
+                workers.retain(|worker| !worker.task.is_finished());
+                if workers.len() == MAX_CONNECTIONS && !cancel_unverified_client(&mut workers).await
+                {
                     continue;
                 }
-                workers.retain(|worker| !worker.thread.is_finished());
-                if workers.len() == MAX_CONNECTIONS && !cancel_unverified_client(&mut workers) {
-                    continue;
-                }
-                // Neither an incomplete handshake nor a pending GUI reply
-                // should hold up accepting the next client.
                 let admission = admission.clone();
                 let notify = notify.clone();
-                let Ok(cancel_handle) = stream.try_clone() else {
-                    continue;
-                };
-                let proof = Arc::new(Mutex::new(Some(cancel_handle)));
-                let unverified = Arc::downgrade(&proof);
-                if let Ok(thread) =
-                    thread::Builder::new()
-                        .name("instance-client".into())
-                        .spawn(move || {
-                            let _ = serve_launch(
-                                stream,
-                                &client_token,
-                                &server_token,
-                                &proof,
-                                &admission,
-                                &*notify,
-                            );
-                        })
-                {
-                    workers.push(ClientWorker { thread, unverified });
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                // Bound the wait even if the shutdown waker itself fails.
-                if let Err(error) = wait_for_connections(&mut ready)
-                    && error.kind() != io::ErrorKind::Interrupted
-                {
-                    warn!("Could not wait for instance connections: {error}");
-                    break;
-                }
+                let unverified = Arc::new(Mutex::new(true));
+                let proof = unverified.clone();
+                let task = tokio::spawn(async move {
+                    let _ = serve_launch(
+                        stream,
+                        &client_token,
+                        &server_token,
+                        &proof,
+                        &admission,
+                        &*notify,
+                    )
+                    .await;
+                });
+                workers.push(ClientWorker { task, unverified });
             }
             Err(error)
                 if matches!(
@@ -574,91 +563,78 @@ fn serve(
                 ) => {}
             Err(error) => {
                 warn!("Could not accept an instance connection: {error}");
-                thread::sleep(RETRY_INTERVAL);
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::OutOfMemory | io::ErrorKind::WouldBlock
+                ) || error.raw_os_error().is_some()
+                {
+                    tokio::time::sleep(RETRY_INTERVAL).await;
+                } else {
+                    break;
+                }
             }
         }
     }
-    drop(listener);
-    admission.lock().closed = true;
+    drop(accept);
+    admission.lock().close();
     // Keep pending replies alive while letting a later launcher elect a master.
     listener_stopped();
     for worker in workers {
-        let _ = worker.thread.join();
+        let _ = worker.task.await;
     }
 }
 
-fn cancel_unverified_client(workers: &mut Vec<ClientWorker>) -> bool {
-    // Give a new client a slot even if unverified sockets fill the limit.
-    // A peer that already proved it can read the endpoint file keeps its slot.
-    let candidate = workers.iter().enumerate().find_map(|(index, worker)| {
-        let proof = worker.unverified.upgrade()?;
-        let stream = proof.lock().take()?;
-        Some((index, stream))
-    });
-    let Some((index, stream)) = candidate else {
+async fn cancel_unverified_client(workers: &mut Vec<ClientWorker>) -> bool {
+    // Either verification claims this slot or we cancel it. Never abort
+    // a task after it has admitted a launch to the GUI.
+    let Some(index) = workers
+        .iter()
+        .position(|worker| std::mem::take(&mut *worker.unverified.lock()))
+    else {
         return false;
     };
-    let _ = stream.shutdown(Shutdown::Both);
-    let _ = workers.remove(index).thread.join();
+    let task = workers.remove(index).task;
+    task.abort();
+    let _ = task.await;
     true
 }
 
-fn serve_launch(
-    mut stream: TcpStream,
+async fn serve_launch(
+    mut stream: Client,
     client_token: &[u8; TOKEN_BYTES],
     server_token: &[u8; TOKEN_BYTES],
-    unverified: &Mutex<Option<TcpStream>>,
+    unverified: &Mutex<bool>,
     admission: &Mutex<Admission>,
     notify: &impl Fn(LaunchId, Launch) -> bool,
 ) -> io::Result<()> {
-    stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT))?;
     let mut proof = [0; TOKEN_BYTES];
-    read_before(&mut stream, &mut proof, Instant::now() + PROOF_TIMEOUT)?;
-    if &proof != client_token || unverified.lock().take().is_none() {
+    timeout(PROOF_TIMEOUT, stream.read_exact(&mut proof)).await??;
+    if &proof != client_token || !std::mem::take(&mut *unverified.lock()) {
         return Ok(());
     }
-    stream.write_all(server_token)?;
-    let launch = read_frame(&mut stream, MAX_REQUEST_BYTES, HANDSHAKE_TIMEOUT)?;
-    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-    let id = {
-        // Shutdown and accepting a request must have a single order. Once
-        // queued, the event loop stays alive until it handles the request.
-        let mut state = admission.lock();
-        if state.closed {
-            drop(state);
-            return write_frame(&mut stream, &LaunchReply::Retry, MAX_REPLY_BYTES);
+    timeout(HANDSHAKE_TIMEOUT, stream.write_all(server_token)).await??;
+    let bytes = timeout(HANDSHAKE_TIMEOUT, async {
+        let size = stream.read_u32().await? as usize;
+        if size > MAX_REQUEST_BYTES {
+            return Err(io::Error::other("term41 message too large"));
         }
-        let id = LaunchId {
-            sequence: state.next_id,
-            deadline: Instant::now() + state.launch_timeout,
-        };
-        state.next_id += 1;
-        state.pending.insert(
-            id,
-            PendingLaunch {
-                stage: LaunchStage::Queued,
-                reply: reply_tx,
-            },
-        );
-        if !notify(id, launch) {
-            state.pending.remove(&id);
-            state.closed = true;
-            drop(state);
-            return write_frame(&mut stream, &LaunchReply::Retry, MAX_REPLY_BYTES);
-        }
-        id
-    };
-    let stopped = || io::Error::other("term41 stopped during launch");
-    let mut reply = loop {
-        let remaining = id.deadline.saturating_duration_since(Instant::now());
-        match reply_rx.recv_timeout(remaining) {
-            Ok(reply) => break reply,
-            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= id.deadline => {
-                admission.lock().complete(id, None, Instant::now());
-                break reply_rx.try_recv().map_err(|_| stopped())?;
+        let mut bytes = vec![0; size];
+        stream.read_exact(&mut bytes).await?;
+        Ok(bytes)
+    })
+    .await??;
+    let launch = tokio::task::spawn_blocking(move || serde_json::from_slice(&bytes)).await??;
+    let mut reply = match admit(launch, admission, notify) {
+        None => LaunchReply::Retry,
+        Some((id, mut receiver)) => {
+            let stopped = || io::Error::other("term41 stopped during launch");
+            match tokio::time::timeout_at(id.deadline.into(), &mut receiver).await {
+                Ok(result) => result.map_err(|_| stopped())?,
+                Err(_) => {
+                    admission.lock().complete(id, None, Instant::now());
+                    receiver.try_recv().map_err(|_| stopped())?
+                }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return Err(stopped()),
         }
     };
     if let LaunchReply::Failed(message) | LaunchReply::PossiblyStarted(message) = &mut reply {
@@ -669,7 +645,40 @@ fn serve_launch(
             message.push_str(" [diagnostic shortened]");
         }
     }
-    write_frame(&mut stream, &reply, MAX_REPLY_BYTES)
+    let frame = encode_frame(&reply, MAX_REPLY_BYTES)?;
+    timeout(HANDSHAKE_TIMEOUT, stream.write_all(&frame)).await?
+}
+
+fn admit(
+    launch: Launch,
+    admission: &Mutex<Admission>,
+    notify: &impl Fn(LaunchId, Launch) -> bool,
+) -> Option<(LaunchId, oneshot::Receiver<LaunchReply>)> {
+    // Shutdown and admission must have a single order. The event loop
+    // stays alive until it handles every queued launch.
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let mut state = admission.lock();
+    if state.closed {
+        return None;
+    }
+    let id = LaunchId {
+        sequence: state.next_id,
+        deadline: Instant::now() + state.launch_timeout,
+    };
+    state.next_id += 1;
+    state.pending.insert(
+        id,
+        PendingLaunch {
+            stage: LaunchStage::Queued,
+            reply: reply_tx,
+        },
+    );
+    if !notify(id, launch) {
+        state.pending.remove(&id);
+        state.close();
+        return None;
+    }
+    Some((id, reply_rx))
 }
 
 impl Server {
@@ -705,7 +714,7 @@ impl Server {
         if !admission.pending.is_empty() {
             return false;
         }
-        admission.closed = true;
+        admission.close();
         true
     }
 }
@@ -714,12 +723,13 @@ impl Drop for Server {
     fn drop(&mut self) {
         {
             let mut admission = self.admission.lock();
-            admission.closed = true;
+            admission.close();
             admission.pending.clear();
         }
-        let _ = self.shutdown.wake();
         if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+            let _ = runtime41::io_runtime()
+                .expect("running listener")
+                .block_on(worker);
         }
     }
 }
@@ -729,6 +739,13 @@ fn write_frame(
     value: &impl Serialize,
     limit: usize,
 ) -> io::Result<()> {
+    stream.write_all(&encode_frame(value, limit)?)
+}
+
+fn encode_frame(
+    value: &impl Serialize,
+    limit: usize,
+) -> io::Result<Vec<u8>> {
     let bytes = serde_json::to_vec(value)?;
     if bytes.len() > limit {
         return Err(io::Error::other("term41 message too large"));
@@ -737,7 +754,7 @@ fn write_frame(
     let mut frame = Vec::with_capacity(4 + bytes.len());
     frame.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     frame.extend_from_slice(&bytes);
-    stream.write_all(&frame)
+    Ok(frame)
 }
 
 fn read_frame<T: DeserializeOwned>(
@@ -903,17 +920,14 @@ mod tests {
         let Election::Master(master) = elect_in(&dir.0, &launch(0)).unwrap() else {
             panic!("expected an initial master");
         };
-        let listener =
-            mio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
-        serve(
-            |_| Err(io::Error::other("injected poll failure")),
-            listener,
+        runtime41::io_runtime().unwrap().block_on(serve(
+            async || Err(io::Error::other("injected listener failure")),
             [0; TOKEN_BYTES],
             [0; TOKEN_BYTES],
             Arc::new(Mutex::new(Admission::default())),
             |_, _| panic!("the failed listener accepted a launch"),
             move || drop(master),
-        );
+        ));
         let Election::Master(replacement) = elect_in(&dir.0, &launch(1)).unwrap() else {
             panic!("the failed listener still owns the election");
         };
@@ -970,6 +984,21 @@ mod tests {
             ));
             assert_eq!(forwarded.environment, requested.environment);
         });
+    }
+
+    #[test]
+    fn closing_admission_releases_the_listener_before_server_drop() {
+        let dir = TestDir::new();
+        let (send, stopped) = mpsc::channel();
+        let server = listen_at(
+            &dir.0.join("endpoint"),
+            |_, _| panic!("unexpected launch"),
+            move || send.send(()).unwrap(),
+        )
+        .unwrap();
+        assert!(server.close_if_idle());
+        stopped.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(server);
     }
 
     #[test]
@@ -1081,7 +1110,7 @@ mod tests {
     fn deadline_before_session_setup_prevents_any_late_start() {
         let deadline = Instant::now() + Duration::from_secs(1);
         let id = LaunchId::with_deadline(deadline);
-        let (reply, result) = mpsc::sync_channel(1);
+        let (reply, mut result) = oneshot::channel();
         let mut admission = Admission::default();
         admission.pending.insert(
             id,
@@ -1109,7 +1138,7 @@ mod tests {
         );
         assert!(matches!(
             result.try_recv(),
-            Err(mpsc::TryRecvError::Disconnected)
+            Err(oneshot::error::TryRecvError::Closed)
         ));
     }
 
@@ -1122,7 +1151,7 @@ mod tests {
             let before = Instant::now();
             let deadline = before + Duration::from_secs(1);
             let id = LaunchId::with_deadline(deadline);
-            let (reply, result) = mpsc::sync_channel(1);
+            let (reply, mut result) = oneshot::channel();
             let mut admission = Admission::default();
             admission.pending.insert(
                 id,
@@ -1164,7 +1193,7 @@ mod tests {
         let before = Instant::now();
         let deadline = before + Duration::from_secs(1);
         let id = LaunchId::with_deadline(deadline);
-        let (reply, result) = mpsc::sync_channel(1);
+        let (reply, mut result) = oneshot::channel();
         let mut admission = Admission::default();
         admission.pending.insert(
             id,
@@ -1178,7 +1207,7 @@ mod tests {
         assert!(matches!(result.try_recv(), Ok(LaunchReply::Opened)));
         assert!(matches!(
             result.try_recv(),
-            Err(mpsc::TryRecvError::Disconnected)
+            Err(oneshot::error::TryRecvError::Closed)
         ));
     }
 

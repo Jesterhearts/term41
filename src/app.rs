@@ -110,6 +110,8 @@ pub(crate) enum AppEvent {
     ConfigChanged(config41::ConfigChange),
     StartupWallpaperReady,
     HistoryChanged,
+    #[cfg(target_os = "linux")]
+    X11OutputStarted,
     PastedBackgroundCleared(u64),
     LogToast,
 }
@@ -149,9 +151,56 @@ pub(crate) struct WindowProxy {
 
 #[derive(Clone)]
 pub(crate) enum WindowEventSender {
-    Native(EventLoopProxy<AppEvent>),
+    Native {
+        proxy: EventLoopProxy<AppEvent>,
+        #[cfg(target_os = "linux")]
+        output: Option<Arc<X11Output>>,
+    },
     #[cfg(test)]
     Headless(mpsc::Sender<AppEvent>),
+}
+
+// Under sustained drawing, X11 key events can sit in the client queue
+// until winit runs again. Bound that wait only during output bursts.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(crate) struct X11Output(parking_lot::Mutex<Option<Instant>>);
+
+#[cfg(target_os = "linux")]
+impl X11Output {
+    fn started(
+        &self,
+        now: Instant,
+    ) -> bool {
+        self.0.lock().replace(now).is_none()
+    }
+
+    fn next_check(
+        &self,
+        now: Instant,
+    ) -> Option<Instant> {
+        let mut last = self.0.lock();
+        let end = (*last)? + Duration::from_millis(16);
+        if now >= end {
+            *last = None;
+            return None;
+        }
+        Some(end.min(now + Duration::from_millis(3)))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn x11_output_wakes_once_per_burst_and_stops_when_idle() {
+    let output = X11Output::default();
+    let now = Instant::now();
+    assert_eq!(output.next_check(now), None);
+    assert!(output.started(now));
+    assert_eq!(output.next_check(now), Some(now + Duration::from_millis(3)));
+    assert!(!output.started(now + Duration::from_millis(12)));
+    assert!(output.next_check(now + Duration::from_millis(17)).is_some());
+    assert_eq!(output.next_check(now + Duration::from_millis(28)), None);
+    assert!(output.started(now + Duration::from_millis(30)));
 }
 
 impl WindowProxy {
@@ -212,12 +261,24 @@ impl WindowProxy {
 }
 
 impl WindowEventSender {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn note_output(&self) {
+        if let Self::Native {
+            output: Some(output),
+            ..
+        } = self
+            && output.started(Instant::now())
+        {
+            self.send(AppEvent::X11OutputStarted);
+        }
+    }
+
     pub(crate) fn send(
         &self,
         event: AppEvent,
     ) {
         match self {
-            Self::Native(proxy) => {
+            Self::Native { proxy, .. } => {
                 let _ = proxy.send_event(event);
             }
             #[cfg(test)]
@@ -312,7 +373,14 @@ pub(crate) fn run(
     crate::logging::apply_config(config.log_level);
 
     let mut host = AppHost::new(
-        WindowEventSender::Native(proxy),
+        WindowEventSender::Native {
+            proxy,
+            #[cfg(target_os = "linux")]
+            output: {
+                use winit::platform::x11::EventLoopExtX11;
+                event_loop.is_x11().then(Arc::default)
+            },
+        },
         server,
         Some(launch),
         start_time,
@@ -812,6 +880,8 @@ impl ApplicationHandler<AppEvent> for AppHost {
                 }
             }
             AppEvent::StartupWallpaperReady => self.refresh_pending_wallpapers(),
+            #[cfg(target_os = "linux")]
+            AppEvent::X11OutputStarted => {}
             AppEvent::HistoryChanged => {
                 for host in self.windows.values_mut() {
                     host.invalidate_persistent_history();
@@ -901,6 +971,17 @@ impl ApplicationHandler<AppEvent> for AppHost {
                     .and_then(wayland_tab_drag::WaylandTabDrag::dispatch_deadline),
             )
             .min();
+        #[cfg(target_os = "linux")]
+        let deadline = match &self.proxy {
+            WindowEventSender::Native {
+                output: Some(output),
+                ..
+            } => deadline
+                .into_iter()
+                .chain(output.next_check(Instant::now()))
+                .min(),
+            _ => deadline,
+        };
         event_loop.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }

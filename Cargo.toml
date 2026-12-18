@@ -19,6 +19,7 @@ members = [
   "renderer-hw41",
   "renderer-sw41",
   "renderer41",
+  "runtime41",
   "selftest41",
   "shellhist41",
   "terminal41",
@@ -112,7 +113,6 @@ hooks41.workspace              = true
 image41.workspace              = true
 infer.workspace                = true
 log.workspace                  = true
-mio                            = { version = "1.2.6", features = ["net", "os-poll"] }
 mlua                           = { version = "0.12.3", default-features = false, features = ["lua54", "vendored"] }
 nucleo-matcher.workspace       = true
 open                           = "5.4.5"
@@ -123,6 +123,7 @@ renderer-hw41                  = { workspace = true, optional = true }
 renderer-sw41.workspace        = true
 renderer41.workspace           = true
 rfd                            = "0.18.0"
+runtime41                      = { path = "runtime41", version = "0.3.1" }
 serde.workspace                = true
 serde_json                     = "1.0.157"
 shellhist41.workspace          = true
@@ -130,6 +131,7 @@ smol_str.workspace             = true
 tempfile                       = "3.27.0"
 terminal41.workspace           = true
 time                           = { version = "0.3.55", features = ["formatting", "local-offset", "macros"] }
+tokio                          = { version = "1.54.2", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing.workspace              = true
 tracing-appender               = "0.2.5"
 tracing-subscriber             = { version = "0.3.23", features = ["env-filter"] }

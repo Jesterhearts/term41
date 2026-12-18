@@ -77,7 +77,7 @@ pub(super) fn submit_shell_input(
     };
     crate::reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
-    crate::unpark_thread_if_started(&target.terminal_thread);
+    target.terminal_thread.notify();
     suspend_shell_editing_at(target, Some(prompt));
     true
 }
@@ -544,7 +544,7 @@ pub(crate) fn sync_shell_input(
                 crate::reset_viewport_and_invalidate(&mut terminal);
             }
             if has_bytes {
-                crate::unpark_thread_if_started(&target.terminal_thread);
+                target.terminal_thread.notify();
             }
             if fish_handoff {
                 target.shell_editing.suspended = true;
@@ -630,7 +630,7 @@ fn handoff_shell_cancel(target: &mut InputEndpoint) -> Result<bool, &'static str
     }
     crate::reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
-    crate::unpark_thread_if_started(&target.terminal_thread);
+    target.terminal_thread.notify();
     interrupt_shell_editor_at(target, prompt);
     Ok(false)
 }

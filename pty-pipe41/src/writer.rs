@@ -2,14 +2,18 @@ use std::collections::VecDeque;
 use std::io;
 use std::io::Write;
 use std::ops::Range;
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::Weak;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
+#[cfg(any(windows, test))]
 use std::thread;
-use std::thread::Thread;
+
+#[cfg(unix)]
+use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
 
 use super::MAX_READ_CHUNK;
 use super::PtyForeground;
@@ -25,7 +29,7 @@ const INTERRUPT_HEADROOM: usize = 128;
 /// Producer for the bounded PTY input queue.
 pub struct PtyWriter {
     queue: Arc<parking_lot::Mutex<WriterQueue>>,
-    pump: Thread,
+    pump: Arc<Notify>,
     #[cfg(all(test, windows))]
     pub(super) worker: Option<thread::JoinHandle<()>>,
 }
@@ -141,8 +145,6 @@ struct WriterQueue {
     reserved: usize,
     deferred: Option<HeldInput>,
     active_paste: Option<ActivePaste>,
-    #[cfg(unix)]
-    wake_writer: Option<UnixStream>,
     closed: bool,
     failure: Option<String>,
     on_failure: Option<Box<dyn FnOnce(String) + Send>>,
@@ -157,10 +159,6 @@ enum EnqueueOutcome {
 impl WriterQueue {
     fn close(&mut self) {
         self.closed = true;
-        // Closing the only sender wakes poll even if shutdown precedes the
-        // wait.
-        #[cfg(unix)]
-        drop(self.wake_writer.take());
         self.chunks.clear();
         self.bytes = 0;
         self.deferred = None;
@@ -405,15 +403,6 @@ impl WriterQueue {
             && !active.canceled
         {
             active.canceled = true;
-            #[cfg(unix)]
-            if let Some(wake) = &mut self.wake_writer {
-                // A full nonblocking socket already has a wake pending.
-                if let Err(error) = wake.write_all(&[1])
-                    && error.kind() != io::ErrorKind::WouldBlock
-                {
-                    debug!("Failed to interrupt PTY writer: {error}");
-                }
-            }
             self.bytes -= active.held.bytes.len();
             active.held = HeldInput::default();
             Some(0)
@@ -528,30 +517,37 @@ impl PtyWriter {
         let pump = self.pump.clone();
         move || {
             queue.lock().close();
-            pump.unpark();
+            pump.notify_one();
         }
     }
 
     #[cfg(unix)]
-    pub(super) fn spawn_unix(
-        writer: impl Write + std::os::fd::AsRawFd + Send + 'static
-    ) -> io::Result<Self> {
-        use std::io::Read;
+    pub(super) fn spawn_unix(writer: std::fs::File) -> io::Result<Self> {
+        let runtime = super::runtime::io_runtime()?;
+        let _guard = runtime.enter();
+        // SAFETY: The writer owns the file and never replaces its descriptor.
+        let writer =
+            unsafe { AsyncFd::register_with_interest(writer, tokio::io::Interest::WRITABLE) }?;
+        Self::spawn_registered(writer)
+    }
 
-        let (mut wake, sender) = UnixStream::pair()?;
-        sender.set_nonblocking(true)?;
-        let queue = WriterQueue {
+    #[cfg(unix)]
+    fn spawn_registered<W: Write + std::os::fd::AsRawFd + Send + 'static>(
+        writer: AsyncFd<W>
+    ) -> io::Result<Self> {
+        let runtime = super::runtime::io_runtime()?;
+        let queue = Arc::new(parking_lot::Mutex::new(WriterQueue {
             capacity: MAX_QUEUED_INPUT,
-            wake_writer: Some(sender),
             ..WriterQueue::default()
-        };
-        Self::spawn_with_input(writer, queue, false, move |writer| {
-            if !super::poll_ready(writer, libc::POLLOUT, &wake)? {
-                // Consume paste interrupts. EOF means the queue has closed.
-                let _ = wake.read(&mut [0; 256])?;
-            }
-            Ok(())
-        })
+        }));
+        let pump = Arc::new(Notify::new());
+        runtime.spawn(pump_writer(
+            writer,
+            WriterQueueReader(queue.clone()),
+            pump.clone(),
+            false,
+        ));
+        Ok(Self { queue, pump })
     }
 
     #[cfg(test)]
@@ -582,26 +578,21 @@ impl PtyWriter {
             capacity,
             ..WriterQueue::default()
         };
-        Self::spawn_with_input(writer, queue, serialize_write, |_| {
-            thread::park_timeout(super::IO_RETRY_INTERVAL);
-            Ok(())
-        })
-    }
-
-    fn spawn_with_input<W: Write + Send + 'static>(
-        writer: W,
-        queue: WriterQueue,
-        serialize_write: bool,
-        wait_writable: impl FnMut(&W) -> io::Result<()> + Send + 'static,
-    ) -> io::Result<Self> {
         let queue = Arc::new(parking_lot::Mutex::new(queue));
         let reader = WriterQueueReader(queue.clone());
+        let pump = Arc::new(Notify::new());
+        let wake = pump.clone();
+        let runtime = super::runtime::io_runtime()?;
         let worker = thread::Builder::new()
             .name("pty-writer".into())
-            .spawn(move || pump_writer(writer, reader, serialize_write, wait_writable))?;
+            .spawn(move || {
+                runtime.block_on(pump_writer(Blocking(writer), reader, wake, serialize_write))
+            })?;
+        #[cfg(not(all(test, windows)))]
+        drop(worker);
         Ok(Self {
             queue,
-            pump: worker.thread().clone(),
+            pump,
             #[cfg(all(test, windows))]
             worker: Some(worker),
         })
@@ -743,7 +734,7 @@ impl PtyWriter {
             EnqueueOutcome::Deferred(delivery) => Ok(delivery),
             EnqueueOutcome::Discarded => Ok(InputDelivery::default()),
             EnqueueOutcome::Queued => {
-                self.pump.unpark();
+                self.pump.notify_one();
                 Ok(InputDelivery::default())
             }
         }
@@ -815,7 +806,7 @@ impl PtyWriter {
             predecessor,
             InputDelivery::held(&self.queue),
         )?;
-        self.pump.unpark();
+        self.pump.notify_one();
         Ok(delivery)
     }
 
@@ -831,7 +822,7 @@ impl PtyWriter {
         bracketed: bool,
     ) -> io::Result<()> {
         self.queue.lock().finish_deferred_paste(data, bracketed)?;
-        self.pump.unpark();
+        self.pump.notify_one();
         Ok(())
     }
 
@@ -841,7 +832,7 @@ impl PtyWriter {
         release_bytes: usize,
     ) -> io::Result<Option<WriteReservation>> {
         self.queue.lock().enqueue_interrupt(data, release_bytes)?;
-        self.pump.unpark();
+        self.pump.notify_one();
         Ok((release_bytes != 0).then(|| WriteReservation {
             queue: self.queue.clone(),
             bytes: release_bytes,
@@ -863,81 +854,133 @@ impl Drop for WriterQueueReader {
     }
 }
 
-fn pump_writer<W: Write>(
+trait Output {
+    fn write(
+        &mut self,
+        bytes: &[u8],
+    ) -> io::Result<usize>;
+    async fn wait_writable(&mut self) -> io::Result<()>;
+}
+
+#[cfg(unix)]
+impl<W: Write + std::os::fd::AsRawFd> Output for AsyncFd<W> {
+    fn write(
+        &mut self,
+        bytes: &[u8],
+    ) -> io::Result<usize> {
+        self.get_mut().write(bytes)
+    }
+
+    async fn wait_writable(&mut self) -> io::Result<()> {
+        // We reach this only after WouldBlock. Retry the syscall immediately
+        // after consuming readiness, including any stale notification.
+        self.writable_mut().await?.clear_ready();
+        Ok(())
+    }
+}
+
+#[cfg(any(windows, test))]
+struct Blocking<W>(W);
+
+#[cfg(any(windows, test))]
+impl<W: Write> Output for Blocking<W> {
+    fn write(
+        &mut self,
+        bytes: &[u8],
+    ) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    async fn wait_writable(&mut self) -> io::Result<()> {
+        tokio::time::sleep(super::IO_RETRY_INTERVAL).await;
+        Ok(())
+    }
+}
+
+async fn pump_writer<W: Output>(
     mut writer: W,
     reader: WriterQueueReader,
+    wake: Arc<Notify>,
     serialize_write: bool,
-    mut wait_writable: impl FnMut(&W) -> io::Result<()>,
 ) {
     'pump: loop {
-        let mut queue = reader.0.lock();
-        if queue.closed {
-            break;
-        }
-        let Some(chunk) = queue.start_chunk() else {
-            drop(queue);
-            thread::park();
-            continue;
-        };
-        drop(queue);
-
-        let mut offset = 0;
-        let mut paste_cursor = chunk.paste.as_ref().map(|paste| paste.plan.cursor());
-        while offset < chunk.bytes.len() {
-            if chunk
-                .permitted
-                .as_ref()
-                .is_some_and(|permitted| !permitted())
-            {
+        wake.notified().await;
+        loop {
+            let next = reader.0.lock().start_chunk();
+            let Some(chunk) = next else {
+                if reader.0.lock().closed {
+                    return;
+                }
                 break;
-            }
-            let queue = reader.0.lock();
-            if queue.closed {
-                break 'pump;
-            }
-            let range = match &mut paste_cursor {
-                Some(cursor) => {
-                    let canceled = queue.active_paste_canceled();
-                    let Some(range) = cursor.next_range(&chunk.bytes, offset, canceled) else {
-                        break;
+            };
+            tokio::task::consume_budget().await;
+
+            let mut offset = 0;
+            let mut paste_cursor = chunk.paste.as_ref().map(|paste| paste.plan.cursor());
+            while offset < chunk.bytes.len() {
+                tokio::task::consume_budget().await;
+                if chunk
+                    .permitted
+                    .as_ref()
+                    .is_some_and(|permitted| !permitted())
+                {
+                    break;
+                }
+                let result = {
+                    let queue = reader.0.lock();
+                    if queue.closed {
+                        break 'pump;
+                    }
+                    let range = match &mut paste_cursor {
+                        Some(cursor) => {
+                            let canceled = queue.active_paste_canceled();
+                            let Some(range) = cursor.next_range(&chunk.bytes, offset, canceled)
+                            else {
+                                break;
+                            };
+                            range
+                        }
+                        None => offset..(offset + MAX_READ_CHUNK).min(chunk.bytes.len()),
                     };
-                    range
-                }
-                None => offset..(offset + MAX_READ_CHUNK).min(chunk.bytes.len()),
-            };
-            offset = range.start;
-            let result = if serialize_write {
-                let result = writer.write(&chunk.bytes[range]);
-                drop(queue);
-                result
-            } else {
-                drop(queue);
-                writer.write(&chunk.bytes[range])
-            };
-            match result {
-                Ok(0) => {
-                    fail_writer(&reader, io::ErrorKind::WriteZero.into());
-                    break 'pump;
-                }
-                Ok(written) => offset += written,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if let Err(error) = wait_writable(&writer)
-                        && error.kind() != io::ErrorKind::Interrupted
-                    {
+                    offset = range.start;
+                    if serialize_write {
+                        let result = writer.write(&chunk.bytes[range]);
+                        drop(queue);
+                        result
+                    } else {
+                        drop(queue);
+                        writer.write(&chunk.bytes[range])
+                    }
+                };
+                match result {
+                    Ok(0) => {
+                        fail_writer(&reader, io::ErrorKind::WriteZero.into());
+                        break 'pump;
+                    }
+                    Ok(written) => offset += written,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        let result = tokio::select! {
+                            ready = writer.wait_writable() => ready,
+                            _ = wake.notified() => Ok(()),
+                        };
+                        if let Err(error) = result
+                            && error.kind() != io::ErrorKind::Interrupted
+                        {
+                            fail_writer(&reader, error);
+                            break 'pump;
+                        }
+                    }
+                    Err(error) => {
                         fail_writer(&reader, error);
                         break 'pump;
                     }
                 }
-                Err(error) => {
-                    fail_writer(&reader, error);
-                    break 'pump;
-                }
             }
+            let len = chunk.bytes.len();
+            drop(chunk);
+            reader.0.lock().finish_chunk(len);
         }
-        let len = chunk.bytes.len();
-        drop(chunk);
-        reader.0.lock().finish_chunk(len);
     }
 }
 
@@ -1021,7 +1064,17 @@ pub(crate) mod tests {
                 }
             }
             let (blocked, attempts) = mpsc::channel();
-            let writer = PtyWriter::spawn_unix(ObservedSocket { socket, blocked }).unwrap();
+            let _guard = crate::runtime::io_runtime().unwrap().enter();
+            // SAFETY: ObservedSocket owns the socket for the registration
+            // lifetime.
+            let fd = unsafe {
+                AsyncFd::register_with_interest(
+                    ObservedSocket { socket, blocked },
+                    tokio::io::Interest::WRITABLE,
+                )
+            }
+            .unwrap();
+            let writer = PtyWriter::spawn_registered(fd).unwrap();
             (writer, peer, attempts)
         }
 

@@ -294,7 +294,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
             closing,
             TestTerm::new_80x24().inner,
             "stty -echo; printf tail; read line",
-            worker.thread_handle.clone(),
+            worker.wake.clone(),
         );
         endpoint.terminal_worker = Arc::downgrade(&worker);
         let terminal = endpoint.terminal.clone();

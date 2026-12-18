@@ -1,6 +1,6 @@
 //! Terminal session construction.
 //!
-//! A session is one PTY, one [`Terminal`], one terminal thread, and the two
+//! A session is one PTY, one [`Terminal`], one terminal task, and the two
 //! halves the application keeps them in: a [`Tab`], owned by the render
 //! thread, and an [`InputEndpoint`], owned by the window thread. Both new
 //! windows and new tabs use this setup.
@@ -434,10 +434,9 @@ pub(crate) fn spawn_session(
         cell_width,
         config.palette.clone(),
     );
-    // Create the terminal thread handle before spawning the PTY so the PTY
-    // reader can unpark the terminal thread once it starts.
+    // A shell can produce output before the parser starts waiting.
     let terminal_thread = Arc::new(TerminalThread::new());
-    let terminal_thread_handle = terminal_thread.thread_handle.clone();
+    let terminal_thread_handle = terminal_thread.wake.clone();
     let route = Arc::new(SessionRoute {
         presented: Mutex::default(),
         captured_selection: Default::default(),
@@ -509,6 +508,8 @@ pub(crate) fn spawn_session(
     let recorder = RecorderControl::new();
 
     let record_output = recorder.clone();
+    #[cfg(target_os = "linux")]
+    let output_events = events.clone();
     let finish_recording = recorder.clone();
     let start_failure = recorder.clone();
     let worker = Arc::downgrade(&terminal_thread);
@@ -537,6 +538,10 @@ pub(crate) fn spawn_session(
                 notify_snapshot_ready(&snapshot_route.view.lock());
             }),
             Box::new(move |bytes| {
+                #[cfg(target_os = "linux")]
+                if bytes.len() >= 1024 {
+                    output_events.note_output();
+                }
                 crate::perf_ctrl_c::observe_pty_output(id, bytes);
                 record_output.write_chunk(bytes);
             }),
@@ -599,7 +604,7 @@ pub(crate) fn spawn_session(
         endpoint: InputEndpoint {
             snapshot_output: snapshot_output.clone(),
             terminal: terminal.clone(),
-            terminal_thread: terminal_thread_handle,
+            terminal_thread: terminal_thread_handle.into(),
             terminal_worker: Arc::downgrade(&terminal_thread),
             writer,
             foreground,

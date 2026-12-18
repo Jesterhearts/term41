@@ -63,7 +63,6 @@ use crate::INITIAL_ROWS;
 use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
 use crate::renderer::compute_gutter_width;
-use crate::unpark_thread_if_started;
 
 fn initial_window_dimensions(
     cell_width: u32,
@@ -2655,6 +2654,6 @@ fn sync_tab_visibility(
     };
     let hidden = input.window_hidden || input.active_tab != Some(tab_id);
     if endpoint.terminal.lock().set_view_hidden(hidden) {
-        unpark_thread_if_started(&endpoint.terminal_thread);
+        endpoint.terminal_thread.notify();
     }
 }

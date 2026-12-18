@@ -20,6 +20,9 @@ use std::time::Instant;
 use config41::ScriptPermissions;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::process::ChildStdin;
+use tokio::process::ChildStdout;
+use tokio::sync::mpsc as pipe;
 
 use super::ScriptFile;
 use super::ScriptInput;
@@ -47,6 +50,42 @@ pub fn supervise(
     report: &impl Fn(ScriptOutput),
     input_consumed: &impl Fn(),
 ) -> io::Result<()> {
+    runtime41::io_runtime()?.block_on(supervise_async(
+        executable,
+        script_path,
+        source,
+        permissions,
+        || updates.try_recv(),
+        report,
+        input_consumed,
+    ))
+}
+
+pub(super) async fn supervise_async(
+    executable: &Path,
+    script_path: &Path,
+    source: String,
+    permissions: ScriptPermissions,
+    updates: impl FnMut() -> Result<ScriptInput, mpsc::TryRecvError>,
+    report: &impl Fn(ScriptOutput),
+    input_consumed: &impl Fn(),
+) -> io::Result<()> {
+    let executable = executable.to_owned();
+    let script_path = script_path.to_owned();
+    let mut child =
+        tokio::task::spawn_blocking(move || start_worker(&executable, &script_path, permissions))
+            .await??;
+    let result = supervise_pipes(&mut child, source, updates, report, input_consumed).await;
+    // Killing the group and reaping the worker can block.
+    tokio::task::spawn_blocking(move || drop(child)).await?;
+    result
+}
+
+fn start_worker(
+    executable: &Path,
+    script_path: &Path,
+    permissions: ScriptPermissions,
+) -> io::Result<ScriptChild> {
     let mut command = Command::new(executable);
     command
         .arg(WORKER_ARG)
@@ -68,11 +107,13 @@ pub fn supervise(
 
         command.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = ScriptChild {
+    let child = ScriptChild {
         child: command.spawn()?,
         #[cfg(windows)]
         job: None,
     };
+    #[cfg(windows)]
+    let mut child = child;
     #[cfg(windows)]
     {
         child.job = Some(windows_job::kill_on_close_job(&child.child)?);
@@ -85,43 +126,86 @@ pub fn supervise(
             .expect("piped worker input")
             .write_all(&[START_WORKER])?;
     }
-    let input = child.child.stdin.take().expect("piped worker input");
-    let output = child.child.stdout.take().expect("piped worker output");
-    let (input_tx, input_rx) = mpsc::sync_channel(1);
-    let (output_tx, output_rx) = mpsc::sync_channel(1);
-    thread::Builder::new()
-        .name("script-input".into())
-        .spawn(move || {
-            let mut input = input;
-            if let Ok(length) = u32::try_from(source.len())
-                && input.write_all(&length.to_le_bytes()).is_ok()
-                && input.write_all(source.as_bytes()).is_ok()
-            {
-                write_messages(input, &input_rx);
-            }
-        })?;
-    thread::Builder::new()
-        .name("script-output".into())
-        .spawn(move || {
-            let _ = read_messages(output, |received_at, message: Option<ScriptOutput>| {
-                output_tx.send((received_at, message)).is_ok()
-            });
-        })?;
+    Ok(child)
+}
 
-    supervise_channels(
+async fn supervise_pipes(
+    child: &mut ScriptChild,
+    source: String,
+    updates: impl FnMut() -> Result<ScriptInput, mpsc::TryRecvError>,
+    report: &impl Fn(ScriptOutput),
+    input_consumed: &impl Fn(),
+) -> io::Result<()> {
+    let input = ChildStdin::from_std(child.child.stdin.take().expect("piped worker input"))?;
+    let output = ChildStdout::from_std(child.child.stdout.take().expect("piped worker output"))?;
+    let (input_tx, input_rx) = pipe::channel(1);
+    let (output_tx, mut output_rx) = pipe::channel(1);
+    let writer = tokio::spawn(write_inputs(input, source, input_rx));
+    let reader = tokio::spawn(read_outputs(output, output_tx));
+    let result = supervise_channels(
         updates,
         &input_tx,
-        &output_rx,
+        &mut output_rx,
         report,
         input_consumed,
         Instant::now,
     )
+    .await;
+    writer.abort();
+    reader.abort();
+    result
 }
 
-fn supervise_channels(
-    updates: &mpsc::Receiver<ScriptInput>,
-    input_tx: &mpsc::SyncSender<ScriptInput>,
-    output_rx: &mpsc::Receiver<(Instant, Option<ScriptOutput>)>,
+async fn write_inputs(
+    mut input: ChildStdin,
+    source: String,
+    mut requests: pipe::Receiver<ScriptInput>,
+) -> io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let length = u32::try_from(source.len()).map_err(io::Error::other)?;
+    input.write_u32_le(length).await?;
+    input.write_all(source.as_bytes()).await?;
+    while let Some(message) = requests.recv().await {
+        let mut bytes = serde_json::to_vec(&message)?;
+        bytes.push(b'\n');
+        input.write_all(&bytes).await?;
+    }
+    Ok(())
+}
+
+async fn read_outputs(
+    output: ChildStdout,
+    replies: pipe::Sender<(Instant, Option<ScriptOutput>)>,
+) -> io::Result<()> {
+    use tokio::io::AsyncBufReadExt;
+    use tokio::io::AsyncReadExt;
+    let mut output = tokio::io::BufReader::new(output);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let count = (&mut output)
+            .take(MAX_MESSAGE_BYTES + 1)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if count == 0 {
+            return Ok(());
+        }
+        validate_frame(&line)?;
+        let received = Instant::now();
+        if replies
+            .send((received, serde_json::from_slice(&line)?))
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
+    }
+}
+
+async fn supervise_channels(
+    mut updates: impl FnMut() -> Result<ScriptInput, mpsc::TryRecvError>,
+    input_tx: &pipe::Sender<ScriptInput>,
+    output_rx: &mut pipe::Receiver<(Instant, Option<ScriptOutput>)>,
     report: &impl Fn(ScriptOutput),
     input_consumed: &impl Fn(),
     mut now: impl FnMut() -> Instant,
@@ -133,7 +217,7 @@ fn supervise_channels(
     loop {
         let mut received = false;
         loop {
-            match updates.try_recv() {
+            match updates() {
                 Ok(input) => {
                     next = Some(input);
                     received = true;
@@ -165,12 +249,12 @@ fn supervise_channels(
                         last_input = Some(input);
                         deadline = Some(now + WORKER_DEADLINE);
                     }
-                    Err(mpsc::TrySendError::Full(_)) => next = Some(input),
-                    Err(mpsc::TrySendError::Disconnected(_)) => {}
+                    Err(pipe::error::TrySendError::Full(_)) => next = Some(input),
+                    Err(pipe::error::TrySendError::Closed(_)) => {}
                 }
             }
         }
-        match receive_worker_output(output_rx, deadline, now)? {
+        match receive_worker_output(output_rx, deadline, now).await? {
             WorkerReply::Update(output) => {
                 deadline = None;
                 report(output);
@@ -188,23 +272,23 @@ enum WorkerReply {
     Pending,
 }
 
-fn receive_worker_output(
-    output: &mpsc::Receiver<(Instant, Option<ScriptOutput>)>,
+async fn receive_worker_output(
+    output: &mut pipe::Receiver<(Instant, Option<ScriptOutput>)>,
     deadline: Option<Instant>,
     now: Instant,
 ) -> io::Result<WorkerReply> {
     let remaining = deadline.map_or(CHECK_INTERVAL, |at| at.saturating_duration_since(now));
     // A zero-duration receive still checks for replies that arrived while
     // the supervisor was not scheduled.
-    match output.recv_timeout(remaining.min(CHECK_INTERVAL)) {
-        Ok((received_at, _)) if deadline.is_some_and(|at| received_at > at) => {
+    match tokio::time::timeout(remaining.min(CHECK_INTERVAL), output.recv()).await {
+        Ok(Some((received_at, _))) if deadline.is_some_and(|at| received_at > at) => {
             Err(worker_timeout())
         }
-        Ok((_, Some(output))) => Ok(WorkerReply::Update(output)),
-        Ok((_, None)) => Ok(WorkerReply::Finished),
-        Err(mpsc::RecvTimeoutError::Timeout) if remaining.is_zero() => Err(worker_timeout()),
-        Err(mpsc::RecvTimeoutError::Timeout) => Ok(WorkerReply::Pending),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::new(
+        Ok(Some((_, Some(output)))) => Ok(WorkerReply::Update(output)),
+        Ok(Some((_, None))) => Ok(WorkerReply::Finished),
+        Err(_) if remaining.is_zero() => Err(worker_timeout()),
+        Err(_) => Ok(WorkerReply::Pending),
+        Ok(None) => Err(io::Error::new(
             io::ErrorKind::BrokenPipe,
             "Lua worker stopped without reporting completion",
         )),
@@ -226,29 +310,31 @@ fn lua_execution_budget_starts_with_the_first_forwarded_snapshot() {
     let deadline = snapshot + WORKER_DEADLINE;
     for received_at in [deadline, deadline + Duration::from_nanos(1)] {
         let (send_update, updates) = mpsc::channel();
-        let (input_tx, worker_inputs) = mpsc::sync_channel(1);
-        let (send_reply, replies) = mpsc::sync_channel(1);
+        let (input_tx, mut worker_inputs) = pipe::channel(1);
+        let (send_reply, mut replies) = pipe::channel(1);
         let mut timestamps = [startup, snapshot, received_at].into_iter();
-        let result = supervise_channels(
-            &updates,
-            &input_tx,
-            &replies,
-            &|_| panic!("unexpected script output"),
-            &|| {},
-            || {
-                let now = timestamps.next().expect("worker should have finished");
-                if now == startup {
-                    // The first poll starts idle. The snapshot arrives during
-                    // that poll.
-                    send_update.send(ScriptInput::default()).unwrap();
-                }
-                if now == received_at {
-                    worker_inputs.try_recv().unwrap();
-                    send_reply.send((received_at, None)).unwrap();
-                }
-                now
-            },
-        );
+        let result = runtime41::io_runtime()
+            .unwrap()
+            .block_on(supervise_channels(
+                || updates.try_recv(),
+                &input_tx,
+                &mut replies,
+                &|_| panic!("unexpected script output"),
+                &|| {},
+                || {
+                    let now = timestamps.next().expect("worker should have finished");
+                    if now == startup {
+                        // The first poll starts idle. The snapshot arrives
+                        // during that poll.
+                        send_update.send(ScriptInput::default()).unwrap();
+                    }
+                    if now == received_at {
+                        worker_inputs.try_recv().unwrap();
+                        send_reply.try_send((received_at, None)).unwrap();
+                    }
+                    now
+                },
+            ));
         if received_at == deadline {
             result.unwrap();
         } else {
@@ -268,8 +354,8 @@ fn periodic_lua_calls_get_a_full_budget_after_idle() {
         WORKER_DEADLINE + Duration::from_nanos(1),
     ] {
         let (send_update, updates) = mpsc::channel();
-        let (input_tx, worker_inputs) = mpsc::sync_channel(1);
-        let (send_reply, replies) = mpsc::sync_channel(1);
+        let (input_tx, mut worker_inputs) = pipe::channel(1);
+        let (send_reply, mut replies) = pipe::channel(1);
         let initial = ScriptInput::default();
         let changed = ScriptInput {
             tab_id: 1,
@@ -278,57 +364,65 @@ fn periodic_lua_calls_get_a_full_budget_after_idle() {
         send_update.send(initial.clone()).unwrap();
         let report_count = std::cell::Cell::new(0);
         let mut poll = 0;
-        let result = supervise_channels(
-            &updates,
-            &input_tx,
-            &replies,
-            &|_| report_count.set(report_count.get() + 1),
-            &|| {},
-            || {
-                poll += 1;
-                let reply = |at| {
-                    send_reply
-                        .send((at, Some(ScriptOutput::default())))
-                        .unwrap();
-                    at
-                };
-                match poll {
-                    1 => started,
-                    2 => {
-                        assert_eq!(worker_inputs.try_recv().unwrap(), initial);
-                        reply(started + Duration::from_millis(10))
+        let result = runtime41::io_runtime()
+            .unwrap()
+            .block_on(supervise_channels(
+                || updates.try_recv(),
+                &input_tx,
+                &mut replies,
+                &|_| report_count.set(report_count.get() + 1),
+                &|| {},
+                || {
+                    poll += 1;
+                    let reply = |at| {
+                        send_reply
+                            .try_send((at, Some(ScriptOutput::default())))
+                            .unwrap();
+                        at
+                    };
+                    match poll {
+                        1 => started,
+                        2 => {
+                            assert_eq!(worker_inputs.try_recv().unwrap(), initial);
+                            reply(started + Duration::from_millis(10))
+                        }
+                        3 => first_update,
+                        4 => {
+                            assert_eq!(worker_inputs.try_recv().unwrap(), initial);
+                            reply(first_update + Duration::from_millis(10))
+                        }
+                        5 => periodic_update - Duration::from_millis(1),
+                        6 => {
+                            assert_eq!(
+                                worker_inputs.try_recv(),
+                                Err(pipe::error::TryRecvError::Empty)
+                            );
+                            periodic_update
+                        }
+                        7 => {
+                            assert_eq!(worker_inputs.try_recv().unwrap(), initial);
+                            send_update.send(changed.clone()).unwrap();
+                            periodic_update + Duration::from_millis(10)
+                        }
+                        8 => periodic_update + Duration::from_millis(20),
+                        9 => {
+                            assert_eq!(
+                                worker_inputs.try_recv(),
+                                Err(pipe::error::TryRecvError::Empty)
+                            );
+                            reply(periodic_update + duration)
+                        }
+                        10 => periodic_update + duration,
+                        11 => {
+                            assert_eq!(worker_inputs.try_recv().unwrap(), changed);
+                            let finished = periodic_update + duration + Duration::from_millis(10);
+                            send_reply.try_send((finished, None)).unwrap();
+                            finished
+                        }
+                        _ => panic!("worker should have finished"),
                     }
-                    3 => first_update,
-                    4 => {
-                        assert_eq!(worker_inputs.try_recv().unwrap(), initial);
-                        reply(first_update + Duration::from_millis(10))
-                    }
-                    5 => periodic_update - Duration::from_millis(1),
-                    6 => {
-                        assert_eq!(worker_inputs.try_recv(), Err(mpsc::TryRecvError::Empty));
-                        periodic_update
-                    }
-                    7 => {
-                        assert_eq!(worker_inputs.try_recv().unwrap(), initial);
-                        send_update.send(changed.clone()).unwrap();
-                        periodic_update + Duration::from_millis(10)
-                    }
-                    8 => periodic_update + Duration::from_millis(20),
-                    9 => {
-                        assert_eq!(worker_inputs.try_recv(), Err(mpsc::TryRecvError::Empty));
-                        reply(periodic_update + duration)
-                    }
-                    10 => periodic_update + duration,
-                    11 => {
-                        assert_eq!(worker_inputs.try_recv().unwrap(), changed);
-                        let finished = periodic_update + duration + Duration::from_millis(10);
-                        send_reply.send((finished, None)).unwrap();
-                        finished
-                    }
-                    _ => panic!("worker should have finished"),
-                }
-            },
-        );
+                },
+            ));
         if duration <= WORKER_DEADLINE {
             result.unwrap();
             assert_eq!(report_count.get(), 3);
@@ -342,24 +436,30 @@ fn periodic_lua_calls_get_a_full_budget_after_idle() {
 #[cfg(test)]
 #[test]
 fn a_late_supervisor_distinguishes_on_time_output_from_a_missed_deadline() {
-    let (send, replies) = mpsc::sync_channel(1);
+    let (send, mut replies) = pipe::channel(1);
     let now = Instant::now();
     let deadline = now - Duration::from_millis(10);
-    send.send((deadline, Some(ScriptOutput::default())))
+    send.try_send((deadline, Some(ScriptOutput::default())))
         .unwrap();
     assert!(matches!(
-        receive_worker_output(&replies, Some(deadline), now),
+        runtime41::io_runtime()
+            .unwrap()
+            .block_on(receive_worker_output(&mut replies, Some(deadline), now)),
         Ok(WorkerReply::Update(_))
     ));
-    send.send((now, Some(ScriptOutput::default()))).unwrap();
+    send.try_send((now, Some(ScriptOutput::default()))).unwrap();
     assert_eq!(
-        receive_worker_output(&replies, Some(deadline), now)
+        runtime41::io_runtime()
+            .unwrap()
+            .block_on(receive_worker_output(&mut replies, Some(deadline), now))
             .unwrap_err()
             .kind(),
         io::ErrorKind::TimedOut
     );
     assert_eq!(
-        receive_worker_output(&replies, Some(deadline), now)
+        runtime41::io_runtime()
+            .unwrap()
+            .block_on(receive_worker_output(&mut replies, Some(deadline), now))
             .unwrap_err()
             .kind(),
         io::ErrorKind::TimedOut
@@ -533,12 +633,7 @@ fn read_messages<T: DeserializeOwned>(
         if count == 0 {
             return Ok(());
         }
-        if count as u64 > MAX_MESSAGE_BYTES || line.last() != Some(&b'\n') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid Lua worker frame length",
-            ));
-        }
+        validate_frame(&line)?;
         let received_at = Instant::now();
         let message = serde_json::from_slice(&line)?;
         if !receive(received_at, message) {
@@ -547,15 +642,14 @@ fn read_messages<T: DeserializeOwned>(
     }
 }
 
-fn write_messages<T: Serialize>(
-    mut writer: impl Write,
-    receiver: &mpsc::Receiver<T>,
-) {
-    while let Ok(message) = receiver.recv() {
-        if write_message(&mut writer, &message).is_err() {
-            break;
-        }
+fn validate_frame(line: &[u8]) -> io::Result<()> {
+    if line.len() as u64 > MAX_MESSAGE_BYTES || line.last() != Some(&b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid Lua worker frame length",
+        ));
     }
+    Ok(())
 }
 
 fn write_message(

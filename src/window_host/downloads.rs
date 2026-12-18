@@ -154,17 +154,15 @@ fn run_save_worker(
     let approval = Arc::new(AtomicBool::new(true));
     let worker_approval = approval.clone();
     let proxy = host.render.event_proxy.clone();
-    let worker = std::thread::Builder::new()
-        .name("iterm-download".to_owned())
-        .spawn(move || {
-            let result =
-                catch_unwind(AssertUnwindSafe(|| work(&worker_approval))).unwrap_or_else(|_| {
-                    Err(io::Error::other(
-                        "The file save worker stopped unexpectedly",
-                    ))
-                });
-            proxy.send_event(WindowMessage::DownloadFinished(worker_approval, result));
-        });
+    let worker = runtime41::spawn_blocking(move || {
+        let result =
+            catch_unwind(AssertUnwindSafe(|| work(&worker_approval))).unwrap_or_else(|_| {
+                Err(io::Error::other(
+                    "The file save worker stopped unexpectedly",
+                ))
+            });
+        proxy.send_event(WindowMessage::DownloadFinished(worker_approval, result));
+    });
     match worker {
         Ok(_) => host.modals.pending_download = Some(PendingDownload { tab_id, approval }),
         Err(error) => show_toast(host, format!("Could not start file save: {error}")),

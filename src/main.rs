@@ -21,7 +21,6 @@ use std::process::ExitCode;
 use std::sync::OnceLock;
 #[cfg(feature = "deadlock-detection")]
 use std::thread;
-use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -43,12 +42,6 @@ use crate::window_host::TabId;
 
 #[macro_use]
 extern crate log;
-
-pub(crate) fn unpark_thread_if_started(thread_handle: &OnceLock<Thread>) {
-    if let Some(thread) = thread_handle.get() {
-        thread.unpark();
-    }
-}
 
 static LOG_TOAST_PROXY: OnceLock<EventLoopProxy<AppEvent>> = OnceLock::new();
 static PENDING_LOG_TOAST: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);

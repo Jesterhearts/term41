@@ -82,28 +82,26 @@ fn spawn_tab_launch_worker(
     let (finished, result) = mpsc::sync_channel(1);
     let canceled = Arc::new(AtomicBool::new(false));
     let worker_canceled = canceled.clone();
-    std::thread::Builder::new()
-        .name("tab-session".into())
-        .spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let check_running = || {
-                    if worker_canceled.load(Ordering::Acquire) || Instant::now() >= deadline {
-                        Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
-                    } else {
-                        Ok(())
-                    }
-                };
-                check_running()?;
-                prepare(&check_running)
-            }))
-            .unwrap_or_else(|_| Err(std::io::Error::other("tab setup panicked")));
-            let finished_at = Instant::now();
-            if finished_at < deadline && !worker_canceled.load(Ordering::Acquire) {
-                let _ = finished.send((finished_at, result));
-                drop(worker);
-                wake.notify();
-            }
-        })?;
+    runtime41::spawn_blocking(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let check_running = || {
+                if worker_canceled.load(Ordering::Acquire) || Instant::now() >= deadline {
+                    Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+                } else {
+                    Ok(())
+                }
+            };
+            check_running()?;
+            prepare(&check_running)
+        }))
+        .unwrap_or_else(|_| Err(std::io::Error::other("tab setup panicked")));
+        let finished_at = Instant::now();
+        if finished_at < deadline && !worker_canceled.load(Ordering::Acquire) {
+            let _ = finished.send((finished_at, result));
+            drop(worker);
+            wake.notify();
+        }
+    })?;
     Ok(PendingTabLaunch {
         focus_request,
         deadline,

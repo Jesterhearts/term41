@@ -19,6 +19,7 @@ use std::sync::atomic::Ordering;
 #[cfg(test)]
 use std::sync::mpsc;
 use std::thread;
+#[cfg(test)]
 use std::thread::Thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -27,6 +28,11 @@ use std::time::Instant;
 extern crate log;
 
 mod paste;
+mod runtime;
+pub use runtime::ConsumerWake;
+#[cfg(unix)]
+use tokio::io::unix::AsyncFd;
+use tokio::sync::Notify;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
@@ -130,7 +136,7 @@ pub const MAX_READ_CHUNK: usize = 64 * 1024;
 // Keep PTY read-ahead modest so interactive control input (Ctrl+C, etc.)
 // doesn't end up visually stuck behind tens of megabytes of already-buffered
 // output during huge bursts like `cat bigfile`.
-/// Maximum bytes buffered between the PTY pump thread and terminal thread.
+/// Maximum bytes in the ring between the PTY reader and terminal task.
 pub const MAX_BUFFER: usize = MAX_READ_CHUNK * 2; // 128 KB
 #[cfg(any(test, windows))]
 const IO_RETRY_INTERVAL: Duration = Duration::from_millis(20);
@@ -196,16 +202,14 @@ fn hard_exit_drain_deadline(
     exited.max(consumer_started) + EXIT_DRAIN_LIMIT
 }
 
-/// Read half of a PTY connection. Shares a bounded output ring and the
-/// coalesce flag shared with the pump thread. Lives on the terminal thread so
-/// PTY data can be drained and parsed without touching the render thread.
+/// Read half of a PTY connection. The terminal task drains this bounded
+/// ring without involving the render thread.
 pub struct PtyReader {
-    pump_thread: Thread,
+    pump_wake: ConsumerWake,
     #[cfg(all(test, windows))]
     pump: Option<(thread::JoinHandle<()>, bool)>,
     stop_pump: Arc<AtomicBool>,
-    /// Coalesce flag shared with the pty-reader thread. The reader
-    /// only unparks the consumer thread on the false->true transition, so
+    /// The reader only wakes the consumer on the false->true transition, so
     /// a burst of reads produces a single wakeup instead of one per read.
     /// The consumer clears it at the top of its drain.
     pending_read: Arc<AtomicBool>,
@@ -215,8 +219,6 @@ pub struct PtyReader {
     disable_input: Option<ReaderSignal>,
     close_legacy_console: Option<ReaderSignal>,
     cancel_native_read: Option<ReaderSignal>,
-    #[cfg(unix)]
-    cancel_poll: Option<std::os::unix::net::UnixStream>,
 }
 
 type ReaderSignal = Box<dyn FnOnce() + Send + Sync>;
@@ -374,14 +376,12 @@ impl PtyReader {
         }
         output.state = state;
         drop(output);
-        self.pump_thread.unpark();
+        self.pump_wake.notify();
         self.interrupt_native_read();
         true
     }
 
     fn interrupt_native_read(&mut self) {
-        #[cfg(unix)]
-        cancel_poll(self.cancel_poll.as_ref());
         if let Some(cancel) = self.cancel_native_read.take() {
             cancel();
         }
@@ -404,11 +404,30 @@ impl PtyReader {
     /// The pump gets a short deadline to finish writing its staged chunk.
     pub fn drain_buffered(
         &mut self,
+        consume: impl FnMut(&[u8]),
+    ) {
+        runtime::io_runtime()
+            .expect("PTY reactor")
+            .block_on(self.drain_remaining(None, consume));
+    }
+
+    /// Drain accepted output on shutdown, yielding while the pump stages bytes.
+    pub async fn drain_buffered_async(
+        &mut self,
+        wake: &Notify,
+        consume: impl FnMut(&[u8]),
+    ) {
+        self.drain_remaining(Some(wake), consume).await;
+    }
+
+    async fn drain_remaining(
+        &mut self,
+        wake: Option<&Notify>,
         mut consume: impl FnMut(&[u8]),
     ) {
         self.stop_reading();
         let deadline = Instant::now() + STAGED_OUTPUT_WAIT;
-        let mut buf = [0; MAX_READ_CHUNK];
+        let mut buf = vec![0; MAX_READ_CHUNK];
         loop {
             self.clear_pending();
             let ended = self.output_ended();
@@ -417,13 +436,15 @@ impl PtyReader {
                 consume(&buf[..read]);
             } else if ended || Instant::now() >= deadline {
                 break;
+            } else if let Some(wake) = wake {
+                let _ = tokio::time::timeout_at(deadline.into(), wake.notified()).await;
             } else {
                 thread::park_timeout(deadline.saturating_duration_since(Instant::now()));
             }
         }
     }
 
-    /// Release the coalesce flag so the reader thread is free to unpark us
+    /// Release the coalesce flag so the reader is free to wake us
     /// again. Call at the top of a drain - if the reader races us during the
     /// drain, we see its data in the ring this pass, and its wakeup
     /// re-enters us cleanly next pass.
@@ -446,7 +467,7 @@ impl PtyReader {
         let read_len = output.bytes.read(buf).expect("read from memory");
         drop(output);
         if was_full && read_len != 0 {
-            self.pump_thread.unpark();
+            self.pump_wake.notify();
         }
         read_len
     }
@@ -461,7 +482,7 @@ impl Drop for PtyReader {
         // This wakes a full-buffer wait. Also release any blocked native
         // read, even if other session handles still own the PTY.
         self.stop_pump.store(true, Ordering::Release);
-        self.pump_thread.unpark();
+        self.pump_wake.notify();
         self.interrupt_native_read();
     }
 }
@@ -473,13 +494,11 @@ pub struct Pty {
     master: Arc<parking_lot::Mutex<PlatformMaster>>,
     sent_size: Arc<parking_lot::Mutex<PtySize>>,
     stop_child: Arc<AtomicBool>,
-    child_watcher: Thread,
-    #[cfg(target_os = "linux")]
-    cancel_child_poll: Option<std::os::unix::net::UnixStream>,
+    child_watcher: Arc<Notify>,
     #[cfg(unix)]
-    cancel_discard_poll: std::os::unix::net::UnixStream,
+    cancel_discard: Arc<Notify>,
     #[cfg(all(test, unix))]
-    pump: Option<thread::JoinHandle<()>>,
+    pump: Option<tokio::task::JoinHandle<()>>,
     _hooks: Option<hooks41::InstalledHooks>,
 }
 
@@ -546,11 +565,9 @@ impl Pty {
     /// When `environment` is `Some`, use those variables instead of inheriting
     /// this process's environment, before applying terminal and hook settings.
     ///
-    /// `data_thread` is the thread that consumes PTY output (the terminal
-    /// thread). The PTY pump thread unparks it when new data arrives.
+    /// `data_thread` wakes the output consumer when new data arrives.
     ///
-    /// `child_exited` is called on the child-watcher thread after the child
-    /// exits.
+    /// The watcher calls `child_exited` after the child exits.
     ///
     /// Use [`Self::spawn_with_options`] to pass the settings by name.
     pub fn spawn<TabId>(
@@ -564,7 +581,7 @@ impl Pty {
         environment: Option<&[(OsString, OsString)]>,
         shell_hooks: bool,
         cwd: Option<std::path::PathBuf>,
-        data_thread: Arc<OnceLock<Thread>>,
+        data_thread: impl Into<ConsumerWake>,
         child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)>
     where
@@ -601,7 +618,7 @@ impl Pty {
         shell_hooks: bool,
         cwd: Option<std::path::PathBuf>,
         umask: Option<u16>,
-        data_thread: Arc<OnceLock<Thread>>,
+        data_thread: impl Into<ConsumerWake>,
         child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)>
     where
@@ -642,7 +659,7 @@ impl Pty {
         shell_hooks: bool,
         cwd: Option<std::path::PathBuf>,
         umask: Option<u16>,
-        data_thread: Arc<OnceLock<Thread>>,
+        data_thread: impl Into<ConsumerWake>,
         child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)>
     where
@@ -671,13 +688,13 @@ impl Pty {
 
     /// Launch a child and return its control, write, and read handles.
     ///
-    /// The PTY pump unparks `data_thread` when output arrives. The child
+    /// The PTY pump wakes `data_thread` when output arrives. The child
     /// watcher calls `child_exited` after the child exits.
     pub fn spawn_with_options<TabId>(
         tab_id: TabId,
         geometry: PtyGeometry,
         options: PtyLaunchOptions<'_>,
-        data_thread: Arc<OnceLock<Thread>>,
+        data_thread: impl Into<ConsumerWake>,
         child_exited: impl FnOnce(TabId, Option<ExitStatus>) + Send + 'static,
     ) -> io::Result<(Self, PtyWriter, PtyReader)>
     where
@@ -734,9 +751,11 @@ impl Pty {
             cmd.env("TERM_FEATURES", features);
         }
         #[cfg(unix)]
-        let (reader, writer, cancel_reader_poll) = unix_master_io(&master)?;
+        let (reader, writer) = unix_master_io(&master)?;
         #[cfg(unix)]
-        let (discard_wake, cancel_discard_poll) = std::os::unix::net::UnixStream::pair()?;
+        let cancel_discard = Arc::new(Notify::new());
+        let runtime = runtime::io_runtime()?;
+        let data_thread = data_thread.into();
         let output = Arc::new(parking_lot::Mutex::new(OutputBuffer::default()));
         #[cfg(unix)]
         let (child, pty_writer) = {
@@ -796,39 +815,65 @@ impl Pty {
         let watcher_exited_at = child_exited_at.clone();
         let child_consumer = data_thread.clone();
 
-        // The pump thread unparks the data consumer (terminal thread) when
-        // new bytes arrive.
+        let pump_wake = Arc::new(Notify::new());
+        let space = pump_wake.clone();
+        #[cfg(unix)]
+        let discard = cancel_discard.clone();
+        #[cfg(unix)]
+        let pump = runtime.spawn(async move {
+            let mut reader = reader;
+            pump_output_bytes(
+                start_time,
+                MasterInput(&mut reader, &space),
+                Some(&space),
+                data_thread.clone(),
+                pump_pending_read,
+                pump_stop,
+                &pump_output,
+                &pump_exited_at,
+                disable_pump_input,
+            )
+            .await;
+            data_thread.notify();
+            let cut_off = matches!(
+                pump_output.lock().state,
+                PumpOutput::Ended(PtyOutputEnd::DrainTimeout) | PumpOutput::DrainingStaged(_)
+            );
+            if cut_off {
+                // Retained tabs still own the master. Let descendants write
+                // until the tab closes without delivering late output.
+                let mut buf = vec![0; MAX_READ_CHUNK];
+                loop {
+                    tokio::select! {
+                        _ = discard.notified() => break,
+                        result = read_master(&mut reader, &mut buf) => match result {
+                            Ok(1..) => {}
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                            _ => break,
+                        },
+                    }
+                }
+            }
+        });
+        #[cfg(all(unix, not(test)))]
+        drop(pump);
+        #[cfg(windows)]
         let pump = thread::Builder::new()
             .name("pty-reader".into())
             .spawn(move || {
                 let mut reader = reader;
-                pump_reader(
+                runtime.block_on(pump_output_bytes(
                     start_time,
-                    &mut reader,
+                    BlockingInput(&mut reader),
+                    Some(&space),
                     data_thread.clone(),
                     pump_pending_read,
                     pump_stop,
                     &pump_output,
                     &pump_exited_at,
                     disable_pump_input,
-                );
-                if let Some(consumer) = data_thread.get() {
-                    consumer.unpark();
-                }
-                #[cfg(unix)]
-                {
-                    let cut_off = matches!(
-                        pump_output.lock().state,
-                        PumpOutput::Ended(PtyOutputEnd::DrainTimeout)
-                            | PumpOutput::DrainingStaged(_)
-                    );
-                    if cut_off {
-                        // The retained tab still owns a master. Discard late
-                        // output so descendants can keep writing until the tab
-                        // closes.
-                        reader.discard(discard_wake);
-                    }
-                }
+                ));
+                data_thread.notify();
                 #[cfg(windows)]
                 if let Some(console) = legacy_pump_console {
                     console.close();
@@ -844,7 +889,7 @@ impl Pty {
             })
             .map_err(child_started_error)?;
         let pty_reader = PtyReader {
-            pump_thread: pump.thread().clone(),
+            pump_wake: ConsumerWake::Task(pump_wake),
             #[cfg(all(test, windows))]
             pump: Some((pump, console_released)),
             stop_pump,
@@ -862,37 +907,19 @@ impl Pty {
             close_legacy_console: None,
             #[cfg(unix)]
             cancel_native_read: None,
-            #[cfg(unix)]
-            cancel_poll: Some(cancel_reader_poll),
         };
-
         let stop_child = Arc::new(AtomicBool::new(false));
         let stop = stop_child.clone();
-        #[cfg(target_os = "linux")]
-        let (child_exit_poll, cancel_child_poll) = child_exit_poll(&child)
-            .map_or((None, None), |(exit, read, cancel)| {
-                (Some((exit, read)), Some(cancel))
-            });
+        let child_watcher = Arc::new(Notify::new());
+        let cancel = child_watcher.clone();
         let lifetime = ChildWatcherLifetime::new();
-        let child_watcher = thread::Builder::new()
-            .name("child-watcher".into())
-            .spawn(move || {
-                let _lifetime = lifetime;
-                let status = watch_child(
-                    child,
-                    &stop,
-                    #[cfg(target_os = "linux")]
-                    child_exit_poll,
-                );
-                let _ = watcher_exited_at.set(Instant::now());
-                child_exited(tab_id, status);
-                if let Some(consumer) = child_consumer.get() {
-                    consumer.unpark();
-                }
-            })
-            .map_err(child_started_error)?
-            .thread()
-            .clone();
+        runtime.spawn(async move {
+            let _lifetime = lifetime;
+            let status = watch_child(child, &stop, &cancel).await;
+            let _ = watcher_exited_at.set(Instant::now());
+            child_exited(tab_id, status);
+            child_consumer.notify();
+        });
 
         Ok((
             Self {
@@ -902,10 +929,8 @@ impl Pty {
                 sent_size: Arc::new(parking_lot::Mutex::new(size)),
                 stop_child,
                 child_watcher,
-                #[cfg(target_os = "linux")]
-                cancel_child_poll,
                 #[cfg(unix)]
-                cancel_discard_poll,
+                cancel_discard,
                 #[cfg(all(test, unix))]
                 pump: Some(pump),
                 _hooks: hooks,
@@ -1025,6 +1050,7 @@ impl std::error::Error for ChildStartedError {
     }
 }
 
+#[cfg(windows)]
 fn child_started_error(error: io::Error) -> io::Error {
     io::Error::other(ChildStartedError(error))
 }
@@ -1131,11 +1157,9 @@ fn shell_command(
 impl Drop for Pty {
     fn drop(&mut self) {
         self.stop_child.store(true, Ordering::Release);
-        self.child_watcher.unpark();
-        #[cfg(target_os = "linux")]
-        cancel_poll(self.cancel_child_poll.as_ref());
+        self.child_watcher.notify_one();
         #[cfg(unix)]
-        cancel_poll(Some(&self.cancel_discard_poll));
+        self.cancel_discard.notify_one();
     }
 }
 
@@ -1190,14 +1214,13 @@ impl Drop for ChildGuard {
     }
 }
 
-fn watch_child(
+async fn watch_child(
     mut child: ChildGuard,
     stop: &AtomicBool,
-    #[cfg(target_os = "linux")] mut exit_poll: Option<(
-        std::os::fd::OwnedFd,
-        std::os::unix::net::UnixStream,
-    )>,
+    cancel: &Notify,
 ) -> Option<ExitStatus> {
+    #[cfg(target_os = "linux")]
+    let mut exit_poll = child_exit_poll(&child);
     let poll_interval = Duration::from_millis(50);
     loop {
         match child.try_wait() {
@@ -1221,7 +1244,7 @@ fn watch_child(
             while std::time::Instant::now() < deadline {
                 match child.try_wait() {
                     Ok(Some(status)) => return Some(status),
-                    Ok(None) => thread::park_timeout(poll_interval),
+                    Ok(None) => tokio::time::sleep(poll_interval).await,
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => {
                         child.reaped = true;
@@ -1229,31 +1252,26 @@ fn watch_child(
                     }
                 }
             }
+            // A forced shutdown can block in waitpid or ConPTY cleanup.
+            // Keep the watcher alive until the blocking worker reaps it.
+            let _ = tokio::task::spawn_blocking(move || drop(child)).await;
             return None;
         }
         #[cfg(target_os = "linux")]
-        if let Some((exit, cancel)) = &exit_poll {
-            match poll_ready(exit, libc::POLLIN, cancel) {
-                Ok(_) => continue,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => exit_poll = None,
+        if let Some(exit) = &exit_poll {
+            tokio::select! {
+                _ = cancel.notified() => {},
+                ready = exit.readable() => if ready.is_err() { exit_poll = None; },
             }
+            continue;
         }
-        thread::park_timeout(poll_interval);
+        let _ = tokio::time::timeout(poll_interval, cancel.notified()).await;
     }
 }
 
 #[cfg(target_os = "linux")]
-fn child_exit_poll(
-    child: &ChildGuard
-) -> Option<(
-    std::os::fd::OwnedFd,
-    std::os::unix::net::UnixStream,
-    std::os::unix::net::UnixStream,
-)> {
+fn child_exit_poll(child: &ChildGuard) -> Option<AsyncFd<std::os::fd::OwnedFd>> {
     use std::os::fd::FromRawFd;
-    use std::os::unix::net::UnixStream;
-
     let pid = libc::pid_t::try_from(child.child.id()).ok()?;
     // SAFETY: pidfd_open takes a PID and flags. The unreaped child prevents
     // PID reuse before the syscall.
@@ -1264,16 +1282,13 @@ fn child_exit_poll(
     }
     // SAFETY: A successful pidfd_open returns a new, owned descriptor.
     let exit = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as libc::c_int) };
-    let (read, cancel) = UnixStream::pair().ok()?;
-    Some((exit, read, cancel))
+    // SAFETY: The owned pidfd stays open and unchanged until deregistration.
+    unsafe { AsyncFd::register_with_interest(exit, tokio::io::Interest::READABLE) }.ok()
 }
 
 #[cfg(unix)]
-fn unix_master_io(
-    master: &PlatformMaster
-) -> io::Result<(PolledReader, std::fs::File, std::os::unix::net::UnixStream)> {
+fn unix_master_io(master: &PlatformMaster) -> io::Result<(AsyncFd<std::fs::File>, std::fs::File)> {
     use std::os::fd::AsFd;
-    use std::os::unix::net::UnixStream;
 
     let fd = master.as_raw_fd();
     let reader = std::fs::File::from(master.as_fd().try_clone_to_owned()?);
@@ -1288,103 +1303,68 @@ fn unix_master_io(
     if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
         return Err(io::Error::last_os_error());
     }
-    let (wake, cancel) = UnixStream::pair()?;
-    Ok((PolledReader { reader, wake }, writer, cancel))
+    let _guard = runtime::io_runtime()?.enter();
+    // SAFETY: The File owns the fd. The pump only reads it and never replaces
+    // it.
+    let reader = unsafe { AsyncFd::register_with_interest(reader, tokio::io::Interest::READABLE) }?;
+    Ok((reader, writer))
 }
 
 #[cfg(unix)]
-fn cancel_poll(cancel: Option<&std::os::unix::net::UnixStream>) {
-    // Call after setting the stop condition. The peer remains readable
-    // permanently, so the poll loop must exit on its next iteration.
-    if let Some(cancel) = cancel {
-        let _ = cancel.shutdown(std::net::Shutdown::Write);
+async fn read_master(
+    reader: &mut AsyncFd<std::fs::File>,
+    buf: &mut [u8],
+) -> io::Result<usize> {
+    let result = reader
+        .async_io_mut(tokio::io::Interest::READABLE, |file| file.read(buf))
+        .await;
+    match result {
+        // Unix PTYs can report closure of the last slave as EIO.
+        Err(err) if err.raw_os_error() == Some(libc::EIO) => Ok(0),
+        other => other,
     }
 }
 
-#[cfg(unix)]
-fn poll_ready(
-    io: &impl std::os::fd::AsRawFd,
-    events: libc::c_short,
-    cancel: &std::os::unix::net::UnixStream,
-) -> io::Result<bool> {
-    use std::os::fd::AsRawFd;
-
-    let mut ready = [
-        libc::pollfd {
-            fd: io.as_raw_fd(),
-            events,
-            revents: 0,
-        },
-        libc::pollfd {
-            fd: cancel.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        },
-    ];
-    // SAFETY: Both descriptors stay live for the duration of poll.
-    if unsafe { libc::poll(ready.as_mut_ptr(), ready.len() as _, -1) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(ready[1].revents == 0)
+trait Input {
+    async fn read_bytes(
+        &mut self,
+        buf: &mut [u8],
+    ) -> io::Result<usize>;
 }
 
 #[cfg(unix)]
-struct PolledReader {
-    reader: std::fs::File,
-    wake: std::os::unix::net::UnixStream,
-}
+struct MasterInput<'a>(&'a mut AsyncFd<std::fs::File>, &'a Notify);
 
 #[cfg(unix)]
-impl Read for PolledReader {
-    fn read(
+impl Input for MasterInput<'_> {
+    async fn read_bytes(
         &mut self,
         buf: &mut [u8],
     ) -> io::Result<usize> {
-        self.read_until_cancelled(buf)?
-            .ok_or_else(|| io::ErrorKind::Interrupted.into())
+        tokio::select! {
+            result = read_master(self.0, buf) => result,
+            _ = self.1.notified() => Err(io::ErrorKind::Interrupted.into()),
+        }
     }
 }
 
-#[cfg(unix)]
-impl PolledReader {
-    fn read_until_cancelled(
+#[cfg(any(test, windows))]
+struct BlockingInput<R>(R);
+
+#[cfg(any(test, windows))]
+impl<R: Read> Input for BlockingInput<R> {
+    async fn read_bytes(
         &mut self,
         buf: &mut [u8],
-    ) -> io::Result<Option<usize>> {
-        if !poll_ready(&self.reader, libc::POLLIN, &self.wake)? {
-            return Ok(None);
-        }
-        match self.reader.read(buf) {
-            // Unix PTY masters can indicate that the last slave closed with
-            // EIO.
-            Err(error) if error.raw_os_error() == Some(libc::EIO) => Ok(Some(0)),
-            result => result.map(Some),
-        }
-    }
-
-    fn discard(
-        mut self,
-        wake: std::os::unix::net::UnixStream,
-    ) {
-        self.wake = wake;
-        let mut buf = [0; MAX_READ_CHUNK];
-        loop {
-            match self.read_until_cancelled(&mut buf) {
-                Ok(Some(1..)) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                    ) => {}
-                _ => break,
-            }
-        }
+    ) -> io::Result<usize> {
+        self.0.read(buf)
     }
 }
 
+#[cfg(test)]
 fn pump_reader(
     start_time: std::time::Instant,
-    mut reader: impl Read,
+    reader: impl Read,
     consumer_thread: Arc<OnceLock<Thread>>,
     pending_read: Arc<AtomicBool>,
     stop_pump: Arc<AtomicBool>,
@@ -1392,11 +1372,35 @@ fn pump_reader(
     child_exited_at: &OnceLock<Instant>,
     disable_input: impl FnOnce(),
 ) {
-    let mut buf = [0u8; MAX_READ_CHUNK];
+    runtime::io_runtime().unwrap().block_on(pump_output_bytes(
+        start_time,
+        BlockingInput(reader),
+        None,
+        consumer_thread.into(),
+        pending_read,
+        stop_pump,
+        output,
+        child_exited_at,
+        disable_input,
+    ));
+}
+
+async fn pump_output_bytes(
+    start_time: Instant,
+    mut reader: impl Input,
+    space: Option<&Notify>,
+    consumer: ConsumerWake,
+    pending_read: Arc<AtomicBool>,
+    stop_pump: Arc<AtomicBool>,
+    output: &parking_lot::Mutex<OutputBuffer>,
+    child_exited_at: &OnceLock<Instant>,
+    disable_input: impl FnOnce(),
+) {
+    let mut buf = vec![0; MAX_READ_CHUNK];
     let mut read = false;
 
     while !stop_pump.load(Ordering::Acquire) && matches!(output.lock().state, PumpOutput::Reading) {
-        let n = match reader.read(&mut buf) {
+        let n = match reader.read_bytes(&mut buf).await {
             Ok(0) => {
                 let mut output = output.lock();
                 if matches!(output.state, PumpOutput::Reading) {
@@ -1406,7 +1410,7 @@ fn pump_reader(
                 break;
             }
             Ok(n) => {
-                // A shell can write before the terminal thread registers.
+                // A shell can write before the terminal task starts.
                 if !read {
                     info!("TTFR: {} ms", start_time.elapsed().as_millis());
                     read = true;
@@ -1431,50 +1435,57 @@ fn pump_reader(
                 break;
             }
         };
-        let mut buffer = output.lock();
-        // A read still in flight at the deadline cannot publish late bytes.
-        if !matches!(buffer.state, PumpOutput::Reading) {
-            break;
-        }
-        // The consumer may still be parsing or waiting for the terminal
-        // lock. Check the deadline here before accepting another chunk.
-        if let Some((exited, started)) = child_exited_at.get().zip(buffer.consumer_started)
-            && Instant::now() >= hard_exit_drain_deadline(*exited, started)
-        {
-            disable_input();
-            buffer.state = PumpOutput::Ended(PtyOutputEnd::DrainTimeout);
-            break;
-        }
         let mut remaining = &buf[..n];
         loop {
-            if stop_pump.load(Ordering::Acquire) {
-                return;
-            }
+            let written = {
+                let mut buffer = output.lock();
+                if remaining.len() == n && matches!(buffer.state, PumpOutput::Reading) {
+                    // The consumer may still be parsing or waiting for the
+                    // terminal lock. Check the deadline here before accepting
+                    // another chunk.
+                    if let Some((exited, started)) =
+                        child_exited_at.get().zip(buffer.consumer_started)
+                        && Instant::now() >= hard_exit_drain_deadline(*exited, started)
+                    {
+                        disable_input();
+                        buffer.state = PumpOutput::Ended(PtyOutputEnd::DrainTimeout);
+                        return;
+                    }
+                } else if !matches!(
+                    buffer.state,
+                    PumpOutput::Staged(_) | PumpOutput::DrainingStaged(_)
+                ) {
+                    return;
+                }
+                if stop_pump.load(Ordering::Acquire) {
+                    return;
+                }
 
-            let written = (MAX_BUFFER - buffer.bytes.len()).min(remaining.len());
-            buffer.bytes.extend(&remaining[..written]);
-            remaining = &remaining[written..];
-            buffer.state = match (remaining.len(), &buffer.state) {
-                (0, PumpOutput::DrainingStaged(_)) => PumpOutput::Ended(PtyOutputEnd::DrainTimeout),
-                (0, _) => PumpOutput::Reading,
-                (len, PumpOutput::DrainingStaged(_)) => PumpOutput::DrainingStaged(len),
-                (len, _) => PumpOutput::Staged(len),
+                let written = (MAX_BUFFER - buffer.bytes.len()).min(remaining.len());
+                buffer.bytes.extend(&remaining[..written]);
+                remaining = &remaining[written..];
+                buffer.state = match (remaining.len(), &buffer.state) {
+                    (0, PumpOutput::DrainingStaged(_)) => {
+                        PumpOutput::Ended(PtyOutputEnd::DrainTimeout)
+                    }
+                    (0, _) => PumpOutput::Reading,
+                    (len, PumpOutput::DrainingStaged(_)) => PumpOutput::DrainingStaged(len),
+                    (len, _) => PumpOutput::Staged(len),
+                };
+                written
             };
-            drop(buffer);
-
-            if written != 0
-                && !pending_read.swap(true, Ordering::AcqRel)
-                && let Some(t) = consumer_thread.get()
-            {
-                t.unpark();
+            if written != 0 && !pending_read.swap(true, Ordering::AcqRel) {
+                consumer.notify();
             }
             if remaining.is_empty() {
                 break;
             }
             // A staged suffix means the ring was full at unlock. A read
             // or shutdown before park leaves a wake token for this wait.
-            thread::park();
-            buffer = output.lock();
+            match space {
+                Some(space) => space.notified().await,
+                None => thread::park(),
+            }
         }
     }
 }
@@ -1493,7 +1504,7 @@ mod tests {
     #[test]
     fn child_that_exits_during_startup_gets_a_full_drain_window() {
         let reader = PtyReader {
-            pump_thread: thread::current(),
+            pump_wake: Arc::new(OnceLock::from(thread::current())).into(),
             #[cfg(windows)]
             pump: None,
             stop_pump: Arc::default(),
@@ -1504,8 +1515,6 @@ mod tests {
             disable_input: None,
             close_legacy_console: None,
             cancel_native_read: None,
-            #[cfg(unix)]
-            cancel_poll: None,
         };
         let started = Instant::now();
         assert_eq!(reader.next_exit_drain_deadline(started, started), None);
@@ -1581,7 +1590,7 @@ mod tests {
             (None, Some(signal))
         };
         let reader = PtyReader {
-            pump_thread: pump.thread().clone(),
+            pump_wake: Arc::new(OnceLock::from(pump.thread().clone())).into(),
             #[cfg(windows)]
             pump: None,
             stop_pump,
@@ -1592,8 +1601,6 @@ mod tests {
             disable_input: None,
             close_legacy_console,
             cancel_native_read,
-            #[cfg(unix)]
-            cancel_poll: None,
         };
         (reader, release, pump)
     }
@@ -1719,7 +1726,7 @@ mod tests {
                         cwd: Some(cwd.clone()),
                         ..PtyLaunchOptions::default()
                     },
-                    Arc::default(),
+                    ConsumerWake::default(),
                     |_, _| {},
                 );
                 assert!(matches!(result, Err(error) if error.kind() == expected));
@@ -1786,7 +1793,7 @@ mod tests {
                 cwd: Some(dir.clone()),
                 ..PtyLaunchOptions::default()
             },
-            Arc::default(),
+            ConsumerWake::default(),
             |_, _| {},
         );
         std::fs::remove_dir_all(dir).unwrap();
@@ -1858,7 +1865,7 @@ mod tests {
         .unwrap();
         let started = Instant::now();
         let mut reader = PtyReader {
-            pump_thread: thread::current(),
+            pump_wake: Arc::new(OnceLock::from(thread::current())).into(),
             #[cfg(windows)]
             pump: None,
             stop_pump: Arc::default(),
@@ -1873,8 +1880,6 @@ mod tests {
             disable_input: Some(Box::new(writer.input_shutdown())),
             close_legacy_console: None,
             cancel_native_read: None,
-            #[cfg(unix)]
-            cancel_poll: None,
         };
 
         assert!(!reader.advance_exit_drain(started, started, true, started));
@@ -2078,7 +2083,7 @@ mod tests {
                 shell_hooks: true,
                 ..PtyLaunchOptions::default()
             },
-            Arc::default(),
+            ConsumerWake::default(),
             |_, _| {},
         );
         assert!(result.is_ok(), "{:?}", result.err());
@@ -2247,7 +2252,7 @@ mod tests {
                 cwd: Some(dir.path().to_owned()),
                 ..PtyLaunchOptions::default()
             },
-            Arc::default(),
+            ConsumerWake::default(),
             move |_, status| exit_tx.send(status).unwrap(),
         )
         .unwrap();
@@ -2304,7 +2309,7 @@ mod tests {
                 umask: Some(0o177),
                 ..PtyLaunchOptions::default()
             },
-            Arc::default(),
+            ConsumerWake::default(),
             move |_, status| exit_tx.send(status).unwrap(),
         )
         .unwrap();
@@ -2387,7 +2392,7 @@ mod tests {
                 cwd: Some(cwd.path().to_owned()),
                 ..PtyLaunchOptions::default()
             },
-            Arc::default(),
+            ConsumerWake::default(),
             move |_, status| {
                 let _ = exited.send(status.map(|status| status.exit_code()));
             },
@@ -2458,6 +2463,59 @@ mod tests {
         .unwrap();
 
         assert_eq!(exit_rx.recv_timeout(TEST_TIMEOUT).unwrap(), (42, Some(0)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_output_rings_do_not_block_another_sessions_input() {
+        let launch = |script: &str, wake: Arc<Notify>| {
+            Pty::spawn_with_options(
+                1_u64,
+                TEST_GEOMETRY,
+                PtyLaunchOptions {
+                    command: Some(LaunchCommand::Argv(
+                        ["/bin/sh", "-c", script].map(OsString::from).into(),
+                    )),
+                    ..Default::default()
+                },
+                wake,
+                |_, _| {},
+            )
+            .unwrap()
+        };
+        // More stalled consumers than reactor workers. Wait for each ring
+        // to fill so the test cannot pass simply by winning a startup race.
+        let mut busy: Vec<_> = (0..4)
+            .map(|_| launch("exec cat /dev/zero", Arc::default()))
+            .collect();
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        for (_, _, reader) in &mut busy {
+            while reader.buffered_output_len() <= MAX_BUFFER {
+                assert!(Instant::now() < deadline, "reader did not stage a suffix");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let wake = Arc::new(Notify::new());
+        let (_pty, mut writer, mut reader) =
+            launch("read -r line; printf 'received:%s' \"$line\"", wake.clone());
+        writer.write(b"hello\r").unwrap();
+        runtime::io_runtime().unwrap().block_on(async {
+            let mut bytes = Vec::new();
+            let mut buf = [0; 64];
+            loop {
+                reader.clear_pending();
+                let read = reader.read(&mut buf);
+                bytes.extend_from_slice(&buf[..read]);
+                if bytes.ends_with(b"received:hello") {
+                    break;
+                }
+                if read == 0 {
+                    tokio::time::timeout_at(deadline.into(), wake.notified())
+                        .await
+                        .expect("no output from the interactive PTY");
+                }
+            }
+        });
     }
 
     #[test]
@@ -2631,7 +2689,7 @@ printf prefix
             );
             thread::park_timeout(IO_RETRY_INTERVAL);
         }
-        pump.join().unwrap();
+        runtime::io_runtime().unwrap().block_on(pump).unwrap();
     }
 
     #[cfg(windows)]
@@ -3038,7 +3096,7 @@ printf prefix
         let reader = PtyReader {
             output,
             child_exited_at: Arc::default(),
-            pump_thread: pump.thread().clone(),
+            pump_wake: Arc::new(OnceLock::from(pump.thread().clone())).into(),
             #[cfg(windows)]
             pump: None,
             stop_pump,
@@ -3047,8 +3105,6 @@ printf prefix
             disable_input: None,
             close_legacy_console: None,
             cancel_native_read: None,
-            #[cfg(unix)]
-            cancel_poll: None,
         };
 
         (reader, done_rx, pump)

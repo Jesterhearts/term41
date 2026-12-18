@@ -328,7 +328,7 @@ pub(crate) fn test_pty_with_wakeup(
     id: TabId,
     terminal: Terminal,
     script: &str,
-    thread: std::sync::Arc<std::sync::OnceLock<std::thread::Thread>>,
+    thread: impl Into<pty_pipe41::ConsumerWake>,
 ) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
     test_pty_with_options(
         id,
@@ -350,10 +350,11 @@ fn test_pty_with_options(
     id: TabId,
     mut terminal: Terminal,
     options: PtyLaunchOptions<'_>,
-    thread: std::sync::Arc<std::sync::OnceLock<std::thread::Thread>>,
+    thread: impl Into<pty_pipe41::ConsumerWake>,
 ) -> (InputEndpoint, pty_pipe41::Pty, pty_pipe41::PtyReader) {
     use std::sync::Arc;
 
+    let thread = thread.into();
     let viewport = terminal.viewport();
     let (pty, writer, reader) = pty_pipe41::Pty::spawn_with_options(
         id,
@@ -420,7 +421,7 @@ pub(crate) fn test_running_pty(
 
     let worker = Arc::new(terminal41::TerminalThread::new());
     let (mut endpoint, pty, reader) =
-        test_pty_with_wakeup(id, terminal, script, worker.thread_handle.clone());
+        test_pty_with_wakeup(id, terminal, script, worker.wake.clone());
     endpoint.terminal_worker = Arc::downgrade(&worker);
     let (publisher, snapshots) =
         terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());

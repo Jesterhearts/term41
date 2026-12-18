@@ -892,12 +892,10 @@ fn run_session_worker(
     lifetime: WindowWorkerLifetime,
     work: impl FnOnce() + Send + 'static,
 ) -> io::Result<()> {
-    thread::Builder::new()
-        .name("window-session".into())
-        .spawn(move || {
-            let _lifetime = lifetime;
-            work();
-        })?;
+    runtime41::spawn_blocking(move || {
+        let _lifetime = lifetime;
+        work();
+    })?;
     Ok(())
 }
 
@@ -1039,23 +1037,21 @@ fn start_window_preparation(
     events: WindowEventSender,
     prepare: impl FnOnce(&dyn Fn() -> bool) -> io::Result<PreparedWindow> + Send + 'static,
 ) -> io::Result<()> {
-    thread::Builder::new()
-        .name("window-prepare".into())
-        .spawn(move || {
-            let stopped = || Instant::now() >= deadline || canceled();
-            if stopped() {
-                return;
-            }
-            let prepared = match catch_unwind(AssertUnwindSafe(|| prepare(&stopped))) {
-                Ok(result) => result
-                    .map(Box::new)
-                    .map_err(|error| LaunchReply::Failed(error.to_string())),
-                Err(_) => Err(LaunchReply::Failed("window preparation failed".into())),
-            };
-            if !stopped() {
-                events.send(AppEvent::LaunchPrepared(preparation, start_time, prepared));
-            }
-        })?;
+    runtime41::spawn_blocking(move || {
+        let stopped = || Instant::now() >= deadline || canceled();
+        if stopped() {
+            return;
+        }
+        let prepared = match catch_unwind(AssertUnwindSafe(|| prepare(&stopped))) {
+            Ok(result) => result
+                .map(Box::new)
+                .map_err(|error| LaunchReply::Failed(error.to_string())),
+            Err(_) => Err(LaunchReply::Failed("window preparation failed".into())),
+        };
+        if !stopped() {
+            events.send(AppEvent::LaunchPrepared(preparation, start_time, prepared));
+        }
+    })?;
     Ok(())
 }
 

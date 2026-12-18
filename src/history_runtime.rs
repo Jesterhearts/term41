@@ -6,7 +6,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
-use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -15,6 +14,8 @@ use history41::HistoryError;
 use history41::HistoryRetention;
 use history41::HistoryStore;
 use history41::StoreCommandRequest;
+use tokio::sync::mpsc as jobs;
+use tokio::task::JoinHandle;
 
 const HISTORY_WRITE_QUEUE_SIZE: usize = 1024;
 const GLOBAL_HISTORY_RETENTION_MULTIPLIER: usize = 20;
@@ -29,7 +30,7 @@ const HISTORY_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const HISTORY_TEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(crate) struct HistoryWriter {
-    tx: Option<mpsc::Sender<HistoryJob>>,
+    tx: Option<jobs::UnboundedSender<HistoryJob>>,
     pending_jobs: Arc<AtomicUsize>,
     worker: Option<HistoryWorker>,
     dropped_writes: u64,
@@ -42,14 +43,14 @@ struct HistoryWorker {
     finished: mpsc::Receiver<()>,
 }
 
-fn spawn_history_worker(job: impl FnOnce() + Send + 'static) -> std::io::Result<HistoryWorker> {
+fn spawn_history_worker(
+    job: impl Future<Output = ()> + Send + 'static
+) -> std::io::Result<HistoryWorker> {
     let (done, finished) = mpsc::channel();
-    let handle = thread::Builder::new()
-        .name("history-writer".into())
-        .spawn(move || {
-            let _done = done;
-            job();
-        })?;
+    let handle = runtime41::io_runtime()?.spawn(async move {
+        let _done = done;
+        job.await;
+    });
     Ok(HistoryWorker { handle, finished })
 }
 
@@ -97,7 +98,10 @@ impl HistoryWriter {
             Err(mpsc::RecvTimeoutError::Disconnected),
             "history worker did not finish draining"
         );
-        worker.handle.join().unwrap();
+        runtime41::io_runtime()
+            .unwrap()
+            .block_on(worker.handle)
+            .unwrap();
     }
 
     pub(crate) fn enqueue_for_directory(
@@ -244,7 +248,7 @@ impl Drop for HistoryWriter {
                 // A filesystem or SQLite call can be stuck below the VM
                 // progress hook. SQLite recovers any uncommitted transaction.
                 warn!("Command history is still busy after the shutdown deadline");
-            } else if let Err(error) = worker.handle.join() {
+            } else if let Err(error) = runtime41::io_runtime().unwrap().block_on(worker.handle) {
                 debug!("persistent command history writer join failed: {error:?}");
             }
         }
@@ -364,23 +368,24 @@ pub(crate) fn spawn_history_writer(
     path: PathBuf,
     history_changed: impl Fn() + Send + Sync + 'static,
 ) -> Option<HistoryWriter> {
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = jobs::unbounded_channel();
     let shutdown_deadline = Arc::new(OnceLock::new());
     let worker_deadline = shutdown_deadline.clone();
     let history_changed = Arc::new(history_changed);
     let external_change = history_changed.clone();
-    let worker = spawn_history_worker(move || {
+    let worker = spawn_history_worker(async move {
         run_history_jobs(
-            &path,
+            path,
             rx,
             history41::open_recovering,
             Duration::from_secs(1),
             &worker_deadline,
             move || external_change(),
         )
+        .await
     })
     .map_err(|error| {
-        warn!("persistent command history: failed to spawn writer thread: {error}");
+        warn!("persistent command history: failed to start writer task: {error}");
         error
     })
     .ok()?;
@@ -394,16 +399,16 @@ pub(crate) fn spawn_history_writer(
     })
 }
 
-fn run_history_jobs(
-    path: &Path,
-    rx: mpsc::Receiver<HistoryJob>,
-    mut open: impl FnMut(&Path) -> Result<HistoryStore, history41::HistoryError>,
+async fn run_history_jobs(
+    path: PathBuf,
+    mut rx: jobs::UnboundedReceiver<HistoryJob>,
+    mut open: impl FnMut(&Path) -> Result<HistoryStore, history41::HistoryError> + Send + 'static,
     retry_delay: Duration,
     shutdown_deadline: &OnceLock<Instant>,
     mut external_change: impl FnMut(),
 ) {
     let mut store: Option<HistoryStore> = None;
-    let mut failure = None;
+    let mut failure: Option<Arc<HistoryError>> = None;
     let mut retry_at = Instant::now();
     let mut attempted_final_open = false;
     let mut external_version = None;
@@ -413,15 +418,18 @@ fn run_history_jobs(
             .get()
             .is_some_and(|deadline| Instant::now() >= *deadline)
     };
-    let shutdown_error = HistoryError::Io(std::io::Error::new(
+    let shutdown_error = Arc::new(HistoryError::Io(std::io::Error::new(
         std::io::ErrorKind::TimedOut,
         "history shutdown deadline elapsed",
-    ));
+    )));
     loop {
         let mut job = if let Some(store) = &store {
             let now = Instant::now();
             if now >= refresh_at {
-                if let Ok(version) = history41::external_data_version(store)
+                let reader = store.clone();
+                if let Ok(Ok(version)) =
+                    tokio::task::spawn_blocking(move || history41::external_data_version(&reader))
+                        .await
                     && external_version
                         .replace(version)
                         .is_some_and(|previous| version != previous)
@@ -430,13 +438,13 @@ fn run_history_jobs(
                 }
                 refresh_at = now + HISTORY_REFRESH_INTERVAL;
             }
-            match rx.recv_timeout(refresh_at.saturating_duration_since(Instant::now())) {
-                Ok(job) => job,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            match tokio::time::timeout_at(refresh_at.into(), rx.recv()).await {
+                Ok(Some(job)) => job,
+                Err(_) => continue,
+                Ok(None) => break,
             }
         } else {
-            let Ok(job) = rx.recv() else { break };
+            let Some(job) = rx.recv().await else { break };
             job
         };
         drop(job.pending.take());
@@ -447,7 +455,7 @@ fn run_history_jobs(
             let shutting_down = shutdown_deadline.get().is_some();
             if let Some(error) = &failure {
                 let now = Instant::now();
-                if matches!(error, HistoryError::UnsupportedSchema(_))
+                if matches!(&**error, HistoryError::UnsupportedSchema(_))
                     || attempted_final_open
                     || (!shutting_down && now >= job.open_deadline)
                 {
@@ -459,35 +467,55 @@ fn run_history_jobs(
                     retry_at.min(job.open_deadline)
                 };
                 if now < wake_at {
-                    thread::sleep(wake_at - now);
+                    tokio::time::sleep_until(wake_at.into()).await;
                     continue;
                 }
             }
             attempted_final_open = shutting_down;
-            match open(path) {
-                Ok(opened) => {
-                    external_version = history41::external_data_version(&opened).ok();
+            let target = path.clone();
+            let opened = tokio::task::spawn_blocking(move || {
+                let result = open(&target).map(|store| {
+                    let version = history41::external_data_version(&store).ok();
+                    (store, version)
+                });
+                (open, result)
+            })
+            .await
+            .expect("history open task failed");
+            open = opened.0;
+            match opened.1 {
+                Ok((opened, version)) => {
+                    external_version = version;
                     refresh_at = Instant::now() + HISTORY_REFRESH_INTERVAL;
                     store = Some(opened);
                 }
                 Err(error) => {
-                    failure = Some(error);
+                    failure = Some(Arc::new(error));
                     retry_at = Instant::now() + retry_delay;
                 }
             }
         }
         let result = if timed_out() {
-            Err(&shutdown_error)
+            Err(shutdown_error.clone())
         } else {
             store
-                .as_ref()
-                .ok_or_else(|| failure.as_ref().expect("opening history returned an error"))
+                .clone()
+                .ok_or_else(|| failure.clone().expect("opening history returned an error"))
         };
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.operation)(result)))
-            .is_err()
+        if tokio::task::spawn_blocking(move || {
+            (job.operation)(result.as_ref().map_err(AsRef::as_ref))
+        })
+        .await
+        .is_err()
         {
             error!("A persistent history operation stopped unexpectedly");
         }
+    }
+    // Closing the last SQLite connection can checkpoint the write-ahead log.
+    if let Some(store) = store
+        && let Err(error) = tokio::task::spawn_blocking(move || drop(store)).await
+    {
+        error!("Could not close persistent command history: {error}");
     }
 }
 
@@ -548,18 +576,18 @@ mod tests {
     fn shutdown_reopens_history_before_draining_accepted_writes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.sqlite3");
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = jobs::unbounded_channel();
         let (failed, failure) = mpsc::channel();
         let (resume, resumed) = mpsc::channel();
         let shutdown_deadline = Arc::new(OnceLock::new());
         let worker_deadline = shutdown_deadline.clone();
         let worker_path = path.clone();
-        let worker = spawn_history_worker(move || {
+        let worker = spawn_history_worker(async move {
             let mut first = true;
             run_history_jobs(
-                &worker_path,
+                worker_path,
                 rx,
-                |path| {
+                move |path| {
                     if std::mem::take(&mut first) {
                         failed.send(()).unwrap();
                         resumed.recv().unwrap();
@@ -570,7 +598,8 @@ mod tests {
                 Duration::ZERO,
                 &worker_deadline,
                 || {},
-            );
+            )
+            .await;
         })
         .unwrap();
         let mut writer = HistoryWriter {
@@ -910,7 +939,7 @@ mod tests {
 
     #[test]
     fn newer_schema_reports_an_error_to_every_job_without_retrying() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = jobs::unbounded_channel();
         let (results, received) = mpsc::channel();
         for _ in 0..2 {
             let results = results.clone();
@@ -921,19 +950,20 @@ mod tests {
             .unwrap();
         }
         drop(tx);
-        let mut opens = 0;
-        run_history_jobs(
-            Path::new("unused"),
+        let opens = Arc::new(AtomicUsize::new(0));
+        let count = opens.clone();
+        runtime41::io_runtime().unwrap().block_on(run_history_jobs(
+            PathBuf::from("unused"),
             rx,
-            |_| {
-                opens += 1;
+            move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
                 Err(HistoryError::UnsupportedSchema(42))
             },
             Duration::ZERO,
             &OnceLock::new(),
             || {},
-        );
-        assert_eq!(opens, 1);
+        ));
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
         assert_eq!(received.try_iter().count(), 2);
     }
 
@@ -951,16 +981,16 @@ mod tests {
         let path = dir.join("history.sqlite3");
         let lock = std::fs::File::create(dir.join("history.sqlite3.open.lock")).unwrap();
         lock.lock().unwrap();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = jobs::unbounded_channel();
         let shutdown_deadline = Arc::new(OnceLock::new());
         let worker_deadline = shutdown_deadline.clone();
-        let worker = spawn_history_worker(move || {
+        let worker = spawn_history_worker(async move {
             let mut failures_left = 3;
             let mut lock = Some(lock);
             run_history_jobs(
-                &path,
+                path,
                 rx,
-                |path| {
+                move |path| {
                     let result = history41::open_recovering(path);
                     if failures_left > 0 {
                         assert!(matches!(
@@ -979,7 +1009,7 @@ mod tests {
                 Duration::from_millis(20),
                 &worker_deadline,
                 || {},
-            );
+            ).await;
         }).unwrap();
         let mut writer = HistoryWriter {
             tx: Some(tx),

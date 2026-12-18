@@ -11,6 +11,7 @@ clip41.workspace         = true
 config41.workspace       = true
 flate2.workspace         = true
 font41.workspace         = true
+futures-util             = { version = "0.3.34", default-features = false, features = ["std"] }
 icu_properties.workspace = true
 image41.workspace        = true
 log.workspace            = true
@@ -20,6 +21,7 @@ percent-encoding         = "2.3.2"
 pty-pipe41.workspace     = true
 serde.workspace          = true
 smol_str.workspace       = true
+tokio                    = { version = "1.54.2", features = ["rt", "rt-multi-thread", "sync", "time"] }
 tracing.workspace        = true
 triple_buffer.workspace  = true
 unicode-segmentation     = "1.14.0"

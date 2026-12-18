@@ -34,7 +34,6 @@ use super::show_toast;
 use crate::renderer::ctrl_byte;
 use crate::renderer::latin_shortcut_letter;
 use crate::reset_viewport_and_invalidate;
-use crate::unpark_thread_if_started;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LocalPasteDestination {
@@ -712,7 +711,7 @@ fn finish_terminal_paste(
     reset_viewport_and_invalidate(&mut terminal);
     drop(terminal);
     super::shell_editing::suspend_shell_editing_at(endpoint, target.prompt);
-    unpark_thread_if_started(&endpoint.terminal_thread);
+    endpoint.terminal_thread.notify();
     Ok(())
 }
 

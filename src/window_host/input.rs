@@ -73,7 +73,6 @@ use crate::renderer::KittyKeyEventType;
 use crate::renderer::kitty_encode_ime_commit;
 use crate::renderer::latin_shortcut_letter;
 use crate::reset_viewport_and_invalidate;
-use crate::unpark_thread_if_started;
 
 pub(crate) fn emit_host_input(
     target: &mut InputEndpoint,
@@ -84,7 +83,7 @@ pub(crate) fn emit_host_input(
         let mut terminal = target.terminal.lock();
         apply_host_input(&mut terminal, input)
     };
-    unpark_thread_if_started(&target.terminal_thread);
+    target.terminal_thread.notify();
     if matches!(input, HostInput::FocusChanged { .. }) {
         return target.writer.write_reply(&effects.host_bytes).is_ok();
     }
@@ -98,7 +97,7 @@ pub(crate) fn emit_host_input(
     }
     if reset_viewport {
         reset_viewport_and_invalidate(&mut target.terminal.lock());
-        unpark_thread_if_started(&target.terminal_thread);
+        target.terminal_thread.notify();
     }
     true
 }
@@ -977,7 +976,7 @@ pub(super) fn handle_ime_commit_for_target(
         return;
     }
     reset_viewport_and_invalidate(&mut target.terminal.lock());
-    unpark_thread_if_started(&target.terminal_thread);
+    target.terminal_thread.notify();
     host.notify_interaction_changed();
 }
 
@@ -3905,7 +3904,7 @@ mod tests {
             tab,
             TestTerm::new_80x24().inner,
             "printf tail; read -r line",
-            worker.thread_handle.clone(),
+            worker.wake.clone(),
         );
         let timeout = Duration::from_secs(5);
         let deadline = std::time::Instant::now() + timeout;

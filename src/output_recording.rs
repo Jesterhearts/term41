@@ -11,6 +11,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+#[cfg(test)]
 use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
@@ -20,6 +21,8 @@ use parking_lot::Mutex;
 use time::OffsetDateTime;
 use time::format_description::FormatItem;
 use time::macros::format_description;
+use tokio::sync::mpsc as chunks;
+use tokio::sync::oneshot;
 
 static RECORDING_FILENAME_FORMAT: &[FormatItem<'static>] =
     format_description!("[year]-[month]-[day]T[hour]-[minute]-[second].[subsecond digits:3]");
@@ -121,7 +124,7 @@ struct RecorderState {
 }
 
 struct RecordingQueue {
-    sender: Option<mpsc::SyncSender<Box<[u8]>>>,
+    sender: Option<chunks::Sender<Box<[u8]>>>,
     end: Arc<Mutex<RecordingEnd>>,
     remaining: usize,
     draining: bool,
@@ -129,7 +132,7 @@ struct RecordingQueue {
 }
 
 struct RecordingJob {
-    receiver: mpsc::Receiver<Box<[u8]>>,
+    receiver: chunks::Receiver<Box<[u8]>>,
     end: Arc<Mutex<RecordingEnd>>,
     finished: Box<dyn FnOnce(RecordingResult) + Send>,
     activity: RecordingActivity,
@@ -137,9 +140,9 @@ struct RecordingJob {
 }
 
 pub(crate) struct PreparedRecording {
-    activate: mpsc::Sender<RecordingJob>,
+    activate: oneshot::Sender<RecordingJob>,
     #[cfg(test)]
-    worker: thread::JoinHandle<()>,
+    worker: tokio::task::JoinHandle<()>,
 }
 
 #[derive(Debug)]
@@ -260,53 +263,51 @@ impl PreparedRecording {
         writer: impl Write + Send + 'static,
         reservation: Option<RecordingReservation>,
     ) -> io::Result<Self> {
-        let (activate, ready) = mpsc::channel::<RecordingJob>();
+        let (activate, ready) = oneshot::channel::<RecordingJob>();
         let preparation = RecordingActivity::new();
-        let _worker = thread::Builder::new()
-            .name("recording-writer".into())
-            .spawn(move || {
-                let Ok(job) = ready.recv() else {
-                    // A tab can close before the window receives the prepared
-                    // recording. The worker owns both the file and cleanup.
-                    drop(writer);
-                    drop(reservation);
-                    return;
-                };
-                drop(preparation);
-                // The session accepted this recording. Keep the quota lock
-                // through eviction, on the worker so filesystem work cannot
-                // block either the window or the terminal's output thread.
-                let activation = reservation.map(|RecordingReservation { pending, quota }| {
-                    (prune_recordings(&quota.directory, &path, pending), quota)
-                });
-                let end = match activation {
-                    Some((Err(error), quota)) => {
-                        drop(writer);
-                        drop(quota);
-                        RecordingEnd::StartFailed(error)
-                    }
-                    activation => {
-                        drop(activation);
-                        write_recording(writer, job.receiver, &job.end)
-                    }
-                };
-                if let Some(recorder) = job.recorder.upgrade() {
-                    let mut state = recorder.lock();
-                    // A close request can arrive before the completion event.
-                    state.pending_results.push(job.activity.clone());
-                    state.active.take();
+        let _worker = runtime41::io_runtime()?.spawn(async move {
+            let Ok(job) = ready.await else {
+                // A tab can close before the window receives the prepared
+                // recording. The worker owns both the file and cleanup.
+                let _ =
+                    tokio::task::spawn_blocking(move || drop((writer, reservation, preparation)))
+                        .await;
+                return;
+            };
+            drop(preparation);
+            // The session accepted this recording. Keep the quota lock
+            // through eviction, on the worker so filesystem work cannot
+            // block either the window or the terminal's output thread.
+            let destination = path.clone();
+            let activation = tokio::task::spawn_blocking(move || {
+                if let Some(RecordingReservation { pending, quota }) = reservation {
+                    prune_recordings(&quota.directory, &destination, pending)?;
                 }
-                (job.finished)(RecordingResult {
-                    path,
-                    end,
-                    // Keep the event loop alive until it receives the result,
-                    // even when the window closed during the final flush.
-                    pending: PendingRecordingResult {
-                        recorder: job.recorder,
-                        activity: job.activity,
-                    },
-                });
-            })?;
+                Ok::<_, io::Error>(writer)
+            })
+            .await;
+            let end = match activation {
+                Ok(Ok(writer)) => write_recording(writer, job.receiver, job.end).await,
+                Ok(Err(error)) => RecordingEnd::StartFailed(error),
+                Err(error) => RecordingEnd::StartFailed(error.into()),
+            };
+            if let Some(recorder) = job.recorder.upgrade() {
+                let mut state = recorder.lock();
+                // A close request can arrive before the completion event.
+                state.pending_results.push(job.activity.clone());
+                state.active.take();
+            }
+            (job.finished)(RecordingResult {
+                path,
+                end,
+                // Keep the event loop alive until it receives the result,
+                // even when the window closed during the final flush.
+                pending: PendingRecordingResult {
+                    recorder: job.recorder,
+                    activity: job.activity,
+                },
+            });
+        });
         Ok(Self {
             activate,
             #[cfg(test)]
@@ -317,7 +318,10 @@ impl PreparedRecording {
     #[cfg(test)]
     fn cancel_and_wait(self) {
         drop(self.activate);
-        self.worker.join().unwrap();
+        runtime41::io_runtime()
+            .unwrap()
+            .block_on(self.worker)
+            .unwrap();
     }
 }
 
@@ -401,7 +405,7 @@ impl RecorderControl {
                 "already recording",
             ));
         }
-        let (sender, receiver) = mpsc::sync_channel(RECORDING_QUEUE_CHUNKS);
+        let (sender, receiver) = chunks::channel(RECORDING_QUEUE_CHUNKS);
         let end = Arc::new(Mutex::new(RecordingEnd::TerminalWorkerFailed));
         let activity = RecordingActivity::new();
         let job = RecordingJob {
@@ -536,23 +540,42 @@ fn close_queue(
     }
 }
 
-fn write_recording(
-    mut writer: impl Write,
-    receiver: mpsc::Receiver<Box<[u8]>>,
-    end: &Mutex<RecordingEnd>,
+async fn write_recording(
+    mut writer: impl Write + Send + 'static,
+    mut receiver: chunks::Receiver<Box<[u8]>>,
+    end: Arc<Mutex<RecordingEnd>>,
 ) -> RecordingEnd {
-    let abandoned = || matches!(*end.lock(), RecordingEnd::Abandoned);
-    for chunk in receiver {
-        if abandoned() {
+    while let Some(first) = receiver.recv().await {
+        let state = end.clone();
+        // Drain ready chunks in the same blocking call. A quiet session
+        // releases the blocking worker until its next chunk arrives.
+        let result = tokio::task::spawn_blocking(move || {
+            let mut chunk = first;
+            loop {
+                if matches!(*state.lock(), RecordingEnd::Abandoned) {
+                    break;
+                }
+                writer.write_all(&chunk)?;
+                let Ok(next) = receiver.try_recv() else { break };
+                chunk = next;
+            }
+            Ok::<_, io::Error>((writer, receiver))
+        })
+        .await;
+        (writer, receiver) = match result {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(error)) => return RecordingEnd::Io(error),
+            Err(error) => return RecordingEnd::Io(error.into()),
+        };
+        if matches!(*end.lock(), RecordingEnd::Abandoned) {
             break;
-        }
-        if let Err(error) = writer.write_all(&chunk) {
-            return RecordingEnd::Io(error);
         }
     }
     // Abandoning drops queued chunks and releases the shutdown wait. The
     // worker can still flush bytes it already accepted if storage responds.
-    let flushed = writer.flush();
+    let flushed = tokio::task::spawn_blocking(move || writer.flush())
+        .await
+        .unwrap_or_else(|error| Err(error.into()));
     let end = std::mem::replace(&mut *end.lock(), RecordingEnd::Complete);
     match (end, flushed) {
         (RecordingEnd::Abandoned, _) => RecordingEnd::Abandoned,
@@ -987,7 +1010,7 @@ mod tests {
                 ])),
                 ..PtyLaunchOptions::default()
             },
-            terminal_worker.thread_handle.clone(),
+            terminal_worker.wake.clone(),
             |_, _| {},
         )
         .unwrap();
@@ -1215,16 +1238,22 @@ mod tests {
 
     #[test]
     fn abandoning_flushes_accepted_bytes_without_writing_queued_chunks() {
-        let mut writer = BufWriter::new(Vec::new());
-        writer.write_all(b"accepted").unwrap();
-        let (send, queued) = mpsc::sync_channel(1);
-        send.send(b"queued".to_vec().into_boxed_slice()).unwrap();
+        let writer = tempfile::NamedTempFile::new().unwrap();
+        let mut buffered = BufWriter::new(writer.reopen().unwrap());
+        buffered.write_all(b"accepted").unwrap();
+        let (send, queued) = chunks::channel(1);
+        send.try_send(b"queued".to_vec().into_boxed_slice())
+            .unwrap();
         drop(send);
         assert!(matches!(
-            write_recording(&mut writer, queued, &Mutex::new(RecordingEnd::Abandoned)),
+            runtime41::io_runtime().unwrap().block_on(write_recording(
+                buffered,
+                queued,
+                Arc::new(Mutex::new(RecordingEnd::Abandoned))
+            )),
             RecordingEnd::Abandoned
         ));
-        assert_eq!(writer.get_ref(), b"accepted");
+        assert_eq!(std::fs::read(writer.path()).unwrap(), b"accepted");
     }
 
     #[test]
@@ -1256,7 +1285,7 @@ mod tests {
                 ])),
                 ..PtyLaunchOptions::default()
             },
-            worker.thread_handle.clone(),
+            worker.wake.clone(),
             |_, _| {},
         )
         .unwrap();
@@ -1353,7 +1382,7 @@ mod tests {
                 cwd: Some(directory.clone()),
                 ..PtyLaunchOptions::default()
             },
-            worker.thread_handle.clone(),
+            worker.wake.clone(),
             move |_, status| exited.send(status.unwrap()).unwrap(),
         )
         .unwrap();

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc;
 use std::time::Instant;
 
 use terminal41::KittyFileRequest;
@@ -23,7 +22,6 @@ use super::stop_selection_drag;
 use super::update_tab_context_menu;
 use crate::renderer::PermissionChoice;
 use crate::renderer::PermissionModal;
-use crate::unpark_thread_if_started;
 
 const UNVERIFIED_CLIPBOARD_READ: &str =
     "Clipboard read canceled: could not verify the foreground process";
@@ -202,16 +200,13 @@ fn launch_browser(
     open: impl FnOnce() -> std::io::Result<()> + Send + 'static,
 ) {
     let proxy = host.render.event_proxy.clone();
-    if let Err(error) = std::thread::Builder::new()
-        .name("open-link".to_owned())
-        .spawn(move || {
-            if let Err(error) = open() {
-                proxy.send_event(WindowMessage::ShowToast(format!(
-                    "Could not open link in browser: {error}"
-                )));
-            }
-        })
-    {
+    if let Err(error) = runtime41::spawn_blocking(move || {
+        if let Err(error) = open() {
+            proxy.send_event(WindowMessage::ShowToast(format!(
+                "Could not open link in browser: {error}"
+            )));
+        }
+    }) {
         show_toast(host, format!("Could not open link in browser: {error}"));
     }
 }
@@ -286,17 +281,16 @@ fn resolve_kitty_file_request(
 
 fn queue_kitty_file_job(job: impl FnOnce() + Send + 'static) -> bool {
     type Job = Box<dyn FnOnce() + Send>;
-    static SEND: OnceLock<Option<mpsc::SyncSender<Job>>> = OnceLock::new();
+    static SEND: OnceLock<Option<tokio::sync::mpsc::Sender<Job>>> = OnceLock::new();
     SEND.get_or_init(|| {
-        let (sender, receiver) = mpsc::sync_channel::<Job>(1);
-        std::thread::Builder::new()
-            .name("kitty-file-reader".to_owned())
-            .spawn(move || {
-                while let Ok(job) = receiver.recv() {
-                    job();
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<Job>(1);
+        runtime41::io_runtime().ok()?.spawn(async move {
+            while let Some(job) = receiver.recv().await {
+                if let Err(error) = tokio::task::spawn_blocking(job).await {
+                    warn!("Kitty file job failed: {error}");
                 }
-            })
-            .ok()?;
+            }
+        });
         Some(sender)
     })
     .as_ref()
@@ -319,7 +313,7 @@ pub(super) fn finish_kitty_file_request(
         let effects = terminal.apply_prepared_kitty_file(file);
         terminal.queue_host_reply(&effects.host_bytes)
     };
-    unpark_thread_if_started(&target.terminal_thread);
+    target.terminal_thread.notify();
     if let Err(error) = queued {
         show_pty_reply_error(host, error);
     }

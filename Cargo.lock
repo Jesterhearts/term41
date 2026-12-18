@@ -3683,7 +3683,9 @@ dependencies = [
  "log",
  "parking_lot 0.13.0",
  "pty-process",
+ "runtime41",
  "tempfile",
+ "tokio",
  "windows-sys 0.101.0",
 ]
 
@@ -4150,6 +4152,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "runtime41"
+version = "0.3.1"
+dependencies = [
+ "tokio",
 ]
 
 [[package]]
@@ -4788,7 +4797,6 @@ dependencies = [
  "image41",
  "infer",
  "log",
- "mio",
  "mlua",
  "notify-rust",
  "nucleo-matcher",
@@ -4803,6 +4811,7 @@ dependencies = [
  "renderer-sw41",
  "renderer41",
  "rfd",
+ "runtime41",
  "rusqlite",
  "rustix 1.1.6",
  "serde",
@@ -4812,6 +4821,7 @@ dependencies = [
  "tempfile",
  "terminal41",
  "time",
+ "tokio",
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
@@ -4849,6 +4859,7 @@ dependencies = [
  "config41",
  "flate2",
  "font41",
+ "futures-util",
  "icu_properties",
  "image41",
  "log",
@@ -4859,6 +4870,7 @@ dependencies = [
  "pty-pipe41",
  "serde",
  "smol_str 0.3.7",
+ "tokio",
  "tracing",
  "triple_buffer",
  "unicode-segmentation",
@@ -5131,11 +5143,29 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tokio"
-version = "1.54.1"
+version = "1.54.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b52fd3255258d26fac7264ab5a76b53c13367136dc011d3d6ad4f8ed070396a3"
+checksum = "f7702d3d4e86c25d85d951165f46c3ca888d603a63ed730268bec62f60d67312"
 dependencies = [
+ "bytes",
+ "libc",
+ "mio",
  "pin-project-lite",
+ "signal-hook-registry",
+ "socket2",
+ "tokio-macros",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tokio-macros"
+version = "2.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78773a2a397f451582ce068015985c33193cf6dea8b74d2a639fe457b2f07b0e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
 ]
 
 [[package]]
