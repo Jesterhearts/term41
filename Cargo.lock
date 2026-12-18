@@ -4271,6 +4271,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "scripting41"
+version = "0.3.1"
+dependencies = [
+ "arc-swap",
+ "config41",
+ "log",
+ "mlua",
+ "parking_lot 0.13.0",
+ "runtime41",
+ "rustix 1.1.6",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "selftest41"
 version = "0.3.1"
 dependencies = [
@@ -4788,7 +4806,6 @@ dependencies = [
 name = "term41"
 version = "0.3.1"
 dependencies = [
- "arc-swap",
  "bitflags 2.13.2",
  "cfg-if",
  "clip41",
@@ -4808,7 +4825,6 @@ dependencies = [
  "image41",
  "infer",
  "log",
- "mlua",
  "notify-rust",
  "nucleo-matcher",
  "objc2 0.6.5",
@@ -4825,6 +4841,7 @@ dependencies = [
  "runtime41",
  "rusqlite",
  "rustix 1.1.6",
+ "scripting41",
  "serde",
  "serde_json",
  "shellhist41",

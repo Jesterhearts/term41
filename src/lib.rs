@@ -1,5 +1,5 @@
 #[doc(hidden)]
-pub mod scripting;
+pub use scripting41 as scripting;
 
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -23,6 +23,12 @@ pub enum Redraw {
     None = 0,
     Snapshot = 1,
     Immediate = 2,
+}
+
+impl scripting::ScriptWake for RenderWake {
+    fn notify(&self) {
+        self.notify();
+    }
 }
 
 impl RenderWake {

@@ -20,6 +20,7 @@ members = [
   "renderer-sw41",
   "renderer41",
   "runtime41",
+  "scripting41",
   "selftest41",
   "shellhist41",
   "terminal41",
@@ -68,6 +69,7 @@ renderer41           = { path = "renderer41" }
 runtime41            = { path = "runtime41", version = "0.3.1" }
 rusqlite             = { version = "0.44.0", features = ["bundled"] }
 rustix               = "1.1.6"
+scripting41          = { path = "scripting41" }
 serde                = { version = "1.0.230", features = ["derive"] }
 serde_json           = "1.0.157"
 shellhist41          = { path = "shellhist41" }
@@ -109,7 +111,6 @@ harness = false
 name    = "vte_parse"
 
 [dependencies]
-arc-swap.workspace             = true
 bitflags.workspace             = true
 cfg-if                         = "1.0.5"
 clip41.workspace               = true
@@ -126,7 +127,6 @@ hooks41.workspace              = true
 image41.workspace              = true
 infer.workspace                = true
 log.workspace                  = true
-mlua                           = { version = "0.12.3", default-features = false, features = ["lua54", "vendored"] }
 nucleo-matcher.workspace       = true
 open                           = "5.4.5"
 parking_lot.workspace          = true
@@ -137,6 +137,7 @@ renderer-sw41.workspace        = true
 renderer41.workspace           = true
 rfd                            = "0.18.0"
 runtime41.workspace            = true
+scripting41.workspace          = true
 serde.workspace                = true
 serde_json.workspace           = true
 shellhist41.workspace          = true
@@ -144,7 +145,7 @@ smol_str.workspace             = true
 tempfile.workspace             = true
 terminal41.workspace           = true
 time                           = { version = "0.3.55", features = ["formatting", "local-offset", "macros"] }
-tokio                          = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio                          = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace              = true
 tracing-appender               = "0.2.5"
 tracing-subscriber             = { version = "0.3.23", features = ["env-filter"] }
@@ -176,7 +177,7 @@ objc2-app-kit    = { version = "0.3.2", default-features = false, features = ["N
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "NSObjCRuntime", "NSRunLoop", "std"] }
 
 [target."cfg(unix)".dependencies]
-rustix = { workspace = true, features = ["event", "fs", "process"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [target."cfg(windows)".dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }

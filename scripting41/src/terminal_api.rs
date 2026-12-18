@@ -1,0 +1,315 @@
+use std::sync::Arc;
+
+use mlua::Function;
+use mlua::Lua;
+use mlua::Table;
+use mlua::Value;
+use parking_lot::Mutex;
+
+use crate::MAX_SCRIPT_TEXT_BYTES;
+use crate::ScriptInput;
+use crate::ScriptOutput;
+use crate::StatusText;
+#[derive(Debug, Default)]
+pub(super) struct ScriptContext {
+    input: ScriptInput,
+    output: ScriptOutput,
+}
+
+impl ScriptContext {
+    pub(super) fn new(input: ScriptInput) -> Self {
+        Self {
+            input,
+            ..Self::default()
+        }
+    }
+}
+
+pub(super) fn set_latest_script_input(
+    context: &Arc<Mutex<ScriptContext>>,
+    input: ScriptInput,
+) {
+    let mut context = context.lock();
+    if context.input.tab_id != input.tab_id {
+        context.output = ScriptOutput::default();
+    }
+    context.input = input;
+}
+
+pub(super) fn install_terminal_module(
+    lua: &Lua,
+    context: Arc<Mutex<ScriptContext>>,
+) -> mlua::Result<()> {
+    let terminal = lua.create_table()?;
+    terminal.set(
+        "current_tab_title",
+        current_tab_title_fn(lua, context.clone())?,
+    )?;
+    terminal.set("current_cwd", current_cwd_fn(lua, context.clone())?)?;
+    terminal.set("tab_count", tab_count_fn(lua, context.clone())?)?;
+    terminal.set(
+        "active_tab_index",
+        active_tab_index_fn(lua, context.clone())?,
+    )?;
+    terminal.set("info", info_fn(lua, context.clone())?)?;
+    terminal.set(
+        "set_current_tab_title",
+        set_current_tab_title_fn(lua, context.clone())?,
+    )?;
+    terminal.set(
+        "set_status_text",
+        status_text_fn(lua, context.clone(), StatusText::Replace)?,
+    )?;
+    terminal.set(
+        "append_status_text",
+        status_text_fn(lua, context, StatusText::Append)?,
+    )?;
+
+    let terminal_key = lua.create_registry_value(terminal)?;
+    let require = lua.create_function(move |lua, name: String| {
+        if name == "terminal" {
+            lua.registry_value::<Table>(&terminal_key)
+        } else {
+            Err(mlua::Error::RuntimeError(format!(
+                "module {name:?} is not available"
+            )))
+        }
+    })?;
+    lua.globals().set("require", require)?;
+    Ok(())
+}
+
+fn current_tab_title_fn(
+    lua: &Lua,
+    context: Arc<Mutex<ScriptContext>>,
+) -> mlua::Result<Function> {
+    lua.create_function(move |_, ()| Ok(context.lock().input.tab_title.clone()))
+}
+
+fn current_cwd_fn(
+    lua: &Lua,
+    context: Arc<Mutex<ScriptContext>>,
+) -> mlua::Result<Function> {
+    lua.create_function(move |_, ()| Ok(context.lock().input.cwd.clone()))
+}
+
+fn tab_count_fn(
+    lua: &Lua,
+    context: Arc<Mutex<ScriptContext>>,
+) -> mlua::Result<Function> {
+    lua.create_function(move |_, ()| Ok(context.lock().input.tab_count))
+}
+
+fn active_tab_index_fn(
+    lua: &Lua,
+    context: Arc<Mutex<ScriptContext>>,
+) -> mlua::Result<Function> {
+    lua.create_function(move |_, ()| Ok(context.lock().input.active_tab_index))
+}
+
+fn info_fn(
+    lua: &Lua,
+    context: Arc<Mutex<ScriptContext>>,
+) -> mlua::Result<Function> {
+    lua.create_function(move |lua, ()| {
+        let input = context.lock().input.clone();
+        let table = lua.create_table()?;
+        table.set("tab_title", input.tab_title)?;
+        table.set("cwd", input.cwd)?;
+        table.set("tab_count", input.tab_count)?;
+        table.set("active_tab_index", input.active_tab_index)?;
+        Ok(table)
+    })
+}
+
+fn set_current_tab_title_fn(
+    lua: &Lua,
+    context: Arc<Mutex<ScriptContext>>,
+) -> mlua::Result<Function> {
+    lua.create_function(move |_, value: Value| {
+        context.lock().output.title = lua_optional_text(value)?;
+        Ok(())
+    })
+}
+
+fn status_text_fn(
+    lua: &Lua,
+    context: Arc<Mutex<ScriptContext>>,
+    mode: fn(String) -> StatusText,
+) -> mlua::Result<Function> {
+    lua.create_function(move |_, value: Value| {
+        context.lock().output.status_text = lua_optional_text(value)?.map(mode);
+        Ok(())
+    })
+}
+
+fn lua_optional_text(value: Value) -> mlua::Result<Option<String>> {
+    match value {
+        Value::Nil => Ok(None),
+        Value::String(s) => Ok(Some(clamp_script_text(s.to_str()?.as_ref()))),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "expected string or nil, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn clamp_script_text(text: &str) -> String {
+    if text.len() <= MAX_SCRIPT_TEXT_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_SCRIPT_TEXT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+pub(super) fn call_update(lua: &Lua) -> mlua::Result<()> {
+    let globals = lua.globals();
+    match globals.get::<Value>("update")? {
+        Value::Function(update) => update.call::<()>(()),
+        Value::Nil => Ok(()),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "global update must be a function, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+pub(super) fn context_output(
+    context: &Arc<Mutex<ScriptContext>>,
+    error: Option<String>,
+) -> ScriptOutput {
+    let context = context.lock();
+    let mut script_output = context.output.clone();
+    script_output.tab_id = context.input.tab_id;
+    script_output.generation = context.input.generation;
+    script_output.error = error;
+    script_output
+}
+
+#[cfg(test)]
+mod tests {
+    use config41::ScriptPermissions;
+
+    use super::*;
+    use crate::sandbox::sandboxed_lua;
+    #[test]
+    fn sys_info_example_runs_with_filesystem_permission_only() {
+        let lua = sandboxed_lua(ScriptPermissions {
+            filesystem: true,
+            ..ScriptPermissions::default()
+        })
+        .unwrap();
+        let context = Arc::new(Mutex::new(ScriptContext::default()));
+        install_terminal_module(&lua, context.clone()).unwrap();
+
+        lua.load(include_str!("../../examples/sys_info.lua"))
+            .set_name("sys_info.lua")
+            .exec()
+            .unwrap();
+        call_update(&lua).unwrap();
+
+        let context = context.lock();
+        let Some(StatusText::Append(status)) = &context.output.status_text else {
+            panic!("sys_info should append its status text");
+        };
+        assert!(status.contains("CPU"));
+        assert!(status.contains("MEM"));
+    }
+
+    #[test]
+    fn sys_info_does_not_count_linux_guest_time_twice() {
+        let lua = sandboxed_lua(ScriptPermissions::default()).unwrap();
+        let context = Arc::new(Mutex::new(ScriptContext::default()));
+        install_terminal_module(&lua, context.clone()).unwrap();
+        lua.load(
+            r#"
+            local next_sample = 0
+            local samples = {"cpu 0 0 0 0 0 0 0 0 0 0", "cpu 50 0 0 50 0 0 0 0 40 0"}
+            io = {open = function(path)
+                if path ~= "/proc/stat" then return nil end
+                next_sample = next_sample + 1
+                return {read = function() return samples[next_sample] end, close = function() end}
+            end}
+        "#,
+        )
+        .exec()
+        .unwrap();
+        lua.load(include_str!("../../examples/sys_info.lua"))
+            .exec()
+            .unwrap();
+        call_update(&lua).unwrap();
+        match &context.lock().output.status_text {
+            Some(StatusText::Append(status)) => assert!(status.contains("CPU 50%"), "{status}"),
+            other => panic!("missing status: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn terminal_module_reads_input_and_records_output() {
+        let lua = sandboxed_lua(ScriptPermissions::default()).unwrap();
+        let context = Arc::new(Mutex::new(ScriptContext {
+            input: ScriptInput {
+                tab_title: Some("build".to_owned()),
+                cwd: Some("/tmp/project".to_owned()),
+                tab_count: 3,
+                active_tab_index: 2,
+                ..ScriptInput::default()
+            },
+            output: ScriptOutput::default(),
+        }));
+        install_terminal_module(&lua, context.clone()).unwrap();
+
+        lua.load(
+            r#"
+local terminal = require("terminal")
+terminal.set_current_tab_title(terminal.current_tab_title() .. " ok")
+terminal.set_status_text(terminal.current_cwd())
+"#,
+        )
+        .exec()
+        .unwrap();
+
+        let output = &context.lock().output;
+        assert_eq!(output.title.as_deref(), Some("build ok"));
+        assert_eq!(
+            output.status_text,
+            Some(StatusText::Replace("/tmp/project".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_top_level_status_survives_same_tab_directory_changes() {
+        let lua = sandboxed_lua(ScriptPermissions::default()).unwrap();
+        let context = Arc::new(Mutex::new(ScriptContext {
+            input: ScriptInput {
+                tab_id: 1,
+                generation: 1,
+                cwd: Some("/old".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        install_terminal_module(&lua, context.clone()).unwrap();
+        lua.load(r#"require("terminal").set_status_text("build ready")"#)
+            .exec()
+            .unwrap();
+
+        let mut input = context.lock().input.clone();
+        input.cwd = Some("/new".into());
+        input.generation = 2;
+        set_latest_script_input(&context, input.clone());
+        let output = context_output(&context, None);
+        assert_eq!(output.generation, 2);
+        assert_eq!(
+            output.status_text,
+            Some(StatusText::Replace("build ready".into()))
+        );
+
+        input.tab_id = 2;
+        set_latest_script_input(&context, input);
+        assert!(context_output(&context, None).status_text.is_none());
+    }
+}

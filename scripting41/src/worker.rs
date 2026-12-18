@@ -18,6 +18,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use config41::ScriptPermissions;
+use mlua::chunk::ChunkMode;
+use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::process::ChildStdin;
@@ -27,10 +29,16 @@ use tokio::sync::mpsc as pipe;
 use super::ScriptFile;
 use super::ScriptInput;
 use super::ScriptOutput;
-use super::run_script;
+use crate::sandbox::INSTRUCTION_CHECKS_PER_CALL;
+use crate::sandbox::install_instruction_limit;
+use crate::sandbox::sandboxed_lua;
+use crate::terminal_api::ScriptContext;
+use crate::terminal_api::call_update;
+use crate::terminal_api::context_output;
+use crate::terminal_api::install_terminal_module;
+use crate::terminal_api::set_latest_script_input;
 
 #[cfg(windows)]
-#[path = "worker/windows_job.rs"]
 mod windows_job;
 #[cfg(windows)]
 const START_WORKER: u8 = b'\n';
@@ -674,5 +682,68 @@ fn permissions_from_bits(mask: u8) -> ScriptPermissions {
         shell: mask & 2 != 0,
         process_info: mask & 4 != 0,
         resource_usage: mask & 8 != 0,
+    }
+}
+
+fn run_script(
+    script: ScriptFile,
+    source: String,
+    permissions: ScriptPermissions,
+    rx: mpsc::Receiver<ScriptInput>,
+    mut publish: impl FnMut(ScriptOutput) -> bool,
+) {
+    let lua = match sandboxed_lua(permissions) {
+        Ok(lua) => lua,
+        Err(e) => {
+            publish(ScriptOutput {
+                error: Some(format!("failed to create Lua state: {e}")),
+                ..ScriptOutput::default()
+            });
+            return;
+        }
+    };
+    let Ok(input) = rx.recv() else {
+        return;
+    };
+    let context = Arc::new(Mutex::new(ScriptContext::new(input)));
+    if let Err(e) = install_terminal_module(&lua, context.clone()) {
+        publish(ScriptOutput {
+            error: Some(format!("failed to install terminal module: {e}")),
+            ..ScriptOutput::default()
+        });
+        return;
+    }
+    let budget = match install_instruction_limit(&lua) {
+        Ok(budget) => budget,
+        Err(e) => {
+            publish(context_output(&context, Some(e.to_string())));
+            return;
+        }
+    };
+    if let Err(e) = lua
+        .load(&source)
+        .set_mode(ChunkMode::Text)
+        .set_name(&script.name)
+        .exec()
+    {
+        publish(ScriptOutput {
+            error: Some(format!("failed to load script: {e}")),
+            ..ScriptOutput::default()
+        });
+        return;
+    }
+
+    if !publish(context_output(&context, None)) {
+        return;
+    }
+    while let Ok(input) = rx.recv() {
+        set_latest_script_input(&context, input);
+        budget.set(INSTRUCTION_CHECKS_PER_CALL);
+        let result = call_update(&lua);
+        let exhausted = budget.get() == 0;
+        let error = result.err().map(|e| e.to_string());
+        if !publish(context_output(&context, error)) || exhausted {
+            break;
+        }
     }
 }
