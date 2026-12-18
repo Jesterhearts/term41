@@ -2369,6 +2369,21 @@ mod tab_drag_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+fn set_mouse_grid(
+    host: &WindowHost,
+    tab_count: usize,
+    presented: Option<TabId>,
+) {
+    let mut state = host.render.input_state.lock();
+    state.cell_width = 8;
+    state.cell_height = 16;
+    state.tab_count = tab_count;
+    if let Some(tab) = presented {
+        state.last_presented_tab = Some(tab);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -2410,13 +2425,7 @@ mod tests {
         endpoint.terminal_thread = snapshot_wake.clone().into();
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 1;
-            state.last_presented_tab = Some(tab);
-        }
+        set_mouse_grid(&host, 1, Some(tab));
         let took_snapshot_wake = || {
             std::pin::pin!(snapshot_wake.notified())
                 .poll(&mut Context::from_waker(Waker::noop()))
@@ -2527,12 +2536,7 @@ mod tests {
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
 
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 1;
-        }
+        set_mouse_grid(&host, 1, None);
         host.metrics.window_size = (640, 408);
         host.mouse.pos = (12.0, 40.0);
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
@@ -2558,12 +2562,7 @@ mod tests {
         term.process(b"\x1b[?1049;1002;1006h");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
 
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 1;
-        }
+        set_mouse_grid(&host, 1, None);
         host.metrics.window_size = (640, 408);
         handle_cursor_moved(&mut host, 12.0, 40.0, false);
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
@@ -2589,12 +2588,7 @@ mod tests {
         let _reservations = reserve_remaining_input(&mut endpoint.writer);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 1;
-        }
+        set_mouse_grid(&host, 1, None);
         host.metrics.window_size = (640, 408);
         host.mouse.pos = (12.0, 40.0);
 
@@ -3009,13 +3003,7 @@ mod tests {
         };
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        {
-            let mut layout = host.render.input_state.lock();
-            layout.cell_width = 8;
-            layout.cell_height = 16;
-            layout.tab_count = 1;
-            layout.last_presented_tab = Some(tab);
-        }
+        set_mouse_grid(&host, 1, Some(tab));
         let find_top = f64::from(renderer41::layout::tab_bar_height(16) + 4 * 16);
         host.metrics.window_size = (160, find_top as u32 + 16);
         handle_cursor_moved(&mut host, 40.0, find_top + 2.0, false);
@@ -3555,13 +3543,7 @@ mod displayed_selection_tests {
         endpoint.route.commit_presentation(scene);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 1;
-            state.last_presented_tab = Some(tab);
-        }
+        set_mouse_grid(&host, 1, Some(tab));
         let bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (640, bar + 384);
         host.mouse.pos = (12.0, f64::from(bar + 16 * visible_row + 8));
@@ -3667,12 +3649,7 @@ mod displayed_selection_tests {
         };
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 1;
-        }
+        set_mouse_grid(&host, 1, None);
         let bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (640, bar + 384);
         let y = f64::from(bar + 16 * visible_row + 8);
@@ -3713,13 +3690,7 @@ mod displayed_selection_tests {
         term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
 
-        {
-            let mut state = host.render.input_state.lock();
-            state.cell_width = 8;
-            state.cell_height = 16;
-            state.tab_count = 2;
-            state.last_presented_tab = Some(first);
-        }
+        set_mouse_grid(&host, 2, Some(first));
         let bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (640, bar + 384);
         handle_cursor_moved(&mut host, 12.0, f64::from(bar + 8), false);
@@ -3874,13 +3845,7 @@ mod displayed_selection_tests {
         endpoint.route.commit_presentation(scene);
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        {
-            let mut layout = host.render.input_state.lock();
-            layout.cell_width = 8;
-            layout.cell_height = 16;
-            layout.tab_count = 1;
-            layout.last_presented_tab = Some(tab);
-        }
+        set_mouse_grid(&host, 1, Some(tab));
         let bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (640, bar + 384);
         handle_cursor_moved(&mut host, 20.0, f64::from(bar + 8), false);
@@ -4042,13 +4007,7 @@ mod displayed_selection_tests {
         };
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        {
-            let mut layout = host.render.input_state.lock();
-            layout.cell_width = 8;
-            layout.cell_height = 16;
-            layout.tab_count = 1;
-            layout.last_presented_tab = Some(tab);
-        }
+        set_mouse_grid(&host, 1, Some(tab));
         let bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (640, bar + 384);
         handle_cursor_moved(&mut host, 41.0, f64::from(bar + 24), false);
@@ -4101,13 +4060,7 @@ mod displayed_selection_tests {
         endpoint.route.commit_presentation(scene.clone());
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        {
-            let mut layout = host.render.input_state.lock();
-            layout.cell_width = 8;
-            layout.cell_height = 16;
-            layout.tab_count = 1;
-            layout.last_presented_tab = Some(tab);
-        }
+        set_mouse_grid(&host, 1, Some(tab));
         let bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (160, bar + 48);
         handle_cursor_moved(&mut host, 41.0, f64::from(bar + 24), false);
