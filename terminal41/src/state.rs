@@ -597,6 +597,7 @@ impl Terminal {
             || self.viewport.rows + screen::status_line_rows(&self.active) != rows
         {
             self.shell_prompt_trust.clear_right_prompt();
+            self.snapshot.invalidate_grid();
         }
         if self.viewport.cols != cols {
             // Width reflow changes both row boundaries and cell positions.

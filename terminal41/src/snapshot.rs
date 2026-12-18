@@ -1,4 +1,7 @@
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use font41::attrs::CellAttrs;
 use palette::Srgb;
@@ -135,6 +138,7 @@ pub struct SearchSnapshot {
 /// All terminal state needed for one render frame, captured under the lock.
 #[derive(Debug, Clone)]
 pub struct TermSnapshot {
+    pub visuals: SnapshotVisuals,
     /// Monotonic generation of any renderer-visible terminal change.
     pub generation: u64,
     /// Every row in the visible viewport, plus the visible status line when
@@ -177,6 +181,49 @@ pub struct TermSnapshot {
     pub reset_cached_rows: bool,
 }
 
+/// Content that must be sampled from the same grid as the published rows.
+/// Only a host resize invalidates the grid. New output can safely overtake it.
+#[derive(Clone, Default)]
+pub struct SnapshotVisuals {
+    resized: Arc<AtomicBool>,
+    pub sticky_prompt: Option<Arc<RowSnapshot>>,
+    pub images: Arc<[crate::VisibleImage]>,
+    image_pitch: Option<f32>,
+}
+
+impl std::fmt::Debug for SnapshotVisuals {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.debug_struct("SnapshotVisuals")
+            .field("image_count", &self.images.len())
+            .field("sticky_prompt", &self.sticky_prompt.is_some())
+            .finish()
+    }
+}
+
+impl SnapshotVisuals {
+    pub fn resized(&self) -> bool {
+        self.resized.load(Ordering::Acquire)
+    }
+
+    /// The captured placements are sufficient unless animation or the
+    /// window's actual row pitch can change the visible pixels.
+    pub fn needs_image_sample(
+        &self,
+        pitch: impl FnOnce() -> f32,
+    ) -> bool {
+        self.image_pitch.is_some_and(|captured| {
+            captured != pitch()
+                || self
+                    .images
+                    .iter()
+                    .any(|image| image.next_frame_in.is_some())
+        })
+    }
+}
+
 pub struct SynchronizedScene {
     pub snapshot: Arc<TermSnapshot>,
     pub images: Arc<[crate::VisibleImage]>,
@@ -197,8 +244,30 @@ impl std::fmt::Debug for SynchronizedScene {
 }
 pub(crate) fn capture_synchronized_scene(terminal: &mut Terminal) {
     let snapshot = Arc::new(snapshot_terminal(terminal));
-    let sticky_prompt = sticky_prompt_for_snapshot(terminal, &snapshot);
-    let sampled_at = std::time::Instant::now();
+    terminal.synchronized_scene = Some(Arc::new(SynchronizedScene {
+        images: snapshot.visuals.images.clone(),
+        sticky_prompt: snapshot.visuals.sticky_prompt.as_deref().cloned(),
+        snapshot,
+        sampled_at: Instant::now(),
+    }));
+}
+
+fn capture_visuals(
+    terminal: &Terminal,
+    snapshot: &mut TermSnapshot,
+) {
+    let screen = terminal.active();
+    snapshot.visuals.sticky_prompt = sticky_prompt_for_snapshot(terminal, snapshot).map(Arc::new);
+    if screen.images.is_empty()
+        && !terminal.kitty_images().has_virtual_placements()
+        && screen
+            .archive
+            .blocks()
+            .iter()
+            .all(|block| block.images.is_empty())
+    {
+        return;
+    }
     let nominal_height = terminal.cell_height();
     let row_pitch = if snapshot.search_active {
         nominal_height.saturating_mul(snapshot.total_rows).max(1) as f32
@@ -206,7 +275,8 @@ pub(crate) fn capture_synchronized_scene(terminal: &mut Terminal) {
     } else {
         nominal_height as f32
     };
-    let images = view::visible_image_sources_at_pitch(
+    snapshot.visuals.image_pitch = Some(row_pitch);
+    snapshot.visuals.images = view::visible_image_sources_at_pitch(
         terminal.active(),
         terminal.viewport(),
         nominal_height,
@@ -214,16 +284,9 @@ pub(crate) fn capture_synchronized_scene(terminal: &mut Terminal) {
         row_pitch,
         terminal.kitty_images(),
         terminal.palette(),
-        sampled_at,
+        Instant::now(),
     )
-    .collect::<Vec<_>>()
-    .into();
-    terminal.synchronized_scene = Some(Arc::new(SynchronizedScene {
-        snapshot,
-        images,
-        sticky_prompt,
-        sampled_at,
-    }));
+    .collect();
 }
 
 pub fn sticky_prompt_for_snapshot(
@@ -253,6 +316,7 @@ pub type TermSnapshotPublisher = TermSnapshotInput;
 /// `Row` itself.
 #[derive(Debug, Default)]
 pub(crate) struct SnapshotState {
+    resized: Arc<AtomicBool>,
     // Empty means every row needs the next snapshot's generation. Keep the
     // allocation so repeated scrolls between snapshots only clear the length.
     row_generations: Vec<u64>,
@@ -265,6 +329,11 @@ pub(crate) struct SnapshotState {
 }
 
 impl SnapshotState {
+    pub(crate) fn invalidate_grid(&mut self) {
+        self.resized.store(true, Ordering::Release);
+        self.resized = Arc::default();
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
@@ -490,7 +559,13 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         *cached = directory.map(Arc::from);
     }
     let current_directory = cached.clone();
-    TermSnapshot {
+    let mut snapshot = TermSnapshot {
+        visuals: SnapshotVisuals {
+            resized: terminal.snapshot.resized.clone(),
+            sticky_prompt: None,
+            images: Arc::default(),
+            image_pitch: None,
+        },
         generation: terminal.snapshot.generation,
         rows,
         total_rows,
@@ -519,7 +594,11 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         current_directory,
         activity: terminal.activity.for_tab(),
         reset_cached_rows,
+    };
+    if !synchronized_update_active {
+        capture_visuals(terminal, &mut snapshot);
     }
+    snapshot
 }
 
 fn command_editor_hidden(terminal: &Terminal) -> bool {

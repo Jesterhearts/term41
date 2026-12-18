@@ -34,6 +34,7 @@ pub fn empty_snapshot(
 ) -> TermSnapshot {
     let palette = ColorPalette::default();
     TermSnapshot {
+        visuals: Default::default(),
         generation: 0,
         rows: Vec::new(),
         total_rows: rows,

@@ -497,28 +497,34 @@ pub(crate) fn prepare_terminal_frame(
             (chrome_only_scene(incoming), TerminalFrameSource::ChromeOnly)
         }
     } else {
-        let terminal = terminal.lock();
-        if !terminal.matches_render_snapshot(incoming) {
-            drop(terminal);
-            // The producer can change the terminal before it publishes again.
-            // Keep the last complete scene so the chrome can still repaint.
+        if incoming.visuals.resized() {
             return prepare_pending_terminal_frame(incoming, route, worker_failed);
         }
         let sampled_at = Instant::now();
-        let images = terminal41::view::visible_image_sources_at_pitch(
-            terminal.active(),
-            terminal.viewport(),
-            terminal.cell_height(),
-            terminal.cell_width(),
-            row_pitch(incoming),
-            terminal.kitty_images(),
-            terminal.palette(),
-            sampled_at,
-        )
-        .collect();
+        let pitch = std::cell::LazyCell::new(|| row_pitch(incoming));
+        // Only resample animations or pitch-dependent clipping when the
+        // producer still has this grid. Never wait for or mix in newer rows.
+        let images = if incoming.visuals.needs_image_sample(|| *pitch)
+            && let Some(terminal) = terminal.try_lock()
+            && terminal.matches_render_snapshot(incoming)
+        {
+            terminal41::view::visible_image_sources_at_pitch(
+                terminal.active(),
+                terminal.viewport(),
+                terminal.cell_height(),
+                terminal.cell_width(),
+                *pitch,
+                terminal.kitty_images(),
+                terminal.palette(),
+                sampled_at,
+            )
+            .collect()
+        } else {
+            incoming.visuals.images.clone()
+        };
         let mut snapshot = incoming.clone();
-        if let Some(prompt) = sticky_prompt::row_snapshot(&terminal, incoming) {
-            apply_sticky_prompt(Arc::make_mut(&mut snapshot), Some(prompt));
+        if let Some(prompt) = &incoming.visuals.sticky_prompt {
+            apply_sticky_prompt(Arc::make_mut(&mut snapshot), Some(prompt.as_ref().clone()));
         }
         (
             session::PresentedTerminalScene {
@@ -611,7 +617,7 @@ fn synchronized_status_refresh_preserves_host_text_and_does_not_repeat_script_te
 
 #[cfg(all(test, unix))]
 #[test]
-fn unpublished_terminal_output_keeps_the_last_painted_scene_available() {
+fn newer_parser_output_cannot_starve_published_rows_or_mix_image_generations() {
     let (tab, _endpoint, _reader) = test_support::test_tab_pty(TabId(1), "exec cat");
     let mut processor = terminal41::TerminalProcessor::new();
     let mut publish = |bytes: &[u8]| {
@@ -621,7 +627,7 @@ fn unpublished_terminal_output_keeps_the_last_painted_scene_available() {
         output.read().clone()
     };
     let prepare = |snapshot| {
-        prepare_terminal_frame(snapshot, &tab.route, &tab.terminal, false, |_| 16.0, None)
+        prepare_terminal_frame(snapshot, &tab.route, &tab.terminal, false, |_| 15.5, None)
     };
     let initial = publish(b"first\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\");
     let painted = prepare(&initial);
@@ -630,26 +636,29 @@ fn unpublished_terminal_output_keeps_the_last_painted_scene_available() {
 
     let next = publish(b" second");
     publish(b"\x1b[2Jthird");
-    for outdated in [&initial, &next] {
-        let frame = prepare_terminal_frame(
-            outdated,
-            &tab.route,
-            &tab.terminal,
-            false,
-            |_| panic!("outdated rows must not sample live images"),
-            None,
-        );
-        assert!(frame.mode().is_frozen());
-        assert!(frame.is_pending_snapshot());
-        assert!(Arc::ptr_eq(&frame.scene.snapshot, &painted.scene.snapshot));
-        assert!(Arc::ptr_eq(&frame.scene.images, &painted.scene.images));
-        assert_eq!(frame.scene.blink_sampled_at, painted.scene.blink_sampled_at);
-        frame.commit_if_presented(&tab.route, true);
-    }
+    let busy = tab.terminal.lock();
+    let frame = prepare(&next);
+    drop(busy);
+    assert!(!frame.mode().is_frozen());
+    assert!(Arc::ptr_eq(&frame.scene.snapshot, &next));
+    assert!(
+        frame.scene.snapshot.rows[0]
+            .cells
+            .concat()
+            .contains("second")
+    );
+    assert_eq!(frame.scene.images.len(), 1);
+    assert_eq!(frame.scene.images[0].id, painted.scene.images[0].id);
+    frame.commit_if_presented(&tab.route, true);
+    assert!(Arc::ptr_eq(
+        &tab.route.presented.lock().as_ref().unwrap().snapshot,
+        &next
+    ));
 
     let latest = publish(b"");
     let resumed = prepare(&latest);
     assert!(!resumed.mode().is_frozen());
+    assert!(resumed.scene.images.is_empty());
     resumed.commit_if_presented(&tab.route, true);
     assert!(Arc::ptr_eq(
         &tab.route.presented.lock().as_ref().unwrap().snapshot,
@@ -2479,6 +2488,7 @@ impl RenderHost {
 #[cfg(feature = "hardware-accelerated")]
 fn empty_window_snapshot(config: &Config) -> terminal41::TermSnapshot {
     terminal41::TermSnapshot {
+        visuals: Default::default(),
         generation: 0,
         rows: Vec::new(),
         total_rows: 0,

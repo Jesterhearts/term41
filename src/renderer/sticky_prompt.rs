@@ -1,5 +1,6 @@
 #[cfg(any(feature = "hardware-accelerated", test))]
 pub(super) use renderer41::frame_state::apply_sticky_prompt as apply_to_snapshot;
+#[cfg(test)]
 pub(crate) use terminal41::sticky_prompt_for_snapshot as row_snapshot;
 
 #[cfg(test)]
@@ -139,6 +140,7 @@ mod tests {
         terminal.set_viewport_offset(max_top.saturating_sub(4));
         let mut snap = terminal_snapshot(&mut terminal);
         let sticky = row_snapshot(&terminal, &snap);
+        assert_eq!(snap.visuals.sticky_prompt.as_deref(), sticky.as_ref());
         apply_to_snapshot(&mut snap, sticky);
         assert!(snap.rows[0].sticky_prompt);
         assert_eq!(
