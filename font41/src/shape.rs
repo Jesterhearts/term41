@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use harfrust::Buffer;
 use harfrust::Direction;
+use harfrust::GlyphInfo;
 use harfrust::Script;
 use harfrust::ShapeOptions;
 use harfrust::ShaperFont;
@@ -863,6 +864,48 @@ fn script_runs(
     ranges
 }
 
+// Keep glyphs in display order. A cluster ends at the next larger byte offset,
+// which belongs to the previous group when the run is descending.
+fn cluster_ranges(
+    infos: &[GlyphInfo],
+    len: usize,
+) -> impl Iterator<Item = (Range<usize>, Range<usize>)> {
+    enum Order {
+        Ascending,
+        Descending,
+        Reordered(Vec<usize>),
+    }
+    let order = if infos.is_sorted_by_key(|info| info.cluster) {
+        Order::Ascending
+    } else if infos.is_sorted_by(|a, b| a.cluster >= b.cluster) {
+        Order::Descending
+    } else {
+        let mut starts: Vec<_> = infos.iter().map(|info| info.cluster as usize).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        Order::Reordered(starts)
+    };
+
+    let mut next = 0;
+    let mut previous = len;
+    infos
+        .chunk_by(|a, b| a.cluster == b.cluster)
+        .map(move |group| {
+            let first = next;
+            next += group.len();
+            let cluster = group[0].cluster as usize;
+            let end = match &order {
+                Order::Ascending => infos.get(next).map_or(len, |info| info.cluster as usize),
+                Order::Descending => std::mem::replace(&mut previous, cluster),
+                Order::Reordered(starts) => {
+                    let following = starts.partition_point(|&start| start <= cluster);
+                    starts.get(following).copied().unwrap_or(len)
+                }
+            };
+            (first..next, cluster..end.min(len))
+        })
+}
+
 fn apply_shaped_output(
     inputs: &ApplyShapedInputs<'_>,
     state: &mut ApplyShapedState<'_>,
@@ -872,24 +915,11 @@ fn apply_shaped_output(
     let positions = inputs.output.glyph_positions();
     let scale = inputs.metrics.font_size / inputs.loaded.units_per_em;
 
-    let mut starts: Vec<_> = infos.iter().map(|info| info.cluster as usize).collect();
-    starts.sort_unstable();
-    starts.dedup();
-    let mut next = 0;
-    for group in infos.chunk_by(|a, b| a.cluster == b.cluster) {
-        let first = next;
-        next += group.len();
-        let cluster = group[0].cluster as usize;
-        let Some(&col) = inputs.col_map.get(cluster) else {
+    for (glyphs, bytes) in cluster_ranges(infos, inputs.col_map.len()) {
+        let Some(&col) = inputs.col_map.get(bytes.start) else {
             continue;
         };
-        let following = starts.partition_point(|&start| start <= cluster);
-        let end = starts
-            .get(following)
-            .copied()
-            .unwrap_or(inputs.col_map.len())
-            .min(inputs.col_map.len());
-        let max_col = inputs.col_map[end - 1];
+        let max_col = inputs.col_map[bytes.end - 1];
         let covered = &mut state.has_glyph[usize::from(col)..=usize::from(max_col)];
         if covered.contains(&true) {
             overlaps_uncovered |= inputs.mode == ApplyMode::Fallback && covered.contains(&false);
@@ -924,7 +954,7 @@ fn apply_shaped_output(
         let mut ink_left = f32::INFINITY;
         let mut ink_right = f32::NEG_INFINITY;
         let mut has_color_glyph = false;
-        for (info, pos) in group.iter().zip(&positions[first..next]) {
+        for (info, pos) in infos[glyphs.clone()].iter().zip(&positions[glyphs]) {
             let glyph_id = info.glyph_id as u16;
             let x_offset = pen_x + pos.x_offset as f32 * scale;
             let x_advance = pos.x_advance as f32 * scale;
@@ -1115,6 +1145,99 @@ mod tests {
 
     use super::*;
     use crate::loader::LazyFontFace;
+
+    fn glyph_infos(clusters: impl Iterator<Item = u32>) -> Vec<GlyphInfo> {
+        clusters
+            .map(|cluster| {
+                let mut info = GlyphInfo::default();
+                info.cluster = cluster;
+                info
+            })
+            .collect()
+    }
+
+    fn sorted_ranges(
+        infos: &[GlyphInfo],
+        len: usize,
+    ) -> impl Iterator<Item = (Range<usize>, Range<usize>)> {
+        let mut starts: Vec<_> = infos.iter().map(|info| info.cluster as usize).collect();
+        starts.sort_unstable();
+        starts.dedup();
+        let mut next = 0;
+        infos
+            .chunk_by(|a, b| a.cluster == b.cluster)
+            .map(move |group| {
+                let first = next;
+                next += group.len();
+                let cluster = group[0].cluster as usize;
+                let following = starts.partition_point(|&start| start <= cluster);
+                let end = starts.get(following).copied().unwrap_or(len).min(len);
+                (first..next, cluster..end)
+            })
+    }
+
+    #[test]
+    fn cluster_ranges_match_sorted_starts() {
+        // Exhaust short runs, including repeated starts, gaps and direction
+        // changes.
+        for count in 0..=7 {
+            for bits in 0..4_u32.pow(count) {
+                let infos = glyph_infos((0..count).map(|i| ((bits >> (2 * i)) & 3) * 3));
+                for len in [0, 6, 11] {
+                    assert_eq!(
+                        cluster_ranges(&infos, len).collect::<Vec<_>>(),
+                        sorted_ranges(&infos, len).collect::<Vec<_>>(),
+                        "{infos:?}, len={len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "cargo test -p font41 --release bench_cluster_ranges -- --ignored --nocapture"]
+    fn bench_cluster_ranges() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        fn median_ns(
+            iterations: u32,
+            run: impl Fn() -> usize,
+        ) -> f64 {
+            let mut samples = [0.; 7];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    black_box(run());
+                }
+                *sample = start.elapsed().as_secs_f64() * 1e9 / f64::from(iterations);
+            }
+            samples.sort_by(f64::total_cmp);
+            samples[3]
+        }
+
+        fn checksum(ranges: impl Iterator<Item = (Range<usize>, Range<usize>)>) -> usize {
+            ranges.map(|(glyphs, bytes)| glyphs.end + bytes.end).sum()
+        }
+
+        for n in [8, 120, 512] {
+            for (name, infos) in [
+                ("ascending", glyph_infos(0..n)),
+                ("descending", glyph_infos((0..n).rev())),
+                ("repeated", glyph_infos((0..n).map(|i| i / 2 * 2))),
+                ("reordered", glyph_infos((0..n).map(|i| i ^ 1))),
+            ] {
+                let iterations = 1_000_000 / n;
+                let baseline = median_ns(iterations, || {
+                    checksum(sorted_ranges(black_box(&infos), n as usize))
+                });
+                let candidate = median_ns(iterations, || {
+                    checksum(cluster_ranges(black_box(&infos), n as usize))
+                });
+                eprintln!("{name} {n}: sorted {baseline:.1}, candidate {candidate:.1} ns/run");
+            }
+        }
+    }
 
     #[test]
     fn system_font_coverage_accepts_hangul_composed_in_two_steps() {
