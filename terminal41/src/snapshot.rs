@@ -2020,6 +2020,58 @@ mod tests {
     }
 
     #[test]
+    fn sixel_scroll_refreshes_the_snapshot_and_search_above_the_cursor() {
+        use crate::test_support::TestTerm;
+        use crate::view::SearchAction;
+
+        for margins in [b"".as_slice(), b"\x1b[?69h\x1b[2;5s"] {
+            let mut term = TestTerm::new(8, 5, 100, 16, 8);
+            term.process(b"HEADER\r\n old\r\n hit\r\n end\r\nFOOTER\x1b[2;4r");
+            term.process(margins);
+            term.process(b"\x1b[4;2H");
+            term.update_search(SearchAction::Open);
+            term.update_search(SearchAction::Append("hit"));
+            term.refresh_search_matches(None);
+            let before = snapshot_terminal(&mut term.inner);
+            assert!(before.rows[2].matched[1]);
+            assert!(!before.rows[1].matched[1]);
+
+            term.process(b"\x1bP7q@\x1b\\");
+
+            assert_eq!(term.row_text(1), " hit    ");
+            assert_eq!(term.row_text(2), " end    ");
+            term.refresh_search_matches(None);
+            let after = snapshot_terminal(&mut term.inner);
+            assert_eq!(after.rows.len(), 5);
+            for row in &after.rows {
+                let live = term.row_text(row.screen_row);
+                assert_eq!(snapshot_row_text(row), live);
+                let expected_match = live.find("hit").map(|col| col..col + 3);
+                for (col, &matched) in row.matched.iter().enumerate() {
+                    let expected = expected_match
+                        .as_ref()
+                        .is_some_and(|span| span.contains(&col));
+                    assert_eq!(
+                        matched, expected,
+                        "snapshot row {}, column {col}",
+                        row.screen_row
+                    );
+                    assert_eq!(
+                        crate::selection::is_cell_match(
+                            &term.search,
+                            term.active(),
+                            term.viewport(),
+                            row.screen_row,
+                            col as u32,
+                        ),
+                        expected,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn clear_to_end_of_wrapped_row_preserves_following_rows() {
         let mut terminal = terminal();
         let mut processor = TerminalProcessor::new();

@@ -674,7 +674,7 @@ pub fn place_sixel_image(
         },
     );
 
-    crate::image::advance_cursor_after_inline_image(
+    let scrolled = crate::image::advance_cursor_after_inline_image(
         &mut terminal.active,
         &terminal.viewport,
         image_rows,
@@ -685,7 +685,11 @@ pub fn place_sixel_image(
     snapshot_dirty::mark_snapshot_dirty_after(
         terminal,
         dirty_before,
-        SnapshotDirtyScope::CursorRows,
+        if scrolled {
+            SnapshotDirtyScope::All
+        } else {
+            SnapshotDirtyScope::CursorRows
+        },
         SearchDirtyScope::Snapshot,
     );
 }

@@ -1485,14 +1485,15 @@ fn overlaps(
 /// the cursor into a not-yet-materialized row, allocate that row immediately so
 /// rendered-row accounting sees the same cursor position the image protocol
 /// just established.
+/// Returns whether the advance scrolled the grid or page viewport.
 pub(crate) fn advance_cursor_after_inline_image(
     screen: &mut Screen,
     viewport: &Viewport,
     rows: u32,
-) {
+) -> bool {
     if viewport.rows == 0 {
         screen.cursor.col = 0;
-        return;
+        return false;
     }
 
     let rows = rows.min(MAX_PLACEMENT_CELLS);
@@ -1509,23 +1510,25 @@ pub(crate) fn advance_cursor_after_inline_image(
         screen::ensure_cursor_row_exists(screen, viewport);
     }
     let count = rows - move_down;
-    if count != 0 && screen.cursor.row == screen.scroll_bottom {
-        let region = scroll::margin_scroll_region(screen, viewport);
-        let full_viewport = matches!(region, ScrollRegion::Viewport);
-        if full_viewport || screen::cursor_within_horizontal_margins(screen) {
-            let view = if full_viewport {
-                *viewport
-            } else {
-                screen::screen_viewport(screen, viewport)
-            };
-            if let ScrollRegion::Rows { bottom, .. } = region {
-                screen.grid.clear_scroll_bottom_wrap(&view, bottom);
-            }
-            scroll::scroll_up(screen, &view, region, count, !screen.is_alternate);
+    let region = scroll::margin_scroll_region(screen, viewport);
+    let full_viewport = matches!(region, ScrollRegion::Viewport);
+    let scrolled = count != 0
+        && screen.cursor.row == screen.scroll_bottom
+        && (full_viewport || screen::cursor_within_horizontal_margins(screen));
+    if scrolled {
+        let view = if full_viewport {
+            *viewport
+        } else {
+            screen::screen_viewport(screen, viewport)
+        };
+        if let ScrollRegion::Rows { bottom, .. } = region {
+            screen.grid.clear_scroll_bottom_wrap(&view, bottom);
         }
+        scroll::scroll_up(screen, &view, region, count, !screen.is_alternate);
     }
     screen.cursor.col = 0;
     screen::restore_reading_position(screen, viewport, reading_position);
+    scrolled
 }
 
 /// Translate images whose top row lies within `[abs_top, abs_bottom]` by

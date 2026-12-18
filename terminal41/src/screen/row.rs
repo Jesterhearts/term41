@@ -374,6 +374,34 @@ impl Row {
             .map_or(content, |col| content + col + 1)
     }
 
+    /// Exclusive end of text within an accessible cell range. Interior blanks
+    /// keep their positions; only trailing unprinted padding is dropped.
+    pub(crate) fn printed_text_end(
+        &self,
+        columns: std::ops::Range<usize>,
+    ) -> usize {
+        let text_end = columns
+            .clone()
+            .rev()
+            .find(|&col| self.spaces[col] == CellSpace::Printed || self.cells[col] != " ")
+            .map_or(columns.start, |col| col + 1);
+        self.sized_text
+            .iter()
+            .filter(|slice| slice.row_offset == 0 && slice.intersects(&columns))
+            .map(|slice| slice.columns().end.min(columns.end))
+            .fold(text_end, usize::max)
+    }
+
+    pub(crate) fn wrapped_text_limit(&self) -> usize {
+        if self.wrapped {
+            self.wrap_end
+                .unwrap_or(self.cells.len())
+                .min(self.cells.len())
+        } else {
+            self.cells.len()
+        }
+    }
+
     pub(crate) fn append_text(
         &self,
         output: &mut String,
@@ -385,24 +413,11 @@ impl Row {
         if columns.start >= columns.end {
             return;
         }
-        let mut end = columns.end;
-        if trim {
-            // An explicit space is an anchored character, not row padding.
-            let text_end = columns
-                .clone()
-                .rev()
-                .find(|&col| {
-                    self.spaces[col] == CellSpace::Printed
-                        || (self.cells[col] != " " && !self.cells[col].is_empty())
-                })
-                .map_or(columns.start, |col| col + 1);
-            end = self
-                .sized_text
-                .iter()
-                .filter(|slice| slice.row_offset == 0 && slice.intersects(&columns))
-                .map(|slice| slice.columns().end.min(end))
-                .fold(text_end, usize::max);
-        }
+        let end = if trim {
+            self.printed_text_end(columns.clone())
+        } else {
+            columns.end
+        };
         for cell in &self.cells[columns.start..end] {
             output.push_str(font41::drcs_cell_text(cell));
         }

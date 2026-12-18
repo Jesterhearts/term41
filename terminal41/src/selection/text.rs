@@ -92,7 +92,7 @@ pub(crate) fn append_selected_row(
             }
         };
         let width = if continues {
-            wrapped_text_end(row)
+            row.wrapped_text_limit()
         } else {
             row.cells.len()
         };
@@ -103,14 +103,6 @@ pub(crate) fn append_selected_row(
     }
     if newline {
         out.push('\n');
-    }
-}
-
-pub(super) fn wrapped_text_end(row: &Row) -> usize {
-    if row.wrapped {
-        row.wrap_end.unwrap_or(row.cells.len()).min(row.cells.len())
-    } else {
-        row.cells.len()
     }
 }
 

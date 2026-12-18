@@ -273,19 +273,24 @@ pub(super) fn resize_page_grid(
         let grid = &mut screen.grid;
         grid::sized::erase_outside_size(grid, new_cols as usize, u32::MAX);
         for row in &mut grid.rows {
-            // A one-column row can retain a clipped anchor for later growth.
-            if new_cols > 1 && new_cols < old_cols && row.has_wide_cells {
-                row.erase_wide_at_cut(
-                    new_cols as usize,
-                    grid.default_fg,
-                    grid.default_fg_source,
-                    grid.default_bg,
-                    grid.default_bg_source,
-                );
+            let cols = row.line_attr.display_cols(row.len());
+            let new_display_cols = row.line_attr.display_cols(new_cols);
+            if new_cols < old_cols && row.has_wide_cells {
+                // The cuts can split different glyphs on DEC wide rows.
+                // A one-column row can retain a clipped anchor for growth.
+                for cut in [new_display_cols, new_cols] {
+                    if cut > 1 {
+                        row.erase_wide_at_cut(
+                            cut as usize,
+                            grid.default_fg,
+                            grid.default_fg_source,
+                            grid.default_bg,
+                            grid.default_bg_source,
+                        );
+                    }
+                }
             }
             if row.wrapped {
-                let cols = row.line_attr.display_cols(row.len());
-                let new_display_cols = row.line_attr.display_cols(new_cols);
                 row.wrap_end = Some(
                     row.wrap_end
                         .unwrap_or(cols as usize)
@@ -299,6 +304,13 @@ pub(super) fn resize_page_grid(
                 grid.default_bg,
                 grid.default_bg_source,
             );
+            if cols == 1
+                && new_display_cols > 1
+                && row.wrap_end == Some(1)
+                && row.grapheme_span_at(0).is_some_and(|span| span.end == 2)
+            {
+                row.wrap_end = Some(2);
+            }
         }
     }
     let view_changed = logical_view(screen) != old_view;
@@ -445,6 +457,38 @@ mod tests {
         assert_eq!(term.visible_row(0).cells(), &["a", "b", " "]);
         term.resize(4, 4);
         assert_eq!(term.visible_row(0).cells(), &["a", "b", " ", " "]);
+    }
+
+    #[test]
+    fn narrowing_a_page_erases_glyphs_split_at_the_dec_display_width() {
+        for line_attr in [3, 4, 6] {
+            let mut term = TestTerm::new(8, 4, 100, 16, 8);
+            term.process(format!("\x1b[1U\x1b#{line_attr}ab界").as_bytes());
+            assert_eq!(&term.visible_row(0).cells()[..4], &["a", "b", "界", ""]);
+
+            term.resize(6, 4);
+            assert_eq!(&term.visible_row(0).cells()[..3], &["a", "b", " "]);
+            term.resize(8, 4);
+            assert_eq!(&term.visible_row(0).cells()[..4], &["a", "b", " ", " "]);
+        }
+    }
+
+    #[test]
+    fn growing_a_dec_page_row_restores_its_one_column_wide_anchor() {
+        for line_attr in [3, 4, 6] {
+            for narrow_cols in [1, 2, 3] {
+                let mut term = TestTerm::new(4, 4, 100, 16, 8);
+                term.process(format!("\x1b[1U\x1b#{line_attr}界Z").as_bytes());
+                assert!(term.visible_row(0).wrapped);
+
+                term.resize(narrow_cols, 4);
+                assert_eq!(term.visible_row(0).cells()[0], "界");
+                term.resize(4, 4);
+                assert_eq!(&term.visible_row(0).cells()[..3], &["界", "", " "]);
+                assert_eq!(term.visible_row(0).wrap_end, Some(2));
+                assert_eq!(term.cell_char(1, 0), 'Z');
+            }
+        }
     }
 
     #[test]

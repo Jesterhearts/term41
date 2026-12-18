@@ -664,8 +664,17 @@ pub(crate) fn searchable_cells(
     row: &Row,
     cols: u32,
 ) -> &[SmolStr] {
-    let cols = row.line_attr.display_cols(cols) as usize;
-    &row.cells[..row.printed_len().min(cols).min(row.cells.len())]
+    let limit = row
+        .wrapped_text_limit()
+        .min(row.line_attr.display_cols(cols) as usize);
+    // Blanks inside a soft wrap, including cells erased after wrapping,
+    // still occupy columns before the continuation.
+    let end = if row.wrapped {
+        limit
+    } else {
+        row.printed_text_end(0..limit)
+    };
+    &row.cells[..end]
 }
 
 fn is_reserved_cell(
@@ -1126,6 +1135,39 @@ mod tests {
         term.inner.update_search(SearchAction::Append(" "));
         term.inner.refresh_search_matches(None);
         assert!(term.search.matches.is_empty());
+    }
+
+    #[test]
+    fn hidden_cells_do_not_extend_search_or_line_selection_past_printed_text() {
+        use crate::selection::SelectionMode;
+        use crate::selection::selection_text;
+        use crate::selection::start_document_selection;
+
+        let mut term = TestTerm::new(9, 3, 100, 16, 8);
+        term.process(b"\x1b#6ab\r\n\x1b#6ab \x1b[88;1;5;2;5$x");
+        assert_eq!(term.cell_char(0, 4), 'X');
+        assert_eq!(term.cell_char(1, 4), 'X');
+
+        for (row, text) in [(0, "ab"), (1, "ab ")] {
+            let selection =
+                start_document_selection(term.active(), row, 0, SelectionMode::Line).unwrap();
+            assert_eq!(
+                selection_text(Some(&selection), term.active()).as_deref(),
+                Some(text)
+            );
+        }
+        term.update_search(SearchAction::Open);
+        term.update_search(SearchAction::Append("ab "));
+        term.refresh_search_matches(None);
+        assert_eq!(
+            term.search.matches,
+            [MatchSpan {
+                row: 1,
+                start_col: 0,
+                end_row: 1,
+                end_col: 2,
+            }]
+        );
     }
 
     #[test]
