@@ -138,33 +138,30 @@ fn reflow_mixed_rows(
     // front trim when resolving them in the retained grid.
     let mut destination_start = 0;
     let popped_at_start = grid.total_popped;
-    let source_positions = positions.to_vec();
+    let mut ordered = positions_in_source_order(positions);
+    let mut remaining = ordered.as_mut_slice();
+    let mut segment_positions = Vec::new();
     for (end, has_multiline) in segments {
         grid.rows.extend(source.by_ref().take(end - start));
-        let segment_indices = source_positions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, p)| (start..end).contains(&p.row).then_some(index))
-            .collect::<Vec<_>>();
-        let mut segment_positions = segment_indices
-            .iter()
-            .map(|&index| {
-                let p = source_positions[index];
-                Position {
-                    row: p.row - start,
-                    col: p.col,
-                }
-            })
-            .collect::<Vec<_>>();
+        let count = remaining.partition_point(|p| p.row < end);
+        let (segment, rest) = std::mem::take(&mut remaining).split_at_mut(count);
+        remaining = rest;
+        segment_positions.clear();
+        segment_positions.extend(segment.iter().map(|p| Position {
+            row: p.row - start,
+            col: p.col,
+        }));
         let popped_before = grid.total_popped;
         if has_multiline {
             multiline::reflow(grid, new_width, &mut segment_positions, max_rows);
         } else {
             reflow_linear_rows(grid, new_width, &mut segment_positions, max_rows);
         }
-        for (index, mut position) in segment_indices.into_iter().zip(segment_positions) {
-            position.row += destination_start;
-            positions[index] = position;
+        for (original, p) in segment.iter_mut().zip(&segment_positions) {
+            **original = Position {
+                row: destination_start + p.row,
+                col: p.col,
+            };
         }
         let segment_popped = grid.total_popped - popped_before;
         destination_start += segment_popped + grid.rows.len();
@@ -217,6 +214,7 @@ fn grow(
             p.col = 2;
         }
     }
+    let mut positions = OrderedPositions::new(positions);
     for row in &mut grid.rows {
         if row.clipped_wide {
             row.resize_styled(2, fg, fg_source, bg, bg_source);
@@ -262,15 +260,14 @@ fn grow(
             boundary
         };
         d.copy_cells_from(s, src_col..copy_end, dst_col);
-        move_positions_in_copied_range(
-            positions,
-            src,
-            src_col,
-            src_col + n,
-            dst,
-            dst_col,
-            s_content,
-        );
+        if boundary == s_content || n > 0 {
+            let last = if boundary == s_content {
+                usize::MAX
+            } else {
+                boundary - 1
+            };
+            positions.map(src, last, dst, |col| dst_col + col - src_col);
+        }
         move_markers_in_copied_range(d, s, src_col, copy_end, dst_col, boundary == s_content);
         dst_col += n;
         src_col += n;
@@ -297,9 +294,7 @@ fn grow(
             dst_col = 0;
             if dst == src {
                 let content = grid.rows[dst].reflow_len();
-                for p in positions.iter_mut().filter(|p| p.row == src) {
-                    p.col = p.col.saturating_sub(src_col);
-                }
+                positions.map(src, usize::MAX, dst, |col| col.saturating_sub(src_col));
                 grid.rows[dst].copy_within(src_col.., 0);
                 shift_sized_text_left(&mut grid.rows[dst], src_col);
                 shift_markers_left(&mut grid.rows[dst], src_col);
@@ -338,7 +333,7 @@ fn shrink(
         .into_iter()
         .enumerate()
         .peekable();
-    let mut positions = ShrinkPositions::new(positions);
+    let mut positions = OrderedPositions::new(positions);
     let mut dst_row = 0;
     let mut start = 0;
     while let Some((src_row, mut line)) = source.next() {
@@ -473,18 +468,22 @@ fn shrink_piece(
     piece
 }
 
-struct ShrinkPositions<'a> {
+fn positions_in_source_order(positions: &mut [Position]) -> Vec<&mut Position> {
+    // Keep the caller's indices stable while visiting each source position
+    // once, even when a source row is split across several destinations.
+    let mut ordered: Vec<_> = positions.iter_mut().collect();
+    ordered.sort_unstable_by_key(|p| (p.row, p.col));
+    ordered
+}
+
+struct OrderedPositions<'a> {
     remaining: Peekable<IntoIter<&'a mut Position>>,
 }
 
-impl<'a> ShrinkPositions<'a> {
+impl<'a> OrderedPositions<'a> {
     fn new(positions: &'a mut [Position]) -> Self {
-        // Consume positions in source order while preserving the callers'
-        // indices into the original slice.
-        let mut ordered: Vec<_> = positions.iter_mut().collect();
-        ordered.sort_unstable_by_key(|p| (p.row, p.col));
         Self {
-            remaining: ordered.into_iter().peekable(),
+            remaining: positions_in_source_order(positions).into_iter().peekable(),
         }
     }
 
@@ -495,6 +494,8 @@ impl<'a> ShrinkPositions<'a> {
         dst_row: usize,
         map_col: impl Fn(usize) -> usize,
     ) {
+        // During growth, some rows are already in place and need no mapping.
+        while self.remaining.next_if(|p| p.row < src_row).is_some() {}
         while let Some(p) = self
             .remaining
             .next_if(|p| p.row == src_row && p.col <= last_col)
@@ -523,23 +524,6 @@ fn push_reflowed_row(
     grid.rows.push_back(row);
     if grid.rows.len() > max_rows {
         grid.pop_front_row();
-    }
-}
-
-fn move_positions_in_copied_range(
-    positions: &mut [Position],
-    src_row: usize,
-    src_start: usize,
-    src_end: usize,
-    dst_row: usize,
-    dst_start: usize,
-    src_content: usize,
-) {
-    for p in positions.iter_mut().filter(|p| {
-        p.row == src_row && p.col >= src_start && (p.col < src_end || src_end == src_content)
-    }) {
-        p.row = dst_row;
-        p.col = dst_start + p.col - src_start;
     }
 }
 

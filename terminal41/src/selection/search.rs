@@ -1753,6 +1753,67 @@ mod tests {
     }
 
     #[test]
+    fn budgeted_search_keeps_scanning_history_while_commands_finish() {
+        let mut term = TestTerm::new(12, 4, 80, 16, 8);
+        term.process("hit archive\r\n".repeat(32).as_bytes());
+        term.process(b"\x1b]133;A\x07");
+        term.inner.update_search(SearchAction::Open);
+        term.update_search_with_deadline(SearchAction::Append("hit"), Instant::now());
+        assert_eq!(term.search.matches.len(), 1);
+
+        for count in 2..=17 {
+            term.process(
+                b"$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07hit new\r\n\x1b]133;D;0\x07\x1b]133;A\x07",
+            );
+            term.inner.refresh_search_matches(Some(Instant::now()));
+            assert!(term.search.results_pending());
+            assert_eq!(term.search.matches.len(), count);
+        }
+        assert_eq!(term.active.archive.blocks().len(), 17);
+
+        term.inner.refresh_search_matches(None);
+        assert!(!term.search.results_pending());
+        let mut reference = SearchState {
+            query: "hit".into(),
+            ..SearchState::default()
+        };
+        recompute_matches(&mut reference, term.active(), term.viewport());
+        assert_eq!(term.search.matches.len(), 48);
+        assert_eq!(term.search.matches, reference.matches);
+    }
+
+    #[test]
+    fn archiving_recycled_rows_replaces_matches_at_their_new_coordinates() {
+        let mut term = TestTerm::new(4, 3, 8, 16, 8);
+        term.process("junk\r\n".repeat(24).as_bytes());
+        term.process(b"abcdef");
+        let recycled = term.active.grid.total_popped;
+        assert!(recycled > 0);
+        term.inner.update_search(SearchAction::Open);
+        term.inner.update_search(SearchAction::Append("cde"));
+        term.inner.refresh_search_matches(None);
+        let old = term.search.matches[0];
+        assert_eq!(old.end_row, old.row + 1);
+
+        term.process(b"\x1b]133;A\x07");
+        term.inner.refresh_search_matches(None);
+        let mut reference = SearchState {
+            query: "cde".into(),
+            ..SearchState::default()
+        };
+        recompute_matches(&mut reference, term.active(), term.viewport());
+        assert_eq!(term.search.matches, reference.matches);
+        assert_eq!(
+            term.search.matches,
+            [MatchSpan {
+                row: old.row - recycled as u64,
+                end_row: old.end_row - recycled as u64,
+                ..old
+            }]
+        );
+    }
+
+    #[test]
     fn wrapped_print_run_updates_matches_above_its_starting_row_after_a_scroll() {
         let mut term = TestTerm::new(17, 4, 100, 16, 8);
         term.process(b"\x1b[?1049h\x1b[2;4r\x1b[3;1H");

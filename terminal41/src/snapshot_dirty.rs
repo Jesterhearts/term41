@@ -343,10 +343,21 @@ fn mark_search_dirty(
         || before.page_memory != after.page_memory
         || (after.page_memory && before.viewport_top != after.viewport_top)
         || before.viewport_rows != after.viewport_rows
-        || before.document_origin != after.document_origin
-        || before.total_popped > after.total_popped
+        || before.document_origin > after.document_origin
         || before.viewport_cols != after.viewport_cols
     {
+        terminal.search.invalidate();
+        return;
+    }
+    if before.document_origin < after.document_origin {
+        // Appending a command keeps the older archived row IDs. The former
+        // active block can lose padding and its recycling offset, so repair
+        // that part of the document through the new active grid.
+        let end = after.document_origin + (after.total_popped + after.grid_rows_len) as u64;
+        terminal.search.invalidate_rows(before.document_origin..end);
+        return;
+    }
+    if before.total_popped > after.total_popped {
         terminal.search.invalidate();
         return;
     }

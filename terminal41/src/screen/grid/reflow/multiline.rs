@@ -9,12 +9,14 @@ use super::trim_reflowed_rows;
 
 /// Reflow the text in reading order. A block is copied from its anchor,
 /// reserving its lower slices before any later text is laid out.
+/// Positions are sorted by their source row and column.
 pub(super) fn reflow(
     grid: &mut Grid,
     width: u32,
     positions: &mut [Position],
     max_rows: usize,
 ) {
+    debug_assert!(positions.is_sorted_by_key(|p| (p.row, p.col)));
     let mut source = std::mem::take(&mut grid.rows);
     let source = source.make_contiguous();
     grid.ensure_row_count(1, width);
@@ -84,15 +86,17 @@ fn reflow_row(
         let width = (end - col).min(dest.width as usize);
         dest.fit(width);
         first.get_or_insert(dest.row);
-        for (p, mapped) in positions.iter().zip(mapped.iter_mut()) {
-            if (source_row..source_row + height).contains(&p.row)
-                && (col..end).contains(&p.col)
-                && (mapped.is_none() || p.row != source_row)
-            {
-                *mapped = Some(Position {
-                    row: dest.row + p.row - source_row,
-                    col: dest.col + (p.col - col).min(width - 1),
-                });
+        for offset in 0..height {
+            let row = source_row + offset;
+            let start = position_index(positions, row, col);
+            let stop = position_index(positions, row, end);
+            for (source, mapped) in positions[start..stop].iter().zip(&mut mapped[start..stop]) {
+                if mapped.is_none() || offset != 0 {
+                    *mapped = Some(Position {
+                        row: dest.row + offset,
+                        col: dest.col + (source.col - col).min(width - 1),
+                    });
+                }
             }
         }
         dest.copy_block(source, &below[..height - 1], col..col + width);
@@ -126,14 +130,22 @@ fn reflow_row(
         end.output_start = true;
         end.output_start_col = Some(dest.col as u32);
     }
-    for (p, mapped) in positions.iter().zip(mapped) {
-        if p.row == source_row {
-            mapped.get_or_insert(Position {
-                row: dest.row,
-                col: dest.col + p.col.saturating_sub(limit),
-            });
-        }
+    let start = position_index(positions, source_row, 0);
+    let stop = position_index(positions, source_row + 1, 0);
+    for (source, mapped) in positions[start..stop].iter().zip(&mut mapped[start..stop]) {
+        mapped.get_or_insert(Position {
+            row: dest.row,
+            col: dest.col + source.col.saturating_sub(limit),
+        });
     }
+}
+
+fn position_index(
+    positions: &[Position],
+    row: usize,
+    col: usize,
+) -> usize {
+    positions.partition_point(|position| (position.row, position.col) < (row, col))
 }
 
 fn source_text_end(row: &Row) -> usize {

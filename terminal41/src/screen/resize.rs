@@ -404,6 +404,67 @@ mod tests {
     }
 
     #[test]
+    fn width_round_trip_keeps_many_image_anchors_and_both_cursors() {
+        for mixed in [false, true] {
+            let mut term = TestTerm::new(24, 96, 100, 16, 8);
+            let first_line = if mixed {
+                term.process(b"\x1b]66;s=2;A\x07\x1b[3;1H");
+                2
+            } else {
+                0
+            };
+            for _ in 0..24 {
+                term.process(b"abcdefghijklmnopqrstuvwx\r\n");
+            }
+            let mut anchors = Vec::new();
+            // Insert in reverse reading order so placement IDs cannot stand
+            // in for the ordering of the source coordinates.
+            for line in (0..24).rev() {
+                for col in (0..24).rev() {
+                    let id = place_test_image(&mut term, first_line + line, col, 1);
+                    anchors.push((
+                        id,
+                        (first_line + line, col),
+                        (first_line + line * 3 + (col / 8) as usize, col % 8),
+                    ));
+                }
+            }
+            if mixed {
+                for row in 0..2 {
+                    let id = place_test_image(&mut term, row, 0, 1);
+                    anchors.push((id, (row, 0), (row, 0)));
+                }
+            }
+            term.process(
+                format!(
+                    "\x1b[{};14H\x1b7\x1b[{};19H",
+                    first_line + 6,
+                    first_line + 10
+                )
+                .as_bytes(),
+            );
+
+            term.resize(8, 96);
+            assert_eq!(term.cursor(), (first_line as u32 + 29, 2));
+            assert_eq!(term.active.images.len(), anchors.len());
+            for &(id, _, narrow) in &anchors {
+                let image = &term.active.images[&id];
+                assert_eq!((image.row, image.col), narrow);
+            }
+
+            term.resize(24, 96);
+            assert_eq!(term.cursor(), (first_line as u32 + 9, 18));
+            assert_eq!(term.active.images.len(), anchors.len());
+            for (id, wide, _) in anchors {
+                let image = &term.active.images[&id];
+                assert_eq!((image.row, image.col), wide);
+            }
+            term.process(b"\x1b8");
+            assert_eq!(term.cursor(), (first_line as u32 + 5, 13));
+        }
+    }
+
+    #[test]
     fn narrowing_removes_sized_text_that_straddles_the_history_cut() {
         let mut term = TestTerm::new(8, 2, 0, 16, 8);
         term.process(b"\x1b]66;s=2;A\x07\x1b[2;3H1234");
