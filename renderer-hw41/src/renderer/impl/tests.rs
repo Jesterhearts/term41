@@ -128,6 +128,8 @@ fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<
         );
     }
     assert!(renderer.uploads.fg.is_drawable());
+    let chrome_height = renderer41::layout::tab_bar_height(fonts.cell_height) as usize;
+    let before = frame_pixels(&renderer, &renderer.reusable.as_ref().unwrap().source);
     let deadline = Instant::now() + Duration::from_secs(5);
     while let Some(wait) = renderer
         .background_frame_wait()
@@ -141,7 +143,10 @@ fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<
         renderer.acquisition.wait_until_ready();
         assert!(renderer.present_pending().is_some());
     }
-    assert!(renderer.reusable.is_some());
+    let replay = frame_pixels(&renderer, &renderer.reusable.as_ref().unwrap().source);
+    for row in 0..chrome_height {
+        assert_eq!(replay[row], before[row], "replayed tab bar row {row}");
+    }
     renderer.invalidate_terminal_rows();
     assert!(renderer.reusable.is_none());
 }
@@ -256,33 +261,10 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
             selection,
         )
     };
-    let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
-        label: None,
-        size: wgpu::Extent3d {
-            width: renderer.surface_config.width,
-            height: renderer.surface_config.height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: renderer.surface_view_format,
-        texture_binding_view_dimension: None,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-        view_formats: &[],
-    });
-    let view = target.create_view(&Default::default());
-    let pixels = |renderer: &Renderer, source: &wgpu::TextureView| {
-        let mut encoder = renderer.device.create_command_encoder(&Default::default());
-        renderer
-            .blitter
-            .copy(&renderer.device, &mut encoder, source, &view);
-        read_terminal_pixels(renderer, encoder, &target)
-    };
     let clean_frame = ready_frame(&mut renderer);
     let clean_source = clean_frame.0.clone();
     assert!(render(&mut renderer, clean_frame, false, None).is_some());
-    let clean = pixels(&renderer, &clean_source);
+    let clean = frame_pixels(&renderer, &clean_source);
 
     for suspend in [false, true] {
         let surface = renderer.surface.clone();
@@ -296,7 +278,7 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
         let source = frame.0.clone();
         assert!(render(&mut renderer, frame, suspend, Some(&selection)).is_none());
         assert!(renderer.has_pending_frame());
-        assert_ne!(pixels(&renderer, &source), clean);
+        assert_ne!(frame_pixels(&renderer, &source), clean);
 
         renderer.discard_pending_frame();
         assert!(!renderer.has_pending_frame());
@@ -304,7 +286,7 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
         let frame = ready_frame(&mut renderer);
         let source = frame.0.clone();
         assert!(render(&mut renderer, frame, suspend, None).is_some());
-        assert_eq!(pixels(&renderer, &source), clean);
+        assert_eq!(frame_pixels(&renderer, &source), clean);
     }
 }
 
@@ -442,6 +424,34 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
     row.cells.fill(" ".into());
     row.generation += 1;
     assert!(paint(&snap).iter().flatten().all(|&painted| !painted));
+}
+
+#[cfg(target_os = "linux")]
+fn frame_pixels(
+    renderer: &Renderer,
+    source: &wgpu::TextureView,
+) -> Vec<Vec<[u8; 4]>> {
+    let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: renderer.surface_config.width,
+            height: renderer.surface_config.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: renderer.surface_view_format,
+        texture_binding_view_dimension: None,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let mut encoder = renderer.device.create_command_encoder(&Default::default());
+    renderer
+        .blitter
+        .copy(&renderer.device, &mut encoder, source, &view);
+    read_terminal_pixels(renderer, encoder, &target)
 }
 
 #[cfg(target_os = "linux")]
@@ -1046,6 +1056,7 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
     let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
     let mut render = |renderer: &mut Renderer, snap: &TermSnapshot, frozen| {
         let frame = ready_frame(renderer);
+        let source = frame.0.clone();
         assert!(
             renderer
                 .render(
@@ -1070,9 +1081,11 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
                 )
                 .is_some()
         );
+        source
     };
 
-    render(&mut renderer, output.read(), false);
+    let original = output.read().clone();
+    render(&mut renderer, &original, false);
     assert!(renderer.frame_retry_at.is_some());
     assert!(!renderer.uploads.terminal_fg.is_drawable());
 
@@ -1084,23 +1097,33 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
     render(&mut renderer, snap, true);
     assert!(renderer.frame_retry_at.is_some());
     assert!(!renderer.uploads.terminal_fg.is_drawable());
-    assert_eq!(renderer.uploads.terminal_clear.index_count, 12);
+    assert!(renderer.uploads.terminal_clear.has_indices);
 
     renderer.resize(PhysicalSize::new(
         renderer.surface_config.width,
         renderer.surface_config.height,
     ));
     competing_atlas.end_frame();
-    render(&mut renderer, snap, true);
+    let recovered = render(&mut renderer, snap, true);
     assert!(renderer.uploads.terminal_fg.is_drawable());
     assert_eq!(renderer.terminal_rows.rows()[0].cells[0], "X");
-    assert_eq!(renderer.uploads.terminal_clear.index_count, 6);
+    let recovered = frame_pixels(&renderer, &recovered);
     assert!(!renderer.uploads.terminal_cursor.has_indices);
     assert!(renderer.frame_retry_at.is_none());
 
     render(&mut renderer, snap, true);
     assert!(!renderer.uploads.terminal_clear.has_indices);
     assert!(!renderer.uploads.terminal_fg.is_drawable());
+
+    // Only the terminal body freezes. The status line continues to update.
+    let mut reference = original;
+    Arc::make_mut(&mut reference).rows[1] = snap.rows[1].clone();
+    renderer.invalidate_terminal_rows();
+    let clean = render(&mut renderer, &reference, false);
+    let expected = frame_pixels(&renderer, &clean);
+    for (row, pixels) in expected.iter().enumerate() {
+        assert_eq!(&recovered[row], pixels, "recovered scanline {row}");
+    }
 }
 
 #[cfg(target_os = "linux")]
