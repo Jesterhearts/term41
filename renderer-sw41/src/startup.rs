@@ -3,6 +3,7 @@ mod images;
 mod overlays;
 mod raster;
 mod rows;
+mod shaped_rows;
 mod tab_bar;
 pub use drag_preview::DragPreviewImage;
 pub use drag_preview::DragPreviewImages;
@@ -77,6 +78,7 @@ use renderer41::paint::tab_spark_animates;
 use renderer41::row_cache::RowChanges;
 use renderer41::row_cache::SnapshotRows;
 use rows::RowPaint;
+use shaped_rows::ShapedRows;
 use smol_str::SmolStr;
 use softbuffer::Context;
 use softbuffer::Surface;
@@ -254,6 +256,7 @@ struct StartupFrame {
 struct TerminalFrameCache {
     frozen: bool,
     rows: SnapshotRows,
+    shaped: ShapedRows,
     row_blinks: Vec<Option<CellAttrs>>,
     captured_selection: Option<Arc<terminal41::selection::CapturedSelection>>,
 }
@@ -521,6 +524,7 @@ impl StartupPresenter {
                 && !(glyphs.is_empty() && snap.drcs_glyphs.is_empty())
         }) {
             self.glyph_cache.clear();
+            self.terminal.shaped.clear();
             self.drcs_glyphs = Some(snap.drcs_glyphs.clone());
         }
         let overlays = overlays.resolve();
@@ -529,6 +533,7 @@ impl StartupPresenter {
             size,
             &mut self.font_system,
             &mut self.glyph_cache,
+            &mut self.terminal.shaped,
             frame,
             mode,
             self.app_started,
@@ -605,6 +610,7 @@ fn paint_frame(
     size: winit::dpi::PhysicalSize<u32>,
     font_system: &mut FontSystem,
     glyph_cache: &mut GlyphCache,
+    shaped: &mut ShapedRows,
     mut frame: StartupFrame,
     mode: TerminalFrameMode,
     app_started: Instant,
@@ -711,6 +717,7 @@ fn paint_frame(
         cursor.as_ref(),
         font_system,
         glyph_cache,
+        shaped,
         frame.blink_off,
         frame.rapid_blink_off,
     );
@@ -902,11 +909,13 @@ impl TerminalFrameCache {
         let block_y_offset_rows = terminal_block_y_offset_rows(&snap.rows, &snap);
         match self.rows.update(tab, &snap) {
             RowChanges::Reset => {
+                self.shaped.clear();
                 self.row_blinks.clear();
                 self.row_blinks.resize(self.rows.rows().len(), None);
             }
             RowChanges::Updated(indices) => {
                 for &index in indices {
+                    self.shaped.invalidate(index);
                     self.row_blinks[index] = None;
                 }
             }
@@ -1240,6 +1249,86 @@ mod tests {
     use terminal41::RowSnapshot;
 
     use super::*;
+
+    // cargo test --release -p renderer-sw41 software_redraw -- --ignored
+    // --nocapture
+    #[test]
+    #[ignore = "release benchmark"]
+    fn software_redraw() {
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let size = winit::dpi::PhysicalSize::new(200 * fonts.cell_width, 60 * fonts.cell_height);
+        let mut pixels = vec![0; (size.width * size.height) as usize];
+        let mut first = test_snapshot(200, 60, &(0..60).collect::<Vec<_>>());
+        first.cursor = Some((0, 0));
+        first.cursor_style.shape = config41::CursorShape::Block;
+        for row in &mut first.rows {
+            for (cell, ch) in Arc::make_mut(row)
+                .cells
+                .iter_mut()
+                .zip("let value = 123; ".chars().cycle())
+            {
+                *cell = SmolStr::from(ch.to_string());
+            }
+        }
+        for changed in [0, 1, 60] {
+            let mut second = first.clone();
+            second.cursor = Some((0, 1));
+            for row in second.rows.iter_mut().take(changed) {
+                let row = Arc::make_mut(row);
+                row.generation += 1;
+                row.cells[0] = "X".into();
+            }
+            let mut terminal = TerminalFrameCache::default();
+            let mut rasters = GlyphCache::new();
+            let now = Instant::now();
+            let mut samples = Vec::new();
+            let mut warmup_misses = 0;
+            for i in 0..110 {
+                let snap = if i % 2 == 0 { &first } else { &second };
+                let snap = snap.clone();
+                let start = Instant::now();
+                let frame = terminal.prepare_frame(
+                    TabId(1),
+                    snap,
+                    vec![],
+                    now,
+                    now,
+                    TerminalFrameMode::Live,
+                );
+                paint_frame(
+                    &mut pixels,
+                    size,
+                    &mut fonts,
+                    &mut rasters,
+                    &mut terminal.shaped,
+                    frame,
+                    TerminalFrameMode::Live,
+                    now,
+                    false,
+                    None,
+                    None,
+                    &Overlays::default().resolve(),
+                    StartupChrome::default(),
+                );
+                std::hint::black_box(&pixels);
+                if i == 9 {
+                    warmup_misses = terminal.shaped.benchmark_stats().0;
+                }
+                if i >= 10 {
+                    samples.push(start.elapsed());
+                }
+            }
+            samples.sort_unstable();
+            let (misses, bytes) = terminal.shaped.benchmark_stats();
+            eprintln!(
+                "200x60 moving cursor, {changed} changed rows: median {:?}, p95 {:?}, {} rows \
+                 shaped/frame, {bytes} glyph bytes retained",
+                samples[50],
+                samples[94],
+                (misses - warmup_misses) / samples.len()
+            );
+        }
+    }
 
     #[test]
     fn scaled_wallpaper_uses_the_frame_sequence_dimensions_dimming_and_backing() {
@@ -1962,6 +2051,7 @@ mod tests {
                 winit::dpi::PhysicalSize::new(16, 8),
                 &mut fonts,
                 &mut GlyphCache::new(),
+                &mut ShapedRows::default(),
                 frame,
                 TerminalFrameMode::Live,
                 Instant::now(),
@@ -2037,6 +2127,7 @@ mod tests {
             winit::dpi::PhysicalSize::new(32, 16),
             &mut fonts,
             &mut GlyphCache::new(),
+            &mut ShapedRows::default(),
             frame,
             TerminalFrameMode::Live,
             Instant::now(),
@@ -2091,6 +2182,7 @@ mod tests {
                 size,
                 &mut fonts,
                 &mut glyph_cache,
+                &mut ShapedRows::default(),
                 build_startup_frame(snap.clone(), Vec::new(), 0, Duration::ZERO),
                 TerminalFrameMode::Live,
                 app_started,
@@ -2130,6 +2222,7 @@ mod tests {
                 winit::dpi::PhysicalSize::new(WIDTH as u32, height as u32),
                 &mut fonts,
                 &mut glyph_cache,
+                &mut ShapedRows::default(),
                 build_startup_frame(snap.as_ref().clone(), Vec::new(), 0, Duration::ZERO),
                 TerminalFrameMode::Live,
                 Instant::now(),
@@ -2177,6 +2270,7 @@ mod tests {
             winit::dpi::PhysicalSize::new(WIDTH as u32, HEIGHT as u32),
             &mut fonts,
             &mut GlyphCache::new(),
+            &mut ShapedRows::default(),
             build_startup_frame(snap, Vec::new(), 0, Duration::ZERO),
             TerminalFrameMode::Live,
             Instant::now(),
@@ -2228,6 +2322,7 @@ mod tests {
             winit::dpi::PhysicalSize::new(WIDTH as u32, HEIGHT as u32),
             &mut fonts,
             &mut GlyphCache::new(),
+            &mut ShapedRows::default(),
             build_startup_frame(snap, Vec::new(), 0, Duration::ZERO),
             TerminalFrameMode::Live,
             Instant::now(),
@@ -2279,6 +2374,7 @@ mod tests {
             winit::dpi::PhysicalSize::new(WIDTH as u32, HEIGHT as u32),
             &mut fonts,
             &mut GlyphCache::new(),
+            &mut ShapedRows::default(),
             build_startup_frame(snap, Vec::new(), 0, Duration::ZERO),
             TerminalFrameMode::Live,
             Instant::now(),
@@ -2344,6 +2440,7 @@ mod tests {
             winit::dpi::PhysicalSize::new(width as u32, height as u32),
             &mut fonts,
             &mut GlyphCache::new(),
+            &mut ShapedRows::default(),
             frame,
             TerminalFrameMode::Live,
             Instant::now(),
@@ -2397,6 +2494,7 @@ mod tests {
                 winit::dpi::PhysicalSize::new(width as u32, height as u32),
                 &mut fonts,
                 &mut GlyphCache::new(),
+                &mut ShapedRows::default(),
                 build_startup_frame(snap.clone(), Vec::new(), 0, Duration::ZERO),
                 TerminalFrameMode::Live,
                 Instant::now(),

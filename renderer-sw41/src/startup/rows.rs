@@ -15,7 +15,6 @@ use renderer41::paint::pixel_edge;
 use renderer41::paint::resolve_painted_cell;
 use renderer41::paint::text_cursor;
 use renderer41::paint::visible_row_cols;
-use renderer41::text::collect_row_glyphs;
 use renderer41::text::drcs_geometry_class;
 use renderer41::text::raster_glyph_x;
 use renderer41::text::raster_terminal_glyph_y;
@@ -30,6 +29,7 @@ use super::raster::fill_rect_rgba;
 use super::raster::pack_rgb;
 use super::raster::rect_from_edges;
 use super::raster::rect_i32;
+use super::shaped_rows::ShapedRows;
 
 pub(super) struct RowPaint<'a> {
     pub(super) snap: &'a TermSnapshot,
@@ -185,6 +185,7 @@ pub(super) fn paint_content(
     cursor: Option<&VisibleCursor>,
     font_system: &mut FontSystem,
     glyph_cache: &mut GlyphCache,
+    shaped: &mut ShapedRows,
     blink_off: bool,
     rapid_blink_off: bool,
 ) {
@@ -196,6 +197,7 @@ pub(super) fn paint_content(
         has_wallpaper,
     } = *paint;
     let baseline = font_system.baseline_offset();
+    shaped.begin_frame(snap, font_system);
     let drcs = drcs_geometry_class(snap).map(|geometry| font41::DrcsContext {
         geometry,
         glyphs: &snap.drcs_glyphs,
@@ -223,11 +225,10 @@ pub(super) fn paint_content(
             continue;
         }
         paint_decorations(buffer, paint, &drawable, blink_off, rapid_blink_off);
-        let glyphs = collect_row_glyphs(
+        let glyphs = shaped.glyphs(
             font_system,
             snap,
             row,
-            row.screen_row,
             visible_cols,
             block_cursor,
             blink_off,
@@ -486,6 +487,7 @@ mod tests {
                 None,
                 &mut fonts,
                 &mut glyph_cache,
+                &mut ShapedRows::default(),
                 slow_off,
                 rapid_off,
             );
@@ -535,6 +537,7 @@ mod tests {
             None,
             &mut fonts,
             &mut glyph_cache,
+            &mut ShapedRows::default(),
             false,
             false,
         );
