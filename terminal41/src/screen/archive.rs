@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -38,6 +39,8 @@ pub(crate) fn command_block_rendered_rows_len(block: &CommandBlock) -> usize {
 #[derive(Debug, Default)]
 pub(crate) struct CommandArchive {
     blocks: VecDeque<CommandBlock>,
+    // Avoid scanning every completed command on each text-only publication.
+    has_images: OnceLock<bool>,
     /// Sum of retained block heights, including one separator per block.
     rendered_rows: usize,
     /// Document row of the first retained block. Advance it on eviction so
@@ -57,6 +60,12 @@ struct ArchivedKittyAnchors {
 }
 
 impl CommandArchive {
+    pub(crate) fn has_images(&self) -> bool {
+        *self
+            .has_images
+            .get_or_init(|| self.blocks.iter().any(|block| !block.images.is_empty()))
+    }
+
     pub(crate) fn blocks(&self) -> &VecDeque<CommandBlock> {
         &self.blocks
     }
@@ -101,6 +110,9 @@ impl CommandArchive {
         finished: Option<ReflowPosition>,
     ) {
         let prompt_markers = command_block_prompt_markers(&grid);
+        if !images.is_empty() {
+            self.has_images = OnceLock::from(true);
+        }
         let block = CommandBlock {
             base: self.row_base + self.rendered_rows as u64,
             grid,
@@ -137,7 +149,13 @@ impl CommandArchive {
         if evicted_blocks == 0 {
             return false;
         }
-        self.blocks.drain(..evicted_blocks);
+        if self
+            .blocks
+            .drain(..evicted_blocks)
+            .any(|block| !block.images.is_empty())
+        {
+            self.has_images.take();
+        }
         self.rendered_rows -= evicted_rows;
         self.row_base += evicted_rows as u64;
         *self.kitty_anchors.get_mut() = None;
@@ -146,6 +164,7 @@ impl CommandArchive {
 
     pub(super) fn clear(&mut self) {
         self.blocks.clear();
+        self.has_images.take();
         self.rendered_rows = 0;
         *self.kitty_anchors.get_mut() = None;
     }
@@ -187,6 +206,7 @@ impl CommandArchive {
     ) -> Option<usize> {
         *self.kitty_anchors.get_mut() = None;
         let mut completed_rows = 0;
+        self.has_images.take();
         let mut new_top = None;
         for block in &mut self.blocks {
             block.base = self.row_base + completed_rows as u64;
@@ -227,6 +247,7 @@ impl CommandArchive {
     pub(crate) fn images_mut(
         &mut self
     ) -> impl DoubleEndedIterator<Item = &mut BTreeMap<u64, PlacedImage>> {
+        self.has_images.take();
         self.blocks.iter_mut().map(|block| &mut block.images)
     }
 

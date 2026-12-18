@@ -265,11 +265,7 @@ fn capture_visuals(
     snapshot.visuals.sticky_prompt = sticky_prompt_for_snapshot(terminal, snapshot).map(Arc::new);
     if screen.images.is_empty()
         && !terminal.kitty_images().has_virtual_placements()
-        && screen
-            .archive
-            .blocks()
-            .iter()
-            .all(|block| block.images.is_empty())
+        && !screen.archive.has_images()
     {
         return;
     }

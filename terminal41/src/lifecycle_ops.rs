@@ -1769,6 +1769,7 @@ mod tests {
 
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"old\r\nrow\r\nlast");
+        assert!(!term.active.archive.has_images());
         let animated = place_test_image(&mut term, 0, 0, 16);
         place_test_image(&mut term, 0, 0, 16);
         let frame_delay = Duration::from_millis(100);
@@ -1798,6 +1799,7 @@ mod tests {
             .unwrap();
         term.active.images.get_mut(&animated).unwrap().image = replacement;
         term.process(b"\x1b]133;A\x07new\r\n1\r\n2\r\n3");
+        assert!(term.active.archive.has_images());
         assert_eq!(term.active.archive.blocks()[0].grid.rows.len(), 3);
         assert!(
             term.active.archive.blocks()[0]
@@ -1829,6 +1831,10 @@ mod tests {
         assert_eq!(image.clip_bottom_row, Some(1));
         assert_eq!(image.frame_index, 1);
         assert_eq!(image.next_frame_in, Some(frame_delay));
+        for images in term.active.archive.images_mut() {
+            images.clear();
+        }
+        assert!(!term.active.archive.has_images());
     }
 
     #[test]
