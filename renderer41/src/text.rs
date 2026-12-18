@@ -473,8 +473,7 @@ pub fn collect_row_glyphs(
             let synth_bold = wants_bold && font_system.needs_synthetic_bold(sg.font_index);
             let synth_italic = wants_italic && !font_system.font_is_italic(sg.font_index);
 
-            let painted =
-                resolve_painted_cell(snap, snap_row, row, u32::from(col), block_cursor, false);
+            let [alpha, red, green, blue] = foregrounds[usize::from(col)].to_be_bytes();
 
             collected.push(CollectedGlyph {
                 fills_cell: font41::is_cell_graphic(sg.font_index)
@@ -488,7 +487,7 @@ pub fn collect_row_glyphs(
                 x_scale: sg.x_scale,
                 x_offset: x + sg.x_offset,
                 y_offset: sg.y_offset,
-                fg: painted.fg,
+                fg: palette::Srgba::new(red, green, blue, alpha),
                 synth_bold,
                 synth_italic,
                 layout,
@@ -830,6 +829,23 @@ mod tests {
         .unwrap();
         assert!(draw.start >= 0.0 && draw.end <= width);
         assert!(samples.start <= ink_left + 0.001 && samples.end >= ink_right - 0.001);
+    }
+
+    #[test]
+    fn glyphs_keep_resolved_colors_at_their_origin_columns() {
+        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b[38;2;17;83;149mA \x1b[2mBC");
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        let row = &snap.rows[0];
+        let cursor = Some((0, 3));
+        let glyphs = collect_row_glyphs(&mut fonts, snap, row, 0, 4, cursor, false, false);
+        assert!(glyphs.iter().any(|glyph| glyph.col == 3));
+        for glyph in glyphs {
+            let expected = resolve_painted_cell(snap, row, 0, glyph.col.into(), cursor, false);
+            assert_eq!(glyph.fg, expected.fg);
+        }
     }
 
     #[test]
