@@ -1,0 +1,684 @@
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use parking_lot::Mutex;
+use rusqlite::Connection;
+use rusqlite::ErrorCode;
+use rusqlite::OpenFlags;
+use rusqlite::Transaction;
+use rusqlite::TransactionBehavior;
+
+use crate::HistoryError;
+use crate::HistoryStore;
+
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(250);
+#[derive(Debug)]
+pub(super) struct HeldLock(fs::File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        // On Unix a child between fork and exec can briefly inherit this
+        // descriptor. Release ownership even if that copy is still open.
+        let _ = self.0.unlock();
+    }
+}
+
+pub fn open(path: &Path) -> Result<HistoryStore, HistoryError> {
+    open_with_recovery(path, false)
+}
+
+fn open_store(path: &Path) -> Result<(Connection, Connection), HistoryError> {
+    #[cfg(unix)]
+    create_private_database(path)?;
+    let writer = open_connection(path)?;
+    initialize_schema(&writer)?;
+    let reader = open_connection(path)?;
+    Ok((reader, writer))
+}
+
+fn prepare_parent(
+    path: &Path,
+    private_parent: bool,
+) -> Result<(), HistoryError> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(parent)?;
+        #[cfg(unix)]
+        if private_parent {
+            restrict_permissions(&fs::File::open(parent)?, 0o700)?;
+        }
+        #[cfg(not(unix))]
+        let _ = private_parent;
+    }
+    Ok(())
+}
+
+/// Preserve a corrupt database and its sidecars, then open a fresh database.
+/// On Unix, restrict access to the database directory as well as the file.
+/// Call this only for a dedicated directory owned by the application.
+/// Returns a `WouldBlock` I/O error if another process is opening the database,
+/// or if recovery is needed while another store is still using it.
+pub fn open_recovering(path: &Path) -> Result<HistoryStore, HistoryError> {
+    open_with_recovery(path, true)
+}
+
+fn open_with_recovery(
+    path: &Path,
+    recover: bool,
+) -> Result<HistoryStore, HistoryError> {
+    open_with(path, recover, open_store)
+}
+
+fn open_with(
+    path: &Path,
+    recover: bool,
+    mut open_store: impl FnMut(&Path) -> Result<(Connection, Connection), HistoryError>,
+) -> Result<HistoryStore, HistoryError> {
+    prepare_parent(path, recover)?;
+    let open_lock = lock_file(path, ".open.lock")?;
+    if recover {
+        try_lock_result(open_lock.try_lock())?;
+    } else {
+        open_lock.lock()?;
+    }
+    let _open_lock = HeldLock(open_lock);
+    let live_lock = HeldLock(lock_file(path, ".live.lock")?);
+    // The open lock prevents another opener from acquiring a shared lock
+    // between quarantine and taking our lifetime lock.
+    let (reader, writer) = match open_store(path) {
+        Err(HistoryError::Database(rusqlite::Error::SqliteFailure(error, _)))
+            if recover
+                && matches!(
+                    error.code,
+                    ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+                ) =>
+        {
+            try_lock_result(live_lock.0.try_lock())?;
+            quarantine_database(path)?;
+            let connections = open_store(path)?;
+            live_lock.0.unlock()?;
+            connections
+        }
+        result => result?,
+    };
+    try_lock_result(live_lock.0.try_lock_shared())?;
+    Ok(HistoryStore {
+        reader: Arc::new(Mutex::new(reader)),
+        writer: Arc::new(Mutex::new(writer)),
+        _live_lock: Arc::new(live_lock),
+    })
+}
+
+fn lock_file(
+    path: &Path,
+    suffix: &str,
+) -> std::io::Result<fs::File> {
+    let mut lock_name = path.as_os_str().to_owned();
+    lock_name.push(suffix);
+    fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_name)
+}
+
+fn try_lock_result(result: Result<(), std::fs::TryLockError>) -> std::io::Result<()> {
+    result.map_err(|error| match error {
+        std::fs::TryLockError::WouldBlock => std::io::ErrorKind::WouldBlock.into(),
+        std::fs::TryLockError::Error(error) => error,
+    })
+}
+
+fn quarantine_database(path: &Path) -> Result<(), HistoryError> {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let backup = path.with_extension(format!("corrupt-{}-{nonce}", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&backup)?;
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(&backup)?;
+    let mut moved = Vec::new();
+    for suffix in ["-wal", "-shm", ""] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let source = PathBuf::from(name);
+        let target = backup.join(
+            source
+                .file_name()
+                .ok_or(std::io::ErrorKind::InvalidInput)
+                .map_err(std::io::Error::from)?,
+        );
+        match fs::rename(&source, &target) {
+            Ok(()) => moved.push((source, target)),
+            Err(error) if !suffix.is_empty() && error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                for (source, target) in moved.into_iter().rev() {
+                    let _ = fs::rename(target, source);
+                }
+                return Err(error.into());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn create_private_database(path: &Path) -> Result<(), HistoryError> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    // Closing a descriptor for an existing database releases this process's
+    // POSIX record locks on the inode, including locks held by SQLite.
+    match fs::File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.into()),
+    }
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "history database is not a regular file",
+        )
+        .into());
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn restrict_permissions(
+    file: &fs::File,
+    private_mode: u32,
+) -> Result<(), HistoryError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if file.metadata()?.permissions().mode() & 0o077 != 0 {
+        file.set_permissions(fs::Permissions::from_mode(private_mode))?;
+    }
+    Ok(())
+}
+
+fn open_connection(path: &Path) -> Result<Connection, HistoryError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    #[cfg(not(unix))]
+    let flags = flags | OpenFlags::SQLITE_OPEN_CREATE;
+    let conn = Connection::open_with_flags(path, flags)?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    conn.execute_batch(
+        "\
+        PRAGMA synchronous = NORMAL;
+        PRAGMA foreign_keys = ON;
+        PRAGMA secure_delete = ON;
+        ",
+    )?;
+    Ok(conn)
+}
+
+fn initialize_schema(conn: &Connection) -> Result<(), HistoryError> {
+    const SCHEMA_VERSION: u32 = 3;
+    let version = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(HistoryError::UnsupportedSchema(version));
+    }
+    let transaction = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    let version = transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(HistoryError::UnsupportedSchema(version));
+    }
+    transaction.execute_batch(
+        "\
+        CREATE TABLE IF NOT EXISTS commands_by_cwd (
+            id INTEGER PRIMARY KEY,
+            cwd_key TEXT NOT NULL,
+            display_cwd TEXT NOT NULL,
+            command TEXT NOT NULL,
+            submitted_millis INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS commands_by_cwd_insertion_order
+            ON commands_by_cwd (cwd_key, id DESC);
+
+        CREATE TABLE IF NOT EXISTS commands_global (
+            id INTEGER PRIMARY KEY,
+            cwd_key TEXT NOT NULL,
+            display_cwd TEXT NOT NULL,
+            command TEXT NOT NULL,
+            submitted_millis INTEGER NOT NULL
+        );
+        ",
+    )?;
+    if version < 2 {
+        // A replacement character may be literal or stand for any invalid
+        // byte sequence. Keep these entries available to global history and
+        // explicit deletion without attributing them to a live directory.
+        transaction.execute_batch(
+            "UPDATE commands_by_cwd SET cwd_key = char(0) || 'legacy:' || cwd_key
+                 WHERE instr(cwd_key, char(65533)) > 0 OR instr(cwd_key, char(0)) > 0;
+             UPDATE commands_global SET cwd_key = char(0) || 'legacy:' || cwd_key
+                 WHERE instr(cwd_key, char(65533)) > 0 OR instr(cwd_key, char(0)) > 0;",
+        )?;
+    }
+    if version < 3 {
+        transaction.execute_batch(
+            "ALTER TABLE commands_by_cwd ADD COLUMN submission_order INTEGER;
+             ALTER TABLE commands_global ADD COLUMN submission_order INTEGER;
+             CREATE UNIQUE INDEX commands_global_submission_order
+                 ON commands_global (submission_order) WHERE submission_order IS NOT NULL;
+             DROP INDEX IF EXISTS commands_by_cwd_recent;
+             DROP INDEX IF EXISTS commands_global_recent;",
+        )?;
+        // Rewriting the same version changes data_version on other connections.
+        transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
+    // These indexes also apply to existing version 3 databases. Older builds
+    // can still use the same tables and schema version.
+    transaction.execute_batch(
+        "CREATE INDEX IF NOT EXISTS commands_by_cwd_entry_key
+             ON commands_by_cwd (cwd_key, command);
+         CREATE INDEX IF NOT EXISTS commands_global_entry_key
+             ON commands_global (cwd_key, command);",
+    )?;
+    transaction.commit()?;
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::params;
+
+    use super::*;
+    use crate::DirectoryKey;
+    use crate::HistoryQuery;
+    use crate::all_commands;
+    use crate::clear_cwd;
+    use crate::delete_entries;
+    use crate::external_data_version;
+    use crate::path_to_string;
+    use crate::recent_commands;
+    use crate::tests::commands;
+    use crate::tests::store_at;
+    use crate::tests::stored_commands;
+    use crate::tests::temp_root;
+
+    #[test]
+    fn recovering_open_defers_replacement_until_the_last_store_closes() {
+        use std::io::BufRead;
+        use std::io::Write;
+        use std::process::Stdio;
+
+        const CHILD_DATABASE: &str = "TERM41_TEST_LIVE_HISTORY_DATABASE";
+        if let Some(path) = std::env::var_os(CHILD_DATABASE) {
+            let store = open(Path::new(&path)).unwrap();
+            println!("history store is live");
+            std::io::stdout().flush().unwrap();
+            std::io::stdin()
+                .lock()
+                .read_line(&mut String::new())
+                .unwrap();
+            drop(store);
+            return;
+        }
+
+        let root = temp_root("recovering_open_defers_replacement");
+        let path = root.join("history.sqlite3");
+        let store = open(&path).unwrap();
+        let clone = store.clone();
+        let other = open_recovering(&path).unwrap();
+        drop((store, other));
+        let injected_open = || {
+            let mut first = true;
+            open_with(&path, true, |path| {
+                if std::mem::take(&mut first) {
+                    Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT),
+                        None,
+                    )
+                    .into())
+                } else {
+                    open_store(path)
+                }
+            })
+        };
+        assert!(matches!(
+            injected_open(),
+            Err(HistoryError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert!(
+            fs::read_dir(&root)
+                .unwrap()
+                .all(|entry| !entry.unwrap().path().is_dir())
+        );
+        drop(clone);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "database::tests::recovering_open_defers_replacement_until_the_last_store_closes",
+                "--nocapture",
+            ])
+            .env(CHILD_DATABASE, &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        assert!(
+            (&mut stdout)
+                .lines()
+                .any(|line| line.unwrap().contains("history store is live"))
+        );
+        assert!(matches!(
+            injected_open(),
+            Err(HistoryError::Io(error)) if error.kind() == std::io::ErrorKind::WouldBlock
+        ));
+        assert!(
+            fs::read_dir(&root)
+                .unwrap()
+                .all(|entry| !entry.unwrap().path().is_dir())
+        );
+        drop(stdin);
+        std::io::copy(&mut stdout, &mut std::io::sink()).unwrap();
+        assert!(child.wait().unwrap().success());
+        injected_open().unwrap();
+        assert!(
+            fs::read_dir(&root)
+                .unwrap()
+                .any(|entry| entry.unwrap().path().is_dir())
+        );
+    }
+
+    #[test]
+    fn recovering_open_preserves_corrupt_history() {
+        let root = temp_root("recovering_open_preserves_corrupt_history");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("history.sqlite3");
+        let contents = b"not a history database";
+        fs::write(&path, contents).unwrap();
+
+        let _store = open_recovering(&path).unwrap();
+        let backup = fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.is_dir())
+            .unwrap();
+        assert_eq!(fs::read(backup.join("history.sqlite3")).unwrap(), contents);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovering_open_rejects_a_fifo_without_a_reader() {
+        let root = temp_root("recovering_open_rejects_fifo");
+        let path = root.join("history.sqlite3");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (send, receive) = std::sync::mpsc::channel();
+        let fifo = path.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(open_recovering(&fifo));
+        });
+        let result = receive.recv_timeout(Duration::from_secs(5));
+        assert!(matches!(result.unwrap(), Err(HistoryError::Io(_))));
+        let fifo_reader = rustix::fs::open(
+            &path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        assert!(matches!(
+            open_recovering(&path),
+            Err(HistoryError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData
+        ));
+        drop(fifo_reader);
+        fs::remove_file(&path).unwrap();
+        drop(open_recovering(&path).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovering_open_restricts_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("recovering_open_restricts_existing_permissions");
+        let path = root.join("history.sqlite3");
+        drop(open(&path).unwrap());
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let _store = open_recovering(&path).unwrap();
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_history_preserves_existing_sqlite_locks() {
+        const CHILD_DATABASE: &str = "TERM41_TEST_LOCKED_SQLITE_DATABASE";
+        if let Some(path) = std::env::var_os(CHILD_DATABASE) {
+            let conn = Connection::open(path).unwrap();
+            conn.busy_timeout(Duration::ZERO).unwrap();
+            let error = conn.execute_batch("BEGIN IMMEDIATE").unwrap_err();
+            assert_eq!(error.sqlite_error_code(), Some(ErrorCode::DatabaseBusy));
+            return;
+        }
+
+        let root = temp_root("opening_history_preserves_existing_sqlite_locks");
+        let path = root.join("history.sqlite3");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("PRAGMA journal_mode = DELETE; BEGIN EXCLUSIVE")
+            .unwrap();
+
+        let Err(error) = open(&path) else {
+            panic!("history open succeeded while an exclusive transaction was active");
+        };
+        assert!(error.is_busy(), "{error:?}");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "database::tests::opening_history_preserves_existing_sqlite_locks",
+            ])
+            .env(CHILD_DATABASE, &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        conn.execute_batch("ROLLBACK").unwrap();
+        drop(conn);
+        drop(open(&path).unwrap());
+    }
+
+    #[test]
+    fn migrations_keep_legacy_ambiguous_keys_out_of_directory_deletion() {
+        let root = temp_root("legacy_directory_keys");
+        let regular = root.join("regular");
+        let ambiguous = root.join("ambiguous\u{fffd}");
+        fs::create_dir_all(&regular).unwrap();
+        fs::create_dir_all(&ambiguous).unwrap();
+        let path = root.join("history.sqlite3");
+        let store = open(&path).unwrap();
+        store_at(&store, "ordinary", regular.clone(), 1);
+        store_at(&store, "ambiguous", ambiguous.clone(), 2);
+        store
+            .writer
+            .lock()
+            .execute_batch(
+                "DROP INDEX commands_global_submission_order;
+                 ALTER TABLE commands_by_cwd DROP COLUMN submission_order;
+                 ALTER TABLE commands_global DROP COLUMN submission_order;
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        drop(store);
+
+        let store = open(&path).unwrap();
+        let cwd_only = |cwd| HistoryQuery {
+            include_global_fallback: false,
+            ..HistoryQuery::cwd(cwd, 10)
+        };
+        assert_eq!(
+            commands(recent_commands(&store, cwd_only(regular)).unwrap()),
+            ["ordinary"]
+        );
+        assert!(
+            recent_commands(&store, cwd_only(ambiguous.clone()))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(clear_cwd(&store, &ambiguous).unwrap().deleted_rows, 0);
+        let entries = all_commands(&store).unwrap();
+        assert_eq!(stored_commands(&entries), ["ambiguous", "ordinary"]);
+        assert_eq!(
+            delete_entries(&store, &[entries[0].key.clone()])
+                .unwrap()
+                .deleted_rows,
+            2
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn reopening_schema_two_keeps_insertion_order_and_refreshes_legacy_repeats() {
+        let root = temp_root("migrate_submission_order");
+        let path = root.join("history.sqlite3");
+        let cwd = root.join("cwd");
+        let cwd_key = DirectoryKey::resolve(&cwd).0;
+        let display = path_to_string(&cwd);
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE commands_by_cwd (
+                id INTEGER PRIMARY KEY, cwd_key TEXT NOT NULL, display_cwd TEXT NOT NULL,
+                command TEXT NOT NULL, submitted_millis INTEGER NOT NULL
+             );
+             CREATE TABLE commands_global (
+                id INTEGER PRIMARY KEY, cwd_key TEXT NOT NULL, display_cwd TEXT NOT NULL,
+                command TEXT NOT NULL, submitted_millis INTEGER NOT NULL
+             );
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        for (id, command, millis) in [(7, "old", 10_000), (8, "new", 5_000)] {
+            conn.execute(
+                "INSERT INTO commands_by_cwd VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, cwd_key, display, command, millis],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO commands_global VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id + 10, cwd_key, display, command, millis],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let store = open(&path).unwrap();
+        let global = HistoryQuery::cwd(root.join("other"), 2);
+        let entries = recent_commands(&store, global.clone()).unwrap();
+        assert_eq!(entries[0].submitted_at, UNIX_EPOCH + Duration::from_secs(5));
+        assert_eq!(commands(entries), ["new", "old"]);
+        assert_eq!(
+            stored_commands(&all_commands(&store).unwrap()),
+            ["new", "old"]
+        );
+        store_at(&store, "new", cwd, 1);
+        let entries = recent_commands(&store, global).unwrap();
+        assert_eq!(entries[0].submitted_at, UNIX_EPOCH + Duration::from_secs(1));
+        assert_eq!(commands(entries), ["new", "old"]);
+        let listed = all_commands(&store).unwrap();
+        assert_eq!(stored_commands(&listed), ["new", "old"]);
+        assert_eq!(
+            delete_entries(&store, &[listed[0].key.clone()])
+                .unwrap()
+                .deleted_rows,
+            2
+        );
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn incompatible_schema_does_not_change_database_journal_mode() {
+        let root = temp_root("incompatible_schema");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("history.sqlite3");
+        let connection = Connection::open(&path).unwrap();
+        connection.pragma_update(None, "user_version", 99).unwrap();
+        let journal_mode = |connection: &Connection| {
+            connection
+                .pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0))
+                .unwrap()
+        };
+        assert_eq!(journal_mode(&connection), "delete");
+        drop(connection);
+        assert!(matches!(
+            open(&path),
+            Err(HistoryError::UnsupportedSchema(99))
+        ));
+        let connection = Connection::open(path).unwrap();
+        assert_eq!(journal_mode(&connection), "delete");
+        assert_eq!(
+            connection
+                .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            99
+        );
+        drop(connection);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reopening_current_schema_does_not_change_another_stores_data_version() {
+        let root = temp_root("reopen_data_version");
+        let path = root.join("history.sqlite3");
+        let store = open(&path).unwrap();
+        let version = external_data_version(&store).unwrap();
+
+        let other = open(&path).unwrap();
+        assert_eq!(external_data_version(&store).unwrap(), version);
+
+        store_at(&other, "new command", root.clone(), 1);
+        assert_ne!(external_data_version(&store).unwrap(), version);
+        drop(other);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
