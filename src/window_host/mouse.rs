@@ -880,10 +880,7 @@ fn report_mouse_press_to_app(
     let pos = {
         let terminal = target.terminal.lock();
         let tracking = host::mouse_tracking_enabled(terminal.modes.mouse_tracking);
-        if let MouseReportScene::Stale { displayed_tracking } =
-            mouse_report_scene(target, &terminal)
-            && (tracking || displayed_tracking)
-        {
+        if mouse_report_scene(target, &terminal).blocks_local_input(tracking) {
             // A click intended for the application must not turn into a local
             // paste.
             return MouseHandling::Handled;
@@ -1743,6 +1740,15 @@ fn mouse_report_position_on_live_scene(
 enum MouseReportScene {
     Current,
     Stale { displayed_tracking: bool },
+}
+
+impl MouseReportScene {
+    fn blocks_local_input(
+        &self,
+        live_tracking: bool,
+    ) -> bool {
+        matches!(self, Self::Stale { displayed_tracking } if live_tracking || *displayed_tracking)
+    }
 }
 
 fn mouse_report_scene(

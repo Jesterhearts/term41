@@ -1223,7 +1223,19 @@ impl WindowHost {
                 self.mouse.wheel.reset();
                 self.cancel_overlay_mouse_press();
                 update_hovered_tab_bar_button(&self.render, None);
-                self.render.input_state.lock().image_hover_pointer = None;
+                {
+                    let mut state = self.render.input_state.lock();
+                    state.image_hover_pointer = None;
+                    if let Some(modal) = state.permission_modal.as_mut() {
+                        modal.hovered = None;
+                    }
+                    if let Some(menu) = state.tab_context_menu.as_mut() {
+                        menu.hovered_item = None;
+                    }
+                    if let Some(popup) = state.gutter_popup.as_mut() {
+                        popup.hovered_item = None;
+                    }
+                }
                 self.notify_interaction_changed();
                 return;
             }
@@ -1261,6 +1273,50 @@ impl WindowHost {
         }
         self.mouse.palette_pressed_row = None;
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cursor_exit_clears_overlay_hover_without_closing_overlays() {
+    use renderer41::GutterPopup;
+    use renderer41::PermissionChoice;
+    use renderer41::PermissionModal;
+    use renderer41::TabContextMenu;
+    use winit::event::DeviceId;
+
+    let (mut host, _) = super::headless_host();
+    let tab_id = TabId(1);
+    {
+        let mut state = host.render.input_state.lock();
+        let mut permission = PermissionModal::new("Clipboard access".into());
+        permission.hovered = Some(PermissionChoice::Deny);
+        state.permission_modal = Some(permission);
+        state.tab_context_menu = Some(TabContextMenu {
+            tab_id,
+            x: 0.0,
+            hovered_item: Some(0),
+        });
+        state.gutter_popup = Some(GutterPopup {
+            tab_id,
+            text: Default::default(),
+            anchor_x: 0.0,
+            anchor_y: 50.0,
+            duration_text: None,
+            hovered_item: Some(0),
+        });
+    }
+
+    host.handle_window_event(
+        WindowEvent::CursorLeft {
+            device_id: DeviceId::dummy(),
+        },
+        false,
+    );
+
+    let state = host.render.input_state.lock();
+    assert_eq!(state.permission_modal.as_ref().unwrap().hovered, None);
+    assert_eq!(state.tab_context_menu.as_ref().unwrap().hovered_item, None);
+    assert_eq!(state.gutter_popup.as_ref().unwrap().hovered_item, None);
 }
 
 #[cfg(test)]

@@ -13,12 +13,14 @@ use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
 
+use super::MouseReportScene;
 use super::PointerHit;
 use super::active_mouse_tab_is_presented;
-use super::app_mouse_report_position_for_target;
 use super::close_gutter_popup;
 use super::is_in_tab_bar;
 use super::mouse_modifiers;
+use super::mouse_report_position_on_live_scene;
+use super::mouse_report_scene;
 use super::pointer_hit_at;
 use crate::renderer::KittyInput;
 use crate::renderer::KittyKeyEventType;
@@ -214,16 +216,25 @@ fn scroll_terminal(
         let tracking = host::mouse_tracking_enabled(terminal.modes.mouse_tracking);
         let alternate_scroll =
             !tracking && terminal.modes.alternate_scroll && terminal.on_alt_screen();
-        let pos = if !mods.shift && (tracking || alternate_scroll) {
-            app_mouse_report_position_for_target(
-                target,
-                &terminal,
-                layout,
-                host.metrics.window_size.1,
-                host.mouse.pos,
-            )
-        } else {
+        let pos = if mods.shift {
             None
+        } else {
+            let scene = mouse_report_scene(target, &terminal);
+            if scene.blocks_local_input(tracking) {
+                host.mouse.wheel.reset();
+                return;
+            }
+            if matches!(scene, MouseReportScene::Current) && (tracking || alternate_scroll) {
+                mouse_report_position_on_live_scene(
+                    target,
+                    &terminal,
+                    layout,
+                    host.metrics.window_size.1,
+                    host.mouse.pos,
+                )
+            } else {
+                None
+            }
         };
         let destination = match (pos.is_some(), tracking) {
             (true, true) => WheelDestination::MouseTracking(tab),
@@ -572,6 +583,72 @@ mod destination_tests {
                 host.render.input_state.lock().toast.as_ref().unwrap().text,
                 "Terminal input was dropped: the queue is full"
             );
+        }
+    }
+
+    #[test]
+    fn stale_tracking_frames_cannot_send_wheel_reports_or_scroll_locally() {
+        use std::time::Duration;
+        use std::time::Instant;
+
+        use crate::session::PresentedTerminalScene;
+        use crate::window_host::test_support::capture_pty_input;
+        use crate::window_host::test_support::ready_echo_pty;
+
+        let tracking_on = b"\x1b[?1000;1006h";
+        let tracking_off = b"\x1b[?1000l";
+        for live_tracking in [false, true] {
+            let mut host = wheel_host();
+            let tab = TabId(1);
+            let mut term = scrollback();
+            if !live_tracking {
+                term.process(tracking_on);
+            }
+            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+            let present = |endpoint: &crate::window_host::InputEndpoint| {
+                let (_, snapshots) =
+                    terminal41::terminal_snapshot_buffer(&mut endpoint.terminal.lock());
+                endpoint.route.commit_presentation(PresentedTerminalScene {
+                    snapshot: snapshots.output_buffer().clone(),
+                    images: Default::default(),
+                    blink_sampled_at: Instant::now(),
+                });
+            };
+            present(&endpoint);
+            let modes = if live_tracking {
+                tracking_on.as_slice()
+            } else {
+                tracking_off.as_slice()
+            };
+            terminal41::TerminalProcessor::new()
+                .process_bytes(&mut endpoint.terminal.lock(), modes);
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            let tab_bar = renderer41::layout::tab_bar_height(16);
+            host.metrics.window_size = (80, tab_bar + 48);
+            host.mouse.pos.1 = f64::from(tab_bar + 8);
+
+            handle_mouse_wheel(&mut host, 0.0, 1.5, false);
+            assert_eq!(viewport_offset(&host, tab), 0);
+            let timeout = Duration::from_secs(5);
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
+
+            present(&host.input.endpoints[&tab]);
+            handle_mouse_wheel(&mut host, 0.0, 0.5, false);
+            assert_eq!(viewport_offset(&host, tab), 0);
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
+
+            handle_mouse_wheel(&mut host, 0.0, 0.5, false);
+            assert_eq!(viewport_offset(&host, tab), u32::from(!live_tracking));
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            let expected = if live_tracking {
+                b"\x1b[<64;2;1M|".as_slice()
+            } else {
+                b"|"
+            };
+            assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
         }
     }
 
