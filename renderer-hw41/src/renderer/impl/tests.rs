@@ -342,6 +342,9 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
     let started = Instant::now();
     let size = PhysicalSize::new(28, 396);
     let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
+    // The kiosk shell can make the window fill its output. This case only
+    // renders offscreen and needs 396 pixels to fit 24 rows at 16.5 pixels.
+    renderer.resize(size);
     let mut fonts = FontSystem::new(None, 16.0, 1);
     fonts.cell_width = 8;
     fonts.cell_height = 16;
@@ -351,8 +354,10 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
     let row = Arc::make_mut(&mut snap.rows[1]);
     row.prompt_start = true;
     row.exit_status = Some(0);
-    row.cells[0] = "\u{2580}".into();
-    row.cells[1] = "\u{2584}".into();
+    // Eighth blocks keep the sample centers off the glyph edges when a
+    // 16-pixel glyph is stretched to this 17-pixel row.
+    row.cells[0] = "\u{2594}".into(); // Upper 1/8.
+    row.cells[1] = "\u{2585}".into(); // Lower 5/8.
     row.fg.fill(palette::Srgb::new(255, 255, 255));
     row.fg_source.fill(terminal41::ColorSource::Direct);
     let layout = frame::frame_layout(&renderer, &fonts, &[], &snap);
@@ -414,12 +419,12 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
     for (y, scanline) in scanlines.iter().enumerate() {
         assert_eq!(
             scanline[12..20],
-            [(16..24).contains(&y); 8],
+            [(16..18).contains(&y); 8],
             "upper block at {y}"
         );
         assert_eq!(
             scanline[20..28],
-            [(24..33).contains(&y); 8],
+            [(22..33).contains(&y); 8],
             "lower block at {y}"
         );
     }
