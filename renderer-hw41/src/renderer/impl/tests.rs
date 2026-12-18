@@ -755,11 +755,11 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
         green.cell_x_offset = offset;
         render_frame(&mut renderer, snap, ms, std::slice::from_ref(&green));
         let mut encoder = renderer.device.create_command_encoder(&Default::default());
-        frame::encode_terminal_scene(
+        assert!(frame::encode_terminal_scene(
             &mut encoder,
             &view,
             &frame::TerminalScene::from_renderer(&renderer),
-        );
+        ));
         let pixels = read_terminal_pixels(&renderer, encoder, &target);
         for (x, &pixel) in pixels[0].iter().enumerate().take((2 * cell_w) as usize) {
             let mut rgba = match (

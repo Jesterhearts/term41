@@ -1015,7 +1015,7 @@ mod tests {
                             &uploads.terminal_decorations,
                         );
                     }
-                    encode_terminal_scene(
+                    assert!(encode_terminal_scene(
                         &mut encoder,
                         &view,
                         &TerminalScene {
@@ -1032,7 +1032,7 @@ mod tests {
                             uploads: &uploads,
                             wallpaper: has_wallpaper.then_some((&wall, &wallpaper, opacity)),
                         },
-                    );
+                    ));
                     let base = layer.surface_clear_color;
                     let base_pixel = if has_wallpaper {
                         [0, opacity, 0, opacity]
@@ -1063,6 +1063,50 @@ mod tests {
                 }
             }
         }
+
+        if stream_images {
+            assert_rejected_image_batch(
+                &TerminalScene {
+                    device: &device,
+                    queue: &queue,
+                    screen: &screen,
+                    background_pipeline: &bg,
+                    layer_pipeline: &layer_pipeline,
+                    glyph_pipeline: &glyph,
+                    image_pipeline: &image,
+                    glyph_atlas: &glyph_atlas,
+                    image_atlas: &image_atlas,
+                    layer: &layer,
+                    uploads: &uploads,
+                    wallpaper: None,
+                },
+                &view,
+            );
+        }
+    }
+
+    fn assert_rejected_image_batch(
+        scene: &super::super::frame::TerminalScene<'_>,
+        view: &wgpu::TextureView,
+    ) {
+        let buffer = scene.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = scene.device.create_command_encoder(&Default::default());
+        encoder.clear_buffer(&buffer, 0, None);
+        // The first overflow tile flushes this encoder. The destroyed buffer
+        // makes that submission fail while leaving the queue and target valid.
+        buffer.destroy();
+        let errors = scene.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        assert!(!super::super::frame::encode_terminal_scene(
+            &mut encoder,
+            view,
+            scene,
+        ));
+        assert!(pollster::block_on(errors.pop()).is_some());
     }
 
     fn paint_test_layer(

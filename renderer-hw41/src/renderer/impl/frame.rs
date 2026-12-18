@@ -622,7 +622,9 @@ pub(super) fn submit_scene(
         update_terminal_layer(renderer, &mut encoder);
     }
 
-    encode_terminal_scene(&mut encoder, view, &TerminalScene::from_renderer(renderer));
+    if !encode_terminal_scene(&mut encoder, view, &TerminalScene::from_renderer(renderer)) {
+        return false;
+    }
 
     // Finish drawing each layer's text before the next layer's backgrounds
     // so an opaque popup can cover a terminal overlay completely.
@@ -709,7 +711,7 @@ pub(super) fn encode_terminal_scene(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     scene: &TerminalScene<'_>,
-) {
+) -> bool {
     let draw_middle_image = scene.layer.ink.is_some() && scene.uploads.middle_image.is_drawable();
 
     {
@@ -724,13 +726,17 @@ pub(super) fn encode_terminal_scene(
         }
     }
 
-    submit_image_pass(scene, encoder, view, &scene.uploads.under_image);
+    if !submit_image_pass(scene, encoder, view, &scene.uploads.under_image) {
+        return false;
+    }
 
     if draw_middle_image {
         let mut pass = surface_content_pass(encoder, view);
         draw_cell_backgrounds(&mut pass, scene);
         drop(pass);
-        submit_image_pass(scene, encoder, view, &scene.uploads.middle_image);
+        if !submit_image_pass(scene, encoder, view, &scene.uploads.middle_image) {
+            return false;
+        }
     }
 
     {
@@ -762,7 +768,7 @@ pub(super) fn encode_terminal_scene(
         );
     }
 
-    submit_image_pass(scene, encoder, view, &scene.uploads.over_image);
+    submit_image_pass(scene, encoder, view, &scene.uploads.over_image)
 }
 
 fn draw_cell_backgrounds<'pass>(
@@ -944,15 +950,15 @@ fn submit_image_pass(
     encoder: &mut wgpu::CommandEncoder,
     view: &wgpu::TextureView,
     image_upload: &PageGeometryUpload<ImageVertex>,
-) {
+) -> bool {
     if !image_upload.is_drawable() {
-        return;
+        return true;
     }
     let Some(vertex_buffer) = image_upload.vertex_buffer.buffer() else {
-        return;
+        return false;
     };
     let Some(index_buffer) = image_upload.index_buffer.buffer() else {
-        return;
+        return false;
     };
 
     // Batches stay in back-to-front order. Submit earlier draws before
@@ -969,14 +975,14 @@ fn submit_image_pass(
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
             let commands = std::mem::replace(encoder, next_encoder).finish();
             let Some(submission_index) = scene.queue.submit([commands]) else {
-                return;
+                return false;
             };
             if let Err(error) = scene.device.poll(wgpu::PollType::Wait {
                 submission_index: Some(submission_index),
                 timeout: None,
             }) {
                 warn!("could not submit inline image batch: {error}");
-                return;
+                return false;
             }
             (
                 start + 1,
@@ -1006,6 +1012,7 @@ fn submit_image_pass(
         }
         start = end;
     }
+    true
 }
 
 fn draw_terminal_layer_quad<'pass>(
