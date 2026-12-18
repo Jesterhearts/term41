@@ -887,12 +887,18 @@ fn move_main_cursor(
             let (_, cols) = super::cursor_tab_columns(screen, viewport);
             for _ in 0..count.max(1) {
                 screen.cursor.col = next_tab_stop(&screen.tab_stops, screen.cursor.col, cols);
+                if screen.cursor.col == cols - 1 {
+                    break;
+                }
             }
         }
         CursorMove::BackwardTab(count) => {
             let (left, _) = super::cursor_tab_columns(screen, viewport);
             for _ in 0..count.max(1) {
                 screen.cursor.col = prev_tab_stop(&screen.tab_stops, screen.cursor.col, left);
+                if screen.cursor.col == left {
+                    break;
+                }
             }
         }
     }

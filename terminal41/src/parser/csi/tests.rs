@@ -749,6 +749,23 @@ fn cbt_moves_backward_n_tab_stops() {
 }
 
 #[test]
+fn large_tab_counts_stop_at_horizontal_margins() {
+    for setup in [
+        b"\x1b[?69h\x1b[3;22s".as_slice(),
+        b"\x1b[?69h\x1b[3;22s\x1b[3g",
+    ] {
+        let mut term = TestTerm::new(24, TEST_ROWS, 100, 16, 8);
+        term.process(setup);
+
+        term.process(b"\x1b[3;4H\x1b[65535I");
+        assert_eq!(term.cursor(), (2, 21));
+
+        term.process(b"\x1b[65535Z");
+        assert_eq!(term.cursor(), (2, 2));
+    }
+}
+
+#[test]
 fn tbc_3_clears_all_tab_stops() {
     let mut term = TestTerm::new(24, 4, 0, 16, 8);
     term.process(b"\x1b[1;5H\x1bH\r");

@@ -132,10 +132,15 @@ fn extend_predecessor(
     };
     let viewport = writer.viewport;
     let insert_mode = writer.insert_mode;
+    let cursor_col = screen.cursor.col;
     if let Some((text, width)) =
         extend_sized_predecessor(screen, viewport, target, cluster, insert_mode)
     {
-        set_target_last_char(screen, target, text, width);
+        if screen.cursor.col == cursor_col {
+            set_target_last_char_after_in_place_extension(screen, viewport, target, text, width);
+        } else {
+            set_target_last_char(screen, target, text, width);
+        }
         return true;
     }
 
@@ -157,7 +162,7 @@ fn extend_predecessor(
     let Some((text, width)) = try_extend_prev_main_cell(screen, viewport, cluster, false) else {
         return false;
     };
-    set_target_last_char(screen, target, text, width);
+    set_target_last_char_after_in_place_extension(screen, viewport, target, text, width);
     true
 }
 
@@ -941,6 +946,20 @@ mod tests {
                 &["A\u{0301}", "A\u{0301}"]
             );
             assert_eq!(term.cursor(), (0, 2));
+        }
+    }
+
+    #[test]
+    fn a_sized_accent_after_addressing_outside_the_margin_does_not_wrap() {
+        for base in ["A", "\x1b]66;w=1;A\x07"] {
+            let mut term = TestTerm::new(10, 4, 10, 16, 8);
+            term.process(b"\x1b[?69h\x1b[3;6s\x1b[6G");
+            term.process(base.as_bytes());
+            term.process("\x1b[7G\x1b]66;;\u{0301}\x07\x1b[6nX".as_bytes());
+
+            assert_eq!(term.take_pending_output(), b"\x1b[1;7R");
+            assert_eq!(&term.visible_row(0).cells()[5..7], &["A\u{0301}", "X"]);
+            assert_eq!(term.cursor(), (0, 7));
         }
     }
 
