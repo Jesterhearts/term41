@@ -137,11 +137,7 @@ pub(crate) fn apply_status_line_csi(
             status_erase_chars(status, count as usize);
         }
         StatusLineCsiAction::RepeatLastChar { count } => {
-            if let Some(last) = status.last_char.clone() {
-                for _ in 0..count {
-                    repeat_status_cell(screen, viewport, last.clone(), insert_mode, grapheme_mode);
-                }
-            }
+            repeat_status_cell(screen, viewport, count, insert_mode, grapheme_mode);
         }
     }
 }

@@ -578,21 +578,16 @@ fn apply_main_csi(
             );
         }
         MainCsiAction::RepeatLastChar { count } => {
-            if let Some(ch) = screen.last_char.clone() {
-                let insert = modes.insert_mode;
-                let view = screen::screen_viewport(screen, &viewport);
-                for _ in 0..count.max(1) {
-                    repeat_main_cell(
-                        screen,
-                        &view,
-                        ch.clone(),
-                        insert,
-                        preserve_top_origin_scrollback,
-                        modes.grapheme_mode,
-                        legacy_emoji_compatibility,
-                    );
-                }
-            }
+            let view = screen::screen_viewport(screen, &viewport);
+            repeat_main_cell(
+                screen,
+                &view,
+                count.max(1),
+                modes.insert_mode,
+                preserve_top_origin_scrollback,
+                modes.grapheme_mode,
+                legacy_emoji_compatibility,
+            );
         }
         // The action dispatcher has already mapped 22 to 2 on screens
         // that cannot move the erased display into scrollback.

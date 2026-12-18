@@ -159,7 +159,7 @@ pub(crate) fn put_char(
 pub(super) fn repeat_main_cell(
     screen: &mut Screen,
     viewport: &Viewport,
-    cell: PrintedCell,
+    count: u16,
     insert_mode: bool,
     preserve_top_origin_scrollback: bool,
     grapheme_mode: bool,
@@ -172,7 +172,7 @@ pub(super) fn repeat_main_cell(
         screen,
         viewport,
         target,
-        cell,
+        count,
         insert_mode,
         grapheme_mode,
         legacy_emoji_compatibility,
@@ -182,7 +182,7 @@ pub(super) fn repeat_main_cell(
 pub(super) fn repeat_status_cell(
     screen: &mut Screen,
     viewport: &Viewport,
-    cell: PrintedCell,
+    count: u16,
     insert_mode: bool,
     grapheme_mode: bool,
 ) {
@@ -190,7 +190,7 @@ pub(super) fn repeat_status_cell(
         screen,
         viewport,
         WriteTarget::Status,
-        cell,
+        count,
         insert_mode,
         grapheme_mode,
         false,
@@ -201,27 +201,42 @@ fn repeat_char(
     screen: &mut Screen,
     viewport: &Viewport,
     target: WriteTarget,
-    cell: PrintedCell,
+    count: u16,
     insert_mode: bool,
     grapheme_mode: bool,
     legacy_emoji_compatibility: bool,
 ) {
-    if !grapheme_mode
-        && legacy_emoji_compatibility
-        && is_legacy_emoji_zero_width_control(&cell.text)
-    {
+    let Some(cell) = target_last_char(screen, target).cloned() else {
+        return;
+    };
+    if !grapheme_mode {
         screen.charset.single_shift = None;
+    }
+    // OSC 66 can store a larger grapheme than an ordinary cell can hold.
+    if cell.text.len() > MAX_CELL_TEXT_BYTES {
         return;
     }
     let width = if grapheme_mode {
-        Some(cell.width)
+        cell.width
     } else {
-        screen.charset.single_shift = None;
+        if legacy_emoji_compatibility && is_legacy_emoji_zero_width_control(&cell.text) {
+            return;
+        }
         charset::graphic_width_override(&cell.text)
             .filter(|&width| width == cell.width)
             .or_else(|| legacy_emoji_scalar_width_override(&cell.text))
+            .unwrap_or_else(|| font41::drcs_cell_text(&cell.text).width())
     };
-    put_char_to_target(screen, viewport, target, cell.text, insert_mode, width);
+    for _ in 0..count {
+        put_char_to_target(
+            screen,
+            viewport,
+            target,
+            cell.text.clone(),
+            insert_mode,
+            Some(width),
+        );
+    }
 }
 
 pub(crate) fn translated_codepoint(
@@ -2093,6 +2108,34 @@ mod tests {
             &["\u{2500}\u{0301}", "\u{2500}\u{0301}", "\u{2500}"]
         );
         assert_eq!(term.cursor_col(), 3);
+    }
+
+    #[test]
+    fn repeat_respects_the_cell_byte_limit_after_sized_text() {
+        for mode in ["", "\x1b[?2027h"] {
+            for (base, copies) in [("\u{e9}", 2), ("\u{1e01}", 0)] {
+                let marks = "\u{301}".repeat((MAX_CELL_TEXT_BYTES - 2) / 2);
+                let text = format!("{base}{marks}");
+                let mut term = setup_term();
+                term.process(format!("{mode}\x1b]66;s=2;{text}\x07").as_bytes());
+                let col = term.cursor_col();
+                assert_eq!(col, 2);
+                term.process(b"\x1b[2b");
+                assert_eq!(term.cursor_col(), col + copies);
+                for i in 0..copies {
+                    assert_eq!(term.visible_row(0).cells()[(col + i) as usize], text);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_repeat_consumes_pending_single_shift_in_legacy_mode() {
+        let mut term = setup_term();
+        let marks = "\u{301}".repeat(MAX_CELL_TEXT_BYTES / 2);
+        term.process(format!("\x1b]66;s=2;a{marks}\x07").as_bytes());
+        term.process(b"\x1b*0\x1bN\x1b[2bq");
+        assert_eq!(term.visible_row(0).cells()[2], "q");
     }
 
     #[test]
