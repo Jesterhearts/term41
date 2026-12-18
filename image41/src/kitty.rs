@@ -167,14 +167,16 @@ impl KittyPlacementIndex {
         image_id: u32,
         placement_id: Option<u32>,
     ) {
-        let before = self.virtual_placements.len();
         if let Some(placement_id) = placement_id {
-            self.virtual_placements.remove(&(image_id, placement_id));
+            if self
+                .virtual_placements
+                .remove(&(image_id, placement_id))
+                .is_some()
+            {
+                self.mark_virtual_placements_changed();
+            }
         } else {
-            self.virtual_placements.retain(|&(id, _), _| id != image_id);
-        }
-        if self.virtual_placements.len() != before {
-            self.mark_virtual_placements_changed();
+            self.remove_matching_virtual_placements(|id| id == image_id);
         }
     }
 
@@ -183,9 +185,15 @@ impl KittyPlacementIndex {
         lo: u32,
         hi: u32,
     ) {
+        self.remove_matching_virtual_placements(|id| (lo..=hi).contains(&id));
+    }
+
+    fn remove_matching_virtual_placements(
+        &mut self,
+        mut remove: impl FnMut(u32) -> bool,
+    ) {
         let before = self.virtual_placements.len();
-        self.virtual_placements
-            .retain(|&(id, _), _| id < lo || id > hi);
+        self.virtual_placements.retain(|&(id, _), _| !remove(id));
         if self.virtual_placements.len() != before {
             self.mark_virtual_placements_changed();
         }
@@ -374,9 +382,12 @@ impl KittyImageStore {
             if count > MAX_STORED_IMAGES || bytes > max_storage_bytes {
                 return Err(KittyStoreError::StorageLimitExceeded);
             }
-            for (_, _, candidate) in candidates.into_iter().take(eviction_count) {
-                self.remove(candidate);
-            }
+            let evicted = candidates
+                .into_iter()
+                .take(eviction_count)
+                .map(|(_, _, candidate)| candidate)
+                .collect();
+            self.remove_batch(&evicted);
         }
         self.store(id, image, max_storage_bytes)
     }
@@ -545,6 +556,28 @@ impl KittyImageStore {
         self.remove_numbered_ids(|candidate| candidate == id);
     }
 
+    fn remove_batch(
+        &mut self,
+        ids: &HashSet<u32>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            if let Some(image) = self.images.remove(id) {
+                self.used_bytes = self.used_bytes.saturating_sub(image.storage_bytes());
+            }
+        }
+        {
+            let mut index = self.placements.0.write();
+            for id in ids {
+                index.image_generations.remove(id);
+            }
+            index.remove_matching_virtual_placements(|id| ids.contains(&id));
+        }
+        self.remove_numbered_ids(|id| ids.contains(&id));
+    }
+
     fn remove_numbered_ids(
         &mut self,
         mut remove: impl FnMut(u32) -> bool,
@@ -592,15 +625,11 @@ impl KittyImageStore {
         &mut self,
         referenced: &HashSet<u32>,
     ) {
-        let ids: Vec<u32> = self
-            .images
-            .keys()
-            .copied()
+        let ids = self
+            .image_ids()
             .filter(|id| !referenced.contains(id))
             .collect();
-        for id in ids {
-            self.remove(id);
-        }
+        self.remove_batch(&ids);
     }
 
     pub fn remove_oldest_except(
@@ -780,16 +809,85 @@ mod tests {
     }
 
     #[test]
-    fn image_store_removes_unreferenced_images() {
+    fn batch_eviction_preserves_protected_aliases_and_placements() {
         let mut store = KittyImageStore::new();
-        let image = DecodedImage::single_frame(2, 1, vec![0; 8]);
-        store.store(1, image.clone(), 16).unwrap();
-        store.store(2, image, 16).unwrap();
+        let numbered = parse_command(b"I=42,p=7");
+        let discarded_number = parse_command(b"I=43,p=8");
+        let pixel = DecodedImage::single_frame(1, 1, vec![255; 4]);
+        let budget = 16;
+        for (id, cmd) in [(1, &numbered), (2, &numbered), (3, &discarded_number)] {
+            store.store(id, pixel.clone(), budget).unwrap();
+            store.publish_transmission_number(cmd, id);
+            store.store_virtual_placement(id, cmd).unwrap();
+        }
+        let lookup = store.placement_lookup();
+        let generation = store.image_generation(1);
+        let placement = store.virtual_placement(1, 7).unwrap();
+        let revision = store.virtual_placement_revision();
 
-        store.remove_unreferenced(&HashSet::from([2]));
+        let three_pixels = DecodedImage::single_frame(3, 1, vec![0; 12]);
+        store
+            .store_with_eviction(
+                4,
+                three_pixels,
+                budget,
+                &HashSet::from([3]),
+                &HashSet::from([1]),
+            )
+            .unwrap();
 
-        assert!(store.get(1).is_none());
-        assert!(store.get(2).is_some());
+        let index = lookup.read();
+        assert_eq!(store.resolve_existing_id(&numbered), Some(1));
+        assert_eq!(store.resolve_existing_id(&discarded_number), None);
+        assert_eq!(index.image_generation(1), generation);
+        let surviving_placement = index.virtual_placement(1, 7).unwrap();
+        assert_eq!(surviving_placement.identity, placement.identity);
+        assert_eq!(surviving_placement.generation, placement.generation);
+        assert_ne!(index.virtual_revision(), revision);
+        for id in [2, 3] {
+            assert!(store.get(id).is_none());
+            assert_eq!(index.image_generation(id), 0);
+            assert!(index.virtual_placement(id, 0).is_none());
+        }
+        assert!(store.get(4).is_some());
+        assert!(!store.can_store(5, &pixel, budget));
+    }
+
+    #[test]
+    fn image_store_removes_unreferenced_images_and_their_metadata() {
+        let mut store = KittyImageStore::new();
+        let numbered = parse_command(b"I=42,p=7");
+        let discarded_number = parse_command(b"I=43,p=8");
+        let pixel = DecodedImage::single_frame(1, 1, vec![0; 4]);
+        let budget = 12;
+        for (id, cmd) in [(1, &numbered), (2, &numbered), (3, &discarded_number)] {
+            store.store(id, pixel.clone(), budget).unwrap();
+            store.publish_transmission_number(cmd, id);
+            store.store_virtual_placement(id, cmd).unwrap();
+        }
+        let generation = store.image_generation(1);
+        let placement = store.virtual_placement(1, 7).unwrap();
+        let revision = store.virtual_placement_revision();
+
+        store.remove_unreferenced(&HashSet::from([1]));
+
+        assert!(store.get(1).is_some());
+        assert_eq!(store.image_generation(1), generation);
+        assert_eq!(store.resolve_existing_id(&numbered), Some(1));
+        assert_eq!(store.resolve_existing_id(&discarded_number), None);
+        let surviving_placement = store.virtual_placement(1, 7).unwrap();
+        assert_eq!(surviving_placement.identity, placement.identity);
+        assert_eq!(surviving_placement.generation, placement.generation);
+        assert_ne!(store.virtual_placement_revision(), revision);
+        for id in [2, 3] {
+            assert!(store.get(id).is_none());
+            assert_eq!(store.image_generation(id), 0);
+            assert!(store.virtual_placement(id, 0).is_none());
+        }
+        store
+            .store(4, DecodedImage::single_frame(2, 1, vec![0; 8]), budget)
+            .unwrap();
+        assert!(!store.can_store(5, &pixel, budget));
     }
 
     #[test]
