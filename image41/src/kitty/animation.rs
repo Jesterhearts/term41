@@ -1,3 +1,5 @@
+use std::ops::Range;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -329,6 +331,17 @@ struct Rectangle {
     height: u32,
 }
 
+impl Rectangle {
+    fn row_bytes(
+        self,
+        row: u32,
+        image_width: u32,
+    ) -> Range<usize> {
+        let start = ((self.y + row) as usize * image_width as usize + self.x as usize) * 4;
+        start..start + self.width as usize * 4
+    }
+}
+
 fn validate_rectangle(
     rect: Rectangle,
     width: u32,
@@ -382,24 +395,37 @@ fn compose_pixels(
 ) {
     let source_pixels = &source.frames[0].pixels;
     for row in 0..src.height {
-        let src_start = ((src.y + row) as usize * source.width as usize + src.x as usize) * 4;
-        let dst_start = ((dst.y + row) as usize * width as usize + dst.x as usize) * 4;
-        let length = src.width as usize * 4;
-        let source_row = &source_pixels[src_start..src_start + length];
-        let destination_row = &mut destination[dst_start..dst_start + length];
-        if overwrite {
-            destination_row.copy_from_slice(source_row);
-        } else {
-            for (destination, source) in destination_row
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(source_row.as_chunks::<4>().0)
-            {
-                blend_pixel(destination, source);
-            }
+        let source_row = &source_pixels[src.row_bytes(row, source.width)];
+        let destination_row = &mut destination[dst.row_bytes(row, width)];
+        compose_row(destination_row, source_row, overwrite);
+    }
+}
+
+fn compose_row(
+    destination: &mut [u8],
+    source: &[u8],
+    overwrite: bool,
+) {
+    if overwrite {
+        destination.copy_from_slice(source);
+    } else {
+        for (destination, source) in destination
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(source.as_chunks::<4>().0)
+        {
+            blend_pixel(destination, source);
         }
     }
+}
+
+fn frame_pixels_mut(image: &mut DecodedImage) -> &mut [u8] {
+    // Kitty keeps playback timing outside the decoded pixel frame.
+    image.play_count = None;
+    let frame = &mut Arc::make_mut(&mut image.frames)[0];
+    frame.delay = Duration::ZERO;
+    &mut frame.pixels
 }
 
 impl KittyImageStore {
@@ -449,7 +475,7 @@ impl KittyImageStore {
     ) -> Result<u32, KittyAnimationError> {
         let image = self
             .images
-            .get(&id)
+            .get_mut(&id)
             .ok_or(KittyAnimationError::MissingImage)?;
         let width = image.root().width;
         let height = image.root().height;
@@ -468,9 +494,7 @@ impl KittyImageStore {
         } else {
             Some(frame_index(cmd.rows, image.frames.len())?)
         };
-        let base = if let Some(index) = target {
-            Some(index)
-        } else if cmd.columns != 0 {
+        let base = if target.is_none() && cmd.columns != 0 {
             Some(
                 frame_index(cmd.columns, image.frames.len())
                     .map_err(|_| KittyAnimationError::InvalidArgument)?,
@@ -485,39 +509,43 @@ impl KittyImageStore {
         {
             return Err(KittyAnimationError::StorageLimitExceeded);
         }
-        let mut pixels = match base {
-            Some(index) => image.frames[index].image.frames[0].pixels.clone(),
-            None => cmd.cell_y_offset.to_be_bytes().repeat(bytes / 4),
-        };
         let src = Rectangle {
             x: 0,
             y: 0,
             width: patch.width,
             height: patch.height,
         };
-        compose_pixels(&mut pixels, width, &patch, src, dst, cmd.cell_x_offset == 1);
-        let gap = frame_gap(
-            cmd.z_index,
-            target.map_or(DEFAULT_GAP, |index| image.frames[index].gap),
-        );
-        let frame = AnimationFrame {
-            image: DecodedImage::single_frame(width, height, pixels),
-            gap,
-            revision: self.next_generation,
-            identity: target.map_or(KittyFrameIdentity(self.next_generation), |index| {
-                image.frames[index].identity
-            }),
-        };
+        let overwrite = cmd.cell_x_offset == 1;
+        let revision = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        let image = self.images.get_mut(&id).unwrap();
-        image.update_generation = frame.revision;
+        image.update_generation = revision;
         settle_playback(image, now);
         let index = if let Some(index) = target {
-            image.frames[index] = frame;
+            let frame = &mut image.frames[index];
+            compose_pixels(
+                frame_pixels_mut(&mut frame.image),
+                width,
+                &patch,
+                src,
+                dst,
+                overwrite,
+            );
+            frame.gap = frame_gap(cmd.z_index, frame.gap);
+            frame.revision = revision;
             clamp_elapsed_to_gap(image, index, now);
             index
         } else {
-            image.frames.push(frame);
+            let mut pixels = match base {
+                Some(index) => image.frames[index].image.frames[0].pixels.clone(),
+                None => cmd.cell_y_offset.to_be_bytes().repeat(bytes / 4),
+            };
+            compose_pixels(&mut pixels, width, &patch, src, dst, overwrite);
+            image.frames.push(AnimationFrame {
+                image: DecodedImage::single_frame(width, height, pixels),
+                gap: frame_gap(cmd.z_index, DEFAULT_GAP),
+                revision,
+                identity: KittyFrameIdentity(revision),
+            });
             self.used_bytes += bytes;
             image.frames.len() - 1
         };
@@ -606,19 +634,31 @@ impl KittyImageStore {
         };
         validate_rectangle(src, width, height)?;
         validate_rectangle(dst, width, height)?;
-        if source == destination && rectangles_overlap(src, dst) {
-            return Err(KittyAnimationError::InvalidArgument);
+        if source == destination {
+            if rectangles_overlap(src, dst) {
+                return Err(KittyAnimationError::InvalidArgument);
+            }
+            let pixels = frame_pixels_mut(&mut image.frames[destination].image);
+            for row in 0..src.height {
+                let [source_row, destination_row] = pixels
+                    .get_disjoint_mut([src.row_bytes(row, width), dst.row_bytes(row, width)])
+                    .expect("validated disjoint rectangles");
+                compose_row(destination_row, source_row, cmd.no_move_cursor);
+            }
+        } else {
+            let [source_frame, destination_frame] = image
+                .frames
+                .get_disjoint_mut([source, destination])
+                .expect("validated distinct frame indices");
+            compose_pixels(
+                frame_pixels_mut(&mut destination_frame.image),
+                width,
+                &source_frame.image,
+                src,
+                dst,
+                cmd.no_move_cursor,
+            );
         }
-        let mut pixels = image.frames[destination].image.frames[0].pixels.clone();
-        compose_pixels(
-            &mut pixels,
-            width,
-            &image.frames[source].image,
-            src,
-            dst,
-            cmd.no_move_cursor,
-        );
-        image.frames[destination].image = DecodedImage::single_frame(width, height, pixels);
         image.frames[destination].revision = self.next_generation;
         image.update_generation = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);

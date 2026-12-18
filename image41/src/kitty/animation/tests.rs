@@ -89,15 +89,61 @@ fn composition_checks_bounds_and_overlap_before_mutation() {
         );
         assert_eq!(store.presentation(7, now).unwrap().revision, original);
     }
+    let original_pixels = pixels(&store, now).as_ptr();
     store
         .compose_frame(7, &parse_command(b"r=1,c=1,w=1,X=1,x=0"))
         .unwrap();
     assert_eq!(pixels(&store, now), [127, 0, 128, 255, 0, 0, 255, 128]);
+    assert_eq!(pixels(&store, now).as_ptr(), original_pixels);
+    let snapshot = store.presentation(7, now).unwrap().image.clone();
     store
         .compose_frame(7, &parse_command(b"r=1,c=1,w=1,X=1,x=0,C=1"))
         .unwrap();
     assert_eq!(pixels(&store, now), [0, 0, 255, 128, 0, 0, 255, 128]);
+    assert_eq!(
+        snapshot.frames[0].pixels,
+        [127, 0, 128, 255, 0, 0, 255, 128]
+    );
     assert_ne!(store.presentation(7, now).unwrap().revision, original);
+}
+
+#[test]
+fn frame_patches_reuse_unique_pixels_and_keep_retained_pixels() {
+    let now = Instant::now();
+    let mut store = store();
+    let identity = store.frame_identity(7, 1);
+    let original_pixels = pixels(&store, now).as_ptr();
+    assert_eq!(append(&mut store, [0, 255, 0, 255], "r=1", now), 1);
+    assert_eq!(pixels(&store, now).as_ptr(), original_pixels);
+
+    let snapshot = store.presentation(7, now).unwrap().image.clone();
+    let revision = store.presentation(7, now).unwrap().revision;
+    append(&mut store, [0, 0, 255, 255], "r=1", now);
+    assert_eq!(pixels(&store, now), [0, 0, 255, 255]);
+    assert_eq!(snapshot.frames[0].pixels, [0, 255, 0, 255]);
+    assert_ne!(store.presentation(7, now).unwrap().revision, revision);
+    assert_eq!(store.frame_identity(7, 1), identity);
+}
+
+#[test]
+fn cross_frame_composition_reuses_only_unique_destination_pixels() {
+    let now = Instant::now();
+    let mut store = store();
+    append(&mut store, [0, 255, 0, 255], "", now);
+    control(&mut store, "c=2", now);
+    let original_pixels = pixels(&store, now).as_ptr();
+    let compose = parse_command(b"r=1,c=2,C=1");
+    store.compose_frame(7, &compose).unwrap();
+    assert_eq!(pixels(&store, now), [255, 0, 0, 255]);
+    assert_eq!(pixels(&store, now).as_ptr(), original_pixels);
+
+    let snapshot = store.presentation(7, now).unwrap().image.clone();
+    append(&mut store, [0, 0, 255, 255], "r=1", now);
+    store.compose_frame(7, &compose).unwrap();
+    assert_eq!(pixels(&store, now), [0, 0, 255, 255]);
+    assert_eq!(snapshot.frames[0].pixels, [255, 0, 0, 255]);
+    control(&mut store, "c=1", now);
+    assert_eq!(pixels(&store, now), [0, 0, 255, 255]);
 }
 
 #[test]

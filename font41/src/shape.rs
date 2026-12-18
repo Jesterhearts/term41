@@ -415,6 +415,23 @@ fn shape_with_font_pass(
         {
             continue;
         }
+        if let Some(family) = styled_family
+            && !runs.iter().any(|run| {
+                let col_map = &inputs.col_map[run.clone()];
+                let Some((&first, &last)) = col_map.first().zip(col_map.last()) else {
+                    return false;
+                };
+                let columns = usize::from(first)..=usize::from(last);
+                styled_fallback_face(family, final_font_index, inputs.attrs[usize::from(first)])
+                    == font_idx
+                    && !all_visible_cells_covered(
+                        &inputs.cells[columns.clone()],
+                        &state.has_glyph[columns],
+                    )
+            })
+        {
+            continue;
+        }
 
         let Some(font_candidate) =
             load_font_candidate(font_idx, inputs.fonts, &font_system.final_font)
@@ -432,17 +449,11 @@ fn shape_with_font_pass(
             let Some((&first, &last)) = col_map.first().zip(col_map.last()) else {
                 continue;
             };
-            if let Some(family) = styled_family {
-                let attrs = inputs.attrs[first as usize];
-                let (preferred, _, _) = families::pick_variant(
-                    std::slice::from_ref(&family),
-                    final_font_index,
-                    attrs.contains(CellAttrs::BOLD),
-                    attrs.contains(CellAttrs::ITALIC),
-                );
-                if font_idx != preferred {
-                    continue;
-                }
+            if let Some(family) = styled_family
+                && styled_fallback_face(family, final_font_index, inputs.attrs[usize::from(first)])
+                    != font_idx
+            {
+                continue;
             }
             let columns = usize::from(first)..=usize::from(last);
             if !columns.clone().any(|col| {
@@ -811,6 +822,20 @@ fn fallback_font_order(
             .map(|idx| (idx, None)),
     );
     order
+}
+
+fn styled_fallback_face(
+    family: FamilyVariants,
+    final_font_index: usize,
+    attrs: CellAttrs,
+) -> usize {
+    let (index, _, _) = families::pick_variant(
+        std::slice::from_ref(&family),
+        final_font_index,
+        attrs.contains(CellAttrs::BOLD),
+        attrs.contains(CellAttrs::ITALIC),
+    );
+    index
 }
 
 fn may_supply_glyph(
@@ -1427,24 +1452,19 @@ mod tests {
     }
 
     #[test]
-    fn fallback_family_tries_bold_before_regular() {
+    fn fallback_family_loads_only_the_matching_bold_italic_face() {
         let mut fonts = FontSystem::new(None, 18.0, 1);
-        let regular = Arc::new(LazyFontFace::new(
-            fontdb::Source::Binary(Arc::new(crate::FAIRFAX_HD)),
-            0,
-            false,
-            false,
-            false,
-            false,
-        ));
-        let bold = Arc::new(LazyFontFace::new(
-            fontdb::Source::Binary(Arc::new(crate::FAIRFAX_HD)),
-            0,
-            false,
-            false,
-            true,
-            false,
-        ));
+        let fallback_faces =
+            [(false, false), (true, false), (false, true), (true, true)].map(|(bold, italic)| {
+                Arc::new(LazyFontFace::new(
+                    fontdb::Source::Binary(Arc::new(crate::FAIRFAX_HD)),
+                    0,
+                    false,
+                    false,
+                    bold,
+                    italic,
+                ))
+            });
         let absent = Arc::new(LazyFontFace::new(
             fontdb::Source::Binary(Arc::new(Vec::<u8>::new())),
             0,
@@ -1453,11 +1473,25 @@ mod tests {
             false,
             false,
         ));
-        let family = |regular, bold| FamilyVariants {
-            regular,
-            bold,
-            italic: None,
-            bold_italic: None,
+        let faces = FontSet {
+            faces: std::iter::once(absent)
+                .chain(fallback_faces.iter().cloned())
+                .collect(),
+            families: vec![
+                FamilyVariants {
+                    regular: 0,
+                    bold: None,
+                    italic: None,
+                    bold_italic: None,
+                },
+                FamilyVariants {
+                    regular: 1,
+                    bold: Some(2),
+                    italic: Some(3),
+                    bold_italic: Some(4),
+                },
+            ],
+            ..Default::default()
         };
         let cells = [SmolStr::new("A")];
         let mut glyphs = Vec::new();
@@ -1467,15 +1501,12 @@ mod tests {
                 cells: &cells,
                 row_text: "A",
                 col_map: &[0],
-                fonts: &FontSet {
-                    faces: vec![absent, regular, bold],
-                    ..Default::default()
-                },
-                family_variants: &[family(0, None), family(1, Some(2))],
+                fonts: &faces,
+                family_variants: &faces.families,
                 preferred: &[Some(0)],
                 wants_color: &[false],
                 private_use: &[false],
-                attrs: &[CellAttrs::BOLD],
+                attrs: &[CellAttrs::BOLD | CellAttrs::ITALIC],
                 foregrounds: None,
                 fit_oversized: true,
             },
@@ -1485,7 +1516,11 @@ mod tests {
             },
         );
         assert_eq!(glyphs.len(), 1);
-        assert_eq!(glyphs[0].font_index, 2);
+        assert_eq!(glyphs[0].font_index, 4);
+        assert_eq!(
+            fallback_faces.map(|face| face.load_attempted()),
+            [false, false, false, true]
+        );
     }
 
     #[test]

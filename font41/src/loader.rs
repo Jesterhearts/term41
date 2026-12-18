@@ -133,6 +133,11 @@ impl LazyFontFace {
             .map(|font| font.is_color)
             .unwrap_or(self.is_color_hint)
     }
+
+    #[cfg(test)]
+    pub(crate) fn load_attempted(&self) -> bool {
+        self.loaded.get().is_some()
+    }
 }
 
 /// Faces and their family indices are published and retained as one snapshot.
