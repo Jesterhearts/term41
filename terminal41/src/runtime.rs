@@ -56,7 +56,7 @@ const TERMINAL_BATCH_TIME_BUDGET: Duration = Duration::from_millis(4);
 const PARSE_SLICE: usize = 4096;
 
 pub(crate) async fn run_terminal_task(
-    wake: &tokio::sync::Notify,
+    wake: &Arc<tokio::sync::Notify>,
     terminal: Arc<Mutex<Terminal>>,
     mut pty_reader: PtyReader,
     stop: Arc<AtomicBool>,
@@ -71,6 +71,10 @@ pub(crate) async fn run_terminal_task(
 ) {
     let consumer_started = std::time::Instant::now();
     pty_reader.begin_exit_drain_window(consumer_started);
+    terminal
+        .lock()
+        .pending_clipboard_read
+        .set_task_wake(wake.clone());
     let mut last_output = consumer_started;
     let mut processor = TerminalProcessor::new();
     let mut buf = vec![0u8; MAX_READ_CHUNK];
@@ -328,7 +332,7 @@ mod tests {
         crate::thread::parser_runtime()
             .unwrap()
             .block_on(super::run_terminal_task(
-                &tokio::sync::Notify::new(),
+                &Arc::default(),
                 Arc::new(Mutex::new(terminal)),
                 reader,
                 stop.clone(),
@@ -352,6 +356,99 @@ mod tests {
             *replies.lock(),
             [(b"\x1b[0n".to_vec(), 1), (b"\x1b[1;1R".to_vec(), 0)]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn idle_task_drains_reports_after_clipboard_approval_or_denial() {
+        use std::collections::VecDeque;
+        use std::future::poll_fn;
+        use std::pin::pin;
+        use std::sync::Arc;
+        use std::sync::OnceLock;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::atomic::Ordering;
+        use std::task::Poll;
+
+        use pty_pipe41::test_support::reader_with_ended_output;
+
+        use crate::TerminalEffects;
+
+        let (pty, _writer, _reader) = spawn_shell(
+            TEST_GEOMETRY,
+            "exec cat",
+            Arc::new(OnceLock::from(std::thread::current())),
+        );
+        let foreground = pty.foreground();
+        let group = foreground.process_group().unwrap();
+
+        for approve in [true, false] {
+            let mut terminal = TestTerm::new_80x24().inner;
+            terminal.clipboard = clip41::Clipboard::in_memory();
+            terminal.protocol.feature_permissions.clipboard.read = config41::PermissionPolicy::Ask;
+            let (publisher, _) = crate::terminal_snapshot_buffer(&mut terminal);
+            let reader = reader_with_ended_output(
+                b"\x1b[5n\x1b]52;c;?\x07\x1b[6n",
+                pty_pipe41::PtyOutputEnd::Eof,
+            );
+            let stop = Arc::new(AtomicBool::new(false));
+            let effects = Arc::new(Mutex::new(VecDeque::<TerminalEffects>::new()));
+            let delivered = effects.clone();
+            let stop_after_reply = stop.clone();
+            let deliver = move |batch: TerminalEffects| {
+                if batch.clipboard_requests.is_empty() {
+                    stop_after_reply.store(true, Ordering::Release);
+                }
+                delivered.lock().push_back(batch);
+            };
+            crate::thread::parser_runtime().unwrap().block_on(async {
+                let wake = Arc::default();
+                let output_prefix = Mutex::default();
+                let mut prefix = None;
+                let mut drained = None;
+                let mut task = pin!(super::run_terminal_task(
+                    &wake,
+                    Arc::new(Mutex::new(terminal)),
+                    reader,
+                    stop.clone(),
+                    publisher,
+                    &|| {},
+                    Box::new(|_| {}),
+                    Box::new(deliver),
+                    &output_prefix,
+                    &mut prefix,
+                    &mut drained,
+                    Instant::now,
+                ));
+                assert!(
+                    poll_fn(|cx| Poll::Ready(task.as_mut().poll(cx)))
+                        .await
+                        .is_pending()
+                );
+                let mut first = effects.lock().pop_front().unwrap();
+                assert_eq!(first.host_bytes, b"\x1b[0n");
+                assert!(first.clipboard_replies.is_empty());
+                let approval = first.clipboard_requests.pop().unwrap();
+                if approve {
+                    approval
+                        .approve(Some((foreground.clone(), group)), |_| {})
+                        .unwrap();
+                } else {
+                    drop(approval);
+                }
+                tokio::time::timeout(Duration::from_secs(5), task)
+                    .await
+                    .expect("clipboard decision did not wake the idle terminal");
+            });
+            let reply = effects.lock().pop_front().unwrap();
+            if approve {
+                assert!(reply.host_bytes.is_empty());
+                assert_eq!(reply.clipboard_replies.len(), 2);
+            } else {
+                assert_eq!(reply.host_bytes, b"\x1b[1;1R");
+                assert!(reply.clipboard_replies.is_empty());
+            }
+        }
     }
 
     #[test]
@@ -449,7 +546,7 @@ mod tests {
         crate::thread::parser_runtime()
             .unwrap()
             .block_on(super::run_terminal_task(
-                &tokio::sync::Notify::new(),
+                &Arc::default(),
                 Arc::new(Mutex::new(terminal)),
                 reader,
                 stop.clone(),
@@ -793,7 +890,7 @@ mod tests {
         crate::thread::parser_runtime()
             .unwrap()
             .block_on(super::run_terminal_task(
-                &tokio::sync::Notify::new(),
+                &Arc::default(),
                 Arc::new(Mutex::new(terminal)),
                 reader,
                 stop,
@@ -851,7 +948,7 @@ mod tests {
         crate::thread::parser_runtime()
             .unwrap()
             .block_on(super::run_terminal_task(
-                &tokio::sync::Notify::new(),
+                &Arc::default(),
                 Arc::new(Mutex::new(terminal)),
                 reader,
                 stop.clone(),

@@ -244,8 +244,19 @@ impl Clipboard {
         kind: ClipboardKind,
         wake: Option<std::thread::Thread>,
     ) -> Option<ClipboardRead> {
+        self.begin_read_with_wake(kind, wake.map(|thread| move || thread.unpark()))
+    }
+
+    /// Begin an ordered read and call `wake` on the clipboard worker once its
+    /// pending result is available. Inline and rejected reads do not call it.
+    pub fn begin_read_with_wake(
+        &mut self,
+        kind: ClipboardKind,
+        wake: Option<impl FnOnce() + Send + 'static>,
+    ) -> Option<ClipboardRead> {
         match self.backend.as_ref() {
             Backend::Real(worker) => {
+                let wake = wake.map(|wake| Box::new(wake) as worker::ReadWake);
                 let receiver = worker::begin_get_text(worker, kind, wake, true).ok()?;
                 Some(ClipboardRead::Pending(PendingText {
                     receiver,

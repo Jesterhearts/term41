@@ -18,6 +18,7 @@ use clip41::WriteOutcome;
 use config41::ClipboardPermissions;
 use config41::PermissionPolicy;
 use parking_lot::Mutex;
+use tokio::sync::Notify;
 use vte_mode41::C1Mode;
 
 use crate::conformance;
@@ -81,6 +82,7 @@ struct PendingClipboardApproval {
 
 #[derive(Debug, Default)]
 pub(crate) struct ClipboardReads {
+    task_wake: Option<Arc<Notify>>,
     active: Option<PendingClipboardRead>,
     waiting: VecDeque<QueuedClipboardRequest>,
     retry_at: Option<Instant>,
@@ -88,6 +90,20 @@ pub(crate) struct ClipboardReads {
 }
 
 impl ClipboardReads {
+    pub(crate) fn set_task_wake(
+        &mut self,
+        wake: Arc<Notify>,
+    ) {
+        self.task_wake = Some(wake);
+    }
+
+    fn wake_target(&self) -> ClipboardWake {
+        match &self.task_wake {
+            Some(wake) => ClipboardWake::Task(wake.clone()),
+            None => ClipboardWake::Thread(std::thread::current()),
+        }
+    }
+
     fn is_busy(&self) -> bool {
         self.active.is_some() || !self.waiting.is_empty()
     }
@@ -180,7 +196,7 @@ impl ClipboardReads {
 #[derive(Debug)]
 enum ClipboardReadOrigin {
     Automatic,
-    Approved(std::thread::Thread, pty_pipe41::PtyForeground, u32),
+    Approved(pty_pipe41::PtyForeground, u32),
 }
 
 pub struct ClipboardReply {
@@ -249,18 +265,14 @@ fn start_clipboard_read(
 ) {
     let now = Instant::now();
     let deadline = *request.deadline.get_or_insert(now + REQUEST_TIMEOUT);
-    let read = match &request.origin {
-        ClipboardReadOrigin::Automatic => {
-            clipboard.begin_read_waking(request.kind, Some(std::thread::current()))
-        }
-        ClipboardReadOrigin::Approved(wake, foreground, group) => {
-            if foreground.process_group() != Some(*group) {
-                reads.release_host_replies(request.following_replies, output);
-                return;
-            }
-            clipboard.begin_read_waking(request.kind, Some(wake.clone()))
-        }
-    };
+    if let ClipboardReadOrigin::Approved(foreground, group) = &request.origin
+        && foreground.process_group() != Some(*group)
+    {
+        reads.release_host_replies(request.following_replies, output);
+        return;
+    }
+    let wake = reads.wake_target();
+    let read = clipboard.begin_read_with_wake(request.kind, Some(move || wake.notify()));
     match read {
         Some(ClipboardRead::Pending(text)) => {
             reads.active = Some(PendingClipboardRead {
@@ -430,7 +442,7 @@ fn finish_clipboard_read(
     let encode = || encode_osc52_response(text, &request.selector, request.c1_mode);
     match &request.origin {
         ClipboardReadOrigin::Automatic => output.append_host_bytes(encode()),
-        ClipboardReadOrigin::Approved(_, foreground, group)
+        ClipboardReadOrigin::Approved(foreground, group)
             if foreground.process_group() == Some(*group) =>
         {
             output.clipboard_replies.push(ClipboardReply {
@@ -473,7 +485,7 @@ pub(crate) fn queue_clipboard_approval(
     output.offer_clipboard_approval(ClipboardApproval {
         request,
         sender,
-        wake: WakeClipboardWorker(std::thread::current()),
+        _wake: WakeClipboardWorker(reads.wake_target()),
     });
 }
 
@@ -484,15 +496,30 @@ pub struct ClipboardApproval {
     request: Arc<ClipboardRequest>,
     // Disconnect the sender before waking the worker on denial.
     sender: mpsc::SyncSender<QueuedClipboardRequest>,
-    wake: WakeClipboardWorker,
+    _wake: WakeClipboardWorker,
 }
 
 #[derive(Debug)]
-struct WakeClipboardWorker(std::thread::Thread);
+struct WakeClipboardWorker(ClipboardWake);
 
 impl Drop for WakeClipboardWorker {
     fn drop(&mut self) {
-        self.0.unpark();
+        self.0.notify();
+    }
+}
+
+#[derive(Debug)]
+enum ClipboardWake {
+    Task(Arc<Notify>),
+    Thread(std::thread::Thread),
+}
+
+impl ClipboardWake {
+    fn notify(&self) {
+        match self {
+            Self::Task(wake) => wake.notify_one(),
+            Self::Thread(thread) => thread.unpark(),
+        }
     }
 }
 
@@ -523,7 +550,7 @@ impl ClipboardApproval {
                     kind,
                     selector: response_selector,
                     c1_mode,
-                    origin: ClipboardReadOrigin::Approved(self.wake.0.clone(), foreground, group),
+                    origin: ClipboardReadOrigin::Approved(foreground, group),
                     deadline: None,
                     following_replies: Vec::new(),
                 })
@@ -692,14 +719,12 @@ mod tests {
         clipboard.set(ClipboardKind::Clipboard, "first");
         clipboard.set(ClipboardKind::Primary, "next");
         let mut reads = ClipboardReads {
-            active: None,
             waiting: [
                 queued_read(ClipboardKind::Clipboard, b"c"),
                 queued_read(ClipboardKind::Primary, b"p"),
             ]
             .into(),
-            retry_at: None,
-            deferred_reply_bytes: 0,
+            ..Default::default()
         };
         let mut responses = crate::TerminalEffects::default();
         drain_clipboard_read(

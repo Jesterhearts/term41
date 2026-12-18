@@ -31,15 +31,11 @@ thread_local! {
 
 type Reply<T> = SyncSender<Result<T, arboard::Error>>;
 type TextCallback = Box<dyn FnOnce(Option<String>) + Send>;
+pub(super) type ReadWake = Box<dyn FnOnce() + Send>;
 pub(super) type WriteCallback = Box<dyn FnOnce(super::WriteOutcome) + Send>;
 
 enum Request {
-    GetText(
-        ClipboardKind,
-        Reply<String>,
-        Option<thread::Thread>,
-        Instant,
-    ),
+    GetText(ClipboardKind, Reply<String>, Option<ReadWake>, Instant),
     ReadText(ClipboardKind, TextCallback, Instant),
     SetText(ClipboardKind, String, Reply<()>, Instant),
     SetSelections(Vec<ClipboardKind>, String, WriteCallback, Instant),
@@ -375,10 +371,7 @@ fn run(
             Request::GetText(kind, reply, wake, deadline) => {
                 let result = backend.get_before(kind, ordered_after_copy, deadline);
                 next = finish_request(&idle, after_write);
-                let _ = reply.send(result);
-                if let Some(thread) = wake {
-                    thread.unpark();
-                }
+                complete_get_text(reply, wake, result);
             }
             Request::ReadText(kind, callback, deadline) => {
                 let text = backend.get_before(kind, ordered_after_copy, deadline).ok();
@@ -443,6 +436,17 @@ fn complete_callback<T>(
     }
 }
 
+fn complete_get_text(
+    reply: Reply<String>,
+    wake: Option<ReadWake>,
+    result: Result<String, arboard::Error>,
+) {
+    let _ = reply.send(result);
+    if let Some(wake) = wake {
+        complete_callback(|()| wake(), ());
+    }
+}
+
 fn finish_request(
     idle: &SyncSender<()>,
     after_write: &Mutex<AfterWrite>,
@@ -488,10 +492,7 @@ fn finish_request(
     match expired.map(|read| read.request) {
         Some(Request::ReadText(_, callback, _)) => complete_callback(callback, None),
         Some(Request::GetText(_, reply, wake, _)) => {
-            let _ = reply.send(Err(read_timeout()));
-            if let Some(thread) = wake {
-                thread.unpark();
-            }
+            complete_get_text(reply, wake, Err(read_timeout()));
         }
         _ => {}
     }
@@ -631,7 +632,7 @@ pub(super) fn get_text(
 pub(super) fn begin_get_text(
     worker: &ClipboardWorker,
     kind: ClipboardKind,
-    wake: Option<thread::Thread>,
+    wake: Option<ReadWake>,
     read_after_write: bool,
 ) -> Result<Receiver<Result<String, arboard::Error>>, String> {
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
@@ -945,6 +946,67 @@ mod tests {
         assert_eq!(result.recv_timeout(REQUEST_TIMEOUT).unwrap(), None);
         let read = begin_get_text(&worker, kind, None, true).unwrap();
         assert_eq!(receive(read, REQUEST_TIMEOUT).unwrap(), "later");
+        drop(worker);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_pending_clipboard_read_wakes_with_its_result_ready() {
+        use super::super::Backend;
+        use super::super::Clipboard;
+        use super::super::ClipboardRead;
+
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let kind = ClipboardKind::Clipboard;
+        begin_set_selections(&worker, vec![kind], "copied".into(), Box::new(|_| {})).unwrap();
+
+        let mut clipboard = Clipboard {
+            backend: Arc::new(Backend::Real(worker)),
+        };
+        let (wake, notified) = mpsc::channel();
+        let ClipboardRead::Pending(read) = clipboard
+            .begin_read_with_wake(kind, Some(move || wake.send(()).unwrap()))
+            .unwrap()
+        else {
+            panic!("expected an asynchronous worker read");
+        };
+        let Backend::Real(worker) = clipboard.backend.as_ref() else {
+            unreachable!();
+        };
+        let server = run_local_worker(worker, requests, idle);
+        notified.recv_timeout(REQUEST_TIMEOUT).unwrap();
+        assert_eq!(read.poll(), std::task::Poll::Ready(Some("copied".into())));
+        drop(clipboard);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_expired_ordered_read_wakes_its_consumer() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let kind = ClipboardKind::Clipboard;
+        begin_set_selections(&worker, vec![kind], "copied".into(), Box::new(|_| {})).unwrap();
+
+        let (reply, result) = mpsc::sync_channel(1);
+        let (wake, notified) = mpsc::channel();
+        admit(
+            &worker,
+            Request::GetText(
+                kind,
+                reply,
+                Some(Box::new(move || wake.send(result.try_recv()).unwrap())),
+                Instant::now(),
+            ),
+            true,
+        )
+        .unwrap();
+        let server = run_local_worker(&worker, requests, idle);
+        assert!(matches!(
+            notified.recv_timeout(REQUEST_TIMEOUT).unwrap(),
+            Ok(Err(arboard::Error::Unknown { description }))
+                if description == "Clipboard request timed out"
+        ));
         drop(worker);
         server.join().unwrap();
     }
