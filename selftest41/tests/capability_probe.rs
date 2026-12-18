@@ -104,6 +104,49 @@ fn c1_bracketed_paste_keeps_pasted_keys_out_of_the_menu() {
 }
 
 #[test]
+fn hyperlink_lifecycle_ignores_pasted_menu_commands_after_ris() {
+    assert_lifecycle_demo_ignores_paste(5, b"EL 2 should clear");
+}
+
+#[test]
+fn sixel_lifecycle_ignores_pasted_menu_commands_after_ris() {
+    assert_lifecycle_demo_ignores_paste(18, b"ED 2 should clear");
+}
+
+fn assert_lifecycle_demo_ignores_paste(
+    menu_index: usize,
+    clear_step: &[u8],
+) {
+    let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
+    wait_for_output(&mut reader, b"\x1b[c");
+    writer.write(b"\x1b[?63;4;7c").unwrap();
+    wait_for_output(&mut reader, b"Feature");
+
+    let mut keys = vec![b'j'; menu_index];
+    keys.push(b'\r');
+    writer.write(&keys).unwrap();
+    wait_for_output(&mut reader, b"Switching to the alternate screen.");
+    wait_for_output(&mut reader, clear_step);
+    let prompt = b"Press any key to return to selftest41.";
+    let output = wait_for_output_after(&mut reader, b"\x1bc", prompt);
+    let reset_end = output
+        .windows(2)
+        .position(|bytes| bytes == b"\x1bc")
+        .unwrap()
+        + 2;
+    assert!(output[reset_end..].starts_with(b"\x1b[?2004h"));
+
+    // The pasted q and r must do nothing. The following real r dismisses the
+    // demo; if the paste dismissed it first, r would query capabilities.
+    writer.write(b"\x1b[200~qr\x1b[201~r").unwrap();
+    let mut output = wait_for_output_after(&mut reader, b"\x1bc", b"Feature");
+    writer.write(b"q").unwrap();
+    output.extend(wait_for_output(&mut reader, b"\x1b[?2004l"));
+    assert!(!output.windows(3).any(|bytes| bytes == b"\x1b[c"));
+    wait_for_successful_exit(&status);
+}
+
+#[test]
 fn the_rectangle_demo_copies_the_drawn_box_to_its_right() {
     let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
     wait_for_output(&mut reader, b"\x1b[c");

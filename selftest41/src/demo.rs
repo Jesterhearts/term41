@@ -303,6 +303,15 @@ pub(crate) fn clear_visible_screen(out: &mut impl Write) -> io::Result<()> {
     write!(out, "\x1b[0m\x1b[2J\x1b[H")
 }
 
+fn reset_demo_terminal(out: &mut impl Write) -> io::Result<()> {
+    // Keep pasted text from being read as keys at the return prompt.
+    #[cfg(unix)]
+    let reset = b"\x1bc\x1b[?2004h";
+    #[cfg(not(unix))]
+    let reset = b"\x1bc";
+    out.write_all(reset)
+}
+
 fn heading(
     out: &mut impl Write,
     title: &str,
@@ -679,7 +688,7 @@ fn run_sixel_lifecycle_demo(out: &mut impl Write) -> io::Result<()> {
     )?;
     write!(out, "\x1b[7;4H{sixel}", sixel = SIXEL_SAMPLE)?;
     present_step(out)?;
-    write!(out, "\x1bc")?;
+    reset_demo_terminal(out)?;
     heading(out, "Sixel Lifecycle")?;
     line(
         out,
@@ -741,7 +750,7 @@ fn run_hyperlink_lifecycle_demo(out: &mut impl Write) -> io::Result<()> {
     write!(out, "reset-test link")?;
     write!(out, "\x1b]8;;\x07")?;
     present_step(out)?;
-    write!(out, "\x1bc")?;
+    reset_demo_terminal(out)?;
     heading(out, "Hyperlink Lifecycle")?;
     line(
         out,
