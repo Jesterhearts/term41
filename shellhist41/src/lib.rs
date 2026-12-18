@@ -10,6 +10,10 @@ use std::ffi::OsStr;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs;
+use std::hash::BuildHasher;
+use std::hash::Hash;
+use std::hash::Hasher;
+use std::hash::RandomState;
 use std::io;
 use std::io::BufRead;
 use std::io::BufReader;
@@ -796,19 +800,42 @@ fn load_command_history(
 
 struct RecentCommands {
     commands: Vec<RecentCommand>,
+    hash_builder: RandomState,
     limit: usize,
     keep_single_line_fallback: bool,
 }
 
+#[derive(Eq)]
 struct RecentCommand {
     text: String,
+    text_hash: u64,
     single_line: bool,
+}
+
+impl PartialEq for RecentCommand {
+    fn eq(
+        &self,
+        other: &Self,
+    ) -> bool {
+        self.text_hash == other.text_hash && self.text == other.text
+    }
+}
+
+impl Hash for RecentCommand {
+    fn hash<H: Hasher>(
+        &self,
+        state: &mut H,
+    ) {
+        // A retained command can survive many compactions of newer records.
+        self.text_hash.hash(state);
+    }
 }
 
 impl RecentCommands {
     fn new(options: &ShellHistoryOptions) -> Self {
         Self {
             commands: Vec::new(),
+            hash_builder: RandomState::new(),
             limit: options
                 .max_entries
                 .saturating_add(options.replay_headroom.unwrap_or(0))
@@ -832,6 +859,7 @@ impl RecentCommands {
         };
         self.commands.push(RecentCommand {
             text: command.to_owned(),
+            text_hash: self.hash_builder.hash_one(command),
             single_line,
         });
         // Compact a batch at a time so a full tail never needs a Vec of all
@@ -853,7 +881,7 @@ impl RecentCommands {
             .map(|command| {
                 let needed =
                     total < self.limit || (command.single_line && single_lines < self.limit);
-                if needed && seen.insert(command.text.as_str()) {
+                if needed && seen.insert(command) {
                     total += 1;
                     single_lines += usize::from(command.single_line);
                     true
@@ -2076,6 +2104,29 @@ last'";
                 assert_eq!(&tail[start..], next.as_bytes(), "cutoff {cutoff}");
             }
         }
+    }
+
+    #[test]
+    fn bash_history_keeps_recent_order_after_compacting_duplicates_with_a_large_survivor() {
+        let path = env::temp_dir().join(format!("term41-history-survivor-{}", std::process::id()));
+        let large = "l".repeat(2 * 1024 * 1024);
+        let mut raw = format!("old\n{large}\na\nb\nc\n");
+        raw.push_str(&"x\n".repeat(32 * 1024));
+        raw.push_str("b\n");
+        fs::write(&path, raw).unwrap();
+        let result = load_history_file(
+            &path,
+            ShellHistorySource::Bash,
+            &ShellHistoryOptions {
+                max_entries: 5,
+                bash_history_format: BashHistoryFormat::Lines,
+                ..Default::default()
+            },
+        );
+        fs::remove_file(path).unwrap();
+        let entries = result.unwrap();
+        let commands: Vec<_> = entries.iter().map(|entry| entry.command.as_str()).collect();
+        assert_eq!(commands, [large.as_str(), "a", "c", "x", "b"]);
     }
 
     #[test]

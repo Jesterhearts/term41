@@ -23,6 +23,9 @@ use crate::shell_words::is_path_separator;
 use crate::shell_words::shell_segment_words_before;
 
 const MAX_COMPLETION_CANDIDATES: usize = 5;
+const MAX_FUZZY_QUERY_BYTES: usize = 4 * 1024;
+const MAX_FUZZY_WORK_PER_CANDIDATE: usize = 256 * 1024;
+const MAX_FUZZY_WORK_PER_LOOKUP: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) enum CompletionOffer {
@@ -589,10 +592,14 @@ fn fuzzy_completion_candidates<'a>(
     candidates: impl Iterator<Item = CommandWord<'a>>,
     limit: usize,
 ) -> Vec<CompletionCandidate> {
-    if query.is_empty() {
+    if query.is_empty() || query.len() > MAX_FUZZY_QUERY_BYTES {
         return Vec::new();
     }
 
+    // The scorer can visit the candidate once per query term and also do
+    // work proportional to each term's length. Use the byte lengths as a
+    // conservative work estimate before converting or scoring text.
+    let max_candidate_bytes = MAX_FUZZY_WORK_PER_CANDIDATE / query.len();
     let pattern = Pattern::new(
         query,
         CaseMatching::Ignore,
@@ -601,14 +608,22 @@ fn fuzzy_completion_candidates<'a>(
     );
     let mut matcher = fuzzy_completion_matcher();
     let mut utf32_buf = Vec::new();
-    let mut matches = candidates
-        .filter(|candidate| candidate.text != query && !candidate.text.starts_with(query))
-        .filter_map(|candidate| {
-            pattern
-                .score(Utf32Str::new(candidate.text, &mut utf32_buf), &mut matcher)
-                .map(|score| ScoredCompletionCandidate { candidate, score })
-        })
-        .collect::<Vec<_>>();
+    let mut remaining_work = MAX_FUZZY_WORK_PER_LOOKUP;
+    let mut matches = Vec::new();
+    for candidate in candidates {
+        let text = candidate.text;
+        if text.len() > max_candidate_bytes || text.starts_with(query) {
+            continue;
+        }
+        let work = text.len() * query.len();
+        if work > remaining_work {
+            break;
+        }
+        remaining_work -= work;
+        if let Some(score) = pattern.score(Utf32Str::new(text, &mut utf32_buf), &mut matcher) {
+            matches.push(ScoredCompletionCandidate { candidate, score });
+        }
+    }
     if matches.len() > limit {
         matches.select_nth_unstable_by(limit, fuzzy_completion_match_order);
         matches.truncate(limit);

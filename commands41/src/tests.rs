@@ -1131,6 +1131,65 @@ fn fuzzy_history_completion_requires_explicit_selection() {
 }
 
 #[test]
+fn displayed_history_skips_fuzzy_scoring_for_a_64_kib_query_but_keeps_prefixes() {
+    let query = "x ".repeat(32 * 1024);
+    let mut settings = EditorSettings {
+        history_entries: [HistoryEntry::external(format!(
+            "y{}",
+            "x".repeat(query.len() - 1)
+        ))]
+        .into(),
+        ..EditorSettings::default()
+    };
+    let mut editor = CommandEditor::new();
+    apply_input(&mut editor, EditorInput::Paste(query.clone()), &settings);
+
+    let view = editor.displayed_view(&settings);
+    assert_eq!(view.completion, None);
+    assert!(view.candidates.is_empty());
+
+    let mut entries = settings.history_entries.to_vec();
+    entries.push(HistoryEntry::external(format!("{query}next")));
+    settings.history_entries = entries.into();
+    let view = editor.displayed_view(&settings);
+    assert_eq!(view.completion.as_deref(), Some("next"));
+}
+
+#[test]
+fn displayed_history_skips_an_expensive_candidate_and_still_scores_shorter_ones() {
+    let settings = EditorSettings {
+        history_entries: [
+            HistoryEntry::external("y x"),
+            HistoryEntry::external(format!("y{}", "x".repeat(64 * 1024 - 1))),
+        ]
+        .into(),
+        ..EditorSettings::default()
+    };
+    let mut editor = CommandEditor::new();
+    apply_input(&mut editor, EditorInput::Insert("x ".repeat(8)), &settings);
+
+    let view = editor.displayed_view(&settings);
+    assert_eq!(view.completion, None);
+    assert_eq!(view.candidates, ["y x"]);
+}
+
+#[test]
+fn displayed_history_ranks_prefixes_then_fuzzy_scores_with_alphabetical_ties() {
+    let settings = EditorSettings {
+        history_entries: ["cargo", "b ca", "z ca", "a c---a"]
+            .map(HistoryEntry::external)
+            .into(),
+        ..EditorSettings::default()
+    };
+    let mut editor = CommandEditor::new();
+    apply_input(&mut editor, EditorInput::Insert("ca".into()), &settings);
+
+    let view = editor.displayed_view(&settings);
+    assert_eq!(view.completion.as_deref(), Some("rgo"));
+    assert_eq!(view.candidates, ["cargo", "b ca", "z ca", "a c---a"]);
+}
+
+#[test]
 fn history_arrows_cycle_ambiguous_completion_selection() {
     let settings = command_settings(&["cargo", "cargo-audit", "cargo-edit"]);
     let mut editor = CommandEditor::new();
