@@ -186,6 +186,8 @@ pub struct TermSnapshot {
 #[derive(Clone, Default)]
 pub struct SnapshotVisuals {
     resized: Arc<AtomicBool>,
+    /// Set at publication when tracing frame age, before the buffer swap.
+    pub published_at: Option<Instant>,
     pub sticky_prompt: Option<Arc<RowSnapshot>>,
     pub images: Arc<[crate::VisibleImage]>,
     image_pitch: Option<f32>,
@@ -414,7 +416,11 @@ pub fn publish_terminal_snapshot(
     terminal: &mut Terminal,
     publisher: &mut TermSnapshotPublisher,
 ) {
-    publisher.write(Arc::new(snapshot_terminal(terminal)));
+    let mut snapshot = snapshot_terminal(terminal);
+    if tracing::enabled!(target: "term41_freshness", tracing::Level::TRACE) {
+        snapshot.visuals.published_at = Some(Instant::now());
+    }
+    publisher.write(Arc::new(snapshot));
 }
 
 /// Snapshot the terminal's visible state under the lock.
@@ -562,6 +568,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
     let mut snapshot = TermSnapshot {
         visuals: SnapshotVisuals {
             resized: terminal.snapshot.resized.clone(),
+            published_at: None,
             sticky_prompt: None,
             images: Arc::default(),
             image_pitch: None,

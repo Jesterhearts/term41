@@ -317,18 +317,31 @@ of output cannot occupy the workers that deliver input. Each tab processes bytes
 releases the terminal lock between slices. Window events, rendering, and surface acquisition keep
 their own threads.
 
+The parser publishes rows, sticky prompts, and image placements together. A newer parser batch can
+run while the renderer paints the last complete snapshot. When an offscreen frame is waiting for a
+surface, further terminal updates can share one redraw. Input and window events can still request an
+immediate redraw.
+
 On Linux with X11 or XWayland, measure startup and input latency with a release build. Finish any
 builds and tests before timing. The benchmark opens temporary windows with a separate configuration.
 
 ```sh
 cargo build --release --bin term41
 uv run --with python-xlib scripts/bench_input.py target/release/term41 --hz 60
+uv run --with python-xlib scripts/bench_input.py target/release/term41 --visual
 ```
 
 Set `--hz` to your display refresh rate. The script records ten first paints, then sends keys and
 Ctrl+C while another process continuously writes to the same PTY. It reports the write rate and the
 time from X11 event submission to the foreground process reading a byte or handling SIGINT. Display
 scanout and physical keyboard latency are outside this measurement.
+
+Run `--visual` separately with the benchmark window visible. It writes numbered lines for five
+seconds and compares successive pixel samples from the window. It also enables
+`term41_freshness=trace` to measure time from snapshot publication to the first successful
+presentation of each observed generation. Skipped generations have no latency sample. Check the
+generation count and pixel changes alongside the timings: a fast presentation can still show old
+content. These timings stop at the application's presentation call, before display scanout.
 
 ## Command Line
 

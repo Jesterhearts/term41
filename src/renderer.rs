@@ -422,6 +422,16 @@ impl PreparedTerminalFrame {
             )
         {
             // A reused scene can still contain a freshly painted status row.
+            if self.source == TerminalFrameSource::Live
+                && let Some(published) = self.scene.snapshot.visuals.published_at
+            {
+                tracing::trace!(
+                    target: "term41_freshness",
+                    generation = self.scene.snapshot.generation,
+                    age_us = published.elapsed().as_micros() as u64,
+                    "snapshot presented"
+                );
+            }
             route.commit_presentation(self.scene.clone());
         }
     }

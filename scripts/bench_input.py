@@ -6,6 +6,7 @@ Run after cargo build --release, with no builds or tests running:
 Uses an isolated home and X11 events addressed only to the benchmark PID.
 Latency includes X11 dispatch, the terminal and the foreground process.
 It excludes physical keyboard and display latency. Requires Linux and X11.
+Use --visual for a separate five-second snapshot and window pixel check.
 """
 
 import argparse
@@ -23,7 +24,7 @@ from pathlib import Path
 from Xlib import X, display, protocol
 
 
-def flood(path):
+def flood(path, visual):
     tty.setcbreak(0)
     with open(path, "w", buffering=1) as events:
 
@@ -35,6 +36,11 @@ def flood(path):
         if not writer:
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             block = (b"0123456789abcdef" * 7 + b"\n") * 512
+            if visual:
+                block = b"".join(
+                    (f"{line:04d} " + "0123456789abcdef" * 6 + "\n").encode()
+                    for line in range(512)
+                )
             total = 0
             with open(path + ".bytes", "wb") as progress:
                 while True:
@@ -49,8 +55,8 @@ def flood(path):
             os.waitpid(writer, 0)
 
 
-def launch(binary, home, *args):
-    env = dict(os.environ, RUST_LOG="info", HOME=home, XDG_RUNTIME_DIR=home)
+def launch(binary, home, *args, output=subprocess.PIPE, log="info"):
+    env = dict(os.environ, RUST_LOG=log, HOME=home, XDG_RUNTIME_DIR=home)
     for name in (
         "WAYLAND_DISPLAY",
         "WAYLAND_SOCKET",
@@ -61,7 +67,7 @@ def launch(binary, home, *args):
         env.pop(name, None)
     env.setdefault("XAUTHORITY", str(Path.home() / ".Xauthority"))
     return subprocess.Popen(
-        [binary, *args], env=env, stderr=subprocess.STDOUT, stdout=subprocess.PIPE
+        [binary, *args], env=env, stderr=subprocess.STDOUT, stdout=output
     )
 
 
@@ -137,17 +143,76 @@ def receive(events, expected):
     return int(timestamp)
 
 
+def measure_freshness(window, progress, log):
+    # Sample only the benchmark window. Keep the numbered rows in view and
+    # avoid counting the title bar or a blinking cursor on the last row.
+    geometry = window.get_geometry()
+    width = min(420, geometry.width)
+    height = min(160, geometry.height // 3)
+    if width < 100 or height < 40:
+        raise RuntimeError("Benchmark window is too small to sample")
+    initial = int.from_bytes(progress.read_bytes(), "little")
+    offset = log.tell()
+    start = time.monotonic()
+    previous = None
+    last_change = start
+    longest_gap = 0
+    samples = changes = 0
+    while time.monotonic() - start < 5:
+        pixels = window.get_image(
+            0, geometry.height // 3, width, height, X.ZPixmap, 0xFFFFFFFF
+        ).data
+        if previous is not None and previous != pixels:
+            now = time.monotonic()
+            longest_gap = max(longest_gap, now - last_change)
+            last_change = now
+            changes += 1
+        previous = pixels
+        samples += 1
+        time.sleep(0.018)
+    end = time.monotonic()
+    elapsed = end - start
+    longest_gap = max(longest_gap, end - last_change)
+    written = int.from_bytes(progress.read_bytes(), "little") - initial
+    if written <= 0:
+        raise RuntimeError("PTY output stopped during measurement")
+    # pread leaves the shared file position alone while term41 logs more frames.
+    raw = os.pread(log.fileno(), log.tell() - offset, offset)
+    plain = re.sub(rb"\x1b\[[\d;]*m", b"", raw)
+    frames = re.findall(rb"snapshot presented generation=(\d+) age_us=(\d+)", plain)
+    first = {}
+    for generation, age in frames:
+        first.setdefault(generation, int(age) / 1000)
+    print(
+        f"Visual: {changes}/{samples - 1} pixel samples changed; "
+        f"longest sampled gap {longest_gap * 1000:.1f} ms; "
+        f"{len(first)} distinct generations in {len(frames)} live presentations; "
+        f"PTY writes {written / elapsed / 1024**2:.1f} MiB/s",
+        flush=True,
+    )
+    if changes == 0 or len(first) < 2:
+        raise RuntimeError("No visible progress or missing term41_freshness trace")
+    ages = sorted(first.values())
+    print(
+        f"Publication to first presentation ms: median {statistics.median(ages):.3f}, "
+        f"p95 {ages[(95 * len(ages) - 1) // 100]:.3f}, max {ages[-1]:.3f}"
+    )
+
+
 def measure(args, home):
     server = display.Display()
     with (
         tempfile.NamedTemporaryFile("r", dir=home) as events,
+        tempfile.TemporaryFile(dir=home) as log,
         launch(
             args.binary,
             home,
             sys.executable,
             os.path.abspath(__file__),
-            "--flood",
+            "--visual-flood" if args.visual else "--flood",
             events.name,
+            output=log,
+            log="term41_freshness=trace" if args.visual else "info",
         ) as proc,
     ):
         try:
@@ -155,6 +220,10 @@ def measure(args, home):
             receive(events, "ready")
             window = find_window(server, proc.pid)
             progress = Path(events.name + ".bytes")
+            if args.visual:
+                measure_freshness(window, progress, log)
+                send(server, window, "q")
+                return
             for kind, symbol in (("key", "a"), ("interrupt", "c")):
                 values = []
                 initial = int.from_bytes(progress.read_bytes(), "little")
@@ -184,20 +253,26 @@ def measure(args, home):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--flood"]:
-        flood(sys.argv[2])
+    if sys.argv[1:2] in (["--flood"], ["--visual-flood"]):
+        flood(sys.argv[2], sys.argv[1] == "--visual-flood")
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("binary")
+        parser.add_argument(
+            "--visual",
+            action="store_true",
+            help="measure snapshot age and visible progress separately",
+        )
         parser.add_argument("--samples", type=int, default=100)
         parser.add_argument("--hz", type=float, default=60)
         args = parser.parse_args()
         if args.samples < 1 or args.hz <= 0:
             parser.error("samples and hz must be positive")
         with tempfile.TemporaryDirectory() as home:
-            print(
-                "First paint ms:",
-                [first_paint(args.binary, home) for _ in range(10)],
-                flush=True,
-            )
+            if not args.visual:
+                print(
+                    "First paint ms:",
+                    [first_paint(args.binary, home) for _ in range(10)],
+                    flush=True,
+                )
             measure(args, home)
