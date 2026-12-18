@@ -357,7 +357,9 @@ impl TerminalProcessor {
             let mut yielded = false;
 
             loop {
-                if actions == 64 {
+                // Limit how many slow actions can run past the batch deadline
+                // while still sharing each clock read across several actions.
+                if actions == 8 {
                     actions = 0;
                     if budget
                         .as_ref()
@@ -669,6 +671,46 @@ mod tests {
 
         term.process(b"\x1b[1$~\x1b[0$~");
         assert!(term.take_pending_output().is_empty());
+    }
+
+    #[test]
+    fn batch_checks_the_deadline_after_eight_actions_and_resumes() {
+        let terminal = Mutex::new(TestTerm::new_80x24().inner);
+        let mut terminal = terminal.lock();
+        let mut processor = TerminalProcessor::new();
+        let start = Instant::now();
+        let deadline = start + std::time::Duration::from_millis(4);
+        let first = std::cell::Cell::new(true);
+        let mut budget = BatchBudget {
+            deadline,
+            now: &|| {
+                if first.replace(false) {
+                    start
+                } else {
+                    deadline
+                }
+            },
+            remaining_repeats: 1024,
+        };
+
+        let right = b"\x1b[C";
+        let data = right.repeat(9);
+        let (consumed, _) = processor.process(
+            TerminalAccess::Shared(&mut terminal),
+            &data,
+            Some(&mut budget),
+        );
+        assert_eq!(consumed, 8 * right.len());
+        assert_eq!(terminal.active.cursor.col, 8);
+
+        first.set(true);
+        let (resumed, _) = processor.process(
+            TerminalAccess::Shared(&mut terminal),
+            &data[consumed..],
+            Some(&mut budget),
+        );
+        assert_eq!(consumed + resumed, data.len());
+        assert_eq!(terminal.active.cursor.col, 9);
     }
 
     #[test]
