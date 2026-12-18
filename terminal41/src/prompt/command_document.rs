@@ -1,0 +1,544 @@
+//! Read-only views and queries for prompt-backed command blocks.
+
+use std::collections::HashMap;
+use std::time::Duration;
+
+use super::PromptRef;
+use super::command_and_output_text_for_prompt;
+use super::command_duration_for_prompt;
+use super::command_text_for_prompt;
+use super::find_prompt_ref_for_screen_row;
+use super::output_text_for_prompt;
+use super::prompts_in_rows;
+use super::rendered_row_info;
+use super::rendered_row_matches_prompt;
+use super::untrusted_command_line_at;
+use crate::CommandMeta;
+use crate::Screen;
+use crate::Viewport;
+use crate::screen;
+
+/// Where command text in a [`CommandBlockView`] came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandTextSource {
+    /// Text was extracted from terminal cells.
+    Observed,
+    /// Text came from host-provided OSC metadata and should be treated as a
+    /// lower-trust fallback.
+    UntrustedMetadata,
+}
+
+/// Command text associated with a prompt-backed command block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandBlockCommand {
+    pub text: String,
+    pub source: CommandTextSource,
+}
+
+/// Coarse execution state for a prompt-backed command block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandBlockState {
+    Editing,
+    Running,
+    Succeeded,
+    Failed,
+    Finished,
+}
+
+/// Read-only, derived view of a prompt-backed command block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandBlockView {
+    pub prompt: PromptRef,
+    pub command: Option<CommandBlockCommand>,
+    pub output: Option<String>,
+    pub command_and_output: Option<String>,
+    pub duration: Option<Duration>,
+    pub exit_status: Option<i32>,
+    pub state: CommandBlockState,
+}
+
+/// Read-only, derived command-block stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandBlockDocument {
+    pub blocks: Vec<CommandBlockView>,
+}
+
+/// Build a read-only derived view for the command block associated with a
+/// rendered prompt. A stale reference returns an empty view.
+pub fn command_block_view_for_prompt(
+    prompt: PromptRef,
+    command_metas: &HashMap<u64, CommandMeta>,
+    screen: &Screen,
+) -> CommandBlockView {
+    let Some(info) = rendered_row_info(screen, prompt.rendered_row)
+        .filter(|_| rendered_row_matches_prompt(screen, prompt))
+    else {
+        return CommandBlockView {
+            prompt,
+            command: None,
+            output: None,
+            command_and_output: None,
+            duration: None,
+            exit_status: None,
+            state: CommandBlockState::Editing,
+        };
+    };
+    let meta = prompt
+        .active_abs_row
+        .and_then(|prompt_abs| command_metas.get(&prompt_abs));
+    let command = command_block_command_for_prompt(prompt, command_metas, screen);
+    let output = output_text_for_prompt(prompt, command_metas, screen);
+    let command_and_output = command_and_output_text_for_prompt(prompt, command_metas, screen);
+    let archived = prompt.active_abs_row.is_none();
+    let duration = info
+        .archived_duration
+        .or_else(|| command_duration_for_prompt(prompt, command_metas));
+    let exit_status = info.row.exit_status;
+    let state = command_block_state(meta, exit_status, archived);
+
+    CommandBlockView {
+        prompt,
+        command,
+        output,
+        command_and_output,
+        duration,
+        exit_status,
+        state,
+    }
+}
+
+pub fn command_block_command_for_prompt(
+    prompt: PromptRef,
+    command_metas: &HashMap<u64, CommandMeta>,
+    screen: &Screen,
+) -> Option<CommandBlockCommand> {
+    if !rendered_row_matches_prompt(screen, prompt) {
+        return None;
+    }
+    if let Some(text) = command_text_for_prompt(prompt, command_metas, screen) {
+        return Some(CommandBlockCommand {
+            text,
+            source: CommandTextSource::Observed,
+        });
+    }
+    let text = untrusted_command_line_at(prompt.active_abs_row?, command_metas)?;
+    Some(CommandBlockCommand {
+        text: text.to_owned(),
+        source: CommandTextSource::UntrustedMetadata,
+    })
+}
+
+fn command_block_state(
+    meta: Option<&CommandMeta>,
+    exit_status: Option<i32>,
+    archived: bool,
+) -> CommandBlockState {
+    if meta.is_some_and(|meta| meta.started_at.is_some() && meta.finished_at.is_none()) {
+        return CommandBlockState::Running;
+    }
+    match exit_status {
+        Some(0) => CommandBlockState::Succeeded,
+        Some(_) => CommandBlockState::Failed,
+        None if archived || meta.is_some_and(|meta| meta.finished_at.is_some()) => {
+            CommandBlockState::Finished
+        }
+        None => CommandBlockState::Editing,
+    }
+}
+
+/// Build a read-only document of all prompt-backed command blocks in rendered
+/// order.
+pub fn command_block_document(
+    screen: &Screen,
+    command_metas: &HashMap<u64, CommandMeta>,
+) -> CommandBlockDocument {
+    let blocks = command_block_prompts(screen)
+        .into_iter()
+        .map(|prompt| command_block_view_for_prompt(prompt, command_metas, screen))
+        .collect();
+    CommandBlockDocument { blocks }
+}
+
+/// Find the command block for an exact prompt reference.
+pub fn command_block_for_prompt(
+    document: &CommandBlockDocument,
+    prompt: PromptRef,
+) -> Option<&CommandBlockView> {
+    document.blocks.iter().find(|block| block.prompt == prompt)
+}
+
+/// Find the command block for the nearest prompt at or above a viewport row.
+pub fn command_block_for_screen_row<'a>(
+    document: &'a CommandBlockDocument,
+    screen: &Screen,
+    viewport: &Viewport,
+    screen_row: u32,
+) -> Option<&'a CommandBlockView> {
+    let prompt = find_prompt_ref_for_screen_row(screen, viewport, screen_row)?;
+    command_block_for_prompt(document, prompt)
+}
+
+/// Find the nearest matching command block before a rendered document row.
+pub fn previous_command_block_matching(
+    document: &CommandBlockDocument,
+    rendered_top: u64,
+    keep: impl Fn(&CommandBlockView) -> bool,
+) -> Option<&CommandBlockView> {
+    document
+        .blocks
+        .iter()
+        .filter(|block| keep(block))
+        .filter(|block| block.prompt.rendered_row < rendered_top)
+        .max_by_key(|block| block.prompt.rendered_row)
+}
+
+/// Find the next command block after a rendered document row.
+pub fn next_command_block_after(
+    document: &CommandBlockDocument,
+    rendered_top: u64,
+) -> Option<&CommandBlockView> {
+    document
+        .blocks
+        .iter()
+        .find(|block| block.prompt.rendered_row > rendered_top)
+}
+
+fn command_block_prompts(screen: &Screen) -> Vec<PromptRef> {
+    screen::completed_document_blocks(screen)
+        .flat_map(|(base, block)| {
+            prompts_in_rows(
+                base,
+                &block.grid.rows,
+                screen::command_block_rendered_rows_len(block),
+                None,
+                u64::MAX,
+            )
+        })
+        .chain(prompts_in_rows(
+            screen::active_block_document_base(screen),
+            &screen.grid.rows,
+            screen::active_block_rendered_rows_len(screen),
+            Some(screen.grid.total_popped as u64),
+            u64::MAX,
+        ))
+        .collect()
+}
+
+/// Build a read-only derived command block view for the nearest prompt at or
+/// above a viewport row.
+pub fn command_block_view_for_screen_row(
+    screen: &Screen,
+    viewport: &Viewport,
+    screen_row: u32,
+    command_metas: &HashMap<u64, CommandMeta>,
+) -> Option<CommandBlockView> {
+    let prompt = find_prompt_ref_for_screen_row(screen, viewport, screen_row)?;
+    Some(command_block_view_for_prompt(prompt, command_metas, screen))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CommandBlockState;
+    use super::CommandTextSource;
+    use super::PromptRef;
+    use super::command_block_document;
+    use super::command_block_for_prompt;
+    use super::command_block_for_screen_row;
+    use super::command_block_view_for_prompt;
+    use super::command_block_view_for_screen_row;
+    use super::next_command_block_after;
+    use super::previous_command_block_matching;
+    use crate::screen;
+    use crate::test_support::TestTerm;
+
+    #[test]
+    fn command_block_view_prefers_observed_command_text() {
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        term.process(b"\x1b]633;A\x07");
+        term.process(b"$ ");
+        term.process(b"\x1b]633;B\x07");
+        term.process(b"cargo test");
+        term.process(b"\x1b]633;E;cargo\\x20metadata\x07");
+
+        let view = command_block_view_for_prompt(
+            PromptRef {
+                rendered_row: 0,
+                active_abs_row: Some(0),
+            },
+            &term.metadata.command_metas,
+            &term.active,
+        );
+
+        let command = view.command.expect("command text");
+        assert_eq!(command.text, "cargo test");
+        assert_eq!(command.source, CommandTextSource::Observed);
+        assert_eq!(view.state, CommandBlockState::Editing);
+    }
+
+    #[test]
+    fn command_block_view_falls_back_to_untrusted_metadata() {
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        term.process(b"\x1b]633;A\x07");
+        term.process(b"\x1b]633;E;cargo\\x20test\x07");
+
+        let view = command_block_view_for_prompt(
+            PromptRef {
+                rendered_row: 0,
+                active_abs_row: Some(0),
+            },
+            &term.metadata.command_metas,
+            &term.active,
+        );
+
+        let command = view.command.expect("command text");
+        assert_eq!(command.text, "cargo test");
+        assert_eq!(command.source, CommandTextSource::UntrustedMetadata);
+    }
+
+    #[test]
+    fn command_block_view_exposes_completed_block_output_and_exit_status() {
+        let mut term = TestTerm::new(10, 4, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07ab\n\x1b]133;C\x07out0\n\x1b]133;D;1\x07");
+        term.process(b"\x1b]133;A\x07$ next");
+        term.active.offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+        let view = command_block_view_for_screen_row(
+            &term.active,
+            &term.inner.viewport,
+            1,
+            &term.metadata.command_metas,
+        )
+        .expect("completed block prompt");
+
+        assert_eq!(
+            view.command.as_ref().map(|command| command.text.as_str()),
+            Some("ab")
+        );
+        assert_eq!(view.output.as_deref(), Some("out0"));
+        assert_eq!(view.command_and_output.as_deref(), Some("ab\nout0"));
+        assert_eq!(view.exit_status, Some(1));
+        assert_eq!(view.state, CommandBlockState::Failed);
+        assert!(view.duration.is_some());
+    }
+
+    #[test]
+    fn stale_live_prompt_ref_does_not_use_archived_status_or_new_metadata() {
+        let mut term = TestTerm::new(12, 4, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07out");
+        let stale =
+            command_block_document(&term.active, &term.metadata.command_metas).blocks[0].prompt;
+        term.process(b"\r\n\x1b]133;D;9\x07\x1b]133;A\x07$ \x1b]133;B\x07two\r\n\x1b]133;C\x07");
+        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        assert_eq!(document.blocks[0].exit_status, Some(9));
+        assert_eq!(document.blocks[1].state, CommandBlockState::Running);
+        assert_eq!(
+            document.blocks[1].prompt.active_abs_row,
+            stale.active_abs_row
+        );
+
+        let view = command_block_view_for_prompt(stale, &term.metadata.command_metas, &term.active);
+
+        assert_eq!(view.exit_status, None);
+        assert_eq!(view.duration, None);
+        assert_eq!(view.state, CommandBlockState::Editing);
+        assert_eq!(view.command, None);
+        assert_eq!(view.output, None);
+        assert_eq!(view.command_and_output, None);
+    }
+
+    #[test]
+    fn archived_command_without_a_finish_marker_has_unknown_status() {
+        let mut term = TestTerm::new(12, 4, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07out");
+        assert_eq!(
+            command_block_document(&term.active, &term.metadata.command_metas).blocks[0].state,
+            CommandBlockState::Running
+        );
+
+        term.process(b"\r\n\x1b]133;A\x07$ ");
+
+        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        let archived = &document.blocks[0];
+        assert_eq!(archived.prompt.active_abs_row, None);
+        assert_eq!(archived.output.as_deref(), Some("out"));
+        assert_eq!(archived.exit_status, None);
+        assert_eq!(archived.duration, None);
+        assert_eq!(archived.state, CommandBlockState::Finished);
+        assert_eq!(document.blocks[1].state, CommandBlockState::Editing);
+    }
+
+    #[test]
+    fn command_block_document_lists_completed_and_active_blocks() {
+        let mut term = TestTerm::new(12, 4, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07one\n\x1b]133;C\x07out\n\x1b]133;D;0\x07");
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07two");
+
+        let document = command_block_document(&term.active, &term.metadata.command_metas);
+
+        assert_eq!(document.blocks.len(), 2);
+        assert_eq!(
+            document.blocks[0]
+                .command
+                .as_ref()
+                .map(|command| command.text.as_str()),
+            Some("one")
+        );
+        assert_eq!(document.blocks[0].exit_status, Some(0));
+        assert_eq!(document.blocks[0].state, CommandBlockState::Succeeded);
+        assert_eq!(document.blocks[0].prompt.active_abs_row, None);
+
+        assert_eq!(
+            document.blocks[1]
+                .command
+                .as_ref()
+                .map(|command| command.text.as_str()),
+            Some("two")
+        );
+        assert_eq!(document.blocks[1].exit_status, None);
+        assert_eq!(document.blocks[1].state, CommandBlockState::Editing);
+        assert!(document.blocks[1].prompt.active_abs_row.is_some());
+        assert!(document.blocks[0].prompt.rendered_row < document.blocks[1].prompt.rendered_row);
+    }
+
+    #[test]
+    fn command_block_document_keeps_wrapped_running_command_in_active_block() {
+        let mut term = TestTerm::new(8, 6, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07one\n\x1b]133;C\x07out\n\x1b]133;D;0\x07");
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07abcdefghijk");
+        term.process(b"\r\n\x1b]133;C\x07");
+
+        let document = command_block_document(&term.active, &term.metadata.command_metas);
+
+        assert_eq!(document.blocks.len(), 2);
+        assert_eq!(
+            document.blocks[0]
+                .command
+                .as_ref()
+                .map(|command| command.text.as_str()),
+            Some("one")
+        );
+        assert_eq!(
+            document.blocks[1]
+                .command
+                .as_ref()
+                .map(|command| command.text.as_str()),
+            Some("abcdefghijk")
+        );
+        assert_eq!(document.blocks[1].state, CommandBlockState::Running);
+        assert_eq!(document.blocks[1].prompt.active_abs_row, Some(0));
+        assert!(document.blocks[0].prompt.rendered_row < document.blocks[1].prompt.rendered_row);
+    }
+
+    #[test]
+    fn command_blocks_keep_the_last_hard_broken_command_line() {
+        let mut term = TestTerm::new(20, 6, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n-l\x1b]133;C\x07");
+        let command = |term: &TestTerm| {
+            command_block_document(&term.active, &term.metadata.command_metas).blocks[0]
+                .command
+                .as_ref()
+                .unwrap()
+                .text
+                .clone()
+        };
+        assert_eq!(command(&term), "ls\n-l");
+        term.process(b"\r\noutput\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(command(&term), "ls\n-l");
+    }
+
+    #[test]
+    fn command_block_document_tracks_active_command_rows_after_resize_wrap() {
+        let mut term = TestTerm::new(20, 6, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07abcdefghijk");
+        term.process(b"\r\n\x1b]133;C\x07running");
+
+        term.resize(8, 6);
+        let document = command_block_document(&term.active, &term.metadata.command_metas);
+
+        assert_eq!(document.blocks.len(), 2);
+        assert_eq!(
+            document.blocks[1]
+                .command
+                .as_ref()
+                .map(|command| command.text.as_str()),
+            Some("abcdefghijk")
+        );
+        assert_eq!(document.blocks[1].output.as_deref(), Some("running"));
+        assert_eq!(document.blocks[1].state, CommandBlockState::Running);
+    }
+
+    #[test]
+    fn command_block_document_tracks_command_start_that_reflows_to_continuation_row() {
+        let mut term = TestTerm::new(20, 6, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07prompt: \x1b]133;B\x07abcdef");
+
+        term.resize(7, 6);
+        let document = command_block_document(&term.active, &term.metadata.command_metas);
+
+        assert_eq!(document.blocks.len(), 1);
+        assert_eq!(
+            document.blocks[0]
+                .command
+                .as_ref()
+                .map(|command| command.text.as_str()),
+            Some("abcdef")
+        );
+    }
+
+    #[test]
+    fn command_block_document_tracks_output_start_that_reflows_to_continuation_row() {
+        let mut term = TestTerm::new(20, 6, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07abcdef\x1b]133;C\x07output");
+
+        term.resize(8, 6);
+        let document = command_block_document(&term.active, &term.metadata.command_metas);
+
+        assert_eq!(document.blocks.len(), 1);
+        assert_eq!(
+            document.blocks[0]
+                .command
+                .as_ref()
+                .map(|command| command.text.as_str()),
+            Some("abcdef")
+        );
+        assert_eq!(document.blocks[0].output.as_deref(), Some("output"));
+        assert_eq!(
+            document.blocks[0].command_and_output.as_deref(),
+            Some("abcdefoutput")
+        );
+    }
+
+    #[test]
+    fn command_block_queries_find_blocks_by_prompt_screen_row_and_position() {
+        let mut term = TestTerm::new(12, 4, 100, 16, 8);
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07one\n\x1b]133;C\x07out\n\x1b]133;D;0\x07");
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07two");
+        term.active.offset = screen::rendered_scrollback_len(&term.active, &term.inner.viewport);
+
+        let document = command_block_document(&term.active, &term.metadata.command_metas);
+        let first = &document.blocks[0];
+        let second = &document.blocks[1];
+
+        assert_eq!(
+            command_block_for_prompt(&document, first.prompt).map(|block| block.prompt),
+            Some(first.prompt)
+        );
+        assert_eq!(
+            command_block_for_screen_row(&document, &term.active, &term.inner.viewport, 0)
+                .map(|block| block.prompt),
+            Some(first.prompt)
+        );
+        assert_eq!(
+            previous_command_block_matching(&document, second.prompt.rendered_row, |block| {
+                block.state == CommandBlockState::Succeeded
+            })
+            .map(|block| block.prompt),
+            Some(first.prompt)
+        );
+        assert_eq!(
+            next_command_block_after(&document, first.prompt.rendered_row)
+                .map(|block| block.prompt),
+            Some(second.prompt)
+        );
+    }
+}

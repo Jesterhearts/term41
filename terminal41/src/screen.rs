@@ -1,4 +1,5 @@
 mod archive;
+mod command_history;
 mod document;
 pub(crate) mod grid;
 pub(crate) mod hyperlink;
@@ -8,7 +9,6 @@ mod resize;
 pub(crate) mod row;
 pub(crate) mod scroll;
 
-use std::collections::BTreeMap;
 use std::collections::VecDeque;
 
 use font41::attrs::CellAttrs;
@@ -18,6 +18,10 @@ use smol_str::SmolStr;
 use self::archive::CommandArchive;
 pub(crate) use self::archive::CommandBlock;
 pub(crate) use self::archive::command_block_rendered_rows_len;
+use self::command_history::active_budget_rows;
+pub(super) use self::command_history::clear_command_history_blocks;
+pub(super) use self::command_history::start_command_block;
+pub(super) use self::command_history::trim_scrollback_blocks;
 pub(super) use self::document::active_block_document_base;
 pub(super) use self::document::active_row_for_local_row;
 pub(super) use self::document::completed_document_blocks;
@@ -41,11 +45,9 @@ use crate::charset::UserPreferredSupplementalSet;
 use crate::color::ColorSource;
 use crate::image::PlacedImage;
 use crate::image::clear_images_for_screen_reset;
-use crate::metadata::CommandMeta;
 use crate::screen::grid::AttrChangeExtent;
 use crate::screen::grid::Cursor;
 use crate::screen::grid::Grid;
-use crate::screen::grid::ReflowPosition;
 use crate::screen::grid::Viewport;
 use crate::screen::hyperlink::HyperlinkId;
 use crate::screen::row::CellSpace;
@@ -459,211 +461,6 @@ pub(super) fn visible_row_index(
     screen_viewport(screen, viewport).top_index(screen.grid.rows.len()) + row as usize
 }
 
-/// Start a command block. Return whether the old grid's prompt metadata is
-/// invalid.
-pub(super) fn start_command_block(
-    screen: &mut Screen,
-    viewport: &Viewport,
-    selection: &mut Option<crate::selection::Selection>,
-    previous: Option<&CommandMeta>,
-) -> bool {
-    if page_memory_active(screen) {
-        return false;
-    }
-    if active_block_is_unfinished_prompt_or_command(screen) {
-        // Readline can repaint only the prompt and skip over command cells
-        // already on screen. A prompt marker must not erase those cells.
-        if !cursor_is_on_prompt_row(screen, viewport) {
-            if selection.as_ref().is_some_and(|selection| {
-                !selection.rendered
-                    || selection.ordered().1.row >= active_block_document_base(screen)
-            }) {
-                *selection = None;
-            }
-            reset_active_command_block(screen, viewport);
-            return true;
-        }
-        // OSC 133 B will mark the new prompt end, which can move to a different
-        // row. Clear the old mark without touching the displayed command cells.
-        for row in &mut screen.grid.rows {
-            row.command_start_col = None;
-        }
-        return false;
-    }
-    if !active_block_has_pty_backed_content(screen, viewport) {
-        clear_command_block_metadata(&mut screen.grid);
-        screen.active_command_block_started = true;
-        return true;
-    }
-    let replacement = Grid {
-        rows: VecDeque::from([Row::new_styled(
-            viewport.cols,
-            screen.grid.default_fg,
-            screen.grid.default_fg_source,
-            screen.grid.default_bg,
-            screen.grid.default_bg_source,
-        )]),
-        scrollback_limit: screen.grid.scrollback_limit,
-        total_popped: 0,
-        last_popped_wrapped: false,
-        sized_text_changed: false,
-        combined_predecessor_row: None,
-        changed_wrap_rows: None,
-        row_shifts: Vec::new(),
-        scrolled_rows: Vec::new(),
-        selection_edit: None,
-        default_fg: screen.grid.default_fg,
-        default_fg_source: screen.grid.default_fg_source,
-        default_bg: screen.grid.default_bg,
-        default_bg_source: screen.grid.default_bg_source,
-    };
-    let finished = previous.and_then(|meta| {
-        let row = meta
-            .finished_row?
-            .checked_sub(screen.grid.total_popped as u64)? as usize;
-        (row < screen.grid.rows.len()).then_some(ReflowPosition {
-            row,
-            col: meta.finished_col.unwrap_or(0) as usize,
-        })
-    });
-    let finished_rows = finished.map_or(0, |point| point.row + 1);
-    let completed_rows = active_block_rows_with_image_anchors(
-        screen,
-        viewport,
-        &screen.kitty_placements.read(),
-        || None,
-    )
-    .max(finished_rows);
-    screen.grid.ensure_row_count(completed_rows, viewport.cols);
-    grid::sized::erase_split_at(&mut screen.grid, completed_rows);
-    if screen.grid.selection_text_changed()
-        || selection.as_ref().is_some_and(|selection| {
-            let end = selection.ordered().1.row.max(selection.origin.row);
-            !selection.rendered || end >= active_block_document_base(screen) + completed_rows as u64
-        })
-    {
-        *selection = None;
-    }
-    if let Some(selection) = selection.as_mut().filter(|s| s.rendered) {
-        rebase_archived_selection(screen, selection);
-    }
-    screen.grid.selection_edit = None;
-    let mut completed = std::mem::replace(&mut screen.grid, replacement);
-    completed.rows.truncate(completed_rows);
-    let images = completed_block_images(&mut screen.images, completed_rows);
-    let duration =
-        previous.and_then(|meta| Some(meta.finished_at?.duration_since(meta.started_at?)));
-    screen.archive.append(completed, images, duration, finished);
-    trim_scrollback_blocks(screen, viewport);
-    screen.active_command_block_started = true;
-    screen.cursor.row = 0;
-    screen.cursor.col = 0;
-    true
-}
-
-fn rebase_archived_selection(
-    screen: &Screen,
-    selection: &mut crate::selection::Selection,
-) {
-    let first_active_row = active_block_document_base(screen);
-    for point in [
-        &mut selection.anchor,
-        &mut selection.head,
-        &mut selection.origin,
-    ] {
-        if point.row >= first_active_row {
-            // Archived rows no longer carry the live grid's recycling offset.
-            point.row -= screen.grid.total_popped as u64;
-        }
-    }
-}
-
-fn cursor_is_on_prompt_row(
-    screen: &Screen,
-    viewport: &Viewport,
-) -> bool {
-    screen
-        .grid
-        .rows
-        .get(active_row_index(screen, viewport))
-        .is_some_and(|row| row.prompt_start)
-}
-
-/// Evict whole command blocks from the front of the document once the budget
-/// has no room left for them.
-pub(super) fn trim_scrollback_blocks(
-    screen: &mut Screen,
-    viewport: &Viewport,
-) {
-    let max_rows = viewport.rows as usize + screen.grid.scrollback_limit as usize;
-    let active_rows = active_budget_rows(screen, viewport);
-    if screen.archive.trim(active_rows, max_rows) && screen.offset != 0 {
-        screen.offset = screen.offset.min(rendered_scrollback_len(screen, viewport));
-    }
-}
-
-// Use stored rows so trimming stays O(blocks) on the PTY path.
-fn active_budget_rows(
-    screen: &Screen,
-    viewport: &Viewport,
-) -> usize {
-    match &screen.page_memory {
-        Some(page) => {
-            page.page_starts.first().copied().unwrap_or_default() + viewport.rows as usize
-        }
-        None => screen.grid.rows.len(),
-    }
-}
-
-fn active_block_is_unfinished_prompt_or_command(screen: &Screen) -> bool {
-    screen.active_command_block_started
-        && grid_has_command_start(&screen.grid)
-        && !grid_has_command_boundary(&screen.grid)
-}
-
-fn grid_has_command_start(grid: &Grid) -> bool {
-    grid.rows.iter().any(|row| row.command_start_col.is_some())
-}
-
-fn grid_has_command_boundary(grid: &Grid) -> bool {
-    grid.rows
-        .iter()
-        .any(|row| row.output_start || row.exit_status.is_some())
-}
-
-fn reset_active_command_block(
-    screen: &mut Screen,
-    viewport: &Viewport,
-) {
-    screen.grid.rows.clear();
-    screen.grid.rows.push_back(Row::new_styled(
-        viewport.cols,
-        screen.grid.default_fg,
-        screen.grid.default_fg_source,
-        screen.grid.default_bg,
-        screen.grid.default_bg_source,
-    ));
-    screen.grid.total_popped = 0;
-    screen.grid.last_popped_wrapped = false;
-    screen.images.clear();
-    screen.active_command_block_started = true;
-    screen.cursor.row = 0;
-    screen.cursor.col = 0;
-    screen.offset = 0;
-}
-
-pub(super) fn clear_command_history_blocks(
-    screen: &mut Screen,
-    viewport: &Viewport,
-) {
-    if page_memory_active(screen) {
-        return;
-    }
-    screen.archive.clear();
-    screen.offset = 0;
-    screen.cursor.row = screen.cursor.row.min(viewport.rows.saturating_sub(1));
-}
-
 pub(super) fn retain_images(
     screen: &mut Screen,
     mut keep: impl FnMut(&PlacedImage) -> bool,
@@ -865,25 +662,6 @@ fn extend_rows_for_images<'a>(
 
 fn grid_has_pty_backed_content(grid: &Grid) -> bool {
     grid.rows.iter().any(row_has_pty_backed_content)
-}
-
-fn clear_command_block_metadata(grid: &mut Grid) {
-    for row in &mut grid.rows {
-        row.clear_shell_marks();
-    }
-}
-
-fn completed_block_images(
-    images: &mut BTreeMap<u64, PlacedImage>,
-    completed_rows: usize,
-) -> BTreeMap<u64, PlacedImage> {
-    let virtual_descendants = crate::image::keep_virtual_descendants(images);
-    let mut completed = std::mem::replace(images, virtual_descendants);
-    // A relative image belongs to its parent's block even if its offset draws
-    // it over the separator or a later block.
-    completed.retain(|_, image| image.relative_to.is_some() || image.row < completed_rows);
-    crate::image::prune_missing_parents(&mut completed);
-    completed
 }
 
 fn grid_content_rows_len(grid: &Grid) -> usize {
@@ -1881,7 +1659,7 @@ mod integration_tests {
             .collect()
     }
 
-    fn run_command_block(
+    pub(super) fn run_command_block(
         term: &mut TestTerm,
         label: &str,
         output_lines: u32,
@@ -1893,188 +1671,6 @@ mod integration_tests {
             term.process(format!("{label}-out{line}\r\n").as_bytes());
         }
         term.process(b"\x1b]133;D;0\x07");
-    }
-
-    fn retained_rows(term: &TestTerm) -> usize {
-        term.active.archive.rendered_rows()
-            + super::active_budget_rows(&term.active, &term.viewport)
-    }
-
-    /// Rows the oldest retained block would take with it, which is how far
-    /// retention is allowed to run past the budget: the block is only evicted
-    /// once the rows behind it fill the budget on their own.
-    fn oldest_block_rows(term: &TestTerm) -> usize {
-        term.active
-            .archive
-            .blocks()
-            .front()
-            .map_or(0, |block| super::command_block_rendered_rows_len(block) + 1)
-    }
-
-    #[test]
-    fn completed_command_blocks_are_evicted_to_respect_the_scrollback_limit() {
-        let mut term = TestTerm::new(20, 4, 12, 16, 8);
-        let budget = term.viewport.rows as usize + 12;
-
-        for command in 0..40 {
-            run_command_block(&mut term, &format!("$cmd{command}"), 3);
-            let ceiling = budget + oldest_block_rows(&term);
-            assert!(
-                retained_rows(&term) <= ceiling,
-                "retained {} rows against a ceiling of {ceiling} after command {command}",
-                retained_rows(&term)
-            );
-        }
-
-        assert!(!term.active.archive.blocks().is_empty());
-        assert!(term.active.archive.row_base() > 0);
-    }
-
-    #[test]
-    fn eviction_stops_while_the_budget_still_has_room() {
-        let mut term = TestTerm::new(20, 4, 200, 16, 8);
-        for command in 0..20 {
-            run_command_block(&mut term, &format!("$cmd{command}"), 3);
-        }
-        let history = retained_rows(&term);
-
-        // Shrink the budget to well under the history the session built up.
-        // Blocks go whole, so retention lands somewhere in [budget, budget +
-        // oldest block] -- what it must not do is keep evicting past the
-        // budget and hand back a document shorter than the user asked for.
-        let budget = term.viewport.rows as usize + 12;
-        term.set_scrollback_policy(12);
-
-        assert!(history > budget, "test needs more history than the budget");
-        assert!(
-            retained_rows(&term) >= budget,
-            "retained only {} rows of a {budget} row budget",
-            retained_rows(&term)
-        );
-        assert!(retained_rows(&term) <= budget + oldest_block_rows(&term));
-    }
-
-    /// A command whose output fills the budget on its own used to take the
-    /// whole document with it: the next prompt closed it into a block, the
-    /// block plus the fresh grid sat one row over budget, and evicting whole
-    /// blocks then left a screen with nothing to scroll back through.
-    #[test]
-    fn a_command_that_fills_the_budget_still_leaves_scrollback_behind() {
-        let mut term = TestTerm::new(20, 4, 12, 16, 8);
-        for command in 0..5 {
-            run_command_block(&mut term, &format!("$cmd{command}"), 3);
-        }
-
-        run_command_block(&mut term, "$long", 200);
-        // The shell draws its next prompt, closing the long command's block.
-        term.process(b"\x1b]133;A\x07$next\x1b]133;B\x07");
-
-        let viewport = term.inner.viewport;
-        assert!(
-            super::rendered_scrollback_len(&term.inner.active, &viewport) > 0,
-            "the long command's output should still be reachable by scrolling"
-        );
-    }
-
-    #[test]
-    fn dec_page_transitions_do_not_charge_page_storage_to_scrollback() {
-        let mut term = TestTerm::new(20, 4, 12, 16, 8);
-        term.allow_host_resize();
-        for command in 0..5 {
-            run_command_block(&mut term, &format!("$cmd{command}"), 3);
-        }
-        term.process(
-            b"\x1b]133;A\x07$next\x1b]133;B\x07\r\n\x1b]133;C\x07next\r\nmore\r\nlast\r\n",
-        );
-        let history = term.active.archive.blocks().len();
-        let base = term.active.archive.row_base();
-        let rows = retained_rows(&term);
-        let live_rows = term.active.grid.rows.len();
-        let budget = term.viewport.rows as usize + 12;
-        assert!(history > 0);
-        assert!(live_rows > term.viewport.rows as usize);
-
-        for sequence in [b"\x1b[1U".as_slice(), b"\x1b[25t", b"\x1b[1V", b"\x1b[1U"] {
-            term.process(sequence);
-            assert!(term.active.grid.rows.len() > budget);
-            assert_eq!(term.active.archive.blocks().len(), history);
-            assert_eq!(term.active.archive.row_base(), base);
-            assert_eq!(retained_rows(&term), rows);
-        }
-
-        term.process(b"\x1b[!p");
-        assert!(term.active.page_memory.is_none());
-        assert_eq!(term.active.grid.rows.len(), live_rows);
-        assert_eq!(term.active.archive.blocks().len(), history);
-        assert_eq!(retained_rows(&term), rows);
-    }
-
-    #[test]
-    fn a_single_long_command_evicts_older_blocks_as_it_grows() {
-        let mut term = TestTerm::new(20, 4, 12, 16, 8);
-        let budget = term.viewport.rows as usize + 12;
-        for command in 0..5 {
-            run_command_block(&mut term, &format!("$cmd{command}"), 3);
-        }
-        assert!(!term.active.archive.blocks().is_empty());
-
-        term.process(b"\x1b]133;A\x07$long\x1b]133;B\x07\r\n\x1b]133;C\x07");
-        for line in 0..200 {
-            term.process(format!("long-out{line}\r\n").as_bytes());
-        }
-
-        assert!(
-            term.active.archive.blocks().is_empty(),
-            "a command that fills the whole budget should push every older block out"
-        );
-        assert!(retained_rows(&term) <= budget);
-    }
-
-    #[test]
-    fn evicting_blocks_keeps_surviving_rendered_row_identities_stable() {
-        let mut term = TestTerm::new(20, 4, 40, 16, 8);
-        for command in 0..6 {
-            run_command_block(&mut term, &format!("$cmd{command}"), 2);
-        }
-
-        let commands_by_rendered_row = |term: &TestTerm| {
-            crate::prompt::command_block_document(&term.active, &term.metadata.command_metas)
-                .blocks
-                .into_iter()
-                .map(|block| {
-                    (
-                        block.prompt.rendered_row,
-                        block.command.map(|command| command.text),
-                    )
-                })
-                .collect::<Vec<_>>()
-        };
-        let before = commands_by_rendered_row(&term);
-        assert!(before.len() > 3);
-        assert!(before.iter().all(|(_, command)| command.is_some()));
-
-        // Shrinking the budget evicts the oldest blocks. Every block that
-        // survives has to keep the rendered row it already had, because
-        // selections and search spans are holding those numbers.
-        term.set_scrollback_policy(6);
-
-        assert!(term.active.archive.row_base() > 0);
-        let after = commands_by_rendered_row(&term);
-        assert!(
-            after.len() < before.len(),
-            "expected the shrunk budget to evict blocks"
-        );
-        assert!(after.len() > 1, "expected some blocks to survive");
-        for (rendered_row, command) in &after {
-            assert_eq!(
-                before
-                    .iter()
-                    .find(|(row, _)| row == rendered_row)
-                    .map(|(_, command)| command),
-                Some(command),
-                "rendered row {rendered_row} changed identity across eviction"
-            );
-        }
     }
 
     #[test]
