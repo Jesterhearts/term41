@@ -473,12 +473,7 @@ fn assert_shell_stopped(pid: u32) {
 #[test]
 #[ignore = "requires a system clipboard session"]
 fn clipboard_worker_answers_ping_and_exits_on_input_close() {
-    let mut worker = Command::new(TERM41)
-        .arg("--internal-clipboard-worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut worker = spawn_clipboard_worker().unwrap();
     let mut input = worker.stdin.take().unwrap();
     let mut output = worker.stdout.take().unwrap();
     let (send, response) = mpsc::channel();
@@ -526,6 +521,103 @@ fn clipboard_worker_answers_ping_and_exits_on_input_close() {
     assert!(status.success());
     #[cfg(target_os = "linux")]
     assert!(address_space_limit.is_some_and(|limit| limit <= 768 * 1024 * 1024));
+}
+
+fn spawn_clipboard_worker() -> io::Result<std::process::Child> {
+    Command::new(TERM41)
+        .arg("--internal-clipboard-worker")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "writes to the native clipboard; requires an isolated Xvfb or Sway session"]
+fn clipboard_worker_transfers_text_between_native_clients() {
+    assert_eq!(
+        std::env::var("TERM41_TEST_ISOLATED_CLIPBOARD").as_deref(),
+        Ok("1"),
+        "use the isolated Xvfb or Sway CI session for this test"
+    );
+
+    let mut first = spawn_clipboard_worker().unwrap();
+    let mut second = spawn_clipboard_worker()
+        .inspect_err(|_| {
+            let _ = first.kill();
+            let _ = first.wait();
+        })
+        .unwrap();
+    let mut first_pipes = (first.stdin.take().unwrap(), first.stdout.take().unwrap());
+    let mut second_pipes = (second.stdin.take().unwrap(), second.stdout.take().unwrap());
+    let (send, done) = mpsc::channel();
+    let transport = std::thread::spawn(move || {
+        assert_clipboard_transfer(&mut first_pipes, &mut second_pipes, "first: caf\u{e9}\n");
+        assert_clipboard_transfer(&mut second_pipes, &mut first_pipes, "second: \u{2713}\n");
+        let _ = send.send(());
+    });
+    let result = done.recv_timeout(Duration::from_secs(10));
+    for worker in [&mut first, &mut second] {
+        let _ = worker.kill();
+        worker.wait().unwrap();
+    }
+    transport.join().unwrap();
+    result.expect("native clipboard transfer did not complete");
+}
+
+#[cfg(target_os = "linux")]
+fn assert_clipboard_transfer(
+    writer: &mut (impl Write, impl Read),
+    reader: &mut (impl Write, impl Read),
+    text: &str,
+) {
+    const READ_TEXT: u8 = 1;
+    const WRITE_TEXT: u8 = 2;
+    const CLIPBOARD: u8 = 0;
+    const OK: u8 = 0;
+    const UNAVAILABLE: u8 = 1;
+
+    let mut request = vec![WRITE_TEXT, CLIPBOARD];
+    request.extend_from_slice(text.as_bytes());
+    let written = clipboard_exchange(writer, &request).expect("write native clipboard text");
+    assert_eq!(written, [OK], "write reply: {written:?}");
+
+    // The Wayland source may still be publishing the selection when the
+    // writer acknowledges the request.
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let read = clipboard_exchange(reader, &[READ_TEXT, CLIPBOARD])
+            .expect("read native clipboard text in the other process");
+        match read.as_slice() {
+            [OK, bytes @ ..] if bytes == text.as_bytes() => return,
+            [OK, ..] | [UNAVAILABLE] if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => panic!("expected native clipboard text {text:?}, got reply {read:?}"),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn clipboard_exchange(
+    (input, output): &mut (impl Write, impl Read),
+    request: &[u8],
+) -> io::Result<Vec<u8>> {
+    input.write_all(&u32::try_from(request.len()).unwrap().to_le_bytes())?;
+    input.write_all(request)?;
+    input.flush()?;
+    let mut length = [0; 4];
+    output.read_exact(&mut length)?;
+    let length = u32::from_le_bytes(length);
+    if length > 4096 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpectedly large clipboard reply",
+        ));
+    }
+    let mut reply = vec![0; length as usize];
+    output.read_exact(&mut reply)?;
+    Ok(reply)
 }
 
 #[cfg(target_os = "linux")]

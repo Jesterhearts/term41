@@ -1,6 +1,8 @@
 """Test benchmark shutdown without a terminal or X11 server."""
 
+import os
 import signal
+import sys
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -9,6 +11,34 @@ from types import SimpleNamespace
 from unittest import mock
 
 from scripts import bench_input
+
+
+class BenchmarkIsolationTests(unittest.TestCase):
+    def test_launch_keeps_logs_out_of_inherited_state_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory) / "home"
+            home.mkdir()
+            inherited_state = Path(directory) / "inherited-state"
+            inherited_state.mkdir()
+            write_log = """
+import os
+from pathlib import Path
+
+state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+log = state / "term41/logs/benchmark.log"
+log.parent.mkdir(parents=True)
+log.write_text("benchmark", encoding="ascii")
+"""
+            with (
+                mock.patch.dict(os.environ, XDG_STATE_HOME=str(inherited_state)),
+                bench_input.launch(sys.executable, home, "-c", write_log) as proc,
+            ):
+                output = proc.communicate(timeout=5)[0]
+                self.assertEqual(proc.returncode, 0, output)
+
+            self.assertEqual(list(inherited_state.iterdir()), [])
+            log = home / ".local/state/term41/logs/benchmark.log"
+            self.assertEqual(log.read_text(encoding="ascii"), "benchmark")
 
 
 class BenchmarkShutdownTests(unittest.TestCase):

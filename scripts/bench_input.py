@@ -66,6 +66,7 @@ def launch(binary, home, *args, output=subprocess.PIPE, log="info"):
         "XDG_CONFIG_HOME",
         "XDG_DATA_HOME",
         "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
     ):
         env.pop(name, None)
     env.setdefault("XAUTHORITY", str(Path.home() / ".Xauthority"))

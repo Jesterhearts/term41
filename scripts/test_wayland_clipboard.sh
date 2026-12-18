@@ -17,7 +17,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-export XDG_RUNTIME_DIR="$work"
+export XDG_RUNTIME_DIR="$work" XDG_STATE_HOME="$work/state"
 export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK
 printf 'xwayland disable\n' > "$work/sway.conf"
@@ -48,14 +48,16 @@ while :; do
     sleep 0.1
 done
 
-WAYLAND_DEBUG=client cargo test --locked -p term41 --no-default-features \
+TERM41_TEST_ISOLATED_CLIPBOARD=1 WAYLAND_DEBUG=client \
+    cargo test --locked -p term41 --no-default-features \
     --features wayland-data-control --test worker_processes \
-    clipboard_worker_answers_ping_and_exits_on_input_close -- --ignored --nocapture \
+    clipboard_worker_ -- --ignored --nocapture \
     > "$work/clipboard.log" 2>&1 || {
     cat "$work/clipboard.log" >&2
     exit 1
 }
-if ! grep -E 'wl_registry.*\.bind\(.*"zwlr_data_control_manager_v1"' "$work/clipboard.log"; then
+if ! grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$work/clipboard.log" ||
+   ! grep -E 'wl_registry.*\.bind\(.*"zwlr_data_control_manager_v1"' "$work/clipboard.log"; then
     cat "$work/clipboard.log" >&2
     exit 1
 fi
@@ -119,6 +121,11 @@ check_grid() {
     fi
 }
 check_grid "$work"
+if [ ! -d "$work/state/term41/logs" ]; then
+    echo 'Term41 did not create its isolated log directory' >&2
+    cat "$work/term41.log" >&2
+    exit 1
+fi
 mkdir "$work/forwarded"
 timeout 15 "$term41" -- /bin/sh -c "$report_grid" sh "$work/forwarded"
 check_grid "$work/forwarded"

@@ -45,7 +45,23 @@ graphics-and-clipboard:
         WGPU_BACKEND=vulkan cargo test --locked -p renderer-hw41 --features vulkan -- --ignored --nocapture "$@"
         WGPU_BACKEND=gl cargo test --locked -p renderer-hw41 --no-default-features -- --ignored --nocapture "$@"
       )
-    - xvfb-run -a cargo test --locked -p term41 --test worker_processes clipboard_worker_answers_ping_and_exits_on_input_close -- --ignored
+    - |
+      (
+        set -eu
+        unset WAYLAND_DISPLAY WAYLAND_SOCKET XDG_RUNTIME_DIR
+        output=$(TERM41_TEST_ISOLATED_CLIPBOARD=1 xvfb-run -a \
+          cargo test --locked -p term41 --test worker_processes \
+          clipboard_worker_ -- --ignored 2>&1) || {
+          status=$?
+          printf '%s\n' "$output" >&2
+          exit "$status"
+        }
+        printf '%s\n' "$output"
+        if ! printf '%s\n' "$output" | grep '^test result: ok\. 2 passed; 0 failed; 0 ignored;' >/dev/null; then
+          echo 'Expected two passing Xvfb clipboard tests' >&2
+          exit 1
+        fi
+      )
 
 wayland-renderer:
   stage: test
@@ -105,7 +121,17 @@ wayland-clipboard:
     - apt-get update
     - apt-get install -y --no-install-recommends desktop-file-utils jq libxkbcommon-dev sway
   script:
-    - sh scripts/test_wayland_clipboard.sh
+    - |
+      (
+        set -eu
+        inherited_state=$(mktemp -d)
+        trap 'rm -rf "$inherited_state"' EXIT
+        XDG_STATE_HOME="$inherited_state" sh scripts/test_wayland_clipboard.sh
+        if [ -n "$(find "$inherited_state" -mindepth 1 -print -quit)" ]; then
+          echo 'Wayland test wrote to the inherited XDG_STATE_HOME' >&2
+          exit 1
+        fi
+      )
 
 # Native shell runners need Rust on PATH and the platform's native C toolchain.
 windows:
