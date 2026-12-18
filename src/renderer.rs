@@ -910,6 +910,7 @@ impl RenderHost {
 
         let mut frames = 0u64;
         let mut first_frame = true;
+        let mut deferred_snapshot = false;
         let mut last_frame_time = Instant::now();
         loop {
             if !first_frame {
@@ -927,11 +928,27 @@ impl RenderHost {
             }
             let start = Instant::now();
             first_frame = false;
-            let redraw = self.render_thread_handle.take_redraw();
+            let request = self.render_thread_handle.take_request();
             let fonts_changed = self.sync_loaded_font_metrics();
-            if !redraw && !fonts_changed && self.finish_pending_frame(last_frame_time.elapsed()) {
-                continue;
+            if !fonts_changed
+                && let Some(ready) = self.pending_surface_ready(last_frame_time.elapsed())
+            {
+                match pending_frame_action(request, deferred_snapshot, ready) {
+                    PendingFrameAction::Wait => {
+                        // Acquisition is already subscribed to wake us. Read
+                        // the latest snapshot then, even if output has stopped.
+                        deferred_snapshot = true;
+                        continue;
+                    }
+                    PendingFrameAction::Present => {
+                        self.finish_pending_frame();
+                        continue;
+                    }
+                    PendingFrameAction::Rebuild => {}
+                }
             }
+            let redraw = request != term41::Redraw::None || deferred_snapshot;
+            deferred_snapshot = false;
             last_frame_time = start;
             let wallpaper_only = !redraw
                 && !fonts_changed
@@ -1983,25 +2000,27 @@ impl RenderHost {
     // -- Per-frame rendering ------------------------------------------------
 
     #[cfg(feature = "hardware-accelerated")]
-    fn finish_pending_frame(
-        &mut self,
+    fn pending_surface_ready(
+        &self,
         elapsed: Duration,
-    ) -> bool {
-        let Some(renderer) = self.renderer.as_ref() else {
-            return false;
-        };
+    ) -> Option<bool> {
+        let renderer = self.renderer.as_ref()?;
         // A single wake can cover both an acquisition and new work. Prefer a
         // fresh scene when a deadline or an independent loader also fired.
         if !renderer.has_pending_frame()
-            || !renderer.presentation_ready()
             || renderer.loading_background()
             || renderer.lost_device_or_surface()
             || self.config_reload.load(Ordering::Acquire)
             || self.tab_launch_wait() == Some(Duration::ZERO)
             || self.next_render_wait(elapsed) == Some(Duration::ZERO)
         {
-            return false;
+            return None;
         }
+        Some(renderer.presentation_ready())
+    }
+
+    #[cfg(feature = "hardware-accelerated")]
+    fn finish_pending_frame(&mut self) {
         let _span = tracing::trace_span!(target: "term41_render", "present_pending").entered();
         let tab = self.pending_tab.take();
         if let Some(presented) = self.renderer.as_mut().and_then(Renderer::present_pending) {
@@ -2011,7 +2030,6 @@ impl RenderHost {
                 self.record_empty_presentation();
             }
         }
-        true
     }
 
     #[cfg(feature = "hardware-accelerated")]
@@ -2855,6 +2873,44 @@ fn an_expired_blink_deadline_does_not_wake_a_synchronized_frame() {
     let expired = Some(Duration::ZERO);
     assert_eq!(terminal_blink_wait(true, expired, expired), None);
     assert_eq!(terminal_blink_wait(false, expired, expired), expired);
+}
+
+#[cfg(feature = "hardware-accelerated")]
+#[derive(Debug, PartialEq, Eq)]
+enum PendingFrameAction {
+    Wait,
+    Present,
+    Rebuild,
+}
+
+#[cfg(feature = "hardware-accelerated")]
+fn pending_frame_action(
+    request: term41::Redraw,
+    deferred_snapshot: bool,
+    surface_ready: bool,
+) -> PendingFrameAction {
+    match request {
+        term41::Redraw::Snapshot if !surface_ready => PendingFrameAction::Wait,
+        term41::Redraw::None if surface_ready && !deferred_snapshot => PendingFrameAction::Present,
+        // An unrelated wake can signal new work such as a background load.
+        _ => PendingFrameAction::Rebuild,
+    }
+}
+
+#[cfg(all(test, feature = "hardware-accelerated"))]
+#[test]
+fn only_snapshot_wakes_wait_for_a_pending_surface() {
+    use PendingFrameAction::*;
+    use term41::Redraw;
+    assert_eq!(pending_frame_action(Redraw::Snapshot, false, false), Wait);
+    assert_eq!(pending_frame_action(Redraw::Snapshot, true, false), Wait);
+    assert_eq!(
+        pending_frame_action(Redraw::Immediate, true, false),
+        Rebuild
+    );
+    assert_eq!(pending_frame_action(Redraw::None, true, true), Rebuild);
+    assert_eq!(pending_frame_action(Redraw::Snapshot, false, true), Rebuild);
+    assert_eq!(pending_frame_action(Redraw::None, false, true), Present);
 }
 
 #[cfg(feature = "hardware-accelerated")]

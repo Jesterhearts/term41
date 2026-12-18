@@ -324,7 +324,7 @@ pub(crate) fn notify_snapshot_ready(view: &SessionView) {
     if let Some(proxy) = &view.startup_redraw {
         proxy.send_event(WindowMessage::RequestStartupRedraw);
     }
-    view.renderer.notify();
+    view.renderer.notify_snapshot();
 }
 
 /// A live session, split by the thread that owns each half.
