@@ -597,26 +597,25 @@ pub(crate) fn handle_modifiers_changed(
         } if host.input.new_tab_input.is_none() => Some(tab),
         _ => None,
     };
-    let (input, keyboard) = (&mut host.input, &mut host.keyboard);
-    let old = keyboard.modifiers;
-    keyboard.modifiers = mods;
+    let old = host.keyboard.modifiers;
+    host.keyboard.modifiers = mods;
 
-    for ((key, flag), owner) in DEC_MODIFIERS
-        .into_iter()
-        .zip(&mut keyboard.dec_modifier_owners)
-    {
+    for (index, (key, flag)) in DEC_MODIFIERS.into_iter().enumerate() {
         if old.contains(flag) == mods.contains(flag) {
             continue;
         }
         let pressed = mods.contains(flag);
         if pressed {
             if let Some(tab_id) = new_press_tab
-                && let Some(target) = input.endpoints.get_mut(&tab_id)
+                && let Some(target) = host.input.endpoints.get_mut(&tab_id)
             {
-                *owner = send_dec_modifier_press(target, tab_id, key);
+                match send_dec_modifier_press(target, tab_id, key) {
+                    Ok(press) => host.keyboard.dec_modifier_owners[index] = press,
+                    Err(error) => show_pty_input_error(host, error),
+                }
             }
-        } else if let Some(press) = owner.take() {
-            send_dec_modifier_release(input, press);
+        } else if let Some(press) = host.keyboard.dec_modifier_owners[index].take() {
+            send_dec_modifier_release(host, press);
         }
     }
 }
@@ -634,34 +633,39 @@ fn send_dec_modifier_press(
     target: &mut InputEndpoint,
     tab_id: TabId,
     key: terminal41::DecModifierKey,
-) -> Option<super::ModifierPress> {
+) -> std::io::Result<Option<super::ModifierPress>> {
     let (bytes, release_bytes) = {
         let terminal = target.terminal.lock();
         (
-            terminal.dec_modifier_key_report(key, true)?,
-            terminal.dec_modifier_key_report(key, false)?,
+            terminal.dec_modifier_key_report(key, true),
+            terminal.dec_modifier_key_report(key, false),
         )
     };
-    let release = target.writer.reserve_write(release_bytes.len()).ok()?;
-    let delivery = target.writer.write_tracked(&bytes).ok()?;
-    Some(super::ModifierPress {
+    let (Some(bytes), Some(release_bytes)) = (bytes, release_bytes) else {
+        return Ok(None);
+    };
+    let release = target.writer.reserve_write(release_bytes.len())?;
+    let delivery = target.writer.write_tracked(&bytes)?;
+    Ok(Some(super::ModifierPress {
         tab_id,
         delivery,
         release_bytes,
         release,
-    })
+    }))
 }
 
 fn send_dec_modifier_release(
-    input: &mut InputRuntime,
+    host: &mut WindowHost,
     press: super::ModifierPress,
 ) {
-    if let Some(target) = input.endpoints.get_mut(&press.tab_id) {
-        let _ = target.writer.write_reserved_followup(
+    if let Some(target) = host.input.endpoints.get_mut(&press.tab_id)
+        && let Err(error) = target.writer.write_reserved_followup(
             &press.delivery,
             press.release,
             &press.release_bytes,
-        );
+        )
+    {
+        show_pty_input_error(host, error);
     }
 }
 
@@ -685,9 +689,12 @@ pub(crate) fn release_tab_keys(
     host.keyboard
         .forwarded_keys
         .retain(|_, forwarded| forwarded.tab_id != tab);
-    for owner in &mut host.keyboard.dec_modifier_owners {
-        if owner.as_ref().is_some_and(|press| press.tab_id == tab) {
-            send_dec_modifier_release(&mut host.input, owner.take().unwrap());
+    for index in 0..host.keyboard.dec_modifier_owners.len() {
+        let owner = &mut host.keyboard.dec_modifier_owners[index];
+        if owner.as_ref().is_some_and(|press| press.tab_id == tab)
+            && let Some(press) = owner.take()
+        {
+            send_dec_modifier_release(host, press);
         }
     }
 }
@@ -3523,6 +3530,92 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn dec_modifier_test_terminal() -> terminal41::Terminal {
+        let mut term = TestTerm::new_80x24();
+        let config = config41::Config {
+            feature_permissions: config41::FeaturePermissions {
+                udks: config41::ProgramAllowlist::AllowAll,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        term.apply_settings((&config).into());
+        term.process(b"\x1b[4;2+r");
+        term.inner
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dec_modifier_press_reports_backpressure_without_an_orphan_release() {
+        use super::super::test_support::capture_pty_input;
+        use super::super::test_support::headless_host;
+        use super::super::test_support::ready_echo_pty;
+        use super::super::test_support::reserve_remaining_input;
+
+        for headroom in [0, b"\x1b_:0040\x1b\\".len()] {
+            let (mut host, _) = headless_host();
+            let tab = TabId(1);
+            let (mut endpoint, _pty, mut reader) =
+                ready_echo_pty(tab, dec_modifier_test_terminal());
+            let release_room = endpoint.writer.reserve_write(headroom).unwrap();
+            let reservations = reserve_remaining_input(&mut endpoint.writer);
+            drop(release_room);
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+
+            handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+            assert_eq!(
+                host.render.input_state.lock().toast.as_ref().unwrap().text,
+                "Terminal input was dropped: the queue is full"
+            );
+            assert!(host.keyboard.dec_modifier_owners[1].is_none());
+            drop(reservations);
+
+            handle_modifiers_changed(&mut host, ModifiersState::empty());
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(
+                capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+                b"|"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dec_modifier_release_reports_a_closed_writer() {
+        use super::super::test_support::headless_host;
+        use super::super::test_support::read_pty_until;
+        use super::super::test_support::ready_echo_pty;
+
+        for cleanup in [false, true] {
+            let (mut host, _) = headless_host();
+            let tab = TabId(1);
+            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, dec_modifier_test_terminal());
+            let shutdown = endpoint.writer.input_shutdown();
+            host.input.endpoints.insert(tab, endpoint);
+            host.input.active_tab = Some(tab);
+            handle_modifiers_changed(&mut host, ModifiersState::CONTROL);
+            let press = b"\x1b_:0041\x1b\\";
+            assert_eq!(
+                read_pty_until(&mut reader, press, Duration::from_secs(5)),
+                press
+            );
+            shutdown();
+
+            if cleanup {
+                release_tab_keys(&mut host, tab);
+            } else {
+                handle_modifiers_changed(&mut host, ModifiersState::empty());
+            }
+            assert_eq!(
+                host.render.input_state.lock().toast.as_ref().unwrap().text,
+                "Terminal input was dropped: the writer is closed"
+            );
+            assert!(host.keyboard.dec_modifier_owners[1].is_none());
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn dec_modifier_release_returns_to_the_tab_that_received_the_press() {
         use super::super::test_support::headless_host;
@@ -3530,19 +3623,7 @@ mod tests {
         use super::super::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
-        let spawn = |id| {
-            let mut term = TestTerm::new_80x24();
-            let config = config41::Config {
-                feature_permissions: config41::FeaturePermissions {
-                    udks: config41::ProgramAllowlist::AllowAll,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            term.apply_settings((&config).into());
-            term.process(b"\x1b[4;2+r");
-            ready_echo_pty(id, term.inner)
-        };
+        let spawn = |id| ready_echo_pty(id, dec_modifier_test_terminal());
         let first = TabId(1);
         let second = TabId(2);
         let (first_endpoint, _first_pty, mut first_reader) = spawn(first);
