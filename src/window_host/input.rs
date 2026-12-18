@@ -3675,7 +3675,6 @@ mod tests {
                 tabs.push(super::super::Tab {
                     id,
                     terminal: endpoint.terminal.clone(),
-                    #[cfg(feature = "hardware-accelerated")]
                     snapshot_output: endpoint.snapshot_output.clone(),
                     pty,
                     window_sync_epoch: 0,

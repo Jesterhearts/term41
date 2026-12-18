@@ -623,7 +623,6 @@ pub(crate) fn spawn_session(
         tab: Tab {
             id,
             terminal,
-            #[cfg(feature = "hardware-accelerated")]
             snapshot_output,
             pty,
             window_sync_epoch,

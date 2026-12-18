@@ -1080,7 +1080,8 @@ impl RenderHost {
             .iter()
             .position(|tab| tab.id == self.active_tab_id)
         {
-            let script = self.sync_active_tab_script(active_idx);
+            let snapshot = self.tabs[active_idx].snapshot_output.lock().read().clone();
+            let script = self.sync_active_tab_script(active_idx, &snapshot);
             let display = SoftwareScriptOutput {
                 tab_id: self.active_tab_id,
                 title: script.title,
@@ -2073,15 +2074,13 @@ impl RenderHost {
             .position(|t| t.id == self.active_tab_id)
             .expect("active tab must exist");
         let active_tab_id = self.tabs[active_idx].id;
-        self.tabs[active_idx].snapshot_output.lock().update();
-        let script_output = self.sync_active_tab_script(active_idx);
-
-        let renderer = self.renderer.as_mut()?;
         let snapshots: Vec<_> = self
             .tabs
             .iter()
             .map(|tab| tab.snapshot_output.lock().read().clone())
             .collect();
+        let script_output = self.sync_active_tab_script(active_idx, &snapshots[active_idx]);
+        let renderer = self.renderer.as_mut()?;
         let tab = &self.tabs[active_idx];
 
         let tab_bar = TabBarPresentation::capture(&self.input_state.lock());
@@ -2249,20 +2248,12 @@ impl RenderHost {
 
     fn sync_window_title(
         &mut self,
+        active_idx: usize,
+        published_title: Option<&str>,
         script_output: &ScriptOutput,
     ) {
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
-        let position = (self.tabs.len() > 1).then(|| {
-            let index = self
-                .tabs
-                .iter()
-                .position(|t| t.id == self.active_tab_id)
-                .unwrap_or(0);
-            (index + 1, self.tabs.len())
-        });
-        let terminal = script_output.title.is_none().then(|| tab.terminal.lock());
+        let tab = &self.tabs[active_idx];
+        let position = (self.tabs.len() > 1).then_some((active_idx + 1, self.tabs.len()));
         let exit_status = (tab.route.retain_on_exit && tab.route.exited.load(Ordering::Acquire))
             .then(|| {
                 tab.route
@@ -2280,11 +2271,7 @@ impl RenderHost {
         } else {
             exit_status.map(|status| format!("Command exited: {status}"))
         };
-        let base = script_output.title.as_deref().or_else(|| {
-            terminal
-                .as_ref()
-                .and_then(|terminal| terminal.metadata.current_title.as_deref())
-        });
+        let base = script_output.title.as_deref().or(published_title);
         if self.applied_title.title.as_deref() == base
             && self.applied_title.tab_position == position
             && self.applied_title.exit_status == status
@@ -2296,7 +2283,6 @@ impl RenderHost {
             tab_position: position,
             exit_status: status,
         };
-        drop(terminal);
         let label = current.title.as_deref().unwrap_or("term41");
         let mut title = match position {
             Some((index, count)) => format!("[{index}/{count}] {label}"),
@@ -2312,13 +2298,14 @@ impl RenderHost {
     fn sync_active_tab_script(
         &mut self,
         active_idx: usize,
+        snapshot: &terminal41::TermSnapshot,
     ) -> ScriptOutput {
         let output = if self.scripts.is_empty() {
             ScriptOutput::default()
         } else {
-            self.scripts.update(self.script_input(active_idx))
+            self.scripts.update(self.script_input(active_idx, snapshot))
         };
-        self.sync_window_title(&output);
+        self.sync_window_title(active_idx, snapshot.current_title.as_deref(), &output);
         self.update_script_status(&output);
         output
     }
@@ -2326,13 +2313,12 @@ impl RenderHost {
     fn script_input(
         &self,
         active_idx: usize,
+        snapshot: &terminal41::TermSnapshot,
     ) -> ScriptInput {
-        let terminal = self.tabs[active_idx].terminal.lock();
         ScriptInput {
             tab_id: self.tabs[active_idx].id.0,
-            tab_title: terminal.metadata.current_title.clone(),
-            cwd: terminal
-                .metadata
+            tab_title: snapshot.current_title.clone(),
+            cwd: snapshot
                 .current_directory
                 .as_ref()
                 .map(|path| path.to_string_lossy().into_owned()),
@@ -2519,6 +2505,7 @@ fn empty_window_snapshot(config: &Config) -> terminal41::TermSnapshot {
         synchronized_update_active: false,
         synchronized_scene: None,
         current_title: None,
+        current_directory: None,
         activity: None,
         // The last terminal may still own the row cache under active_tab_id.
         reset_cached_rows: true,
@@ -2955,7 +2942,6 @@ pub(crate) mod test_support {
         Tab {
             id,
             terminal: endpoint.terminal.clone(),
-            #[cfg(feature = "hardware-accelerated")]
             snapshot_output: endpoint.snapshot_output.clone(),
             route: endpoint.route.clone(),
             pty,
@@ -3106,6 +3092,76 @@ fn session_tick_skips_config_reload_after_event_channel_disconnects() {
 
 #[cfg(all(test, unix))]
 #[test]
+#[ignore = "measures title synchronization while the parser holds the terminal lock"]
+fn bench_frame_metadata() {
+    let (mut window, _messages) = crate::window_host::headless_host();
+    let id = TabId(1);
+    let (tab, endpoint, _reader) = test_support::test_tab_pty(id, "exec cat");
+    let mut renderer = test_support::connect_renderer(&mut window, id);
+    renderer.accept_startup_tabs(vec![tab]);
+    let mut samples = Vec::with_capacity(1000);
+    let ready = std::sync::Barrier::new(2);
+    let done = std::sync::Barrier::new(2);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let mut parser = terminal41::TerminalProcessor::new();
+            let bytes = b"log entry with some text\r\n".repeat(128);
+            for _ in 0..1000 {
+                let mut terminal = endpoint.terminal.lock();
+                ready.wait();
+                let _ = parser.process_bytes(&mut terminal, &bytes);
+                drop(terminal);
+                done.wait();
+            }
+        });
+        for _ in 0..1000 {
+            ready.wait();
+            let start = Instant::now();
+            let snapshot = renderer.tabs[0].snapshot_output.lock().read().clone();
+            std::hint::black_box(renderer.sync_active_tab_script(0, &snapshot));
+            samples.push(start.elapsed());
+            done.wait();
+        }
+    });
+    samples.sort_unstable();
+    eprintln!(
+        "metadata p50 {:?}, p95 {:?}, p99 {:?}",
+        samples[500], samples[950], samples[990]
+    );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn synchronized_output_publishes_script_metadata_before_the_grid_changes() {
+    let (mut window, _messages) = crate::window_host::headless_host();
+    let id = TabId(1);
+    let (mut tab, endpoint, _reader) = test_support::test_tab_pty(id, "exec cat");
+    let mut renderer = test_support::connect_renderer(&mut window, id);
+    let mut terminal = endpoint.terminal.lock();
+    let (mut publisher, output) = terminal41::terminal_snapshot_buffer(&mut terminal);
+    tab.snapshot_output = Arc::new(Mutex::new(output));
+    drop(terminal);
+    renderer.accept_startup_tabs(vec![tab]);
+
+    let mut terminal = endpoint.terminal.lock();
+    let mut parser = terminal41::TerminalProcessor::new();
+    let _ = parser.process_bytes(&mut terminal, b"\x1b[?2026h\x1b]2;Compiling\x07");
+    terminal.metadata.current_directory = Some("project".into());
+    terminal41::publish_terminal_snapshot(&mut terminal, &mut publisher);
+    terminal.metadata.current_title = Some("Unpublished".into());
+    drop(terminal);
+
+    let snapshot = renderer.tabs[0].snapshot_output.lock().read().clone();
+    assert!(snapshot.synchronized_update_active);
+    let input = renderer.script_input(0, &snapshot);
+    assert_eq!(input.tab_title.as_deref(), Some("Compiling"));
+    assert_eq!(input.cwd.as_deref(), Some("project"));
+    renderer.sync_active_tab_script(0, &snapshot);
+    assert_eq!(renderer.applied_title.title.as_deref(), Some("Compiling"));
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn reloading_after_script_removal_restores_the_default_window_title() {
     use self::test_support::connect_renderer;
     use self::test_support::test_tab_pty;
@@ -3128,11 +3184,11 @@ fn reloading_after_script_removal_restores_the_default_window_title() {
     };
     let mut output = ScriptOutput::default();
     output.title = Some("Script title".into());
-    renderer.sync_window_title(&output);
+    renderer.sync_window_title(0, None, &output);
     assert_eq!(titles(), ["Script title"]);
 
     renderer.apply_config(Config::default());
-    renderer.sync_window_title(&ScriptOutput::default());
+    renderer.sync_window_title(0, None, &ScriptOutput::default());
     assert_eq!(titles(), ["term41"]);
 }
 
@@ -3446,7 +3502,6 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
         renderer.tabs.push(Tab {
             id,
             terminal: endpoint.terminal.clone(),
-            #[cfg(feature = "hardware-accelerated")]
             snapshot_output: endpoint.snapshot_output.clone(),
             route: endpoint.route.clone(),
             pty,
@@ -3510,7 +3565,6 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
         renderer.tabs.push(Tab {
             id,
             terminal: endpoint.terminal,
-            #[cfg(feature = "hardware-accelerated")]
             snapshot_output: endpoint.snapshot_output,
             route: endpoint.route,
             pty,
@@ -3701,7 +3755,6 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
         let tab = Tab {
             id,
             terminal: endpoint.terminal.clone(),
-            #[cfg(feature = "hardware-accelerated")]
             snapshot_output: endpoint.snapshot_output.clone(),
             route: endpoint.route.clone(),
             pty,

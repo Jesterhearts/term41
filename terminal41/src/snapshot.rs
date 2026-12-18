@@ -170,6 +170,7 @@ pub struct TermSnapshot {
     pub synchronized_update_active: bool,
     pub synchronized_scene: Option<Arc<SynchronizedScene>>,
     pub current_title: Option<String>,
+    pub current_directory: Option<Arc<std::path::Path>>,
     pub activity: Option<crate::TabActivity>,
     /// True when the consumer should discard any cached rows before applying
     /// this snapshot.
@@ -258,6 +259,7 @@ pub(crate) struct SnapshotState {
     // Only the current viewport's grid rows. Status and pinned prompts are
     // synthesized separately and can depend on state outside the grid.
     cached_rows: Vec<Arc<RowSnapshot>>,
+    current_directory: Option<Arc<std::path::Path>>,
     generation: u64,
     shape: Option<SnapshotShape>,
 }
@@ -478,6 +480,16 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         terminal.modes.synchronized_update_since = None;
         terminal.synchronized_scene = None;
     }
+    // Scripts see the original spelling, including trailing separators that
+    // Path equality ignores. Share the directory until that spelling changes.
+    let directory = terminal.metadata.current_directory.as_deref();
+    let cached = &mut terminal.snapshot.current_directory;
+    if cached.as_deref().map(std::path::Path::as_os_str)
+        != directory.map(std::path::Path::as_os_str)
+    {
+        *cached = directory.map(Arc::from);
+    }
+    let current_directory = cached.clone();
     TermSnapshot {
         generation: terminal.snapshot.generation,
         rows,
@@ -504,6 +516,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         synchronized_update_active,
         synchronized_scene: terminal.synchronized_scene.clone(),
         current_title: terminal.metadata.current_title.clone(),
+        current_directory,
         activity: terminal.activity.for_tab(),
         reset_cached_rows,
     }
@@ -1027,6 +1040,30 @@ mod tests {
     use crate::FeaturePermissions;
     use crate::TerminalLimits;
     use crate::TerminalProcessor;
+
+    #[test]
+    fn snapshots_share_unchanged_directories_and_preserve_exact_spelling() {
+        let mut term = crate::test_support::TestTerm::new_80x24();
+        term.metadata.current_directory = Some("project".into());
+        let first = snapshot_terminal(&mut term.inner)
+            .current_directory
+            .unwrap();
+        let second = snapshot_terminal(&mut term.inner)
+            .current_directory
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        term.metadata.current_directory = Some("project/".into());
+        let changed = snapshot_terminal(&mut term.inner)
+            .current_directory
+            .unwrap();
+        assert_eq!(changed.as_os_str(), "project/");
+        term.metadata.current_directory = None;
+        assert!(
+            snapshot_terminal(&mut term.inner)
+                .current_directory
+                .is_none()
+        );
+    }
 
     #[test]
     fn synchronized_update_hides_partial_output_across_slower_pty_reads() {

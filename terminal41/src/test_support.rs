@@ -59,6 +59,7 @@ pub fn empty_snapshot(
         synchronized_update_active: false,
         synchronized_scene: None,
         current_title: None,
+        current_directory: None,
         activity: None,
         reset_cached_rows: true,
     }
