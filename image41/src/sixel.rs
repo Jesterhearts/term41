@@ -126,73 +126,39 @@ pub fn parse_sixel_with_background(
     if width == 0 || height == 0 {
         return None;
     }
-    if let Some((pan, pad)) = extent.pixel_aspect.filter(|(pan, pad)| pan != pad) {
-        let short = pan.min(pad);
-        let display_width = width.checked_mul(pad)?.div_ceil(short);
-        let display_height = height.checked_mul(pan)?.div_ceil(short);
-        let bytes = checked_size(display_width, display_height, max_bytes)?;
-        let mut pixels = Vec::with_capacity(bytes);
-        for y in 0..display_height {
-            let source_y = y * height / display_height;
-            let band = rows.get(source_y / 6);
-            for x in 0..display_width {
+    let (pan, pad) = extent
+        .pixel_aspect
+        .filter(|(pan, pad)| pan != pad)
+        .unwrap_or((1, 1));
+    let short = pan.min(pad);
+    let display_width = width.checked_mul(pad)?.div_ceil(short);
+    let display_height = height.checked_mul(pan)?.div_ceil(short);
+    let bytes = checked_size(display_width, display_height, max_bytes)?;
+    let mut pixels = vec![0u8; bytes];
+    let output = palette::cast::from_component_slice_mut::<Srgba<u8>>(&mut pixels);
+    for (y, dest) in output.chunks_exact_mut(display_width).enumerate() {
+        let source_y = y * height / display_height;
+        let Some(band) = rows.get(source_y / 6) else {
+            dest.fill(background);
+            continue;
+        };
+        let source = &band.pixels[source_y % 6];
+        // Square and tall pixels both allow a single copy per scanline.
+        if display_width == width {
+            let count = source.len().min(width);
+            dest[..count].copy_from_slice(&source[..count]);
+            dest[count..].fill(band.default_color);
+        } else {
+            for (x, pixel) in dest.iter_mut().enumerate() {
                 let source_x = x * width / display_width;
-                let pixel = band.map_or(background, |row| {
-                    row.pixels[source_y % 6]
-                        .get(source_x)
-                        .copied()
-                        .unwrap_or(row.default_color)
-                });
-                pixels.extend_from_slice(&[pixel.red, pixel.green, pixel.blue, pixel.alpha]);
-            }
-        }
-        return Some(DecodedImage::single_frame(
-            display_width as u32,
-            display_height as u32,
-            pixels,
-        ));
-    }
-    let mut pixels = vec![0u8; checked_size(width, height, max_bytes)?];
-    if !transparent {
-        for pixel in pixels
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .skip(rows.len() * 6 * width)
-        {
-            pixel.copy_from_slice(&[
-                background.red,
-                background.green,
-                background.blue,
-                background.alpha,
-            ]);
-        }
-    }
-
-    for (idy, row) in rows.into_iter().enumerate() {
-        let default_color = row.default_color;
-        for (offset_y, row) in row.pixels.into_iter().enumerate() {
-            let pixel_row = idy * 6 + offset_y;
-            if pixel_row >= height {
-                break;
-            }
-            for (idx, pixel) in row
-                .into_iter()
-                .chain(std::iter::repeat(default_color))
-                .take(width)
-                .enumerate()
-            {
-                pixels[(pixel_row * width + idx) * 4] = pixel.red;
-                pixels[(pixel_row * width + idx) * 4 + 1] = pixel.green;
-                pixels[(pixel_row * width + idx) * 4 + 2] = pixel.blue;
-                pixels[(pixel_row * width + idx) * 4 + 3] = pixel.alpha;
+                *pixel = source.get(source_x).copied().unwrap_or(band.default_color);
             }
         }
     }
 
     Some(DecodedImage::single_frame(
-        width as u32,
-        height as u32,
+        display_width as u32,
+        display_height as u32,
         pixels,
     ))
 }
@@ -565,6 +531,24 @@ mod tests {
         assert_eq!((tall.width, tall.height), (1, 12));
         assert_eq!(tall.frames[0].pixels, square.frames[0].pixels.repeat(2));
         assert!(parse_sixel(default_sixel_params(), b"\"2;1~", 47).is_none());
+    }
+
+    #[test]
+    fn fractional_aspects_preserve_sparse_rows_and_columns() {
+        let params = sixel_params(b"\x1bP7;1q");
+        let square = parse_sixel(params, b"\"1;1;3;8?@", 96).unwrap();
+        let source = square.frames[0].pixels.as_chunks::<4>().0;
+        assert_eq!(source[1][3], 255);
+        for (raster, width, height) in [(b"\"2;3;3;8?@", 5, 8), (b"\"3;2;3;8?@", 3, 12)] {
+            let scaled = parse_sixel(params, raster, width * height * 4).unwrap();
+            assert_eq!((scaled.width, scaled.height), (width as u32, height as u32));
+            let pixels = scaled.frames[0].pixels.as_chunks::<4>().0;
+            for (y, row) in pixels.chunks_exact(width).enumerate() {
+                for (x, pixel) in row.iter().enumerate() {
+                    assert_eq!(*pixel, source[(y * 8 / height) * 3 + x * 3 / width]);
+                }
+            }
+        }
     }
 
     #[test]

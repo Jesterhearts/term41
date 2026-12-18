@@ -80,15 +80,44 @@ pub fn rasterize_colr(
     };
     let layout = colr_layout(font, cell_width, cell_height, supersample, layout_scale)?;
 
-    rasterize_colr_v1(
-        colr.clone(),
-        palette.clone(),
-        loca.clone(),
-        glyf.clone(),
-        glyph_id,
-        &layout,
-    )
-    .or_else(|| rasterize_colr_v0(colr, palette, loca, glyf, glyph_id, &layout))
+    let width = layout.size.sample_width;
+    let height = layout.size.sample_height;
+
+    let new_painter = |colr| Painter {
+        colr,
+        palette,
+        loca,
+        glyf,
+        dt: DrawTarget::new(width, height),
+        width,
+        height,
+        transform: layout.base_transform,
+        layout_scale: layout.layout_scale,
+        current_path: None,
+        outer_paths: Vec::new(),
+        visited: HashSet::new(),
+        paint_depth: 0,
+        paints_left: 1024,
+    };
+
+    // Delay allocating the draw target until a base glyph is found.
+    let glyph = GlyphId::new(glyph_id.into());
+    let mut painter;
+    if let Some((root, id)) = colr.v1_base_glyph(glyph) {
+        painter = new_painter(colr);
+        painter.current_path = clip_box_path(&painter.colr, glyph, layout.base_transform);
+        painter.visited.insert(id);
+        painter.paint(&root);
+    } else {
+        let layers = colr.v0_base_glyph(glyph)?;
+        painter = new_painter(colr);
+        for index in layers {
+            if let Some((layer, palette_index)) = painter.colr.v0_layer(index) {
+                painter.paint_colr_v0_layer(layer.to_u16(), palette_index);
+            }
+        }
+    }
+    Some(finish_colr(&layout.size, painter.dt.get_data()))
 }
 
 struct ColrLayout {
@@ -148,41 +177,6 @@ fn colr_layout(
     })
 }
 
-fn rasterize_colr_v1<'a>(
-    colr: Colr<'a>,
-    palette: ColrPalette,
-    loca: Loca<'a>,
-    glyf: read_fonts::tables::glyf::Glyf<'a>,
-    glyph_id: u16,
-    layout: &ColrLayout,
-) -> Option<RasterizedGlyph> {
-    let (root_paint, root_id) = colr.v1_base_glyph(GlyphId::new(glyph_id as u32))?;
-    let clip = clip_box_path(&colr, GlyphId::new(glyph_id.into()), layout.base_transform);
-    let width = layout.size.sample_width;
-    let height = layout.size.sample_height;
-
-    let mut painter = Painter {
-        colr,
-        palette,
-        loca,
-        glyf,
-        dt: DrawTarget::new(width, height),
-        width,
-        height,
-        transform: layout.base_transform,
-        layout_scale: layout.layout_scale,
-        current_path: clip,
-        outer_paths: Vec::new(),
-        visited: HashSet::new(),
-        paint_depth: 0,
-        paints_left: 1024,
-    };
-    painter.visited.insert(root_id);
-    painter.paint(&root_paint);
-
-    Some(finish_colr(&layout.size, painter.dt.get_data()))
-}
-
 fn clip_box_path(
     colr: &Colr<'_>,
     glyph: GlyphId,
@@ -202,43 +196,6 @@ fn clip_box_path(
     }
     path.close();
     Some(path.finish())
-}
-
-fn rasterize_colr_v0<'a>(
-    colr: Colr<'a>,
-    palette: ColrPalette,
-    loca: Loca<'a>,
-    glyf: read_fonts::tables::glyf::Glyf<'a>,
-    glyph_id: u16,
-    layout: &ColrLayout,
-) -> Option<RasterizedGlyph> {
-    let layers = colr.v0_base_glyph(GlyphId::new(glyph_id as u32))?;
-    let width = layout.size.sample_width;
-    let height = layout.size.sample_height;
-    let mut painter = Painter {
-        colr: colr.clone(),
-        palette,
-        loca,
-        glyf,
-        dt: DrawTarget::new(width, height),
-        width,
-        height,
-        transform: layout.base_transform,
-        layout_scale: layout.layout_scale,
-        current_path: None,
-        outer_paths: Vec::new(),
-        visited: HashSet::new(),
-        paint_depth: 0,
-        paints_left: 1024,
-    };
-    for layer_index in layers {
-        let Some((layer_glyph, palette_index)) = colr.v0_layer(layer_index) else {
-            continue;
-        };
-        painter.paint_colr_v0_layer(layer_glyph.to_u16(), palette_index);
-    }
-
-    Some(finish_colr(&layout.size, painter.dt.get_data()))
 }
 
 fn finish_colr(
@@ -268,6 +225,16 @@ struct Painter<'a> {
     visited: HashSet<usize>,
     paint_depth: usize,
     paints_left: usize,
+}
+
+// Fixed and variable records have distinct Rust types but expose the same
+// default values. Expand a separate match arm for each record type.
+macro_rules! match_paint {
+    ($paint:expr, $($($kind:ident)|+ => |$p:ident| $body:block)*) => {
+        match $paint {
+            $($(Paint::$kind($p) => $body,)+)*
+        }
+    };
 }
 
 impl<'a> Painter<'a> {
@@ -301,8 +268,9 @@ impl<'a> Painter<'a> {
         &mut self,
         paint: &Paint<'_>,
     ) {
-        match paint {
-            Paint::ColrLayers(p) => {
+        match_paint! {
+            paint,
+            ColrLayers => |p| {
                 let first = p.first_layer_index() as usize;
                 let count = p.num_layers() as usize;
                 for i in 0..count {
@@ -316,21 +284,14 @@ impl<'a> Painter<'a> {
                     self.visited.remove(&id);
                 }
             }
-            Paint::Solid(p) => {
+            Solid | VarSolid => |p| {
                 let rgba = apply_alpha(
                     palette_color(&self.palette, p.palette_index()),
                     p.alpha().to_f32(),
                 );
                 self.fill_current_solid(rgba);
             }
-            Paint::VarSolid(p) => {
-                let rgba = apply_alpha(
-                    palette_color(&self.palette, p.palette_index()),
-                    p.alpha().to_f32(),
-                );
-                self.fill_current_solid(rgba);
-            }
-            Paint::LinearGradient(p) => {
+            LinearGradient | VarLinearGradient => |p| {
                 let path = match &self.current_path {
                     Some(p) => p.clone(),
                     None => return,
@@ -338,7 +299,7 @@ impl<'a> Painter<'a> {
                 let Ok(line) = p.color_line() else { return };
                 self.fill_linear_gradient(
                     &path,
-                    color_line_stops(&line, &self.palette),
+                    line.stops(&self.palette),
                     line.extend(),
                     [
                         [p.x0().to_i16() as f32, p.y0().to_i16() as f32],
@@ -347,24 +308,7 @@ impl<'a> Painter<'a> {
                     ],
                 );
             }
-            Paint::VarLinearGradient(p) => {
-                let path = match &self.current_path {
-                    Some(p) => p.clone(),
-                    None => return,
-                };
-                let Ok(line) = p.color_line() else { return };
-                self.fill_linear_gradient(
-                    &path,
-                    var_color_line_stops(&line, &self.palette),
-                    line.extend(),
-                    [
-                        [p.x0().to_i16() as f32, p.y0().to_i16() as f32],
-                        [p.x1().to_i16() as f32, p.y1().to_i16() as f32],
-                        [p.x2().to_i16() as f32, p.y2().to_i16() as f32],
-                    ],
-                );
-            }
-            Paint::RadialGradient(p) => {
+            RadialGradient | VarRadialGradient => |p| {
                 let path = match &self.current_path {
                     Some(p) => p.clone(),
                     None => return,
@@ -372,7 +316,7 @@ impl<'a> Painter<'a> {
                 let Ok(line) = p.color_line() else { return };
                 self.fill_radial_gradient(
                     &path,
-                    color_line_stops(&line, &self.palette),
+                    line.stops(&self.palette),
                     line.extend(),
                     p.x0().to_i16() as f32,
                     p.y0().to_i16() as f32,
@@ -382,25 +326,7 @@ impl<'a> Painter<'a> {
                     p.radius1().to_u16() as f32,
                 );
             }
-            Paint::VarRadialGradient(p) => {
-                let path = match &self.current_path {
-                    Some(p) => p.clone(),
-                    None => return,
-                };
-                let Ok(line) = p.color_line() else { return };
-                self.fill_radial_gradient(
-                    &path,
-                    var_color_line_stops(&line, &self.palette),
-                    line.extend(),
-                    p.x0().to_i16() as f32,
-                    p.y0().to_i16() as f32,
-                    p.radius0().to_u16() as f32,
-                    p.x1().to_i16() as f32,
-                    p.y1().to_i16() as f32,
-                    p.radius1().to_u16() as f32,
-                );
-            }
-            Paint::SweepGradient(p) => {
+            SweepGradient | VarSweepGradient => |p| {
                 let path = match &self.current_path {
                     Some(p) => p.clone(),
                     None => return,
@@ -408,7 +334,7 @@ impl<'a> Painter<'a> {
                 let Ok(line) = p.color_line() else { return };
                 self.fill_sweep_gradient(
                     &path,
-                    color_line_stops(&line, &self.palette),
+                    line.stops(&self.palette),
                     line.extend(),
                     p.center_x().to_i16() as f32,
                     p.center_y().to_i16() as f32,
@@ -416,33 +342,17 @@ impl<'a> Painter<'a> {
                     p.end_angle().to_f32(),
                 );
             }
-            Paint::VarSweepGradient(p) => {
-                let path = match &self.current_path {
-                    Some(p) => p.clone(),
-                    None => return,
-                };
-                let Ok(line) = p.color_line() else { return };
-                self.fill_sweep_gradient(
-                    &path,
-                    var_color_line_stops(&line, &self.palette),
-                    line.extend(),
-                    p.center_x().to_i16() as f32,
-                    p.center_y().to_i16() as f32,
-                    p.start_angle().to_f32(),
-                    p.end_angle().to_f32(),
-                );
-            }
-            Paint::Glyph(p) => {
+            Glyph => |p| {
                 if let Ok(sub) = p.paint() {
                     self.paint_glyph(p.glyph_id().to_u16() as u32, &sub);
                 }
             }
-            Paint::Glyph2(p) => {
+            Glyph2 => |p| {
                 if let Ok(sub) = p.paint() {
                     self.paint_glyph(p.glyph_id().to_u32(), &sub);
                 }
             }
-            Paint::ColrGlyph(p) => {
+            ColrGlyph => |p| {
                 let gid = GlyphId::new(p.glyph_id().to_u16() as u32);
                 let Some((sub, id)) = self.colr.v1_base_glyph(gid) else {
                     return;
@@ -457,7 +367,7 @@ impl<'a> Painter<'a> {
                 }
                 self.visited.remove(&id);
             }
-            Paint::Transform(p) => {
+            Transform | VarTransform => |p| {
                 let Ok(a) = p.transform() else { return };
                 let t = affine_transform(
                     a.xx().to_f32(),
@@ -469,35 +379,15 @@ impl<'a> Painter<'a> {
                 );
                 self.paint_transformed(t, p.paint());
             }
-            Paint::VarTransform(p) => {
-                let Ok(a) = p.transform() else { return };
-                let t = affine_transform(
-                    a.xx().to_f32(),
-                    a.yx().to_f32(),
-                    a.xy().to_f32(),
-                    a.yy().to_f32(),
-                    a.dx().to_f32(),
-                    a.dy().to_f32(),
-                );
-                self.paint_transformed(t, p.paint());
-            }
-            Paint::Translate(p) => {
+            Translate | VarTranslate => |p| {
                 let t = Transform::translation(p.dx().to_i16() as f32, p.dy().to_i16() as f32);
                 self.paint_transformed(t, p.paint());
             }
-            Paint::VarTranslate(p) => {
-                let t = Transform::translation(p.dx().to_i16() as f32, p.dy().to_i16() as f32);
-                self.paint_transformed(t, p.paint());
-            }
-            Paint::Scale(p) => {
+            Scale | VarScale => |p| {
                 let t = Transform::scale(p.scale_x().to_f32(), p.scale_y().to_f32());
                 self.paint_transformed(t, p.paint());
             }
-            Paint::VarScale(p) => {
-                let t = Transform::scale(p.scale_x().to_f32(), p.scale_y().to_f32());
-                self.paint_transformed(t, p.paint());
-            }
-            Paint::ScaleAroundCenter(p) => {
+            ScaleAroundCenter | VarScaleAroundCenter => |p| {
                 let cx = p.center_x().to_i16() as f32;
                 let cy = p.center_y().to_i16() as f32;
                 let t = Transform::translation(-cx, -cy)
@@ -505,25 +395,12 @@ impl<'a> Painter<'a> {
                     .then_translate(raqote::Vector::new(cx, cy));
                 self.paint_transformed(t, p.paint());
             }
-            Paint::VarScaleAroundCenter(p) => {
-                let cx = p.center_x().to_i16() as f32;
-                let cy = p.center_y().to_i16() as f32;
-                let t = Transform::translation(-cx, -cy)
-                    .then_scale(p.scale_x().to_f32(), p.scale_y().to_f32())
-                    .then_translate(raqote::Vector::new(cx, cy));
-                self.paint_transformed(t, p.paint());
-            }
-            Paint::ScaleUniform(p) => {
+            ScaleUniform | VarScaleUniform => |p| {
                 let s = p.scale().to_f32();
                 let t = Transform::scale(s, s);
                 self.paint_transformed(t, p.paint());
             }
-            Paint::VarScaleUniform(p) => {
-                let s = p.scale().to_f32();
-                let t = Transform::scale(s, s);
-                self.paint_transformed(t, p.paint());
-            }
-            Paint::ScaleUniformAroundCenter(p) => {
+            ScaleUniformAroundCenter | VarScaleUniformAroundCenter => |p| {
                 let s = p.scale().to_f32();
                 let cx = p.center_x().to_i16() as f32;
                 let cy = p.center_y().to_i16() as f32;
@@ -532,25 +409,12 @@ impl<'a> Painter<'a> {
                     .then_translate(raqote::Vector::new(cx, cy));
                 self.paint_transformed(t, p.paint());
             }
-            Paint::VarScaleUniformAroundCenter(p) => {
-                let s = p.scale().to_f32();
-                let cx = p.center_x().to_i16() as f32;
-                let cy = p.center_y().to_i16() as f32;
-                let t = Transform::translation(-cx, -cy)
-                    .then_scale(s, s)
-                    .then_translate(raqote::Vector::new(cx, cy));
-                self.paint_transformed(t, p.paint());
-            }
-            Paint::Rotate(p) => {
+            Rotate | VarRotate => |p| {
                 // A COLR angle of 1.0 represents 180 degrees.
                 let radians = p.angle().to_f32() * std::f32::consts::PI;
                 self.paint_transformed(rotation(radians), p.paint());
             }
-            Paint::VarRotate(p) => {
-                let radians = p.angle().to_f32() * std::f32::consts::PI;
-                self.paint_transformed(rotation(radians), p.paint());
-            }
-            Paint::RotateAroundCenter(p) => {
+            RotateAroundCenter | VarRotateAroundCenter => |p| {
                 let radians = p.angle().to_f32() * std::f32::consts::PI;
                 let cx = p.center_x().to_i16() as f32;
                 let cy = p.center_y().to_i16() as f32;
@@ -559,28 +423,13 @@ impl<'a> Painter<'a> {
                     .then_translate(raqote::Vector::new(cx, cy));
                 self.paint_transformed(t, p.paint());
             }
-            Paint::VarRotateAroundCenter(p) => {
-                let radians = p.angle().to_f32() * std::f32::consts::PI;
-                let cx = p.center_x().to_i16() as f32;
-                let cy = p.center_y().to_i16() as f32;
-                let t = Transform::translation(-cx, -cy)
-                    .then(&rotation(radians))
-                    .then_translate(raqote::Vector::new(cx, cy));
-                self.paint_transformed(t, p.paint());
-            }
-            Paint::Skew(p) => {
+            Skew | VarSkew => |p| {
                 let xk = p.x_skew_angle().to_f32() * std::f32::consts::PI;
                 let yk = p.y_skew_angle().to_f32() * std::f32::consts::PI;
                 let t = skew(xk, yk);
                 self.paint_transformed(t, p.paint());
             }
-            Paint::VarSkew(p) => {
-                let xk = p.x_skew_angle().to_f32() * std::f32::consts::PI;
-                let yk = p.y_skew_angle().to_f32() * std::f32::consts::PI;
-                let t = skew(xk, yk);
-                self.paint_transformed(t, p.paint());
-            }
-            Paint::SkewAroundCenter(p) => {
+            SkewAroundCenter | VarSkewAroundCenter => |p| {
                 let xk = p.x_skew_angle().to_f32() * std::f32::consts::PI;
                 let yk = p.y_skew_angle().to_f32() * std::f32::consts::PI;
                 let cx = p.center_x().to_i16() as f32;
@@ -590,17 +439,7 @@ impl<'a> Painter<'a> {
                     .then_translate(raqote::Vector::new(cx, cy));
                 self.paint_transformed(t, p.paint());
             }
-            Paint::VarSkewAroundCenter(p) => {
-                let xk = p.x_skew_angle().to_f32() * std::f32::consts::PI;
-                let yk = p.y_skew_angle().to_f32() * std::f32::consts::PI;
-                let cx = p.center_x().to_i16() as f32;
-                let cy = p.center_y().to_i16() as f32;
-                let t = Transform::translation(-cx, -cy)
-                    .then(&skew(xk, yk))
-                    .then_translate(raqote::Vector::new(cx, cy));
-                self.paint_transformed(t, p.paint());
-            }
-            Paint::Composite(p) => {
+            Composite => |p| {
                 let Ok(backdrop) = p.backdrop_paint() else {
                     return;
                 };
@@ -933,7 +772,6 @@ fn palette_records<'a>(font: &FontRef<'a>) -> Option<&'a [ColorRecord]> {
     records.get(palette_start..end)
 }
 
-#[derive(Clone)]
 struct ColrPalette {
     entries: Vec<[u8; 4]>,
     foreground: [u8; 4],
@@ -981,23 +819,34 @@ struct ColrStop {
     rgba: [u8; 4],
 }
 
-fn color_line_stops(
-    line: &ColorLine,
-    palette: &ColrPalette,
-) -> Vec<ColrStop> {
-    convert_color_stops(line.color_stops().iter().copied(), palette)
+trait GradientStops {
+    fn stops(
+        &self,
+        palette: &ColrPalette,
+    ) -> Vec<ColrStop>;
 }
 
-fn var_color_line_stops(
-    line: &VarColorLine,
-    palette: &ColrPalette,
-) -> Vec<ColrStop> {
-    let default_stops = line.color_stops().iter().map(|stop| ColorStop {
-        stop_offset: stop.stop_offset,
-        palette_index: stop.palette_index,
-        alpha: stop.alpha,
-    });
-    convert_color_stops(default_stops, palette)
+impl GradientStops for ColorLine<'_> {
+    fn stops(
+        &self,
+        palette: &ColrPalette,
+    ) -> Vec<ColrStop> {
+        convert_color_stops(self.color_stops().iter().copied(), palette)
+    }
+}
+
+impl GradientStops for VarColorLine<'_> {
+    fn stops(
+        &self,
+        palette: &ColrPalette,
+    ) -> Vec<ColrStop> {
+        let default_stops = self.color_stops().iter().map(|stop| ColorStop {
+            stop_offset: stop.stop_offset,
+            palette_index: stop.palette_index,
+            alpha: stop.alpha,
+        });
+        convert_color_stops(default_stops, palette)
+    }
 }
 
 fn convert_color_stops(
@@ -1374,10 +1223,7 @@ mod tests {
             entries: vec![[255, 0, 0, 255], [0, 0, 255, 255]],
             foreground: [0, 255, 0, 200],
         };
-        for stops in [
-            color_line_stops(&fixed, &palette),
-            var_color_line_stops(&variable, &palette),
-        ] {
+        for stops in [fixed.stops(&palette), variable.stops(&palette)] {
             let stops: Vec<_> = stops
                 .iter()
                 .map(|stop| (stop.position, stop.rgba))

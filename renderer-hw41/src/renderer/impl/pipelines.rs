@@ -31,55 +31,36 @@ pub(super) fn build_pipeline_for_format(
     BgImagePipeline,
     LayerPipeline,
 ) {
-    // ---- Shaders ----
     let create_pipelines = tracing::debug_span!("create_pipelines").entered();
     let cache = pipeline_cache.as_ref().map(|(cache, _)| cache);
-    let bg_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("bg_shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/bg.wgsl").into()),
-    });
-    let fg_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("fg_shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/fg.wgsl").into()),
-    });
-    let image_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("image_shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/image.wgsl").into()),
-    });
-    let layer_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("layer_shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/layer.wgsl").into()),
-    });
-    let bg_image_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("bg_image_shader"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/bg_image.wgsl").into()),
-    });
-
-    // ---- Background pipeline ----
-    let bg_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("bg_pipeline_layout"),
-        bind_group_layouts: &[Some(screen_size_layout)],
-        immediate_size: 0,
-    });
-
+    let build = |spec: PipelineSpec<'_>| create_pipeline(device, format, cache, spec);
+    let shader = |label, source: &'static str| {
+        device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        })
+    };
+    let layout = |label, texture: Option<&wgpu::BindGroupLayout>| {
+        let groups = [Some(screen_size_layout), texture];
+        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some(label),
+            bind_group_layouts: &groups[..if texture.is_some() { 2 } else { 1 }],
+            immediate_size: 0,
+        })
+    };
     let premultiplied = Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
+    let bg_shader = shader("bg_shader", include_str!("../shaders/bg.wgsl"));
+    let bg_layout = layout("bg_pipeline_layout", None);
     let build_background = |label, blend| {
-        create_pipeline(
-            device,
-            format,
-            cache,
-            PipelineSpec {
-                label,
-                layout: &bg_pipeline_layout,
-                shader: &bg_shader,
-                vertex_buffer: wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<BgVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x2, 1 => Uint32],
-                },
-                blend,
-            },
-        )
+        build(PipelineSpec {
+            label,
+            layout: &bg_layout,
+            shader: &bg_shader,
+            vertex_buffer: vertex_layout::<BgVertex>(
+                &wgpu::vertex_attr_array![0 => Float32x2, 1 => Uint32],
+            ),
+            blend,
+        })
     };
     // Terminal cells replace the layer's pixels, including window opacity.
     // Overlays instead blend shadows and rounded edges over the composed scene.
@@ -87,109 +68,42 @@ pub(super) fn build_pipeline_for_format(
         replace: build_background("bg_pipeline", None),
         overlay: build_background("overlay_bg_pipeline", premultiplied),
     };
-
-    // ---- Foreground pipeline ----
-    let fg_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("fg_pipeline_layout"),
-        bind_group_layouts: &[
-            Some(screen_size_layout),
-            Some(glyph_atlas.bind_group_layout()),
-        ],
-        immediate_size: 0,
+    let fg_pipeline = build(PipelineSpec {
+        label: "fg_pipeline",
+        layout: &layout("fg_pipeline_layout", Some(glyph_atlas.bind_group_layout())),
+        shader: &shader("fg_shader", include_str!("../shaders/fg.wgsl")),
+        vertex_buffer: vertex_layout::<FgVertex>(&wgpu::vertex_attr_array![
+            0 => Float32x2, 1 => Float32x2, 2 => Uint32, 3 => Uint32
+        ]),
+        blend: premultiplied,
     });
-
-    let fg_pipeline = create_pipeline(
-        device,
-        format,
-        cache,
-        PipelineSpec {
-            label: "fg_pipeline",
-            layout: &fg_pipeline_layout,
-            shader: &fg_shader,
-            vertex_buffer: wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<FgVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![
-                    0 => Float32x2,
-                    1 => Float32x2,
-                    2 => Uint32,
-                    3 => Uint32
-                ],
-            },
-            blend: premultiplied,
-        },
+    let image_layout = layout(
+        "image_pipeline_layout",
+        Some(image_atlas.bind_group_layout()),
     );
-
-    // ---- Image pipeline ----
-    let image_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("image_pipeline_layout"),
-        bind_group_layouts: &[
-            Some(screen_size_layout),
-            Some(image_atlas.bind_group_layout()),
-        ],
-        immediate_size: 0,
+    let image_pipeline = build(PipelineSpec {
+        label: "image_pipeline",
+        layout: &image_layout,
+        shader: &shader("image_shader", include_str!("../shaders/image.wgsl")),
+        vertex_buffer: vertex_layout::<ImageVertex>(&wgpu::vertex_attr_array![
+            0 => Float32x2, 1 => Float32x2, 2 => Float32x4
+        ]),
+        blend: premultiplied,
     });
-
-    let image_pipeline = create_pipeline(
-        device,
-        format,
-        cache,
-        PipelineSpec {
-            label: "image_pipeline",
-            layout: &image_pipeline_layout,
-            shader: &image_shader,
-            vertex_buffer: wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<ImageVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![
-                    0 => Float32x2,
-                    1 => Float32x2,
-                    2 => Float32x4,
-                ],
-            },
-            blend: premultiplied,
-        },
-    );
-
-    // ---- Layer composite pipeline ----
-    let layer_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("layer_pipeline_layout"),
-        bind_group_layouts: &[
-            Some(screen_size_layout),
-            Some(image_atlas.bind_group_layout()),
-        ],
-        immediate_size: 0,
+    let layer_pipeline = build(PipelineSpec {
+        label: "layer_pipeline",
+        layout: &image_layout,
+        shader: &shader("layer_shader", include_str!("../shaders/layer.wgsl")),
+        vertex_buffer: vertex_layout::<ImageVertex>(&wgpu::vertex_attr_array![
+            0 => Float32x2, 1 => Float32x2
+        ]),
+        blend: premultiplied,
     });
-
-    let layer_pipeline = create_pipeline(
-        device,
-        format,
-        cache,
-        PipelineSpec {
-            label: "layer_pipeline",
-            layout: &layer_pipeline_layout,
-            shader: &layer_shader,
-            vertex_buffer: wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<ImageVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![
-                    0 => Float32x2,
-                    1 => Float32x2,
-                ],
-            },
-            blend: premultiplied,
-        },
-    );
 
     // ---- Background image pipeline ----
     // Drawn as the very first thing in the bg pass, before cell quads,
     // so that cells skipping their bg quad (default-bg cells) reveal
     // the image while explicitly-coloured SGR cells overpaint it.
-    let bg_image_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-        label: Some("bg_image_pipeline_layout"),
-        bind_group_layouts: &[Some(screen_size_layout), Some(bg_image_layout)],
-        immediate_size: 0,
-    });
     // Both the clear color and the wallpaper contribution carry window
     // opacity. Use the original texture alpha to mask the clear color so
     // opacity is applied once to their composition.
@@ -198,29 +112,18 @@ pub(super) fn build_pipeline_for_format(
         dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
         operation: wgpu::BlendOperation::Add,
     };
-    let bg_image_pipeline = create_pipeline(
-        device,
-        format,
-        cache,
-        PipelineSpec {
-            label: "bg_image_pipeline",
-            layout: &bg_image_pipeline_layout,
-            shader: &bg_image_shader,
-            vertex_buffer: wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<BgImageVertex>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &wgpu::vertex_attr_array![
-                    0 => Float32x2,
-                    1 => Float32x2,
-                    2 => Float32,
-                ],
-            },
-            blend: Some(wgpu::BlendState {
-                color: wallpaper_blend,
-                alpha: wallpaper_blend,
-            }),
-        },
-    );
+    let bg_image_pipeline = build(PipelineSpec {
+        label: "bg_image_pipeline",
+        layout: &layout("bg_image_pipeline_layout", Some(bg_image_layout)),
+        shader: &shader("bg_image_shader", include_str!("../shaders/bg_image.wgsl")),
+        vertex_buffer: vertex_layout::<BgImageVertex>(&wgpu::vertex_attr_array![
+            0 => Float32x2, 1 => Float32x2, 2 => Float32
+        ]),
+        blend: Some(wgpu::BlendState {
+            color: wallpaper_blend,
+            alpha: wallpaper_blend,
+        }),
+    });
 
     drop(create_pipelines);
 
@@ -270,6 +173,14 @@ fn save_pipeline_cache(
     }
 
     info!("pipeline cache saved ({} bytes)", data.len());
+}
+
+fn vertex_layout<V>(attributes: &[wgpu::VertexAttribute]) -> wgpu::VertexBufferLayout<'_> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<V>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes,
+    }
 }
 
 struct PipelineSpec<'a> {
