@@ -365,6 +365,7 @@ pub(super) fn finish_save(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::sync::mpsc;
 
     use super::*;
 
@@ -549,8 +550,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_canceled_save_does_not_hold_the_next_tabs_permission_prompt() {
-        use std::sync::mpsc;
-
         let (mut host, events) = super::super::headless_host();
         let old = TabId(1);
         let new = TabId(2);
@@ -597,8 +596,6 @@ mod tests {
 
     #[test]
     fn a_closed_window_can_abandon_a_blocked_save_without_committing() {
-        use std::sync::mpsc;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("download");
         let (mut host, events) = super::super::headless_host();

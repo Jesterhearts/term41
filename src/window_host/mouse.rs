@@ -2371,9 +2371,26 @@ mod tab_drag_tests {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::time::Duration;
+
     use terminal41::test_support::TestTerm;
 
     use super::*;
+    #[cfg(unix)]
+    use crate::window_host::test_support::attach_echo_pty;
+    #[cfg(unix)]
+    use crate::window_host::test_support::capture_pty_input;
+    #[cfg(unix)]
+    use crate::window_host::test_support::headless_host;
+    #[cfg(unix)]
+    use crate::window_host::test_support::read_pty_until;
+    #[cfg(unix)]
+    use crate::window_host::test_support::ready_echo_pty;
+    #[cfg(unix)]
+    use crate::window_host::test_support::reserve_remaining_input;
+    #[cfg(unix)]
+    use crate::window_host::test_support::test_pty;
 
     #[cfg(unix)]
     #[test]
@@ -2383,9 +2400,6 @@ mod tests {
         use std::task::Waker;
 
         use term41::Redraw;
-
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::test_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -2506,22 +2520,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mouse_release_is_queued_even_when_all_other_input_capacity_is_reserved() {
-        use std::time::Duration;
-
-        use crate::window_host::test_support::capture_pty_input;
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::read_pty_until;
-        use crate::window_host::test_support::ready_echo_pty;
-        use crate::window_host::test_support::reserve_remaining_input;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1049h\x1b[?1000h\x1b[?1006h");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
@@ -2547,19 +2552,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mouse_release_over_chrome_uses_the_last_reported_drag_position() {
-        use std::time::Duration;
-
-        use crate::window_host::test_support::capture_pty_input;
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1049;1002;1006h");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
@@ -2583,10 +2581,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mouse_press_reports_full_pty_input_queue() {
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::reserve_remaining_input;
-        use crate::window_host::test_support::test_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
@@ -2618,8 +2612,6 @@ mod tests {
     fn rejected_mouse_press_preserves_pending_shell_history() {
         use crate::window_host::shell_editing::tests::assert_submitted_command_recalled;
         use crate::window_host::shell_editing::tests::endpoint_with_pending_submission;
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::reserve_remaining_input;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -2784,9 +2776,6 @@ mod tests {
     fn gutter_copy_uses_clicked_command_after_archive_reflow() {
         use terminal41::prompt::command_block_document;
 
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::test_pty;
-
         for (action, expected) in [
             (GutterCopyAction::Command, "b"),
             (GutterCopyAction::CommandAndOutput, "bok"),
@@ -2838,8 +2827,6 @@ mod tests {
     #[test]
     fn gutter_click_waits_for_the_displayed_frame_to_match_the_live_rows() {
         use crate::session::PresentedTerminalScene;
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::test_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -2896,9 +2883,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn find_band_is_not_a_gutter_target_and_still_dismisses_the_menu() {
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::test_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
@@ -3000,9 +2984,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn closed_find_row_consumes_clicks_until_the_next_presentation() {
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::test_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
@@ -3058,9 +3039,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn single_content_row_hits_output_instead_of_the_pinned_prompt() {
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::test_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new(16, 2, 100, 16, 8);
@@ -3100,9 +3078,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn mouse_selection_hits_live_row_when_a_command_homes_the_cursor() {
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::test_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new(8, 3, 100, 16, 8);
@@ -3146,12 +3121,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn status_row_does_not_forward_mouse_input_to_the_terminal() {
-        use std::time::Duration;
-
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::read_pty_until;
-        use crate::window_host::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new(20, 4, 100, 16, 8);
@@ -3258,12 +3227,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn motion_in_the_same_cell_is_reported_to_each_selected_tab() {
-        use std::time::Duration;
-
         use crate::window_host::select_input_tab;
-        use crate::window_host::test_support::capture_pty_input;
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let first = TabId(1);
@@ -3380,20 +3344,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pty_alternate_scroll_respects_screen_tracking_and_local_overrides() {
-        use std::time::Duration;
-
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::read_pty_until;
-        use crate::window_host::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1007h");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+
         {
             let mut state = host.render.input_state.lock();
             state.tab_order = vec![tab];
@@ -3456,22 +3413,15 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pty_mouse_reports_skip_history_and_encode_live_clicks_and_horizontal_wheels() {
-        use std::time::Duration;
-
-        use crate::window_host::test_support::headless_host;
-        use crate::window_host::test_support::read_pty_until;
-        use crate::window_host::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.clipboard = clip41::Clipboard::in_memory();
         term.process(b"\x1b]133;A\x07one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1002h\x1b[?1006h");
         assert_eq!(term.scroll_viewport_up(1), 1);
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+
         {
             let mut state = host.render.input_state.lock();
             state.tab_order = vec![tab];
@@ -3532,10 +3482,15 @@ mod tests {
 
 #[cfg(all(test, unix))]
 mod displayed_selection_tests {
+    use std::time::Duration;
+
     use terminal41::test_support::TestTerm;
 
     use super::*;
+    use crate::window_host::test_support::attach_echo_pty;
+    use crate::window_host::test_support::capture_pty_input;
     use crate::window_host::test_support::headless_host;
+    use crate::window_host::test_support::ready_echo_pty;
     use crate::window_host::test_support::test_pty;
 
     #[test]
@@ -3578,11 +3533,6 @@ mod displayed_selection_tests {
         synchronized: bool,
         resumes_editor: bool,
     ) {
-        use std::time::Duration;
-
-        use crate::window_host::test_support::capture_pty_input;
-        use crate::window_host::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
@@ -3693,11 +3643,6 @@ mod displayed_selection_tests {
 
     #[test]
     fn synchronized_mouse_reports_require_the_displayed_screen() {
-        use std::time::Duration;
-
-        use crate::window_host::test_support::capture_pty_input;
-        use crate::window_host::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
@@ -3759,11 +3704,6 @@ mod displayed_selection_tests {
 
     #[test]
     fn clicks_and_wheels_wait_for_the_selected_tab_to_be_presented() {
-        use std::time::Duration;
-
-        use crate::window_host::test_support::capture_pty_input;
-        use crate::window_host::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let first = TabId(1);
         let tab = TabId(2);
@@ -3771,9 +3711,8 @@ mod displayed_selection_tests {
         term.process(b"\x1b[?1049;1003;1006h");
         term.clipboard = clip41::Clipboard::in_memory();
         term.clipboard.set(ClipboardKind::Clipboard, "clipboard");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;

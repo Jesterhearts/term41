@@ -1050,6 +1050,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     use pty_pipe41::test_support::read_output_until;
     use terminal41::test_support::TestTerm;
+    use winit::event::WindowEvent;
 
     #[cfg(unix)]
     use super::super::TabMessage;
@@ -1059,7 +1060,14 @@ mod tests {
     use super::super::paste::request_editor_paste;
     use super::super::send;
     #[cfg(target_os = "linux")]
+    use super::super::test_support::BASH_PTY_PROMPT;
+    #[cfg(target_os = "linux")]
     use super::super::test_support::HookedBashPty;
+    #[cfg(unix)]
+    use super::super::test_support::capture_pty_input;
+    #[cfg(unix)]
+    use super::super::test_support::echo_editor_pty;
+    use super::super::test_support::headless_host;
     #[cfg(target_os = "linux")]
     use super::super::test_support::hooked_bash_pty;
     #[cfg(unix)]
@@ -1068,23 +1076,31 @@ mod tests {
     use super::super::test_support::press_test_key;
     #[cfg(target_os = "linux")]
     use super::super::test_support::quote_shell_path;
+    #[cfg(unix)]
+    use super::super::test_support::read_pty_until;
+    #[cfg(target_os = "linux")]
+    use super::super::test_support::ready_bash_pty;
+    #[cfg(unix)]
+    use super::super::test_support::reserve_remaining_input;
+    #[cfg(unix)]
+    use super::super::test_support::test_pty;
     use super::*;
+    use crate::app::AppEvent;
+    use crate::history_runtime;
     use crate::renderer::RenderEvent;
+    #[cfg(unix)]
+    use crate::window_host::test_support::attach_echo_pty;
+    #[cfg(unix)]
+    use crate::window_host::test_support::ready_echo_pty;
 
     #[cfg(unix)]
     #[test]
     fn vt52_ime_commits_send_plain_text_until_ansi_resumes() {
-        use super::super::test_support::capture_pty_input;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[>24u\x1b[?2l");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
 
         handle_ime_commit(&mut host, "\u{754c}");
         terminal41::TerminalProcessor::new()
@@ -1101,17 +1117,10 @@ mod tests {
     #[test]
     fn replayed_keys_follow_preedit_at_arrival_instead_of_preedit_at_launch() {
         use winit::event::Ime;
-        use winit::event::WindowEvent;
-
-        use super::super::test_support::capture_pty_input;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
 
         host.handle_window_event(WindowEvent::Ime(Ime::Preedit("next".into(), None)), false);
         let press = |host: &mut WindowHost, text: &str, code, queued_preedit| {
@@ -1199,7 +1208,6 @@ mod tests {
     #[test]
     fn long_link_permission_routes_paging_and_requires_a_fresh_explicit_choice() {
         use renderer41::PermissionChoice;
-        use winit::event::WindowEvent;
 
         let (mut host, _) = super::super::test_support::headless_host();
         let tab = TabId(1);
@@ -1322,9 +1330,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pressing_control_while_holding_page_down_in_find_does_not_switch_tabs() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::test_pty;
-
         let (mut host, _) = headless_host();
         let (sender, actions) = mpsc::channel();
         host.render.event_tx = sender;
@@ -1370,20 +1375,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn repeating_copy_after_releasing_shift_does_not_interrupt_the_editor() {
-        use super::super::test_support::capture_pty_input;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let timeout = Duration::from_secs(5);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("copy-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=copy-test\x07");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+
         {
             let mut state = host.render.input_state.lock();
             state.command_editor_config.enabled = true;
@@ -1414,18 +1413,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn adding_control_while_c_repeats_does_not_interrupt_the_editor() {
-        use super::super::test_support::capture_pty_input;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("repeat-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=repeat-test\x07");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+
         host.render.input_state.lock().command_editor_config.enabled = true;
 
         let press_c = |host: &mut WindowHost, repeat| {
@@ -1454,13 +1448,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn blocked_focus_reports_retry_only_the_latest_transition() {
-        use winit::event::WindowEvent;
-
-        use super::super::test_support::capture_pty_input;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::ready_echo_pty;
-        use super::super::test_support::reserve_remaining_input;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
@@ -1502,12 +1489,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn focus_retry_surfaces_a_closed_writer_and_clears_the_pending_report() {
-        use winit::event::WindowEvent;
-
-        use super::super::test_support::headless_host;
-        use super::super::test_support::ready_echo_pty;
-        use super::super::test_support::reserve_remaining_input;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
@@ -1531,9 +1512,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn repeating_prompt_scroll_after_releasing_modifiers_does_not_recall_history() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::test_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
@@ -1580,18 +1558,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn repeating_physical_ctrl_m_on_russian_layout_does_not_submit_an_editor_draft() {
-        use super::super::test_support::capture_pty_input;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("repeat-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=repeat-test\x07");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+
         host.render.input_state.lock().command_editor_config.enabled = true;
 
         let key = Key::Character("\u{44c}".into());
@@ -1617,10 +1590,6 @@ mod tests {
     #[test]
     fn rejected_clipboard_reply_reports_failure_and_stops_the_reply_batch() {
         use super::super::test_support::PTY_MARKER;
-        use super::super::test_support::capture_pty_input;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::ready_echo_pty;
-        use super::super::test_support::reserve_remaining_input;
 
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
@@ -1669,10 +1638,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rejected_ime_commit_reports_a_full_queue_without_handing_off_shell_input() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::reserve_remaining_input;
-        use super::super::test_support::test_pty;
-
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("ime-test"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=ime-test\x07");
@@ -1700,11 +1665,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rejected_ime_commit_preserves_history_until_shell_confirmation() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-        use super::super::test_support::reserve_remaining_input;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
@@ -1760,10 +1720,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn history_open_survives_refresh_and_uses_composed_keyboard_text() {
-        use super::super::test_support::headless_host;
-        use crate::app::AppEvent;
-        use crate::history_runtime;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.sqlite3");
         let history = history41::open(&path).unwrap();
@@ -1828,9 +1784,6 @@ mod tests {
     #[test]
     fn history_deletion_requires_fresh_results_and_separate_consent() {
         use super::super::test_support::drain_history_writer;
-        use super::super::test_support::headless_host;
-        use crate::app::AppEvent;
-        use crate::history_runtime;
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.sqlite3");
@@ -1996,12 +1949,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn external_history_change_keeps_the_filter_and_pty_input_separate() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-        use crate::app::AppEvent;
-        use crate::history_runtime;
-
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history.sqlite3");
         let external = history41::open(&path).unwrap();
@@ -2029,9 +1976,8 @@ mod tests {
             history_runtime::spawn_history_writer(path, move || proxy.history_changed());
         let id = TabId(1);
         let timeout = std::time::Duration::from_secs(5);
-        let (endpoint, _pty, mut reader) = ready_echo_pty(id, TestTerm::new_80x24().inner);
-        host.input.endpoints.insert(id, endpoint);
-        host.input.active_tab = Some(id);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, id, TestTerm::new_80x24().inner);
+
         handle_ime_commit(&mut host, "unsubmitted draft");
         assert_eq!(
             read_pty_until(&mut reader, b"unsubmitted draft", timeout),
@@ -2138,9 +2084,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unsafe_navigation_hands_the_live_line_and_following_keys_to_the_shell() {
-        use super::super::test_support::echo_editor_pty;
-        use super::super::test_support::read_pty_until;
-
         let timeout = std::time::Duration::from_secs(5);
         for (key, code, modifiers, native_bytes) in [
             (
@@ -2215,10 +2158,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unsupported_multiline_up_keeps_the_draft_and_does_not_write_native_keys() {
-        use super::super::test_support::echo_editor_pty;
-        use super::super::test_support::read_pty_until;
-        use crate::app::AppEvent;
-
         let timeout = Duration::from_secs(5);
         let tab = TabId(1);
         for (shell, draft, deferred) in [
@@ -2325,10 +2264,6 @@ mod tests {
         shell: hooks41::Shell,
         prompt: &[u8],
     ) {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         let timeout = Duration::from_secs(5);
         let tab = TabId(1);
         for vim_mode in [false, true] {
@@ -2367,9 +2302,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn zsh_history_skips_multiline_and_tab_entries_with_bracketed_paste() {
-        use super::super::test_support::echo_editor_pty;
-        use super::super::test_support::read_pty_until;
-
         let timeout = Duration::from_secs(5);
         let tab = TabId(1);
         let (mut host, _, _pty, mut reader) = echo_editor_pty(tab);
@@ -2406,11 +2338,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn bash_multiline_up_down_replay_preserves_the_live_buffer_and_exact_cursor() {
-        use super::super::test_support::BASH_PTY_PROMPT;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_bash_pty;
-
         let timeout = Duration::from_secs(5);
         let tab = TabId(1);
         let home = tempfile::tempdir().unwrap();
@@ -2469,10 +2396,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn bash_multiline_history_replay_preserves_position_without_submitting() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::reserve_remaining_input;
-
         let timeout = Duration::from_secs(5);
         let tab = TabId(1);
         let root = tempfile::tempdir().unwrap();
@@ -2598,11 +2521,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn tab_hands_the_unchanged_draft_and_cursor_to_the_shell_after_a_path_miss() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-        use crate::app::AppEvent;
-
         let cwd = tempfile::tempdir().unwrap();
         let timeout = Duration::from_secs(5);
         let (mut host, events) = headless_host();
@@ -2619,9 +2537,8 @@ mod tests {
             .as_bytes(),
         );
         assert!(term.shell_prompt_directory().is_some());
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+
         host.render.input_state.lock().command_editor_config.enabled = true;
         let press = |host: &mut WindowHost, named, code| {
             handle_key_press(
@@ -2693,11 +2610,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn escape_cancels_nonportable_default_drafts_without_replaying_them() {
-        use super::super::test_support::echo_editor_pty;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::reserve_remaining_input;
-        use crate::app::AppEvent;
-
         let timeout = Duration::from_secs(5);
         let tab = TabId(1);
         for (draft, deferred) in [("cafe\u{301}", false), ("one\ntwo", true)] {
@@ -2786,11 +2698,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn escape_clears_bash_drafts_without_running_them() {
-        use super::super::test_support::BASH_PTY_PROMPT;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_bash_pty;
-
         let home = tempfile::tempdir().unwrap();
         let history = home.path().join(".bash_history");
         let original_history = b"echo existing-user-command\n";
@@ -2882,9 +2789,6 @@ mod tests {
     fn vim_escape_keeps_normal_mode_when_the_shell_cursor_cannot_move_portably() {
         use commands41::CommandEditorCursorStyle;
 
-        use super::super::test_support::echo_editor_pty;
-        use super::super::test_support::read_pty_until;
-
         let tab = TabId(1);
         let (mut host, _, _pty, mut reader) = echo_editor_pty(tab);
         let timeout = Duration::from_secs(5);
@@ -2926,9 +2830,6 @@ mod tests {
         use config41::Config;
 
         use super::super::activate_input_tab;
-        use super::super::test_support::capture_pty_input;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::ready_echo_pty;
         use super::super::toggle_command_editor;
         use crate::renderer::test_support::apply_config;
         use crate::renderer::test_support::connect_renderer;
@@ -3022,8 +2923,6 @@ mod tests {
         const TAB: TabId = TabId(1);
 
         fn new() -> Self {
-            use super::super::test_support::headless_host;
-
             let root = tempfile::tempdir().unwrap();
             let rc_setup = format!(
                 "cd {}\nunset HISTIGNORE\nPS0= PS1='primary> ' PS2='secondary> '\nHISTFILE={} \
@@ -3281,9 +3180,6 @@ mod tests {
     #[test]
     #[ignore = "requires interactive Zsh with a UTF-8 locale"]
     fn shell_arguments_match_editor_history_or_follow_native_editing() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::test_pty;
-
         let root = tempfile::tempdir().unwrap();
         let history_path = root.path().join("history.sqlite3");
         let (mut host, _) = headless_host();
@@ -3403,10 +3299,6 @@ mod tests {
     fn intermediate_compose_space_is_not_forwarded_as_a_key_or_text() {
         use ModifiersState as M;
 
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         for (mode, expected) in [
             (b"".as_slice(), "\u{a0}  \0\x1b |".as_bytes()),
             (b"\x1b[>1u", "\u{a0}  \x1b[32;5u\x1b[32;3u|".as_bytes()),
@@ -3419,11 +3311,9 @@ mod tests {
             let tab = TabId(1);
             let mut term = TestTerm::new_80x24();
             term.process(mode);
-            let (endpoint, _pty, mut reader) =
-                ready_echo_pty(tab, term.inner);
+            let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
             let timeout = Duration::from_secs(5);
-            host.input.endpoints.insert(tab, endpoint);
-            host.input.active_tab = Some(tab);
+
             let key = Key::Named(NamedKey::Space);
             let physical = PhysicalKey::Code(KeyCode::Space);
             let press = |host: &mut WindowHost, repeat, text: Option<&str>, modified: Option<&str>| {
@@ -3467,8 +3357,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn intermediate_compose_space_does_not_enter_local_text_fields() {
-        use super::super::test_support::headless_host;
-
         let (mut host, _) = headless_host();
         host.input.active_tab = Some(TabId(1));
         host.render.input_state.lock().command_palette = Some(super::super::command_palette_view());
@@ -3503,10 +3391,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn composed_space_keeps_raw_text_and_kitty_space_identity() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         for (mode, expected) in [
             (b"".as_slice(), "´ |".as_bytes()),
             (b"\x1b[>3u", "´ |".as_bytes()),
@@ -3519,10 +3403,9 @@ mod tests {
             let tab = TabId(1);
             let mut term = TestTerm::new_80x24();
             term.process(mode);
-            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+            let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
             let timeout = Duration::from_secs(5);
-            host.input.endpoints.insert(tab, endpoint);
-            host.input.active_tab = Some(tab);
+
             let key = Key::Named(NamedKey::Space);
             let physical = PhysicalKey::Code(KeyCode::Space);
             for (repeat, text) in [(false, "´"), (true, " ")] {
@@ -3554,9 +3437,6 @@ mod tests {
         use config41::keybindings::KeySpec;
         use config41::keybindings::Keybinding;
         use config41::keybindings::Keybindings;
-
-        use super::super::test_support::headless_host;
-        use super::super::test_support::test_pty;
 
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("keyboard-test"));
@@ -3649,8 +3529,6 @@ mod tests {
 
     #[test]
     fn backspace_removes_a_whole_grapheme_from_both_dialog_searches() {
-        use super::super::test_support::headless_host;
-
         let (mut host, _) = headless_host();
         let root = tempfile::tempdir().unwrap();
         let store = history41::open(&root.path().join("history.sqlite3")).unwrap();
@@ -3715,11 +3593,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dec_modifier_press_reports_backpressure_without_an_orphan_release() {
-        use super::super::test_support::capture_pty_input;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::ready_echo_pty;
-        use super::super::test_support::reserve_remaining_input;
-
         for headroom in [0, b"\x1b_:0040\x1b\\".len()] {
             let (mut host, _) = headless_host();
             let tab = TabId(1);
@@ -3751,10 +3624,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dec_modifier_release_reports_a_closed_writer() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         for cleanup in [false, true] {
             let (mut host, _) = headless_host();
             let tab = TabId(1);
@@ -3786,10 +3655,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn dec_modifier_release_returns_to_the_tab_that_received_the_press() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let spawn = |id| ready_echo_pty(id, dec_modifier_test_terminal());
         let first = TabId(1);
@@ -3837,10 +3702,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn empty_fish_prompt_keeps_editor_ownership_after_ctrl_c() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
@@ -3871,10 +3732,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn canceling_close_other_tabs_waits_for_the_renderer_before_routing_input() {
-        use super::super::test_support::capture_pty_input;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::ready_echo_pty;
-        use crate::app::AppEvent;
         use crate::output_recording::PreparedRecording;
         use crate::renderer::RenderHost;
 
@@ -3984,10 +3841,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_tab_close_blocks_new_input_until_the_renderer_selects_a_successor() {
-        use super::super::test_support::capture_pty_input;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let (send, actions) = mpsc::channel();
         host.render.event_tx = send;
@@ -4283,16 +4136,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn recording_confirmation_requires_a_fresh_enter_press() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
         let timeout = Duration::from_secs(5);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+
         {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;

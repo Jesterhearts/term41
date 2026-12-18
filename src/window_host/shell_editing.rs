@@ -657,24 +657,44 @@ pub(crate) fn restore_shell_editor(target: &mut InputEndpoint) {
 
 #[cfg(test)]
 pub(super) mod tests {
+    #[cfg(unix)]
+    use std::time::Duration;
+
     use commands41::CommandEditor;
     use commands41::EditorInput;
     use commands41::EditorSettings;
+    #[cfg(unix)]
+    use commands41::VimKey;
     use commands41::apply_input;
     use terminal41::test_support::TestTerm;
+    #[cfg(unix)]
+    use winit::keyboard::Key;
 
+    #[cfg(unix)]
+    use super::super::TabId;
+    #[cfg(unix)]
+    use super::super::input::apply_terminal_effects;
+    #[cfg(unix)]
+    use super::super::input::handle_ime_commit;
+    #[cfg(unix)]
+    use super::super::insert_command_editor_text;
+    #[cfg(unix)]
+    use super::super::test_support::headless_host;
+    #[cfg(unix)]
+    use super::super::test_support::read_pty_until;
     use super::*;
+    #[cfg(unix)]
+    use crate::window_host::test_support::attach_echo_pty;
+    #[cfg(unix)]
+    use crate::window_host::test_support::ready_echo_pty;
 
     #[cfg(target_os = "linux")]
     #[test]
     fn bash_vim_open_above_keeps_the_live_multiline_buffer_and_cursor() {
-        use commands41::VimKey;
         use pty_pipe41::test_support::read_output_until;
 
-        use super::super::TabId;
         use super::super::test_support::HookedBashPty;
         use super::super::test_support::hooked_bash_pty;
-        use super::super::test_support::read_pty_until;
 
         let timeout = std::time::Duration::from_secs(5);
         let home = tempfile::tempdir().unwrap();
@@ -777,9 +797,6 @@ pub(super) mod tests {
         tab: crate::window_host::TabId,
         mut term: TestTerm,
     ) -> (InputEndpoint, pty_pipe41::Pty) {
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
         let prompt = term.shell_prompt_id();
@@ -821,8 +838,6 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[test]
     fn rejected_editor_interrupt_preserves_pending_shell_history() {
-        use super::super::TabId;
-
         let (mut endpoint, _pty) =
             endpoint_with_pending_submission(TabId(1), TestTerm::new_80x24());
         let prompt = endpoint.terminal.lock().shell_prompt_id();
@@ -942,10 +957,6 @@ pub(super) mod tests {
     #[test]
     fn rejected_vim_delete_preserves_the_draft_and_consumes_the_operator() {
         use commands41::EditOutcome;
-        use commands41::VimKey;
-
-        use super::super::TabId;
-        use super::super::test_support::ready_echo_pty;
 
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
@@ -1032,12 +1043,6 @@ pub(super) mod tests {
     #[test]
     #[cfg(unix)]
     fn fish_typing_preserves_quotes_without_bracketed_paste() {
-        use std::time::Duration;
-
-        use super::super::TabId;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
@@ -1112,11 +1117,7 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[test]
     fn prepared_editor_paste_cannot_write_to_a_newly_adopted_prompt() {
-        use std::time::Duration;
-
-        use super::super::TabId;
         use super::super::test_support::capture_pty_input;
-        use super::super::test_support::ready_echo_pty;
 
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
@@ -1155,12 +1156,6 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[test]
     fn fish_escape_cancels_the_live_draft_without_replaying_backspaces() {
-        use std::time::Duration;
-
-        use super::super::TabId;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(
@@ -1213,20 +1208,13 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[test]
     fn fish_abbreviation_boundary_hands_following_keys_to_the_shell() {
-        use std::time::Duration;
-
-        use winit::keyboard::Key;
         use winit::keyboard::KeyCode;
         use winit::keyboard::KeyLocation;
         use winit::keyboard::NamedKey;
         use winit::keyboard::PhysicalKey;
 
-        use super::super::TabId;
         use super::super::input::handle_key_press;
         use super::super::keyboard::handle_key_release;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
 
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
@@ -1301,12 +1289,6 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[test]
     fn unrelated_fish_draft_keeps_local_editing_and_history() {
-        use std::time::Duration;
-
-        use super::super::TabId;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;P;term41=test-token;file://localhost/\x07");
@@ -1359,27 +1341,18 @@ pub(super) mod tests {
     #[cfg(unix)]
     #[test]
     fn vim_normal_clipboard_paste_leaves_the_cursor_on_the_last_character() {
-        use std::time::Duration;
-
-        use winit::keyboard::Key;
         use winit::keyboard::ModifiersState;
 
-        use super::super::TabId;
         use super::super::input::editor::EditorInputOrigin;
         use super::super::input::editor::handle_command_editor_input;
-        use super::super::insert_command_editor_text;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
 
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+
         {
             let mut state = host.render.input_state.lock();
             state.command_editor_config.enabled = true;
@@ -1432,24 +1405,14 @@ pub(super) mod tests {
     #[test]
     #[cfg(unix)]
     fn batched_shell_transition_discards_the_previous_prompt_draft() {
-        use std::time::Duration;
-
-        use super::super::TabId;
-        use super::super::input::apply_terminal_effects;
-        use super::super::insert_command_editor_text;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=test-token\x07");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+
         host.render.input_state.lock().command_editor_config.enabled = true;
 
         assert!(insert_command_editor_text(&mut host, tab, "old draft".into()).unwrap());
@@ -1488,15 +1451,6 @@ pub(super) mod tests {
     #[test]
     #[cfg(unix)]
     fn saves_history_only_when_the_submitted_prompt_does_not_disable_it() {
-        use std::time::Duration;
-
-        use super::super::TabId;
-        use super::super::input::apply_terminal_effects;
-        use super::super::input::handle_ime_commit;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("term41-history.sqlite3");
         let mut term = TestTerm::new_80x24();
@@ -1724,14 +1678,6 @@ pub(super) mod tests {
     #[test]
     #[cfg(unix)]
     fn native_fish_continuation_invalidates_the_submission_before_execution() {
-        use std::time::Duration;
-
-        use super::super::TabId;
-        use super::super::input::handle_ime_commit;
-        use super::super::test_support::headless_host;
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("test-token"));
         term.process(b"\x1b]133;A;term41=test-token;fish=1\x07$ \x1b]133;B;term41=test-token\x07");

@@ -1410,6 +1410,8 @@ mod ime_tests {
     use clip41::ClipboardKind;
     use terminal41::test_support::TestTerm;
     use terminal41::view;
+    use winit::keyboard::KeyCode;
+    use winit::keyboard::NamedKey;
 
     use super::*;
     use crate::window_host::LocalKeyOwner;
@@ -1418,15 +1420,13 @@ mod ime_tests {
     use crate::window_host::history_deletion_view;
     use crate::window_host::input::handle_key_press;
     use crate::window_host::open_command_palette;
+    use crate::window_host::test_support::attach_echo_pty;
     use crate::window_host::test_support::capture_pty_input;
     use crate::window_host::test_support::read_pty_until;
     use crate::window_host::test_support::ready_echo_pty;
 
     #[test]
     fn close_confirmation_cancels_queued_input_but_keeps_tab_launches() {
-        use winit::keyboard::KeyCode;
-        use winit::keyboard::NamedKey;
-
         use crate::window_host::consent_geometry;
         use crate::window_host::test_support::press_test_key;
 
@@ -1600,10 +1600,8 @@ mod ime_tests {
     fn ime_composition_does_not_move_from_a_dismissed_palette_to_the_child() {
         let (mut host, _) = headless_host();
         let tab = TabId(1);
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
         let timeout = Duration::from_secs(5);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
 
         open_command_palette(&mut host);
         host.handle_window_event(WindowEvent::Ime(Ime::Preedit("old".into(), None)), false);
@@ -1625,9 +1623,8 @@ mod ime_tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=paste-test\x07");
         term.clipboard = clip41::Clipboard::in_memory();
         term.clipboard.set(ClipboardKind::Clipboard, "paste ");
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+
         host.render.input_state.lock().command_editor_config.enabled = true;
         let timeout = Duration::from_secs(5);
         let preedit = |host: &mut WindowHost, text: &str| {
@@ -1694,10 +1691,9 @@ mod ime_tests {
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.update_search(view::SearchAction::Open);
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
+
         host.render.input_state.lock().history_deletion = Some(history_deletion_view(Vec::new()));
 
         let preedit = || WindowEvent::Ime(Ime::Preedit("界".into(), Some((3, 3))));
@@ -1781,10 +1777,8 @@ mod ime_tests {
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
         term.update_search(view::SearchAction::Open);
-        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
-        host.input.endpoints.insert(tab, endpoint);
-        host.input.active_tab = Some(tab);
 
         host.handle_window_event(
             WindowEvent::Ime(Ime::Preedit("界".into(), Some((3, 3)))),
@@ -1941,9 +1935,7 @@ mod ime_tests {
     #[test]
     fn replayed_ime_commit_follows_queued_previous_tab_action() {
         use config41::keybindings::Keybindings;
-        use winit::keyboard::KeyCode;
         use winit::keyboard::ModifiersState;
-        use winit::keyboard::NamedKey;
 
         use super::super::test_support::press_test_key;
 
@@ -2112,9 +2104,8 @@ mod ime_tests {
         for delayed_commit in [false, true] {
             let (mut host, _) = headless_host();
             let tab = TabId(1);
-            let (endpoint, _pty, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
-            host.input.endpoints.insert(tab, endpoint);
-            host.input.active_tab = Some(tab);
+            let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
+
             host.handle_window_event(WindowEvent::Focused(true), false);
             host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
             assert!(host.render.input_state.lock().preedit.is_some());
@@ -2175,10 +2166,9 @@ mod ime_tests {
     fn selecting_an_existing_tab_cancels_ime_composition_from_a_pending_tab() {
         let (mut host, _) = headless_host();
         let original = TabId(1);
-        let (endpoint, _pty, mut reader) = ready_echo_pty(original, TestTerm::new_80x24().inner);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, original, TestTerm::new_80x24().inner);
         let timeout = Duration::from_secs(5);
-        host.input.endpoints.insert(original, endpoint);
-        host.input.active_tab = Some(original);
+
         open_input_tab(&mut host);
         host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
         host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);

@@ -870,8 +870,26 @@ pub(super) fn get_raw_image(worker: &ClipboardWorker) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
+    use arboard::Error;
+
+    use super::super::Backend;
+    use super::super::Clipboard;
+    #[cfg(target_os = "linux")]
     use super::super::worker_process::scripted_test_worker;
     use super::*;
+
+    fn idle_worker() -> (ClipboardWorker, Receiver<Request>, SyncSender<()>) {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        (worker, requests, idle)
+    }
+
+    fn disconnected_backend(retry_after: Duration) -> WorkerBackend {
+        WorkerBackend {
+            retry_at: Some(Instant::now() + retry_after),
+            ..Default::default()
+        }
+    }
 
     fn begin_set_selections(
         worker: &ClipboardWorker,
@@ -894,8 +912,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_raw_image_read_cannot_overtake_an_accepted_copy() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let (completed, result) = mpsc::channel();
         let clipboard = ClipboardKind::Clipboard;
         begin_set_selections(
@@ -921,8 +938,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn raw_images_invalidate_only_ordinary_clipboard_fallback_text() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let server = run_local_worker(&worker, requests, idle);
         let clipboard = ClipboardKind::Clipboard;
         let primary = ClipboardKind::Primary;
@@ -951,8 +967,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn text_copy_and_paste_complete_while_a_raw_image_read_is_active() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let server = run_local_worker(&worker, requests, idle);
         let kind = ClipboardKind::Clipboard;
         set_text(&worker, kind, "previous copy").unwrap();
@@ -1004,14 +1019,10 @@ mod tests {
 
     #[test]
     fn completion_callbacks_cannot_queue_blocking_requests_on_their_worker() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let worker = Arc::new(worker);
         let after_write = worker.after_write.clone();
-        let backend = WorkerBackend {
-            retry_at: Some(Instant::now() + RECONNECT_INTERVAL),
-            ..Default::default()
-        };
+        let backend = disconnected_backend(RECONNECT_INTERVAL);
         let server = thread::spawn(move || run(requests, idle, &after_write, backend));
 
         let kind = ClipboardKind::Clipboard;
@@ -1063,8 +1074,7 @@ mod tests {
             }
         }
 
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let kind = ClipboardKind::Clipboard;
         let (completed, result) = mpsc::channel();
         let server = run_local_worker(&worker, requests, idle);
@@ -1089,8 +1099,7 @@ mod tests {
 
     #[test]
     fn a_panicking_write_callback_preserves_the_ordered_read() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let kind = ClipboardKind::Clipboard;
         let (completed, result) = mpsc::channel();
         begin_set_selections(
@@ -1117,8 +1126,7 @@ mod tests {
 
     #[test]
     fn a_panicking_expired_read_callback_preserves_the_next_write() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let (completed, result) = mpsc::channel();
         let kind = ClipboardKind::Primary;
         set_primary_selection(&worker, "first".into()).unwrap();
@@ -1147,12 +1155,9 @@ mod tests {
 
     #[test]
     fn a_pending_clipboard_read_wakes_with_its_result_ready() {
-        use super::super::Backend;
-        use super::super::Clipboard;
         use super::super::ClipboardRead;
 
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let kind = ClipboardKind::Clipboard;
         begin_set_selections(&worker, vec![kind], "copied".into(), Box::new(|_| {})).unwrap();
 
@@ -1178,8 +1183,7 @@ mod tests {
 
     #[test]
     fn an_expired_ordered_read_wakes_its_consumer() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let kind = ClipboardKind::Clipboard;
         begin_set_selections(&worker, vec![kind], "copied".into(), Box::new(|_| {})).unwrap();
 
@@ -1212,20 +1216,13 @@ mod tests {
         idle: SyncSender<()>,
     ) -> thread::JoinHandle<()> {
         let after_write = worker.after_write.clone();
-        let backend = WorkerBackend {
-            retry_at: Some(Instant::now() + RECONNECT_INTERVAL),
-            ..Default::default()
-        };
+        let backend = disconnected_backend(RECONNECT_INTERVAL);
         thread::spawn(move || run(requests, idle, &after_write, backend))
     }
 
     #[test]
     fn empty_selection_writes_complete_inline_even_if_the_worker_is_busy() {
-        use super::super::Backend;
-        use super::super::Clipboard;
-
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let kind = ClipboardKind::Clipboard;
         begin_set_selections(&worker, vec![kind], "pending".into(), Box::new(|_| {})).unwrap();
         let deadline = worker.pending_write_deadline();
@@ -1292,8 +1289,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_queued_read_keeps_the_local_copy_after_the_system_backend_recovers() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let kind = ClipboardKind::Clipboard;
         begin_set_selections(&worker, vec![kind], "local copy".into(), Box::new(|_| {})).unwrap();
         let read = begin_get_text(&worker, kind, None, true).unwrap();
@@ -1302,10 +1298,7 @@ mod tests {
         else {
             panic!("expected the copy first");
         };
-        let mut backend = WorkerBackend {
-            retry_at: Some(Instant::now() + RECONNECT_INTERVAL),
-            ..Default::default()
-        };
+        let mut backend = disconnected_backend(RECONNECT_INTERVAL);
         assert_eq!(
             backend.set(kind, &text, deadline).unwrap(),
             WriteOutcome::LocalOnly
@@ -1335,8 +1328,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn losing_the_system_backend_does_not_turn_a_system_copy_into_a_local_copy() {
-        use arboard::Error;
-
         let (clipboard, peer) = scripted_test_worker(&[
             (b"\x02\x01primary", b"\x06"),
             (b"\x02\x00older", b"\x06"),
@@ -1459,7 +1450,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn supported_selection_errors_do_not_read_or_overwrite_the_local_buffer() {
-        use arboard::Error;
         let (clipboard, peer) = scripted_test_worker(&[
             (b"\x01\x01", b"\x01"),
             (b"\x02\x01blocked", b"\x04"),
@@ -1493,8 +1483,7 @@ mod tests {
 
     #[test]
     fn an_accepted_write_has_a_deadline_until_the_worker_completes_it() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         assert!(worker.pending_write_deadline().is_none());
         begin_set_selections(
             &worker,
@@ -1517,8 +1506,7 @@ mod tests {
 
     #[test]
     fn a_shorter_queued_write_keeps_the_active_deadline_until_completion() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let queued_deadline = Instant::now() + Duration::from_secs(60);
         let active_deadline = queued_deadline + REQUEST_TIMEOUT;
         let kind = ClipboardKind::Clipboard;
@@ -1558,8 +1546,7 @@ mod tests {
 
     #[test]
     fn an_expired_pending_primary_copy_cannot_block_a_read_behind_a_live_write() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let expired_deadline = Instant::now();
         let active_deadline = expired_deadline + Duration::from_secs(60);
         send(
@@ -1602,13 +1589,9 @@ mod tests {
 
     #[test]
     fn a_second_ordered_write_is_queued_ahead_of_a_later_read() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let kind = ClipboardKind::Clipboard;
-        let mut backend = WorkerBackend {
-            retry_at: Some(Instant::now() + REQUEST_TIMEOUT),
-            ..Default::default()
-        };
+        let mut backend = disconnected_backend(REQUEST_TIMEOUT);
         begin_set_selections(&worker, vec![kind], "first".into(), Box::new(|_| {})).unwrap();
         let Request::SetSelections(ClipboardWrite { text: first, .. }, _) =
             requests.recv().unwrap()
@@ -1643,8 +1626,7 @@ mod tests {
 
     #[test]
     fn an_explicit_clipboard_copy_queues_behind_pending_automatic_primary_copies() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let deadline = Instant::now() + Duration::from_secs(60);
         let primary = |text: &str| {
             send(&worker, Request::SetPrimarySelection(text.into(), deadline)).unwrap();
@@ -1708,8 +1690,7 @@ mod tests {
 
     #[test]
     fn a_pending_primary_copy_does_not_hide_an_expired_active_write() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         send(
             &worker,
             Request::SetPrimarySelection("expired".into(), Instant::now()),
@@ -1738,8 +1719,7 @@ mod tests {
 
     #[test]
     fn a_paste_waits_for_the_newest_automatic_primary_copy() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         set_primary_selection(&worker, "first".into()).unwrap();
         assert!(
             matches!(requests.recv().unwrap(), Request::SetPrimarySelection(text, _) if text == "first")
@@ -1753,10 +1733,7 @@ mod tests {
             Box::new(move |text| send.send(text).unwrap())
         ));
         set_primary_selection(&worker, "later".into()).unwrap();
-        let mut backend = WorkerBackend {
-            retry_at: Some(Instant::now() + REQUEST_TIMEOUT),
-            ..Default::default()
-        };
+        let mut backend = disconnected_backend(REQUEST_TIMEOUT);
         let Some((Request::SetPrimarySelection(text, _), _)) =
             finish_request(&idle, &worker.after_write)
         else {
@@ -1798,10 +1775,7 @@ mod tests {
             (ClipboardKind::Primary, ClipboardKind::Clipboard),
             (ClipboardKind::Clipboard, ClipboardKind::Primary),
         ] {
-            let mut backend = WorkerBackend {
-                retry_at: Some(Instant::now() + REQUEST_TIMEOUT),
-                ..Default::default()
-            };
+            let mut backend = disconnected_backend(REQUEST_TIMEOUT);
             backend.fallback[selection_index(kind)] = FallbackText::Local("fresh".into());
             assert!(backend.set(kind, "expired", Instant::now()).is_err());
             assert!(backend.get(kind, true).is_err());
@@ -1818,8 +1792,7 @@ mod tests {
             (b"\x02\x01selection", b"\x00"),
             (b"\x01\x00", b"\x00external"),
         ]);
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let (completed, result) = mpsc::channel();
         let (resume, paused) = mpsc::channel();
         let kind = ClipboardKind::Clipboard;
@@ -1855,10 +1828,7 @@ mod tests {
 
     #[test]
     fn an_expired_mouse_copy_keeps_the_new_external_selection() {
-        let mut backend = WorkerBackend {
-            retry_at: Some(Instant::now() + REQUEST_TIMEOUT),
-            ..Default::default()
-        };
+        let mut backend = disconnected_backend(REQUEST_TIMEOUT);
         let kind = ClipboardKind::Primary;
         backend.fallback[selection_index(kind)] = FallbackText::Local("external selection".into());
         backend.set_primary_before("stale mouse selection", Instant::now());
@@ -1869,10 +1839,7 @@ mod tests {
 
     #[test]
     fn a_worker_without_a_system_backend_reports_a_local_copy() {
-        let mut backend = WorkerBackend {
-            retry_at: Some(Instant::now() + REQUEST_TIMEOUT),
-            ..Default::default()
-        };
+        let mut backend = disconnected_backend(REQUEST_TIMEOUT);
         assert_eq!(
             backend
                 .set(
@@ -1913,8 +1880,7 @@ mod tests {
 
     #[test]
     fn stalled_read_times_out_without_queueing_later_requests() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         send(
             &worker,
@@ -1965,8 +1931,7 @@ mod tests {
 
     #[test]
     fn completed_write_is_followed_by_a_fresh_read() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let server = thread::spawn(move || {
             let Request::SetText(kind, text, reply, _) = requests.recv().unwrap() else {
                 panic!("expected write request");
@@ -1990,18 +1955,14 @@ mod tests {
 
     #[test]
     fn a_synchronous_copy_cannot_start_after_the_caller_times_out() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let kind = ClipboardKind::Clipboard;
         assert_eq!(
             set_text(&worker, kind, "expired").unwrap_err(),
             "clipboard request timed out"
         );
 
-        let mut backend = WorkerBackend {
-            retry_at: Some(Instant::now() + RECONNECT_INTERVAL),
-            ..Default::default()
-        };
+        let mut backend = disconnected_backend(RECONNECT_INTERVAL);
         backend.fallback[selection_index(kind)] = FallbackText::Local("previous".into());
         let after_write = worker.after_write.clone();
         let idle_for_worker = idle.clone();
@@ -2020,8 +1981,7 @@ mod tests {
 
     #[test]
     fn asynchronous_read_waits_for_a_write_without_being_overtaken() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         begin_set_selections(
             &worker,
             vec![ClipboardKind::Clipboard],
@@ -2059,8 +2019,7 @@ mod tests {
 
     #[test]
     fn local_paste_callback_waits_for_the_copy() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let kind = ClipboardKind::Clipboard;
         begin_set_selections(&worker, vec![kind], "copied text".into(), Box::new(|_| {})).unwrap();
         let (send, receive) = mpsc::channel();
@@ -2091,14 +2050,10 @@ mod tests {
 
     #[test]
     fn backend_failure_leaves_worker_available() {
-        let (worker, requests, idle) = worker_channels();
-        idle.send(()).unwrap();
+        let (worker, requests, idle) = idle_worker();
         let after_write = worker.after_write.clone();
         let server = thread::spawn(move || {
-            let mut backend = WorkerBackend {
-                retry_at: Some(Instant::now() + RECONNECT_INTERVAL),
-                ..Default::default()
-            };
+            let mut backend = disconnected_backend(RECONNECT_INTERVAL);
             backend.fallback[selection_index(ClipboardKind::Clipboard)] =
                 FallbackText::Local("text only".into());
             run(requests, idle, &after_write, backend);

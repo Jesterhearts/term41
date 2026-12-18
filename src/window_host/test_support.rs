@@ -303,6 +303,18 @@ pub(crate) fn ready_echo_pty(
 }
 
 #[cfg(unix)]
+pub(super) fn attach_echo_pty(
+    host: &mut WindowHost,
+    id: TabId,
+    terminal: Terminal,
+) -> (pty_pipe41::Pty, PtyReader) {
+    let (endpoint, pty, reader) = ready_echo_pty(id, terminal);
+    host.input.endpoints.insert(id, endpoint);
+    host.input.active_tab = Some(id);
+    (pty, reader)
+}
+
+#[cfg(unix)]
 pub(super) fn echo_editor_pty(
     id: TabId
 ) -> (
@@ -315,10 +327,8 @@ pub(super) fn echo_editor_pty(
     term.set_shell_prompt_token(Some("keyboard-test"));
     term.process(b"\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07");
     term.clipboard = clip41::Clipboard::in_memory();
-    let (endpoint, pty, reader) = ready_echo_pty(id, term.inner);
     let (mut host, events) = headless_host();
-    host.input.endpoints.insert(id, endpoint);
-    host.input.active_tab = Some(id);
+    let (pty, reader) = attach_echo_pty(&mut host, id, term.inner);
     host.render.input_state.lock().command_editor_config.enabled = true;
     (host, events, pty, reader)
 }

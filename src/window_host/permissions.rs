@@ -553,12 +553,19 @@ pub(crate) fn discard_tab_permissions(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::time::Duration;
+
     use config41::PermissionPolicy;
     #[cfg(unix)]
     use terminal41::TerminalProcessor;
     use terminal41::test_support::TestTerm;
 
     use super::super::test_support::headless_host;
+    #[cfg(unix)]
+    use super::super::test_support::read_pty_until;
+    #[cfg(unix)]
+    use super::super::test_support::ready_echo_pty;
     #[cfg(unix)]
     use super::super::test_support::test_pty;
     use super::*;
@@ -674,11 +681,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn inactive_tab_kitty_denial_follows_status_replies_held_by_a_clipboard_read() {
-        use std::time::Duration;
-
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         let id = TabId(1);
         let (mut host, _) = headless_host();
         host.input.active_tab = Some(TabId(2));
@@ -749,11 +751,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn kitty_file_reply_is_only_written_for_a_live_child() {
-        use std::time::Duration;
-
-        use super::super::test_support::read_pty_until;
-        use super::super::test_support::ready_echo_pty;
-
         let (mut host, _) = headless_host();
         for (id, exited, expected) in [
             (TabId(1), false, b"\x1b_Gi=7;EPERM\x1b\\|".as_slice()),

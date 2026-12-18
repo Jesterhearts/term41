@@ -195,6 +195,8 @@ pub(super) fn tick(_: &mut WindowHost) -> Option<Instant> {
 mod tests {
     use std::time::Duration;
 
+    #[cfg(target_os = "linux")]
+    use super::super::test_support::read_pty_until;
     use super::*;
 
     #[test]
@@ -228,7 +230,6 @@ mod tests {
     #[test]
     fn bash_job_returns_control_and_reports_its_exit_at_the_next_prompt() {
         use super::super::test_support::hooked_bash_pty;
-        use super::super::test_support::read_pty_until;
 
         let root = tempfile::tempdir().unwrap();
         let mut bash = hooked_bash_pty(TabId(1), root.path(), "PS1='test> '");
@@ -275,7 +276,6 @@ mod tests {
         use terminal41::test_support::TestTerm;
 
         use super::super::test_support::BASH_PTY_PROMPT;
-        use super::super::test_support::read_pty_until;
         use super::super::test_support::ready_bash_pty;
 
         let root = tempfile::tempdir().unwrap();

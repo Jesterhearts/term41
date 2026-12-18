@@ -823,6 +823,8 @@ fn get_real(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::process::Command;
     use std::sync::Arc;
 
     use super::Clipboard;
@@ -831,8 +833,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn raw_clipboard_falls_back_to_x11_for_unavailable_wayland() {
-        use std::process::Command;
-
         const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x21\xf9\x04\0\x0a\0\0\0\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x4c\x01\0\x3b";
         for wayland_failure in [
             None,
@@ -898,7 +898,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn clipboard_helper_timeout_kills_and_reaps_the_child() {
-        use std::process::Command;
         use std::time::Duration;
         use std::time::Instant;
         use std::time::SystemTime;

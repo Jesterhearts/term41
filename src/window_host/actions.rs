@@ -349,6 +349,10 @@ mod tests {
     use winit::keyboard::PhysicalKey;
 
     use super::super::input::handle_key_press;
+    #[cfg(unix)]
+    use super::super::test_support::headless_host;
+    #[cfg(unix)]
+    use super::super::test_support::test_pty;
     use super::*;
 
     #[test]
@@ -431,9 +435,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn relative_window_and_tab_launches_use_the_same_local_base() {
-        use super::super::test_support::headless_host;
         use super::super::test_support::read_pty_until;
-        use super::super::test_support::test_pty;
         use crate::app::AppEvent;
 
         let (mut host, replies) = headless_host();
@@ -517,9 +519,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn held_tab_navigation_follows_the_window_across_tab_changes() {
-        use super::super::test_support::headless_host;
-        use super::super::test_support::test_pty;
-
         let (mut host, _) = headless_host();
         let (sender, actions) = mpsc::channel();
         host.render.event_tx = sender;

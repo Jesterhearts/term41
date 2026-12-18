@@ -978,6 +978,23 @@ mod kitty_encode_tests {
         Key::Character(SmolStr::new(s))
     }
 
+    fn encode_named_press(
+        named: NamedKey,
+        physical: KeyCode,
+        modifiers: ModifiersState,
+        flags: KittyFlags,
+    ) -> Option<Vec<u8>> {
+        let key = Key::Named(named);
+        encode(
+            &key,
+            &key,
+            PhysicalKey::Code(physical),
+            modifiers,
+            flags,
+            KittyKeyEventType::Press,
+        )
+    }
+
     fn encode(
         key: &Key,
         key_without_modifiers: &Key,
@@ -1363,29 +1380,18 @@ mod kitty_encode_tests {
 
     #[test]
     fn enhanced_unmodified_function_keys_use_csi() {
-        let arrow = Key::Named(NamedKey::ArrowUp);
-        let bytes = encode(
-            &arrow,
-            &arrow,
-            PhysicalKey::Code(KeyCode::ArrowUp),
-            ModifiersState::empty(),
-            KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES,
-            KittyKeyEventType::Press,
-        )
-        .expect("arrow encoded");
-        assert_eq!(bytes, b"\x1b[A");
-
-        let f1 = Key::Named(NamedKey::F1);
-        let bytes = encode(
-            &f1,
-            &f1,
-            PhysicalKey::Code(KeyCode::F1),
-            ModifiersState::empty(),
-            KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES,
-            KittyKeyEventType::Press,
-        )
-        .expect("F1 encoded");
-        assert_eq!(bytes, b"\x1b[P");
+        for (named, physical, expected) in [
+            (NamedKey::ArrowUp, KeyCode::ArrowUp, b"\x1b[A"),
+            (NamedKey::F1, KeyCode::F1, b"\x1b[P"),
+        ] {
+            let bytes = encode_named_press(
+                named,
+                physical,
+                ModifiersState::empty(),
+                KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES,
+            );
+            assert_eq!(bytes.as_deref(), Some(expected.as_slice()), "{named:?}");
+        }
     }
 
     #[test]
@@ -1927,16 +1933,8 @@ mod kitty_encode_tests {
             (NamedKey::F6, KeyCode::F6, b"\x1b[17~", b"\x1b[17;5~"),
             (NamedKey::F12, KeyCode::F12, b"\x1b[24~", b"\x1b[24;5~"),
         ] {
-            let key = Key::Named(named);
             let kitty_press = |mods| {
-                encode(
-                    &key,
-                    &key,
-                    PhysicalKey::Code(physical),
-                    mods,
-                    KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
-                    KittyKeyEventType::Press,
-                )
+                encode_named_press(named, physical, mods, KittyFlags::DISAMBIGUATE_ESCAPE_CODES)
             };
             assert_eq!(kitty_press(ModifiersState::empty()), None);
             assert_eq!(
@@ -1979,19 +1977,13 @@ mod kitty_encode_tests {
             (NamedKey::F21, KeyCode::F21, b"\x1b[57384;5u"),
             (NamedKey::F35, KeyCode::F35, b"\x1b[57398;5u"),
         ] {
-            let key = Key::Named(key);
-            assert_eq!(
-                encode(
-                    &key,
-                    &key,
-                    PhysicalKey::Code(physical),
-                    ModifiersState::CONTROL,
-                    KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
-                    KittyKeyEventType::Press,
-                )
-                .as_deref(),
-                Some(expected.as_slice())
+            let bytes = encode_named_press(
+                key,
+                physical,
+                ModifiersState::CONTROL,
+                KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
             );
+            assert_eq!(bytes.as_deref(), Some(expected.as_slice()), "{key:?}");
         }
     }
 
@@ -2009,133 +2001,72 @@ mod kitty_encode_tests {
             (M::ALT | M::CONTROL, b"\x1b[1;7R"),
             (M::SHIFT | M::ALT | M::CONTROL, b"\x1b[1;8R"),
         ] {
+            let mut eight_bit = vec![if modifiers.is_empty() { 0x8f } else { 0x9b }];
+            eight_bit.extend_from_slice(&sequence[2..]);
             for app_cursor in [false, true] {
-                assert_eq!(
-                    legacy_encode_named(
-                        NamedKey::F3,
-                        modifiers,
-                        app_cursor,
-                        C1Mode::SevenBit,
-                        false
-                    )
-                    .unwrap(),
-                    sequence
-                );
-                let mut eight_bit = vec![if modifiers.is_empty() { 0x8f } else { 0x9b }];
-                eight_bit.extend_from_slice(&sequence[2..]);
-                assert_eq!(
-                    legacy_encode_named(
-                        NamedKey::F3,
-                        modifiers,
-                        app_cursor,
-                        C1Mode::EightBit,
-                        false
-                    )
-                    .unwrap(),
-                    eight_bit
-                );
+                for (mode, expected) in
+                    [(C1Mode::SevenBit, sequence), (C1Mode::EightBit, &eight_bit)]
+                {
+                    let bytes =
+                        legacy_encode_named(NamedKey::F3, modifiers, app_cursor, mode, false);
+                    assert_eq!(
+                        bytes.as_deref(),
+                        Some(expected),
+                        "{modifiers:?} {app_cursor} {mode:?}"
+                    );
+                }
             }
         }
     }
 
     #[test]
     fn enhanced_f3_keeps_the_kitty_cursor_report_disambiguation() {
-        let f3 = Key::Named(NamedKey::F3);
-        assert_eq!(
-            encode(
-                &f3,
-                &f3,
-                PhysicalKey::Code(KeyCode::F3),
-                ModifiersState::SHIFT,
-                KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
-                KittyKeyEventType::Press,
-            )
-            .unwrap(),
-            b"\x1b[13;2~"
+        let bytes = encode_named_press(
+            NamedKey::F3,
+            KeyCode::F3,
+            ModifiersState::SHIFT,
+            KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
         );
+        assert_eq!(bytes.unwrap(), b"\x1b[13;2~");
     }
 
     #[test]
     fn legacy_modified_direct_keys_follow_kitty_compatibility_table() {
-        assert_eq!(
-            legacy_encode_named(
-                NamedKey::Enter,
-                ModifiersState::ALT | ModifiersState::SHIFT,
-                false,
-                C1Mode::SevenBit,
-                false,
-            ),
-            Some(b"\x1b\r".to_vec())
-        );
-        assert_eq!(
-            legacy_encode_named(
-                NamedKey::Backspace,
-                ModifiersState::CONTROL,
-                false,
-                C1Mode::SevenBit,
-                false,
-            ),
-            Some(b"\x08".to_vec())
-        );
-        assert_eq!(
-            legacy_encode_named(
-                NamedKey::Tab,
-                ModifiersState::ALT | ModifiersState::SHIFT,
-                false,
-                C1Mode::SevenBit,
-                false,
-            ),
-            Some(b"\x1b\x1b[Z".to_vec())
-        );
+        let alt_shift = ModifiersState::ALT | ModifiersState::SHIFT;
+        for (key, mods, expected) in [
+            (NamedKey::Enter, alt_shift, b"\x1b\r".as_slice()),
+            (NamedKey::Backspace, ModifiersState::CONTROL, b"\x08"),
+            (NamedKey::Tab, alt_shift, b"\x1b\x1b[Z"),
+        ] {
+            let bytes = legacy_encode_named(key, mods, false, C1Mode::SevenBit, false);
+            assert_eq!(bytes.as_deref(), Some(expected), "{key:?}");
+        }
     }
 
     #[test]
     fn kitty_disambiguates_modified_enter_tab_and_backspace() {
+        use ModifiersState as M;
+
         for (named, physical, modifiers, expected) in [
             (
                 NamedKey::Enter,
                 KeyCode::Enter,
-                ModifiersState::SHIFT,
+                M::SHIFT,
                 b"\x1b[13;2u".as_slice(),
             ),
-            (
-                NamedKey::Tab,
-                KeyCode::Tab,
-                ModifiersState::CONTROL,
-                b"\x1b[9;5u".as_slice(),
-            ),
+            (NamedKey::Tab, KeyCode::Tab, M::CONTROL, b"\x1b[9;5u"),
             (
                 NamedKey::Backspace,
                 KeyCode::Backspace,
-                ModifiersState::ALT,
-                b"\x1b[127;3u".as_slice(),
+                M::ALT,
+                b"\x1b[127;3u",
             ),
         ] {
-            let key = Key::Named(named);
-            let flags = KittyFlags::DISAMBIGUATE_ESCAPE_CODES;
-            assert_eq!(
-                encode(
-                    &key,
-                    &key,
-                    PhysicalKey::Code(physical),
-                    modifiers,
-                    flags,
-                    KittyKeyEventType::Press
-                )
-                .as_deref(),
-                Some(expected)
-            );
-            assert_eq!(
-                encode(
-                    &key,
-                    &key,
-                    PhysicalKey::Code(physical),
-                    ModifiersState::empty(),
-                    flags,
-                    KittyKeyEventType::Press
-                ),
-                None
-            );
+            let press = |mods| {
+                encode_named_press(named, physical, mods, KittyFlags::DISAMBIGUATE_ESCAPE_CODES)
+            };
+            assert_eq!(press(modifiers).as_deref(), Some(expected), "{named:?}");
+            assert_eq!(press(M::empty()), None, "{named:?}");
         }
     }
 

@@ -1096,20 +1096,22 @@ mod tests {
 
     use commands41::CommandEditor;
     use commands41::apply_input;
+    #[cfg(unix)]
+    use terminal41::test_support::TestTerm;
     use winit::keyboard::Key;
     use winit::keyboard::ModifiersState;
     use winit::keyboard::NamedKey;
 
+    #[cfg(unix)]
+    use super::super::test_support::headless_host;
+    #[cfg(unix)]
+    use super::super::test_support::test_pty;
     use super::*;
 
     #[cfg(unix)]
     #[test]
     fn configured_completions_reuse_the_snapshot_until_a_nested_argument_changes() {
         use commands41::EditorInput;
-        use terminal41::test_support::TestTerm;
-
-        use super::super::test_support::headless_host;
-        use super::super::test_support::test_pty;
 
         let id = TabId(1);
         let (mut host, _events) = headless_host();
@@ -1164,8 +1166,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn enabling_editor_explains_when_the_active_tab_needs_hooks() {
-        use terminal41::test_support::TestTerm;
-
         let id = TabId(1);
         for (hooked_shell, token, markers, expect_editor, expect_hooks_warning) in [
             (None, None, b"".as_slice(), false, true),
@@ -1220,11 +1220,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn reenabling_editor_explains_when_editing_resumes() {
-        use terminal41::test_support::TestTerm;
-
-        use super::super::test_support::headless_host;
-        use super::super::test_support::test_pty;
-
         let id = TabId(1);
         let (mut host, _events) = headless_host();
         let mut terminal = TestTerm::new_80x24();
@@ -1268,12 +1263,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn persistent_history_change_keeps_the_selected_path_completion() {
-        use terminal41::test_support::TestTerm;
         use winit::keyboard::KeyCode;
 
-        use super::super::test_support::headless_host;
         use super::super::test_support::press_test_key;
-        use super::super::test_support::test_pty;
 
         let dir = tempfile::tempdir().unwrap();
         for name in ["food.txt", "foot.txt"] {
