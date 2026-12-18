@@ -899,6 +899,15 @@ fn put_ascii_run_fast(
     };
     let mut i = 0;
     while i < run.len() {
+        if run.len() - i >= viewport.cols as usize
+            && matches!(target, WriteTarget::Main { .. })
+            && !insert_mode
+            && write_recycled_ascii_row(screen, viewport, &run[i..], style)
+        {
+            i += viewport.cols as usize;
+            set_target_last_char(screen, target, ascii_cell(run[i - 1]), 1);
+            continue;
+        }
         if !prepare_ascii_cursor(screen, viewport, target) {
             // Skipping a lower slice can move the cursor past a blocked byte.
             i += 1;
@@ -947,6 +956,47 @@ fn put_ascii_run_fast(
         i += chunk_len;
         set_target_last_char(screen, target, ascii_cell(run[i - 1]), 1);
     }
+}
+
+/// A full row written immediately after a bottom-edge wrap can replace the
+/// evicted row in one pass. Selection tracking needs the intermediate blank.
+fn write_recycled_ascii_row(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    run: &[u8],
+    style: CellStyle,
+) -> bool {
+    if screen.cursor.col != viewport.cols
+        || !screen.autowrap
+        || screen.cursor.row != screen.scroll_bottom
+        || !matches!(
+            scroll::margin_scroll_region(screen, viewport),
+            ScrollRegion::Viewport
+        )
+        || screen.page_memory.is_some()
+        || screen.grid.selection_edit.is_some()
+        || !screen.grid.can_recycle_row(viewport)
+        || screen.grid.rows[0].len() != viewport.cols
+    {
+        return false;
+    }
+
+    let grid = &mut screen.grid;
+    let bottom = grid.rows.len() - 1;
+    let previous = &mut grid.rows[bottom];
+    if previous.line_attr != screen::row::LineAttr::Normal {
+        return false;
+    }
+    previous.wrapped = true;
+    previous.wrap_end = None;
+    let mut row = grid.pop_front_row().expect("full grid has a front row");
+    row.reset_for_overwrite();
+    let width = viewport.cols as usize;
+    write_ascii_chunk(&mut row, 0, &run[..width], style);
+    grid.rows.push_back(row);
+    screen.images.trim_front(1);
+    screen.images.clear_written_cells(bottom, 0, width);
+    true
 }
 
 #[inline(always)]
@@ -1726,6 +1776,94 @@ mod tests {
     use super::super::*;
     use super::*;
     use crate::test_support::TestTerm;
+
+    #[test]
+    #[ignore = "run with --release --ignored --nocapture to time full scrollback"]
+    fn benchmark_recycled_ascii_rows() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let input = b"0123456789 abcde".repeat(1024);
+        for cols in [80, 160, 320] {
+            let mut term = TestTerm::new(cols, 24, 1000, 16, 8);
+            for _ in 0..24 {
+                term.process(&input);
+            }
+            assert!(term.active.grid.total_popped > 0);
+            let mut samples = [0.0; 7];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..512 {
+                    term.process(black_box(&input));
+                }
+                *sample = 8.0 / start.elapsed().as_secs_f64();
+                black_box(&term);
+            }
+            samples.sort_by(f64::total_cmp);
+            eprintln!(
+                "{cols} columns: {:.1} MiB/s median, {samples:.1?}",
+                samples[3]
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_ascii_replaces_recycled_cells_and_preserves_pending_wrap() {
+        let mut term = TestTerm::new(6, 2, 1, 16, 8);
+        term.process("\x1b#6\u{754c}\r\nsecond\r\nthird!".as_bytes());
+        term.process(b"\x1b[1;31;44;58;5;12m\x1b]8;;https://example.com\x07");
+        term.process(b" a bcZ");
+
+        assert_eq!(term.active.grid.total_popped, 1);
+        assert_eq!(term.cursor(), (1, 6));
+        assert!(term.visible_row(0).wrapped);
+        assert_eq!(term.row_text(1), " a bcZ");
+        let row = term.visible_row(1);
+        assert_eq!(row.line_attr, screen::row::LineAttr::Normal);
+        assert!(!row.wrapped);
+        assert!(!row.has_wide_cells);
+        assert_eq!(row.spaces[0], CellSpace::Printed);
+        assert_eq!(row.spaces[1], CellSpace::Ordinary);
+        let style = screen_style(&term.active);
+        assert!(style.link.is_some());
+        assert_eq!(row.links, [style.link; 6]);
+        assert_eq!(row.attrs, [style.attrs; 6]);
+        assert_eq!(row.fg_index, [style.fg_index; 6]);
+        assert_eq!(row.bg_index, [style.bg_index; 6]);
+        assert_eq!(row.underline_index, [style.underline_index; 6]);
+
+        term.process(b"\x1b[b");
+        assert_eq!(term.row_text(1), "Z     ");
+        assert_eq!(term.cursor(), (1, 1));
+    }
+
+    #[test]
+    fn wrapped_ascii_trims_images_and_split_sized_text() {
+        let mut term = TestTerm::new(4, 3, 0, 16, 8);
+        term.process(b"\x1b]66;s=2;A\x07\x1b[3;1Hlast");
+        let image = crate::test_support::place_test_image(&mut term, 2, 0, 16);
+        term.process(b"next");
+        assert_eq!(term.active.images[&image].row, 1);
+        assert!(term.visible_row(0).sized_text().is_empty());
+        assert_eq!(term.row_text(0), "    ");
+        assert_eq!(term.row_text(1), "last");
+        assert_eq!(term.row_text(2), "next");
+    }
+
+    #[test]
+    fn repeated_wraps_on_a_single_row_preserve_the_last_break_and_blank_tail() {
+        for chunk in [1, 4, 14] {
+            let mut term = TestTerm::new(4, 1, 0, 16, 8);
+            for bytes in b"abcdefghijklmn".chunks(chunk) {
+                term.process(bytes);
+            }
+            assert_eq!(term.active.grid.total_popped, 3);
+            assert!(term.active.grid.last_popped_wrapped);
+            assert_eq!(term.row_text(0), "mn  ");
+            assert_eq!(term.cursor(), (0, 2));
+            assert!(!term.visible_row(0).wrapped);
+        }
+    }
 
     // -- put_char -----------------------------------------------------------
 

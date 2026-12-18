@@ -543,10 +543,19 @@ impl Row {
         self.exit_status = None;
     }
 
-    /// Reset this row for reuse at the bottom of the grid - used when the
-    /// scrollback limit is hit and we'd otherwise drop+reallocate the
-    /// row's four backing vectors. Resizes to `cols` if the viewport width
-    /// changed, blanks every cell, and clears the soft-wrap marker.
+    /// Keep the cell arrays intact. The caller must replace every cell and
+    /// style before returning this row to the grid.
+    pub(crate) fn reset_for_overwrite(&mut self) {
+        self.invalidate_kitty_placeholders();
+        self.may_have_kitty_placeholder = false;
+        self.has_wide_cells = false;
+        self.clipped_wide = false;
+        self.sized_text.clear();
+        self.clear_shell_marks();
+        self.reset_line_layout();
+    }
+
+    /// Reuse the row's allocations for a blank row at the current width.
     pub(crate) fn reset_for_reuse(
         &mut self,
         cols: u32,
@@ -559,8 +568,8 @@ impl Row {
         if self.cells.len() != n {
             self.resize_styled(cols, fg, fg_source, bg, bg_source);
         }
-        self.clear_styled(fg, fg_source, bg, bg_source);
-        self.reset_line_layout();
+        self.reset_for_overwrite();
+        self.clear_expanded_range(0..n, fg, fg_source, bg, bg_source);
     }
 
     pub(crate) fn reset_line_layout(&mut self) {

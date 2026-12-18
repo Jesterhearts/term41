@@ -309,6 +309,14 @@ impl Grid {
         (self.rows.len() as u32).saturating_sub(viewport.rows)
     }
 
+    pub(crate) fn can_recycle_row(
+        &self,
+        viewport: &Viewport,
+    ) -> bool {
+        let max_rows = viewport.rows as usize + self.scrollback_limit as usize;
+        max_rows > 0 && self.rows.len() >= max_rows
+    }
+
     /// Push a new blank row at the live bottom, recycling scrollback when full.
     pub fn push_visible_row(
         &mut self,
@@ -316,13 +324,8 @@ impl Grid {
     ) {
         self.ensure_viewport_rows(viewport);
 
-        // Once the scrollback buffer is full, recycle the oldest row rather
-        // than dropping its four Vec allocations and reallocating a fresh
-        // row: during text-heavy output (e.g. `ls -laR`) this is a steady
-        // state and the free/alloc pair shows up in profiles.
-        let max_rows = viewport.rows as usize + self.scrollback_limit as usize;
-        if self.rows.len() >= max_rows && max_rows > 0 {
-            let mut recycled = self.pop_front_row().expect("max_rows > 0");
+        if self.can_recycle_row(viewport) {
+            let mut recycled = self.pop_front_row().expect("full grid has a front row");
             recycled.reset_for_reuse(
                 viewport.cols,
                 self.default_fg,
