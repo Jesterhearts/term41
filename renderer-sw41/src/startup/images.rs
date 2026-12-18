@@ -100,8 +100,15 @@ struct SampleKey {
     frame_index: usize,
     source_size: [u32; 2],
     crop: [u32; 4],
-    destination: [u32; 4],
-    bounds: [usize; 4],
+    axes: [SampleAxisKey; 2],
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SampleAxisKey {
+    display_bits: u32,
+    phase_bits: u32,
+    first_offset_bits: u64,
+    len: usize,
 }
 
 struct ImageSamples {
@@ -244,10 +251,7 @@ pub(super) fn paint_images(
             frame_index: image.frame_index,
             source_size: [image.image.width, image.image.height],
             crop,
-            // Keep the exact fractional origin: changing it can shift the
-            // samples without changing the covered destination pixels.
-            destination: destination.map(f32::to_bits),
-            bounds: scaled.bounds,
+            axes: scaled.sample_axis_keys(),
         };
         if let Some(samples) = cache.sample(key, &image.image.frames, &scaled) {
             // Every frame blends over its own background, text and cursor.
@@ -354,6 +358,12 @@ impl<'a> ScaledRgba<'a> {
         }
     }
 
+    fn sample_axis_keys(&self) -> [SampleAxisKey; 2] {
+        let [left, top, right, bottom] = self.bounds;
+        let [x, y] = self.axes;
+        [x.sample_key(left, right), y.sample_key(top, bottom)]
+    }
+
     fn paint(
         &self,
         buffer: &mut [u32],
@@ -456,11 +466,36 @@ impl SamplingAxis {
         self.display > self.source as f32
     }
 
+    fn sample_key(
+        self,
+        first: usize,
+        end: usize,
+    ) -> SampleAxisKey {
+        // Split before subtracting from the bounds so even a tiny fraction
+        // survives clipping. Use the same half-pixel tie on both sides of zero.
+        let integral = self.origin.round();
+        let phase = self.origin - integral;
+        let (integral, phase) = if phase == 0.5 {
+            (integral + 1.0, -0.5)
+        } else {
+            (integral, phase)
+        };
+        SampleAxisKey {
+            display_bits: self.display.to_bits(),
+            phase_bits: phase.to_bits(),
+            first_offset_bits: (first as f64 - f64::from(integral)).to_bits(),
+            len: end - first,
+        }
+    }
+
     fn center(
         self,
         pixel: usize,
     ) -> f32 {
-        ((pixel as f32 + 0.5 - self.origin) * self.scale - 0.5).clamp(0.0, (self.source - 1) as f32)
+        // Round the offset only after subtracting the origin. Otherwise the
+        // absolute screen position can change the precision of the center.
+        let offset = (pixel as f64 + 0.5 - f64::from(self.origin)) as f32;
+        (offset * self.scale - 0.5).clamp(0.0, (self.source - 1) as f32)
     }
 
     fn span(
@@ -965,12 +1000,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn kitty_sample_reuse_respects_crop_size_and_reused_ids_and_revisions() {
-        let mut image = VisibleImage {
+    fn kitty_image(
+        image: image41::DecodedImage,
+        source_rect: [u32; 4],
+        [display_width, display_height]: [u32; 2],
+    ) -> VisibleImage {
+        VisibleImage {
             name: None,
-            source_rect: Some([1, 0, 1, 1]),
-            image: image41::DecodedImage::single_frame(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]),
+            source_rect: Some(source_rect),
+            image,
             id: 1,
             placement_order: 1,
             kitty_image_id: Some(1),
@@ -983,12 +1021,157 @@ mod tests {
             cell_x_offset: 0,
             cell_y_offset: 0,
             clipped_top_px: 0,
-            display_width: 2,
-            display_height: 1,
+            display_width,
+            display_height,
             frame_index: 0,
             next_frame_in: None,
             z_index: 0,
+        }
+    }
+
+    #[test]
+    fn kitty_translations_share_samples_across_two_frames() {
+        const PLACEMENTS: usize = 257;
+        const COLUMNS: usize = 17;
+        const WIDTH: usize = COLUMNS * 5;
+        const HEIGHT: usize = PLACEMENTS.div_ceil(COLUMNS) * 6;
+
+        let pixels: Vec<_> = (0..3)
+            .flat_map(|y| (0..10).flat_map(move |x| [x * 25, y * 95, 255 - x * 25, 64 + 80 * y]))
+            .collect();
+        let crop = [1, 1, 8, 2];
+        let mut thumbnail = kitty_image(
+            image41::DecodedImage::single_frame(10, 3, pixels.clone()),
+            crop,
+            [3, 3],
+        );
+        thumbnail.clipped_top_px = 1;
+        let images: Vec<_> = (0..PLACEMENTS)
+            .map(|index| {
+                let mut placement = thumbnail.clone();
+                placement.id = index as u64;
+                placement.placement_order = index as u64;
+                placement.screen_col = (index % COLUMNS) as i32;
+                placement.screen_row = (index / COLUMNS) as i32;
+                placement
+            })
+            .collect();
+        let layout = FrameLayout {
+            cell_w: 5.0,
+            cell_h: 6.0,
+            baseline: 0.0,
+            gutter_px: 0.25,
+            tab_bar_h: 0.375,
+            block_y_offset: 0.0,
+            sticky_prompt_at_top: false,
         };
+        let clip = ClipRect {
+            left: 0.0,
+            top: 0.0,
+            right: WIDTH as f32,
+            bottom: HEIGHT as f32,
+        };
+        let mut cache = ImageCache::default();
+
+        for (pass, background) in [0x0000ff, 0x00ff00].into_iter().enumerate() {
+            let mut expected = vec![background; WIDTH * HEIGHT];
+            MIXED_SOURCE_READS.with(|reads| reads.set(0));
+            for placement in &images {
+                let (x, y, w, h) = layout.image_rect(placement);
+                let bounds = clip.for_image(placement, &layout);
+                blit_scaled_rgba(
+                    &mut expected,
+                    WIDTH,
+                    HEIGHT,
+                    [bounds.left, bounds.top, bounds.right, bounds.bottom],
+                    x,
+                    y,
+                    w,
+                    h,
+                    10,
+                    3,
+                    crop.map(|edge| edge as usize),
+                    &pixels,
+                    1.0,
+                );
+            }
+            let uncached_reads = MIXED_SOURCE_READS.with(|reads| reads.replace(0));
+            assert!(uncached_reads >= PLACEMENTS);
+            assert_eq!(uncached_reads % PLACEMENTS, 0);
+
+            let mut buffer = vec![background; WIDTH * HEIGHT];
+            paint_images(
+                &mut cache,
+                &mut buffer,
+                WIDTH,
+                HEIGHT,
+                &images,
+                &layout,
+                clip,
+                None,
+            );
+            assert_eq!(buffer, expected);
+            assert_eq!(cache.samples.len(), 1);
+            let expected_reads = if pass == 0 {
+                uncached_reads / PLACEMENTS
+            } else {
+                0
+            };
+            assert_eq!(MIXED_SOURCE_READS.with(|reads| reads.get()), expected_reads);
+        }
+    }
+
+    #[test]
+    fn kitty_samples_distinguish_fractional_origins_and_relative_clips() {
+        let image = kitty_image(
+            image41::DecodedImage::single_frame(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]),
+            [0, 0, 2, 1],
+            [4, 1],
+        );
+        let mut cache = ImageCache::default();
+        for (origin, left, expected) in [
+            (0.25, 0.75, [0, 0xdf0020, 0, 0]),
+            (0.375, 0.75, [0, 0xef0010, 0, 0]),
+            (0.25, 1.75, [0, 0, 0x60009f, 0]),
+        ] {
+            let layout = FrameLayout {
+                cell_w: 8.0,
+                cell_h: 16.0,
+                baseline: 0.0,
+                gutter_px: origin,
+                tab_bar_h: 0.0,
+                block_y_offset: 0.0,
+                sticky_prompt_at_top: false,
+            };
+            let clip = ClipRect {
+                left,
+                top: 0.0,
+                right: left + 1.0,
+                bottom: 1.0,
+            };
+            let mut buffer = [0; 4];
+            paint_images(
+                &mut cache,
+                &mut buffer,
+                4,
+                1,
+                std::slice::from_ref(&image),
+                &layout,
+                clip,
+                None,
+            );
+            assert_eq!(buffer, expected);
+        }
+        assert_eq!(cache.samples.len(), 3);
+    }
+
+    #[test]
+    fn kitty_sample_reuse_respects_crop_size_and_reused_ids_and_revisions() {
+        let mut image = kitty_image(
+            image41::DecodedImage::single_frame(2, 1, vec![255, 0, 0, 255, 0, 0, 255, 255]),
+            [1, 0, 1, 1],
+            [2, 1],
+        );
         let layout = FrameLayout {
             cell_w: 8.0,
             cell_h: 16.0,
@@ -1047,13 +1230,12 @@ mod tests {
     fn image_cache_limits_entry_count_and_skips_oversized_samples() {
         let frames = image41::DecodedImage::single_frame(1, 1, vec![255; 4]).frames;
         let allocated_bytes = IMAGE_CACHE_ENTRIES.get() * (4 + size_of::<Frame>());
-        let key = |id, bounds| SampleKey {
+        let key = |id, image: &ScaledRgba<'_>| SampleKey {
             source_id: ImageSourceId::Inline(id),
             frame_index: 0,
             source_size: [1, 1],
             crop: [0, 0, 1, 1],
-            destination: [0.0_f32, 0.0, 1.0, 1.0].map(f32::to_bits),
-            bounds,
+            axes: image.sample_axis_keys(),
         };
         let mut image = ScaledRgba {
             pixels: &[255; 4],
@@ -1064,23 +1246,17 @@ mod tests {
         let mut cache = ImageCache::default();
         for id in 0..=IMAGE_CACHE_ENTRIES.get() as u64 {
             assert_eq!(
-                cache
-                    .sample(key(id, image.bounds), &frames, &image)
-                    .unwrap(),
+                cache.sample(key(id, &image), &frames, &image).unwrap(),
                 &[[255; 4]]
             );
         }
         assert_eq!(cache.samples.len(), IMAGE_CACHE_ENTRIES.get());
         assert_eq!(cache.bytes, allocated_bytes);
         let allocation = Arc::as_ptr(&frames).cast::<Frame>().addr();
-        assert!(!cache.samples.contains(&(allocation, key(0, image.bounds))));
+        assert!(!cache.samples.contains(&(allocation, key(0, &image))));
 
         image.bounds[2] = IMAGE_CACHE_BYTES / 4 + 1;
-        assert!(
-            cache
-                .sample(key(0, image.bounds), &frames, &image)
-                .is_none()
-        );
+        assert!(cache.sample(key(0, &image), &frames, &image).is_none());
         assert_eq!(cache.bytes, allocated_bytes);
     }
 }
