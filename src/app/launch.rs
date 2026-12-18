@@ -1,3 +1,5 @@
+mod sizing;
+
 use std::collections::HashMap;
 #[cfg(any(target_os = "linux", test))]
 use std::ffi::OsString;
@@ -19,6 +21,7 @@ use font41::FontSystem;
 use parking_lot::Mutex;
 use pty_pipe41::LaunchCommand;
 use renderer_sw41::StartupPresenter;
+#[cfg(test)]
 use winit::dpi::PhysicalSize;
 use winit::dpi::Size;
 use winit::event::WindowEvent;
@@ -26,6 +29,11 @@ use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 use winit::window::WindowId;
 
+use self::sizing::InitialSizing;
+use self::sizing::StartupSize;
+use self::sizing::WindowConfiguration;
+use self::sizing::fitted_window_size;
+use self::sizing::requested_window_size;
 use super::AppEvent;
 use super::AppHost;
 use super::CapturedWindowEvent;
@@ -60,7 +68,6 @@ use crate::window_host::WindowHost;
 use crate::window_host::WindowMessage;
 use crate::window_host::WindowMetrics;
 use crate::window_host::create_window;
-use crate::window_host::initial_window_size;
 
 pub(crate) enum WindowPreparation {
     Broker(LaunchId),
@@ -182,38 +189,6 @@ struct PendingSurface {
     input: StartupInput,
 }
 
-struct StartupSize {
-    current: PhysicalSize<u32>,
-    can_fit_fonts: bool,
-}
-
-impl StartupSize {
-    fn new(
-        current: PhysicalSize<u32>,
-        requested: PhysicalSize<u32>,
-    ) -> Self {
-        Self {
-            current,
-            can_fit_fonts: current == requested,
-        }
-    }
-
-    fn resize(
-        &mut self,
-        size: PhysicalSize<u32>,
-        font_resize_target: Option<PhysicalSize<u32>>,
-    ) -> bool {
-        if size == self.current {
-            return false;
-        }
-        self.current = size;
-        // Only our own font fit can change the size without disabling fitting.
-        // Returning to the launch dimensions does not undo a resize.
-        self.can_fit_fonts &= font_resize_target == Some(size);
-        true
-    }
-}
-
 impl PendingSurface {
     fn refresh_wallpaper(
         &mut self,
@@ -238,183 +213,6 @@ impl PendingSurface {
         }
         if let Err(error) = presenter.present_initial_surface(&self.window) {
             tracing::warn!("Could not repaint the startup surface: {error}");
-        }
-    }
-}
-
-struct WindowConfiguration {
-    prepared: PreparedWindow,
-    shell: Option<StartingShell>,
-    sizing: InitialSizing,
-    scale_factor: f64,
-    scale_resize: Option<PhysicalSize<u32>>,
-    settle_at: Instant,
-    settle_by: Instant,
-}
-
-enum InitialSizing {
-    WaitingForFonts,
-    WaitingForResize(PhysicalSize<u32>),
-    Complete,
-}
-
-impl WindowConfiguration {
-    fn new(
-        prepared: PreparedWindow,
-        sizing: InitialSizing,
-        scale_factor: f64,
-        now: Instant,
-    ) -> Self {
-        // Wayland can send the tiled size after the first buffer is mapped.
-        // Settle before starting explicit commands or parsing shell output.
-        Self {
-            prepared,
-            shell: None,
-            sizing,
-            scale_factor,
-            scale_resize: None,
-            settle_at: now + CONFIGURE_SETTLE_TIME,
-            settle_by: now + Duration::from_millis(250),
-        }
-    }
-
-    fn extend_settle_time(
-        &mut self,
-        now: Instant,
-    ) {
-        self.settle_at = (now + CONFIGURE_SETTLE_TIME).min(self.settle_by);
-        if matches!(self.sizing, InitialSizing::WaitingForResize(_)) {
-            self.sizing = InitialSizing::Complete;
-        }
-    }
-
-    fn resized(
-        &mut self,
-        size: PhysicalSize<u32>,
-        now: Instant,
-    ) {
-        let confirmed_scale_resize = self.scale_resize.take() == Some(size);
-        // X11 confirms our own resize asynchronously. The window already
-        // settled before we requested it, so only other changes need a delay.
-        if self.font_resize_target() == Some(size) {
-            self.sizing = InitialSizing::Complete;
-            self.settle_at = now;
-        } else if !confirmed_scale_resize {
-            self.extend_settle_time(now);
-        }
-    }
-
-    fn font_resize_target(&self) -> Option<PhysicalSize<u32>> {
-        match self.sizing {
-            InitialSizing::WaitingForResize(target) => Some(target),
-            _ => None,
-        }
-    }
-
-    fn scale_changed(
-        &mut self,
-        surface: &PendingSurface,
-        scale_factor: f64,
-        mut writer: winit::event::InnerSizeWriter,
-        now: Instant,
-    ) {
-        let current = surface.size.current;
-        let scaled = if WindowHost::uses_whole_logical_pixels(&surface.window) {
-            current
-                .to_logical::<u32>(self.scale_factor)
-                .to_physical::<u32>(scale_factor)
-        } else {
-            current
-                .to_logical::<f64>(self.scale_factor)
-                .to_physical::<u32>(scale_factor)
-        };
-        self.scale_factor = scale_factor;
-        self.extend_settle_time(now);
-        self.scale_resize = None;
-        let window = &surface.window;
-        if !surface.size.can_fit_fonts || window.is_maximized() || window.fullscreen().is_some() {
-            return;
-        }
-        // On Wayland the new scale can already be in use when we get the
-        // callback. Preserve a different size chosen by the compositor.
-        let size = window.inner_size();
-        if size == current || size == scaled {
-            let target = fitted_window_size(&self.prepared, window, scale_factor);
-            if writer.request_inner_size(target).is_ok() {
-                self.scale_resize = Some(target);
-            }
-        }
-    }
-
-    fn ready(
-        &mut self,
-        surface: &mut PendingSurface,
-        now: Instant,
-    ) -> bool {
-        if now < self.settle_at {
-            return false;
-        }
-        let InitialSizing::WaitingForFonts = self.sizing else {
-            return true;
-        };
-        // Only slow scans need another wakeup. Keep processing window events
-        // and share the configuration deadline rather than starting a new wait.
-        let fonts = &mut self.prepared.font_system;
-        fonts.sync_loaded_fonts();
-        if !fonts.has_loaded_fonts() {
-            self.settle_at = (now + Duration::from_millis(5)).min(self.settle_by);
-            return now >= self.settle_by;
-        }
-        self.sizing = InitialSizing::Complete;
-        let window = &surface.window;
-        let target = fitted_window_size(&self.prepared, window, self.scale_factor);
-        if target != surface.size.current
-            && surface.size.can_fit_fonts
-            && window.inner_size() == surface.size.current
-            && !window.is_maximized()
-            && window.fullscreen().is_none()
-        {
-            // Preserve the requested grid only if the compositor or user has
-            // not already chosen a different window size.
-            if let Some(size) = window.request_inner_size(target) {
-                surface.size.resize(size, Some(target));
-            } else {
-                self.extend_settle_time(now);
-                self.sizing = InitialSizing::WaitingForResize(target);
-                return now >= self.settle_at;
-            }
-        }
-        true
-    }
-
-    fn settle(
-        mut self,
-        surface: &mut PendingSurface,
-    ) -> (PreparedWindow, (u32, u32)) {
-        self.settle_fonts(&mut surface.size, config41::config());
-        let grid = renderer_sw41::startup_grid_dimensions(
-            &self.prepared.font_system,
-            self.prepared.config.gutter,
-            surface.size.current,
-        );
-        (self.prepared, grid)
-    }
-
-    fn settle_fonts(
-        &mut self,
-        size: &mut StartupSize,
-        config: config41::Config,
-    ) {
-        let prepared = &mut self.prepared;
-        let fonts_changed = prepared.reconcile_window_config(config, self.scale_factor);
-        // A cached set can settle the initial window while discovery continues.
-        size.can_fit_fonts &= prepared.command.is_some()
-            && prepared.font_system.font_discovery_pending()
-            && !fonts_changed;
-        // If discovery can still fit the window, leave the result for the
-        // renderer to install so it can observe the pitch change.
-        if !size.can_fit_fonts {
-            prepared.font_system.sync_loaded_fonts();
         }
     }
 }
@@ -709,39 +507,7 @@ const LOCAL_SESSION_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_LOCAL_PREPARATION_WORKERS: usize = 8;
 const MAX_BROKER_PREPARATION_WORKERS: usize = 8;
 const MAX_SESSION_WORKERS_PER_ORIGIN: usize = 8;
-const CONFIGURE_SETTLE_TIME: Duration = Duration::from_millis(50);
 const PREPARATION_WORKERS_BUSY: &str = "Too many window preparations are still running";
-
-fn requested_window_size(
-    prepared: &PreparedWindow,
-    native_scale: Option<f64>,
-) -> Size {
-    let config = &prepared.config;
-    let fonts = &prepared.font_system;
-    let pixel_scale = config.dpi_scale.or(native_scale.map(|scale| scale as f32));
-    let fixed_metrics = pixel_scale.map(|scale| {
-        let mut fonts = fonts.fork();
-        fonts.set_scale_factor(scale);
-        (fonts.cell_width, fonts.cell_height)
-    });
-    let (cell_width, cell_height) = fixed_metrics.unwrap_or((fonts.cell_width, fonts.cell_height));
-    initial_window_size(
-        config.dimensions,
-        cell_width,
-        cell_height,
-        config.gutter,
-        fixed_metrics.is_some(),
-    )
-}
-
-fn fitted_window_size(
-    prepared: &PreparedWindow,
-    window: &Window,
-    scale: f64,
-) -> PhysicalSize<u32> {
-    let target = requested_window_size(prepared, Some(scale)).to_physical(scale);
-    WindowHost::fit_window_size(window, target, scale)
-}
 
 fn create_pending_surface(
     event_loop: &ActiveEventLoop,
@@ -2135,6 +1901,7 @@ impl AppHost {
 mod tests {
     use super::super::quit;
     use super::super::tests::add_quit_test_window;
+    use super::sizing::CONFIGURE_SETTLE_TIME;
     use super::*;
 
     #[test]
@@ -2800,7 +2567,7 @@ mod tests {
         }
     }
 
-    fn test_configuration(now: Instant) -> WindowConfiguration {
+    pub(super) fn test_configuration(now: Instant) -> WindowConfiguration {
         let prepared = prepare_window(
             None,
             WindowStart::Transfer {
@@ -2816,31 +2583,6 @@ mod tests {
 
     fn wallpaper_test_events() -> WindowEventSender {
         WindowEventSender::Headless(mpsc::channel().0)
-    }
-
-    #[test]
-    fn fractional_dpi_rounds_cells_before_sizing_the_configured_grid() {
-        let mut prepared = test_configuration(Instant::now()).prepared;
-        prepared.config.dimensions =
-            config41::WindowDimensions::try_from("103x37".to_owned()).unwrap();
-        prepared.config.dpi_scale = None;
-        prepared.config.gutter = true;
-        prepared.font_system = FontSystem::new(None, 20.0, 1);
-        let scale = 1.25;
-        let mut fonts = prepared.font_system.fork();
-        fonts.set_scale_factor(scale as f32);
-        let logical = requested_window_size(&prepared, None).to_physical(scale);
-        let fitted = requested_window_size(&prepared, Some(scale)).to_physical(scale);
-        let grid = |size| renderer_sw41::startup_grid_dimensions(&fonts, true, size);
-        let expected = (103, 37);
-
-        assert_ne!(grid(logical), expected);
-        assert_eq!(grid(fitted), expected);
-        prepared.config.dpi_scale = Some(1.25);
-        assert_eq!(
-            requested_window_size(&prepared, Some(2.0)).to_physical::<u32>(2.0),
-            fitted
-        );
     }
 
     #[test]
@@ -2873,90 +2615,6 @@ mod tests {
             ),
             base_pitch,
         );
-    }
-
-    #[test]
-    fn font_fitting_preserves_size_choices_made_before_the_session_opens() {
-        let requested = PhysicalSize::new(800, 600);
-        let resized = PhysicalSize::new(1024, 768);
-        let compositor_sized = StartupSize::new(resized, requested);
-        assert!(!compositor_sized.can_fit_fonts);
-
-        let mut startup = StartupSize::new(requested, requested);
-        assert!(!startup.resize(requested, None));
-        assert!(startup.can_fit_fonts);
-
-        assert!(startup.resize(resized, None));
-        assert!(startup.resize(requested, None));
-        assert!(!startup.can_fit_fonts);
-    }
-
-    #[test]
-    fn expected_startup_resize_preserves_font_fit_eligibility() {
-        let requested = PhysicalSize::new(800, 600);
-        let target = PhysicalSize::new(820, 620);
-        let mut startup = StartupSize::new(requested, requested);
-
-        assert!(startup.resize(target, Some(target)));
-        assert!(startup.can_fit_fonts);
-
-        let clamped = PhysicalSize::new(825, 625);
-        assert!(startup.resize(clamped, Some(requested)));
-        assert!(!startup.can_fit_fonts);
-    }
-
-    #[test]
-    fn only_pending_initial_discovery_can_fit_the_open_window() {
-        let mut configuration = test_configuration(Instant::now());
-        let config = configuration.prepared.config.clone();
-        let dimensions = PhysicalSize::new(800, 480);
-        let mut size = StartupSize::new(dimensions, dimensions);
-        configuration.settle_fonts(&mut size, config.clone());
-        assert!(!size.can_fit_fonts);
-
-        // A new PTY window can still fit the final metrics after it settles.
-        let mut configuration = test_configuration(Instant::now());
-        configuration.prepared.command = Some(None);
-        let mut size = StartupSize::new(dimensions, dimensions);
-        configuration.settle_fonts(&mut size, config.clone());
-        assert!(size.can_fit_fonts);
-
-        configuration.settle_fonts(
-            &mut size,
-            config41::Config {
-                font_size: config.font_size + 1.0,
-                ..config
-            },
-        );
-        assert!(!size.can_fit_fonts);
-    }
-
-    #[test]
-    fn only_the_expected_font_resize_can_finish_settling_early() {
-        let now = Instant::now();
-        let target = PhysicalSize::new(800, 600);
-        let mut config = test_configuration(now);
-        config.sizing = InitialSizing::WaitingForResize(target);
-        config.resized(target, now);
-        assert_eq!(config.settle_at, now);
-
-        config.sizing = InitialSizing::WaitingForResize(target);
-        config.resized(PhysicalSize::new(1024, 768), now);
-        assert_eq!(config.settle_at, now + CONFIGURE_SETTLE_TIME);
-        let later = now + Duration::from_millis(10);
-        config.resized(target, later);
-        assert_eq!(config.settle_at, later + CONFIGURE_SETTLE_TIME);
-    }
-
-    #[test]
-    fn confirming_a_dpi_fit_does_not_extend_the_configure_deadline() {
-        let now = Instant::now();
-        let mut config = test_configuration(now);
-        let target = PhysicalSize::new(1040, 651);
-        config.scale_resize = Some(target);
-        config.resized(target, now + Duration::from_millis(25));
-        assert_eq!(config.settle_at, now + CONFIGURE_SETTLE_TIME);
-        assert_eq!(config.scale_resize, None);
     }
 
     #[test]
