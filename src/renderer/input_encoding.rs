@@ -631,26 +631,41 @@ fn kitty_numpad_physical_code(physical: PhysicalKey) -> Option<u32> {
     let PhysicalKey::Code(code) = physical else {
         return None;
     };
-    Some(match code {
-        KeyCode::Numpad0 => 57399,
-        KeyCode::Numpad1 => 57400,
-        KeyCode::Numpad2 => 57401,
-        KeyCode::Numpad3 => 57402,
-        KeyCode::Numpad4 => 57403,
-        KeyCode::Numpad5 => 57404,
-        KeyCode::Numpad6 => 57405,
-        KeyCode::Numpad7 => 57406,
-        KeyCode::Numpad8 => 57407,
-        KeyCode::Numpad9 => 57408,
-        KeyCode::NumpadDecimal => 57409,
-        KeyCode::NumpadDivide => 57410,
-        KeyCode::NumpadMultiply => 57411,
-        KeyCode::NumpadSubtract => 57412,
-        KeyCode::NumpadAdd => 57413,
-        KeyCode::NumpadEnter => 57414,
-        KeyCode::NumpadEqual => 57415,
-        KeyCode::NumpadComma => 57416,
+    Some(keypad_key(code)?.kitty_code)
+}
+
+struct KeypadKey {
+    kitty_code: u32,
+    application_final: char,
+    numeric: u8,
+}
+
+fn keypad_key(code: KeyCode) -> Option<KeypadKey> {
+    let (kitty_code, application_final, numeric) = match code {
+        KeyCode::Numpad0 => (57399, 'p', b'0'),
+        KeyCode::Numpad1 => (57400, 'q', b'1'),
+        KeyCode::Numpad2 => (57401, 'r', b'2'),
+        KeyCode::Numpad3 => (57402, 's', b'3'),
+        KeyCode::Numpad4 => (57403, 't', b'4'),
+        KeyCode::Numpad5 => (57404, 'u', b'5'),
+        KeyCode::Numpad6 => (57405, 'v', b'6'),
+        KeyCode::Numpad7 => (57406, 'w', b'7'),
+        KeyCode::Numpad8 => (57407, 'x', b'8'),
+        KeyCode::Numpad9 => (57408, 'y', b'9'),
+        KeyCode::NumpadDecimal => (57409, 'n', b'.'),
+        KeyCode::NumpadDivide => (57410, 'o', b'/'),
+        KeyCode::NumpadMultiply => (57411, 'j', b'*'),
+        KeyCode::NumpadSubtract => (57412, 'm', b'-'),
+        KeyCode::NumpadAdd => (57413, 'k', b'+'),
+        KeyCode::NumpadEnter => (57414, 'M', b'\r'),
+        KeyCode::NumpadEqual => (57415, 'X', b'='),
+        KeyCode::NumpadComma => (57416, 'l', b','),
         _ => return None,
+    };
+    Some(KeypadKey {
+        kitty_code,
+        application_final,
+        numeric,
     })
 }
 
@@ -849,30 +864,6 @@ fn legacy_direct_key(
     }
 }
 
-fn application_keypad_final(code: KeyCode) -> Option<char> {
-    Some(match code {
-        KeyCode::Numpad0 => 'p',
-        KeyCode::Numpad1 => 'q',
-        KeyCode::Numpad2 => 'r',
-        KeyCode::Numpad3 => 's',
-        KeyCode::Numpad4 => 't',
-        KeyCode::Numpad5 => 'u',
-        KeyCode::Numpad6 => 'v',
-        KeyCode::Numpad7 => 'w',
-        KeyCode::Numpad8 => 'x',
-        KeyCode::Numpad9 => 'y',
-        KeyCode::NumpadDecimal => 'n',
-        KeyCode::NumpadComma => 'l',
-        KeyCode::NumpadDivide => 'o',
-        KeyCode::NumpadMultiply => 'j',
-        KeyCode::NumpadSubtract => 'm',
-        KeyCode::NumpadAdd => 'k',
-        KeyCode::NumpadEnter => 'M',
-        KeyCode::NumpadEqual => 'X',
-        _ => return None,
-    })
-}
-
 pub(crate) fn legacy_encode_keypad(
     key: &Key,
     location: KeyLocation,
@@ -894,16 +885,16 @@ pub(crate) fn legacy_encode_keypad(
         }
         _ => return None,
     };
-    let final_byte = application_keypad_final(code)?;
+    let keypad = keypad_key(code)?;
     if app_keypad
         && (!num_lock
             || code == KeyCode::NumpadEnter
             || vt52_mode && !matches!(key, Key::Character(_)))
     {
         return Some(if vt52_mode {
-            vec![0x1b, b'?', final_byte as u8]
+            vec![0x1b, b'?', keypad.application_final as u8]
         } else {
-            encode_ss3_bytes(final_byte, c1_mode)
+            encode_ss3_bytes(keypad.application_final, c1_mode)
         });
     }
 
@@ -912,40 +903,13 @@ pub(crate) fn legacy_encode_keypad(
         _ if vt52_mode || code == KeyCode::NumpadEnter => "",
         _ => return None,
     };
-    Some(numeric_keypad_bytes(code, text))
-}
-
-fn numeric_keypad_bytes(
-    code: KeyCode,
-    text: &str,
-) -> Vec<u8> {
-    match code {
-        KeyCode::Numpad0 => b"0".to_vec(),
-        KeyCode::Numpad1 => b"1".to_vec(),
-        KeyCode::Numpad2 => b"2".to_vec(),
-        KeyCode::Numpad3 => b"3".to_vec(),
-        KeyCode::Numpad4 => b"4".to_vec(),
-        KeyCode::Numpad5 => b"5".to_vec(),
-        KeyCode::Numpad6 => b"6".to_vec(),
-        KeyCode::Numpad7 => b"7".to_vec(),
-        KeyCode::Numpad8 => b"8".to_vec(),
-        KeyCode::Numpad9 => b"9".to_vec(),
-        KeyCode::NumpadDecimal | KeyCode::NumpadComma
-            if text.chars().count() == 1
-                && !text.chars().any(|ch| ch.is_control() || ch.is_whitespace()) =>
-        {
-            text.as_bytes().to_vec()
-        }
-        KeyCode::NumpadDecimal => b".".to_vec(),
-        KeyCode::NumpadComma => b",".to_vec(),
-        KeyCode::NumpadDivide => b"/".to_vec(),
-        KeyCode::NumpadMultiply => b"*".to_vec(),
-        KeyCode::NumpadSubtract => b"-".to_vec(),
-        KeyCode::NumpadAdd => b"+".to_vec(),
-        KeyCode::NumpadEnter => b"\r".to_vec(),
-        KeyCode::NumpadEqual => b"=".to_vec(),
-        _ => text.as_bytes().to_vec(),
+    if matches!(code, KeyCode::NumpadDecimal | KeyCode::NumpadComma)
+        && text.chars().count() == 1
+        && !text.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+    {
+        return Some(text.as_bytes().to_vec());
     }
+    Some(vec![keypad.numeric])
 }
 
 /// Compute the xterm modifier parameter: 1 + (shift | alt | ctrl).
@@ -2100,6 +2064,34 @@ mod kitty_encode_tests {
         )
         .expect("encoded");
         assert_eq!(bytes, b"\x1bOw");
+    }
+
+    #[test]
+    fn numeric_keypad_accepts_one_printable_separator_or_uses_the_physical_default() {
+        for (code, text, expected) in [
+            (KeyCode::NumpadDecimal, ",", ","),
+            (KeyCode::NumpadComma, "\u{66b}", "\u{66b}"),
+            (KeyCode::NumpadDecimal, "\t", "."),
+            (KeyCode::NumpadComma, " ", ","),
+            (KeyCode::NumpadDecimal, "..", "."),
+            (KeyCode::NumpadComma, "\x07", ","),
+        ] {
+            let bytes = legacy_encode_keypad(
+                &char_key(text),
+                KeyLocation::Numpad,
+                PhysicalKey::Code(code),
+                ModifiersState::empty(),
+                false,
+                true,
+                C1Mode::SevenBit,
+                false,
+            );
+            assert_eq!(
+                bytes.as_deref(),
+                Some(expected.as_bytes()),
+                "{code:?} {text:?}"
+            );
+        }
     }
 
     #[test]

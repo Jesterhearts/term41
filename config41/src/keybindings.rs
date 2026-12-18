@@ -193,109 +193,51 @@ impl Keybindings {
     /// The shortcuts the terminal ships with - kept in sync with the README
     /// and the previously-hardcoded match arms in `App::keyboard_input`.
     pub fn defaults() -> Self {
-        Self {
-            bindings: vec![
-                Keybinding {
-                    key: KeySpec::Named(NamedKey::PageUp),
-                    mods: ModifiersState::SHIFT,
-                    action: Action::ScrollPageUp,
-                },
-                Keybinding {
-                    key: KeySpec::Named(NamedKey::PageDown),
-                    mods: ModifiersState::SHIFT,
-                    action: Action::ScrollPageDown,
-                },
-                Keybinding {
-                    key: KeySpec::Char('c'),
-                    mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
-                    action: Action::Copy,
-                },
-                Keybinding {
-                    key: KeySpec::Char('v'),
-                    mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
-                    action: Action::Paste,
-                },
-                Keybinding {
-                    key: KeySpec::Char('f'),
-                    mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
-                    action: Action::OpenSearch,
-                },
-                // Ctrl+Shift+Up/Down walk through shell-integration
-                // prompts. They share a modifier family with the other
-                // scroll shortcuts (Shift+PageUp/PageDown) so the mental
-                // model stays "Shift family moves the viewport".
-                Keybinding {
-                    key: KeySpec::Named(NamedKey::ArrowUp),
-                    mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
-                    action: Action::ScrollPrevPrompt,
-                },
-                Keybinding {
-                    key: KeySpec::Named(NamedKey::ArrowDown),
-                    mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
-                    action: Action::ScrollNextPrompt,
-                },
-                Keybinding {
-                    key: KeySpec::Char('n'),
-                    mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
-                    action: Action::OpenWindow,
-                },
-                Keybinding {
-                    key: KeySpec::Char('t'),
-                    mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
-                    action: Action::NewTab,
-                },
-                Keybinding {
-                    key: KeySpec::Char('w'),
-                    mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
-                    action: Action::CloseActiveTab,
-                },
-                Keybinding {
-                    key: KeySpec::Named(NamedKey::PageDown),
-                    mods: ModifiersState::CONTROL,
-                    action: Action::NextTab,
-                },
-                Keybinding {
-                    key: KeySpec::Named(NamedKey::PageUp),
-                    mods: ModifiersState::CONTROL,
-                    action: Action::PrevTab,
-                },
-                Keybinding {
-                    key: KeySpec::Char('b'),
-                    mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
-                    action: Action::PasteAsBackground,
-                },
-                // Backspace as the universal "remove" gesture - pairs with
-                // PasteAsBackground above. Avoids needing a second
-                // letter-mnemonic and won't collide with any default
-                // shell binding (Ctrl+Shift+Backspace isn't bound by
-                // bash/zsh/fish out of the box).
-                Keybinding {
-                    key: KeySpec::Named(NamedKey::Backspace),
-                    mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
-                    action: Action::ClearPastedBackground,
-                },
-                Keybinding {
-                    key: KeySpec::Char('r'),
-                    mods: ModifiersState::ALT | ModifiersState::SHIFT,
-                    action: Action::ToggleOutputRecording,
-                },
-                Keybinding {
-                    key: KeySpec::Char('l'),
-                    mods: ModifiersState::ALT | ModifiersState::SHIFT,
-                    action: Action::CycleEmojiCompatibility,
-                },
-                Keybinding {
-                    key: KeySpec::Char('d'),
-                    mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
-                    action: Action::ToggleCommandEditor,
-                },
-                Keybinding {
-                    key: KeySpec::Char('p'),
-                    mods: ModifiersState::CONTROL | ModifiersState::SHIFT,
-                    action: Action::OpenCommandPalette,
-                },
-            ],
-        }
+        use KeySpec::Char;
+        use KeySpec::Named;
+
+        let shift = ModifiersState::SHIFT;
+        let ctrl = ModifiersState::CONTROL;
+        let ctrl_shift = ctrl | shift;
+        let alt_shift = ModifiersState::ALT | shift;
+        let bindings = [
+            (shift, Named(NamedKey::PageUp), Action::ScrollPageUp),
+            (shift, Named(NamedKey::PageDown), Action::ScrollPageDown),
+            (ctrl_shift, Char('c'), Action::Copy),
+            (ctrl_shift, Char('v'), Action::Paste),
+            (ctrl_shift, Char('f'), Action::OpenSearch),
+            (
+                ctrl_shift,
+                Named(NamedKey::ArrowUp),
+                Action::ScrollPrevPrompt,
+            ),
+            (
+                ctrl_shift,
+                Named(NamedKey::ArrowDown),
+                Action::ScrollNextPrompt,
+            ),
+            (ctrl_shift, Char('n'), Action::OpenWindow),
+            (ctrl_shift, Char('t'), Action::NewTab),
+            (ctrl_shift, Char('w'), Action::CloseActiveTab),
+            (ctrl, Named(NamedKey::PageDown), Action::NextTab),
+            (ctrl, Named(NamedKey::PageUp), Action::PrevTab),
+            (ctrl_shift, Char('b'), Action::PasteAsBackground),
+            // Backspace clears the background without taking another letter
+            // shortcut.
+            (
+                ctrl_shift,
+                Named(NamedKey::Backspace),
+                Action::ClearPastedBackground,
+            ),
+            (alt_shift, Char('r'), Action::ToggleOutputRecording),
+            (alt_shift, Char('l'), Action::CycleEmojiCompatibility),
+            (ctrl_shift, Char('d'), Action::ToggleCommandEditor),
+            (ctrl_shift, Char('p'), Action::OpenCommandPalette),
+        ]
+        .into_iter()
+        .map(|(mods, key, action)| Keybinding { key, mods, action })
+        .collect();
+        Self { bindings }
     }
 
     /// Use exactly the configured bindings. An empty list disables shortcuts.

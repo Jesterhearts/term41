@@ -522,14 +522,7 @@ fn store_command_once(
             )?;
         }
     }
-    insert_cwd_record(
-        &tx,
-        cwd,
-        &request.command,
-        submitted_at_sql,
-        submission_order,
-    )?;
-    insert_global_record(
+    insert_command_records(
         &tx,
         cwd,
         &request.command,
@@ -976,50 +969,35 @@ fn most_recent_cwd_command(
         .optional()?)
 }
 
-fn insert_cwd_record(
+fn insert_command_records(
     tx: &Transaction<'_>,
     cwd: &ResolvedCwd,
     command: &str,
     submitted_millis: i64,
     submission_order: i64,
 ) -> Result<(), HistoryError> {
+    let values = params![
+        cwd.key,
+        cwd.display,
+        command,
+        submitted_millis,
+        submission_order
+    ];
     tx.execute(
         "\
         INSERT INTO commands_by_cwd (cwd_key, display_cwd, command, submitted_millis, \
          submission_order)
         VALUES (?1, ?2, ?3, ?4, ?5)
         ",
-        params![
-            cwd.key.as_str(),
-            cwd.display.as_str(),
-            command,
-            submitted_millis,
-            submission_order
-        ],
+        values,
     )?;
-    Ok(())
-}
-
-fn insert_global_record(
-    tx: &Transaction<'_>,
-    cwd: &ResolvedCwd,
-    command: &str,
-    submitted_millis: i64,
-    submission_order: i64,
-) -> Result<(), HistoryError> {
     tx.execute(
         "\
         INSERT INTO commands_global (cwd_key, display_cwd, command, submitted_millis, \
          submission_order)
         VALUES (?1, ?2, ?3, ?4, ?5)
         ",
-        params![
-            cwd.key.as_str(),
-            cwd.display.as_str(),
-            command,
-            submitted_millis,
-            submission_order
-        ],
+        values,
     )?;
     Ok(())
 }
@@ -2368,11 +2346,9 @@ mod tests {
             for i in 0..MATCHES {
                 let command = format!("echo match {i}");
                 let order = i as i64 + 1;
-                insert_cwd_record(&tx, &cwd, &command, order, order).unwrap();
-                insert_global_record(&tx, &cwd, &command, order, order).unwrap();
+                insert_command_records(&tx, &cwd, &command, order, order).unwrap();
             }
-            insert_cwd_record(&tx, &other, "echo match 0", 0, MATCHES as i64 + 1).unwrap();
-            insert_global_record(&tx, &other, "echo match 0", 0, MATCHES as i64 + 1).unwrap();
+            insert_command_records(&tx, &other, "echo match 0", 0, MATCHES as i64 + 1).unwrap();
             tx.commit().unwrap();
         }
         drop(store);
