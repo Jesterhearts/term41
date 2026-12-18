@@ -43,11 +43,7 @@ enum Request {
     SetPrimarySelection(String, Instant),
     GetImage(Reply<ClipboardImage>, Instant),
     #[cfg(target_os = "linux")]
-    GetRawImage(
-        fn() -> Option<Vec<u8>>,
-        SyncSender<Option<Vec<u8>>>,
-        Instant,
-    ),
+    BeginRawImage(SyncSender<RawImageRead>, Instant),
 }
 
 impl Request {
@@ -97,6 +93,38 @@ struct AfterWrite {
     selection_before_read: Option<(String, Instant)>,
     read: Option<DeferredRead>,
     primary_selection: Option<(String, Instant)>,
+    #[cfg(target_os = "linux")]
+    raw_image: RawImageState,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+enum RawImageState {
+    #[default]
+    Idle,
+    Reading,
+    Superseded,
+    Observed,
+}
+
+#[cfg(target_os = "linux")]
+// The reservation stays with the helper until it stops, even if its caller
+// times out.
+struct RawImageRead {
+    state: Arc<Mutex<AfterWrite>>,
+    observed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RawImageRead {
+    fn drop(&mut self) {
+        let mut state = self.state.lock().unwrap();
+        state.raw_image = if self.observed && matches!(state.raw_image, RawImageState::Reading) {
+            RawImageState::Observed
+        } else {
+            RawImageState::Idle
+        };
+    }
 }
 
 impl ClipboardWorker {
@@ -352,7 +380,7 @@ impl WorkerBackend {
 fn run(
     requests: Receiver<Request>,
     idle: SyncSender<()>,
-    after_write: &Mutex<AfterWrite>,
+    after_write: &Arc<Mutex<AfterWrite>>,
     mut backend: WorkerBackend,
 ) {
     ON_CLIPBOARD_WORKER.set(true);
@@ -368,6 +396,14 @@ fn run(
                 (request, false)
             }
         };
+        #[cfg(target_os = "linux")]
+        {
+            let mut state = after_write.lock().unwrap();
+            if matches!(state.raw_image, RawImageState::Observed) {
+                state.raw_image = RawImageState::Idle;
+                backend.record_system_image();
+            }
+        }
         match request {
             Request::GetText(kind, reply, wake, deadline) => {
                 let result = backend.get_before(kind, ordered_after_copy, deadline);
@@ -380,7 +416,8 @@ fn run(
                 complete_callback(callback, text);
             }
             Request::SetText(kind, text, reply, deadline) => {
-                let result = backend.set(kind, &text, deadline).map(|_| ());
+                let result =
+                    apply_copy(&mut backend, after_write, kind, &text, deadline).map(|_| ());
                 next = finish_request(&idle, after_write);
                 let _ = reply.send(result);
             }
@@ -389,8 +426,7 @@ fn run(
                     .kinds
                     .into_iter()
                     .map(|kind| {
-                        backend
-                            .set(kind, &write.text, deadline)
+                        apply_copy(&mut backend, after_write, kind, &write.text, deadline)
                             .unwrap_or_else(|error| {
                                 log::warn!("clipboard set failed: {error}");
                                 WriteOutcome::Failed
@@ -413,20 +449,41 @@ fn run(
                 let _ = reply.send(result);
             }
             #[cfg(target_os = "linux")]
-            Request::GetRawImage(read, reply, deadline) => {
-                let bytes = if Instant::now() < deadline {
-                    read()
-                } else {
-                    None
-                };
-                if bytes.is_some() {
-                    backend.record_system_image();
-                }
+            Request::BeginRawImage(reply, deadline) => {
+                let read = (Instant::now() < deadline).then(|| {
+                    after_write.lock().unwrap().raw_image = RawImageState::Reading;
+                    RawImageRead {
+                        state: after_write.clone(),
+                        observed: false,
+                    }
+                });
                 next = finish_request(&idle, after_write);
-                let _ = reply.send(bytes);
+                if let Some(read) = read {
+                    let _ = reply.send(read);
+                }
             }
         }
     }
+}
+
+fn apply_copy(
+    backend: &mut WorkerBackend,
+    _after_write: &Mutex<AfterWrite>,
+    kind: ClipboardKind,
+    text: &str,
+    deadline: Instant,
+) -> Result<WriteOutcome, arboard::Error> {
+    let outcome = backend.set(kind, text, deadline)?;
+    #[cfg(target_os = "linux")]
+    if kind == ClipboardKind::Clipboard {
+        // An image read started before this copy cannot invalidate its text.
+        let mut state = _after_write.lock().unwrap();
+        state.raw_image = match state.raw_image {
+            RawImageState::Reading | RawImageState::Superseded => RawImageState::Superseded,
+            RawImageState::Idle | RawImageState::Observed => RawImageState::Idle,
+        };
+    }
+    Ok(outcome)
 }
 
 fn complete_callback<T>(
@@ -542,6 +599,15 @@ fn try_admit(
     let now = Instant::now();
     if matches!(&request, Request::SetSelections(_, deadline) if now >= *deadline) {
         return Err((WriteAdmissionError::Expired, request));
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(&request, Request::BeginRawImage(..))
+        && matches!(
+            state.raw_image,
+            RawImageState::Reading | RawImageState::Superseded
+        )
+    {
+        return Err((WriteAdmissionError::Busy, request));
     }
     let idle = worker.idle.lock().unwrap().try_recv();
     if matches!(idle, Err(mpsc::TryRecvError::Empty))
@@ -757,15 +823,35 @@ pub(super) fn get_image(worker: &ClipboardWorker) -> Result<ClipboardImage, Stri
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn get_raw_image(
+fn begin_raw_image(
     worker: &ClipboardWorker,
-    read: fn() -> Option<Vec<u8>>,
-) -> Option<Vec<u8>> {
+    deadline: Instant,
+) -> Option<RawImageRead> {
     check_blocking_request().ok()?;
     let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    send(worker, Request::BeginRawImage(reply_tx, deadline)).ok()?;
+    reply_rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn get_raw_image(worker: &ClipboardWorker) -> Option<Vec<u8>> {
     // Each of the two backends can try both formats.
     let deadline = Instant::now() + 4 * super::RAW_CLIPBOARD_HELPER_TIMEOUT + REQUEST_TIMEOUT;
-    send(worker, Request::GetRawImage(read, reply_tx, deadline)).ok()?;
+    let mut read = begin_raw_image(worker, deadline)?;
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("clipboard-raw-image".into())
+        .spawn(move || {
+            let bytes = (Instant::now() < deadline)
+                .then(super::read_system_raw_image_bytes)
+                .flatten();
+            read.observed = bytes.is_some();
+            drop(read);
+            let _ = reply_tx.send(bytes);
+        })
+        .ok()?;
     reply_rx
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
         .ok()?
@@ -810,7 +896,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(get_raw_image(&worker, || panic!("raw read overtook a copy")).is_none());
+        assert!(begin_raw_image(&worker, Instant::now() + REQUEST_TIMEOUT).is_none());
 
         let server = run_local_worker(&worker, requests, idle);
         assert_eq!(
@@ -833,11 +919,13 @@ mod tests {
         set_text(&worker, clipboard, "copied text").unwrap();
         set_text(&worker, primary, "selected text").unwrap();
 
-        assert!(get_raw_image(&worker, || None).is_none());
+        let begin = || begin_raw_image(&worker, Instant::now() + REQUEST_TIMEOUT);
+        drop(begin().unwrap());
         assert_eq!(get_text(&worker, clipboard).unwrap(), "copied text");
 
-        let bytes = get_raw_image(&worker, || Some(b"GIF89a".to_vec())).unwrap();
-        assert_eq!(bytes, b"GIF89a");
+        let mut raw_read = begin().unwrap();
+        raw_read.observed = true;
+        drop(raw_read);
         assert_eq!(
             get_text(&worker, clipboard).unwrap_err(),
             arboard::Error::ContentNotAvailable.to_string()
@@ -846,6 +934,44 @@ mod tests {
 
         set_text(&worker, clipboard, "new copy").unwrap();
         assert_eq!(get_text(&worker, clipboard).unwrap(), "new copy");
+        drop(worker);
+        server.join().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn text_copy_and_paste_complete_while_a_raw_image_read_is_active() {
+        let (worker, requests, idle) = worker_channels();
+        idle.send(()).unwrap();
+        let server = run_local_worker(&worker, requests, idle);
+        let kind = ClipboardKind::Clipboard;
+        set_text(&worker, kind, "previous copy").unwrap();
+
+        let begin = || begin_raw_image(&worker, Instant::now() + REQUEST_TIMEOUT);
+        let mut raw_read = begin().unwrap();
+        assert!(begin().is_none());
+        assert_eq!(get_text(&worker, kind).unwrap(), "previous copy");
+
+        let (completed, result) = mpsc::channel();
+        begin_set_selections(
+            &worker,
+            vec![kind],
+            "new copy".into(),
+            Box::new(move |outcome| completed.send(outcome).unwrap()),
+        )
+        .unwrap();
+        let paste = begin_get_text(&worker, kind, None, true).unwrap();
+        assert_eq!(
+            result.recv_timeout(REQUEST_TIMEOUT).unwrap(),
+            WriteOutcome::LocalOnly
+        );
+        assert_eq!(receive(paste, REQUEST_TIMEOUT).unwrap(), "new copy");
+
+        assert!(begin().is_none());
+        raw_read.observed = true;
+        drop(raw_read);
+        assert_eq!(get_text(&worker, kind).unwrap(), "new copy");
+        assert!(begin().is_some());
         drop(worker);
         server.join().unwrap();
     }

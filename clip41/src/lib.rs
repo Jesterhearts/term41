@@ -5,9 +5,8 @@
 //! Wraps [`arboard`] and, when initialization fails (headless systems, CI,
 //! disabled Wayland protocols), falls back to a per-process buffer so
 //! OSC 52 round-trips still behave sensibly without producing runtime errors.
-//! Platform calls run on a worker with a bounded wait. A stalled request
-//! prevents further requests on that clipboard until it finishes, without
-//! keeping the terminal locked for the platform's full timeout.
+//! Platform calls have a bounded wait. Text requests and native image reads
+//! share a worker, while raw image helpers can run alongside text requests.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -461,9 +460,10 @@ impl Clipboard {
 /// neither format is on the clipboard or the platform tools aren't
 /// installed.
 ///
-/// On Linux the clipboard worker runs `wl-paste` (Wayland) or `xclip` (X11).
-/// Returns `None` if the worker is busy or the platform is unsupported.
-/// The caller can fall back to [`Clipboard::get_image`].
+/// On Linux this reserves a raw read while the clipboard worker is idle,
+/// then runs `wl-paste` (Wayland) or `xclip` (X11) separately. Returns `None`
+/// if either worker is busy or the platform is unsupported. The caller can
+/// fall back to [`Clipboard::get_image`].
 pub fn get_raw_image_bytes() -> Option<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {
@@ -471,7 +471,7 @@ pub fn get_raw_image_bytes() -> Option<Vec<u8>> {
         let Backend::Real(worker) = clipboard.backend.as_ref() else {
             return None;
         };
-        worker::get_raw_image(worker, read_system_raw_image_bytes)
+        worker::get_raw_image(worker)
     }
     #[cfg(not(target_os = "linux"))]
     None
