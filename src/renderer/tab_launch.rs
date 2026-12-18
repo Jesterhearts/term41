@@ -12,8 +12,6 @@ use config41::config;
 use super::RenderHost;
 use super::grid;
 use super::grid::update_terminal_cell_dimensions;
-use crate::INITIAL_COLS;
-use crate::INITIAL_ROWS;
 use crate::session;
 use crate::window_host::WindowMessage;
 
@@ -207,7 +205,7 @@ impl RenderHost {
         let id = session::next_tab_id();
         let (cols, rows) = self
             .current_window_grid_size()
-            .unwrap_or((INITIAL_COLS, INITIAL_ROWS));
+            .unwrap_or_else(|| config41::WindowDimensions::default().grid());
         let mut session_config = self.config.clone();
         session_config.command_editor.enabled =
             self.input_state.lock().command_editor_config.enabled;

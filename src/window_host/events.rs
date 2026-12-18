@@ -60,14 +60,13 @@ use super::sync_modifier_key_from_keyboard_event;
 use super::update_hovered_tab_bar_button;
 use super::update_preedit;
 use super::update_toast_view;
-use crate::INITIAL_COLS;
-use crate::INITIAL_ROWS;
 use crate::renderer::PreeditState;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabReorderDestination;
 use crate::renderer::compute_gutter_width;
 
 fn initial_window_dimensions(
+    dimensions: config41::WindowDimensions,
     cell_width: u32,
     cell_height: u32,
     gutter: bool,
@@ -77,18 +76,20 @@ fn initial_window_dimensions(
     } else {
         0
     };
-    let width = INITIAL_COLS * cell_width + gutter_width;
-    let height = INITIAL_ROWS * cell_height + renderer41::layout::tab_bar_height(cell_height);
+    let (columns, rows) = dimensions.grid();
+    let width = columns * cell_width + gutter_width;
+    let height = rows * cell_height + renderer41::layout::tab_bar_height(cell_height);
     (width, height)
 }
 
 pub(crate) fn initial_window_size(
+    dimensions: config41::WindowDimensions,
     cell_width: u32,
     cell_height: u32,
     gutter: bool,
     fixed_pixels: bool,
 ) -> winit::dpi::Size {
-    let (width, height) = initial_window_dimensions(cell_width, cell_height, gutter);
+    let (width, height) = initial_window_dimensions(dimensions, cell_width, cell_height, gutter);
     if fixed_pixels {
         winit::dpi::Size::Physical(PhysicalSize::new(width, height))
     } else {
@@ -160,7 +161,7 @@ fn wayland_rounding_does_not_shrink_the_requested_grid_extent() {
     assert_eq!(whole_logical_extent(1045, 2.25), 1046);
 
     let cell_width = 11;
-    let (width, height) = initial_window_dimensions(cell_width, 18, true);
+    let (width, height) = initial_window_dimensions(Default::default(), cell_width, 18, true);
     let scale = 2.25;
     assert_eq!(width, 892);
     let nearest = PhysicalSize::new(width, height)
@@ -168,9 +169,9 @@ fn wayland_rounding_does_not_shrink_the_requested_grid_extent() {
         .to_physical::<u32>(scale);
     assert_eq!(nearest.width, 891);
     let columns = |width| (width - compute_gutter_width(cell_width)) / cell_width;
-    assert_eq!(columns(nearest.width), INITIAL_COLS - 1);
+    assert_eq!(columns(nearest.width), 79);
     let fitted = fit_whole_logical_size(PhysicalSize::new(width, height), scale);
-    assert_eq!(columns(fitted.width), INITIAL_COLS);
+    assert_eq!(columns(fitted.width), 80);
 }
 
 #[cfg(test)]
@@ -190,18 +191,43 @@ fn wayland_grid_resize_keeps_the_requested_size_after_backend_rounding() {
     );
 }
 
-pub(crate) fn create_window(
-    event_loop: &ActiveEventLoop,
+fn window_attributes(
     size: winit::dpi::Size,
+    fullscreen: bool,
     opacity: f32,
-    #[cfg(target_os = "linux")] activation: Option<winit::window::ActivationToken>,
-) -> Result<Arc<Window>, OsError> {
-    let attrs = Window::default_attributes()
+) -> winit::window::WindowAttributes {
+    // Wayland remembers the windowed size for when we leave fullscreen.
+    Window::default_attributes()
         .with_decorations(false)
         .with_resizable(true)
         .with_title("term41")
         .with_transparent(opacity < 1.0)
-        .with_inner_size(size);
+        .with_inner_size(size)
+        .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)))
+}
+
+#[test]
+fn fullscreen_preserves_the_windowed_size_for_restore() {
+    let size = winit::dpi::Size::Physical(PhysicalSize::new(800, 480));
+    let windowed = window_attributes(size, false, 1.0);
+    assert_eq!(windowed.inner_size, Some(size));
+    assert!(windowed.fullscreen.is_none());
+    let fullscreen = window_attributes(size, true, 1.0);
+    assert_eq!(fullscreen.inner_size, Some(size));
+    assert!(matches!(
+        fullscreen.fullscreen,
+        Some(winit::window::Fullscreen::Borderless(None))
+    ));
+}
+
+pub(crate) fn create_window(
+    event_loop: &ActiveEventLoop,
+    size: winit::dpi::Size,
+    fullscreen: bool,
+    opacity: f32,
+    #[cfg(target_os = "linux")] activation: Option<winit::window::ActivationToken>,
+) -> Result<Arc<Window>, OsError> {
+    let attrs = window_attributes(size, fullscreen, opacity);
     #[cfg(target_os = "linux")]
     let attrs = attrs.with_name(super::DESKTOP_APP_ID, super::DESKTOP_APP_ID);
     #[cfg(target_os = "linux")]
@@ -484,8 +510,12 @@ impl WindowHost {
                     && !window.is_maximized()
                     && window.fullscreen().is_none()
                 {
-                    let (width, height) =
-                        initial_window_dimensions(cell_width, cell_height, gutter);
+                    let (width, height) = initial_window_dimensions(
+                        self.metrics.initial_grid,
+                        cell_width,
+                        cell_height,
+                        gutter,
+                    );
                     self.request_inner_size(PhysicalSize::new(width, height));
                 }
             }

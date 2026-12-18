@@ -2215,7 +2215,10 @@ impl RenderHost {
         };
         let controls = WindowControls {
             hovered: interaction.hovered_button,
-            maximized: self.window.as_ref().is_some_and(|w| w.is_maximized()),
+            maximized: self
+                .window
+                .as_deref()
+                .is_some_and(crate::window_host::window_is_expanded),
             tab_menu: interaction
                 .tab_context_menu
                 .as_ref()

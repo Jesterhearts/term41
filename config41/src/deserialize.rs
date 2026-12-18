@@ -42,6 +42,8 @@ macro_rules! tolerant_options {
 }
 
 tolerant_options! {
+    dimensions_opt: crate::WindowDimensions => "dimensions",
+    fullscreen_opt: bool => "fullscreen",
     log_level_opt: log::LevelFilter => "log_level",
     smolstr_opt: SmolStr => "text",
     float_opt: f32 => "float",

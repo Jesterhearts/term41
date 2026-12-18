@@ -46,9 +46,6 @@ extern crate log;
 static LOG_TOAST_PROXY: OnceLock<EventLoopProxy<AppEvent>> = OnceLock::new();
 static PENDING_LOG_TOAST: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
-const INITIAL_COLS: u32 = 80;
-const INITIAL_ROWS: u32 = 24;
-
 const SELECTION_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(45);
 
 #[derive(Default)]

@@ -552,7 +552,9 @@ fn handle_window_resize(
             button,
             host.mouse.pos,
             host.metrics.window_size,
-            |direction| !window.is_maximized() && window.drag_resize_window(direction).is_ok(),
+            |direction| {
+                !super::window_is_expanded(window) && window.drag_resize_window(direction).is_ok()
+            },
         )
     })
 }
@@ -568,6 +570,15 @@ fn try_window_resize(
     pressed && button == MouseButton::Left && resize_direction_at(position, size).is_some_and(start)
 }
 
+fn toggle_maximize(host: &WindowHost) {
+    let Some(window) = &host.window else { return };
+    if window.fullscreen().is_some() {
+        window.set_fullscreen(None);
+    } else {
+        window.set_maximized(!window.is_maximized());
+    }
+}
+
 fn handle_window_mouse_input(
     host: &mut WindowHost,
     pressed: bool,
@@ -579,11 +590,7 @@ fn handle_window_mouse_input(
     {
         match btn {
             WindowButton::Close => send(&mut host.render, RenderEvent::Action(Action::CloseWindow)),
-            WindowButton::Maximize => {
-                if let Some(w) = &host.window {
-                    w.set_maximized(!w.is_maximized());
-                }
-            }
+            WindowButton::Maximize => toggle_maximize(host),
             WindowButton::Minimize => {
                 if let Some(w) = &host.window {
                     w.set_minimized(true);
@@ -627,10 +634,10 @@ fn handle_tab_bar_mouse_input(
                         && (x - current_x).hypot(y - current_y) <= 4.0
                 });
             if double_click {
-                if let Some(w) = &host.window {
-                    w.set_maximized(!w.is_maximized());
-                }
-            } else if let Some(w) = &host.window {
+                toggle_maximize(host);
+            } else if let Some(w) = &host.window
+                && w.fullscreen().is_none()
+            {
                 let _ = w.drag_window();
             }
             host.mouse.last_titlebar_click = (!double_click).then_some((now, host.mouse.pos));
@@ -2077,7 +2084,7 @@ fn resize_direction_at(
 #[cfg(not(target_os = "macos"))]
 fn update_resize_cursor(host: &WindowHost) {
     if let Some(window) = &host.window {
-        let direction = if window.is_maximized() {
+        let direction = if super::window_is_expanded(window) {
             None
         } else {
             resize_direction_at(host.mouse.pos, host.metrics.window_size)

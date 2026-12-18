@@ -145,6 +145,10 @@ pub(crate) fn show_pending_close_confirmation(host: &mut WindowHost) {
     }
 }
 
+pub(crate) fn window_is_expanded(window: &Window) -> bool {
+    window.is_maximized() || window.fullscreen().is_some()
+}
+
 pub(crate) fn request_window_grid_size(
     host: &mut WindowHost,
     cols: u32,
@@ -162,11 +166,7 @@ pub(crate) fn request_window_size_for_tab(
     host: &mut WindowHost,
     tab_id: TabId,
 ) {
-    if host
-        .window
-        .as_ref()
-        .is_some_and(|window| window.is_maximized() || window.fullscreen().is_some())
-    {
+    if host.window.as_deref().is_some_and(window_is_expanded) {
         return;
     }
     let Some(endpoint) = host.input.endpoints.get(&tab_id) else {

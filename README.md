@@ -579,6 +579,10 @@ Example:
 # ~/.config/term41/config.toml
 
 log_level = "warn"
+# These settings apply to new windows only.
+fullscreen = false # Set to true to fill the screen. Click Restore to return to windowed mode.
+dimensions = "80x24" # Columns x rows, each from 1 to 512. Try "120x40" for a larger window.
+
 opacity = 1.0
 fonts = "JetBrains Mono, monospace"
 font_size = 24.0

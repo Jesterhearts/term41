@@ -25,8 +25,10 @@ use crate::deserialize::KeybindingEntries;
 use crate::deserialize::bell_mode_opt;
 use crate::deserialize::cursor_blink_opt;
 use crate::deserialize::cursor_shape_opt;
+use crate::deserialize::dimensions_opt;
 use crate::deserialize::float_opt;
 use crate::deserialize::float_opt_clamp_0_1;
+use crate::deserialize::fullscreen_opt;
 use crate::deserialize::gutter_opt;
 use crate::deserialize::keybindings_opt;
 use crate::deserialize::log_level_opt;
@@ -48,6 +50,10 @@ use crate::security::build_security;
 pub(crate) struct ConfigFile {
     #[serde(default, deserialize_with = "log_level_opt")]
     log_level: Option<log::LevelFilter>,
+    #[serde(default, deserialize_with = "fullscreen_opt")]
+    fullscreen: Option<bool>,
+    #[serde(default, deserialize_with = "dimensions_opt")]
+    dimensions: Option<crate::WindowDimensions>,
     #[serde(deserialize_with = "float_opt_clamp_0_1")]
     #[serde(default)]
     opacity: Option<f32>,
@@ -277,6 +283,8 @@ pub(crate) fn parse_config(
     let config = Config {
         reload: crate::ConfigReload::default(),
         log_level: file.log_level.unwrap_or(log::LevelFilter::Warn),
+        fullscreen: file.fullscreen.unwrap_or_default(),
+        dimensions: file.dimensions.unwrap_or_default(),
         opacity: bounded_setting(file.opacity, "opacity", 1.0, 0.0, 1.0),
         fonts: file.fonts,
         font_size: bounded_setting(file.font_size, "font_size", 24.0, 1.0, 256.0),

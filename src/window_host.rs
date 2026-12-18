@@ -44,6 +44,7 @@ pub(crate) use interaction::confirm_dialog;
 #[cfg(all(test, unix, feature = "hardware-accelerated"))]
 pub(crate) use interaction::consent_geometry;
 pub(crate) use interaction::send;
+pub(crate) use interaction::window_is_expanded;
 use interaction::*;
 use keyboard::handle_key_release;
 pub(crate) use mouse::finish_tab_drag;

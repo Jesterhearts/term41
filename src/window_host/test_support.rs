@@ -88,6 +88,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
         metrics: WindowMetrics {
             window_size: (640, 384),
             initial_size: None,
+            initial_grid: Default::default(),
             new_tab_text: Default::default(),
         },
         modals: ModalRuntime::default(),

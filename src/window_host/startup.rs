@@ -198,7 +198,7 @@ pub(crate) fn present_startup_frame(
     let mut interaction =
         InteractionPresentation::capture(&host.render.input_state.lock(), editing_tab);
     frame.filter_interaction(&mut interaction);
-    let maximized = window.is_maximized();
+    let maximized = super::window_is_expanded(window);
 
     let delay = presenter.present(
         window,

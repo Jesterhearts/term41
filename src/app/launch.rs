@@ -374,7 +374,7 @@ impl WindowConfiguration {
             && !window.is_maximized()
             && window.fullscreen().is_none()
         {
-            // Preserve the default grid only if the compositor or user has
+            // Preserve the requested grid only if the compositor or user has
             // not already chosen a different window size.
             if let Some(size) = window.request_inner_size(target) {
                 surface.size.resize(size, Some(target));
@@ -595,9 +595,13 @@ impl PreparedWindow {
 
     fn reconcile_window_config(
         &mut self,
-        current: config41::Config,
+        mut current: config41::Config,
         native_scale: f64,
     ) -> bool {
+        // A reload during font discovery must not change an existing window's
+        // target.
+        current.dimensions = self.config.dimensions;
+        current.fullscreen = self.config.fullscreen;
         let fonts_changed = self.reconcile_config(current);
         let scale = self.config.dpi_scale.unwrap_or(native_scale as f32);
         self.font_system.set_scale_factor(scale);
@@ -722,6 +726,7 @@ fn requested_window_size(
     });
     let (cell_width, cell_height) = fixed_metrics.unwrap_or((fonts.cell_width, fonts.cell_height));
     initial_window_size(
+        config.dimensions,
         cell_width,
         cell_height,
         config.gutter,
@@ -759,6 +764,7 @@ fn create_pending_surface(
     let window = create_window(
         event_loop,
         requested,
+        config.fullscreen,
         render_settings.opacity,
         #[cfg(target_os = "linux")]
         std::mem::take(&mut prepared.activation).for_window(event_loop),
@@ -780,6 +786,7 @@ fn create_pending_surface(
             .to_physical(native_scale);
     }
     let mut size = StartupSize::new(window.inner_size(), initial_pixels);
+    size.can_fit_fonts &= !config.fullscreen;
     let mut scale_resize = None;
     if prepared.command.is_some() && size.can_fit_fonts {
         // Round each scaled cell before calculating the window extent, and
@@ -973,7 +980,14 @@ fn start_shell(
     events: WindowEventSender,
     lifetime: WindowWorkerLifetime,
 ) -> io::Result<StartingShell> {
-    let request = session_request(prepared, (crate::INITIAL_COLS, crate::INITIAL_ROWS), None);
+    // Fullscreen has no known grid until the compositor reports the display
+    // size.
+    let dimensions = if prepared.config.fullscreen {
+        config41::WindowDimensions::default()
+    } else {
+        prepared.config.dimensions
+    };
+    let request = session_request(prepared, dimensions.grid(), None);
     let config = prepared.config.clone();
     let fonts = prepared.font_system.fork();
     let renderer = prepared.render_thread_handle.clone();
@@ -1597,6 +1611,7 @@ impl AppHost {
             metrics: WindowMetrics {
                 window_size: window.inner_size().into(),
                 initial_size,
+                initial_grid: config.dimensions,
                 new_tab_text: config.new_tab_text.clone(),
             },
             modals: ModalRuntime::default(),
@@ -2804,8 +2819,10 @@ mod tests {
     }
 
     #[test]
-    fn fractional_dpi_rounds_cells_before_sizing_the_default_grid() {
+    fn fractional_dpi_rounds_cells_before_sizing_the_configured_grid() {
         let mut prepared = test_configuration(Instant::now()).prepared;
+        prepared.config.dimensions =
+            config41::WindowDimensions::try_from("103x37".to_owned()).unwrap();
         prepared.config.dpi_scale = None;
         prepared.config.gutter = true;
         prepared.font_system = FontSystem::new(None, 20.0, 1);
@@ -2815,7 +2832,7 @@ mod tests {
         let logical = requested_window_size(&prepared, None).to_physical(scale);
         let fitted = requested_window_size(&prepared, Some(scale)).to_physical(scale);
         let grid = |size| renderer_sw41::startup_grid_dimensions(&fonts, true, size);
-        let expected = (crate::INITIAL_COLS, crate::INITIAL_ROWS);
+        let expected = (103, 37);
 
         assert_ne!(grid(logical), expected);
         assert_eq!(grid(fitted), expected);

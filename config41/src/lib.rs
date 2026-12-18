@@ -226,10 +226,58 @@ pub enum BellMode {
     Urgent,
 }
 
+/// Requested size of a new window in terminal cells.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(try_from = "String")]
+pub struct WindowDimensions {
+    columns: u32,
+    rows: u32,
+}
+
+impl Default for WindowDimensions {
+    fn default() -> Self {
+        Self {
+            columns: 80,
+            rows: 24,
+        }
+    }
+}
+
+impl WindowDimensions {
+    pub fn grid(self) -> (u32, u32) {
+        (self.columns, self.rows)
+    }
+}
+
+impl TryFrom<String> for WindowDimensions {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        // The shell can allocate its grid before the window manager limits the
+        // size.
+        let extent = |text: &str| {
+            text.trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=512).contains(n))
+                .ok_or("columns and rows must each be between 1 and 512")
+        };
+        let (columns, rows) = value
+            .split_once(['x', 'X'])
+            .ok_or("expected columns x rows, such as 80x24")?;
+        Ok(Self {
+            columns: extent(columns)?,
+            rows: extent(rows)?,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub reload: ConfigReload,
     pub log_level: log::LevelFilter,
+    pub fullscreen: bool,
+    pub dimensions: WindowDimensions,
     pub opacity: f32,
     pub fonts: Option<String>,
     pub font_size: f32,
@@ -268,6 +316,8 @@ impl Default for Config {
         Self {
             reload: ConfigReload::default(),
             log_level: log::LevelFilter::Warn,
+            fullscreen: false,
+            dimensions: WindowDimensions::default(),
             opacity: 1.0,
             fonts: None,
             font_size: 24.0,
@@ -319,6 +369,24 @@ mod tests {
         crate::schema::parse_config(s, &"<test>")
             .expect("valid test configuration")
             .resolve(None)
+    }
+
+    #[test]
+    fn new_window_settings_use_independent_defaults() {
+        let defaults = parse("");
+        assert!(!defaults.fullscreen);
+        assert_eq!(defaults.dimensions.grid(), (80, 24));
+        let configured = parse("fullscreen = true\ndimensions = '120x40'");
+        assert!(configured.fullscreen);
+        assert_eq!(configured.dimensions.grid(), (120, 40));
+        for value in ["'0x24'", "'80x0'", "'513x24'", "'80x24x2'", "'bad'", "42"] {
+            let config = parse(&format!("fullscreen = true\ndimensions = {value}"));
+            assert!(config.fullscreen);
+            assert_eq!(config.dimensions.grid(), (80, 24));
+        }
+        let config = parse("fullscreen = 'yes'\ndimensions = '512x1'");
+        assert!(!config.fullscreen);
+        assert_eq!(config.dimensions.grid(), (512, 1));
     }
 
     #[test]
