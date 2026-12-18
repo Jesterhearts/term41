@@ -149,7 +149,7 @@ enum Backend {
 
 static CLIPBOARD: OnceLock<Arc<Backend>> = OnceLock::new();
 
-/// Deadline for an accepted clipboard write, if one is still running.
+/// Latest deadline among active and queued clipboard writes, if any.
 pub fn pending_write_deadline() -> Option<std::time::Instant> {
     match CLIPBOARD.get()?.as_ref() {
         Backend::Real(worker) => worker.pending_write_deadline(),
