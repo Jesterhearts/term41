@@ -664,7 +664,6 @@ impl NewTabInput {
 }
 
 pub(crate) struct CommandRuntime {
-    pub(super) completions: super::command_runtime::ConfiguredCompletions,
     pub(super) merged_history: super::history_actions::MergedHistory,
     pub(crate) path_completions: super::command_runtime::PathCompletions,
     pub(crate) catalogs: crate::command_catalog::CommandCatalogs,
@@ -677,7 +676,6 @@ pub(crate) struct CommandRuntime {
 impl CommandRuntime {
     pub(crate) fn new(history_writer: Rc<RefCell<Option<HistoryWriter>>>) -> Self {
         Self {
-            completions: Default::default(),
             merged_history: Default::default(),
             path_completions: Default::default(),
             catalogs: Default::default(),

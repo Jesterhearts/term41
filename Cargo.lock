@@ -672,6 +672,7 @@ dependencies = [
 name = "config41"
 version = "0.3.1"
 dependencies = [
+ "commands41",
  "dirs 7.0.0",
  "libc",
  "linux-raw-sys 0.12.1",

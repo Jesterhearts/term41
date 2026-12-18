@@ -349,7 +349,7 @@ pub(super) fn prepare_command_editor_settings(
         completion_words: config.completions.clone(),
         command_words: catalog.names(),
         command_paths: catalog.paths(),
-        command_completions: host.command.completions.publish(config),
+        command_completions: config.command_completions.clone(),
         history_entries,
         vim_mode: config.vim_mode,
         current_dir: context.filesystem_dir,
@@ -1054,45 +1054,6 @@ pub(crate) fn finish_path_completion(
     }
 }
 
-#[derive(Default)]
-pub(super) struct ConfiguredCompletions {
-    source: Arc<[config41::CommandCompletionConfig]>,
-    commands: Arc<[commands41::CommandCompletion]>,
-}
-
-impl ConfiguredCompletions {
-    fn publish(
-        &mut self,
-        config: &CommandEditorConfig,
-    ) -> Arc<[commands41::CommandCompletion]> {
-        if !Arc::ptr_eq(&self.source, &config.command_completions) {
-            self.commands = command_completion_settings(config);
-            self.source = config.command_completions.clone();
-        }
-        self.commands.clone()
-    }
-}
-
-fn command_completion_settings(
-    config: &CommandEditorConfig
-) -> Arc<[commands41::CommandCompletion]> {
-    config
-        .command_completions
-        .iter()
-        .map(|completion| commands41::CommandCompletion {
-            command: completion.command.clone(),
-            subcommands: completion
-                .subcommands
-                .iter()
-                .map(|subcommand| commands41::SubcommandCompletion {
-                    name: subcommand.name.clone(),
-                    arguments: subcommand.arguments.clone(),
-                })
-                .collect(),
-        })
-        .collect()
-}
-
 pub(crate) fn toggle_command_editor(host: &mut WindowHost) {
     let enabled = {
         let mut state = host.render.input_state.lock();
@@ -1141,9 +1102,19 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn configured_completions_reuse_the_snapshot_until_a_nested_argument_changes() {
-        let mut cache = ConfiguredCompletions::default();
+        use commands41::EditorInput;
+        use terminal41::test_support::TestTerm;
+
+        use super::super::test_support::headless_host;
+        use super::super::test_support::test_pty;
+
+        let id = TabId(1);
+        let (mut host, _events) = headless_host();
+        let (endpoint, _pty, _reader) = test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+        host.input.endpoints.insert(id, endpoint);
         let mut config = CommandEditorConfig {
             command_completions: [config41::CommandCompletionConfig {
                 command: "cargo".into(),
@@ -1155,13 +1126,39 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        let first = cache.publish(&config);
-        assert!(Arc::ptr_eq(&first, &cache.publish(&config.clone())));
+        let settings =
+            prepare_command_editor_settings(&mut host, id, &config, Default::default(), false)
+                .unwrap();
+        assert!(Arc::ptr_eq(
+            &settings.command_completions,
+            &config.command_completions
+        ));
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert("cargo test --".into()),
+            &settings,
+        );
+        assert_eq!(
+            editor.displayed_view(&settings).completion.as_deref(),
+            Some("lib")
+        );
+
         Arc::make_mut(&mut config.command_completions)[0].subcommands[0].arguments[0] =
             "--doc".into();
-        let next = cache.publish(&config);
-        assert_eq!(first[0].subcommands[0].arguments, ["--lib"]);
-        assert_eq!(next[0].subcommands[0].arguments, ["--doc"]);
+        let updated =
+            prepare_command_editor_settings(&mut host, id, &config, Default::default(), false)
+                .unwrap();
+        assert!(Arc::ptr_eq(
+            &updated.command_completions,
+            &config.command_completions
+        ));
+        assert_eq!(
+            settings.command_completions[0].subcommands[0].arguments,
+            ["--lib"]
+        );
+        apply_input(&mut editor, EditorInput::Complete, &updated);
+        assert_eq!(editor.view(&updated).text, "cargo test --doc");
     }
 
     #[cfg(unix)]

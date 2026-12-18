@@ -7,6 +7,9 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use commands41::CommandCompletion as CommandCompletionConfig;
+pub use commands41::SubcommandCompletion as SubcommandCompletionConfig;
+use commands41::has_unsupported_shell_controls;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::de::MapAccess;
@@ -45,18 +48,6 @@ impl Default for CommandEditorConfig {
             max_persistent_history_per_dir: 200,
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandCompletionConfig {
-    pub command: String,
-    pub subcommands: Vec<SubcommandCompletionConfig>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SubcommandCompletionConfig {
-    pub name: String,
-    pub arguments: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -119,10 +110,12 @@ pub(crate) fn build_command_editor(raw: Option<CommandEditorSettings>) -> Comman
             std::path::absolute(&path).unwrap_or(path)
         })
         .collect::<Vec<_>>();
+    let mut completions = settings.completions.unwrap_or_default();
+    completions.retain(|text| !has_unsupported_shell_controls(text));
     CommandEditorConfig {
         enabled: settings.enabled.unwrap_or(defaults.enabled),
         vim_mode: settings.vim_mode.unwrap_or(defaults.vim_mode),
-        completions: settings.completions.unwrap_or_default().into(),
+        completions: completions.into(),
         completion_files,
         command_completions: Arc::default(),
         binary_dirs,
@@ -402,6 +395,7 @@ fn normalize_command_completions(
 ) -> Vec<CommandCompletionConfig> {
     let normalized: Vec<_> = commands
         .into_iter()
+        .filter(|command| !has_unsupported_shell_controls(&command.command))
         .filter_map(|command| {
             let name = command.command.trim();
             (!name.is_empty()).then(|| CommandCompletionConfig {
@@ -418,11 +412,17 @@ fn normalize_subcommands(
 ) -> Vec<SubcommandCompletionConfig> {
     subcommands
         .into_iter()
-        .filter_map(|subcommand| {
+        .filter(|subcommand| !has_unsupported_shell_controls(&subcommand.name))
+        .filter_map(|mut subcommand| {
             let name = subcommand.name.trim();
-            (!name.is_empty()).then(|| SubcommandCompletionConfig {
-                name: name.to_owned(),
-                arguments: subcommand.arguments,
+            (!name.is_empty()).then(|| {
+                subcommand
+                    .arguments
+                    .retain(|text| !has_unsupported_shell_controls(text));
+                SubcommandCompletionConfig {
+                    name: name.to_owned(),
+                    arguments: subcommand.arguments,
+                }
             })
         })
         .collect()
@@ -604,6 +604,42 @@ mod tests {
 
         assert_eq!(config.max_history, 1);
         assert_eq!(config.max_persistent_history_per_dir, 1);
+    }
+
+    #[test]
+    fn configured_completions_drop_unsupported_controls_and_keep_newlines_and_tabs() {
+        let settings = CommandEditorSettings {
+            completions: Some(
+                ["keep\ttab", "keep\nnewline", "drop\x00", "drop\u{0085}"]
+                    .map(str::to_owned)
+                    .into(),
+            ),
+            ..Default::default()
+        };
+        let config = build_command_editor(Some(settings));
+        assert_eq!(config.completions.as_ref(), ["keep\ttab", "keep\nnewline"]);
+
+        let catalog: CommandCompletionFile = serde_json::from_str(
+            r#"[
+                {"command":"drop\u001b"},
+                {"command":"\rtrimmed"},
+                {"command":" tool ", "subcommands":[
+                    {"name":"drop\u007f"},
+                    {"name":" run ", "arguments":["keep\ttab", "keep\nnewline", "drop\u0085"]}
+                ]}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            catalog.into_command_completions(),
+            [CommandCompletionConfig {
+                command: "tool".into(),
+                subcommands: vec![SubcommandCompletionConfig {
+                    name: "run".into(),
+                    arguments: ["keep\ttab", "keep\nnewline"].map(str::to_owned).into(),
+                }],
+            }]
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ version = "0.3.1"
 edition = "2024"
 
 [dependencies]
+commands41.workspace  = true
 dirs.workspace        = true
 log                   = { workspace = true, features = ["serde"] }
 notify                = "9.0.0"

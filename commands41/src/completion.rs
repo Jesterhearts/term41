@@ -15,6 +15,7 @@ use crate::EditOutcome;
 use crate::EditorSettings;
 use crate::editing::begin_text_edit;
 use crate::history;
+use crate::shell_words::CompletionWord;
 use crate::shell_words::current_completion_word;
 use crate::shell_words::first_command_word;
 use crate::shell_words::first_shell_word;
@@ -297,17 +298,23 @@ fn word_matches(
     if prefix.is_empty() {
         return (None, false);
     }
-    let mut structured = false;
     let segment = shell_segment_words_before(
         buffer,
         word_start,
         settings.escape_character,
         settings.path_completion_syntax,
     );
-    let words = segment.words;
-    let mut candidates = if segment.redirect_target {
-        prefix_completion_candidates(prefix, &settings.completion_words)
-    } else if words.is_empty() {
+    let structured = if segment.redirect_target {
+        None
+    } else {
+        structured_completion_candidates(settings, &segment.words)
+    };
+    let (candidates, structured) = if let Some(candidates) = structured {
+        (
+            prefix_completion_candidates(&word, settings, candidates),
+            true,
+        )
+    } else if !segment.redirect_target && segment.words.is_empty() {
         let explicit_call = settings.escape_character == '`'
             && buffer[..word_start]
                 .trim_end_matches([' ', '\t'])
@@ -315,23 +322,29 @@ fn word_matches(
             && !buffer[..word_start]
                 .trim_end_matches([' ', '\t'])
                 .ends_with("&&");
-        command_word_completion_matches(editor, settings, prefix, explicit_call)
-    } else if let Some(candidates) = structured_completion_candidates(settings, &words) {
-        structured = true;
-        prefix_completion_candidates(prefix, &candidates)
+        let mut candidates =
+            command_word_completion_matches(editor, settings, prefix, explicit_call);
+        if word.closing_quote.is_some() {
+            candidates.retain_mut(|candidate| {
+                if let Some(edit) = word_completion_quote_edit(&candidate.text, &word, settings) {
+                    candidate.closing_quote = edit;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        (candidates, false)
     } else {
-        prefix_completion_candidates(prefix, &settings.completion_words)
+        (
+            prefix_completion_candidates(
+                &word,
+                settings,
+                settings.completion_words.iter().map(String::as_str),
+            ),
+            false,
+        )
     };
-    if let Some(quote) = word.closing_quote {
-        candidates.retain_mut(|candidate| {
-            if let Some(edit) = closing_quote_edit(&candidate.text, quote, settings) {
-                candidate.closing_quote = edit;
-                candidate.insertion_text() != prefix
-            } else {
-                false
-            }
-        });
-    }
     let matches = (!candidates.is_empty()).then_some(CompletionMatches {
         history: false,
         replacement_start: word_start,
@@ -339,6 +352,18 @@ fn word_matches(
         candidates,
     });
     (matches, structured)
+}
+
+fn word_completion_quote_edit(
+    text: &str,
+    word: &CompletionWord<'_>,
+    settings: &EditorSettings,
+) -> Option<ClosingQuoteEdit> {
+    let Some(quote) = word.closing_quote else {
+        return Some(ClosingQuoteEdit::Keep);
+    };
+    let edit = closing_quote_edit(text, quote, settings)?;
+    (edit.insertion_text(text) != word.prefix).then_some(edit)
 }
 
 fn closing_quote_edit(
@@ -452,7 +477,9 @@ fn command_words(
                 .iter()
                 .map(|entry| entry.command.as_str()),
         )
-        .filter(|&text| !text.is_empty() && seen.insert(text))
+        .filter(|&text| {
+            !text.is_empty() && !crate::has_unsupported_shell_controls(text) && seen.insert(text)
+        })
         .map(str::to_owned)
         .collect();
     let executables = sorted
@@ -515,17 +542,24 @@ fn encode_executable_name(
     word
 }
 
-fn prefix_completion_candidates(
-    query: &str,
-    candidates: &[String],
+fn prefix_completion_candidates<'a>(
+    word: &CompletionWord<'_>,
+    settings: &EditorSettings,
+    candidates: impl Iterator<Item = &'a str>,
 ) -> Vec<CompletionCandidate> {
     let mut seen = std::collections::HashSet::new();
     candidates
-        .iter()
-        .filter(|candidate| candidate.as_str() != query && candidate.starts_with(query))
-        .filter(|candidate| seen.insert(candidate.as_str()))
-        .cloned()
-        .map(CompletionCandidate::prefix)
+        .filter(|text| *text != word.prefix && text.starts_with(word.prefix))
+        .filter(|text| !crate::has_unsupported_shell_controls(text))
+        .filter_map(|text| Some((text, word_completion_quote_edit(text, word, settings)?)))
+        .filter(|&(text, _)| seen.insert(text))
+        .take(MAX_COMPLETION_CANDIDATES)
+        .map(|(text, closing_quote)| CompletionCandidate {
+            text: text.to_owned(),
+            kind: CompletionCandidateKind::Prefix,
+            literal_executable: false,
+            closing_quote,
+        })
         .collect()
 }
 
@@ -754,10 +788,10 @@ pub(crate) fn sync_completion_sources(
     discard_paths_for_other_request(editor, settings);
 }
 
-fn structured_completion_candidates(
-    settings: &EditorSettings,
+fn structured_completion_candidates<'a>(
+    settings: &'a EditorSettings,
     words: &[String],
-) -> Option<Vec<String>> {
+) -> Option<impl Iterator<Item = &'a str> + use<'a>> {
     let command = words.first()?.as_str();
     let command = if settings.path_completion_syntax == crate::PathCompletionSyntax::Nushell {
         command.strip_prefix('^').unwrap_or(command)
@@ -773,21 +807,21 @@ fn structured_completion_candidates(
                 == Some(command)
     })?;
 
-    if words.len() == 1 {
-        return Some(
-            completion
-                .subcommands
-                .iter()
-                .map(|subcommand| subcommand.name.clone())
-                .collect(),
-        );
-    }
-
-    let subcommand = completion
-        .subcommands
-        .iter()
-        .find(|subcommand| subcommand.name == words[1])?;
-    Some(subcommand.arguments.clone())
+    let (subcommands, arguments) = if let Some(name) = words.get(1) {
+        let subcommand = completion
+            .subcommands
+            .iter()
+            .find(|subcommand| &subcommand.name == name)?;
+        (&[][..], subcommand.arguments.as_slice())
+    } else {
+        (completion.subcommands.as_slice(), &[][..])
+    };
+    Some(
+        subcommands
+            .iter()
+            .map(|subcommand| subcommand.name.as_str())
+            .chain(arguments.iter().map(String::as_str)),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -813,18 +847,18 @@ enum ClosingQuoteEdit {
     Replace,
 }
 
-impl CompletionCandidate {
-    fn prefix(text: String) -> Self {
-        Self {
-            text,
-            kind: CompletionCandidateKind::Prefix,
-            literal_executable: false,
-            closing_quote: ClosingQuoteEdit::Keep,
-        }
+impl ClosingQuoteEdit {
+    fn insertion_text(
+        self,
+        text: &str,
+    ) -> &str {
+        &text[..text.len() - usize::from(self == Self::Reuse)]
     }
+}
 
+impl CompletionCandidate {
     fn insertion_text(&self) -> &str {
-        &self.text[..self.text.len() - usize::from(self.closing_quote == ClosingQuoteEdit::Reuse)]
+        self.closing_quote.insertion_text(&self.text)
     }
 
     fn is_fuzzy(&self) -> bool {
@@ -1095,6 +1129,96 @@ mod tests {
     use crate::apply_input;
     use crate::set_cursor;
     use crate::test_support::command_settings;
+
+    #[test]
+    fn configured_commands_exclude_controls_before_prefix_and_fuzzy_ranking() {
+        let settings = EditorSettings {
+            completion_words: ["zup\x7f".into(), "z-up\u{0085}".into(), "z-up".into()].into(),
+            command_completions: [
+                CommandCompletion {
+                    command: "zup\x1b".into(),
+                    subcommands: vec![],
+                },
+                CommandCompletion {
+                    command: "zupp".into(),
+                    subcommands: vec![],
+                },
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let mut editor = CommandEditor::new();
+        apply_input(&mut editor, EditorInput::Insert("zup".into()), &settings);
+        let view = editor.displayed_view(&settings);
+        assert_eq!(view.completion.as_deref(), Some("p"));
+        assert_eq!(view.candidates, ["zupp", "z-up"]);
+        apply_input(&mut editor, EditorInput::Complete, &settings);
+        assert_eq!(editor.view(&settings).text, "zupp");
+    }
+
+    #[test]
+    fn configured_word_completion_limits_only_unique_eligible_matches() {
+        let candidates = [
+            "'pre",
+            "'pre'",
+            "'pre' invalid",
+            "'pre-one",
+            "'pre-one",
+            "'pre\x1b",
+            "'pre-two",
+            "'pre-three",
+            "'pre-four",
+            "'pre-five",
+            "'pre_six",
+        ];
+        let settings = EditorSettings {
+            completion_words: candidates.map(str::to_owned).into(),
+            command_completions: [
+                CommandCompletion {
+                    command: "tool".into(),
+                    subcommands: vec![SubcommandCompletion {
+                        name: "run".into(),
+                        arguments: candidates.map(str::to_owned).into(),
+                    }],
+                },
+                CommandCompletion {
+                    command: "tasks".into(),
+                    subcommands: candidates
+                        .map(|name| SubcommandCompletion {
+                            name: name.into(),
+                            arguments: vec![],
+                        })
+                        .into(),
+                },
+            ]
+            .into(),
+            ..Default::default()
+        };
+        for start in ["echo ", "echo > ", "tool run ", "tasks "] {
+            let mut editor = CommandEditor::new();
+            apply_input(
+                &mut editor,
+                EditorInput::Insert(format!("{start}'pre'")),
+                &settings,
+            );
+            set_cursor(&mut editor, start.len() + "'pre".len());
+            let view = editor.displayed_view(&settings);
+            assert_eq!(view.completion.as_deref(), Some("-one"), "{start}");
+            assert_eq!(
+                view.candidates,
+                [
+                    "'pre-one",
+                    "'pre-two",
+                    "'pre-three",
+                    "'pre-four",
+                    "'pre-five"
+                ],
+                "{start}"
+            );
+            apply_input(&mut editor, EditorInput::Complete, &settings);
+            assert_eq!(editor.view(&settings).text, format!("{start}'pre-one'"));
+        }
+    }
 
     #[test]
     fn history_filter_preserves_full_ranking_across_edits_and_source_changes() {
