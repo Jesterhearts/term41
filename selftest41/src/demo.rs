@@ -7,6 +7,7 @@ use crate::termination;
 
 mod extended;
 pub use extended::Live;
+pub use extended::LiveId;
 
 pub struct Demo {
     pub title: &'static str,
@@ -63,6 +64,7 @@ const DEMO_STEP_PAUSE: Duration = Duration::from_millis(1200);
 type ReadReplyFn<'a> = dyn FnMut(&[u8], Duration) -> io::Result<Vec<u8>> + 'a;
 pub(crate) const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Return the demos in menu navigation order.
 pub fn catalog() -> Vec<Demo> {
     let mut demos = vec![
         Demo {
@@ -233,7 +235,6 @@ pub fn catalog() -> Vec<Demo> {
         },
     ];
     demos.sort_by_key(|demo| demo.title);
-    // Keep the original keyboard navigation order for scripted PTY sessions.
     demos.extend(extended::catalog());
     demos
 }
@@ -1060,19 +1061,11 @@ fn run_scroll_wrap_demo(
         out,
         "Autowrap on: a run at the right edge should continue on the next line.",
     )?;
-    write!(out, "\x1b[?7s\x1b[?7h")?;
-    let start_col = cols.saturating_sub(7).max(1);
-    write!(out, "\x1b[12;{start_col}HWRAP-ON-ABCDE")?;
-    present_step(out)?;
-
-    write!(
-        out,
-        "\x1b[14;1HAutowrap off: the rightmost cell is overwritten."
-    )?;
-    write!(out, "\x1b[?7l")?;
-    write!(out, "\x1b[15;{start_col}HWRAP-OFF-ABCDE")?;
-    write!(out, "\x1b[?7h\x1b[?7r")?;
-    present_step(out)?;
+    let wrap_result = show_autowrap(out, cols);
+    let restore_result = out
+        .write_all(b"\x1b[?7h\x1b[?7r")
+        .and_then(|()| out.flush());
+    wrap_result.and(restore_result)?;
 
     write!(
         out,
@@ -1091,6 +1084,24 @@ fn run_scroll_wrap_demo(
     let reset_result = out.write_all(b"\x1b[r").and_then(|()| out.flush());
     region_result.and(reset_result)?;
     write!(out, "\x1b[22;1H")
+}
+
+fn show_autowrap(
+    out: &mut impl Write,
+    cols: u16,
+) -> io::Result<()> {
+    write!(out, "\x1b[?7s\x1b[?7h")?;
+    let start_col = cols.saturating_sub(7).max(1);
+    write!(out, "\x1b[12;{start_col}HWRAP-ON-ABCDE")?;
+    present_step(out)?;
+
+    write!(
+        out,
+        "\x1b[14;1HAutowrap off: the rightmost cell is overwritten."
+    )?;
+    write!(out, "\x1b[?7l")?;
+    write!(out, "\x1b[15;{start_col}HWRAP-OFF-ABCDE")?;
+    present_step(out)
 }
 
 #[test]
@@ -1129,6 +1140,14 @@ fn run_rectangles_demo(out: &mut impl Write) -> io::Result<()> {
         out,
         "Building a box with DECERA / DECFRA / DECCRA / DECSERA / DECCARA / DECRARA.",
     )?;
+    let rectangles_result = show_rectangles(out);
+    let restore_result = out.write_all(b"\x1b[1*x").and_then(|()| out.flush());
+    rectangles_result.and(restore_result)?;
+    write!(out, "\x1b[5;32;14;57;1$r")?;
+    out.flush()
+}
+
+fn show_rectangles(out: &mut impl Write) -> io::Result<()> {
     write!(out, "\x1b[2*x")?;
     write!(out, "\x1b#8")?;
     present_step(out)?;
@@ -1139,10 +1158,7 @@ fn run_rectangles_demo(out: &mut impl Write) -> io::Result<()> {
     write!(out, "\x1b[5;5;14;30;7$r")?;
     write!(out, "\x1b[6;6;13;29;7$t")?;
     present_step(out)?;
-    write!(out, "\x1b[5;5;14;30;1;5;32;1$v")?;
-    write!(out, "\x1b[1*x\x1b[5;32;14;57;1$r")?;
-    out.flush()?;
-    Ok(())
+    write!(out, "\x1b[5;5;14;30;1;5;32;1$v")
 }
 
 fn run_alt_screen_demo(out: &mut impl Write) -> io::Result<()> {

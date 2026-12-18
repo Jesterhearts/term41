@@ -112,7 +112,8 @@ fn next_console_event(
         let event = next_event(until.saturating_duration_since(Instant::now()))?;
         let Some(event) = event else {
             reply_tail.console_wait_until(deadline)?;
-            return Ok(reply_tail.release_lone_console_escape());
+            reply_tail.release_expired_console_prefix(pending);
+            return Ok(pending.pop_front());
         };
         if !discard_reply_event(reply_tail, &event)? {
             reply_tail.retain_console_event(event, pending);
@@ -436,6 +437,7 @@ const CONSOLE_ESCAPE_TIMEOUT: Duration = Duration::from_millis(50);
 const CLIPBOARD_HEADER: &[u8] = b"\x1b]52;";
 const CLIPBOARD_REPLY_HEADERS: &[&[u8]] = &[CLIPBOARD_HEADER, b"\x9d52;"];
 const DCS_REPLY_PREFIXES: &[&[u8]] = &[b"0$r", b"1$r", b"1$u", b"2$u", b"1$s", b"2$s"];
+const DCS_INTRODUCERS: &[&[u8]] = &[b"\x1bP", b"\x90"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StringReplyKind {
@@ -481,20 +483,14 @@ struct ReplyTail {
     #[cfg(unix)]
     clipboard_reply_outstanding: bool,
     #[cfg(any(not(unix), test))]
-    console_clipboard_prefix: Option<ConsoleClipboardPrefix>,
+    console_prefix: Option<ConsoleReplyPrefix>,
 }
 
 #[cfg(any(not(unix), test))]
-struct ConsoleClipboardPrefix {
+struct ConsoleReplyPrefix {
     events: Vec<Event>,
     deadline: Instant,
-}
-
-#[cfg(any(not(unix), test))]
-impl ConsoleClipboardPrefix {
-    fn is_lone_escape(&self) -> bool {
-        matches!(self.events.as_slice(), [Event::Key(key)] if key.code == KeyCode::Esc)
-    }
+    clipboard: bool,
 }
 
 impl ReplyTail {
@@ -610,23 +606,28 @@ impl ReplyTail {
         &self,
         deadline: Instant,
     ) -> io::Result<Instant> {
-        let Some(prefix) = &self.console_clipboard_prefix else {
+        let Some(prefix) = &self.console_prefix else {
             return self.wait_until(deadline);
         };
-        if prefix.is_lone_escape() {
-            return self.wait_until(deadline.min(prefix.deadline));
+        if prefix.clipboard {
+            return self.wait_until_with_clipboard_header(deadline, Some(prefix.deadline));
         }
-        self.wait_until_with_clipboard_header(deadline, Some(prefix.deadline))
+        self.wait_until(deadline.min(prefix.deadline))
     }
 
     #[cfg(any(not(unix), test))]
-    fn release_lone_console_escape(&mut self) -> Option<Event> {
-        // Check for queued input before treating a timed-out Escape as a key.
-        let prefix = self.console_clipboard_prefix.as_ref()?;
-        if prefix.is_lone_escape() && Instant::now() >= prefix.deadline {
-            return self.console_clipboard_prefix.take()?.events.pop();
+    fn release_expired_console_prefix(
+        &mut self,
+        pending: &mut VecDeque<Event>,
+    ) {
+        // Check queued input first. A partial DCS header can be ordinary keys.
+        if self
+            .console_prefix
+            .as_ref()
+            .is_some_and(|prefix| !prefix.clipboard && Instant::now() >= prefix.deadline)
+        {
+            pending.extend(self.console_prefix.take().unwrap().events);
         }
-        None
     }
 
     #[cfg(any(not(unix), test))]
@@ -635,9 +636,9 @@ impl ReplyTail {
         event: Event,
         pending: &mut VecDeque<Event>,
     ) {
-        // A terminal can answer long after a clipboard query stops waiting.
+        // A terminal can answer after the query stops waiting.
         let mut bytes = Vec::new();
-        if let Some(prefix) = &self.console_clipboard_prefix {
+        if let Some(prefix) = &self.console_prefix {
             for event in &prefix.events {
                 collect_reply_bytes(&mut bytes, event);
             }
@@ -649,19 +650,22 @@ impl ReplyTail {
             pending.push_back(event);
             return;
         }
-        if CLIPBOARD_REPLY_HEADERS.contains(&bytes.as_slice()) {
-            self.console_clipboard_prefix = None;
-            self.start(StringReplyKind::Clipboard, StringEnd::default());
-        } else if clipboard_header_prefix(&bytes) {
-            self.hold_console_clipboard_prefix(event, &bytes);
+        if let Some((kind, len)) = string_reply_header(&bytes, Utf8Boundary::default())
+            && bytes.len() == len
+        {
+            self.console_prefix = None;
+            self.start(kind, StringEnd::default());
+        } else if clipboard_header_prefix(&bytes) || dcs_header_prefix(&bytes) {
+            self.hold_console_prefix(event, &bytes);
         } else {
             // A nonmatching prefix was ordinary input. The last event can
             // still start a new prefix, as with two consecutive Esc events.
-            if let Some(prefix) = self.console_clipboard_prefix.take() {
+            if let Some(prefix) = self.console_prefix.take() {
                 pending.extend(prefix.events);
             }
-            if clipboard_header_prefix(&bytes[prefix_len..]) {
-                self.hold_console_clipboard_prefix(event, &bytes[prefix_len..]);
+            let bytes = &bytes[prefix_len..];
+            if clipboard_header_prefix(bytes) || dcs_header_prefix(bytes) {
+                self.hold_console_prefix(event, bytes);
             } else {
                 pending.push_back(event);
             }
@@ -669,7 +673,7 @@ impl ReplyTail {
     }
 
     #[cfg(any(not(unix), test))]
-    fn hold_console_clipboard_prefix(
+    fn hold_console_prefix(
         &mut self,
         event: Event,
         bytes: &[u8],
@@ -680,14 +684,17 @@ impl ReplyTail {
             REPLY_RECOVERY_TIMEOUT
         };
         let deadline = Instant::now() + timeout;
+        let clipboard = bytes != b"\x1b" && clipboard_header_prefix(bytes);
         let prefix = self
-            .console_clipboard_prefix
-            .get_or_insert_with(|| ConsoleClipboardPrefix {
+            .console_prefix
+            .get_or_insert_with(|| ConsoleReplyPrefix {
                 events: Vec::new(),
                 deadline,
+                clipboard,
             });
         prefix.events.push(event);
         prefix.deadline = deadline;
+        prefix.clipboard = clipboard;
     }
 }
 
@@ -696,6 +703,17 @@ fn clipboard_header_prefix(bytes: &[u8]) -> bool {
         && CLIPBOARD_REPLY_HEADERS
             .iter()
             .any(|header| header.starts_with(bytes))
+}
+
+fn dcs_header_prefix(bytes: &[u8]) -> bool {
+    DCS_INTRODUCERS.iter().any(|introducer| {
+        introducer.starts_with(bytes)
+            || bytes.strip_prefix(*introducer).is_some_and(|body| {
+                DCS_REPLY_PREFIXES
+                    .iter()
+                    .any(|prefix| prefix.starts_with(body))
+            })
+    })
 }
 
 fn incomplete_reply_recovery(kind: StringReplyKind) -> io::Error {
@@ -725,7 +743,7 @@ fn string_reply_header(
     }
     for prefix in DCS_REPLY_PREFIXES {
         if let Some(lead) = bytes.strip_suffix(*prefix) {
-            for introducer in [b"\x1bP".as_slice(), b"\x90"] {
+            for &introducer in DCS_INTRODUCERS {
                 if lead.ends_with(introducer)
                     && (introducer[0] == 0x1b
                         || !utf8.continuation_at(lead, lead.len() - introducer.len()))
@@ -1270,7 +1288,7 @@ fn read_terminal_reply_from_events(
     let mut range = None;
     let mut frame = None::<StringReplyFrame>;
     let mut buffered = reply_tail
-        .console_clipboard_prefix
+        .console_prefix
         .take()
         .map_or_else(Vec::new, |prefix| prefix.events)
         .into_iter();
@@ -1545,9 +1563,10 @@ fn console_discards_clipboard_replies_after_the_query_recovery_window() {
 fn a_queued_clipboard_header_can_follow_an_expired_console_escape() {
     let escape = Event::Key(KeyCode::Esc.into());
     let mut tail = ReplyTail {
-        console_clipboard_prefix: Some(ConsoleClipboardPrefix {
+        console_prefix: Some(ConsoleReplyPrefix {
             events: vec![escape],
             deadline: Instant::now(),
+            clipboard: false,
         }),
         ..ReplyTail::default()
     };
@@ -1643,12 +1662,12 @@ fn console_clipboard_recovery_replays_lone_escape_at_expiry() {
         None
     );
 
-    tail.console_clipboard_prefix.as_mut().unwrap().deadline = Instant::now();
+    tail.console_prefix.as_mut().unwrap().deadline = Instant::now();
     assert_eq!(
         next_console_event(&mut tail, &mut pending, deadline, |_| Ok(None)).unwrap(),
         Some(escape)
     );
-    assert!(tail.console_clipboard_prefix.is_none());
+    assert!(tail.console_prefix.is_none());
 }
 
 #[test]
@@ -1675,6 +1694,84 @@ fn console_clipboard_tail_expires_even_when_no_further_events_arrive() {
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     assert!(tail.discard(b"\x07q").is_err());
+}
+
+#[test]
+fn console_discards_dcs_replies_that_start_or_finish_after_query_timeout() {
+    for header in ["\x1bP1$r", "\u{0090}1$r"] {
+        let key = |ch| {
+            Event::Key(
+                if ch == '\x1b' {
+                    KeyCode::Esc
+                } else {
+                    KeyCode::Char(ch)
+                }
+                .into(),
+            )
+        };
+        let header: Vec<_> = header.chars().map(key).collect();
+        for split in 0..header.len() {
+            let mut tail = ReplyTail::default();
+            let mut pending = VecDeque::new();
+            let mut early = header[..split].iter().cloned();
+            let result = read_terminal_reply_from_events(
+                &Reply::for_request(b"\x1bP$q\"p\x1b\\").unwrap(),
+                Instant::now() + Duration::from_secs(1),
+                &mut pending,
+                &mut tail,
+                |_| Ok(early.next()),
+            )
+            .unwrap();
+            assert!(result.is_empty());
+            assert!(pending.is_empty());
+
+            let mut late = header[split..]
+                .iter()
+                .cloned()
+                .chain("63;1\"pq\x1b\\j".chars().map(key));
+            assert_eq!(
+                next_console_event(
+                    &mut tail,
+                    &mut pending,
+                    Instant::now() + Duration::from_secs(1),
+                    |_| Ok(late.next()),
+                )
+                .unwrap(),
+                Some(key('j'))
+            );
+            assert!(late.next().is_none());
+        }
+    }
+}
+
+#[test]
+fn console_replays_ordinary_keys_that_start_like_a_dcs_header() {
+    let key = |code: KeyCode| Event::Key(code.into());
+    let prefix = [
+        key(KeyCode::Esc),
+        key(KeyCode::Char('P')),
+        key(KeyCode::Char('1')),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(1);
+    for mismatch in [Some(key(KeyCode::Char('q'))), None] {
+        let mut tail = ReplyTail::default();
+        let mut pending = VecDeque::new();
+        let mut events = prefix.iter().cloned();
+        assert_eq!(
+            next_console_event(&mut tail, &mut pending, deadline, |_| Ok(events.next())).unwrap(),
+            None
+        );
+        tail.console_prefix.as_mut().unwrap().deadline = Instant::now();
+        let mut next = mismatch.clone();
+        for expected in prefix.iter().cloned().chain(mismatch) {
+            assert_eq!(
+                next_console_event(&mut tail, &mut pending, deadline, |_| Ok(next.take())).unwrap(),
+                Some(expected)
+            );
+        }
+        assert!(tail.console_prefix.is_none());
+        assert!(pending.is_empty());
+    }
 }
 
 #[test]

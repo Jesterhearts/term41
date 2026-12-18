@@ -13,18 +13,33 @@ use super::present_step;
 use super::termination;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveId {
+    ApplicationKeys,
+    ColorQueries,
+    DecUserKeys,
+    ExtendedReports,
+    KittyKeyboard,
+    MouseLegacy,
+    MousePixels,
+    MouseUrxvt,
+    MouseUtf8,
+    MouseX10,
+    StateQueries,
+    WindowReports,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Live {
+    pub id: LiveId,
     pub setup: &'static str,
     pub restore: &'static str,
     pub disposable: bool,
 }
 
 impl Live {
-    const UTF8_MOUSE: &'static str = "\x1b[?1002;1005h";
-
     #[cfg(unix)]
     pub fn utf8_mouse(self) -> bool {
-        self.setup == Self::UTF8_MOUSE
+        self.id == LiveId::MouseUtf8
     }
 }
 
@@ -35,9 +50,10 @@ pub(super) fn catalog() -> Vec<Demo> {
         summary,
         detail,
     };
-    let live = |title, summary, detail, setup, restore| {
+    let live = |id, title, summary, detail, setup, restore| {
         sample(
             DemoId::Live(Live {
+                id,
                 setup,
                 restore,
                 disposable: false,
@@ -47,8 +63,9 @@ pub(super) fn catalog() -> Vec<Demo> {
             detail,
         )
     };
-    let mouse = |title, summary, setup, restore| {
+    let mouse = |id, title, summary, setup, restore| {
         live(
+            id,
             title,
             summary,
             "Click, drag and scroll. Compare the button and position fields.",
@@ -58,6 +75,7 @@ pub(super) fn catalog() -> Vec<Demo> {
     };
     vec![
         live(
+            LiveId::ApplicationKeys,
             "Application Keys",
             "DECCKM, DECKPAM, alternate scroll and auto-repeat.",
             "Try arrows, the numeric keypad and the wheel. Hold a key to test repeat.",
@@ -71,6 +89,7 @@ pub(super) fn catalog() -> Vec<Demo> {
             "Run only if you want to replace the clipboard. Verify with Paste & Focus.",
         ),
         live(
+            LiveId::ColorQueries,
             "Color Queries",
             "OSC 4, 10, 11, 12, 21 and CSI # R.",
             "Look for palette index 1, text, background, cursor, Kitty colors and stack depth.",
@@ -92,6 +111,7 @@ pub(super) fn catalog() -> Vec<Demo> {
         ),
         sample(
             DemoId::Live(Live {
+                id: LiveId::DecUserKeys,
                 disposable: true,
                 setup: concat!(
                     "\x1bP1;1|17/55444B\x1b\\\x1b[1;3*}\x1b[1;2+r\x1b[1;2+q",
@@ -104,6 +124,7 @@ pub(super) fn catalog() -> Vec<Demo> {
             "Needs UDK permission. Shift+F6 should send UDK, F1 should be silent. Try left Shift.",
         ),
         live(
+            LiveId::ExtendedReports,
             "Extended Reports",
             "DA2/3, XTVERSION, XTGETTCAP, iTerm2 and VT52 identity.",
             "Expect device IDs, version, hex TN/colors/kf1, capabilities, cell size and VT52 ID.",
@@ -138,6 +159,7 @@ pub(super) fn catalog() -> Vec<Demo> {
             "Compare direct images, relative placement, offsets, layering and deletion.",
         ),
         live(
+            LiveId::KittyKeyboard,
             "Kitty Keyboard",
             "Keyboard stack, flags, alternate keys, events and text.",
             "Expect ?31u. Hold a letter, try Shift, then commit IME text. Use plain q to exit.",
@@ -145,30 +167,35 @@ pub(super) fn catalog() -> Vec<Demo> {
             "\x1b[<u",
         ),
         mouse(
+            LiveId::MouseLegacy,
             "Mouse: Legacy",
             "Normal tracking, fixed byte coordinates.",
             "\x1b[?1000h",
             "\x1b[?1000l",
         ),
         mouse(
+            LiveId::MousePixels,
             "Mouse: Pixels",
             "SGR pixel coordinates with drag tracking.",
             "\x1b[?1002;1016h",
             "\x1b[?1002;1016l",
         ),
         mouse(
+            LiveId::MouseUrxvt,
             "Mouse: URXVT",
             "Decimal coordinates without the SGR prefix.",
             "\x1b[?1002;1015h",
             "\x1b[?1002;1015l",
         ),
         mouse(
+            LiveId::MouseUtf8,
             "Mouse: UTF-8",
             "Extended coordinates. Try columns past 95.",
-            Live::UTF8_MOUSE,
+            "\x1b[?1002;1005h",
             "\x1b[?1002;1005l",
         ),
         mouse(
+            LiveId::MouseX10,
             "Mouse: X10",
             "Press-only tracking. Releases should be silent.",
             "\x1b[?9h",
@@ -193,6 +220,7 @@ pub(super) fn catalog() -> Vec<Demo> {
             "Check prompt navigation and session metadata for two simulated commands.",
         ),
         live(
+            LiveId::StateQueries,
             "State Queries",
             "ANSI modes, DEC presentation, supplemental set and program status.",
             "Expect IRM, LNM, shape, SGR, margins, page and display sizes, UPSS and OSC 7501.",
@@ -215,6 +243,7 @@ pub(super) fn catalog() -> Vec<Demo> {
             "Compare widths, alignment, combining marks, emoji and box drawing.",
         ),
         live(
+            LiveId::WindowReports,
             "Window Reports",
             "Size, cell pixels, resize, visibility and light/dark mode.",
             "Resize, switch tabs or change theme. Look for 48t, ?999 and ?997 reports.",
@@ -613,8 +642,8 @@ mod tests {
             let mut term = TestTerm::new_80x24();
             term.process(live.setup.as_bytes());
             let reply = String::from_utf8(term.take_pending_output()).unwrap();
-            let expected: &[&str] = match demo.title {
-                "Extended Reports" => &[
+            let expected: &[&str] = match live.id {
+                LiveId::ExtendedReports => &[
                     "!|",
                     ">|term41",
                     "1+r",
@@ -622,17 +651,27 @@ mod tests {
                     "ReportCellSize=",
                     "\x1b/",
                 ],
-                "Kitty Keyboard" => &["?31u"],
-                "Window Reports" => &["[4;", "[6;", "[8;", "?997;", "?999;", "[48;"],
-                "Color Queries" => &["]4;", "]10;", "]11;", "]12;", "]21;", "#Q"],
-                "State Queries" => &["4;2$y", "20;2$y", "1$r", "!u", "7501;?"],
-                _ => &[],
+                LiveId::KittyKeyboard => &["?31u"],
+                LiveId::WindowReports => &["[4;", "[6;", "[8;", "?997;", "?999;", "[48;"],
+                LiveId::ColorQueries => &["]4;", "]10;", "]11;", "]12;", "]21;", "#Q"],
+                LiveId::StateQueries => &["4;2$y", "20;2$y", "1$r", "!u", "7501;?"],
+                // User-defined keys are disabled in the default TestTerm.
+                LiveId::DecUserKeys => &["\x1bP0$r\x1b\\"],
+                LiveId::ApplicationKeys
+                | LiveId::MouseLegacy
+                | LiveId::MousePixels
+                | LiveId::MouseUrxvt
+                | LiveId::MouseUtf8
+                | LiveId::MouseX10 => {
+                    assert!(reply.is_empty(), "{:?}: {reply:?}", live.id);
+                    &[]
+                }
             };
             for fragment in expected {
                 assert!(
                     reply.contains(fragment),
-                    "{}: {reply:?} lacks {fragment}",
-                    demo.title
+                    "{:?}: {reply:?} lacks {fragment}",
+                    live.id
                 );
             }
             term.process(live.restore.as_bytes());

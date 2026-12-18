@@ -16,7 +16,6 @@ use rustix::event::PollFlags;
 use signal_hook::SigId;
 
 use super::CLIPBOARD_REPLY_HEADERS;
-use super::DCS_REPLY_PREFIXES;
 use super::PASTE_END;
 use super::PASTE_IDLE_TIMEOUT;
 use super::PASTE_START;
@@ -28,6 +27,7 @@ use super::ReplyTail;
 use super::StringEnd;
 use super::StringReplyKind;
 use super::clipboard_header_prefix;
+use super::dcs_header_prefix;
 use super::discard_paste;
 use super::read_terminal_reply_from_fd;
 use super::string_reply_header;
@@ -555,11 +555,7 @@ impl EventDecoder {
                 continue;
             }
             self.clipboard_prefix_deadline = None;
-            if self.prefix.strip_prefix(b"\x1bP").is_some_and(|prefix| {
-                DCS_REPLY_PREFIXES
-                    .iter()
-                    .any(|header| header.starts_with(prefix))
-            }) {
+            if dcs_header_prefix(&self.prefix) {
                 continue;
             }
             // ESC P and ESC ] can also be Alt keys. Replay any bytes we

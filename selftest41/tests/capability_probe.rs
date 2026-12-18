@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+mod support;
+
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::mpsc;
@@ -14,6 +16,12 @@ use pty_pipe41::PtyLaunchOptions;
 use pty_pipe41::PtyReader;
 use pty_pipe41::PtyWriter;
 use pty_pipe41::test_support::TEST_GEOMETRY;
+use selftest41::DemoId;
+use selftest41::LiveId;
+use selftest41::catalog;
+use support::advance_to_demo;
+use support::demo_index;
+use support::open_demo;
 
 #[test]
 fn the_menu_receives_a_key_sent_with_the_startup_da1_reply() {
@@ -26,18 +34,30 @@ fn the_menu_receives_a_key_sent_with_the_startup_da1_reply() {
 #[test]
 fn reprobe_preserves_the_order_of_end_and_home_across_the_da1_query() {
     // Home must follow End even though Home arrives during the reply read.
-    assert_reprobe_keys_open_line_attributes(b"\x1b[?63;4;7cr\x1b[F", b"\x1b[H\x1b[?63;4;7cjj\r");
+    let keys = advance_to_demo(demo_index(DemoId::LineAttrs));
+    assert_reprobe_keys_open_line_attributes(
+        b"\x1b[?63;4;7cr\x1b[F",
+        &[b"\x1b[H\x1b[?63;4;7c".as_slice(), &keys].concat(),
+    );
 }
 
 #[test]
 fn reprobe_keeps_an_end_key_split_before_the_da1_reply() {
     // After End, x has no binding and the first j wraps.
-    assert_reprobe_keys_open_line_attributes(b"\x1b[?63;4;7cr\x1b[", b"F\x1b[?63;4;7cxjjj\r");
+    let keys = advance_to_demo(demo_index(DemoId::LineAttrs) + 1);
+    assert_reprobe_keys_open_line_attributes(
+        b"\x1b[?63;4;7cr\x1b[",
+        &[b"F\x1b[?63;4;7cx".as_slice(), &keys].concat(),
+    );
 }
 
 #[test]
 fn reprobe_keeps_an_end_key_split_around_the_da1_reply() {
-    assert_reprobe_keys_open_line_attributes(b"\x1b[?63;4;7cr\x1b[", b"\x1b[?63;4;7cFxjjj\r");
+    let keys = advance_to_demo(demo_index(DemoId::LineAttrs) + 1);
+    assert_reprobe_keys_open_line_attributes(
+        b"\x1b[?63;4;7cr\x1b[",
+        &[b"\x1b[?63;4;7cFx".as_slice(), &keys].concat(),
+    );
 }
 
 #[test]
@@ -61,12 +81,12 @@ fn the_menu_accepts_input_after_a_resize_during_reprobe() {
 
 #[test]
 fn reprobe_works_after_leaving_the_paste_and_focus_demo() {
-    assert_reprobe_after_demo(12, b"\x1b[?1004;2004r");
+    assert_reprobe_after_demo(DemoId::PasteFocus, b"\x1b[?1004;2004r");
 }
 
 #[test]
 fn reprobe_works_after_leaving_the_mouse_reporting_demo() {
-    assert_reprobe_after_demo(9, b"\x1b[?1003;1006;2004r");
+    assert_reprobe_after_demo(DemoId::MouseReporting, b"\x1b[?1003;1006;2004r");
 }
 
 #[test]
@@ -75,7 +95,12 @@ fn kitty_keyboard_displays_input_and_pops_flags_before_reprobe() {
     wait_for_output(&mut reader, b"\x1b[c");
     writer.write(b"\x1b[?64;4;7c").unwrap();
     wait_for_output(&mut reader, b"Feature");
-    writer.write(b"\x1b[Fkkkkkkkkkkkk\r").unwrap();
+    let kitty_keyboard = catalog()
+        .into_iter()
+        .map(|demo| demo.id)
+        .find(|id| matches!(id, DemoId::Live(live) if live.id == LiveId::KittyKeyboard))
+        .unwrap();
+    writer.write(&open_demo(kitty_keyboard)).unwrap();
     wait_for_output(&mut reader, b"\x1b[?u");
     writer.write(b"\x1b[?31u\x1b[97;1:1;97u").unwrap();
     wait_for_output(&mut reader, b"97;1:1;97u");
@@ -105,16 +130,16 @@ fn c1_bracketed_paste_keeps_pasted_keys_out_of_the_menu() {
 
 #[test]
 fn hyperlink_lifecycle_ignores_pasted_menu_commands_after_ris() {
-    assert_lifecycle_demo_ignores_paste(5, b"EL 2 should clear");
+    assert_lifecycle_demo_ignores_paste(DemoId::HyperlinkLifecycle, b"EL 2 should clear");
 }
 
 #[test]
 fn sixel_lifecycle_ignores_pasted_menu_commands_after_ris() {
-    assert_lifecycle_demo_ignores_paste(18, b"ED 2 should clear");
+    assert_lifecycle_demo_ignores_paste(DemoId::SixelLifecycle, b"ED 2 should clear");
 }
 
 fn assert_lifecycle_demo_ignores_paste(
-    menu_index: usize,
+    id: DemoId,
     clear_step: &[u8],
 ) {
     let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
@@ -122,9 +147,7 @@ fn assert_lifecycle_demo_ignores_paste(
     writer.write(b"\x1b[?63;4;7c").unwrap();
     wait_for_output(&mut reader, b"Feature");
 
-    let mut keys = vec![b'j'; menu_index];
-    keys.push(b'\r');
-    writer.write(&keys).unwrap();
+    writer.write(&open_demo(id)).unwrap();
     wait_for_output(&mut reader, b"Switching to the alternate screen.");
     wait_for_output(&mut reader, clear_step);
     let prompt = b"Press any key to return to selftest41.";
@@ -150,9 +173,13 @@ fn assert_lifecycle_demo_ignores_paste(
 fn the_rectangle_demo_copies_the_drawn_box_to_its_right() {
     let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
     wait_for_output(&mut reader, b"\x1b[c");
-    writer.write(b"\x1b[?63;4;7cjjjjjjjjjjjjjj\r").unwrap();
-    wait_for_output(&mut reader, b"\x1b[1mVT420 Rectangular Operations\x1b[0m");
-    let output = wait_for_output(&mut reader, b"Press any key to return to selftest41.");
+    writer.write(b"\x1b[?63;4;7c").unwrap();
+    writer.write(&open_demo(DemoId::Rectangles)).unwrap();
+    let output = wait_for_output_after(
+        &mut reader,
+        b"\x1b[2*x",
+        b"Press any key to return to selftest41.",
+    );
     let expected = b"\x1b[5;5;14;30;1;5;32;1$v\x1b[1*x\x1b[5;32;14;57;1$r";
     assert!(
         output
@@ -167,7 +194,8 @@ fn the_rectangle_demo_copies_the_drawn_box_to_its_right() {
 fn a_late_private_mode_reply_does_not_block_later_keys() {
     let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
     wait_for_output(&mut reader, b"\x1b[c");
-    writer.write(b"\x1b[?63;4;7cjjjjjjjj\r").unwrap();
+    writer.write(b"\x1b[?63;4;7c").unwrap();
+    writer.write(&open_demo(DemoId::ModeMatrix)).unwrap();
     // Let the first query time out, then answer it during the second query.
     wait_for_output(&mut reader, b"\x1b[?3$p");
     writer.write(b"\x1b[?1;2$y\x1b[?3;2$y").unwrap();
@@ -241,9 +269,9 @@ fn paste_and_focus_does_not_display_a_reply_to_a_cancelled_clipboard_query() {
     for after_recovery in [false, true] {
         let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
         cancel_clipboard_query(&mut writer, &mut reader, b"");
-        writer.write(b"xjj\r").unwrap();
-        let mut output =
-            wait_for_output_after(&mut reader, b"\x1b[1mPaste & Focus\x1b[0m", b"\x1b[?2004h");
+        writer.write(b"x").unwrap();
+        writer.write(&open_demo(DemoId::PasteFocus)).unwrap();
+        let mut output = wait_for_output(&mut reader, b"\x1b[?1004h\x1b[?2004h");
 
         if after_recovery {
             // Raw capture releases a lone Escape once the recovery window ends.
@@ -289,8 +317,9 @@ fn paste_and_focus_does_not_display_a_reply_to_a_cancelled_clipboard_query() {
 fn paste_and_focus_displays_a_lone_escape_after_clipboard_cancellation() {
     let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
     cancel_clipboard_query(&mut writer, &mut reader, b"");
-    writer.write(b"xjj\r").unwrap();
-    wait_for_output_after(&mut reader, b"\x1b[1mPaste & Focus\x1b[0m", b"\x1b[?2004h");
+    writer.write(b"x").unwrap();
+    writer.write(&open_demo(DemoId::PasteFocus)).unwrap();
+    wait_for_output(&mut reader, b"\x1b[?1004h\x1b[?2004h");
 
     writer.write(b"\x1b").unwrap();
     wait_for_output(&mut reader, b"  \\x1b\r\n");
@@ -307,8 +336,9 @@ fn paste_and_focus_displays_a_lone_escape_after_clipboard_cancellation() {
 fn paste_and_focus_stops_before_displaying_an_expired_clipboard_header() {
     let (_pty, mut writer, mut reader, status) = spawn_selftest(&["--disposable-terminal"]);
     cancel_clipboard_query(&mut writer, &mut reader, b"");
-    writer.write(b"xjj\r").unwrap();
-    wait_for_output_after(&mut reader, b"\x1b[1mPaste & Focus\x1b[0m", b"\x1b[?2004h");
+    writer.write(b"x").unwrap();
+    writer.write(&open_demo(DemoId::PasteFocus)).unwrap();
+    wait_for_output(&mut reader, b"\x1b[?1004h\x1b[?2004h");
 
     writer.write(b"before\x1b]").unwrap();
     wait_for_output(&mut reader, b"  before\r\n");
@@ -335,8 +365,9 @@ fn paste_and_focus_stops_before_displaying_an_expired_clipboard_header() {
 fn paste_and_focus_bounds_its_preview_and_quits_after_a_megabyte_paste() {
     let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
     wait_for_output(&mut reader, b"\x1b[c");
-    writer.write(b"\x1b[?63;4;7cjjjjjjjjjjjj\r").unwrap();
-    wait_for_output_after(&mut reader, b"\x1b[1mPaste & Focus\x1b[0m", b"\x1b[?2004h");
+    writer.write(b"\x1b[?63;4;7c").unwrap();
+    writer.write(&open_demo(DemoId::PasteFocus)).unwrap();
+    wait_for_output(&mut reader, b"\x1b[?1004h\x1b[?2004h");
 
     writer.write(b"\x1b[200~").unwrap();
     for _ in 0..256 {
@@ -400,13 +431,10 @@ fn unicode_input_during_a_reprobe_is_not_taken_for_c1_replies() {
     writer.write(b"r\xc3").unwrap();
     wait_for_output(&mut reader, b"\x1b[c");
     writer
-        .write(b"\x9d52;\xc3\x901$s\xc3\x9b?63;4;7c\x9b?65;4;7cjj\r")
+        .write(b"\x9d52;\xc3\x901$s\xc3\x9b?63;4;7c\x9b?65;4;7c")
         .unwrap();
-    wait_for_output_after(
-        &mut reader,
-        b"\x1b[1mDEC Line Attributes\x1b[0m",
-        b"Press any key to return to selftest41.",
-    );
+    writer.write(&open_demo(DemoId::LineAttrs)).unwrap();
+    wait_for_line_attributes(&mut reader);
     writer.write(b"q").unwrap();
     wait_for_output(&mut reader, b"Feature");
     writer.write(b"q").unwrap();
@@ -421,7 +449,8 @@ fn an_unterminated_dcs_reply_exits_and_restores_the_terminal() {
     for late in [false, true] {
         let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
         wait_for_output(&mut reader, b"\x1b[c");
-        writer.write(b"\x1b[?63;4;7cjjjjjj\r").unwrap();
+        writer.write(b"\x1b[?63;4;7c").unwrap();
+        writer.write(&open_demo(DemoId::Identity)).unwrap();
         for (query, reply) in [
             (b"\x1b[c".as_slice(), b"\x1b[?63;4;7c".as_slice()),
             (b"\x1b[5n", b"\x1b[0n"),
@@ -463,19 +492,19 @@ fn assert_reprobe_keys_open_line_attributes(
     writer.write(startup_reply_and_keys).unwrap();
     wait_for_output(&mut reader, b"\x1b[c");
     writer.write(reprobe_reply_and_keys).unwrap();
-    wait_for_output_after(
-        &mut reader,
-        b"\x1b[1mDEC Line Attributes\x1b[0m",
-        b"Press any key to return to selftest41.",
-    );
+    wait_for_line_attributes(&mut reader);
     writer.write(b"q").unwrap();
     wait_for_output(&mut reader, b"Feature");
     writer.write(b"q").unwrap();
     wait_for_successful_exit(&status);
 }
 
+fn wait_for_line_attributes(reader: &mut PtyReader) {
+    wait_for_output_after(reader, b"\x1b#6", b"Press any key to return to selftest41.");
+}
+
 fn assert_reprobe_after_demo(
-    menu_index: usize,
+    id: DemoId,
     restore_modes: &[u8],
 ) {
     let (_pty, mut writer, mut reader, status) = spawn_selftest(&[]);
@@ -483,8 +512,8 @@ fn assert_reprobe_after_demo(
     writer.write(b"\x1b[?63;4;7c").unwrap();
     wait_for_output(&mut reader, b"Feature");
 
-    let mut keys = vec![b'j'; menu_index];
-    keys.extend_from_slice(b"\rq");
+    let mut keys = open_demo(id);
+    keys.push(b'q');
     writer.write(&keys).unwrap();
     let output = wait_for_output_after(&mut reader, restore_modes, b"Feature");
     assert!(!output.windows(4).any(|bytes| bytes == b"\x1b[6n"));
@@ -508,7 +537,8 @@ fn cancel_clipboard_query(
     before_cancel: &[u8],
 ) {
     wait_for_output(reader, b"\x1b[c");
-    writer.write(b"\x1b[?63;4;7cjjjjjjjjjj\r").unwrap();
+    writer.write(b"\x1b[?63;4;7c").unwrap();
+    writer.write(&open_demo(DemoId::OscShell)).unwrap();
     wait_for_output(reader, b"\x1b]52;c;?\x07");
     writer.write(before_cancel).unwrap();
     writer.write(b"\x03").unwrap();

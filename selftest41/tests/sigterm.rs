@@ -6,6 +6,8 @@
     target_os = "illumos",
 ))]
 
+mod support;
+
 use std::fs::File;
 use std::io::Read;
 use std::io::Write;
@@ -26,6 +28,8 @@ use rustix::process::Signal;
 use rustix::pty::OpenptFlags;
 use rustix::termios::LocalModes;
 use rustix::termios::Winsize;
+use selftest41::DemoId;
+use support::open_demo;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 // Scroll & Wrap has up to eight timed pauses before the stage under test.
@@ -33,40 +37,52 @@ const DEMO_READY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[test]
 fn sigterm_restores_the_terminal_during_menu_and_demo_input() {
-    for (keys, ready, demo_reset, disposable) in [
-        (b"".as_slice(), b"Feature".as_slice(), None, true),
+    for (demo, ready, demo_reset, disposable) in [
+        (None, b"Feature".as_slice(), None, true),
         (
-            b"jjjjjjjjjj\r",
+            Some(DemoId::OscShell),
             b"\x1b]52;c;?\x07",
             Some(b"\x1bc".as_slice()),
             true,
         ),
         (
-            b"jjjjjjjjjj\r",
+            Some(DemoId::OscShell),
             b"Run selftest41 --disposable-terminal",
             None,
             false,
         ),
         (
-            b"jjjjjjjjjjjj\r",
+            Some(DemoId::PasteFocus),
             b"\x1b[?1004h\x1b[?2004h",
             Some(b"\x1b[?2004l\x1b[?1004l\x1b[?1004;2004r".as_slice()),
             true,
         ),
         (
-            b"jjjjjjjjjjjjjjjjj\r",
+            Some(DemoId::ScrollWrap),
+            b"WRAP-OFF-ABCDE",
+            Some(b"\x1b[?7r".as_slice()),
+            false,
+        ),
+        (
+            Some(DemoId::ScrollWrap),
             b"\x1b[21;1Hregion bot",
             Some(b"\x1b[r".as_slice()),
             false,
         ),
         (
-            b"jjjjjjjjjjjjjjjjj\r",
+            Some(DemoId::ScrollWrap),
             b"inside region via IND",
             Some(b"\x1b[r".as_slice()),
             true,
         ),
         (
-            b"jjjjjjjjjjjjjjjjjjjjjj\r",
+            Some(DemoId::Rectangles),
+            b"\x1b[2*x\x1b#8",
+            Some(b"\x1b[1*x".as_slice()),
+            false,
+        ),
+        (
+            Some(DemoId::Vt52),
             b"\x1bHVT52 home",
             Some(b"\x1b<\x1bc".as_slice()),
             true,
@@ -113,7 +129,9 @@ fn sigterm_restores_the_terminal_during_menu_and_demo_input() {
         wait_for_output(&mut master, &mut output, b"\x1b[c", TIMEOUT);
         assert!(has_bytes(&output, b"\x1b[?1049h"));
         master.write_all(b"\x1b[?63;4;7c").unwrap();
-        master.write_all(keys).unwrap();
+        if let Some(demo) = demo {
+            master.write_all(&open_demo(demo)).unwrap();
+        }
         wait_for_output(&mut master, &mut output, ready, DEMO_READY_TIMEOUT);
         let raw = rustix::termios::tcgetattr(&slave).unwrap();
         assert!(!raw.local_modes.contains(LocalModes::ICANON));
