@@ -52,6 +52,7 @@ use icon::IconFactory;
 const TAB_MIME: &str = "application/x-term41-tab";
 const BTN_LEFT: u32 = 0x110;
 const DRAG_DISPATCH_INTERVAL: Duration = Duration::from_millis(16);
+const DROP_TRANSFER_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct WaylandTabDrag {
     queue: EventQueue<DragState>,
@@ -96,7 +97,7 @@ struct ActiveDrag {
     seat: u32,
     data: wl_data_source::WlDataSource,
     icon: Option<DragIcon>,
-    drop_performed: bool,
+    transfer_deadline: Option<Instant>,
 }
 
 struct CompletedDrag {
@@ -108,10 +109,8 @@ struct CompletedDrag {
 impl WaylandTabDrag {
     pub(super) fn dispatch_deadline(&self) -> Option<Instant> {
         // Events on the extra Wayland queue don't necessarily wake winit.
-        // A GPU present can also read them from the shared socket. Keep
-        // dispatching that queue while the compositor owns the pointer grab.
-        self.state.active.as_ref()?;
-        Some(Instant::now() + DRAG_DISPATCH_INTERVAL)
+        // A GPU present can also read them from the shared socket.
+        self.state.dispatch_deadline(Instant::now())
     }
 
     pub(super) fn new(event_loop: &ActiveEventLoop) -> Option<Self> {
@@ -153,6 +152,7 @@ impl WaylandTabDrag {
             warn!("Wayland tab drag: {error}");
             self.state.cancel();
         }
+        self.state.expire_transfer(Instant::now());
         let _ = self.connection.flush();
         self.state.completed.take()
     }
@@ -206,7 +206,7 @@ impl WaylandTabDrag {
             seat: name,
             data,
             icon,
-            drop_performed: false,
+            transfer_deadline: None,
         });
         let _ = self.connection.flush();
         true
@@ -323,7 +323,7 @@ impl AppHost {
         let Some(dnd) = &mut self.wayland_tab_drag else {
             return false;
         };
-        if !dnd.owns_input(id) {
+        if !dnd.state.owns_input(id) {
             return false;
         }
         match event {
@@ -341,17 +341,6 @@ impl AppHost {
     }
 }
 
-impl WaylandTabDrag {
-    fn owns_input(
-        &self,
-        id: WindowId,
-    ) -> bool {
-        self.state
-            .owner()
-            .is_some_and(|(source, _)| source.id == id)
-    }
-}
-
 fn surface_key(window: &Window) -> Option<usize> {
     let RawWindowHandle::Wayland(handle) = window.window_handle().ok()?.as_raw() else {
         return None;
@@ -364,10 +353,50 @@ impl DragState {
         self.active.as_ref().map(|drag| (drag.source, drag.seat))
     }
 
+    fn owns_input(
+        &self,
+        id: WindowId,
+    ) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|drag| drag.source.id == id && drag.transfer_deadline.is_none())
+    }
+
+    fn dispatch_deadline(
+        &self,
+        now: Instant,
+    ) -> Option<Instant> {
+        let drag = self.active.as_ref()?;
+        let next_poll = now + DRAG_DISPATCH_INTERVAL;
+        Some(
+            drag.transfer_deadline
+                .map_or(next_poll, |at| at.min(next_poll)),
+        )
+    }
+
+    fn expire_transfer(
+        &mut self,
+        now: Instant,
+    ) {
+        if self
+            .active
+            .as_ref()
+            .and_then(|drag| drag.transfer_deadline)
+            .is_some_and(|deadline| now >= deadline)
+        {
+            // With no completion, leave the tab in its source window.
+            self.cancel();
+        }
+    }
+
     fn compositor_cancelled(&mut self) {
         // A pointer release can follow Escape. Only a compositor-confirmed
         // drop can turn cancellation into a drop outside our tab bars.
-        if self.active.as_ref().is_some_and(|drag| drag.drop_performed) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|drag| drag.transfer_deadline.is_some())
+        {
             self.complete(None);
         } else {
             self.cancel();
@@ -416,6 +445,13 @@ impl DragState {
     fn cancel(&mut self) {
         if let Some(drag) = self.active.take() {
             drag.data.destroy();
+            if let Some(offer) = self
+                .seats
+                .get_mut(&drag.seat)
+                .and_then(|seat| seat.offer.take())
+            {
+                offer.offer.destroy();
+            }
         }
     }
 }
@@ -520,7 +556,7 @@ impl Dispatch<wl_pointer::WlPointer, u32> for DragState {
                     && state
                         .active
                         .as_ref()
-                        .is_some_and(|drag| drag.seat == *name && !drag.drop_performed)
+                        .is_some_and(|drag| drag.seat == *name && drag.transfer_deadline.is_none())
                 {
                     state.cancel();
                 }
@@ -647,7 +683,9 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for DragState {
         }
         match event {
             wl_data_source::Event::DndDropPerformed => {
-                state.active.as_mut().unwrap().drop_performed = true;
+                let drag = state.active.as_mut().unwrap();
+                drag.transfer_deadline
+                    .get_or_insert_with(|| Instant::now() + DROP_TRANSFER_TIMEOUT);
             }
             wl_data_source::Event::DndFinished => state.complete(None),
             wl_data_source::Event::Cancelled => state.compositor_cancelled(),
@@ -660,7 +698,7 @@ wayland_client::delegate_noop!(DragState: ignore wl_data_device_manager::WlDataD
 
 #[cfg(test)]
 #[test]
-fn a_pointer_release_ends_an_unconfirmed_wayland_drag() {
+fn wayland_drag_releases_input_on_confirmation_and_stops_polling_after_completion() {
     use std::os::unix::net::UnixStream;
 
     let (client, _server) = UnixStream::pair().unwrap();
@@ -707,7 +745,7 @@ fn a_pointer_release_ends_an_unconfirmed_wayland_drag() {
             seat_name,
             Seat {
                 seat: wl_seat::WlSeat::inert(backend.clone()),
-                device: wl_data_device::WlDataDevice::inert(backend),
+                device: wl_data_device::WlDataDevice::inert(backend.clone()),
                 pointer: None,
                 surface: None,
                 press_serial: Some(1),
@@ -725,8 +763,9 @@ fn a_pointer_release_ends_an_unconfirmed_wayland_drag() {
             seat: seat_name,
             data: data.clone(),
             icon: None,
-            drop_performed: false,
+            transfer_deadline: None,
         });
+        assert!(state.owns_input(source.id));
         if cancel_before_release {
             data_event(&mut state, wl_data_source::Event::Cancelled);
         }
@@ -739,21 +778,49 @@ fn a_pointer_release_ends_an_unconfirmed_wayland_drag() {
         }
     }
 
-    state.active = Some(ActiveDrag {
-        source,
-        tab: TabId(1),
-        seat: seat_name,
-        data: data.clone(),
-        icon: None,
-        drop_performed: false,
-    });
-    data_event(&mut state, wl_data_source::Event::DndDropPerformed);
-    release(&mut state);
-    data_event(&mut state, wl_data_source::Event::Cancelled);
-    assert!(
-        state
-            .completed
-            .take()
-            .is_some_and(|drop| drop.tab == TabId(1) && drop.target.is_none())
-    );
+    for completion in [
+        Some(wl_data_source::Event::Cancelled),
+        Some(wl_data_source::Event::DndFinished),
+        None,
+    ] {
+        state.active = Some(ActiveDrag {
+            source,
+            tab: TabId(1),
+            seat: seat_name,
+            data: data.clone(),
+            icon: None,
+            transfer_deadline: None,
+        });
+        assert!(state.owns_input(source.id));
+        data_event(&mut state, wl_data_source::Event::DndDropPerformed);
+        assert!(!state.owns_input(source.id));
+        release(&mut state);
+        let deadline = state.active.as_ref().unwrap().transfer_deadline.unwrap();
+        let just_before = deadline - DRAG_DISPATCH_INTERVAL / 2;
+        assert_eq!(state.dispatch_deadline(just_before), Some(deadline));
+        state.expire_transfer(just_before);
+        assert!(state.active.is_some());
+
+        if let Some(event) = completion {
+            data_event(&mut state, event);
+            assert!(
+                state
+                    .completed
+                    .take()
+                    .is_some_and(|drop| drop.tab == TabId(1) && drop.target.is_none())
+            );
+        } else {
+            state.seats.get_mut(&seat_name).unwrap().offer = Some(DropOffer {
+                offer: wl_data_offer::WlDataOffer::inert(backend.clone()),
+                surface: 0,
+                position: (0.0, 0.0),
+            });
+            state.expire_transfer(deadline);
+            data_event(&mut state, wl_data_source::Event::DndFinished);
+            assert!(state.completed.is_none());
+            assert!(state.seats[&seat_name].offer.is_none());
+        }
+        assert!(!state.owns_input(source.id));
+        assert_eq!(state.dispatch_deadline(deadline), None);
+    }
 }

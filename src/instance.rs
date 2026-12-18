@@ -149,7 +149,7 @@ impl Default for Admission {
 impl Admission {
     fn close(&mut self) {
         self.closed = true;
-        self.shutdown.notify_one();
+        self.shutdown.notify_waiters();
     }
 
     fn complete(
@@ -524,10 +524,12 @@ async fn serve(
 ) {
     let notify = Arc::new(notify);
     let shutdown = admission.lock().shutdown.clone();
+    let closed = shutdown.notified();
+    tokio::pin!(closed);
     let mut workers: Vec<ClientWorker> = Vec::new();
     while !admission.lock().closed {
         let connection = tokio::select! {
-            _ = shutdown.notified() => break,
+            _ = &mut closed => break,
             connection = accept() => connection,
         };
         match connection {
@@ -623,20 +625,7 @@ async fn serve_launch(
         Ok(bytes)
     })
     .await??;
-    let launch = tokio::task::spawn_blocking(move || serde_json::from_slice(&bytes)).await??;
-    let mut reply = match admit(launch, admission, notify) {
-        None => LaunchReply::Retry,
-        Some((id, mut receiver)) => {
-            let stopped = || io::Error::other("term41 stopped during launch");
-            match tokio::time::timeout_at(id.deadline.into(), &mut receiver).await {
-                Ok(result) => result.map_err(|_| stopped())?,
-                Err(_) => {
-                    admission.lock().complete(id, None, Instant::now());
-                    receiver.try_recv().map_err(|_| stopped())?
-                }
-            }
-        }
-    };
+    let mut reply = launch_request(bytes, admission, notify).await?;
     if let LaunchReply::Failed(message) | LaunchReply::PossiblyStarted(message) = &mut reply {
         // JSON can use six bytes for a single control byte.
         let limit = (MAX_REPLY_BYTES - 128) / 6;
@@ -649,21 +638,72 @@ async fn serve_launch(
     timeout(HANDSHAKE_TIMEOUT, stream.write_all(&frame)).await?
 }
 
-fn admit(
-    launch: Launch,
+async fn launch_request(
+    bytes: Vec<u8>,
     admission: &Mutex<Admission>,
     notify: &impl Fn(LaunchId, Launch) -> bool,
-) -> Option<(LaunchId, oneshot::Receiver<LaunchReply>)> {
+) -> io::Result<LaunchReply> {
+    let received_at = Instant::now();
+    let (deadline, shutdown) = {
+        let state = admission.lock();
+        if state.closed {
+            return Ok(LaunchReply::Retry);
+        }
+        (
+            received_at + state.launch_timeout,
+            state.shutdown.clone().notified_owned(),
+        )
+    };
+    let mut decoding = tokio::task::spawn_blocking(move || serde_json::from_slice(&bytes));
+    let launch = tokio::select! {
+        biased;
+        _ = shutdown => {
+            decoding.abort();
+            return Ok(LaunchReply::Retry);
+        }
+        result = tokio::time::timeout_at(deadline.into(), &mut decoding) => match result {
+            Ok(launch) => launch??,
+            Err(_) => {
+                decoding.abort();
+                return Ok(LaunchStage::Queued.timeout());
+            }
+        },
+    };
+    let (id, mut receiver) = match admit(launch, deadline, admission, notify) {
+        Ok(pending) => pending,
+        Err(reply) => return Ok(reply),
+    };
+    let stopped = || io::Error::other("term41 stopped during launch");
+    match tokio::time::timeout_at(deadline.into(), &mut receiver).await {
+        Ok(result) => result.map_err(|_| stopped()),
+        Err(_) => {
+            admission.lock().complete(id, None, Instant::now());
+            receiver.try_recv().map_err(|_| stopped())
+        }
+    }
+}
+
+fn admit(
+    launch: Launch,
+    deadline: Instant,
+    admission: &Mutex<Admission>,
+    notify: &impl Fn(LaunchId, Launch) -> bool,
+) -> Result<(LaunchId, oneshot::Receiver<LaunchReply>), LaunchReply> {
     // Shutdown and admission must have a single order. The event loop
     // stays alive until it handles every queued launch.
     let (reply_tx, reply_rx) = oneshot::channel();
     let mut state = admission.lock();
     if state.closed {
-        return None;
+        return Err(LaunchReply::Retry);
+    }
+    // The decoder can finish as its timer fires, or admission can be delayed by
+    // the lock.
+    if Instant::now() >= deadline {
+        return Err(LaunchStage::Queued.timeout());
     }
     let id = LaunchId {
         sequence: state.next_id,
-        deadline: Instant::now() + state.launch_timeout,
+        deadline,
     };
     state.next_id += 1;
     state.pending.insert(
@@ -676,9 +716,9 @@ fn admit(
     if !notify(id, launch) {
         state.pending.remove(&id);
         state.close();
-        return None;
+        return Err(LaunchReply::Retry);
     }
-    Some((id, reply_rx))
+    Ok((id, reply_rx))
 }
 
 impl Server {
@@ -1080,6 +1120,72 @@ mod tests {
             elect_in(&dir.0, &request).unwrap(),
             Election::Master(_)
         ));
+    }
+
+    #[test]
+    fn delayed_launch_decoding_is_bounded_by_deadline_and_shutdown() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // Occupy the only blocking worker so the real decoder cannot run.
+            let (release, blocked) = mpsc::channel::<()>();
+            let (started, waiting) = oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = blocked.recv();
+            });
+            waiting.await.unwrap();
+            for shutdown in [false, true] {
+                let admission = Admission {
+                    launch_timeout: if shutdown {
+                        LAUNCH_TIMEOUT
+                    } else {
+                        Duration::from_millis(25)
+                    },
+                    ..Admission::default()
+                };
+                let server = Server {
+                    admission: Arc::new(Mutex::new(admission)),
+                    worker: None,
+                };
+                let bytes = serde_json::to_vec(&launch(1)).unwrap();
+                let notify = |_, _| panic!("delayed request was admitted");
+                let request = launch_request(bytes, &server.admission, &notify);
+                tokio::pin!(request);
+                if shutdown {
+                    std::future::poll_fn(|cx| {
+                        assert!(request.as_mut().poll(cx).is_pending());
+                        std::task::Poll::Ready(())
+                    })
+                    .await;
+                    assert!(server.close_if_idle());
+                }
+                let reply = timeout(HANDSHAKE_TIMEOUT, request).await.unwrap().unwrap();
+                assert!(match reply {
+                    LaunchReply::Retry => shutdown,
+                    LaunchReply::Failed(error) => !shutdown && error.contains("before starting"),
+                    _ => false,
+                });
+                assert!(server.admission.lock().pending.is_empty());
+            }
+            drop(release);
+            blocker.await.unwrap();
+        });
+    }
+
+    #[test]
+    fn a_decoded_launch_cannot_enter_admission_at_its_deadline() {
+        let admission = Mutex::new(Admission::default());
+        let result = admit(launch(1), Instant::now(), &admission, &|_, _| {
+            panic!("expired request was admitted");
+        });
+        assert!(
+            matches!(result, Err(LaunchReply::Failed(error)) if error.contains("before starting"))
+        );
+        assert!(admission.lock().pending.is_empty());
     }
 
     #[test]
