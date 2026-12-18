@@ -768,6 +768,25 @@ impl PathCompletions {
 }
 
 #[cfg(test)]
+#[track_caller]
+fn start_test_scan(
+    paths: &mut PathCompletions,
+    now: Instant,
+) -> std::sync::mpsc::Receiver<(TabId, u64, PathCompletionResult)> {
+    let (send, receive) = std::sync::mpsc::channel();
+    paths
+        .start(
+            now,
+            PathCompletionRequest::scan_until_cached,
+            move |id, generation, result| {
+                send.send((id, generation, result)).unwrap();
+            },
+        )
+        .unwrap();
+    receive
+}
+
+#[cfg(test)]
 #[test]
 fn path_scan_reuses_a_listing_without_extending_its_refresh_deadline() {
     let dir = tempfile::tempdir().unwrap();
@@ -782,16 +801,7 @@ fn path_scan_reuses_a_listing_without_extending_its_refresh_deadline() {
     let id = TabId(1);
     let run = |paths: &mut PathCompletions| {
         let now = paths.scan_at.unwrap();
-        let (send, receive) = std::sync::mpsc::channel();
-        paths
-            .start(
-                now,
-                PathCompletionRequest::scan_until_cached,
-                move |id, generation, result| {
-                    send.send((id, generation, result)).unwrap();
-                },
-            )
-            .unwrap();
+        let receive = start_test_scan(paths, now);
         let (id, generation, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(!result.scan_failed() && !result.is_empty());
         assert!(paths.finish(id, generation, result, now));
@@ -846,16 +856,7 @@ fn a_path_scan_can_recover_without_changing_the_request() {
     paths.update(id, Some(request.clone()));
     for _ in 0..MAX_PATH_SCAN_FAILURES {
         let now = paths.scan_at.unwrap();
-        let (send, receive) = std::sync::mpsc::channel();
-        paths
-            .start(
-                now,
-                PathCompletionRequest::scan_until_cached,
-                move |id, generation, result| {
-                    send.send((id, generation, result)).unwrap();
-                },
-            )
-            .unwrap();
+        let receive = start_test_scan(&mut paths, now);
         let (id, generation, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(result.scan_failed());
         assert!(paths.finish(id, generation, result, now));
@@ -890,21 +891,12 @@ fn a_path_scan_can_recover_without_changing_the_request() {
         apply_input(&mut editor, EditorInput::Complete, &retry_settings),
         commands41::EditOutcome::CompletionPending
     );
-    let (send, receive) = std::sync::mpsc::channel();
-    paths
-        .start(
-            now,
-            PathCompletionRequest::scan_until_cached,
-            move |id, generation, result| {
-                send.send((id, generation, result)).unwrap();
-            },
-        )
-        .unwrap();
+    let receive = start_test_scan(&mut paths, now);
     let (id, generation, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(!result.scan_failed());
-    assert!(paths.finish(id, generation, result, Instant::now()));
+    assert!(paths.finish(id, generation, result, now));
     let recovered_settings = EditorSettings {
-        path_completion: paths.source(id),
+        path_completion: paths.source_at(id, now),
         ..settings
     };
     assert_eq!(
@@ -939,20 +931,11 @@ fn a_path_scan_refreshes_after_a_rename_without_resetting_an_active_cycle() {
     let request = editor.path_completion_request(&settings).unwrap();
     paths.update(id, Some(request.clone()));
     let now = Instant::now();
-    let (send, receive) = std::sync::mpsc::channel();
-    paths
-        .start(
-            now,
-            PathCompletionRequest::scan_until_cached,
-            move |id, generation, result| {
-                send.send((id, generation, result)).unwrap();
-            },
-        )
-        .unwrap();
+    let receive = start_test_scan(&mut paths, now);
     let (id, generation, result) = receive.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(paths.finish(id, generation, result, now));
-    assert!(paths.scan_at.is_some_and(|at| at > Instant::now()));
-    settings.path_completion = paths.source(id);
+    assert_eq!(paths.scan_at, Some(now + PATH_COMPLETION_REFRESH));
+    settings.path_completion = paths.source_at(id, now);
     assert_eq!(
         editor.displayed_view(&settings).completion.as_deref(),
         Some("d")
@@ -973,16 +956,7 @@ fn a_path_scan_refreshes_after_a_rename_without_resetting_an_active_cycle() {
         apply_input(&mut fresh_editor, EditorInput::Complete, &settings),
         commands41::EditOutcome::CompletionPending,
     );
-    let (send, receive) = std::sync::mpsc::channel();
-    paths
-        .start(
-            refresh_at,
-            PathCompletionRequest::scan_until_cached,
-            move |id, generation, result| {
-                send.send((id, generation, result)).unwrap();
-            },
-        )
-        .unwrap();
+    let receive = start_test_scan(&mut paths, refresh_at);
     settings.path_completion = paths.source_at(id, refresh_at);
     assert_eq!(
         apply_input(&mut fresh_editor, EditorInput::Complete, &settings),
@@ -1397,17 +1371,8 @@ mod tests {
         editor_key(&mut second, &settings_two, Key::Character("e".into()));
         paths.update(second_tab, second.path_completion_request(&settings_two));
         assert_eq!(second.view(&settings_two).text, "cat ./be");
-        let (send, receive) = mpsc::channel();
         let now = Instant::now();
-        paths
-            .start(
-                now,
-                PathCompletionRequest::scan_until_cached,
-                move |id, generation, result| {
-                    send.send((id, generation, result)).unwrap();
-                },
-            )
-            .unwrap();
+        let receive = start_test_scan(&mut paths, now);
         let next = receive.recv_timeout(timeout).unwrap();
         assert_eq!(next.0, second_tab);
         release.send(()).unwrap();
@@ -1416,7 +1381,7 @@ mod tests {
         assert!(!paths.finish(id, generation, result, now));
         assert!(paths.finish(next.0, next.1, next.2, now));
 
-        settings_two.path_completion = paths.source(second_tab);
+        settings_two.path_completion = paths.source_at(second_tab, now);
         let view = command_editor_view(&mut second, &settings_two, false).unwrap();
         assert_eq!(view.completion.as_deref(), Some("ta.txt"));
         editor_key(&mut second, &settings_two, Key::Named(NamedKey::ArrowRight));
