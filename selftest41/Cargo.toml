@@ -15,14 +15,14 @@ image41              = { workspace = true, features = ["oxideav"] }
 terminal41.workspace = true
 
 [target."cfg(unix)".dependencies]
-rustix              = { version = "1.1.6", features = ["event", "std"] }
+rustix              = { workspace = true, features = ["event", "std"] }
 signal-hook         = { version = "0.4.6", default-features = false }
 terminput           = "0.5.16"
 terminput-crossterm = "0.4.12"
 
 [target."cfg(unix)".dev-dependencies]
 pty-pipe41 = { workspace = true, features = ["test-support"] }
-rustix     = { version = "1.1.6", features = ["process", "pty", "termios"] }
+rustix     = { workspace = true, features = ["process", "pty", "termios"] }
 
 [lints]
 workspace = true

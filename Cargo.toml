@@ -29,6 +29,8 @@ members = [
 ]
 
 [workspace.dependencies]
+arc-swap             = "1.9.5"
+atomic_refcell       = "0.1.14"
 base64               = "0.23.1"
 bitflags             = "2.13.2"
 clip41               = { path = "clip41" }
@@ -37,11 +39,15 @@ config41             = { path = "config41" }
 dirs                 = "7.0.0"
 flate2               = "1.1.11"
 font41               = { path = "font41" }
+fontdb               = "0.24.0"
+getrandom            = "0.4.4"
+harfrust             = "0.16.2"
 history41            = { path = "history41" }
 hooks41              = { path = "hooks41" }
 icu_properties       = "2.4.0"
 image41              = { path = "image41", default-features = false }
 infer                = { version = "0.22.0", default-features = false }
+libc                 = "0.2.191"
 log                  = "0.4.35"
 nucleo-matcher       = "0.3.1"
 palette              = {
@@ -59,13 +65,18 @@ pty-pipe41           = { path = "pty-pipe41" }
 renderer-hw41        = { path = "renderer-hw41" }
 renderer-sw41        = { path = "renderer-sw41" }
 renderer41           = { path = "renderer41" }
+runtime41            = { path = "runtime41", version = "0.3.1" }
 rusqlite             = { version = "0.44.0", features = ["bundled"] }
+rustix               = "1.1.6"
 serde                = { version = "1.0.230", features = ["derive"] }
+serde_json           = "1.0.157"
 shellhist41          = { path = "shellhist41" }
 smol_str             = { version = "0.3.7", features = ["serde"] }
+tempfile             = "3.27.0"
 terminal41           = { path = "terminal41" }
 tether-map           = "0.2.1"
 thiserror            = "2.0.21"
+tokio                = "1.54.2"
 tracing              = "0.1.44"
 triple_buffer        = "9.0.1"
 unicode-segmentation = "1.14.0"
@@ -73,6 +84,7 @@ unicode-width        = "0.2.3"
 utils41              = { path = "utils41" }
 vte-mode41           = { path = "vte-mode41" }
 vtepp                = { path = "vtepp" }
+windows-sys          = "0.101.0"
 winit                = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
 
 [workspace.lints.clippy]
@@ -97,7 +109,7 @@ harness = false
 name    = "vte_parse"
 
 [dependencies]
-arc-swap                       = "1.9.5"
+arc-swap.workspace             = true
 bitflags.workspace             = true
 cfg-if                         = "1.0.5"
 clip41.workspace               = true
@@ -106,9 +118,9 @@ config41.workspace             = true
 dirs.workspace                 = true
 flate2.workspace               = true
 font41.workspace               = true
-fontdb                         = "0.24.0"
-getrandom                      = "0.4.4"
-harfrust                       = "0.16.2"
+fontdb.workspace               = true
+getrandom.workspace            = true
+harfrust.workspace             = true
 history41.workspace            = true
 hooks41.workspace              = true
 image41.workspace              = true
@@ -124,15 +136,15 @@ renderer-hw41                  = { workspace = true, optional = true }
 renderer-sw41.workspace        = true
 renderer41.workspace           = true
 rfd                            = "0.18.0"
-runtime41                      = { path = "runtime41", version = "0.3.1" }
+runtime41.workspace            = true
 serde.workspace                = true
-serde_json                     = "1.0.157"
+serde_json.workspace           = true
 shellhist41.workspace          = true
 smol_str.workspace             = true
-tempfile                       = "3.27.0"
+tempfile.workspace             = true
 terminal41.workspace           = true
 time                           = { version = "0.3.55", features = ["formatting", "local-offset", "macros"] }
-tokio                          = { version = "1.54.2", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio                          = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tracing.workspace              = true
 tracing-appender               = "0.2.5"
 tracing-subscriber             = { version = "0.3.23", features = ["env-filter"] }
@@ -164,10 +176,10 @@ objc2-app-kit    = { version = "0.3.2", default-features = false, features = ["N
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSGeometry", "NSObjCRuntime", "NSRunLoop", "std"] }
 
 [target."cfg(unix)".dependencies]
-rustix = { version = "1.1.6", features = ["event", "fs", "process"] }
+rustix = { workspace = true, features = ["event", "fs", "process"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_System_RemoteDesktop", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [features]
 default                  = ["hardware-accelerated", "oxideav", "vulkan", "wayland-data-control"]
