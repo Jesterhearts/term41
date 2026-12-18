@@ -229,8 +229,7 @@ pub(super) fn shell_command(
         _ => None,
     };
     let (mut command, hooks) = if let Some(argv) = argv {
-        let search_path = path.unwrap_or(default_exec_path());
-        let mut command = Command::new(resolve_executable(&argv[0], &dir, Some(search_path))?);
+        let mut command = Command::new(resolve_executable(&argv[0], &dir, path)?);
         command.arg0(&argv[0]).args(&argv[1..]);
         env.entry("SHELL".into())
             .or_insert_with(|| account_shell().into_os_string());
@@ -319,10 +318,11 @@ fn resolve_executable(
         })?;
         return Ok(candidate);
     }
+    // Only an absent PATH uses the default. An empty PATH searches the launch
+    // directory.
+    let path = path.unwrap_or(default_exec_path());
     let mut failure = io::ErrorKind::NotFound;
-    if !exe.is_empty()
-        && let Some(path) = path
-    {
+    if !exe.is_empty() {
         for entry in std::env::split_paths(path) {
             let candidate = dir.join(entry).join(exe);
             match executable(&candidate) {
@@ -447,6 +447,47 @@ mod tests {
         .unwrap();
         let mut child = spawn(command, slave, None).unwrap();
         assert_eq!(child.wait().unwrap().code(), Some(1));
+    }
+
+    #[test]
+    fn shell_and_explicit_program_use_same_path_lookup() {
+        let cwd = tempfile::tempdir().unwrap();
+        let local_bash = cwd.path().join("bash");
+        std::os::unix::fs::symlink("/bin/sh", &local_bash).unwrap();
+
+        for (path, shell_name) in [(None, "sh"), (Some(OsStr::new("")), "bash")] {
+            let mut environment = vec![("SHELL".into(), shell_name.into())];
+            environment.extend(path.map(|path| ("PATH".into(), path.to_owned())));
+            let (explicit, _) = shell_command(
+                Some(LaunchCommand::Argv(vec![shell_name.into()])),
+                false,
+                Some(&environment),
+                Some(cwd.path()),
+            )
+            .unwrap();
+            assert_eq!(
+                explicit.get_program() == local_bash.as_os_str(),
+                path.is_some()
+            );
+            for enable_hooks in [false, true] {
+                let (shell, hooks) =
+                    shell_command(None, enable_hooks, Some(&environment), Some(cwd.path()))
+                        .unwrap();
+                assert_eq!(shell.get_program(), explicit.get_program(), "PATH={path:?}");
+                assert_eq!(
+                    hooks.is_some(),
+                    enable_hooks && path.is_some(),
+                    "PATH={path:?}"
+                );
+                assert_eq!(
+                    shell
+                        .get_envs()
+                        .find(|(key, _)| *key == "PATH")
+                        .and_then(|(_, value)| value),
+                    path
+                );
+            }
+        }
     }
 
     #[test]
