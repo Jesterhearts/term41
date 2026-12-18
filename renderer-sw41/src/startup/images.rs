@@ -206,6 +206,12 @@ fn blit_scaled_rgba(
             let span = shrinking.span(dst);
             let sample = |other| {
                 let [x, y] = orient([span, other], shrinks_y);
+                #[cfg(test)]
+                MIXED_SOURCE_READS.with(|reads| {
+                    let columns = (x[1].ceil() - x[0].floor()) as usize;
+                    let rows = (y[1].ceil() - y[0].floor()) as usize;
+                    reads.set(reads.get() + columns * rows);
+                });
                 sample_area(area_pixels, stride, x, y)
             };
             let mut bands = [None; 2];
@@ -301,7 +307,7 @@ fn orient<T>(
 
 fn sample_enlarged_band(
     [start, end]: [f64; 2],
-    [shrink_start, shrink_end]: [f64; 2],
+    shrink_span: [f64; 2],
     bands: &mut [Option<(usize, AreaSample)>; 2],
     sample: &impl Fn([f64; 2]) -> AreaSample,
 ) -> [u8; 4] {
@@ -328,9 +334,13 @@ fn sample_enlarged_band(
         return sample([start, end]).straight_rgba();
     }
     let weights = [split - start, end - split];
-    let pixels_per_band = shrink_end.ceil() - shrink_start.floor();
-    mix_area_bands([band(first), band(first + 1)], weights, pixels_per_band)
+    mix_area_bands([band(first), band(first + 1)], weights, shrink_span)
         .unwrap_or_else(|| sample([start, end]).straight_rgba())
+}
+
+#[cfg(test)]
+thread_local! {
+    static MIXED_SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn sample_bilinear_rgba(
@@ -680,6 +690,56 @@ mod tests {
                     "{vertical} at {i}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn mixed_scaling_reuses_integral_bands_at_exact_rounding_ties() {
+        for vertical in [false, true] {
+            let [width, height] = orient([8, 1024], vertical);
+            let [source_width, source_height] = orient([8192, 2], vertical);
+            let pixels: Vec<_> = (0..source_width * source_height)
+                .map(|index| {
+                    let [along, _] = orient([index % source_width, index / source_width], vertical);
+                    if along % 2 == 0 {
+                        [0, 0, 0, 255]
+                    } else {
+                        [255; 4]
+                    }
+                })
+                .collect();
+            let mut buffer = vec![0; width * height];
+            MIXED_SOURCE_READS.with(|reads| reads.set(0));
+            blit_scaled_rgba(
+                &mut buffer,
+                width,
+                height,
+                [0.0, 0.0, width as f32, height as f32],
+                0.0,
+                0.0,
+                width as f32,
+                height as f32,
+                source_width,
+                source_height,
+                [0, 0, source_width, source_height],
+                pixels.as_flattened(),
+                1.0,
+            );
+            assert_eq!(MIXED_SOURCE_READS.with(|reads| reads.get()), pixels.len());
+
+            for (index, &pixel) in buffer.iter().enumerate() {
+                let [along, across] = orient([index % width, index / width], vertical);
+                let shrink = source_span(along as f64, 8192, 8.0);
+                let center = ((across as f64 + 0.5) * (2.0 / 1024.0) - 0.5).clamp(0.0, 1.0);
+                let [x, y] = orient([shrink, [center, center + 1.0]], vertical);
+                let [r, g, b, a] = sample_area(&pixels, source_width, x, y).straight_rgba();
+                assert_eq!(
+                    pixel,
+                    blend_rgba_over(0, r, g, b, a),
+                    "{vertical} at {index}"
+                );
+            }
+            assert!(buffer.iter().all(|&pixel| pixel == 0x808080));
         }
     }
 

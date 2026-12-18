@@ -57,9 +57,10 @@ impl AreaSample {
 /// summation order, the caller must sample the full footprint instead.
 pub fn mix_area_bands(
     [first, second]: [AreaSample; 2],
-    [first_weight, second_weight]: [f64; 2],
-    pixels_per_band: f64,
+    weights: [f64; 2],
+    [start, end]: [f64; 2],
 ) -> Option<[u8; 4]> {
+    let [first_weight, second_weight] = weights;
     let mix = |a, b| a * first_weight + b * second_weight;
     let alpha = mix(first.weighted_alpha, second.weighted_alpha);
     if alpha == 0.0 {
@@ -72,14 +73,37 @@ pub fn mix_area_bands(
 
     // All terms are nonnegative. Allow for rounding in both accumulation
     // orders and in the final divisions, with channels at most 255.
+    let pixels_per_band = end.ceil() - start.floor();
     let tolerance = 4096.0 * f64::EPSILON * (pixels_per_band + 1.0);
     if channels
         .iter()
         .any(|channel| (channel.fract() - 0.5).abs() <= tolerance)
+        && !(start == start.floor()
+            && end == end.floor()
+            && integral_band_mix_is_exact(pixels_per_band, weights))
     {
         return None;
     }
     Some(channels.map(|channel| channel.round() as u8))
+}
+
+fn integral_band_mix_is_exact(
+    pixels_per_band: f64,
+    weights: [f64; 2],
+) -> bool {
+    // Full pixels contribute integers no larger than 255 * 255. If both
+    // weights fit on a common power-of-two grid and the largest possible sum
+    // fits in the f64 significand on that grid, neither summation order can
+    // introduce rounding before the channel divisions.
+    let max_sum = (pixels_per_band * 65_025.0) as u64;
+    let bits = u64::BITS - max_sum.leading_zeros();
+    let Some(grid_bits) = f64::MANTISSA_DIGITS.checked_sub(bits) else {
+        return false;
+    };
+    let [first, second] = weights;
+    let grid = (1u64 << grid_bits) as f64;
+    let [first, second] = [first * grid, second * grid];
+    first + second == grid && first.fract() == 0.0 && second.fract() == 0.0
 }
 
 /// Average the area covered by the spans, weighting each color by its alpha.
