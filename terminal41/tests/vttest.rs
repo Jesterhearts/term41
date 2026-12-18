@@ -176,7 +176,7 @@ fn ed_2_erases_entire_screen() {
     t.process(b"\x1b#8");
     t.process(b"\x1b[2J");
     for row in 0..24 {
-        assert_eq!(t.cell_char(row, 0), ' ');
+        assert_eq!(t.row_text(row), " ".repeat(80), "row {row}");
     }
 }
 

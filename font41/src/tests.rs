@@ -74,10 +74,15 @@ fn shaped_glyphs_rasterize() {
             if cell == " " {
                 continue;
             }
+            assert_ne!(
+                sg.font_index,
+                rasterize::MISSING_FONT_INDEX,
+                "{cell:?} in {text:?}"
+            );
             let raster = fs.rasterize_glyph(sg.font_index, sg.glyph_id, sg.cells_wide as u32);
             assert!(
-                raster.width > 0 && raster.height > 0,
-                "glyph {} for {cell:?} at col {} in {text:?} must rasterize, got {}x{}",
+                raster.ink_rows().is_some(),
+                "glyph {} for {cell:?} at col {} in {text:?} has no ink in {}x{} bitmap",
                 sg.glyph_id,
                 sg.col,
                 raster.width,

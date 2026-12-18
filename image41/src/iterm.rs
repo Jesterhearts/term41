@@ -401,12 +401,7 @@ mod tests {
         let cmd = chunks.finish(PAYLOAD_LIMIT).expect("finish ok");
         assert!(cmd.inline);
         assert_eq!(cmd.width, Dimension::Cells(10));
-        // The payload is the decoded PNG file - not empty and begins with
-        // the PNG magic number so we know we reassembled the right bytes.
-        assert_eq!(
-            &cmd.payload[..8],
-            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]
-        );
+        assert_eq!(cmd.payload, BASE64.decode(RED_PIXEL_PNG_B64).unwrap());
     }
 
     #[test]
