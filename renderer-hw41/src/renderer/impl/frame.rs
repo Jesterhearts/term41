@@ -961,33 +961,26 @@ fn submit_image_pass(
         return false;
     };
 
-    // Batches stay in back-to-front order. Submit earlier draws before
-    // overwriting the streaming page so translucent overlaps keep that order.
+    // Encode each overwrite between the previous and next uses of the streaming
+    // page. Queue order keeps the draws in back-to-front order across
+    // submissions.
     let ranges = &image_upload.ranges;
     let mut start = 0;
     while start < ranges.len() {
         let page_index = ranges[start].page_index;
         let (end, overflow) = if ImageAtlas::is_overflow(page_index) {
-            let _overflow =
-                tracing::trace_span!(target: "term41_render", "flush_image_batch").entered();
-            let next_encoder = scene
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-            let commands = std::mem::replace(encoder, next_encoder).finish();
-            let Some(submission_index) = scene.queue.submit([commands]) else {
-                return false;
-            };
-            if let Err(error) = scene.device.poll(wgpu::PollType::Wait {
-                submission_index: Some(submission_index),
-                timeout: None,
-            }) {
-                warn!("could not submit inline image batch: {error}");
+            if let Err(error) = scene.image_atlas.wait_for_overflow_capacity(scene.device) {
+                warn!("could not reclaim inline image upload capacity: {error}");
                 return false;
             }
-            (
-                start + 1,
-                Some(scene.image_atlas.upload_overflow(scene.queue, page_index)),
-            )
+            let Some(bind_group) =
+                scene
+                    .image_atlas
+                    .encode_overflow_upload(scene.device, encoder, page_index)
+            else {
+                return false;
+            };
+            (start + 1, Some(bind_group))
         } else {
             let cached = ranges[start..]
                 .iter()
@@ -1001,14 +994,30 @@ fn submit_image_pass(
         pass.set_vertex_buffer(0, vertex_buffer.slice(..));
         pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         for range in &ranges[start..end] {
-            let bind_group =
-                overflow.unwrap_or_else(|| scene.image_atlas.bind_group(range.page_index).unwrap());
+            let Some(bind_group) =
+                overflow.or_else(|| scene.image_atlas.bind_group(range.page_index))
+            else {
+                return false;
+            };
             pass.set_bind_group(1, bind_group, &[]);
             pass.draw_indexed(
                 range.index_start..range.index_start + range.index_count,
                 0,
                 0..1,
             );
+        }
+        drop(pass);
+        if overflow.is_some() {
+            let _overflow =
+                tracing::trace_span!(target: "term41_render", "flush_image_batch").entered();
+            let next_encoder = scene
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+            let commands = std::mem::replace(encoder, next_encoder).finish();
+            let Some(submission) = scene.queue.submit([commands]) else {
+                return false;
+            };
+            scene.image_atlas.record_overflow_submission(submission);
         }
         start = end;
     }

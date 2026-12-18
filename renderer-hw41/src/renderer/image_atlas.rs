@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::VecDeque;
 use std::num::NonZeroUsize;
 
+use atomic_refcell::AtomicRefCell;
 use evictor::Lru;
 use image41::DecodedImage;
 use renderer41::TabId;
@@ -17,6 +19,8 @@ use crate::renderer::shelf::ShelfPacker;
 pub const IMAGE_ATLAS_SIZE: u32 = 2048;
 const MAX_ATLAS_PAGES: usize = 12;
 const CACHE_CAPACITY: usize = 256;
+// Each submission can hold one page of staging data (at most 16 MiB).
+const MAX_OVERFLOW_SUBMISSIONS: usize = 4;
 
 /// Image ids are terminal-local, but the atlas is shared by all tabs.
 /// Keep each component intact: kitty virtual placements use full-width ids.
@@ -134,6 +138,7 @@ pub struct ImageAtlas {
     frame_tiles: HashMap<ImageKey, ImageTile>,
     overflow_page: Option<ImageAtlasPage>,
     overflow_tiles: Vec<OverflowTile>,
+    overflow_submissions: AtomicRefCell<VecDeque<wgpu::SubmissionIndex>>,
 }
 
 pub(super) struct ImageAtlasResources {
@@ -175,6 +180,9 @@ impl ImageAtlas {
             frame_tiles: HashMap::new(),
             overflow_page: None,
             overflow_tiles: Vec::new(),
+            overflow_submissions: AtomicRefCell::new(VecDeque::with_capacity(
+                MAX_OVERFLOW_SUBMISSIONS,
+            )),
         }
     }
 
@@ -211,27 +219,92 @@ impl ImageAtlas {
         page_index >= MAX_ATLAS_PAGES
     }
 
-    pub fn upload_overflow(
+    pub fn wait_for_overflow_capacity(
         &self,
-        queue: &wgpu::Queue,
+        device: &wgpu::Device,
+    ) -> Result<(), wgpu::PollError> {
+        // Keep the limit across frames, including when the last frame did not
+        // finish presenting. Waiting for the oldest upload leaves newer draws
+        // queued.
+        let mut submissions = self.overflow_submissions.borrow_mut();
+        if submissions.len() == MAX_OVERFLOW_SUBMISSIONS {
+            device.poll(wgpu::PollType::Wait {
+                submission_index: submissions.front().cloned(),
+                timeout: None,
+            })?;
+            submissions.pop_front();
+        }
+        Ok(())
+    }
+
+    pub fn record_overflow_submission(
+        &self,
+        submission: wgpu::SubmissionIndex,
+    ) {
+        let mut submissions = self.overflow_submissions.borrow_mut();
+        debug_assert!(submissions.len() < MAX_OVERFLOW_SUBMISSIONS);
+        submissions.push_back(submission);
+    }
+
+    pub fn encode_overflow_upload(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
         page_index: usize,
-    ) -> &wgpu::BindGroup {
-        let page = self.overflow_page.as_ref().unwrap();
-        let tile = &self.overflow_tiles[page_index - MAX_ATLAS_PAGES];
+    ) -> Option<&wgpu::BindGroup> {
+        let page = self.overflow_page.as_ref()?;
+        let tile = self
+            .overflow_tiles
+            .get(page_index.checked_sub(MAX_ATLAS_PAGES)?)?;
         let pixels = ImagePixels {
             image: &tile.image,
             frame_index: tile.frame_index,
             source: tile.source,
             sampled_size: tile.sampled_size,
         };
-        upload_tile(
-            queue,
-            &page.texture,
-            overflow_allocation(&tile.region),
-            &tile.region,
-            &pixels,
+        let rgba = tile_rgba(&tile.region, &pixels);
+        let width = tile.region.upload_width();
+        let height = tile.region.upload_height();
+        let row_bytes = width * 4;
+        let padded_row_bytes = row_bytes.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        // MAP_WRITE makes the upload buffer directly mappable so unmap does
+        // not enqueue a separate wgpu staging upload ahead of this encoder.
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inline_image_overflow_staging"),
+            size: u64::from(padded_row_bytes) * u64::from(height),
+            usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        {
+            let mut mapped = staging.slice(..).get_mapped_range_mut().ok()?;
+            for (row, src) in rgba.chunks_exact(row_bytes as usize).enumerate() {
+                let start = row * padded_row_bytes as usize;
+                mapped.slice(start..start + src.len()).copy_from_slice(src);
+            }
+        }
+        staging.unmap();
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row_bytes),
+                    rows_per_image: None,
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &page.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
         );
-        &page.bind_group
+        Some(&page.bind_group)
     }
 
     pub fn ensure_tile(

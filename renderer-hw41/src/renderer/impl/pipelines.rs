@@ -750,6 +750,8 @@ mod tests {
         use super::super::uploads::RendererUploads;
         use super::super::uploads::upload_image_geometry;
         use crate::renderer::image_atlas::IMAGE_ATLAS_SIZE;
+        use crate::renderer::image_atlas::ImagePixels;
+        use crate::renderer::image_atlas::ImageSourceId;
 
         let (device, queue) = crate::graphics_device();
         let (screen_layout, screen) = test_screen(&device, 7);
@@ -757,7 +759,25 @@ mod tests {
         let glyph_atlas = GlyphAtlas::new(&device);
         let mut image_atlas = ImageAtlas::new(&device);
         if stream_images {
-            image_atlas.set_page_limit(0);
+            image_atlas.set_page_limit(1);
+            // Pin the only cache page so the visible images reuse one streaming
+            // page.
+            let side = IMAGE_ATLAS_SIZE;
+            let filler = image41::DecodedImage::single_frame(
+                side,
+                side,
+                vec![0; (side * side * 4) as usize],
+            );
+            let pixels =
+                ImagePixels::new(&filler, 0, [0, 0, side, side], [side as f32; 2]).unwrap();
+            let tile = image_atlas.ensure_tile(
+                &device,
+                &queue,
+                (renderer41::TabId(1), ImageSourceId::Inline(0)),
+                &pixels,
+                &pixels.regions().next().unwrap(),
+            );
+            assert_eq!(tile.page_index, 0);
         }
         let (
             FgPipeline(glyph),
@@ -862,14 +882,19 @@ mod tests {
             clip_cell: Some((0, 0)),
             ..solid_image(4, 0, tiled_width, 1, purple_half_alpha)
         };
-        let images = [
+        let mut images = vec![
             solid_image(1, 1, 5, -1_073_741_825, red),
             solid_image(2, 3, 2, -1_073_741_824, green),
             solid_image(5, 0, 2, 1, blue_half_alpha),
             tiled_purple,
             solid_image(3, 0, 2, 0, green),
         ];
-        let mut ordered_images = images.each_ref();
+        if stream_images {
+            // Cross the in-flight limit in one pass. These layers leave the
+            // opaque green base unchanged but must precede purple and blue.
+            images.extend((6..10).map(|id| solid_image(id, 0, 2, 0, [0, 255, 0, 128])));
+        }
+        let mut ordered_images: Vec<_> = images.iter().collect();
         let layers = order_image_layers(&mut ordered_images, &layout);
         for (subpixel_clip, visible) in [
             (ClipRect { right: 1.5, ..clip }, false),
@@ -910,7 +935,7 @@ mod tests {
         let deep = image_geometry(layers.behind_background);
         let middle = image_geometry(layers.between_background_and_text);
         let over = image_geometry(layers.above_text);
-        assert_eq!(over.batches.len(), if stream_images { 4 } else { 1 });
+        assert_eq!(over.batches.len(), if stream_images { 8 } else { 1 });
         let mut uploads = RendererUploads::default();
         upload_image_geometry(&device, &queue, &mut uploads.under_image, &deep);
 
@@ -1097,7 +1122,7 @@ mod tests {
         });
         let mut encoder = scene.device.create_command_encoder(&Default::default());
         encoder.clear_buffer(&buffer, 0, None);
-        // The first overflow tile flushes this encoder. The destroyed buffer
+        // The first overflow draw submits this encoder. The destroyed buffer
         // makes that submission fail while leaving the queue and target valid.
         buffer.destroy();
         let errors = scene.device.push_error_scope(wgpu::ErrorFilter::Validation);
