@@ -25,6 +25,7 @@ use renderer41::text::raster_terminal_glyph_y;
 use renderer41::text::terminal_ink_rows;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
+use terminal41::selection::CapturedSelection;
 
 use super::AtlasMiss;
 use super::CursorRenderState;
@@ -50,10 +51,13 @@ pub(super) fn apply_terminal_snapshot_rows(
     tab_id: TabId,
     snap: &TermSnapshot,
     block_y_offset_rows: u32,
+    selection: Option<&Arc<CapturedSelection>>,
 ) {
     let layout_changed = renderer.terminal_block_y_offset_rows != block_y_offset_rows;
     renderer.terminal_block_y_offset_rows = block_y_offset_rows;
-    let changes = renderer.terminal_rows.update(tab_id, snap);
+    let changes = renderer
+        .terminal_rows
+        .update_with_selection(tab_id, snap, selection);
     let reset = matches!(changes, RowChanges::Reset);
     if let RowChanges::Updated(indices) = changes {
         for &index in indices {

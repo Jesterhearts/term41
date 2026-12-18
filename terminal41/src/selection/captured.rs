@@ -272,26 +272,36 @@ impl CapturedSelection {
         snapshot: &mut TermSnapshot,
     ) {
         for row in &mut snapshot.rows {
-            let Some(metadata) = row.selection_row.as_ref() else {
-                continue;
-            };
-            let text_row = metadata.text_row(row);
-            let columns_per_cell = u32::from(row.line_attr.text_layout().0.columns_per_cell());
-            let mask: Vec<_> = (0..row.selected.len())
-                .map(|col| {
-                    let (offset, col) = text_row.text_hit(col as u32 * columns_per_cell);
-                    self.text.is_some()
-                        && !row.block_separator
-                        && metadata
-                            .row
-                            .checked_sub(u64::from(offset))
-                            .is_some_and(|row| self.selection.contains(SelectionPoint { row, col }))
-                })
-                .collect();
-            if row.selected != mask {
+            if let Some(mask) = self.highlight_mask(row)
+                && row.selected != mask
+            {
                 Arc::make_mut(row).selected = mask;
             }
         }
+    }
+
+    /// Return the captured highlight mask for a document row, if applicable.
+    pub fn highlight_mask(
+        &self,
+        row: &RowSnapshot,
+    ) -> Option<Vec<bool>> {
+        let metadata = row.selection_row.as_ref()?;
+        if self.text.is_none() || row.block_separator {
+            return Some(vec![false; row.selected.len()]);
+        }
+        let text_row = metadata.text_row(row);
+        let columns_per_cell = u32::from(row.line_attr.text_layout().0.columns_per_cell());
+        Some(
+            (0..row.selected.len())
+                .map(|col| {
+                    let (offset, col) = text_row.text_hit(col as u32 * columns_per_cell);
+                    metadata
+                        .row
+                        .checked_sub(u64::from(offset))
+                        .is_some_and(|row| self.selection.contains(SelectionPoint { row, col }))
+                })
+                .collect(),
+        )
     }
 }
 

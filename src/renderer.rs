@@ -43,8 +43,6 @@ use renderer41::frame_state::TerminalFrameMode;
 #[cfg(not(any(feature = "hardware-accelerated", test)))]
 use renderer41::frame_state::apply_sticky_prompt;
 #[cfg(feature = "hardware-accelerated")]
-use renderer41::frame_state::captured_selection_changed;
-#[cfg(feature = "hardware-accelerated")]
 use renderer41::frame_state::terminal_cursor_blinks;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
@@ -240,8 +238,6 @@ pub struct RenderHost {
     last_rendered_tab_id: Option<TabId>,
     #[cfg(feature = "hardware-accelerated")]
     terminal_area_suspended: bool,
-    #[cfg(feature = "hardware-accelerated")]
-    painted_captured_selection: Option<Arc<terminal41::selection::CapturedSelection>>,
     #[cfg(feature = "hardware-accelerated")]
     tab_spark_visible: bool,
     #[cfg(feature = "hardware-accelerated")]
@@ -758,8 +754,6 @@ impl RenderHost {
             last_rendered_tab_id: None,
             #[cfg(feature = "hardware-accelerated")]
             terminal_area_suspended: false,
-            #[cfg(feature = "hardware-accelerated")]
-            painted_captured_selection: None,
             #[cfg(feature = "hardware-accelerated")]
             tab_spark_visible: false,
             #[cfg(feature = "hardware-accelerated")]
@@ -2073,6 +2067,7 @@ impl RenderHost {
             None,
             false,
             Instant::now(),
+            None,
         );
         if presented.is_some() {
             self.record_empty_presentation();
@@ -2087,7 +2082,6 @@ impl RenderHost {
         self.terminal_area_suspended = false;
         self.last_rendered_tab_id = None;
         self.last_visible_images = Arc::new([]);
-        self.painted_captured_selection = None;
         self.tab_spark_visible = false;
         self.ime_cursor_area = None;
         let mut state = self.input_state.lock();
@@ -2165,10 +2159,6 @@ impl RenderHost {
         frame.filter_interaction(&mut interaction);
         let mode = frame.mode();
         let frozen = mode.is_frozen();
-        let selection_changed = captured_selection_changed(
-            self.painted_captured_selection.as_ref(),
-            frame.captured_selection.as_ref(),
-        );
         drop(prepare);
         // Installing a new wallpaper can invalidate the terminal layer.
         let (acquired, background) = acquire_with_background(renderer)?;
@@ -2180,27 +2170,22 @@ impl RenderHost {
                 TerminalFrameMode::Frozen {
                     refresh_rows: false
                 }
-            ) && !selection_changed,
+            ),
             renderer.terminal_layer_needs_repaint(),
         );
 
         if !frozen {
             frame.scene.blink_sampled_at = Instant::now();
         }
-        if selection_changed || (!suspend_terminal_area && (frozen || self.terminal_area_suspended))
-        {
+        if !suspend_terminal_area && (frozen || self.terminal_area_suspended) {
             renderer.invalidate_terminal_rows();
-        }
-        let mut snap = std::borrow::Cow::Borrowed(frame.scene.snapshot.as_ref());
-        if !suspend_terminal_area && let Some(selection) = &frame.captured_selection {
-            selection.apply_highlights(snap.to_mut());
         }
         let presented = renderer.render(
             acquired,
             &mut self.font_system,
             active_tab_id,
             &frame.scene.images,
-            &snap,
+            &frame.scene.snapshot,
             &tab_infos,
             self.config.new_tab_text.clone(),
             &controls,
@@ -2209,6 +2194,7 @@ impl RenderHost {
             interaction.command_editor.as_ref(),
             suspend_terminal_area,
             frame.scene.blink_sampled_at,
+            frame.captured_selection.as_ref(),
         );
         let width = renderer.surface_width();
         let presentation = TabPresentation {
@@ -2269,7 +2255,6 @@ impl RenderHost {
                 .send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
         }
         self.last_visible_images = frame.scene.images;
-        self.painted_captured_selection = frame.captured_selection;
         self.update_ime_cursor_area(presented.ime_anchor);
     }
 

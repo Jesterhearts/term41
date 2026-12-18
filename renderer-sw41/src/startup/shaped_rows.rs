@@ -207,6 +207,7 @@ mod tests {
                     now,
                     now,
                     TerminalFrameMode::Live,
+                    None,
                 );
                 frame.blink_off = slow;
                 frame.rapid_blink_off = rapid;

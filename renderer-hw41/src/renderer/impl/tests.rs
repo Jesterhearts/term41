@@ -58,6 +58,7 @@ fn wayland_frames() {
     wallpaper_replays_presented_chrome(&event_loop);
     resize_during_acquisition(&event_loop);
     late_acquisition_presents_only_the_latest_dialog(&event_loop);
+    discarded_selection_matches_clean_pixels(&event_loop);
     consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_changes(&event_loop);
     open_menus_emit_no_completion_foreground_or_background_geometry(&event_loop);
     geometry_tests::visible_blinking_text_schedules_its_next_phase(&event_loop);
@@ -117,7 +118,8 @@ fn wallpaper_replays_presented_chrome(event_loop: &winit::event_loop::EventLoop<
                     Overlays::default(),
                     None,
                     false,
-                    start
+                    start,
+                    None,
                 )
                 .is_some()
         );
@@ -198,6 +200,7 @@ fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_lo
                     None,
                     false,
                     started,
+                    None,
                 )
                 .is_none()
         );
@@ -210,6 +213,97 @@ fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_lo
     assert!(!approved(&old));
     assert!(approved(&latest));
     assert!(renderer.present_pending().is_none());
+}
+
+#[cfg(target_os = "linux")]
+fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::EventLoop<()>) {
+    use terminal41::selection::CapturedSelection;
+    use terminal41::selection::SelectionMode;
+    use terminal41::test_support::TestTerm;
+
+    let mut fonts = FontSystem::new(None, 16.0, 1);
+    let size = PhysicalSize::new(16 * fonts.cell_width, 4 * fonts.cell_height);
+    let started = Instant::now();
+    let mut renderer = wayland_renderer(event_loop, size, started, PowerPreference::default());
+    let mut term = TestTerm::new(16, 4, 0, fonts.cell_height, fonts.cell_width);
+    term.process(b"\x1b[?25lselect me");
+    let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+    let snap = output.read().clone();
+    let selection = CapturedSelection::start(snap.clone(), 0, 0, SelectionMode::Char).unwrap();
+    let selection = Arc::new(selection.extend(snap.clone(), 0, 5, false).unwrap());
+    let controls = WindowControls {
+        hovered: None,
+        maximized: false,
+        tab_menu: None,
+    };
+    let mut render = |renderer: &mut Renderer, frame: AcquiredFrame, suspend, selection| {
+        renderer.render(
+            frame,
+            &mut fonts,
+            TabId(1),
+            &[],
+            &snap,
+            &[],
+            SmolStr::default(),
+            &controls,
+            None,
+            Overlays::default(),
+            None,
+            suspend,
+            started,
+            selection,
+        )
+    };
+    let target = renderer.device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: renderer.surface_config.width,
+            height: renderer.surface_config.height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: renderer.surface_view_format,
+        texture_binding_view_dimension: None,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let pixels = |renderer: &Renderer, source: &wgpu::TextureView| {
+        let mut encoder = renderer.device.create_command_encoder(&Default::default());
+        renderer
+            .blitter
+            .copy(&renderer.device, &mut encoder, source, &view);
+        read_terminal_pixels(renderer, encoder, &target)
+    };
+    let clean_frame = ready_frame(&mut renderer);
+    let clean_source = clean_frame.0.clone();
+    assert!(render(&mut renderer, clean_frame, false, None).is_some());
+    let clean = pixels(&renderer, &clean_source);
+
+    for suspend in [false, true] {
+        let surface = renderer.surface.clone();
+        let (release, gate) = std::sync::mpsc::channel();
+        renderer.acquisition = acquisition::Acquisition::spawn(move || {
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            surface.get_current_texture()
+        })
+        .unwrap();
+        let frame = renderer.acquire_frame().unwrap();
+        let source = frame.0.clone();
+        assert!(render(&mut renderer, frame, suspend, Some(&selection)).is_none());
+        assert!(renderer.has_pending_frame());
+        assert_ne!(pixels(&renderer, &source), clean);
+
+        renderer.discard_pending_frame();
+        assert!(!renderer.has_pending_frame());
+        release.send(()).unwrap();
+        let frame = ready_frame(&mut renderer);
+        let source = frame.0.clone();
+        assert!(render(&mut renderer, frame, suspend, None).is_some());
+        assert_eq!(pixels(&renderer, &source), clean);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -284,7 +378,7 @@ fn fractional_cell_graphics_fit_the_row_pixel_band(event_loop: &winit::event_loo
     renderer.terminal_layer.background.view = target.create_view(&Default::default());
 
     let mut paint = |snap: &TermSnapshot| {
-        row_cache::apply_terminal_snapshot_rows(&mut renderer, TabId(1), snap, 0);
+        row_cache::apply_terminal_snapshot_rows(&mut renderer, TabId(1), snap, 0, None);
         renderer.glyph_atlas.begin_frame(snap.drcs_generation);
         let (geometry, _, _) = frame::build_render_geometry(
             &mut renderer,
@@ -541,6 +635,7 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
             None,
             false,
             start + Duration::from_millis(ms),
+            None,
         );
         assert!(presented.is_some());
     };
@@ -896,6 +991,7 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
                     None,
                     false,
                     started,
+                    None,
                 )
                 .is_some()
         );
@@ -968,6 +1064,7 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
                     None,
                     frozen,
                     started,
+                    None,
                 )
                 .is_some()
         );
@@ -1046,6 +1143,7 @@ fn terminal_rows_reuse_pixels_after_an_oversized_glyph(
                     None,
                     false,
                     started,
+                    None,
                 )
                 .is_some()
         );
@@ -1254,6 +1352,7 @@ fn changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(
                     None,
                     false,
                     started,
+                    None,
                 )
                 .is_some()
         );

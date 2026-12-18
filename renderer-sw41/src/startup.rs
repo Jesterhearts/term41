@@ -52,7 +52,6 @@ use renderer41::frame_state::RAPID_TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TEXT_BLINK_HALF_PERIOD;
 use renderer41::frame_state::TerminalFrameMode;
 use renderer41::frame_state::blink_phase_off;
-use renderer41::frame_state::captured_selection_changed;
 use renderer41::frame_state::cursor_blink_phase;
 use renderer41::frame_state::cursor_blink_phase_off;
 use renderer41::frame_state::duration_until_next_phase;
@@ -258,7 +257,6 @@ struct TerminalFrameCache {
     rows: SnapshotRows,
     shaped: ShapedRows,
     row_blinks: Vec<Option<CellAttrs>>,
-    captured_selection: Option<Arc<terminal41::selection::CapturedSelection>>,
 }
 
 pub struct StartupPresenter {
@@ -461,7 +459,7 @@ impl StartupPresenter {
         &mut self,
         window: &Arc<Window>,
         tab_id: TabId,
-        mut snap: TermSnapshot,
+        snap: TermSnapshot,
         visible_images: Vec<VisibleImage>,
         sampled_at: Instant,
         mode: TerminalFrameMode,
@@ -491,15 +489,6 @@ impl StartupPresenter {
             }
         };
 
-        if captured_selection_changed(
-            self.terminal.captured_selection.as_ref(),
-            captured_selection.as_ref(),
-        ) {
-            self.terminal.rows.invalidate();
-        }
-        if let Some(selection) = &captured_selection {
-            selection.apply_highlights(&mut snap);
-        }
         let frame = self.terminal.prepare_frame(
             tab_id,
             snap,
@@ -507,6 +496,7 @@ impl StartupPresenter {
             self.app_started,
             sampled_at,
             mode,
+            captured_selection.as_ref(),
         );
         let terminal_deadline = (!mode.is_frozen())
             .then(|| {
@@ -563,7 +553,6 @@ impl StartupPresenter {
             self.terminal.rows.invalidate();
             return Err(err);
         }
-        self.terminal.captured_selection = captured_selection;
 
         if let Some(area) = painted.ime_anchor
             && self.ime_cursor_area != Some(area)
@@ -898,6 +887,7 @@ impl TerminalFrameCache {
         started: Instant,
         sampled_at: Instant,
         mode: TerminalFrameMode,
+        selection: Option<&Arc<terminal41::selection::CapturedSelection>>,
     ) -> StartupFrame {
         let frozen = mode.is_frozen();
         if self.frozen != frozen || matches!(mode, TerminalFrameMode::Frozen { refresh_rows: true })
@@ -907,7 +897,7 @@ impl TerminalFrameCache {
         self.frozen = frozen;
         // Only the rows in the snapshot count toward command block height.
         let block_y_offset_rows = terminal_block_y_offset_rows(&snap.rows, &snap);
-        match self.rows.update(tab, &snap) {
+        match self.rows.update_with_selection(tab, &snap, selection) {
             RowChanges::Reset => {
                 self.shaped.clear();
                 self.row_blinks.clear();
@@ -1294,6 +1284,7 @@ mod tests {
                     now,
                     now,
                     TerminalFrameMode::Live,
+                    None,
                 );
                 paint_frame(
                     &mut pixels,
@@ -1813,6 +1804,7 @@ mod tests {
                 started,
                 started,
                 TerminalFrameMode::Live,
+                None,
             );
             next_startup_redraw_deadline(&frame, &mut cache.row_blinks, started, started)
         };
@@ -1861,6 +1853,7 @@ mod tests {
                 started,
                 sampled,
                 TerminalFrameMode::Live,
+                None,
             );
             next_startup_redraw_deadline(&frame, &mut cache.row_blinks, started, sampled)
         };
@@ -2536,6 +2529,7 @@ mod tests {
             now,
             now,
             TerminalFrameMode::Live,
+            None,
         );
 
         assert_eq!(frame.snap.rows.len(), 5);
@@ -2558,9 +2552,55 @@ mod tests {
             now,
             now,
             TerminalFrameMode::Live,
+            None,
         );
-        let second = cache.prepare_frame(tab, snap, Vec::new(), now, now, TerminalFrameMode::Live);
+        let second = cache.prepare_frame(
+            tab,
+            snap,
+            Vec::new(),
+            now,
+            now,
+            TerminalFrameMode::Live,
+            None,
+        );
         assert!(Arc::ptr_eq(&first.snap.rows[2], &second.snap.rows[2]));
+    }
+
+    #[test]
+    fn software_frames_reuse_highlighted_rows_until_selection_clears() {
+        use terminal41::selection::CapturedSelection;
+        use terminal41::selection::SelectionMode;
+        use terminal41::test_support::TestTerm;
+
+        let now = Instant::now();
+        let mut term = TestTerm::new(8, 3, 0, 16, 8);
+        term.process(b"selected\r\nother");
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read().clone();
+        let capture = CapturedSelection::start(snap.clone(), 0, 0, SelectionMode::Char).unwrap();
+        let selection = Arc::new(capture.extend(snap.clone(), 0, 2, false).unwrap());
+        let mut cache = TerminalFrameCache::default();
+        let mut prepare = |selection| {
+            cache.prepare_frame(
+                TabId(1),
+                snap.as_ref().clone(),
+                Vec::new(),
+                now,
+                now,
+                TerminalFrameMode::Live,
+                selection,
+            )
+        };
+        let selected = prepare(Some(&selection));
+        let unchanged = prepare(Some(&selection));
+        assert_eq!(
+            &selected.snap.rows[0].selected[..4],
+            &[true, true, true, false]
+        );
+        assert!(Arc::ptr_eq(&selected.snap.rows[0], &unchanged.snap.rows[0]));
+        let cleared = prepare(None);
+        assert!(Arc::ptr_eq(&cleared.snap.rows[0], &snap.rows[0]));
+        assert!(Arc::ptr_eq(&cleared.snap.rows[1], &selected.snap.rows[1]));
     }
 
     #[test]
@@ -2579,6 +2619,7 @@ mod tests {
             started,
             started,
             TerminalFrameMode::Live,
+            None,
         );
         assert_eq!(first.snap.rows[1].cells[0], "A");
 
@@ -2590,6 +2631,7 @@ mod tests {
             started,
             started,
             TerminalFrameMode::Frozen { refresh_rows: true },
+            None,
         );
         assert_eq!(frozen.snap.rows[1].cells[0], "B");
         assert_eq!(frozen.snap.input_caret, Some((1, 0)));
@@ -2604,6 +2646,7 @@ mod tests {
             started,
             started + TEXT_BLINK_HALF_PERIOD,
             TerminalFrameMode::Live,
+            None,
         );
         assert_eq!(resumed.snap.rows[1].cells[0], "C");
         assert_eq!(resumed.snap.input_caret, Some((1, 1)));

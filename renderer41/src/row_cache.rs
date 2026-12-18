@@ -3,14 +3,18 @@ use std::sync::Arc;
 use config41::ColorPalette;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
+use terminal41::selection::CapturedSelection;
 
 use crate::TabId;
+use crate::frame_state::captured_selection_changed;
 use crate::paint::row_paintable_cols;
 
 #[derive(Default)]
 pub struct SnapshotRows {
     rows: Vec<Arc<RowSnapshot>>,
-    generations: Vec<Option<u64>>,
+    // Compare new snapshots with the source, before captured highlights.
+    sources: Vec<Option<Arc<RowSnapshot>>>,
+    selection: Option<Arc<CapturedSelection>>,
     last_snapshot: Option<(TabId, u64, u32)>,
     changed: Vec<usize>,
 }
@@ -36,6 +40,23 @@ impl SnapshotRows {
         tab: TabId,
         snap: &TermSnapshot,
     ) -> RowChanges<'_> {
+        self.update_with_selection(tab, snap, None)
+    }
+
+    pub fn selection_changed(
+        &self,
+        selection: Option<&Arc<CapturedSelection>>,
+    ) -> bool {
+        captured_selection_changed(self.selection.as_ref(), selection)
+    }
+
+    /// Project captured highlights only when the capture or source row changes.
+    pub fn update_with_selection(
+        &mut self,
+        tab: TabId,
+        snap: &TermSnapshot,
+        selection: Option<&Arc<CapturedSelection>>,
+    ) -> RowChanges<'_> {
         let count = snap
             .rows
             .last()
@@ -50,34 +71,39 @@ impl SnapshotRows {
                 });
         self.last_snapshot = Some((tab, snap.generation, snap.viewport_cols));
         self.changed.clear();
+        let selection_changed = self.selection_changed(selection);
+        self.selection = selection.cloned();
+        let selection = selection.map(Arc::as_ref);
 
         let mut incoming = snap.rows.iter().peekable();
         if reset {
             self.rows.clear();
-            self.generations.clear();
+            self.sources.clear();
             for index in 0..count {
                 let row = incoming.next_if(|row| row.screen_row as usize == index);
-                self.generations.push(row.map(|row| row.generation));
-                self.rows.push(row.cloned().unwrap_or_else(|| {
-                    blank_row(index as u32, snap.viewport_cols, &snap.palette).into()
-                }));
+                self.sources.push(row.cloned());
+                self.rows.push(match row {
+                    Some(row) => {
+                        let mask = selection.and_then(|selection| selection.highlight_mask(row));
+                        highlighted_row(row, mask)
+                    }
+                    None => blank_row(index as u32, snap.viewport_cols, &snap.palette).into(),
+                });
             }
             return RowChanges::Reset;
         }
 
-        for (index, (cached, generation)) in
-            self.rows.iter_mut().zip(&mut self.generations).enumerate()
-        {
+        for (index, (cached, source)) in self.rows.iter_mut().zip(&mut self.sources).enumerate() {
             if let Some(row) = incoming.next_if(|row| row.screen_row as usize == index) {
-                if update_row(row, cached, generation) {
+                if update_row(row, cached, source, selection, selection_changed) {
                     self.changed.push(index);
                 }
-            } else if generation.is_some()
+            } else if source.is_some()
                 || (snap.viewport_cols != 0
                     && (cached.fg[0] != snap.palette.fg || cached.bg[0] != snap.palette.bg))
             {
                 *cached = blank_row(index as u32, snap.viewport_cols, &snap.palette).into();
-                *generation = None;
+                *source = None;
                 self.changed.push(index);
             }
         }
@@ -93,29 +119,73 @@ impl SnapshotRows {
         let row = snap.rows.iter().find(|row| row.screen_row == status)?;
         let index = status as usize;
         self.rows.extend(
-            (self.generations.len()..=index)
+            (self.sources.len()..=index)
                 .map(|index| blank_row(index as u32, snap.viewport_cols, &snap.palette).into()),
         );
-        self.generations.resize(self.rows.len(), None);
-        update_row(row, &mut self.rows[index], &mut self.generations[index]).then_some(index)
+        self.sources.resize(self.rows.len(), None);
+        update_row(
+            row,
+            &mut self.rows[index],
+            &mut self.sources[index],
+            self.selection.as_deref(),
+            false,
+        )
+        .then_some(index)
     }
 }
 
 fn update_row(
     incoming: &Arc<RowSnapshot>,
     cached: &mut Arc<RowSnapshot>,
-    generation: &mut Option<u64>,
+    source: &mut Option<Arc<RowSnapshot>>,
+    selection: Option<&CapturedSelection>,
+    selection_changed: bool,
 ) -> bool {
-    if *generation == Some(incoming.generation)
-        && cached.sticky_prompt == incoming.sticky_prompt
-        && (!incoming.sticky_prompt || cached == incoming)
-        && row_paintable_cols(cached) == row_paintable_cols(incoming)
-    {
+    let compare_contents = selection.is_some() || selection_changed;
+    let same_source = source
+        .as_ref()
+        .is_some_and(|old| same_source_row(old, incoming, compare_contents));
+    if same_source && !selection_changed {
         return false;
     }
-    *generation = Some(incoming.generation);
-    cached.clone_from(incoming);
+    let mask = selection.and_then(|selection| selection.highlight_mask(incoming));
+    if same_source && cached.selected == mask.as_deref().unwrap_or(&incoming.selected) {
+        return false;
+    }
+    *source = Some(incoming.clone());
+    *cached = highlighted_row(incoming, mask);
     true
+}
+
+fn same_source_row(
+    old: &Arc<RowSnapshot>,
+    incoming: &Arc<RowSnapshot>,
+    compare_contents: bool,
+) -> bool {
+    if Arc::ptr_eq(old, incoming) {
+        return true;
+    }
+    if incoming.sticky_prompt || compare_contents {
+        return old == incoming;
+    }
+    old.generation == incoming.generation
+        && !old.sticky_prompt
+        && old.selected == incoming.selected
+        && row_paintable_cols(old) == row_paintable_cols(incoming)
+}
+
+fn highlighted_row(
+    row: &Arc<RowSnapshot>,
+    mask: Option<Vec<bool>>,
+) -> Arc<RowSnapshot> {
+    if let Some(mask) = mask
+        && row.selected != mask
+    {
+        let mut highlighted = row.as_ref().clone();
+        highlighted.selected = mask;
+        return highlighted.into();
+    }
+    row.clone()
 }
 
 pub fn blank_row(
@@ -224,5 +294,66 @@ mod tests {
         snap.rows[0] = original;
         assert!(matches!(cache.update(tab, &snap), RowChanges::Updated([0])));
         assert_eq!(cache.rows()[0].cells[0], " ");
+    }
+
+    #[test]
+    fn captured_selection_reuses_untouched_rows_and_updates_changed_content() {
+        use terminal41::selection::SelectionMode;
+        use terminal41::test_support::TestTerm;
+
+        let mut term = TestTerm::new(8, 3, 0, 16, 8);
+        term.process(b"first\r\nsecond\r\nthird");
+        let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let original = output.read().clone();
+        let start = CapturedSelection::start(original.clone(), 1, 0, SelectionMode::Char).unwrap();
+        let selection = Arc::new(start.extend(original.clone(), 1, 2, false).unwrap());
+        let tab = TabId(1);
+        let mut cache = SnapshotRows::default();
+        cache.update(tab, &original);
+
+        assert!(matches!(
+            cache.update_with_selection(tab, &original, Some(&selection)),
+            RowChanges::Updated([1])
+        ));
+        let highlighted = cache.rows()[1].clone();
+        assert_eq!(&highlighted.selected[..4], &[true, true, true, false]);
+
+        term.process(b"!");
+        terminal41::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+        let next = output.read().clone();
+        assert!(selection.matches_scene(&next));
+        assert!(matches!(
+            cache.update_with_selection(tab, &next, Some(&selection)),
+            RowChanges::Updated([2])
+        ));
+        assert!(Arc::ptr_eq(&cache.rows()[1], &highlighted));
+        assert_eq!(cache.rows()[2].cells[5], "!");
+        let replacement = Arc::new(start.extend(original, 1, 2, false).unwrap());
+        assert!(matches!(
+            cache.update_with_selection(tab, &next, Some(&replacement)),
+            RowChanges::Updated([])
+        ));
+        assert!(Arc::ptr_eq(&cache.rows()[1], &highlighted));
+
+        // Like a host projection, a changed row may retain its publication
+        // generation. Reapply the mask to the replacement source row.
+        let mut edited = next.as_ref().clone();
+        Arc::make_mut(&mut edited.rows[1]).cells[0] = "S".into();
+        assert!(matches!(
+            cache.update_with_selection(tab, &edited, Some(&replacement)),
+            RowChanges::Updated([1])
+        ));
+        assert_eq!(cache.rows()[1].cells[0], "S");
+        assert_eq!(&cache.rows()[1].selected[..4], &[true, true, true, false]);
+        assert!(matches!(
+            cache.update_with_selection(tab, &edited, Some(&replacement)),
+            RowChanges::Updated([])
+        ));
+
+        assert!(matches!(
+            cache.update(tab, &edited),
+            RowChanges::Updated([1])
+        ));
+        assert!(Arc::ptr_eq(&cache.rows()[1], &edited.rows[1]));
     }
 }

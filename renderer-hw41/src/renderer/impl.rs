@@ -1194,11 +1194,17 @@ impl Renderer {
         command_editor: Option<&commands41::CommandLineView>,
         suspend_terminal_area: bool,
         blink_sampled_at: Instant,
+        selection: Option<&Arc<terminal41::selection::CapturedSelection>>,
     ) -> Option<PresentedFrame> {
+        self.reusable = None;
         let prepare = tracing::trace_span!(target: "term41_render", "prepare_geometry").entered();
         let resolved = overlays.resolve();
         let mut layout = frame::frame_layout(self, font_system, tabs, snap);
         let block_y_offset_rows = apply_terminal_layout_offsets(&mut layout, snap);
+        // Submission updates the layer before presentation. Compare against
+        // the rows it actually contains, even after discarding a composition.
+        let suspend_terminal_area =
+            suspend_terminal_area && !self.terminal_rows.selection_changed(selection);
         if suspend_terminal_area {
             row_cache::apply_terminal_snapshot_status_row(self, snap);
         } else {
@@ -1206,7 +1212,13 @@ impl Renderer {
                 self.terminal_cell_pitch = layout.cell_h;
                 self.invalidate_terminal_rows();
             }
-            row_cache::apply_terminal_snapshot_rows(self, tab_id, snap, block_y_offset_rows);
+            row_cache::apply_terminal_snapshot_rows(
+                self,
+                tab_id,
+                snap,
+                block_y_offset_rows,
+                selection,
+            );
         }
         let terminal_rows = std::mem::take(&mut self.terminal_rows);
         let snapshot = (tab_id, snap.generation);
@@ -1397,7 +1409,8 @@ impl Renderer {
         self.composed.is_some()
     }
 
-    /// Invalidate the scene without canceling the in-flight surface request.
+    /// Drop the pending composition without canceling the in-flight surface
+    /// request. Its terminal rows have already been painted into the layer.
     pub fn discard_pending_frame(&mut self) {
         self.composed = None;
     }
