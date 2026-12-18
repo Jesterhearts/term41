@@ -945,8 +945,9 @@ impl RenderHost {
             {
                 match pending_frame_action(request, deferred_snapshot, ready) {
                     PendingFrameAction::Wait => {
-                        // Acquisition is already subscribed to wake us. Read
-                        // the latest snapshot then, even if output has stopped.
+                        // present_pending polls acquisition and registers this
+                        // thread before leaving a frame pending. That wake must
+                        // read the latest snapshot even if output has stopped.
                         deferred_snapshot = true;
                         continue;
                     }
@@ -2918,6 +2919,7 @@ fn only_snapshot_wakes_wait_for_a_pending_surface() {
         pending_frame_action(Redraw::Immediate, true, false),
         Rebuild
     );
+    assert_eq!(pending_frame_action(Redraw::None, true, false), Rebuild);
     assert_eq!(pending_frame_action(Redraw::None, true, true), Rebuild);
     assert_eq!(pending_frame_action(Redraw::Snapshot, false, true), Rebuild);
     assert_eq!(pending_frame_action(Redraw::None, false, true), Present);

@@ -7,6 +7,7 @@ Uses an isolated home and X11 events addressed only to the benchmark PID.
 Latency includes X11 dispatch, the terminal and the foreground process.
 It excludes physical keyboard and display latency. Requires Linux and X11.
 Use --visual for a separate five-second snapshot and window pixel check.
+The trace measures live frames from ordinary output without synchronized updates.
 """
 
 import argparse
