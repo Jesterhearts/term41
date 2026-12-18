@@ -3,8 +3,8 @@
 //! The protocol layers a richer key-event encoding on top of legacy xterm
 //! sequences. Apps push a flag set with `CSI > flags u`, pop it back off with
 //! `CSI < N u`, and the terminal reports the current flags on `CSI ? u`. We
-//! keep the stack here. The app encodes key events in
-//! `src/renderer/input_encoding.rs`, where it has the winit modifier state.
+//! keep the stack here. The app passes the current flags and winit modifier
+//! state to `input-encoding41` to encode key events.
 //!
 //! Spec: <https://sw.kovidgoyal.net/kitty/keyboard-protocol/>
 

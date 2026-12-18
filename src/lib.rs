@@ -27,7 +27,7 @@ pub enum Redraw {
 
 impl scripting::ScriptWake for RenderWake {
     fn notify(&self) {
-        self.notify();
+        RenderWake::notify(self);
     }
 }
 
@@ -78,6 +78,13 @@ impl RenderWake {
     pub fn redraw_requested(&self) -> bool {
         self.redraw.load(Ordering::Acquire) != Redraw::None as u8
     }
+}
+
+#[test]
+fn script_notifications_request_an_immediate_redraw() {
+    let wake = RenderWake::default();
+    scripting::ScriptWake::notify(&wake);
+    assert_eq!(wake.take_request(), Redraw::Immediate);
 }
 
 #[test]
