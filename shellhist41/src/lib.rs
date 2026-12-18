@@ -1489,6 +1489,24 @@ EOF
     }
 
     #[test]
+    fn bash_array_subscripts_do_not_start_heredocs() {
+        for command in [
+            "arr[1<<2]=foo",
+            "arr[other[1<<2]]=foo",
+            "arr[1 + $(\n#1700000000\nprintf 1\n) << 2]=foo",
+            "arr[1<<2]=foo cat <<EOF\n#1700000000\nEOF",
+            "echo arr[1<<EOF\n#1700000000\nEOF",
+        ] {
+            let raw = format!("#1700000001\n{command}\n#1700000002\necho next\n");
+            assert_eq!(
+                parse_bash_history(raw.as_bytes(), b'#', BashHistoryFormat::Timestamped),
+                [command, "echo next"],
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
     fn bash_numeric_lines_inside_parameter_expansions_are_not_timestamps() {
         for command in [
             r#"printf '%s\n' "${x:-"first
@@ -2216,6 +2234,32 @@ last'";
             .is_empty()
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn capped_bash_history_recovers_after_an_array_subscript_in_the_prefix() {
+        let path = env::temp_dir().join(format!("term41-array-history-{}", std::process::id()));
+        let mut raw = b"#1700000001\narr[1<<2]=foo\n#1700000002\n# ".to_vec();
+        raw.extend(std::iter::repeat_n(b'x', MAX_HISTORY_BYTES as usize));
+        raw.extend_from_slice(b"\n#1700000003\necho next\n#1700000004\necho last\n");
+        fs::write(&path, raw).unwrap();
+        let commands = load_history_file(
+            &path,
+            ShellHistorySource::Bash,
+            &ShellHistoryOptions {
+                bash_history_format: BashHistoryFormat::Timestamped,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(
+            commands
+                .iter()
+                .map(|entry| entry.command.as_str())
+                .collect::<Vec<_>>(),
+            ["echo next", "echo last"]
+        );
     }
 
     #[test]

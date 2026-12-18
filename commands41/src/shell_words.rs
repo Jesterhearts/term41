@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::PathCompletionSyntax;
 use crate::syntax::is_command_separator_char;
 use crate::syntax::is_operator_char;
@@ -55,7 +57,7 @@ pub(crate) fn current_completion_word(
     if cursor > buffer.len() || !buffer.is_char_boundary(cursor) {
         return None;
     }
-    let scan = scan_completion_word(buffer, cursor, escape_character, syntax);
+    let (scan, _) = scan_shell_words(&buffer[..cursor], escape_character, syntax, false, None);
     if !cursor_at_completion_word_end(buffer, cursor, scan, escape_character) {
         return None;
     }
@@ -113,12 +115,9 @@ pub(crate) fn first_shell_word(
     if supports_word_comments(escape_character, syntax) && command.starts_with('#') {
         return None;
     }
-    let mut scan = CompletionWordScan::default();
-    let end = command
-        .char_indices()
-        .find_map(|(index, ch)| scan.consume(ch, escape_character, syntax).then_some(index))
-        .unwrap_or(command.len());
-    (end > 0 && scan.quote.is_none() && !scan.escaping_next).then(|| &command[..end])
+    let (scan, end) = scan_shell_words(command, escape_character, syntax, true, None);
+    (end > 0 && scan.start == 0 && scan.quote.is_none() && !scan.escaping_next)
+        .then(|| &command[..end])
 }
 
 /// Find the command in the first shell segment, keeping its original spelling.
@@ -176,15 +175,19 @@ fn trim_shell_prefix_gap(mut text: &str) -> &str {
     }
 }
 
-fn scan_completion_word(
-    buffer: &str,
-    cursor: usize,
+fn scan_shell_words(
+    text: &str,
     escape_character: char,
     syntax: PathCompletionSyntax,
-) -> CompletionWordScan {
+    first_only: bool,
+    mut ranges: Option<&mut Vec<Range<usize>>>,
+) -> (CompletionWordScan, usize) {
     let mut scan = CompletionWordScan::default();
     let supports_comments = supports_word_comments(escape_character, syntax);
-    for (idx, ch) in buffer[..cursor].char_indices() {
+    let posix = is_posix_shell(escape_character, syntax);
+    let mut substitutions = CommandSubstitutions::default();
+    let mut chars = text.char_indices();
+    while let Some((idx, ch)) = chars.next() {
         if scan.in_comment {
             if ch == '\n' {
                 scan.in_comment = false;
@@ -198,13 +201,99 @@ fn scan_completion_word(
         }
         if supports_comments && ch == '\n' && scan.escaping_next && idx == scan.start + 1 {
             // A line continuation at a word boundary does not start a word.
-            scan.start = idx + 1;
+            if !first_only || !substitutions.is_empty() {
+                scan.start = idx + 1;
+            }
+        }
+        if posix && !scan.escaping_next {
+            if starts_pid_expansion(&text[idx..], scan.quote) {
+                chars.next();
+                continue;
+            }
+            if starts_command_substitution(&text[idx..], scan.quote) {
+                let range = ranges.as_mut().map(|ranges| {
+                    let range = ranges.len();
+                    ranges.push(idx..usize::MAX);
+                    range
+                });
+                substitutions.enter((scan, range));
+                chars.next();
+                scan = CompletionWordScan {
+                    start: idx + 2,
+                    ..Default::default()
+                };
+                continue;
+            }
+            if scan.quote.is_none()
+                && let Some((outer, range)) = substitutions.parenthesis(ch)
+            {
+                if let (Some(ranges), Some(range)) = (ranges.as_mut(), range) {
+                    ranges[range].end = idx + 1;
+                }
+                scan = outer;
+                continue;
+            }
         }
         if scan.consume(ch, escape_character, syntax) {
+            if first_only && substitutions.is_empty() {
+                return (scan, idx);
+            }
             scan.start = idx + ch.len_utf8();
         }
     }
-    scan
+    (scan, text.len())
+}
+
+pub(crate) fn starts_command_substitution(
+    text: &str,
+    quote: Option<char>,
+) -> bool {
+    (quote != Some('\'') && text.starts_with("$("))
+        || (quote.is_none() && (text.starts_with("<(") || text.starts_with(">(")))
+}
+
+pub(crate) fn starts_pid_expansion(
+    text: &str,
+    quote: Option<char>,
+) -> bool {
+    quote != Some('\'') && text.starts_with("$$")
+}
+
+pub(crate) struct CommandSubstitutions<T>(Vec<(T, usize)>);
+
+impl<T> Default for CommandSubstitutions<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> CommandSubstitutions<T> {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn enter(
+        &mut self,
+        outer: T,
+    ) {
+        self.0.push((outer, 0));
+    }
+
+    pub(crate) fn parenthesis(
+        &mut self,
+        ch: char,
+    ) -> Option<T> {
+        let (_, group_depth) = self.0.last_mut()?;
+        // A parenthesized group inside the substitution has its own closing
+        // parenthesis. Only the next unmatched `)` restores the outer word.
+        match ch {
+            '(' => *group_depth += 1,
+            ')' if *group_depth == 0 => return self.0.pop().map(|(outer, _)| outer),
+            ')' => *group_depth -= 1,
+            _ => {}
+        }
+        None
+    }
 }
 
 fn cursor_at_completion_word_end(
@@ -253,8 +342,29 @@ pub(crate) fn shell_segment_words_before(
     let posix = is_posix_shell(escape_character, syntax);
     let supports_comments = supports_word_comments(escape_character, syntax);
     let assignment_syntax = supports_shell_assignments(escape_character, syntax).then_some(syntax);
-    let mut raw_start = 0;
-    let mut chars = prefix.char_indices().peekable();
+    let mut ranges = Vec::new();
+    if posix
+        && ["$(", "<(", ">("]
+            .into_iter()
+            .any(|start| prefix.contains(start))
+    {
+        scan_shell_words(prefix, escape_character, syntax, false, Some(&mut ranges));
+    }
+    // Only the innermost open scope determines which command gets completed.
+    // Closed substitutions in that scope belong to their surrounding words.
+    let scope_start = ranges
+        .iter()
+        .rfind(|range| range.end == usize::MAX)
+        .map_or(0, |range| range.start + 2);
+    let mut raw_start = scope_start;
+    let mut closed = ranges
+        .into_iter()
+        .skip_while(|range| range.start < scope_start)
+        .peekable();
+    let mut chars = prefix[scope_start..]
+        .char_indices()
+        .map(|(offset, ch)| (offset + scope_start, ch))
+        .peekable();
     while let Some((offset, ch)) = chars.next() {
         if escaped {
             if ch != '\n' {
@@ -263,6 +373,24 @@ pub(crate) fn shell_segment_words_before(
                 raw_start = offset + 1;
             }
             escaped = false;
+            continue;
+        }
+
+        if supports_comments && quote.is_none() && ch == '#' && offset == raw_start {
+            while chars.peek().is_some_and(|&(_, next)| next != '\n') {
+                chars.next();
+            }
+            continue;
+        }
+        if closed.peek().is_some_and(|range| range.start == offset) {
+            let range = closed.next().unwrap();
+            while closed.peek().is_some_and(|nested| nested.start < range.end) {
+                closed.next();
+            }
+            while chars.peek().is_some_and(|&(next, _)| next < range.end) {
+                chars.next();
+            }
+            word.push_str(&prefix[range]);
             continue;
         }
 
@@ -302,11 +430,7 @@ pub(crate) fn shell_segment_words_before(
             }
             Some(_) => {}
             None => {
-                if supports_comments && ch == '#' && offset == raw_start {
-                    while chars.peek().is_some_and(|&(_, next)| next != '\n') {
-                        chars.next();
-                    }
-                } else if ch == escape_character {
+                if ch == escape_character {
                     escaped = true;
                 } else if ch == '\'' || ch == '"' {
                     quote = Some(ch);
@@ -363,7 +487,7 @@ pub(crate) fn shell_segment_words_before(
     segment
 }
 
-fn is_posix_shell(
+pub(crate) fn is_posix_shell(
     escape_character: char,
     syntax: PathCompletionSyntax,
 ) -> bool {
@@ -447,7 +571,23 @@ pub(crate) fn is_path_separator(ch: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::PathCompletionSyntax;
+    use super::first_command_word;
     use super::shell_segment_words_before;
+
+    #[test]
+    fn history_command_words_skip_substitutions_in_leading_assignments_and_redirects() {
+        for command in [
+            "ROOT=$(pwd) git status",
+            r#"ROOT="$(echo "$(pwd)")" git status"#,
+            ">$(pwd)/log git status",
+        ] {
+            assert_eq!(
+                first_command_word(command, '\\', PathCompletionSyntax::ShellEscapes),
+                Some("git"),
+                "{command}"
+            );
+        }
+    }
 
     #[test]
     fn only_a_bare_newline_starts_another_command() {

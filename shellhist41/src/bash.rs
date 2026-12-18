@@ -47,6 +47,7 @@ enum Scope {
     Command,
     Parameter,
     Arithmetic(usize),
+    ArraySubscript(usize),
 }
 
 #[derive(Default)]
@@ -221,6 +222,17 @@ impl LineContext {
                 {
                     self.current.redirect_operand_pending = false;
                     self.needs_command = false;
+                } else if word_start
+                    && let Some(subscript) = command_array_subscript(&self.current, line)
+                {
+                    self.current.command_started = true;
+                    self.needs_command = false;
+                    if !self.enter_scope(Scope::ArraySubscript(1)) {
+                        return;
+                    }
+                    line = subscript;
+                    word_start = false;
+                    continue;
                 } else if word_start && self.scan_command_word(line) {
                     if self.current.compounds.len() > MAX_COMPOUND_DEPTH {
                         self.uncertain = true;
@@ -288,6 +300,16 @@ impl LineContext {
                         continue;
                     }
                     b')' => self.current.scope = Scope::Arithmetic(depth - 1),
+                    _ => {}
+                },
+                byte if let Scope::ArraySubscript(depth) = self.current.scope => match byte {
+                    b'[' => self.current.scope = Scope::ArraySubscript(depth + 1),
+                    b']' if depth == 1 => {
+                        self.current = self.outer_contexts.pop().unwrap();
+                        word_start = false;
+                        continue;
+                    }
+                    b']' => self.current.scope = Scope::ArraySubscript(depth - 1),
                     _ => {}
                 },
                 _ if self.current.compounds.last() == Some(&Compound::Test) => {}
@@ -559,6 +581,36 @@ fn word_end(line: &[u8]) -> &[u8] {
     line.iter()
         .position(|&byte| is_word_boundary(byte))
         .map_or(&[], |end| &line[end..])
+}
+
+fn command_array_subscript<'a>(
+    context: &LexicalContext,
+    line: &'a [u8],
+) -> Option<&'a [u8]> {
+    if context.command_started
+        || context.function_name_pending
+        || matches!(
+            context.compounds.last(),
+            Some(
+                Compound::Case(Case::Subject | Case::In | Case::Pattern(_))
+                    | Compound::Test
+                    | Compound::WordParens
+                    | Compound::ForHeader
+            )
+        )
+    {
+        return None;
+    }
+    let (&first, rest) = line.split_first()?;
+    if first != b'_' && !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let name_end = rest
+        .iter()
+        .position(|&byte| byte != b'_' && !byte.is_ascii_alphanumeric())?;
+    // In command position Bash reads a named array subscript before looking
+    // for redirections. In an ordinary argument, `<<` can start a real heredoc.
+    rest[name_end..].strip_prefix(b"[")
 }
 
 fn substitution_scope(

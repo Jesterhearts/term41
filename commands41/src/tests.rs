@@ -1342,6 +1342,53 @@ fn shell_assignments_do_not_hide_command_or_subcommand_completions() {
 }
 
 #[test]
+fn structured_completion_resumes_the_enclosing_command_after_substitution() {
+    let settings = EditorSettings {
+        escape_character: '\\',
+        path_completion_syntax: PathCompletionSyntax::ShellEscapes,
+        command_completions: [CommandCompletion {
+            command: "git".into(),
+            subcommands: vec![SubcommandCompletion {
+                name: "checkout".into(),
+                arguments: vec!["--detach".into()],
+            }],
+        }]
+        .into(),
+        ..EditorSettings::default()
+    };
+    for (before, after, suffix) in [
+        ("ROOT=$(pwd) git ch", "", "eckout"),
+        (r#"ROOT="$(echo "$(pwd)")" git ch"#, "", "eckout"),
+        ("ROOT=$(echo $(pwd); (pwd)) git ch", "", "eckout"),
+        ("ROOT=$(echo $(pwd); git ch", ") git status", "eckout"),
+        (r#"ROOT="$(echo "$(git ch"#, r#")")" git status"#, "eckout"),
+        ("ROOT=$(echo $(git ch", "", "eckout"),
+        ("ROOT=$(echo ')' # )\ngit ch", ")", "eckout"),
+        ("diff <(git ch", ") /dev/null", "eckout"),
+        ("git checkout $(pwd) --de", "", "tach"),
+        (">$(pwd)/log git ch", "", "eckout"),
+    ] {
+        let mut editor = CommandEditor::new();
+        apply_input(
+            &mut editor,
+            EditorInput::Insert(format!("{before}{after}")),
+            &settings,
+        );
+        set_cursor(&mut editor, before.len());
+        assert_eq!(
+            editor.displayed_view(&settings).completion.as_deref(),
+            Some(suffix),
+            "{before}|{after}"
+        );
+        apply_input(&mut editor, EditorInput::Complete, &settings);
+        assert_eq!(
+            editor.view(&settings).text,
+            format!("{before}{suffix}{after}")
+        );
+    }
+}
+
+#[test]
 fn structured_command_completion_completes_subcommand_argument() {
     let settings = EditorSettings {
         command_completions: [CommandCompletion {

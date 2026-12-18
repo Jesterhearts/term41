@@ -1,6 +1,10 @@
 use crate::PathCompletionSyntax;
+use crate::shell_words::CommandSubstitutions;
 use crate::shell_words::fish_single_quoted_escape;
+use crate::shell_words::is_posix_shell;
 use crate::shell_words::shell_assignment_value;
+use crate::shell_words::starts_command_substitution;
+use crate::shell_words::starts_pid_expansion;
 use crate::shell_words::supports_shell_assignments;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,43 +30,88 @@ pub fn highlight_shell(text: &str) -> Vec<HighlightSpan> {
     highlight_shell_with_escape(text, '\\', PathCompletionSyntax::ShellEscapes)
 }
 
+#[derive(Clone, Copy)]
+struct HighlightContext {
+    command_position: bool,
+    redirect_target: bool,
+    assignment_word: bool,
+    word_boundary: bool,
+    in_double_quote: bool,
+}
+
+impl Default for HighlightContext {
+    fn default() -> Self {
+        Self {
+            command_position: true,
+            redirect_target: false,
+            assignment_word: false,
+            word_boundary: true,
+            in_double_quote: false,
+        }
+    }
+}
+
 pub(crate) fn highlight_shell_with_escape(
     text: &str,
     escape_character: char,
     syntax: PathCompletionSyntax,
 ) -> Vec<HighlightSpan> {
     let mut spans = Vec::new();
-    let mut command_position = true;
-    let mut redirect_target = false;
-    let mut assignment_word = false;
+    let mut context = HighlightContext::default();
+    let mut substitutions = CommandSubstitutions::default();
+    let posix = is_posix_shell(escape_character, syntax);
     let skip_assignments = supports_shell_assignments(escape_character, syntax);
-    let mut word_boundary = true;
     let mut i = 0;
     while i < text.len() {
         let ch = text[i..].chars().next().expect("valid char boundary");
+        let quote = context.in_double_quote.then_some('"');
+        if posix && starts_command_substitution(&text[i..], quote) {
+            context.word_boundary = false;
+            context.command_position &= context.redirect_target || context.assignment_word;
+            substitutions.enter(std::mem::take(&mut context));
+            spans.push(span(i, i + 2, HighlightKind::Operator));
+            i += 2;
+            continue;
+        }
+        if context.in_double_quote {
+            let (end, interrupted) = quoted_span_end(text, i, '"', escape_character, syntax);
+            spans.push(span(i, end, HighlightKind::String));
+            context.in_double_quote = interrupted;
+            i = end;
+            continue;
+        }
+        if let Some(outer) = substitutions.parenthesis(ch) {
+            context = outer;
+            spans.push(span(i, i + 1, HighlightKind::Operator));
+            i += 1;
+            continue;
+        }
         if ch.is_whitespace() {
             let end = text.len() - text[i..].trim_start_matches(char::is_whitespace).len();
             if text[i..end].contains('\n') {
-                command_position = true;
-                redirect_target = false;
-            } else if !word_boundary {
-                redirect_target = false;
+                context.command_position = true;
+                context.redirect_target = false;
+            } else if !context.word_boundary {
+                context.redirect_target = false;
             }
-            assignment_word = false;
-            word_boundary = true;
+            context.assignment_word = false;
+            context.word_boundary = true;
             spans.push(span(i, end, HighlightKind::Plain));
             i = end;
             continue;
         }
 
-        if ch == '#' && word_boundary {
+        if ch == '#' && context.word_boundary {
             let end = text[i..].find('\n').map_or(text.len(), |offset| i + offset);
             spans.push(span(i, end, HighlightKind::Comment));
             i = end;
             continue;
         }
 
-        if ch == escape_character && word_boundary && text[i + ch.len_utf8()..].starts_with('\n') {
+        if ch == escape_character
+            && context.word_boundary
+            && text[i + ch.len_utf8()..].starts_with('\n')
+        {
             // A line continuation between words neither starts a word nor ends
             // the command.
             let end = i + ch.len_utf8() + 1;
@@ -76,58 +125,65 @@ pub(crate) fn highlight_shell_with_escape(
             let end = i + operator.len();
             spans.push(span(i, end, HighlightKind::Operator));
             i = end;
-            redirect_target = is_redirection;
-            assignment_word = false;
+            context.redirect_target = is_redirection;
+            context.assignment_word = false;
             if !is_redirection {
-                command_position = true;
+                context.command_position = true;
             }
-            word_boundary = true;
+            context.word_boundary = true;
             continue;
         }
 
         // Redirect targets and assignments can span both quoted and unquoted
         // text. Neither consumes the command position.
-        let at_word_start = word_boundary;
-        word_boundary = false;
+        let at_word_start = context.word_boundary;
+        context.word_boundary = false;
         if ch == '\'' || ch == '"' {
-            let end = quoted_span_end(text, i, ch, escape_character, syntax);
+            let (end, interrupted) = quoted_span_end(text, i + 1, ch, escape_character, syntax);
             spans.push(span(i, end, HighlightKind::String));
+            context.in_double_quote = interrupted;
             i = end;
-            command_position &= redirect_target || assignment_word;
+            context.command_position &= context.redirect_target || context.assignment_word;
             continue;
         }
 
         if ch == '$' {
-            let end = variable_span_end(text, i);
+            let end = if posix && starts_pid_expansion(&text[i..], None) {
+                i + 2
+            } else {
+                variable_span_end(text, i)
+            };
             spans.push(span(i, end, HighlightKind::Variable));
             i = end;
-            command_position &= redirect_target || assignment_word;
+            context.command_position &= context.redirect_target || context.assignment_word;
             continue;
         }
 
         let end = unquoted_word_end(text, i, escape_character);
         let word = &text[i..end];
-        if at_word_start && command_position && !redirect_target && skip_assignments {
-            assignment_word = shell_assignment_value(word, syntax).is_some();
+        if at_word_start && context.command_position && !context.redirect_target && skip_assignments
+        {
+            context.assignment_word = shell_assignment_value(word, syntax).is_some();
         }
         let redirect_fd = at_word_start
             && word.bytes().all(|byte| byte.is_ascii_digit())
             && text[end..].starts_with(['<', '>']);
-        let preserves_command_position = redirect_target || redirect_fd || assignment_word;
+        let preserves_command_position =
+            context.redirect_target || redirect_fd || context.assignment_word;
         let kind = if preserves_command_position {
             HighlightKind::Plain
         } else if is_shell_keyword(word) {
             HighlightKind::Keyword
         } else if is_shell_builtin(word) {
             HighlightKind::Builtin
-        } else if command_position {
+        } else if context.command_position {
             HighlightKind::Command
         } else {
             HighlightKind::Plain
         };
         spans.push(span(i, end, kind));
         i = end;
-        command_position &= preserves_command_position;
+        context.command_position &= preserves_command_position;
     }
     spans
 }
@@ -182,13 +238,13 @@ fn unquoted_word_end(
 
 fn quoted_span_end(
     text: &str,
-    start: usize,
+    mut i: usize,
     quote: char,
     escape_character: char,
     syntax: PathCompletionSyntax,
-) -> usize {
+) -> (usize, bool) {
     let mut escaped = false;
-    let mut i = start + quote.len_utf8();
+    let allows_substitution = quote == '"' && is_posix_shell(escape_character, syntax);
     while i < text.len() {
         if quote == '\''
             && syntax == PathCompletionSyntax::Fish
@@ -196,6 +252,15 @@ fn quoted_span_end(
         {
             i += 2;
             continue;
+        }
+        if allows_substitution && !escaped {
+            if starts_command_substitution(&text[i..], Some(quote)) {
+                return (i, true);
+            }
+            if starts_pid_expansion(&text[i..], Some(quote)) {
+                i += 2;
+                continue;
+            }
         }
         let ch = text[i..].chars().next().expect("valid char boundary");
         i += ch.len_utf8();
@@ -208,7 +273,7 @@ fn quoted_span_end(
         }
         escaped = false;
     }
-    i
+    (i, false)
 }
 
 fn variable_span_end(
@@ -381,6 +446,17 @@ mod tests {
                 .collect();
             assert_eq!(commands, ["cargo"], "{text}");
         }
+    }
+
+    #[test]
+    fn nested_substitutions_restore_the_outer_highlight_context() {
+        let text = r#"ROOT="$(outer "$(inner x)")" git checkout $(path) --detach"#;
+        let commands: Vec<_> = highlight_shell(text)
+            .into_iter()
+            .filter(|span| span.kind == Command)
+            .map(|span| &text[span.start..span.end])
+            .collect();
+        assert_eq!(commands, ["outer", "inner", "git", "path"]);
     }
 
     #[test]
