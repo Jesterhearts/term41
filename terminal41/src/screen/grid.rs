@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+#[cfg(test)]
 use std::collections::VecDeque;
 use std::ops::Range;
 
@@ -9,12 +10,14 @@ use crate::screen::row::Row;
 use crate::selection::Selection;
 use crate::selection::append_selected_row;
 
+mod content;
 mod edit;
 mod rect;
 mod reflow;
 mod scroll;
 pub(crate) mod sized;
 
+pub(crate) use self::content::GridRows;
 pub(crate) use self::edit::delete_chars;
 pub(crate) use self::edit::erase_chars;
 pub(crate) use self::edit::erase_in_display;
@@ -87,7 +90,7 @@ impl Viewport {
 #[derive(Debug)]
 pub struct Grid {
     /// Rows in storage order, including scrollback and visible rows.
-    pub rows: VecDeque<Row>,
+    pub rows: GridRows,
     /// Maximum number of scrollback rows retained.
     pub scrollback_limit: u32,
     /// Running count of rows popped from the front (for image position
@@ -445,7 +448,7 @@ mod tests {
             grid_rows.push_back(row);
         }
         Grid {
-            rows: grid_rows,
+            rows: grid_rows.into(),
             scrollback_limit: 1000,
             total_popped: 0,
             last_popped_wrapped: false,
@@ -850,7 +853,7 @@ mod tests {
             rows.push_back(row);
         }
         let grid = Grid {
-            rows,
+            rows: rows.into(),
             scrollback_limit: 1000,
             total_popped: 0,
             last_popped_wrapped: false,
@@ -1261,7 +1264,7 @@ mod tests {
     #[test]
     fn reflow_empty_grid() {
         let mut grid = Grid {
-            rows: VecDeque::new(),
+            rows: Default::default(),
             scrollback_limit: 1000,
             total_popped: 0,
             last_popped_wrapped: false,
@@ -1325,7 +1328,7 @@ mod tests {
     fn push_visible_row_trims_scrollback() {
         let vp = make_viewport(3, 4);
         let mut grid = Grid {
-            rows: VecDeque::new(),
+            rows: Default::default(),
             scrollback_limit: 2,
             total_popped: 0,
             last_popped_wrapped: false,
@@ -1358,7 +1361,7 @@ mod tests {
     fn push_visible_row_total_popped_accumulates() {
         let vp = make_viewport(2, 3);
         let mut grid = Grid {
-            rows: VecDeque::new(),
+            rows: Default::default(),
             scrollback_limit: 0,
             total_popped: 0,
             last_popped_wrapped: false,

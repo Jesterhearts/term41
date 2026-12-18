@@ -167,7 +167,9 @@ pub(crate) fn erase_in_display(
                 grid.last_popped_wrapped = grid.rows[first_visible - 1].wrapped;
             }
             grid.total_popped += first_visible;
-            grid.rows.drain(0..first_visible);
+            for _ in 0..first_visible {
+                grid.rows.pop_front();
+            }
             crate::image::rebase_images_after_front_trim(images, first_visible);
         }
         _ => {}

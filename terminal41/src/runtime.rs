@@ -571,7 +571,7 @@ mod tests {
                 .grid
                 .rows
                 .iter()
-                .zip(&reference.inner.active.grid.rows)
+                .zip(reference.inner.active.grid.rows.iter())
                 .all(|(row, expected)| row.cells() == expected.cells())
         );
     }

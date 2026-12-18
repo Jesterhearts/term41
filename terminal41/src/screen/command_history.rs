@@ -44,13 +44,11 @@ pub(crate) fn start_command_block(
         }
         // OSC 133 B will mark the new prompt end, which can move to a different
         // row. Clear the old mark without touching the displayed command cells.
-        for row in &mut screen.grid.rows {
-            row.command_start_col = None;
-        }
+        screen.grid.rows.clear_command_starts();
         return false;
     }
     if !active_block_has_pty_backed_content(screen, viewport) {
-        clear_command_block_metadata(&mut screen.grid);
+        screen.grid.rows.clear_shell_marks();
         screen.active_command_block_started = true;
         return true;
     }
@@ -61,7 +59,8 @@ pub(crate) fn start_command_block(
             screen.grid.default_fg_source,
             screen.grid.default_bg,
             screen.grid.default_bg_source,
-        )]),
+        )])
+        .into(),
         scrollback_limit: screen.grid.scrollback_limit,
         total_popped: 0,
         last_popped_wrapped: false,
@@ -175,19 +174,7 @@ pub(super) fn active_budget_rows(
 }
 
 fn active_block_is_unfinished_prompt_or_command(screen: &Screen) -> bool {
-    screen.active_command_block_started
-        && grid_has_command_start(&screen.grid)
-        && !grid_has_command_boundary(&screen.grid)
-}
-
-fn grid_has_command_start(grid: &Grid) -> bool {
-    grid.rows.iter().any(|row| row.command_start_col.is_some())
-}
-
-fn grid_has_command_boundary(grid: &Grid) -> bool {
-    grid.rows
-        .iter()
-        .any(|row| row.output_start || row.exit_status.is_some())
+    screen.active_command_block_started && screen.grid.rows.has_unfinished_command()
 }
 
 fn reset_active_command_block(
@@ -221,12 +208,6 @@ pub(crate) fn clear_command_history_blocks(
     screen.archive.clear();
     screen.offset = 0;
     screen.cursor.row = screen.cursor.row.min(viewport.rows.saturating_sub(1));
-}
-
-fn clear_command_block_metadata(grid: &mut Grid) {
-    for row in &mut grid.rows {
-        row.clear_shell_marks();
-    }
 }
 
 fn completed_block_images(

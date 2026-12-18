@@ -855,7 +855,10 @@ pub(super) fn apply(
             if let Some(abs) = *current_prompt_row
                 && let Some(local) = absolute_to_local(screen, abs)
             {
-                screen.grid.rows[local].exit_status = Some(exit);
+                screen
+                    .grid
+                    .rows
+                    .edit_shell_marks(local, |row| row.exit_status = Some(exit));
             }
             if let Some(prompt_abs) = *current_prompt_row
                 && let Some(meta) = command_metas.get_mut(&prompt_abs)
@@ -986,7 +989,7 @@ fn mark_current_row(
 ) -> u64 {
     crate::screen::ensure_cursor_row_exists(screen, viewport);
     let local = crate::screen::active_row_index(screen, viewport);
-    apply(&mut screen.grid.rows[local]);
+    screen.grid.rows.edit_shell_marks(local, apply);
     (screen.grid.total_popped + local) as u64
 }
 

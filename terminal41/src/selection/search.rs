@@ -776,10 +776,10 @@ impl SearchLayout {
             .into_iter()
             .flatten()
             .filter(move |(base, block)| *base + block.grid.rows.len() as u64 > start)
-            .map(|(base, block)| (base, &block.grid.rows, 0..block.grid.rows.len()));
+            .map(|(base, block)| (base, &*block.grid.rows, 0..block.grid.rows.len()));
         completed.chain(std::iter::once((
             self.active_base,
-            &screen.grid.rows,
+            &*screen.grid.rows,
             self.active_local_start
                 ..self.active_local_start + (self.end - self.active_base) as usize,
         )))

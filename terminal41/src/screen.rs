@@ -270,7 +270,7 @@ impl Screen {
         }
         Self {
             grid: Grid {
-                rows: grid_rows,
+                rows: grid::GridRows::blank(grid_rows),
                 scrollback_limit,
                 total_popped: 0,
                 last_popped_wrapped: false,
@@ -574,7 +574,7 @@ fn active_block_has_pty_backed_content(
     screen: &Screen,
     viewport: &Viewport,
 ) -> bool {
-    grid_has_pty_backed_content(&screen.grid)
+    screen.grid.rows.has_pty_content()
         || extend_rows_for_images(
             screen,
             viewport,
@@ -591,7 +591,10 @@ pub(super) fn completed_block_rendered_rows_len(screen: &Screen) -> u64 {
 }
 
 pub(super) fn active_block_rendered_rows_len(screen: &Screen) -> usize {
-    grid_content_rows_len(&screen.grid)
+    screen
+        .grid
+        .rows
+        .content_len()
         .max(screen.cursor.row as usize + 1)
         .max(1)
         .min(screen.grid.rows.len())
@@ -615,7 +618,10 @@ pub(super) fn active_block_rows_with_image_anchors<'a>(
     virtual_anchors: impl Fn() -> Option<&'a crate::image::VirtualAnchors>,
 ) -> usize {
     let cursor_row = active_row_index(screen, viewport).saturating_add(1);
-    let rows = grid_content_rows_len(&screen.grid)
+    let rows = screen
+        .grid
+        .rows
+        .content_len()
         .max(cursor_row)
         .max(1)
         .min(screen.grid.rows.len());
@@ -662,31 +668,23 @@ fn extend_rows_for_images<'a>(
     extent
 }
 
-fn grid_has_pty_backed_content(grid: &Grid) -> bool {
-    grid.rows.iter().any(row_has_pty_backed_content)
-}
-
-fn grid_content_rows_len(grid: &Grid) -> usize {
-    grid.rows
-        .iter()
-        .rposition(row_has_visible_content)
-        .map_or(0, |row| row + 1)
-}
-
-fn row_has_pty_backed_content(row: &Row) -> bool {
+fn row_has_pty_cells(row: &Row) -> bool {
     !row.sized_text.is_empty()
         || row.cells.iter().any(|cell| cell != " ")
         || row.spaces.contains(&CellSpace::Printed)
-        || row.exit_status.is_some()
         || row.links.iter().any(Option::is_some)
 }
 
 fn row_has_visible_content(row: &Row) -> bool {
-    row_has_pty_backed_content(row)
-        || row.line_attr != LineAttr::Normal
+    row_has_pty_cells(row)
+        || row.exit_status.is_some()
         || row.prompt_start
         || row.output_start
-        || row.has_visible_paint()
+        || row_has_visible_style(row)
+}
+
+fn row_has_visible_style(row: &Row) -> bool {
+    row.line_attr != LineAttr::Normal || row.has_visible_paint()
 }
 
 /// Create the default tab-stop pattern: a stop every 8 columns

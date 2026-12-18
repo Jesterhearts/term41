@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::iter::Peekable;
 use std::ops::Range;
 use std::vec::IntoIter;
@@ -57,7 +56,7 @@ pub(crate) fn reflow_rows(
 }
 
 fn discard_hidden_cells(grid: &mut Grid) {
-    for row in &mut grid.rows {
+    for row in grid.rows.iter_mut() {
         let len = row.len() as usize;
         let visible_end = row.line_attr.display_cols(row.len()) as usize;
         if visible_end >= len {
@@ -132,7 +131,7 @@ fn reflow_mixed_rows(
     }
 
     let mut source = std::mem::take(&mut grid.rows).into_iter();
-    let mut output = VecDeque::new();
+    let mut output = super::GridRows::default();
     let mut start = 0;
     // Positions include discarded rows. The resize caller subtracts the
     // front trim when resolving them in the retained grid.
@@ -215,7 +214,7 @@ fn grow(
         }
     }
     let mut positions = OrderedPositions::new(positions);
-    for row in &mut grid.rows {
+    for row in grid.rows.iter_mut() {
         if row.clipped_wide {
             row.resize_styled(2, fg, fg_source, bg, bg_source);
         }

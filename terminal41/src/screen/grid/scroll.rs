@@ -1,13 +1,11 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::collections::BTreeMap;
-use std::collections::VecDeque;
 use std::ops::Range;
 
 use super::edit::HorizontalDirection;
 use super::edit::shift_rows_horizontally;
 use super::sized;
-use crate::Row;
 use crate::Viewport;
 use crate::image::PlacedImage;
 use crate::image::rebase_images_after_front_trim;
@@ -169,7 +167,7 @@ fn scroll_full_width(
 
 /// Keep retained rows in order. The other rows are blank or about to be reset.
 fn shift_rows(
-    rows: &mut VecDeque<Row>,
+    rows: &mut super::GridRows,
     region: Range<usize>,
     count: usize,
     direction: VerticalDirection,
@@ -177,6 +175,11 @@ fn shift_rows(
     if count == region.len() {
         return;
     }
+    let delta = match direction {
+        VerticalDirection::Up => -(count as isize),
+        VerticalDirection::Down => count as isize,
+    };
+    let rows = rows.shift_region(region.clone(), delta);
     let (first, second) = rows.as_mut_slices();
     let boundary = first.len();
     let slice = if region.end <= boundary {

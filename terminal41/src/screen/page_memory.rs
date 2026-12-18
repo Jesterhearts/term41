@@ -272,7 +272,7 @@ pub(super) fn resize_page_grid(
     if new_cols != old_cols {
         let grid = &mut screen.grid;
         grid::sized::erase_outside_size(grid, new_cols as usize, u32::MAX);
-        for row in &mut grid.rows {
+        for row in grid.rows.iter_mut() {
             let cols = row.line_attr.display_cols(row.len());
             let new_display_cols = row.line_attr.display_cols(new_cols);
             if new_cols < old_cols && row.has_wide_cells {
