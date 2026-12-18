@@ -35,23 +35,33 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
 
   __term41_percent_encode_path() {
     local __term41_input=$1
-    local __term41_output=
-    local __term41_i __term41_char __term41_hex
     local LC_ALL=C
     local __term41_len=${#__term41_input}
-    for ((__term41_i = 0; __term41_i < __term41_len; __term41_i++)); do
-      __term41_char=${__term41_input:__term41_i:1}
-      case "$__term41_char" in
-        [A-Za-z0-9._~/-])
-          __term41_output+="$__term41_char"
-          ;;
-        *)
-          printf -v __term41_hex '%%%02X' "'$__term41_char"
-          __term41_output+="$__term41_hex"
-          ;;
-      esac
+    local __term41_offset __term41_chunk __term41_chunk_len
+    local __term41_output __term41_i __term41_char __term41_hex
+    # Stream bounded chunks so each append copies at most one chunk's output.
+    for ((__term41_offset = 0; __term41_offset < __term41_len; __term41_offset += 128)); do
+      __term41_chunk=${__term41_input:__term41_offset:128}
+      if [[ $__term41_chunk != *[!A-Za-z0-9._~/-]* ]]; then
+        printf '%s' "$__term41_chunk"
+        continue
+      fi
+      __term41_output=
+      __term41_chunk_len=${#__term41_chunk}
+      for ((__term41_i = 0; __term41_i < __term41_chunk_len; __term41_i++)); do
+        __term41_char=${__term41_chunk:__term41_i:1}
+        case "$__term41_char" in
+          [A-Za-z0-9._~/-])
+            __term41_output+="$__term41_char"
+            ;;
+          *)
+            printf -v __term41_hex '%%%02X' "'$__term41_char"
+            __term41_output+="$__term41_hex"
+            ;;
+        esac
+      done
+      printf '%s' "$__term41_output"
     done
-    printf '%s' "$__term41_output"
   }
 
   __term41_emit_cwd() {
@@ -1145,9 +1155,11 @@ type -t __term41_prompt_command"#,
             {{ history -s -- "$2"; printf '%s' "${{PS0@P}}"; }}
             "#
         );
-        let payload = "é%".repeat(2729);
-        let at_limit = format!(": '{payload}x'");
-        let over_limit = format!(": '{payload}xx'");
+        let leading = "x".repeat(124);
+        let safe = "A-Za_z09.~/-".repeat(22);
+        let payload = format!("{leading}é%{safe}{}", "é%".repeat(2598));
+        let at_limit = format!(": '{payload}xxx'");
+        let over_limit = format!(": '{payload}xxxx'");
         assert_eq!(at_limit.len(), 8192);
         assert_eq!(over_limit.len(), 8193);
         let output = std::process::Command::new("bash")
@@ -1163,8 +1175,8 @@ type -t __term41_prompt_command"#,
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
         let encoded = format!(
-            "C;term41=;bash-history=%3A%20%27{}x%27",
-            "%C3%A9%25".repeat(2729)
+            "C;term41=;bash-history=%3A%20%27{leading}%C3%A9%25{safe}{}xxx%27",
+            "%C3%A9%25".repeat(2598)
         );
         assert_eq!(
             osc133_markers(&stdout),

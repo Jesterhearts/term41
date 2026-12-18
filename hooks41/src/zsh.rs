@@ -26,22 +26,33 @@ if [[ -z ${__TERM41_SHELL_INTEGRATION_INSTALLED:-} ]]; then
   __term41_percent_encode() {
     emulate -L zsh
     local __term41_input=$1
-    local __term41_output=
-    local __term41_i __term41_char __term41_hex
     local LC_ALL=C
-    for (( __term41_i = 1; __term41_i <= ${#__term41_input}; __term41_i++ )); do
-      __term41_char=${__term41_input[__term41_i]}
-      case "$__term41_char" in
-        [A-Za-z0-9._~/-])
-          __term41_output="${__term41_output}${__term41_char}"
-          ;;
-        *)
-          builtin printf -v __term41_hex '%02X' "'$__term41_char"
-          __term41_output="${__term41_output}%${__term41_hex}"
-          ;;
-      esac
+    local __term41_len=${#__term41_input}
+    local __term41_offset __term41_chunk __term41_chunk_len
+    local __term41_output __term41_i __term41_char __term41_hex
+    # Stream bounded chunks so each append copies at most one chunk's output.
+    for (( __term41_offset = 0; __term41_offset < __term41_len; __term41_offset += 128 )); do
+      __term41_chunk=${__term41_input:__term41_offset:128}
+      if [[ $__term41_chunk != *[!A-Za-z0-9._~/-]* ]]; then
+        printf '%s' "$__term41_chunk"
+        continue
+      fi
+      __term41_output=
+      __term41_chunk_len=${#__term41_chunk}
+      for (( __term41_i = 1; __term41_i <= __term41_chunk_len; __term41_i++ )); do
+        __term41_char=${__term41_chunk[__term41_i]}
+        case "$__term41_char" in
+          [A-Za-z0-9._~/-])
+            __term41_output+="$__term41_char"
+            ;;
+          *)
+            builtin printf -v __term41_hex '%%%02X' "'$__term41_char"
+            __term41_output+="$__term41_hex"
+            ;;
+        esac
+      done
+      printf '%s' "$__term41_output"
     done
-    printf '%s' "$__term41_output"
   }
 
   __term41_emit_cwd() {
@@ -628,6 +639,52 @@ exit $?
                 "C;term41=;zsh-history-unknown",
             ]
         );
+    }
+
+    #[test]
+    #[ignore = "requires Zsh on PATH; run the shell integration tests explicitly"]
+    fn zsh_preexec_encodes_history_bytes_at_the_limit() {
+        use std::fmt::Write;
+        use std::os::unix::ffi::OsStringExt;
+
+        let script = format!(
+            r#"
+            unset __TERM41_SHELL_INTEGRATION_INSTALLED HISTORY_IGNORE
+            {ZSH_HOOK}
+            __term41_preexec "$1"
+            __term41_preexec "$2"
+            "#
+        );
+        let mut payload = vec![b'x'; 127];
+        payload.extend_from_slice("é".as_bytes());
+        payload.extend(std::iter::repeat_n(b'/', 256));
+        payload.extend(
+            b"%\\;\x1b\x07\n\xff"
+                .iter()
+                .copied()
+                .cycle()
+                .take(8192 - payload.len()),
+        );
+        let mut expected = String::from("\x1b]133;C;term41=;zsh-history=");
+        for &byte in &payload {
+            if byte.is_ascii_alphanumeric() || b"._~/-".contains(&byte) {
+                expected.push(char::from(byte));
+            } else {
+                write!(expected, "%{byte:02X}").unwrap();
+            }
+        }
+        expected.push_str("\x07\x1b]133;C;term41=;zsh-history-unknown\x07");
+
+        let mut over_limit = payload.clone();
+        over_limit.push(b'x');
+        let program = std::env::var_os("TERM41_TEST_ZSH").unwrap_or_else(|| "zsh".into());
+        let output = std::process::Command::new(program)
+            .args(["-fc", &script, "zsh"])
+            .args([OsString::from_vec(payload), OsString::from_vec(over_limit)])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected.as_bytes());
     }
 
     #[test]
