@@ -36,10 +36,15 @@ pub(crate) fn font_em_metrics(
         };
     };
 
-    let cell_width = rf
-        .hmtx()
-        .ok()
-        .and_then(|hmtx| hmtx.advance(GlyphId::new(charmap_lookup(rf, 'M'))))
+    let em_glyph = charmap_lookup(rf, 'M');
+    let em_advance = if em_glyph == 0 {
+        None
+    } else {
+        rf.hmtx()
+            .ok()
+            .and_then(|hmtx| hmtx.advance(GlyphId::new(em_glyph)))
+    };
+    let cell_width = em_advance
         .filter(|advance| *advance > 0)
         .unwrap_or_else(|| hhea.advance_width_max().to_u16()) as f32;
 
@@ -49,6 +54,25 @@ pub(crate) fn font_em_metrics(
         line_gap: hhea.line_gap().to_i16() as f32,
         cell_width,
     }
+}
+
+#[test]
+fn missing_em_glyph_uses_the_maximum_advance() {
+    let mut data = include_bytes!("../resources/fonts/colr-clip-test.ttf").to_vec();
+    let font = read_fonts::FontRef::new(&data).unwrap();
+    let hhea = font.hhea().unwrap();
+    let offset = hhea.offset_data().as_bytes().as_ptr() as usize - data.as_ptr() as usize;
+    let max_advance = hhea.advance_width_max_byte_range();
+    data[offset + max_advance.start..offset + max_advance.end]
+        .copy_from_slice(&1200_u16.to_be_bytes());
+
+    let font = read_fonts::FontRef::new(&data).unwrap();
+    assert_eq!(charmap_lookup(&font, 'M'), 0);
+    assert_eq!(font.hmtx().unwrap().advance(GlyphId::new(0)), Some(1000));
+    assert_eq!(
+        font_em_metrics(&font, font.head().unwrap()).cell_width,
+        1200.0
+    );
 }
 
 pub(crate) fn scaled_font_metrics(
