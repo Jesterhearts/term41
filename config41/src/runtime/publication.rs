@@ -5,15 +5,15 @@ use std::time::Instant;
 
 use notify::EventKind;
 
-use super::ConfigLoadError;
 use super::ConfigReload;
-#[cfg(target_os = "linux")]
-use super::MAX_CONFIG_BYTES;
 use super::PendingCreate;
 use super::WATCH_DEBOUNCE;
-use super::load_from;
+use super::installation::ConfigLoadError;
 #[cfg(target_os = "linux")]
-use super::parse_loaded_config;
+use super::installation::MAX_CONFIG_BYTES;
+use super::installation::load_from;
+#[cfg(target_os = "linux")]
+use super::installation::parse_loaded_config;
 use crate::schema::ParsedConfig;
 
 /// Read without waiting for an open writer. Debouncing or checking file
@@ -43,7 +43,7 @@ pub(super) fn read_config_excluding_writers(path: &Path) -> std::io::Result<Stri
         })?
     };
     #[cfg(any(target_os = "linux", target_os = "windows"))]
-    return crate::read_regular_file(&file, super::MAX_CONFIG_BYTES);
+    return crate::read_regular_file(&file, super::installation::MAX_CONFIG_BYTES);
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         // On macOS, F_SETLEASE requires a private Apple entitlement.
@@ -719,7 +719,7 @@ impl ConfigPublication {
     ) -> Option<ConfigReplacement> {
         match read_config_excluding_writers(path) {
             Ok(text) => Some((
-                super::parse_loaded_config(path, &text),
+                super::installation::parse_loaded_config(path, &text),
                 ReloadStatus::Confidence(ConfigReload::Confirmed),
             )),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {

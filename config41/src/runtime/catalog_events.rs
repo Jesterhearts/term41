@@ -126,7 +126,7 @@ mod tests {
             })
             .collect();
         loads.request(&configured, |_| false);
-        loads.pending.clear();
+        loads.take_pending_paths();
         let due = Instant::now() + Duration::from_millis(100);
         let saved = EventKind::Modify(ModifyKind::Name(RenameMode::To));
         for (path, deadline) in [
@@ -147,13 +147,12 @@ mod tests {
 
         assert_eq!(events.deadline(), Some(due));
         events.flush(&mut loads, Some(&configured), due, false);
-        assert_eq!(loads.pending.keys().collect::<Vec<_>>(), [&stable]);
-        loads.pending.clear();
+        assert_eq!(loads.take_pending_paths(), [stable]);
 
         let frequent_due = due + Duration::from_millis(90);
         assert_eq!(events.deadline(), Some(frequent_due));
         events.flush(&mut loads, Some(&configured), frequent_due, false);
-        assert_eq!(loads.pending.keys().collect::<Vec<_>>(), [&frequent]);
+        assert_eq!(loads.take_pending_paths(), [frequent]);
         assert_eq!(events.deadline(), None);
     }
 
@@ -164,7 +163,7 @@ mod tests {
         let existing = PathBuf::from("existing.toml");
         let added = PathBuf::from("added.toml");
         loads.request(std::slice::from_ref(&existing), |_| false);
-        loads.pending.clear();
+        loads.take_pending_paths();
 
         let now = Instant::now();
         let deadline = now + Duration::from_secs(1);
@@ -172,15 +171,11 @@ mod tests {
         let configured = [existing.clone(), added.clone()];
 
         events.flush(&mut loads, Some(&configured), now, true);
-        assert_eq!(loads.pending.keys().collect::<Vec<_>>(), [&added]);
+        assert_eq!(loads.take_pending_paths(), std::slice::from_ref(&added));
         assert_eq!(events.deadline(), Some(deadline));
-        loads.pending.clear();
 
         events.flush(&mut loads, Some(&configured), deadline, false);
-        assert_eq!(
-            loads.pending.keys().collect::<Vec<_>>(),
-            [&added, &existing]
-        );
+        assert_eq!(loads.take_pending_paths(), [added, existing]);
         assert_eq!(events.deadline(), None);
     }
 }
