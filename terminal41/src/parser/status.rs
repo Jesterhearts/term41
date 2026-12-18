@@ -184,11 +184,10 @@ mod tests {
     use crate::parser::test_support::*;
     use crate::screen;
     use crate::screen::ActiveDisplay;
+    use crate::test_support::TestTerm;
 
     #[test]
     fn selective_erase_uses_status_protection_without_touching_main() {
-        use crate::test_support::TestTerm;
-
         for (mode, expected) in [(0, "a\u{754c}  "), (1, " \u{754c} c"), (2, " \u{754c}  ")] {
             for command in ['J', 'K'] {
                 let mut term = TestTerm::new(5, 4, 0, 16, 8);
@@ -213,8 +212,6 @@ mod tests {
 
     #[test]
     fn status_line_edits_keep_the_same_wide_cell_boundaries_as_main_rows() {
-        use crate::test_support::TestTerm;
-
         for operation in ['@', 'P'] {
             for (line, col) in [("A\u{754c}BC", 2), ("A\u{754c}BC", 3), ("ABC\u{754c}", 2)] {
                 let mut main = TestTerm::new(5, 4, 0, 16, 8);
@@ -235,8 +232,6 @@ mod tests {
 
     #[test]
     fn status_line_counts_match_the_main_screen() {
-        use crate::test_support::TestTerm;
-
         for command in ['@', 'C', 'D', 'G', '`', 'J', 'K', 'P', 'X', 'b'] {
             for count in ["", "0", "1", "2"] {
                 let mut main = TestTerm::new_80x24();
@@ -255,8 +250,6 @@ mod tests {
 
     #[test]
     fn status_line_cursor_motion_cancels_repeat() {
-        use crate::test_support::TestTerm;
-
         for movement in [
             "\x1b[A", "\x1b[B", "\x1b[C", "\x1b[D", "\x1b[1G", "\x1b[H", "\x1b[d", "\x08", "\t",
             "\r", "\n",
@@ -274,8 +267,6 @@ mod tests {
 
     #[test]
     fn status_line_erase_from_pending_wrap_matches_the_main_screen() {
-        use crate::test_support::TestTerm;
-
         let mut main = TestTerm::new(4, 4, 0, 16, 8);
         let mut status = TestTerm::new(4, 4, 0, 16, 8);
         status.process(b"\x1b[2$~\x1b[1$}");
@@ -290,8 +281,6 @@ mod tests {
 
     #[test]
     fn status_line_backward_movements_start_at_the_last_visible_column() {
-        use crate::test_support::TestTerm;
-
         for (movement, col, expected) in [
             (b"\x08".as_slice(), 2, "ABxD"),
             (b"\x1b6", 2, "ABxD"),

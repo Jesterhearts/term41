@@ -1577,6 +1577,8 @@ pub(crate) fn resize(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
     use crate::test_support::TestTerm;
     use crate::test_support::emit_prompt;
@@ -1779,8 +1781,6 @@ mod tests {
 
     #[test]
     fn reduced_pitch_preserves_archive_clips_and_animation() {
-        use std::time::Duration;
-
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         term.process(b"old\r\nrow\r\nlast");
         assert!(!term.active.archive.has_images());
@@ -1868,8 +1868,6 @@ mod tests {
 
     #[test]
     fn kitty_animation_is_shared_by_live_and_archived_physical_and_virtual_placements() {
-        use std::time::Duration;
-
         use image41::kitty::parse_command;
 
         let mut term = TestTerm::new(10, 8, 100, 16, 8);

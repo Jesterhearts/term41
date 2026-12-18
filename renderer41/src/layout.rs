@@ -587,6 +587,7 @@ mod image_tests {
     use std::time::Instant;
 
     use terminal41::test_support::TestTerm;
+    use terminal41::view::SearchAction;
 
     use super::*;
 
@@ -922,8 +923,6 @@ mod image_tests {
 
     #[test]
     fn find_reveals_a_pixel_image_tail_without_resizing_the_terminal() {
-        use terminal41::view::SearchAction;
-
         let mut term = TestTerm::new(10, 4, 100, 16, 8);
         place(&mut term, "width=8px;height=29px;preserveAspectRatio=0");
         term.process(b"\r\n1\r\n2\r\n3\r\n4\r\n5");
@@ -969,8 +968,6 @@ mod image_tests {
 
     #[test]
     fn trimmed_kitty_refits_in_find_and_accumulates_crop_across_zoom() {
-        use terminal41::view::SearchAction;
-
         let mut term = TestTerm::new(10, 4, 0, 16, 8);
         term.process(b"\x1b_Ga=T,f=32,s=1,v=3,i=7,c=6,r=4,y=1,h=1,C=1;AAAA//8AAP8AAAD/\x1b\\");
         let original = image(&term);

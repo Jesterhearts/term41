@@ -38,6 +38,8 @@ use crate::screen::grid;
 use crate::screen::palette_sync::sync_screen_erase_defaults;
 use crate::screen::scroll;
 use crate::screen::scroll::ScrollRegion;
+#[cfg(test)]
+use crate::test_support::TestTerm;
 
 mod private_modes;
 pub(super) mod rect;
@@ -1427,8 +1429,6 @@ mod tests;
 #[cfg(test)]
 #[test]
 fn da1_and_da3_require_an_omitted_or_zero_parameter() {
-    use crate::test_support::TestTerm;
-
     let mut term = TestTerm::new_80x24();
     for (request, reply) in [
         (b"\x1b[c".as_slice(), b"\x1b[?63;4;7;21;22;28c".as_slice()),
@@ -1456,8 +1456,6 @@ fn da1_and_da3_require_an_omitted_or_zero_parameter() {
 #[cfg(test)]
 #[test]
 fn da2_responds_to_requests_but_ignores_replies() {
-    use crate::test_support::TestTerm;
-
     let mut term = TestTerm::new_80x24();
     for request in [b"\x1b[>c".as_slice(), b"\x1b[>0c"] {
         term.process(request);

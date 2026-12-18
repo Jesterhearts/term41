@@ -609,13 +609,13 @@ fn test_fonts() -> FontSystem {
 
 #[cfg(test)]
 mod tests {
+    use terminal41::view::SearchAction;
+
     use super::preedit_grapheme_range;
     use super::*;
 
     #[test]
     fn find_keeps_the_live_bottom_match_in_the_grid() {
-        use terminal41::view::SearchAction;
-
         let mut fonts = font41::FontSystem::new(None, 16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 16;
@@ -654,8 +654,6 @@ mod tests {
 
     #[test]
     fn find_ime_uses_the_visible_grapheme_caret_without_a_terminal_cursor() {
-        use terminal41::view::SearchAction;
-
         let fonts = font41::FontSystem::new(None, 16.0, 1);
         let mut term = terminal41::test_support::TestTerm::new(11, 3, 10, 16, 8);
         term.process(b"\x1b[?25l");
@@ -698,8 +696,6 @@ mod tests {
 
     #[test]
     fn find_keeps_the_selected_wide_grapheme_visible() {
-        use terminal41::view::SearchAction;
-
         let mut fonts = test_fonts();
         let mut term = terminal41::test_support::TestTerm::new(21, 3, 10, 16, 8);
         term.update_search(SearchAction::Open);
@@ -728,8 +724,6 @@ mod tests {
 
     #[test]
     fn find_fits_the_drawable_width_when_the_snapshot_is_wider() {
-        use terminal41::view::SearchAction;
-
         let mut fonts = test_fonts();
         let mut term = terminal41::test_support::TestTerm::new(80, 3, 10, 16, 8);
         term.update_search(SearchAction::Open);

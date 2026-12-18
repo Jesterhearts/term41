@@ -263,14 +263,28 @@ pub(crate) async fn run_terminal_task(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    #[cfg(unix)]
+    use std::sync::OnceLock;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc;
+    #[cfg(unix)]
+    use std::thread;
     use std::time::Duration;
     use std::time::Instant;
 
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64;
     use parking_lot::Mutex;
     #[cfg(unix)]
     use pty_pipe41::PtyGeometry;
+    use pty_pipe41::PtyOutputEnd;
     #[cfg(unix)]
     use pty_pipe41::test_support::TEST_GEOMETRY;
+    use pty_pipe41::test_support::reader_with_ended_output;
 
     use crate::TerminalProcessor;
     use crate::processing::BatchBudget;
@@ -310,12 +324,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn worker_delivers_approval_before_the_reply_waiting_behind_it() {
-        use std::sync::Arc;
-        use std::sync::OnceLock;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::atomic::Ordering;
-        use std::thread;
-
         let (_pty, _writer, mut reader) = spawn_shell(
             TEST_GEOMETRY,
             "printf '\\033[5n\\033]52;c;?\\007\\033[6n'",
@@ -368,14 +376,6 @@ mod tests {
 
     #[test]
     fn worker_delivers_a_large_osc52_reply_in_pty_order() {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::atomic::Ordering;
-
-        use base64::Engine;
-        use base64::engine::general_purpose::STANDARD as BASE64;
-        use pty_pipe41::test_support::reader_with_ended_output;
-
         let mut terminal = TestTerm::new_80x24().inner;
         terminal.clipboard = clip41::Clipboard::in_memory();
         let text = "\u{e9}a".repeat(256 * 1024) + "b";
@@ -431,18 +431,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn idle_task_drains_reports_after_clipboard_approval_or_denial() {
-        use std::collections::VecDeque;
         use std::future::poll_fn;
         use std::pin::pin;
-        use std::sync::Arc;
-        use std::sync::OnceLock;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::atomic::Ordering;
         use std::task::Poll;
-
-        use base64::Engine;
-        use base64::engine::general_purpose::STANDARD as BASE64;
-        use pty_pipe41::test_support::reader_with_ended_output;
 
         use crate::TerminalEffects;
 
@@ -588,11 +579,6 @@ mod tests {
     #[test]
     fn terminal_batch_yields_at_the_deadline_and_resumes_pending_output() {
         use std::cell::Cell;
-        use std::sync::Arc;
-        use std::sync::OnceLock;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::atomic::Ordering;
-        use std::thread;
 
         let (_pty, _writer, mut reader) = spawn_shell(
             TEST_GEOMETRY,
@@ -661,10 +647,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn worker_failure_reports_an_incomplete_output_end() {
-        use std::sync::Arc;
-        use std::sync::mpsc;
-        use std::time::Duration;
-
         let worker = crate::TerminalThread::new();
         let (pty, mut writer, mut reader) = spawn_shell(
             TEST_GEOMETRY,
@@ -730,14 +712,6 @@ mod tests {
     }
 
     fn close_with_buffered_output(panic_on_tail: bool) -> (crate::TerminalOutputEnd, bool) {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::atomic::Ordering;
-        use std::sync::mpsc;
-
-        use pty_pipe41::PtyOutputEnd;
-        use pty_pipe41::test_support::reader_with_ended_output;
-
         let worker = crate::TerminalThread::new();
         let mut bytes = vec![0; super::MAX_READ_CHUNK];
         bytes.push(b'Z');
@@ -803,12 +777,6 @@ mod tests {
 
     #[test]
     fn pty_read_failure_flushes_a_trailing_legacy_byte() {
-        use std::sync::Arc;
-        use std::sync::mpsc;
-
-        use pty_pipe41::PtyOutputEnd;
-        use pty_pipe41::test_support::reader_with_ended_output;
-
         let worker = crate::TerminalThread::new();
         let reader = reader_with_ended_output(b"A\xe9", PtyOutputEnd::ReadFailed);
         let mut terminal = TestTerm::new_80x24().inner;
@@ -837,9 +805,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn worker_closure_reports_queued_prefix_as_incomplete() {
-        use std::sync::Arc;
-        use std::sync::mpsc;
-
         let worker = crate::TerminalThread::new();
         let (_pty, _writer, reader) = spawn_shell(TEST_GEOMETRY, "exec cat", worker.wake.clone());
         let mut terminal = TestTerm::new_80x24().inner;
@@ -878,8 +843,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn queued_output_prefix_drains_both_complete_in_order() {
-        use std::sync::mpsc;
-
         let worker = crate::TerminalThread::new();
         let (_pty, _writer, mut reader) = spawn_shell(
             TEST_GEOMETRY,
@@ -928,16 +891,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn last_prefix_read_reports_the_exit_drain_cutoff() {
-        use std::collections::VecDeque;
-        use std::sync::Arc;
-        use std::sync::OnceLock;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::atomic::Ordering;
-        use std::sync::mpsc;
-        use std::thread;
-
-        use pty_pipe41::PtyOutputEnd;
-
         use super::OutputPrefixRequest;
         use super::TerminalOutputEnd;
 
@@ -1002,12 +955,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pending_repeats_do_not_delay_the_exit_drain_cutoff() {
-        use std::sync::Arc;
-        use std::sync::OnceLock;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::atomic::Ordering;
-        use std::thread;
-
         let (_pty, writer, mut reader) = spawn_shell(
             TEST_GEOMETRY,
             "trap '' HUP; /bin/sleep 8 & printf 'x\\033[9000bZ'",
@@ -1080,10 +1027,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn synchronized_update_watchdog_publishes_without_more_pty_output() {
-        use std::sync::Arc;
-        use std::sync::mpsc;
-        use std::time::Duration;
-
         let worker = crate::TerminalThread::new();
         let (_pty, _writer, reader) = spawn_shell(
             TEST_GEOMETRY,
@@ -1128,10 +1071,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn child_exit_drain_timeout_flushes_a_trailing_legacy_byte() {
-        use std::sync::Arc;
-        use std::sync::mpsc;
-        use std::time::Duration;
-
         let worker = crate::TerminalThread::new();
         let (_pty, _writer, reader) = spawn_shell(
             TEST_GEOMETRY,
@@ -1162,12 +1101,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_slow_consumer_drains_finite_output_after_its_child_exits() {
-        use std::sync::Arc;
-        use std::sync::atomic::AtomicBool;
         use std::sync::atomic::AtomicUsize;
-        use std::sync::atomic::Ordering;
-        use std::sync::mpsc;
-        use std::time::Duration;
 
         let worker = crate::TerminalThread::new();
         let (_pty, _writer, reader) = spawn_shell(
@@ -1208,10 +1142,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn pty_eof_flushes_a_legacy_byte_without_interrupting_split_utf8() {
-        use std::sync::Arc;
-        use std::sync::mpsc;
-        use std::time::Duration;
-
         let first_cell = |script: &str| {
             let worker = crate::TerminalThread::new();
             let (_pty, _writer, reader) = spawn_shell(

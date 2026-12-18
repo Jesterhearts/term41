@@ -18,6 +18,8 @@ use crate::drcs::DrcsStore;
 use crate::hex;
 use crate::screen;
 use crate::screen::grid::AttrChangeExtent;
+#[cfg(test)]
+use crate::test_support::TestTerm;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TextAreaSize {
@@ -523,7 +525,6 @@ fn decode_charset_sizes(bits: u8) -> [drcs::CharsetSize; 4] {
 #[cfg(test)]
 #[test]
 fn dec_restores_leave_live_state_unchanged_until_a_valid_terminator() {
-    use crate::test_support::TestTerm;
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b(0\x1b[3;4H");
     let charset = term.active.charset;
@@ -556,8 +557,6 @@ fn dec_restores_leave_live_state_unchanged_until_a_valid_terminator() {
 #[cfg(test)]
 #[test]
 fn cursor_report_restores_only_actual_pending_autowrap() {
-    use crate::test_support::TestTerm;
-
     for positioned in [false, true] {
         let mut term = TestTerm::new(4, 3, 100, 16, 8);
         term.process(b"abcd");
@@ -582,8 +581,6 @@ fn cursor_report_restores_only_actual_pending_autowrap() {
 #[cfg(test)]
 #[test]
 fn cursor_report_restore_ends_grapheme_continuation() {
-    use crate::test_support::TestTerm;
-
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[?2027hAB");
     term.process(b"\x1bP1$t1;2;1;@;@;@;0;2;@;BB%5%5\x1b\\");
@@ -595,8 +592,6 @@ fn cursor_report_restore_ends_grapheme_continuation() {
 #[cfg(test)]
 #[test]
 fn sgr_report_uses_the_selected_display() {
-    use crate::test_support::TestTerm;
-
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[3;38;5;10m\x1b[2$~\x1b[1$}\x1b[1;38;5;11m\x1bP$qm\x1b\\");
     assert_eq!(term.take_pending_output(), b"\x1bP1$r0;1;38;5;11m\x1b\\");

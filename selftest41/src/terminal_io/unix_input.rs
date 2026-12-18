@@ -674,6 +674,8 @@ fn input_closed() -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use crossterm::event::KeyCode;
     use crossterm::event::KeyEvent;
     use crossterm::event::KeyModifiers;
@@ -683,13 +685,15 @@ mod tests {
     use super::super::MAX_PROBE_BYTES;
     use super::*;
 
+    fn input_pair() -> (UnixStream, Input) {
+        let (terminal, tty) = UnixStream::pair().unwrap();
+        (terminal, Input::from_tty(tty.into()).unwrap())
+    }
+
     #[test]
     fn cursor_probe_preserves_shift_f3_for_the_menu() {
-        use std::io::Write;
-
         for report in [b"\x1b[6;11R".as_slice(), b"\x9b6;11R"] {
-            let (mut terminal, tty) = UnixStream::pair().unwrap();
-            let mut input = Input::from_tty(tty.into()).unwrap();
+            let (mut terminal, mut input) = input_pair();
             terminal.write_all(b"\x1b[1;2R").unwrap();
             terminal.write_all(report).unwrap();
             terminal.write_all(b"q").unwrap();
@@ -716,10 +720,7 @@ mod tests {
 
     #[test]
     fn menu_poll_expiration_preserves_a_split_arrow_key() {
-        use std::io::Write;
-
-        let (mut terminal, tty) = UnixStream::pair().unwrap();
-        let mut input = Input::from_tty(tty.into()).unwrap();
+        let (mut terminal, mut input) = input_pair();
 
         terminal.write_all(b"\x1b").unwrap();
         assert_eq!(input.poll_event(Duration::ZERO).unwrap(), None);
@@ -773,11 +774,8 @@ mod tests {
 
     #[test]
     fn timed_out_clipboard_query_discards_a_split_reply_before_polling_keys() {
-        use std::io::Write;
-
         for prefix_read_by_query in [false, true] {
-            let (mut terminal, tty) = UnixStream::pair().unwrap();
-            let mut input = Input::from_tty(tty.into()).unwrap();
+            let (mut terminal, mut input) = input_pair();
             if prefix_read_by_query {
                 terminal.write_all(b"\x1b").unwrap();
             }
@@ -802,10 +800,7 @@ mod tests {
 
     #[test]
     fn menu_filters_a_split_reply_long_after_clipboard_query_cancellation() {
-        use std::io::Write;
-
-        let (mut terminal, tty) = UnixStream::pair().unwrap();
-        let mut input = Input::from_tty(tty.into()).unwrap();
+        let (mut terminal, mut input) = input_pair();
         terminal.write_all(b"\x03").unwrap();
         let wait = Duration::from_secs(1);
         assert!(
@@ -841,10 +836,7 @@ mod tests {
 
     #[test]
     fn unanswered_clipboard_query_does_not_delay_escape_until_recovery_timeout() {
-        use std::io::Write;
-
-        let (mut terminal, tty) = UnixStream::pair().unwrap();
-        let mut input = Input::from_tty(tty.into()).unwrap();
+        let (mut terminal, mut input) = input_pair();
         let wait = Duration::from_secs(1);
         terminal.write_all(b"\x03").unwrap();
         assert!(
@@ -866,8 +858,6 @@ mod tests {
 
     #[test]
     fn reply_preserves_navigation_mouse_and_paste_in_order() {
-        use std::io::Write;
-
         let (mut terminal, input) = UnixStream::pair().unwrap();
         let mut unread = VecDeque::from([0xc3]);
         let mut stream_utf8 = Utf8Boundary::default();
@@ -984,14 +974,11 @@ mod tests {
 
     #[test]
     fn da1_probe_retains_pasted_replies_as_input() {
-        use std::io::Write;
-
         for (start, end) in [
             (PASTE_START, PASTE_END),
             (b"\x9b200~".as_slice(), b"\x9b201~".as_slice()),
         ] {
-            let (mut terminal, tty) = UnixStream::pair().unwrap();
-            let mut input = Input::from_tty(tty.into()).unwrap();
+            let (mut terminal, mut input) = input_pair();
             let text = "\u{1b}[?64;4c\u{1b}]52;c;eA==\u{7}\u{db}201~";
             let response = b"\x1b[?65;9c";
             for bytes in [b"a", start, text.as_bytes(), end, response, b"q"] {
@@ -1022,10 +1009,7 @@ mod tests {
 
     #[test]
     fn da1_probe_resumes_a_paste_left_by_an_earlier_probe() {
-        use std::io::Write;
-
-        let (mut terminal, tty) = UnixStream::pair().unwrap();
-        let mut input = Input::from_tty(tty.into()).unwrap();
+        let (mut terminal, mut input) = input_pair();
         terminal.write_all(b"\x1b[200~start").unwrap();
         let reply = input
             .read_reply(&Reply::Da1, Instant::now() + Duration::from_millis(50))
@@ -1060,10 +1044,7 @@ mod tests {
 
     #[test]
     fn a_probe_drops_oversize_paste_and_drains_its_tail_after_timeout() {
-        use std::io::Write;
-
-        let (mut terminal, tty) = UnixStream::pair().unwrap();
-        let mut input = Input::from_tty(tty.into()).unwrap();
+        let (mut terminal, mut input) = input_pair();
         buffer_paste_near_probe_limit(&mut input, b"q\x1b[200~");
         terminal.write_all(b"xx\x1b[20").unwrap();
 
@@ -1088,10 +1069,7 @@ mod tests {
 
     #[test]
     fn a_probe_drops_unterminated_oversize_paste_and_accepts_keys_after_idle() {
-        use std::io::Write;
-
-        let (mut terminal, tty) = UnixStream::pair().unwrap();
-        let mut input = Input::from_tty(tty.into()).unwrap();
+        let (mut terminal, mut input) = input_pair();
         buffer_paste_near_probe_limit(&mut input, PASTE_START);
         terminal.write_all(b"xx").unwrap();
         let wait = Duration::from_secs(1);
@@ -1114,10 +1092,7 @@ mod tests {
 
     #[test]
     fn clipboard_probe_skips_fake_reply_and_cancel_in_oversize_paste() {
-        use std::io::Write;
-
-        let (mut terminal, tty) = UnixStream::pair().unwrap();
-        let mut input = Input::from_tty(tty.into()).unwrap();
+        let (mut terminal, mut input) = input_pair();
         buffer_paste_near_probe_limit(&mut input, b"q\x9b200~");
         terminal
             .write_all(b"xx\x03\x1b]52;c;fake\x07\x9b201~\x1b]52;c;eA==\x07j")
@@ -1140,15 +1115,12 @@ mod tests {
 
     #[test]
     fn clipboard_probe_recovers_from_an_unterminated_paste_after_idle() {
-        use std::io::Write;
-
         let reply = b"\x9d52;c;eA==\x07";
         for (next_input, expected) in [
             (reply.as_slice(), reply.as_slice()),
             (b"\x03".as_slice(), b"".as_slice()),
         ] {
-            let (mut terminal, tty) = UnixStream::pair().unwrap();
-            let mut input = Input::from_tty(tty.into()).unwrap();
+            let (mut terminal, mut input) = input_pair();
             terminal
                 .write_all(b"q\x1b[200~\x03\x1b]52;c;fake\x07\xc3")
                 .unwrap();
@@ -1182,10 +1154,7 @@ mod tests {
 
     #[test]
     fn buffered_ctrl_c_cancels_a_clipboard_query_outside_paste() {
-        use std::io::Write;
-
-        let (mut terminal, tty) = UnixStream::pair().unwrap();
-        let mut input = Input::from_tty(tty.into()).unwrap();
+        let (mut terminal, mut input) = input_pair();
         terminal
             .write_all(b"\r\x1b[200~\x03\x1b[201~\x03\x1b[A")
             .unwrap();
@@ -1243,8 +1212,7 @@ mod tests {
 
     #[test]
     fn raw_capture_returns_post_quit_bytes_before_uncaptured_read_ahead() {
-        let (_terminal, tty) = UnixStream::pair().unwrap();
-        let mut input = Input::from_tty(tty.into()).unwrap();
+        let (_terminal, mut input) = input_pair();
         input.unread.resize(CAPTURE_BATCH_BYTES - 2, b'x');
         input.unread.extend(b"qjk");
 
@@ -1263,13 +1231,10 @@ mod tests {
 
     #[test]
     fn raw_capture_holds_partial_clipboard_headers_after_query_cancellation() {
-        use std::io::Write;
-
         for header in CLIPBOARD_REPLY_HEADERS {
             for split in 1..header.len() {
                 let (prefix, rest) = header.split_at(split);
-                let (mut terminal, tty) = UnixStream::pair().unwrap();
-                let mut input = Input::from_tty(tty.into()).unwrap();
+                let (mut terminal, mut input) = input_pair();
                 terminal.write_all(b"\x03").unwrap();
                 assert!(
                     input
@@ -1333,10 +1298,7 @@ mod tests {
 
     #[test]
     fn raw_capture_displays_idle_partial_osc_without_a_clipboard_query() {
-        use std::io::Write;
-
-        let (mut terminal, tty) = UnixStream::pair().unwrap();
-        let mut input = Input::from_tty(tty.into()).unwrap();
+        let (mut terminal, mut input) = input_pair();
         for prefix in [b"\x1b]".as_slice(), b"\x1b]5", b"\x1b]52", b"\x9d52"] {
             terminal.write_all(prefix).unwrap();
             let deadline = Instant::now() + ESCAPE_DELAY * 4;

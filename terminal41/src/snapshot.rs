@@ -1119,12 +1119,16 @@ fn udk_selector_label(selector: u16) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use config41::StatusLineMode;
 
     use super::*;
     use crate::FeaturePermissions;
     use crate::TerminalLimits;
     use crate::TerminalProcessor;
+    use crate::test_support::TestTerm;
+    use crate::view::SearchAction;
 
     #[test]
     fn snapshots_share_unchanged_directories_and_preserve_exact_spelling() {
@@ -1153,7 +1157,6 @@ mod tests {
     #[test]
     fn synchronized_update_hides_partial_output_across_slower_pty_reads() {
         use std::time::Duration;
-        use std::time::Instant;
 
         let mut term = crate::test_support::TestTerm::new_80x24();
         term.process(b"old\r\x1b[?2026hN");
@@ -1173,8 +1176,6 @@ mod tests {
 
     #[test]
     fn a_late_synchronized_update_end_leaves_the_watchdog_frame_visible() {
-        use std::time::Instant;
-
         let mut term = crate::test_support::TestTerm::new_80x24();
         term.process(b"\x1b[?2026hA");
         let expired = Instant::now() - crate::SYNCHRONIZED_UPDATE_TIMEOUT;
@@ -1195,8 +1196,6 @@ mod tests {
 
     #[test]
     fn synchronized_update_can_begin_again_after_watchdog_expiry() {
-        use std::time::Instant;
-
         let mut term = crate::test_support::TestTerm::new_80x24();
         term.process(b"\x1b[?2026hA");
         let expired = Instant::now() - crate::SYNCHRONIZED_UPDATE_TIMEOUT;
@@ -1335,8 +1334,6 @@ mod tests {
 
     #[test]
     fn an_alternate_screen_scroll_invalidates_live_geometry_before_publication() {
-        use crate::test_support::TestTerm;
-
         let mut term = TestTerm::new(8, 3, 0, 16, 8);
         term.process(b"\x1b[?1049h\x1bPq#1;2;100;0;0@\x1b\\");
         let (_, mut output) = terminal_snapshot_buffer(&mut term.inner);
@@ -1381,8 +1378,6 @@ mod tests {
 
     #[test]
     fn painted_blank_rows_survive_height_resize() {
-        use crate::test_support::TestTerm;
-
         let mut term = TestTerm::new(5, 4, 10, 16, 8);
         term.process(b"\x1b[3;1H\x1b[41m   \x1b[0m\x1b[H");
         let check = |term: &mut Terminal| {
@@ -1399,8 +1394,6 @@ mod tests {
 
     #[test]
     fn narrowing_after_background_erase_keeps_text_cursor_and_paint() {
-        use crate::test_support::TestTerm;
-
         for alternate in [false, true] {
             let mut term = TestTerm::new(8, 4, 100, 16, 8);
             if alternate {
@@ -1428,8 +1421,6 @@ mod tests {
 
     #[test]
     fn narrowing_reflows_printed_spaces_but_not_erase_padding() {
-        use crate::test_support::TestTerm;
-
         let mut term = TestTerm::new(8, 4, 100, 16, 8);
         term.process(b"hello\x1b[41m  \x1b[44m\x1b[K");
         term.resize(6, 4);
@@ -1455,8 +1446,6 @@ mod tests {
 
     #[test]
     fn pending_wrap_draws_cursor_in_the_last_column() {
-        use crate::test_support::TestTerm;
-
         let mut term = TestTerm::new(5, 3, 10, 16, 8);
         term.process(b"12345");
         assert_eq!(snapshot_terminal(&mut term.inner).cursor, Some((0, 4)));
@@ -1468,8 +1457,6 @@ mod tests {
 
     #[test]
     fn hidden_cursor_keeps_the_live_caret_but_not_in_scrollback() {
-        use crate::test_support::TestTerm;
-
         let mut term = TestTerm::new(5, 3, 10, 16, 8);
         term.process(b"a\r\nb\r\nc\r\n12345\x1b[?25l");
         let hidden = snapshot_terminal(&mut term.inner);
@@ -1491,8 +1478,6 @@ mod tests {
 
     #[test]
     fn hidden_status_cursor_keeps_the_status_input_caret() {
-        use crate::test_support::TestTerm;
-
         let mut term = TestTerm::new(8, 4, 10, 16, 8);
         term.process(b"\x1b[2$~\x1b[1$}abc\x1b[?25l");
         let hidden = snapshot_terminal(&mut term.inner);
@@ -1508,8 +1493,6 @@ mod tests {
 
     #[test]
     fn sequential_highlights_match_point_queries_across_wraps_and_gaps() {
-        use crate::view::SearchAction;
-
         let mut term = crate::test_support::TestTerm::new(5, 4, 10, 16, 8);
         term.process(b"ababab-ab\r\nabab");
         term.update_search(SearchAction::Open);
@@ -1529,9 +1512,6 @@ mod tests {
 
     #[test]
     fn searching_a_wide_glyph_highlights_its_continuation() {
-        use crate::test_support::TestTerm;
-        use crate::view::SearchAction;
-
         let mut term = TestTerm::new(5, 3, 10, 16, 8);
         term.process("\x1b[?1049h\u{754c}X".as_bytes());
         term.update_search(SearchAction::Open);
@@ -1552,9 +1532,6 @@ mod tests {
 
     #[test]
     fn search_follows_the_active_alternate_screen_page() {
-        use crate::test_support::TestTerm;
-        use crate::view::SearchAction;
-
         let mut term = TestTerm::new_80x24();
         term.allow_host_resize();
         term.process(b"\x1b[?1049h\x1b[1 P\x1b[48t\x1b[1;1Halpha\x1b[2 P\x1b[1;1Hbeta");
@@ -1570,8 +1547,6 @@ mod tests {
 
     #[test]
     fn an_authenticated_right_prompt_does_not_count_as_shell_input() {
-        use crate::test_support::TestTerm;
-
         for (prefilled, empty) in [("", true), ("draft", false)] {
             let mut term = TestTerm::new_80x24();
             term.set_shell_prompt_token(Some("local"));
@@ -1702,7 +1677,6 @@ mod tests {
         use crate::selection::extend_document_selection;
         use crate::selection::selection_text;
         use crate::selection::start_document_selection;
-        use crate::test_support::TestTerm;
 
         let mut term = TestTerm::new(5, 2, 2, 16, 8);
         term.process(b"alpha\r\nbeta");
@@ -1740,8 +1714,6 @@ mod tests {
 
     #[test]
     fn applying_unchanged_cursor_defaults_preserves_application_style() {
-        use crate::test_support::TestTerm;
-
         let mut term = TestTerm::new_80x24();
         let config = config41::Config::default();
         term.apply_settings(crate::settings::RuntimeSettings::from(&config));
@@ -1762,8 +1734,6 @@ mod tests {
 
     #[test]
     fn dec_page_navigation_preserves_tall_pages_and_publishes_the_active_page() {
-        use crate::test_support::TestTerm;
-
         for alternate in [false, true] {
             let mut term = TestTerm::new_80x24();
             term.allow_host_resize();
@@ -1803,9 +1773,6 @@ mod tests {
 
     #[test]
     fn primary_page_search_only_selects_matches_on_the_displayed_page() {
-        use crate::test_support::TestTerm;
-        use crate::view::SearchAction;
-
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[1 P\x1b[1;1Hneedle first\x1b[2 P\x1b[1;1Hneedle second");
         term.update_search(SearchAction::Open);
@@ -1836,8 +1803,6 @@ mod tests {
 
     #[test]
     fn wrapping_through_a_tall_dec_page_is_independent_of_pty_read_boundaries() {
-        use crate::test_support::TestTerm;
-
         let input: Vec<_> = (b'A'..=b'E')
             .flat_map(|byte| std::iter::repeat_n(byte, 80))
             .collect();
@@ -1860,8 +1825,6 @@ mod tests {
 
     #[test]
     fn widening_a_wrapped_line_preserves_the_following_headings_width() {
-        use crate::test_support::TestTerm;
-
         let mut term = TestTerm::new(4, 3, 10, 16, 8);
         term.process(b"abcdef\r\n\x1b#6HD");
         term.resize(8, 3);
@@ -1881,8 +1844,6 @@ mod tests {
 
     #[test]
     fn widening_keeps_the_output_boundary_in_wrapped_command_padding() {
-        use crate::test_support::TestTerm;
-
         let mut term = TestTerm::new(4, 5, 100, 16, 8);
         term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07abc\x1b[2C\x1b]133;C\x07\nX\x1b]133;D;0\x07");
         term.process(b"\r\n\x1b]133;A\x07$ ");
@@ -1907,8 +1868,6 @@ mod tests {
     fn widening_keeps_painted_spaces_at_the_end_of_a_wrapped_line() {
         use font41::attrs::CellAttrs;
 
-        use crate::test_support::TestTerm;
-
         let mut term = TestTerm::new(6, 3, 10, 16, 8);
         term.process(b"abcdefg\x1b[4;41m   \x1b[0m");
         term.resize(12, 3);
@@ -1924,8 +1883,6 @@ mod tests {
 
     #[test]
     fn widening_keeps_the_background_of_an_erased_blank_row() {
-        use crate::test_support::TestTerm;
-
         let mut term = TestTerm::new(8, 4, 10, 16, 8);
         term.process(b"123456789\r\n\x1b[44m\x1b[2K\x1b[0m\r\nend");
         term.resize(12, 4);
@@ -1946,8 +1903,6 @@ mod tests {
 
     #[test]
     fn relative_cursor_motion_cannot_cross_the_margin_it_moves_toward() {
-        use crate::test_support::TestTerm;
-
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[4;9r");
         for (motion, row) in [
@@ -1967,8 +1922,6 @@ mod tests {
 
     #[test]
     fn wrapping_above_a_footer_is_independent_of_pty_read_boundaries() {
-        use crate::test_support::TestTerm;
-
         for (limit, expected_history) in [(1, vec!["BBBB"]), (4, vec!["AAAA", "BBBB"])] {
             for chunk_size in 1..=16 {
                 let mut term = TestTerm::new(4, 3, limit, 16, 8);
@@ -2021,9 +1974,6 @@ mod tests {
 
     #[test]
     fn sixel_scroll_refreshes_the_snapshot_and_search_above_the_cursor() {
-        use crate::test_support::TestTerm;
-        use crate::view::SearchAction;
-
         for margins in [b"".as_slice(), b"\x1b[?69h\x1b[2;5s"] {
             let mut term = TestTerm::new(8, 5, 100, 16, 8);
             term.process(b"HEADER\r\n old\r\n hit\r\n end\r\nFOOTER\x1b[2;4r");

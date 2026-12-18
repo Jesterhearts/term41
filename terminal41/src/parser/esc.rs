@@ -552,6 +552,9 @@ fn apply_status_esc(
 mod tests {
     use super::*;
     use crate::parser::test_support::*;
+    use crate::selection::SelectionMode;
+    use crate::selection::selection_text;
+    use crate::test_support::TestTerm;
 
     #[test]
     fn esc_parse_maps_hard_reset_semantically() {
@@ -651,9 +654,7 @@ mod tests {
 
     #[test]
     fn index_scroll_does_not_join_new_text_to_a_fixed_footer() {
-        use crate::selection::SelectionMode;
         use crate::selection::extend_selection;
-        use crate::selection::selection_text;
         use crate::selection::start_selection;
 
         let mut term = crate::test_support::TestTerm::new(4, 4, 100, 16, 8);
@@ -813,8 +814,6 @@ mod tests {
 
     #[test]
     fn horizontal_index_scrolls_only_at_an_edge_of_the_margin_rectangle() {
-        use crate::test_support::TestTerm;
-
         for (index, outside_row, outside_col, inside, margin, shifted_row, shifted_next) in [
             (
                 b"\x1b6",
@@ -1140,10 +1139,7 @@ mod tests {
     #[test]
     fn explicit_line_advances_break_a_previous_soft_wrap_when_copying_rows() {
         use crate::selection::Selection;
-        use crate::selection::SelectionMode;
         use crate::selection::SelectionPoint;
-        use crate::selection::selection_text;
-        use crate::test_support::TestTerm;
 
         for (advance, col) in [
             (b"\n".as_slice(), 3),
@@ -1261,8 +1257,6 @@ mod tests {
 
     #[test]
     fn vt52_cursor_home_targets_the_selected_status_line() {
-        use crate::test_support::TestTerm;
-
         let mut term = TestTerm::new(8, 4, 0, 16, 8);
         term.process(b"MAIN\x1b[2$~\x1b[1$}STATUS\x1b[?2l\x1bHx\x1b<\x1b[0$}");
         assert_eq!(term.cursor(), (0, 4));
@@ -1273,8 +1267,6 @@ mod tests {
 
     #[test]
     fn vt52_relative_cursor_motion_stays_in_the_selected_status_line() {
-        use crate::test_support::TestTerm;
-
         let mut term = TestTerm::new(4, 4, 0, 16, 8);
         term.process(b"\x1b[2$~MAIN\x1b[3G\x1b[1$}ABCD\x1b[?2l\x1bD");
         term.process(b"x\x1bA\x1bB\x1bI\x1bCy\x1b<\x1b[0$}");
@@ -1317,8 +1309,6 @@ mod tests {
 
     #[test]
     fn vt52_direct_cursor_address_cancels_stale_wrap_at_an_interior_margin() {
-        use crate::test_support::TestTerm;
-
         for position_and_text_in_one_batch in [true, false] {
             let mut term = TestTerm::new(8, 4, 0, 16, 8);
             term.process(b"\x1b[?69h\x1b[3;6s\x1b[1;6HX\x1b[?2l");
@@ -1360,8 +1350,6 @@ mod tests {
 
     #[test]
     fn vt52_erases_from_the_cursor_to_the_end_of_the_selected_status_line() {
-        use crate::test_support::TestTerm;
-
         for erase in [b"\x1bJ", b"\x1bK"] {
             let mut term = TestTerm::new(8, 4, 0, 16, 8);
             term.process(b"MAIN\r\nNEXT\x1b[2$~\x1b[1$}STATUS\x1b[3G\x1b[?2l");

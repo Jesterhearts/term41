@@ -44,12 +44,20 @@ use renderer41::frame_state::TerminalFrameMode;
 use renderer41::frame_state::apply_sticky_prompt;
 #[cfg(feature = "hardware-accelerated")]
 use renderer41::frame_state::terminal_cursor_blinks;
+#[cfg(all(test, unix))]
+use terminal41::TerminalProcessor;
 use winit::event_loop::OwnedDisplayHandle;
 use winit::window::Window;
 
 #[cfg(any(feature = "hardware-accelerated", test))]
 use self::sticky_prompt::apply_to_snapshot as apply_sticky_prompt;
 use self::tab_presentation::InteractionPresentation;
+#[cfg(all(test, unix))]
+use self::test_support::connect_renderer;
+#[cfg(all(test, unix))]
+use self::test_support::test_tab_pty;
+#[cfg(all(test, any(unix, feature = "hardware-accelerated")))]
+use crate::app::AppEvent;
 use crate::app::WindowLifecycleEvent;
 use crate::app::WindowProxy;
 use crate::renderer::command_editor_config::CommandEditorConfigSync;
@@ -90,6 +98,8 @@ use crate::window_host::TabId;
 use crate::window_host::TabTransfer;
 use crate::window_host::WindowMessage;
 use crate::window_host::action_owner;
+#[cfg(all(test, any(unix, feature = "hardware-accelerated")))]
+use crate::window_host::headless_host;
 use crate::window_host::report_unhandled_action;
 
 cfg_if::cfg_if! {
@@ -599,7 +609,6 @@ pub(crate) fn prepare_terminal_frame(
 #[test]
 fn synchronized_status_refresh_preserves_host_text_and_does_not_repeat_script_text() {
     use terminal41::StatusDisplayKind;
-    use terminal41::TerminalProcessor;
 
     let (tab, _endpoint, _reader) = test_support::test_tab_pty(TabId(1), "exec cat");
     let mut processor = TerminalProcessor::new();
@@ -2642,9 +2651,6 @@ impl Drop for RenderHost {
 #[cfg(all(test, unix))]
 #[test]
 fn startup_snapshot_redraws_switch_to_the_renderer_at_tab_handoff() {
-    use crate::app::AppEvent;
-    use crate::window_host::headless_host;
-
     let (mut host, messages) = headless_host();
     let id = TabId(1);
     let mut renderer = test_support::connect_renderer(&mut host, id);
@@ -2691,7 +2697,6 @@ fn startup_snapshot_redraws_switch_to_the_renderer_at_tab_handoff() {
 #[test]
 fn background_snapshots_wake_for_tab_header_changes_and_resume_on_activation() {
     use term41::Redraw;
-    use terminal41::TerminalProcessor;
     use terminal41::publish_terminal_snapshot;
     use terminal41::terminal_snapshot_buffer;
 
@@ -2770,12 +2775,10 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
     use winit::keyboard::Key;
     use winit::keyboard::NamedKey;
 
-    use crate::app::AppEvent;
     use crate::output_recording::PreparedRecording;
     use crate::output_recording::RecordingEnd;
     use crate::window_host::Confirmation;
     use crate::window_host::RecordingPopupState;
-    use crate::window_host::headless_host;
     use crate::window_host::test_running_pty;
 
     struct GatedWriter(std::fs::File, mpsc::Receiver<()>);
@@ -2955,9 +2958,6 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
 #[cfg(all(test, feature = "hardware-accelerated"))]
 #[test]
 fn reload_preserves_startup_settings_while_gpu_preparation_is_blocked() {
-    use crate::app::AppEvent;
-    use crate::window_host::headless_host;
-
     let timeout = Duration::from_secs(5);
     let reloaded = config();
     let initial = Config {
@@ -3151,7 +3151,6 @@ fn render_wait_uses_the_earliest_pending_animation_frame() {
 #[cfg(all(test, unix))]
 pub(crate) mod test_support {
     use super::*;
-    use crate::app::AppEvent;
     use crate::window_host::InputEndpoint;
     use crate::window_host::WindowHost;
 
@@ -3264,8 +3263,6 @@ pub(crate) mod test_support {
 #[cfg(all(test, unix))]
 #[test]
 fn wallpaper_paste_reports_worker_spawn_failure() {
-    use crate::app::AppEvent;
-
     let (mut window, messages) = crate::window_host::headless_host();
     let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
 
@@ -3311,8 +3308,6 @@ fn clearing_pasted_background_releases_the_pending_paste_slot() {
 #[cfg(all(test, unix))]
 #[test]
 fn delayed_clear_leaves_a_newer_committed_wallpaper_in_place() {
-    use crate::app::AppEvent;
-
     let (mut window, messages) = crate::window_host::headless_host();
     let mut renderer = test_support::connect_renderer(&mut window, TabId(1));
     renderer.finish_clear_pasted_background(Ok(1));
@@ -3463,11 +3458,6 @@ fn synchronized_output_publishes_script_metadata_before_the_grid_changes() {
 #[cfg(all(test, unix))]
 #[test]
 fn reloading_after_script_removal_restores_the_default_window_title() {
-    use self::test_support::connect_renderer;
-    use self::test_support::test_tab_pty;
-    use crate::app::AppEvent;
-    use crate::window_host::headless_host;
-
     let (mut window, messages) = headless_host();
     let id = TabId(1);
     let (tab, _endpoint, _reader) = test_tab_pty(id, "exec cat");
@@ -3495,10 +3485,6 @@ fn reloading_after_script_removal_restores_the_default_window_title() {
 #[cfg(all(test, unix))]
 #[test]
 fn final_discovery_fits_to_the_window_startup_pitch() {
-    use self::test_support::connect_renderer;
-    use crate::app::AppEvent;
-    use crate::window_host::headless_host;
-
     let (mut window, messages) = headless_host();
     let mut renderer = connect_renderer(&mut window, TabId(1));
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -3542,9 +3528,6 @@ fn final_discovery_fits_to_the_window_startup_pitch() {
 #[cfg(all(test, unix))]
 #[test]
 fn font_reload_cancels_a_pending_initial_fit() {
-    use self::test_support::connect_renderer;
-    use crate::window_host::headless_host;
-
     let (mut window, _) = headless_host();
     let mut renderer = connect_renderer(&mut window, TabId(1));
     renderer.initial_font_pitch = Some((
@@ -3565,12 +3548,7 @@ fn font_reload_cancels_a_pending_initial_fit() {
 #[cfg(all(test, unix))]
 #[test]
 fn combined_gutter_and_font_reload_keeps_scrollback() {
-    use terminal41::TerminalProcessor;
     use terminal41::view::rendered_rows_len;
-
-    use self::test_support::connect_renderer;
-    use self::test_support::test_tab_pty;
-    use crate::window_host::headless_host;
 
     let (mut window, _messages) = headless_host();
     let id = TabId(1);
@@ -3618,11 +3596,6 @@ fn combined_gutter_and_font_reload_keeps_scrollback() {
 #[cfg(all(test, unix))]
 #[test]
 fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
-    use self::test_support::connect_renderer;
-    use self::test_support::test_tab_pty;
-    use crate::app::AppEvent;
-    use crate::window_host::headless_host;
-
     let (mut window, messages) = headless_host();
     let original = TabId(1);
     let moved = TabId(2);
@@ -3685,10 +3658,7 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
 #[cfg(all(test, unix))]
 #[test]
 fn queued_close_ignores_a_tab_that_exits_before_the_event_is_delivered() {
-    use self::test_support::connect_renderer;
     use self::test_support::deliver_window_messages;
-    use self::test_support::test_tab_pty;
-    use crate::window_host::headless_host;
     use crate::window_host::read_pty_until;
 
     let (mut window, messages) = headless_host();
@@ -3751,10 +3721,7 @@ fn palette_close_click_does_not_follow_the_active_tab_after_exit() {
     use winit::event::MouseButton;
     use winit::event::WindowEvent;
 
-    use self::test_support::connect_renderer;
     use self::test_support::deliver_window_messages;
-    use self::test_support::test_tab_pty;
-    use crate::window_host::headless_host;
     use crate::window_host::read_pty_until;
     use crate::window_host::run_local_action;
     use crate::window_host::set_command_palette_query;
@@ -3839,12 +3806,8 @@ fn palette_close_click_does_not_follow_the_active_tab_after_exit() {
 #[cfg(all(test, unix))]
 #[test]
 fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
-    use std::time::Duration;
-
     use terminal41::test_support::TestTerm;
 
-    use crate::app::AppEvent;
-    use crate::window_host::headless_host;
     use crate::window_host::test_pty_with_wakeup;
 
     let (window, messages) = headless_host();
@@ -3932,8 +3895,6 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
 fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab() {
     use terminal41::test_support::TestTerm;
 
-    use crate::app::AppEvent;
-    use crate::window_host::headless_host;
     use crate::window_host::test_pty;
 
     let (window, messages) = headless_host();
@@ -3985,8 +3946,6 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
 #[cfg(all(test, unix, feature = "hardware-accelerated"))]
 #[test]
 fn frame_wait_pauses_until_a_replacement_tab_arrives() {
-    use crate::window_host::headless_host;
-
     let (mut window, _messages) = headless_host();
     let id = TabId(1);
     let mut renderer = test_support::connect_renderer(&mut window, id);
@@ -4057,12 +4016,9 @@ fn check_last_tab_recording_close(trigger: RecordingCloseTrigger) {
     let child_exited = matches!(trigger, RecordingCloseTrigger::ChildExit);
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
-    use std::time::Duration;
 
-    use crate::app::AppEvent;
     use crate::output_recording::PreparedRecording;
     use crate::output_recording::RecordingEnd;
-    use crate::window_host::headless_host;
     use crate::window_host::test_running_pty;
 
     struct GatedFile {

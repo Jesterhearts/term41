@@ -26,6 +26,8 @@ use crate::snapshot_dirty;
 use crate::snapshot_dirty::SearchDirtyScope;
 use crate::snapshot_dirty::SnapshotDirtyScope;
 use crate::snapshot_dirty::action_clears_history_blocks;
+#[cfg(test)]
+use crate::test_support::TestTerm;
 
 pub(crate) fn restore_dec_color_table(
     terminal: &mut Terminal,
@@ -491,7 +493,6 @@ fn apply_classified(
 #[test]
 fn grapheme_continuation_survives_sgr_until_cursor_movement() {
     use crate::ColorSource;
-    use crate::test_support::TestTerm;
 
     for (motion, expected) in [("", "e\u{0301}"), ("\x1b[2G", "e")] {
         let mut term = TestTerm::new_80x24();
@@ -507,8 +508,6 @@ fn grapheme_continuation_survives_sgr_until_cursor_movement() {
 #[cfg(test)]
 #[test]
 fn status_line_grapheme_continuation_survives_sgr() {
-    use crate::test_support::TestTerm;
-
     let mut term = TestTerm::new_80x24();
     term.process("\x1b[?2027h\x1b[2$~\x1b[1$}e\x1b[31m\u{0301}X".as_bytes());
 
@@ -519,8 +518,6 @@ fn status_line_grapheme_continuation_survives_sgr() {
 #[cfg(test)]
 #[test]
 fn working_directory_locality_changes_notify_input_context() {
-    use crate::test_support::TestTerm;
-
     let mut term = TestTerm::new_80x24();
     term.set_shell_prompt_token(Some("local"));
     term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=local\x07");

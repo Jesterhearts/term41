@@ -246,6 +246,8 @@ pub fn command_palette(
 
 #[cfg(test)]
 mod tests {
+    use config41::keybindings::Action;
+
     use super::*;
 
     #[test]
@@ -341,8 +343,6 @@ mod tests {
 
     #[test]
     fn narrow_palette_shows_each_log_level() {
-        use config41::keybindings::Action;
-
         let mut fonts = font41::FontSystem::new(None, 16.0, 1);
         let layout = FrameLayout::new(&fonts, 0, true, 320);
         let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
@@ -379,8 +379,6 @@ mod tests {
 
     #[test]
     fn narrow_palette_distinguishes_the_move_tab_actions() {
-        use config41::keybindings::Action;
-
         let mut fonts = font41::FontSystem::new(None, 18.0, 1);
         let view = CommandPaletteView {
             query: "Move Tab".into(),

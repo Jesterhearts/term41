@@ -1,3 +1,5 @@
+use clip41::Clipboard;
+use clip41::ClipboardKind;
 use terminal41::publish_terminal_snapshot;
 use terminal41::selection::SelectionMode;
 use terminal41::selection::extend_rendered_selection;
@@ -194,9 +196,6 @@ fn in_place_scrolling_clears_mouse_selection_and_published_highlights() {
 
 #[test]
 fn redrawing_selected_text_clears_highlights_without_changing_the_clipboard() {
-    use clip41::Clipboard;
-    use clip41::ClipboardKind;
-
     for (setup, redraw) in [
         (b"".as_slice(), b"\x1b[2;4HX".as_slice()),
         (b"", b"\x1b[2;4H\x1b[K"),
@@ -424,9 +423,6 @@ fn growing_scrollback_preserves_mouse_selection_on_retained_rows() {
 
 #[test]
 fn closing_search_makes_one_cell_copyable_but_a_click_does_not() {
-    use clip41::Clipboard;
-    use clip41::ClipboardKind;
-
     for alternate in [false, true] {
         let mut term = TestTerm::new(10, 3, 100, 16, 8);
         term.clipboard = Clipboard::in_memory();

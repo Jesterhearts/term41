@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+use terminal41::test_support::TestTerm;
+
 use super::*;
 
 #[test]
@@ -219,7 +222,6 @@ fn late_acquisition_presents_only_the_latest_dialog(event_loop: &winit::event_lo
 fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::EventLoop<()>) {
     use terminal41::selection::CapturedSelection;
     use terminal41::selection::SelectionMode;
-    use terminal41::test_support::TestTerm;
 
     let mut fonts = FontSystem::new(None, 16.0, 1);
     let size = PhysicalSize::new(16 * fonts.cell_width, 4 * fonts.cell_height);
@@ -555,7 +557,6 @@ fn consecutive_frames_refresh_the_deep_image_mask_after_sgr_reset_and_cursor_cha
 ) {
     use renderer41::layout::IMAGE_CELL_BACKGROUND_Z;
     use terminal41::ColorSource;
-    use terminal41::test_support::TestTerm;
 
     let mut fonts = FontSystem::new(None, 16.0, 1);
     let window_attributes = Window::default_attributes()
@@ -806,7 +807,6 @@ fn open_menus_emit_no_completion_foreground_or_background_geometry(
     use renderer41::GUTTER_MENU_ITEMS;
     use renderer41::POPUP_WIDTH_CELLS;
     use renderer41::TabInfo;
-    use terminal41::test_support::TestTerm;
 
     let mut fonts = FontSystem::new(None, 16.0, 1);
     let size = PhysicalSize::new(48 * fonts.cell_width, 14 * fonts.cell_height);
@@ -921,7 +921,6 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
     use renderer41::Dialog;
     use renderer41::PermissionModal;
     use renderer41::card::ConsentGeometry;
-    use terminal41::test_support::TestTerm;
 
     let mut fonts = FontSystem::new(None, 16.0, 1);
     let size = PhysicalSize::new(48 * fonts.cell_width, 14 * fonts.cell_height);
@@ -1020,8 +1019,6 @@ fn permission_approval_waits_for_dialog_glyphs(event_loop: &winit::event_loop::E
 
 #[cfg(target_os = "linux")]
 fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::EventLoop<()>) {
-    use terminal41::test_support::TestTerm;
-
     let mut fonts = FontSystem::new(None, 16.0, 1);
     let size = PhysicalSize::new(4 * fonts.cell_width, 2 * fonts.cell_height);
     let started = Instant::now();
@@ -1110,8 +1107,6 @@ fn frozen_terminal_retries_incomplete_rows(event_loop: &winit::event_loop::Event
 fn terminal_rows_reuse_pixels_after_an_oversized_glyph(
     event_loop: &winit::event_loop::EventLoop<()>
 ) {
-    use terminal41::test_support::TestTerm;
-
     let mut fonts = FontSystem::new(None, 16.0, 1);
     fonts.cell_width = 64;
     let size = PhysicalSize::new(4 * fonts.cell_width, 2 * fonts.cell_height);
@@ -1323,8 +1318,6 @@ fn glyph_atlas_retries_are_delayed_and_bounded() {
 fn changing_snapshots_and_completed_rows_keep_glyph_retries_scheduled(
     event_loop: &winit::event_loop::EventLoop<()>
 ) {
-    use terminal41::test_support::TestTerm;
-
     let mut fonts = FontSystem::new(None, 16.0, 1);
     let size = PhysicalSize::new(2 * fonts.cell_width, 5 * fonts.cell_height);
     let started = Instant::now();

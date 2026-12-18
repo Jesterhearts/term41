@@ -1542,6 +1542,43 @@ fn discard_reply_event(
     Ok(!bytes.is_empty() && remaining.is_empty())
 }
 
+#[cfg(test)]
+fn probe_console(
+    reply: Reply,
+    events: impl IntoIterator<Item = Event>,
+) -> (Vec<u8>, VecDeque<Event>, ReplyTail) {
+    let mut pending = VecDeque::new();
+    let mut tail = ReplyTail::default();
+    let mut events = events.into_iter();
+    let bytes = read_terminal_reply_from_events(
+        &reply,
+        Instant::now() + Duration::from_secs(1),
+        &mut pending,
+        &mut tail,
+        |_| Ok(events.next()),
+    )
+    .unwrap();
+    (bytes, pending, tail)
+}
+
+#[cfg(test)]
+fn ctrl_c() -> Event {
+    Event::Key(event::KeyEvent::new(
+        KeyCode::Char('c'),
+        event::KeyModifiers::CONTROL,
+    ))
+}
+
+#[cfg(test)]
+fn console_key(ch: char) -> Event {
+    let code = if ch == '\x1b' {
+        KeyCode::Esc
+    } else {
+        KeyCode::Char(ch)
+    };
+    Event::Key(code.into())
+}
+
 #[test]
 fn console_reply_preserves_events_inside_a_string_frame() {
     for (reply, header, body) in [
@@ -1568,15 +1605,7 @@ fn console_reply_preserves_events_inside_a_string_frame() {
                 key(KeyCode::Char('\\')),
                 after.clone(),
             ]);
-        let mut pending = VecDeque::new();
-        let result = read_terminal_reply_from_events(
-            &reply,
-            Instant::now() + Duration::from_secs(1),
-            &mut pending,
-            &mut ReplyTail::default(),
-            |_| Ok(events.next()),
-        )
-        .unwrap();
+        let (result, pending, _) = probe_console(reply, &mut events);
 
         assert_eq!(result, format!("\x1b{header}{body}\x1b\\").as_bytes());
         assert_eq!(pending, [before, resize, release]);
@@ -1615,10 +1644,7 @@ fn oversized_clipboard_event_reply_leaves_only_the_next_key() {
 
 #[test]
 fn console_clipboard_query_cancels_on_pending_ctrl_c() {
-    let cancel = Event::Key(event::KeyEvent::new(
-        KeyCode::Char('c'),
-        event::KeyModifiers::CONTROL,
-    ));
+    let cancel = ctrl_c();
     let before = Event::Paste("\x03".to_owned());
     let after = Event::Key(KeyCode::Up.into());
     let mut pending = VecDeque::from([before.clone(), cancel, after.clone()]);
@@ -1636,25 +1662,13 @@ fn console_clipboard_query_cancels_on_pending_ctrl_c() {
 
 #[test]
 fn clipboard_event_cancellation_retains_only_events_outside_the_frame() {
-    let cancel = Event::Key(event::KeyEvent::new(
-        KeyCode::Char('c'),
-        event::KeyModifiers::CONTROL,
-    ));
-    let mut events = [KeyCode::Char('j'), KeyCode::Esc]
+    let cancel = ctrl_c();
+    let events = [KeyCode::Char('j'), KeyCode::Esc]
         .into_iter()
         .chain("]52;c;dG".chars().map(KeyCode::Char))
         .map(|key| Event::Key(key.into()))
         .chain([cancel]);
-    let mut pending = VecDeque::new();
-    let mut tail = ReplyTail::default();
-    let reply = read_terminal_reply_from_events(
-        &Reply::Osc52,
-        Instant::now() + Duration::from_secs(1),
-        &mut pending,
-        &mut tail,
-        |_| Ok(events.next()),
-    )
-    .unwrap();
+    let (reply, pending, mut tail) = probe_console(Reply::Osc52, events);
     assert!(reply.is_empty());
     assert_eq!(pending, [Event::Key(KeyCode::Char('j').into())]);
 
@@ -1678,21 +1692,9 @@ fn clipboard_event_cancellation_retains_only_events_outside_the_frame() {
 
 #[test]
 fn console_discards_clipboard_replies_after_the_query_recovery_window() {
-    let cancel = Event::Key(event::KeyEvent::new(
-        KeyCode::Char('c'),
-        event::KeyModifiers::CONTROL,
-    ));
-    let mut replies = [Some(cancel), None].map(|mut event| {
-        let mut pending = VecDeque::new();
-        let mut tail = ReplyTail::default();
-        let reply = read_terminal_reply_from_events(
-            &Reply::Osc52,
-            Instant::now() + Duration::from_secs(1),
-            &mut pending,
-            &mut tail,
-            |_| Ok(event.take()),
-        )
-        .unwrap();
+    let cancel = ctrl_c();
+    let mut replies = [Some(cancel), None].map(|event| {
+        let (reply, pending, tail) = probe_console(Reply::Osc52, event);
         assert!(reply.is_empty());
         assert!(pending.is_empty());
         tail
@@ -1750,22 +1752,8 @@ fn a_queued_clipboard_header_can_follow_an_expired_console_escape() {
 #[test]
 fn clipboard_event_timeout_preserves_keys_and_discards_a_split_reply() {
     let key = |code: KeyCode| Event::Key(code.into());
-    let mut events = [
-        key(KeyCode::Char('j')),
-        key(KeyCode::Esc),
-        key(KeyCode::Char(']')),
-    ]
-    .into_iter();
-    let mut pending = VecDeque::new();
-    let mut tail = ReplyTail::default();
-    let reply = read_terminal_reply_from_events(
-        &Reply::Osc52,
-        Instant::now() + Duration::from_secs(1),
-        &mut pending,
-        &mut tail,
-        |_| Ok(events.next()),
-    )
-    .unwrap();
+    let events = "j\x1b]".chars().map(console_key);
+    let (reply, mut pending, mut tail) = probe_console(Reply::Osc52, events);
     assert!(reply.is_empty());
     assert_eq!(pending, [key(KeyCode::Char('j'))]);
 
@@ -1863,36 +1851,18 @@ fn console_clipboard_tail_expires_even_when_no_further_events_arrive() {
 #[test]
 fn console_discards_dcs_replies_that_start_or_finish_after_query_timeout() {
     for header in ["\x1bP1$r", "\u{0090}1$r"] {
-        let key = |ch| {
-            Event::Key(
-                if ch == '\x1b' {
-                    KeyCode::Esc
-                } else {
-                    KeyCode::Char(ch)
-                }
-                .into(),
-            )
-        };
-        let header: Vec<_> = header.chars().map(key).collect();
+        let header: Vec<_> = header.chars().map(console_key).collect();
         for split in 0..header.len() {
-            let mut tail = ReplyTail::default();
-            let mut pending = VecDeque::new();
-            let mut early = header[..split].iter().cloned();
-            let result = read_terminal_reply_from_events(
-                &Reply::for_request(b"\x1bP$q\"p\x1b\\").unwrap(),
-                Instant::now() + Duration::from_secs(1),
-                &mut pending,
-                &mut tail,
-                |_| Ok(early.next()),
-            )
-            .unwrap();
+            let early = header[..split].iter().cloned();
+            let (result, mut pending, mut tail) =
+                probe_console(Reply::for_request(b"\x1bP$q\"p\x1b\\").unwrap(), early);
             assert!(result.is_empty());
             assert!(pending.is_empty());
 
             let mut late = header[split..]
                 .iter()
                 .cloned()
-                .chain("63;1\"pq\x1b\\j".chars().map(key));
+                .chain("63;1\"pq\x1b\\j".chars().map(console_key));
             assert_eq!(
                 next_console_event(
                     &mut tail,
@@ -1901,7 +1871,7 @@ fn console_discards_dcs_replies_that_start_or_finish_after_query_timeout() {
                     |_| Ok(late.next()),
                 )
                 .unwrap(),
-                Some(key('j'))
+                Some(console_key('j'))
             );
             assert!(late.next().is_none());
         }
@@ -1927,22 +1897,12 @@ fn console_displays_requested_dcs_replies_in_the_demo_and_suppresses_them_in_the
             r"\x1bP1+r544E=787465726D\x1b\\",
         ),
     ] {
-        let key = |ch| {
-            Event::Key(
-                if ch == '\x1b' {
-                    KeyCode::Esc
-                } else {
-                    KeyCode::Char(ch)
-                }
-                .into(),
-            )
-        };
         let mut events = reply
             .chars()
             .chain(['q'])
             .chain(reply.chars())
             .chain(['j'])
-            .map(key);
+            .map(console_key);
         let mut tail = ReplyTail::default();
         let mut pending = VecDeque::new();
         let deadline = Instant::now() + Duration::from_secs(1);
@@ -1967,7 +1927,7 @@ fn console_displays_requested_dcs_replies_in_the_demo_and_suppresses_them_in_the
         assert!(matches!(event, DemoEvent::Quit));
         assert_eq!(
             next_console_event(&mut tail, &mut pending, deadline, |_| Ok(events.next())).unwrap(),
-            Some(key('j'))
+            Some(console_key('j'))
         );
         assert!(events.next().is_none());
     }
@@ -2005,20 +1965,9 @@ fn console_replays_ordinary_keys_that_start_like_a_dcs_header() {
 
 #[test]
 fn console_dcs_timeout_keeps_the_unfinished_reply_out_of_later_events() {
-    let mut events = [KeyCode::Esc]
-        .into_iter()
-        .chain("P1$r63;1\"p".chars().map(KeyCode::Char))
-        .chain([KeyCode::Esc])
-        .map(|key| Event::Key(key.into()));
-    let mut tail = ReplyTail::default();
-    let result = read_terminal_reply_from_events(
-        &Reply::for_request(b"\x1bP$q\"p\x1b\\").unwrap(),
-        Instant::now() + Duration::from_secs(1),
-        &mut VecDeque::new(),
-        &mut tail,
-        |_| Ok(events.next()),
-    )
-    .unwrap();
+    let events = "\x1bP1$r63;1\"p\x1b".chars().map(console_key);
+    let (result, _, mut tail) =
+        probe_console(Reply::for_request(b"\x1bP$q\"p\x1b\\").unwrap(), events);
     assert!(result.is_empty());
     assert!(tail.is_pending());
 
