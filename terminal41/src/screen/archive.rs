@@ -39,7 +39,11 @@ pub(crate) fn command_block_rendered_rows_len(block: &CommandBlock) -> usize {
 #[derive(Debug, Default)]
 pub(crate) struct CommandArchive {
     blocks: VecDeque<CommandBlock>,
-    // Avoid scanning every completed command on each text-only publication.
+    // Block numbers survive front eviction. A block can still be listed
+    // after its last image or placeholder is erased.
+    first_block: usize,
+    image_blocks: VecDeque<usize>,
+    placeholder_blocks: VecDeque<usize>,
     has_images: OnceLock<bool>,
     /// Sum of retained block heights, including one separator per block.
     rendered_rows: usize,
@@ -63,11 +67,42 @@ impl CommandArchive {
     pub(crate) fn has_images(&self) -> bool {
         *self
             .has_images
-            .get_or_init(|| self.blocks.iter().any(|block| !block.images.is_empty()))
+            .get_or_init(|| self.blocks_with_images().next().is_some())
     }
 
     pub(crate) fn blocks(&self) -> &VecDeque<CommandBlock> {
         &self.blocks
+    }
+
+    pub(crate) fn blocks_with_images(&self) -> impl Iterator<Item = (usize, &CommandBlock)> {
+        self.indexed_blocks(self.image_blocks.iter())
+            .filter(|(_, block)| !block.images.is_empty())
+    }
+
+    pub(crate) fn blocks_with_placeholders(&self) -> impl Iterator<Item = (usize, &CommandBlock)> {
+        self.indexed_blocks(self.placeholder_blocks.iter())
+    }
+
+    pub(crate) fn blocks_with_placeholders_from(
+        &self,
+        row: usize,
+    ) -> impl Iterator<Item = (usize, &CommandBlock)> {
+        let row = self.row_base + row as u64;
+        let start = self.placeholder_blocks.partition_point(|&number| {
+            let block = &self.blocks[number - self.first_block];
+            block.base + command_block_rendered_rows_len(block) as u64 <= row
+        });
+        self.indexed_blocks(self.placeholder_blocks.range(start..))
+    }
+
+    fn indexed_blocks<'a>(
+        &'a self,
+        numbers: impl Iterator<Item = &'a usize>,
+    ) -> impl Iterator<Item = (usize, &'a CommandBlock)> {
+        numbers.map(move |&number| {
+            let block = &self.blocks[number - self.first_block];
+            ((block.base - self.row_base) as usize, block)
+        })
     }
 
     /// Start with the block containing `row` (including its separator), or
@@ -110,11 +145,18 @@ impl CommandArchive {
         finished: Option<ReflowPosition>,
     ) {
         let prompt_markers = command_block_prompt_markers(&grid);
+        let base = self.row_base + self.rendered_rows as u64;
+        let number = self.first_block + self.blocks.len();
         if !images.is_empty() {
+            self.image_blocks.push_back(number);
             self.has_images = OnceLock::from(true);
         }
+        if has_placeholders(&grid) {
+            self.placeholder_blocks.push_back(number);
+            *self.kitty_anchors.get_mut() = None;
+        }
         let block = CommandBlock {
-            base: self.row_base + self.rendered_rows as u64,
+            base,
             grid,
             images,
             duration,
@@ -123,7 +165,6 @@ impl CommandArchive {
         };
         self.rendered_rows += command_block_rendered_rows_len(&block) + 1;
         self.blocks.push_back(block);
-        *self.kitty_anchors.get_mut() = None;
     }
 
     /// Evict only blocks whose successors and the active grid already fill
@@ -158,12 +199,26 @@ impl CommandArchive {
         }
         self.rendered_rows -= evicted_rows;
         self.row_base += evicted_rows as u64;
+        self.first_block += evicted_blocks;
+        self.image_blocks.drain(
+            ..self
+                .image_blocks
+                .partition_point(|&number| number < self.first_block),
+        );
+        self.placeholder_blocks.drain(
+            ..self
+                .placeholder_blocks
+                .partition_point(|&number| number < self.first_block),
+        );
         *self.kitty_anchors.get_mut() = None;
         true
     }
 
     pub(super) fn clear(&mut self) {
         self.blocks.clear();
+        self.first_block = 0;
+        self.image_blocks.clear();
+        self.placeholder_blocks.clear();
         self.has_images.take();
         self.rendered_rows = 0;
         *self.kitty_anchors.get_mut() = None;
@@ -251,9 +306,18 @@ impl CommandArchive {
         }
         self.blocks.drain(..first);
         self.row_base = new_base;
+        self.first_block = 0;
+        self.image_blocks.clear();
+        self.placeholder_blocks.clear();
         let mut base = new_base;
-        for block in &mut self.blocks {
+        for (number, block) in self.blocks.iter_mut().enumerate() {
             block.base = base;
+            if !block.images.is_empty() {
+                self.image_blocks.push_back(number);
+            }
+            if has_placeholders(&block.grid) {
+                self.placeholder_blocks.push_back(number);
+            }
             base += command_block_rendered_rows_len(block) as u64 + 1;
         }
         self.rendered_rows = completed_rows;
@@ -271,12 +335,15 @@ impl CommandArchive {
         }
     }
 
-    /// Physical image changes do not affect Unicode placeholders in the grid.
+    /// Edit existing image maps. New image-bearing blocks enter via `append`.
     pub(crate) fn images_mut(
         &mut self
     ) -> impl DoubleEndedIterator<Item = &mut BTreeMap<u64, PlacedImage>> {
         self.has_images.take();
-        self.blocks.iter_mut().map(|block| &mut block.images)
+        self.blocks
+            .iter_mut()
+            .filter(|block| !block.images.is_empty())
+            .map(|block| &mut block.images)
     }
 
     pub(crate) fn kitty_anchors(
@@ -294,10 +361,8 @@ impl CommandArchive {
             // Cache one origin per virtual placement, not per cell. Later
             // callers can ask for a different subset without scanning again.
             let mut anchors = VirtualAnchors::new();
-            let mut rendered_rows = 0;
-            for block in &self.blocks {
-                scan.collect_anchors(&mut anchors, cols, rendered_rows, &block.grid.rows, None);
-                rendered_rows += command_block_rendered_rows_len(block) + 1;
+            for (base, block) in self.blocks_with_placeholders() {
+                scan.collect_anchors(&mut anchors, cols, base, &block.grid.rows, None);
             }
             *cache = Some(ArchivedKittyAnchors {
                 revision,
@@ -311,6 +376,10 @@ impl CommandArchive {
             .filter_map(|parent| cached.anchors.get(parent).map(|&anchor| (*parent, anchor)))
             .collect()
     }
+}
+
+fn has_placeholders(grid: &Grid) -> bool {
+    grid.rows.iter().any(|row| row.may_have_kitty_placeholder)
 }
 
 fn selects_unfit_text(
@@ -355,4 +424,85 @@ fn command_block_prompt_markers(grid: &Grid) -> Vec<(usize, Option<i32>)> {
         .filter(|(_, row)| row.prompt_start)
         .map(|(index, row)| (index, row.exit_status))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestTerm;
+    use crate::test_support::place_test_image;
+
+    fn check_sparse_blocks(archive: &CommandArchive) {
+        let physical: Vec<_> = archive.blocks_with_images().map(|(base, _)| base).collect();
+        let placeholders: Vec<_> = archive
+            .blocks_with_placeholders()
+            .map(|(base, _)| base)
+            .collect();
+        let mut expected_physical = Vec::new();
+        let mut expected_placeholders = Vec::new();
+        let mut base = 0;
+        for block in archive.blocks() {
+            if !block.images.is_empty() {
+                expected_physical.push(base);
+            }
+            if has_placeholders(&block.grid) {
+                expected_placeholders.push(base);
+            }
+            base += command_block_rendered_rows_len(block) + 1;
+        }
+        assert_eq!(physical, expected_physical);
+        assert_eq!(placeholders, expected_placeholders);
+        for row in 0..base {
+            let expected: Vec<_> = archive
+                .blocks_with_placeholders()
+                .filter(|(base, block)| base + command_block_rendered_rows_len(block) > row)
+                .map(|(base, _)| base)
+                .collect();
+            let actual: Vec<_> = archive
+                .blocks_with_placeholders_from(row)
+                .map(|(base, _)| base)
+                .collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn image_block_indexes_follow_append_eviction_reflow_and_clear() {
+        let mut term = TestTerm::new(10, 4, 40, 16, 8);
+        for _ in 0..16 {
+            term.process(b"no images\x1b]133;A\x07");
+        }
+        term.process(b"pixels");
+        let image = place_test_image(&mut term, 0, 0, 16);
+        term.process(b"\x1b]133;A\x07");
+        term.process("123456789\u{10EEEE}\x1b]133;A\x07".as_bytes());
+        for _ in 0..16 {
+            term.process(b"plain\x1b]133;A\x07");
+        }
+
+        let archive = &term.active.archive;
+        assert!(archive.row_base() > 0);
+        assert_eq!(archive.blocks_with_images().count(), 1);
+        assert_eq!(archive.blocks_with_placeholders().count(), 1);
+        assert!(
+            archive
+                .blocks_with_images()
+                .next()
+                .unwrap()
+                .1
+                .images
+                .contains_key(&image)
+        );
+        check_sparse_blocks(archive);
+        term.resize(5, 4);
+        check_sparse_blocks(&term.active.archive);
+
+        for images in term.active.archive.images_mut() {
+            images.clear();
+        }
+        assert!(!term.active.archive.has_images());
+        check_sparse_blocks(&term.active.archive);
+        term.process(b"\x1b[3J");
+        check_sparse_blocks(&term.active.archive);
+    }
 }

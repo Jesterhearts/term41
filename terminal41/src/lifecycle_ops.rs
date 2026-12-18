@@ -8,7 +8,9 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
+use image41::kitty::KittyImageStore;
 use image41::kitty::KittyPlacementIndex;
+use image41::kitty::KittyPresentation;
 
 use crate::ColorPalette;
 use crate::PlacedImage;
@@ -312,7 +314,7 @@ pub(crate) fn visible_images(
     viewport: &Viewport,
     cell_size: (u32, u32),
     row_pitch: f32,
-    kitty_images: &image41::kitty::KittyImageStore,
+    kitty_images: &KittyImageStore,
     now: Instant,
 ) -> impl Iterator<Item = VisibleImage> {
     let view = selection::active_viewport(screen, viewport);
@@ -320,16 +322,20 @@ pub(crate) fn visible_images(
     let virtual_anchors =
         std::cell::LazyCell::new(|| virtual_placement_anchors(screen, view.cols, &index));
     let bounds = image_viewport_bounds(screen, view, &index, || Some(&virtual_anchors));
+    let mut presentations = KittyPresentations {
+        store: kitty_images,
+        now,
+        by_image: HashMap::new(),
+    };
     let mut visible = visible_physical_images(
         screen,
         cell_size,
         row_pitch,
         bounds,
         view.cols,
-        kitty_images,
+        &mut presentations,
         &index,
         || Some(&virtual_anchors),
-        now,
     );
     append_unicode_placeholder_images(
         &mut visible,
@@ -338,9 +344,8 @@ pub(crate) fn visible_images(
         bounds,
         cell_size,
         row_pitch,
-        kitty_images,
+        &mut presentations,
         &index,
-        now,
     );
     visible.sort_by_key(visible_image_draw_order);
     visible.into_iter()
@@ -348,10 +353,10 @@ pub(crate) fn visible_images(
 
 pub(crate) fn referenced_kitty_image_ids(
     screen: &Screen,
-    kitty_images: &image41::kitty::KittyImageStore,
+    kitty_images: &KittyImageStore,
 ) -> HashSet<u32> {
     let mut referenced = HashSet::new();
-    for block in screen.archive.blocks() {
+    for (_, block) in screen.archive.blocks_with_images() {
         for img in block.images.values() {
             if let Some(image_id) = img.kitty_image_id {
                 referenced.insert(image_id);
@@ -372,6 +377,26 @@ pub(crate) fn referenced_kitty_image_ids(
     referenced
 }
 
+struct KittyPresentations<'a> {
+    store: &'a KittyImageStore,
+    now: Instant,
+    by_image: HashMap<u32, Option<KittyPresentation<'a>>>,
+}
+
+impl KittyPresentations<'_> {
+    fn get(
+        &mut self,
+        image_id: u32,
+    ) -> Option<&KittyPresentation<'_>> {
+        // The playback clock belongs to the image, even when its placements
+        // use different source rectangles or live in different blocks.
+        self.by_image
+            .entry(image_id)
+            .or_insert_with(|| self.store.presentation(image_id, self.now))
+            .as_ref()
+    }
+}
+
 fn visible_image_draw_order(img: &VisibleImage) -> (i32, i32, i32, u32, u64) {
     // Protocol z-index still chooses the image layer; page position decides
     // overlap order inside that layer so lower/rightward anchors draw last.
@@ -390,10 +415,9 @@ fn visible_physical_images<'a>(
     row_pitch: f32,
     viewport_rows: (usize, usize),
     viewport_cols: u32,
-    kitty_images: &image41::kitty::KittyImageStore,
+    presentations: &mut KittyPresentations<'_>,
     index: &KittyPlacementIndex,
     virtual_anchors: impl Fn() -> Option<&'a VirtualAnchors>,
-    now: Instant,
 ) -> Vec<VisibleImage> {
     let mut visible = Vec::new();
     let viewport_width = viewport_cols as f32 * cell_size.0 as f32;
@@ -408,16 +432,14 @@ fn visible_physical_images<'a>(
             row_pitch,
             viewport_rows,
             viewport_width,
-            kitty_images,
+            presentations,
             index,
             &virtual_anchors,
-            now,
         );
         return visible;
     }
 
-    let mut rendered_base = 0usize;
-    for block in screen.archive.blocks() {
+    for (rendered_base, block) in screen.archive.blocks_with_images() {
         let block_bottom = rendered_base + screen::command_block_rendered_rows_len(block);
         append_visible_physical_images(
             &mut visible,
@@ -429,13 +451,12 @@ fn visible_physical_images<'a>(
             row_pitch,
             viewport_rows,
             viewport_width,
-            kitty_images,
+            presentations,
             index,
             &virtual_anchors,
-            now,
         );
-        rendered_base = block_bottom + 1;
     }
+    let rendered_base = screen.archive.rendered_rows();
     append_visible_physical_images(
         &mut visible,
         &screen.images,
@@ -446,10 +467,9 @@ fn visible_physical_images<'a>(
         row_pitch,
         viewport_rows,
         viewport_width,
-        kitty_images,
+        presentations,
         index,
         virtual_anchors,
-        now,
     );
     visible
 }
@@ -469,15 +489,14 @@ pub(super) fn active_image_screen_column(
     }
     // Virtual descendants stay in the active image map even if the text
     // that anchors them has moved into a completed command block.
-    let mut end = rendered_base as i64;
-    for block in screen.archive.blocks().iter().rev() {
-        let start = end - screen::command_block_rendered_rows_len(block) as i64 - 1;
-        if rendered_row >= start {
-            return image_screen_column(&block.grid.rows, rendered_row - start, col);
-        }
-        end = start;
-    }
-    col
+    let document_row = screen.archive.row_base() + rendered_row as u64;
+    screen
+        .archive
+        .blocks_from(document_row)
+        .next()
+        .map_or(col, |(base, block)| {
+            image_screen_column(&block.grid.rows, (document_row - base) as i64, col)
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -491,10 +510,9 @@ fn append_visible_physical_images<'a>(
     row_pitch: f32,
     (viewport_top, viewport_bottom): (usize, usize),
     viewport_width: f32,
-    kitty_images: &image41::kitty::KittyImageStore,
+    presentations: &mut KittyPresentations<'_>,
     index: &KittyPlacementIndex,
     virtual_anchors: impl Fn() -> Option<&'a VirtualAnchors>,
-    now: Instant,
 ) {
     for img in images.values() {
         if img.display_width == 0 || img.display_height == 0 {
@@ -540,7 +558,7 @@ fn append_visible_physical_images<'a>(
         {
             crate::PlacedImageData::Inline(image) | crate::PlacedImageData::Iterm { image, .. } => {
                 let image = &image.image;
-                let elapsed = now.saturating_duration_since(img.placed_at);
+                let elapsed = presentations.now.saturating_duration_since(img.placed_at);
                 let (frame_index, next_frame_in) = image.frame_timing(elapsed);
                 (
                     image.clone(),
@@ -559,7 +577,7 @@ fn append_visible_physical_images<'a>(
                 let Some(image_id) = img.kitty_image_id else {
                     continue;
                 };
-                let Some(presentation) = kitty_images.presentation(image_id, now) else {
+                let Some(presentation) = presentations.get(image_id) else {
                     continue;
                 };
                 let id = physical_visible_image_id(image_id, presentation.revision, img.id);
@@ -663,9 +681,8 @@ fn append_placeholder_references(
     let mut scan = PlaceholderScan::new(index);
     let rows = screen
         .archive
-        .blocks()
-        .iter()
-        .flat_map(|block| block.grid.rows.iter())
+        .blocks_with_placeholders()
+        .flat_map(|(_, block)| block.grid.rows.iter())
         .chain(screen.grid.rows.iter());
     for row in rows {
         if !row.may_have_kitty_placeholder {
@@ -684,9 +701,8 @@ fn append_unicode_placeholder_images(
     (viewport_top, viewport_bottom): (usize, usize),
     cell_size: (u32, u32),
     row_pitch: f32,
-    kitty_images: &image41::kitty::KittyImageStore,
+    presentations: &mut KittyPresentations<'_>,
     index: &KittyPlacementIndex,
-    now: Instant,
 ) {
     if !index.has_virtual_placements() {
         return;
@@ -710,17 +726,19 @@ fn append_unicode_placeholder_images(
             cols,
             cell_size,
             row_pitch,
-            kitty_images,
+            presentations,
             index,
-            now,
         );
     };
 
-    let mut rendered_base = 0usize;
-    if command_blocks_rendered_for_images(screen) {
-        for block in screen.archive.blocks() {
+    let rendered_base = image_active_rendered_base(screen);
+    if rendered_base != 0 {
+        for (rendered_base, block) in screen
+            .archive
+            .blocks_with_placeholders_from(viewport_top)
+            .take_while(|(base, _)| *base < viewport_bottom)
+        {
             append_rows(rendered_base, &block.grid.rows);
-            rendered_base += screen::command_block_rendered_rows_len(block) + 1;
         }
     }
     append_rows(rendered_base, &screen.grid.rows);
@@ -896,9 +914,8 @@ fn append_unicode_placeholder_images_from_rows<'a>(
     viewport_cols: u32,
     cell_size: (u32, u32),
     row_pitch: f32,
-    kitty_images: &image41::kitty::KittyImageStore,
+    presentations: &mut KittyPresentations<'_>,
     index: &KittyPlacementIndex,
-    now: Instant,
 ) {
     let mut resolved = PlaceholderLookup::default();
     for (row_index, row) in rows {
@@ -915,9 +932,7 @@ fn append_unicode_placeholder_images_from_rows<'a>(
                 let image_id = placement.image_id;
                 let entry = placements
                     .entry((image_id, placement.placement_id))
-                    .or_insert_with(|| {
-                        virtual_image(kitty_images, image_id, placement, cell_size, now)
-                    });
+                    .or_insert_with(|| virtual_image(presentations, placement, cell_size));
                 let Some(image) = entry else {
                     return;
                 };
@@ -1136,13 +1151,12 @@ struct VirtualImage {
 }
 
 fn virtual_image(
-    kitty_images: &image41::kitty::KittyImageStore,
-    image_id: u32,
+    presentations: &mut KittyPresentations<'_>,
     placement: &image41::kitty::KittyVirtualPlacement,
     cell_size: (u32, u32),
-    now: Instant,
 ) -> Option<VirtualImage> {
-    let presentation = kitty_images.presentation(image_id, now)?;
+    let image_id = placement.image_id;
+    let presentation = presentations.get(image_id)?;
     let source_rect = [
         placement.src_x,
         placement.src_y,
@@ -1850,6 +1864,84 @@ mod tests {
         assert_eq!(images[0].kitty_image_id, Some(42));
         assert_eq!(images[0].screen_row, 0);
         assert_eq!(images[0].screen_col, 0);
+    }
+
+    #[test]
+    fn kitty_animation_is_shared_by_live_and_archived_physical_and_virtual_placements() {
+        use std::time::Duration;
+
+        use image41::kitty::parse_command;
+
+        let mut term = TestTerm::new(10, 8, 100, 16, 8);
+        term.process(b"old\x1b]133;A\x07");
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=42,p=1,C=1,q=2;/wAA/w==\x1b\\");
+        term.process(b"\x1b_Ga=p,i=42,p=2,U=1,c=1,r=1,q=2\x1b\\");
+        term.process("\x1b[3G\x1b[38;5;42;58;5;2m\u{10EEEE}\x1b[0m".as_bytes());
+        term.process(b"\x1b]133;A\x07middle\x1b]133;A\x07");
+        term.process(b"\x1b_Ga=p,i=42,p=3,C=1,q=2\x1b\\");
+        term.process(b"\x1b_Ga=p,i=42,p=4,U=1,c=1,r=1,q=2\x1b\\");
+        term.process("\x1b[4G\x1b[38;5;42;58;5;4m\u{10EEEE}\x1b[0m".as_bytes());
+        let now = Instant::now();
+        let store = &mut term.inner.images.kitty_images;
+        store
+            .transmit_frame(
+                42,
+                &parse_command(b"z=200"),
+                image41::DecodedImage::single_frame(1, 1, vec![0, 255, 0, 255]),
+                usize::MAX,
+                now,
+            )
+            .unwrap();
+        store
+            .control_animation(42, &parse_command(b"s=3,r=1,z=100"), now)
+            .unwrap();
+
+        let sample = |elapsed_ms| {
+            visible_images(
+                term.active(),
+                term.viewport(),
+                (8, 16),
+                16.0,
+                term.kitty_images(),
+                now + Duration::from_millis(elapsed_ms),
+            )
+            .collect::<Vec<_>>()
+        };
+        let first = sample(40);
+        let second = sample(100);
+        assert_eq!(first.len(), 4);
+        assert_eq!(second.len(), 4);
+        let positions: Vec<_> = first
+            .iter()
+            .map(|image| {
+                (
+                    image.screen_row,
+                    image.screen_col,
+                    image.clip_cell.is_some(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            positions,
+            [(2, 0, false), (2, 2, true), (6, 0, false), (6, 3, true)]
+        );
+        for (images, pixels, remaining_ms) in [
+            (&first, [255, 0, 0, 255], 60),
+            (&second, [0, 255, 0, 255], 200),
+        ] {
+            for image in images {
+                assert_eq!(image.image.frames[0].pixels, pixels);
+                assert_eq!(image.kitty_pixel_revision, images[0].kitty_pixel_revision);
+                assert_eq!(
+                    image.next_frame_in,
+                    Some(Duration::from_millis(remaining_ms))
+                );
+            }
+        }
+        assert_ne!(
+            first[0].kitty_pixel_revision,
+            second[0].kitty_pixel_revision
+        );
     }
 
     #[test]

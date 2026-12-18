@@ -11,12 +11,17 @@ use super::rebase_images_after_front_trim;
 
 type Placements = BTreeMap<u64, PlacedImage>;
 
-#[derive(Debug, Clone, Copy)]
-enum RootBounds {
-    Unknown,
-    // Virtual placements can have children without any physical roots.
-    Empty,
-    Rows(usize, usize),
+#[derive(Debug, Clone, Copy, Default)]
+struct ImageBounds {
+    roots: Option<(usize, usize)>,
+    erasable: Option<(usize, usize)>,
+}
+
+fn include_row(
+    bounds: &mut Option<(usize, usize)>,
+    row: usize,
+) {
+    *bounds = Some(bounds.map_or((row, row), |(first, last)| (first.min(row), last.max(row))));
 }
 
 /// Only the live screen scrolls. Archived maps always have local coordinates.
@@ -26,9 +31,9 @@ pub(crate) struct ScreenImages {
     current: OnceLock<Placements>,
     pending: Mutex<Placements>,
     shift: usize,
-    /// Inclusive root bounds in current grid coordinates. Any mutable access
+    /// Inclusive row bounds in current grid coordinates. Mutable map access
     /// invalidates them, including insertion, reflow and partial scrolls.
-    bounds: RootBounds,
+    bounds: Option<ImageBounds>,
 }
 
 impl Default for ScreenImages {
@@ -37,34 +42,28 @@ impl Default for ScreenImages {
             current: Placements::new().into(),
             pending: Mutex::default(),
             shift: 0,
-            bounds: RootBounds::Unknown,
+            bounds: Some(ImageBounds::default()),
         }
     }
 }
 
 impl ScreenImages {
-    fn root_bounds(&mut self) -> RootBounds {
-        if matches!(self.bounds, RootBounds::Unknown) {
-            // Writes only erase non-Kitty images. They all have physical
-            // anchors, so root bounds also cover every erasable placement.
-            let mut rows = self
-                .values()
-                .filter(|image| {
-                    debug_assert!(image.is_kitty || image.relative_to.is_none());
-                    image.relative_to.is_none()
-                })
-                .map(|image| image.row);
-            self.bounds = match rows.next() {
-                None => RootBounds::Empty,
-                Some(first) => {
-                    let (min, max) = rows.fold((first, first), |(min, max), row| {
-                        (min.min(row), max.max(row))
-                    });
-                    RootBounds::Rows(min, max)
-                }
-            };
+    fn bounds(&mut self) -> ImageBounds {
+        if let Some(bounds) = self.bounds {
+            return bounds;
         }
-        self.bounds
+        let mut bounds = ImageBounds::default();
+        for image in self.values() {
+            debug_assert!(image.is_kitty || image.relative_to.is_none());
+            if image.relative_to.is_none() {
+                include_row(&mut bounds.roots, image.row);
+            }
+            if !image.is_kitty {
+                include_row(&mut bounds.erasable, image.row);
+            }
+        }
+        self.bounds = Some(bounds);
+        bounds
     }
 
     pub(crate) fn trim_front(
@@ -74,7 +73,8 @@ impl ScreenImages {
         if popped == 0 {
             return;
         }
-        let RootBounds::Rows(first, last) = self.root_bounds() else {
+        let bounds = self.bounds();
+        let Some((first, last)) = bounds.roots else {
             return;
         };
         if popped > first {
@@ -89,7 +89,12 @@ impl ScreenImages {
             self.shift = 0;
         }
         self.shift += popped;
-        self.bounds = RootBounds::Rows(first - popped, last - popped);
+        self.bounds = Some(ImageBounds {
+            roots: Some((first - popped, last - popped)),
+            erasable: bounds
+                .erasable
+                .map(|(first, last)| (first - popped, last - popped)),
+        });
     }
 
     pub(crate) fn clear_written_cells(
@@ -98,13 +103,14 @@ impl ScreenImages {
         left: usize,
         right: usize,
     ) {
-        if let RootBounds::Rows(first, last) = self.root_bounds()
+        let bounds = self.bounds();
+        if let Some((first, last)) = bounds.erasable
             && (first..=last).contains(&row)
         {
             let before = self.len();
             clear_anchored_cells(self, row, row + 1, left, right);
             if self.len() == before {
-                self.bounds = RootBounds::Rows(first, last);
+                self.bounds = Some(bounds);
             }
         }
     }
@@ -132,7 +138,7 @@ impl Deref for ScreenImages {
 impl DerefMut for ScreenImages {
     fn deref_mut(&mut self) -> &mut Placements {
         let _ = Deref::deref(self);
-        self.bounds = RootBounds::Unknown;
+        self.bounds = None;
         self.current.get_mut().expect("materialized image map")
     }
 }
@@ -158,6 +164,22 @@ mod tests {
         assert_eq!(term.active.images[&id].row, 1);
         term.process(b"\r\n\x1b[HX");
         assert!(!term.active.images.contains_key(&id));
+    }
+
+    #[test]
+    fn text_over_kitty_only_roots_does_not_materialize_scrolled_images() {
+        const PLACEMENTS: usize = 16;
+        let mut term = TestTerm::new(8, 6, 0, 16, 8);
+        term.process(b"\x1b[5;1H\x1b_Ga=T,f=32,s=1,v=1,i=7,p=1,C=1,q=2;/wAA/w==\x1b\\");
+        for placement in 2..=PLACEMENTS {
+            term.process(format!("\x1b_Ga=p,i=7,p={placement},C=1,q=2\x1b\\").as_bytes());
+        }
+        assert_eq!(term.active.images.len(), PLACEMENTS);
+
+        term.process(b"\x1b[6;1H\n\x1b[4;1Htext");
+        assert!(term.active.images.current.get().is_none());
+        assert_eq!(term.active.images.len(), PLACEMENTS);
+        assert!(term.active.images.values().all(|image| image.row == 3));
     }
 
     #[test]
