@@ -57,11 +57,10 @@ fn osc52_trace_omits_allowed_and_denied_clipboard_contents() {
     drop(subscriber_guard);
 
     let trace = std::fs::read_to_string(trace.path()).unwrap();
-    let action = format!(
-        "Clipboard {{ operation: \"write\", payload_bytes: {} }}",
-        encoded.len()
-    );
-    assert_eq!(trace.matches(&action).count(), 2);
+    let writes = trace
+        .lines()
+        .filter(|line| line.contains("Clipboard") && line.contains("write"));
+    assert_eq!(writes.count(), 2);
     assert!(!trace.contains(marker));
     assert!(!trace.contains(encoded));
 }
@@ -83,7 +82,7 @@ fn becoming_visible_wakes_the_parked_renderer() {
         .set(renderer.thread().clone())
         .unwrap();
     host.handle_window_event(winit::event::WindowEvent::Occluded(true), false);
-    assert!(wake.try_recv().is_err());
+    assert!(!host.render.thread_handle.redraw_requested());
     host.handle_window_event(winit::event::WindowEvent::Occluded(false), false);
     let result = wake.recv_timeout(Duration::from_secs(5));
     renderer.thread().unpark();

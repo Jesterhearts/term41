@@ -426,6 +426,8 @@ fn source_key(
 #[derive(Default)]
 struct SharedFrames {
     state: Mutex<FrameState>,
+    #[cfg(test)]
+    paused: Option<std::sync::mpsc::Sender<()>>,
     waiters: Mutex<Vec<(Weak<()>, std::thread::Thread)>>,
     changed: Condvar,
     slots: [AtomicRefCell<Slot>; SLOT_COUNT],
@@ -839,6 +841,13 @@ fn wait_for_decode_slot(
     let mut state = shared.state.lock().unwrap();
     while !state.finished {
         if state.active == 0 && state.frame.is_some() {
+            // Hold the state lock until wait releases it so the last view
+            // cannot finish playback between the test's readiness signal and
+            // the wait.
+            #[cfg(test)]
+            if let Some(paused) = &shared.paused {
+                paused.send(()).unwrap();
+            }
             state = shared.changed.wait(state).unwrap();
             continue;
         }
@@ -1668,7 +1677,11 @@ mod tests {
 
     #[test]
     fn dropping_the_last_hidden_view_wakes_a_paused_worker() {
-        let shared = Arc::new(SharedFrames::default());
+        let (paused, waiting) = std::sync::mpsc::channel();
+        let shared = Arc::new(SharedFrames {
+            paused: Some(paused),
+            ..Default::default()
+        });
         let mut view = BackgroundPlayback::new(Arc::new(PlaybackLease(shared.clone())), false);
         assert!(publish_frame(
             &shared,
@@ -1682,10 +1695,7 @@ mod tests {
                 .send(publish_frame(&worker, test_frame(40, Duration::ZERO)))
                 .unwrap();
         });
-        assert!(matches!(
-            finished.recv_timeout(Duration::from_millis(25)),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-        ));
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
         drop(view);
         assert!(!finished.recv_timeout(Duration::from_secs(5)).unwrap());
         thread.join().unwrap();
