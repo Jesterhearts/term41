@@ -676,6 +676,7 @@ version = "0.3.1"
 dependencies = [
  "commands41",
  "dirs 7.0.0",
+ "indexmap",
  "libc",
  "linux-raw-sys 0.12.1",
  "log",

@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::collections::HashSet;
 #[cfg(test)]
 use std::fs;
@@ -10,10 +9,9 @@ use std::sync::Arc;
 pub use commands41::CommandCompletion as CommandCompletionConfig;
 pub use commands41::SubcommandCompletion as SubcommandCompletionConfig;
 use commands41::has_unsupported_shell_controls;
+use indexmap::IndexMap;
 use serde::Deserialize;
 use serde::Deserializer;
-use serde::de::MapAccess;
-use serde::de::Visitor;
 
 use crate::dedupe_paths;
 use crate::deserialize::HistoryLimit;
@@ -298,7 +296,10 @@ where
             .into_iter()
             .map(JsonSubcommandListEntry::into_subcommand)
             .collect(),
-        JsonSubcommands::Map(items) => items,
+        JsonSubcommands::Map(items) => items
+            .into_iter()
+            .map(|(name, value)| value.into_subcommand(name))
+            .collect(),
     })
 }
 
@@ -306,51 +307,8 @@ where
 #[serde(untagged)]
 enum JsonSubcommands {
     List(Vec<JsonSubcommandListEntry>),
-    Map(
-        #[serde(deserialize_with = "deserialize_json_subcommand_map")]
-        Vec<JsonSubcommandCompletion>,
-    ),
-}
-
-fn deserialize_json_subcommand_map<'de, D>(
-    deserializer: D
-) -> Result<Vec<JsonSubcommandCompletion>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    struct SubcommandMapVisitor;
-
-    impl<'de> Visitor<'de> for SubcommandMapVisitor {
-        type Value = Vec<JsonSubcommandCompletion>;
-
-        fn expecting(
-            &self,
-            formatter: &mut std::fmt::Formatter<'_>,
-        ) -> std::fmt::Result {
-            formatter.write_str("a map of subcommands")
-        }
-
-        fn visit_map<M: MapAccess<'de>>(
-            self,
-            mut map: M,
-        ) -> Result<Self::Value, M::Error> {
-            let mut positions = HashMap::new();
-            let mut subcommands = Vec::new();
-            while let Some((name, value)) = map.next_entry::<String, JsonSubcommandValue>()? {
-                // A repeated JSON key replaces its value without moving its
-                // first position.
-                if let Some(&index) = positions.get(&name) {
-                    subcommands[index] = value.into_subcommand(name);
-                } else {
-                    positions.insert(name.clone(), subcommands.len());
-                    subcommands.push(value.into_subcommand(name));
-                }
-            }
-            Ok(subcommands)
-        }
-    }
-
-    deserializer.deserialize_map(SubcommandMapVisitor)
+    // A repeated JSON key replaces its value without moving its first position.
+    Map(IndexMap<String, JsonSubcommandValue>),
 }
 
 #[derive(Deserialize)]
@@ -478,15 +436,12 @@ fn merge_subcommand_completions<'a>(
     .collect()
 }
 
-fn group_by_name<'a, T>(entries: impl IntoIterator<Item = (&'a str, T)>) -> Vec<(&'a str, Vec<T>)> {
-    let mut positions = HashMap::new();
-    let mut groups: Vec<(_, Vec<_>)> = Vec::new();
+fn group_by_name<'a, T>(
+    entries: impl IntoIterator<Item = (&'a str, T)>
+) -> IndexMap<&'a str, Vec<T>> {
+    let mut groups = IndexMap::new();
     for (name, value) in entries {
-        let index = *positions.entry(name).or_insert_with(|| {
-            groups.push((name, Vec::new()));
-            groups.len() - 1
-        });
-        groups[index].1.push(value);
+        groups.entry(name).or_insert_with(Vec::new).push(value);
     }
     groups
 }
@@ -720,8 +675,9 @@ mod tests {
   {
     "command": "cargo",
     "subcommands": {
-      "build": ["--release"],
-      "test": { "arguments": ["--workspace"] }
+      "build": ["--superseded"],
+      "test": { "arguments": ["--workspace"] },
+      "build": ["--release"]
     }
   },
   {
