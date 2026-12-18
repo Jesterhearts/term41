@@ -8,6 +8,7 @@ use std::os::fd::AsRawFd;
 use std::os::fd::RawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
@@ -289,8 +290,51 @@ pub(super) fn shell_command(
         };
         (command, hooks)
     };
-    command.current_dir(dir).env_clear().envs(env);
+    let pwd = launch_pwd(&dir, env.remove(OsStr::new("PWD")));
+    command
+        .current_dir(dir)
+        .env_clear()
+        .envs(env)
+        .env("PWD", pwd);
     Ok((command, hooks))
+}
+
+fn launch_pwd(
+    dir: &Path,
+    inherited: Option<OsString>,
+) -> OsString {
+    if let Some(pwd) = inherited {
+        let path = Path::new(&pwd);
+        if has_logical_pwd_spelling(path) && (path == dir || same_directory(path, dir)) {
+            return pwd;
+        }
+    }
+    if !has_logical_pwd_spelling(dir)
+        && let Ok(physical) = dir.canonicalize()
+    {
+        // Resolve `..` through symlinks just as chdir does.
+        return physical.into_os_string();
+    }
+    dir.as_os_str().to_owned()
+}
+
+fn has_logical_pwd_spelling(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .as_os_str()
+            .as_bytes()
+            .split(|&byte| byte == b'/')
+            .any(|part| matches!(part, b"." | b".."))
+}
+
+fn same_directory(
+    first: &Path,
+    second: &Path,
+) -> bool {
+    let (Ok(first), Ok(second)) = (first.metadata(), second.metadata()) else {
+        return false;
+    };
+    first.is_dir() && first.dev() == second.dev() && first.ino() == second.ino()
 }
 
 fn default_exec_path() -> &'static OsStr {
@@ -487,6 +531,45 @@ mod tests {
                     path
                 );
             }
+        }
+    }
+
+    #[test]
+    fn child_pwd_matches_the_launch_directory_and_preserves_logical_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let physical = root.path().join("physical");
+        let logical = root.path().join("logical");
+        std::fs::create_dir(&physical).unwrap();
+        std::os::unix::fs::symlink(&physical, &logical).unwrap();
+        let parent_via_link = logical.join("..");
+        let physical_parent = root.path().canonicalize().unwrap();
+
+        for (dir, inherited, expected) in [
+            (&physical, Some(root.path()), &physical),
+            (&physical, None, &physical),
+            (&physical, Some(Path::new("physical")), &physical),
+            (&physical, Some(logical.as_path()), &logical),
+            (&logical, Some(root.path()), &logical),
+            (&parent_via_link, None, &physical_parent),
+        ] {
+            let environment: Vec<_> = inherited
+                .map(|pwd| ("PWD".into(), pwd.as_os_str().to_owned()))
+                .into_iter()
+                .collect();
+            let (mut command, _) = shell_command(
+                Some(LaunchCommand::Argv(vec!["printenv".into(), "PWD".into()])),
+                false,
+                Some(&environment),
+                Some(dir),
+            )
+            .unwrap();
+            let output = command.output().unwrap();
+            assert!(output.status.success());
+            assert_eq!(
+                output.stdout.strip_suffix(b"\n"),
+                Some(expected.as_os_str().as_bytes()),
+                "cwd={dir:?}, inherited PWD={inherited:?}"
+            );
         }
     }
 
