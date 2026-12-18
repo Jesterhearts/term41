@@ -1,11 +1,11 @@
-#[doc(hidden)]
-pub use scripting41 as scripting;
-
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 use std::thread::Thread;
+
+#[doc(hidden)]
+pub use scripting41 as scripting;
 
 /// Window, terminal, and script notifications can share a park token with a
 /// swapchain completion. Remember redraws separately so neither wake is lost.

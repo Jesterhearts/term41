@@ -87,7 +87,7 @@ unicode-segmentation = "1.14.0"
 unicode-width        = "0.2.3"
 utils41              = { path = "utils41" }
 vte-mode41           = { path = "vte-mode41" }
-vtepp                = { path = "vtepp" }
+vtepp                = { path = "vtepp", version = "0.3.1" }
 windows-sys          = "0.101.0"
 winit                = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
 

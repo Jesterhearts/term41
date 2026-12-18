@@ -4,31 +4,31 @@ version = "0.3.1"
 edition = "2024"
 
 [dependencies]
-base64.workspace         = true
-bitflags.workspace       = true
-bon                      = { version = "3.10.3", default-features = false, features = ["std"] }
-clip41.workspace         = true
-config41.workspace       = true
-flate2.workspace         = true
-font41.workspace         = true
-futures-util             = { version = "0.3.34", default-features = false, features = ["std"] }
-icu_properties.workspace = true
-image41.workspace        = true
-log.workspace            = true
-palette.workspace        = true
-parking_lot.workspace    = true
-percent-encoding         = "2.3.2"
-pty-pipe41.workspace     = true
-serde.workspace          = true
-smol_str.workspace       = true
-tokio                    = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
-tracing.workspace        = true
-triple_buffer.workspace  = true
-unicode-segmentation     = "1.14.0"
-unicode-width.workspace  = true
-utils41.workspace        = true
-vte-mode41.workspace     = true
-vtepp.workspace          = true
+base64.workspace               = true
+bitflags.workspace             = true
+bon                            = { version = "3.10.3", default-features = false, features = ["std"] }
+clip41.workspace               = true
+config41.workspace             = true
+flate2.workspace               = true
+font41.workspace               = true
+futures-util                   = { version = "0.3.34", default-features = false, features = ["std"] }
+icu_properties.workspace       = true
+image41.workspace              = true
+log.workspace                  = true
+palette.workspace              = true
+parking_lot.workspace          = true
+percent-encoding               = "2.3.2"
+pty-pipe41.workspace           = true
+serde.workspace                = true
+smol_str.workspace             = true
+tokio                          = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
+tracing.workspace              = true
+triple_buffer.workspace        = true
+unicode-segmentation.workspace = true
+unicode-width.workspace        = true
+utils41.workspace              = true
+vte-mode41.workspace           = true
+vtepp.workspace                = true
 
 [dev-dependencies]
 png.workspace = true
