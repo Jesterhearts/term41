@@ -2416,14 +2416,16 @@ mod tests {
             );
             press(&mut host, NamedKey::Enter, KeyCode::Enter);
 
-            let output = read_pty_until(&mut reader, ready, timeout);
+            // Readline also redraws the prompt while moving between lines.
+            // Wait for the command output before accepting the next prompt.
+            let expected = b"first-up-long\r\nsecond-down\r\n";
+            let has_result =
+                |output: &[u8]| output.windows(expected.len()).any(|part| part == expected);
+            let output = read_output_until(&mut reader, timeout, |_, output| {
+                output.ends_with(ready) && has_result(output)
+            });
             assert!(output.ends_with(ready), "{output:?}");
-            assert!(
-                output
-                    .windows(b"first-up-long\r\nsecond-down\r\n".len())
-                    .any(|part| { part == b"first-up-long\r\nsecond-down\r\n" }),
-                "{output:?}"
-            );
+            assert!(has_result(&output), "{output:?}");
         }
     }
 

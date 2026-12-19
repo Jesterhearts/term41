@@ -776,14 +776,14 @@ fn tab_and_gutter_menus_replace_each_other_and_route_the_visible_action() {
     click(&mut host, 16.0, 12.0, MouseButton::Right);
     assert!(host.render.input_state.lock().tab_context_menu.is_some());
     click(&mut host, 8.0, 29.0, MouseButton::Left);
-    handle_cursor_moved(&mut host, 32.0, 74.0, false);
+    handle_cursor_moved(&mut host, 32.0, 58.0, false);
     {
         let state = host.render.input_state.lock();
         assert!(state.tab_context_menu.is_none());
-        assert_eq!(state.gutter_popup.as_ref().unwrap().hovered_item, Some(1));
+        assert_eq!(state.gutter_popup.as_ref().unwrap().hovered_item, Some(0));
         assert_eq!(state.overlays().image_hover_pointer, None);
     }
-    click(&mut host, 32.0, 74.0, MouseButton::Left);
+    click(&mut host, 32.0, 58.0, MouseButton::Left);
     let terminal = host.input.endpoints[&tab].terminal.clone();
     assert_eq!(
         terminal

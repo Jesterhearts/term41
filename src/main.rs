@@ -176,7 +176,7 @@ fn duration_rounding_carries_to_the_next_minute_or_hour() {
     }
 }
 
-fn popup_rerun_command_text(command: CommandBlockCommand) -> String {
+fn popup_copy_command_text(command: CommandBlockCommand) -> String {
     match command.source {
         CommandTextSource::Observed => command.text.trim().to_owned(),
         CommandTextSource::UntrustedMetadata => command.text,
@@ -184,12 +184,10 @@ fn popup_rerun_command_text(command: CommandBlockCommand) -> String {
 }
 
 fn popup_rerun_paste(
-    command: CommandBlockCommand,
+    text: String,
     editor_available: bool,
     bracketed_paste_enabled: bool,
 ) -> Option<(String, PopupRerunPasteTarget)> {
-    let text = popup_rerun_command_text(command);
-
     if editor_available {
         return Some((text, PopupRerunPasteTarget::Editor));
     }
@@ -696,8 +694,8 @@ mod tests {
     }
 
     #[test]
-    fn popup_rerun_text_trims_observed_command_without_enter() {
-        let text = popup_rerun_command_text(CommandBlockCommand {
+    fn popup_copy_trims_observed_command() {
+        let text = popup_copy_command_text(CommandBlockCommand {
             text: " cargo test \r".into(),
             source: CommandTextSource::Observed,
         });
@@ -705,8 +703,8 @@ mod tests {
     }
 
     #[test]
-    fn popup_rerun_text_keeps_untrusted_metadata_for_bracketed_paste_review() {
-        let text = popup_rerun_command_text(CommandBlockCommand {
+    fn popup_copy_preserves_metadata() {
+        let text = popup_copy_command_text(CommandBlockCommand {
             text: "cargo test\ncargo publish".into(),
             source: CommandTextSource::UntrustedMetadata,
         });
@@ -715,31 +713,17 @@ mod tests {
 
     #[test]
     fn popup_rerun_pastes_single_line_raw_without_bracketed_mode() {
-        let paste = popup_rerun_paste(
-            CommandBlockCommand {
-                text: " cargo test \r".into(),
-                source: CommandTextSource::Observed,
-            },
-            false,
-            false,
-        );
+        let paste = popup_rerun_paste(" cargo test ".into(), false, false);
         assert!(matches!(
             paste,
             Some((text, PopupRerunPasteTarget::Terminal(PasteMode::Terminal)))
-                if text == "cargo test"
+                if text == " cargo test "
         ));
     }
 
     #[test]
     fn popup_rerun_pastes_to_editor_when_available() {
-        let paste = popup_rerun_paste(
-            CommandBlockCommand {
-                text: "cargo test\ncargo publish".into(),
-                source: CommandTextSource::UntrustedMetadata,
-            },
-            true,
-            true,
-        );
+        let paste = popup_rerun_paste("cargo test\ncargo publish".into(), true, true);
         assert!(matches!(
             paste,
             Some((text, PopupRerunPasteTarget::Editor))
@@ -749,14 +733,7 @@ mod tests {
 
     #[test]
     fn popup_rerun_pastes_bracketed_when_mode_is_enabled() {
-        let paste = popup_rerun_paste(
-            CommandBlockCommand {
-                text: "cargo test".into(),
-                source: CommandTextSource::Observed,
-            },
-            false,
-            true,
-        );
+        let paste = popup_rerun_paste("cargo test".into(), false, true);
         assert!(matches!(
             paste,
             Some((text, PopupRerunPasteTarget::Terminal(PasteMode::Bracketed)))
@@ -766,14 +743,7 @@ mod tests {
 
     #[test]
     fn popup_rerun_rejects_multiline_without_bracketed_mode() {
-        let paste = popup_rerun_paste(
-            CommandBlockCommand {
-                text: "cargo test\ncargo publish".into(),
-                source: CommandTextSource::UntrustedMetadata,
-            },
-            false,
-            false,
-        );
+        let paste = popup_rerun_paste("cargo test\ncargo publish".into(), false, false);
         assert!(paste.is_none());
     }
 }

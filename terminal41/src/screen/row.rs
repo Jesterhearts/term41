@@ -73,6 +73,13 @@ impl CellSpace {
     }
 }
 
+/// Trust established by the shell hook at command start. Only a verified
+/// completion can supply the status displayed in the gutter.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AuthenticatedPrompt {
+    pub exit_status: Option<i32>,
+}
+
 /// A terminal row stored as struct-of-arrays for cache-friendly access.
 /// Each cell holds a grapheme cluster or the text anchored by an explicit
 /// OSC 66 block. Combining marks are stored alongside their base character.
@@ -115,6 +122,9 @@ pub struct Row {
     /// Only set on the head of a logical line (the non-continuation row), so
     /// reflow naturally keeps the mark with its prompt.
     pub prompt_start: bool,
+    /// Authentication at command start belongs to this prompt even after
+    /// archival.
+    pub(crate) authenticated_prompt: Option<AuthenticatedPrompt>,
     /// Column where OSC 133 `B` was emitted on this row - command text starts
     /// here. Kept on the row so completed command blocks can still select the
     /// command without including the prompt after active metadata rotates.
@@ -295,6 +305,7 @@ impl Row {
             links: vec![None; n],
             wrapped: false,
             prompt_start: false,
+            authenticated_prompt: None,
             command_start_col: None,
             output_start: false,
             output_start_col: None,
@@ -572,6 +583,7 @@ impl Row {
 
     pub(crate) fn clear_shell_marks(&mut self) {
         self.prompt_start = false;
+        self.authenticated_prompt = None;
         self.command_start_col = None;
         self.output_start = false;
         self.output_start_col = None;
@@ -881,6 +893,7 @@ impl Row {
             links: self.links[left..right_excl].to_vec(),
             wrapped: false,
             prompt_start: false,
+            authenticated_prompt: None,
             command_start_col: None,
             output_start: false,
             output_start_col: None,

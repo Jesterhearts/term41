@@ -120,6 +120,12 @@ impl std::fmt::Debug for ShellPromptTrust {
     }
 }
 
+pub(crate) enum MarkerObservation {
+    Ignore,
+    Apply,
+    AuthenticatedFinish(i32),
+}
+
 impl ShellPromptTrust {
     pub(crate) fn fish_abbreviation_may_match(
         &self,
@@ -180,14 +186,13 @@ impl ShellPromptTrust {
     pub(crate) fn observe(
         &mut self,
         bytes: &[u8],
-        effects: &mut crate::TerminalEffects,
         phase: ShellIntegrationPhase,
         on_alt_screen: bool,
         logical: Option<&std::path::Path>,
-    ) -> bool {
+    ) -> MarkerObservation {
         let (protocol, rest) = split_osc(bytes);
         if !matches!(protocol, b"133" | b"633") || on_alt_screen {
-            return true;
+            return MarkerObservation::Apply;
         }
         let (kind, args) = split_osc(rest);
         if self.drawing_hooked_prompt
@@ -196,7 +201,7 @@ impl ShellPromptTrust {
             && matches!(kind, b"A" | b"B")
             && !args.starts_with(b"term41=")
         {
-            return false;
+            return MarkerObservation::Ignore;
         }
         if protocol == b"133" && matches!(kind, b"P" | b"H") {
             let (token, value) = split_osc(args);
@@ -207,7 +212,7 @@ impl ShellPromptTrust {
                     self.pending_directory = Some((logical.unwrap_or(&path).to_owned(), path));
                 }
             }
-            return true;
+            return MarkerObservation::Apply;
         }
         let action = parse_lifecycle(kind, args);
         if action.is_some() {
@@ -254,7 +259,7 @@ impl ShellPromptTrust {
                     && serial.is_some()
                     && serial == self.prompt_serial
                 {
-                    return false;
+                    return MarkerObservation::Ignore;
                 }
                 self.drawing_hooked_prompt = serial.is_some();
                 self.redrawing_prompt = self.authenticated
@@ -288,7 +293,7 @@ impl ShellPromptTrust {
                             self.fish_execution_allows_history = Some(
                                 fish_execution_allows_history.unwrap_or(true) && history_enabled,
                             );
-                            return true;
+                            return MarkerObservation::Apply;
                         }
                         self.accepted_history_text = match shell {
                             Some(PromptShell::Bash) => history.strip_prefix(b"bash-history="),
@@ -325,7 +330,6 @@ impl ShellPromptTrust {
                     && self.matches_token(token)
                     && let Some(exit) = parse_exit_status(exit)
                 {
-                    effects.command_finished = Some(exit);
                     if let Some(history_enabled) = self.fish_execution_allows_history
                         && let Some((prompt, Some(PromptShell::Fish))) = self.execution_prompt
                     {
@@ -333,12 +337,14 @@ impl ShellPromptTrust {
                         self.executed_prompt =
                             Some((prompt, history_enabled && policy == b"fish-history"));
                     }
+                    self.reset_prompt();
+                    return MarkerObservation::AuthenticatedFinish(exit);
                 }
                 self.reset_prompt();
             }
             None => {}
         }
-        true
+        MarkerObservation::Apply
     }
 
     fn matches_token(
@@ -792,20 +798,33 @@ pub(super) fn parse_osc_633(rest: &[u8]) -> Option<VscodeShellIntegrationAction>
     }
 }
 
+/// Record the verified status separately from the exit reported for navigation.
+/// Later unauthenticated D markers must not recolor a completed prompt.
+pub(crate) fn record_authenticated_finish(
+    screen: &mut Screen,
+    prompt: Option<u64>,
+    exit: i32,
+) {
+    if let Some(local) = prompt.and_then(|abs| absolute_to_local(screen, abs)) {
+        screen.grid.rows.edit_shell_marks(local, |row| {
+            if let Some(prompt) = &mut row.authenticated_prompt {
+                prompt.exit_status = Some(exit);
+            }
+        });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply(
     action: ShellIntegrationAction,
     screen: &mut Screen,
     selection: &mut Option<crate::selection::Selection>,
     viewport: &Viewport,
-    on_alt_screen: bool,
+    prompt_authenticated: bool,
     current_prompt_row: &mut Option<u64>,
     shell_integration_phase: &mut ShellIntegrationPhase,
     command_metas: &mut CommandMetas,
 ) {
-    if on_alt_screen {
-        return;
-    }
     match action {
         ShellIntegrationAction::PromptStart => {
             let previous = current_prompt_row.and_then(|row| command_metas.get(&row));
@@ -825,6 +844,11 @@ pub(super) fn apply(
             // Prompt end / command start. Record the cursor column so
             // "select command" can skip the prompt decoration.
             if let Some(prompt_abs) = *current_prompt_row {
+                if let Some(local) = absolute_to_local(screen, prompt_abs) {
+                    screen.grid.rows.edit_shell_marks(local, |row| {
+                        row.authenticated_prompt = prompt_authenticated.then(Default::default);
+                    });
+                }
                 let command_col = screen.cursor.col;
                 let abs = mark_current_row(screen, viewport, |row| {
                     row.command_start_col = Some(command_col);

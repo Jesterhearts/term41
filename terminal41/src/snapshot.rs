@@ -57,7 +57,7 @@ pub struct RowSnapshot {
     pub active_match: Vec<bool>,
     /// Shell-integration: this row starts a prompt.
     pub prompt_start: bool,
-    /// Shell-integration: exit status of the command at this prompt.
+    /// Verified exit status for the gutter. Other prompts use a neutral marker.
     pub exit_status: Option<i32>,
     /// Renderer-only row inserted between command blocks.
     pub block_separator: bool,
@@ -789,7 +789,9 @@ fn snapshot_grid_row(
         matched,
         active_match,
         prompt_start: grid_row.prompt_start,
-        exit_status: grid_row.exit_status,
+        exit_status: grid_row
+            .authenticated_prompt
+            .and_then(|prompt| prompt.exit_status),
         block_separator: false,
         sticky_prompt: false,
         selection_row: Some(crate::selection::CapturedRow::new(grid_row, absolute)),
@@ -1590,6 +1592,42 @@ mod tests {
             let unchanged = snapshot_terminal(&mut term.inner);
             assert!(!unchanged.reset_cached_rows);
             assert!(Arc::ptr_eq(&switched.rows[0], &unchanged.rows[0]));
+        }
+    }
+
+    #[test]
+    fn gutter_status_requires_a_verified_prompt_and_completion() {
+        for (start, finish, expected) in [
+            ("133;B", "133;D;0", None),
+            ("133;B", "133;D;1;term41=local", None),
+            ("133;B;term41=local", "633;D;1;term41=local", None),
+            ("133;B;term41=local", "133;D;0;term41=wrong", None),
+            ("133;B;term41=local", "133;D;1", None),
+            ("133;B;term41=local", "133;D;0;term41=local", Some(0)),
+            ("133;B;term41=local", "133;D;7;term41=local", Some(7)),
+        ] {
+            let mut term = crate::test_support::TestTerm::new(20, 8, 100, 16, 8);
+            term.set_shell_prompt_token(Some("local"));
+            term.process(
+                format!(
+                    "\x1b]133;A\x07$ \x1b]{start}\x07echo hello\r\n\x1b]133;C;term41=local\x07"
+                )
+                .as_bytes(),
+            );
+            let status = |term: &mut crate::test_support::TestTerm| {
+                let snap = snapshot_terminal(&mut term.inner);
+                snap.rows
+                    .iter()
+                    .find(|row| row.prompt_start)
+                    .unwrap()
+                    .exit_status
+            };
+            assert_eq!(status(&mut term), None);
+            term.process(format!("\x1b]{finish}\x07").as_bytes());
+            assert_eq!(status(&mut term), expected, "{start} {finish}");
+            term.process(b"\x1b]133;D;99\x07\x1b]133;A\x07$ next");
+            term.resize(8, 8);
+            assert_eq!(status(&mut term), expected, "{start} {finish} after resize");
         }
     }
 

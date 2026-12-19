@@ -118,6 +118,7 @@ fn reflow_row(
         let target = &mut dest.grid.rows[index];
         if source.prompt_start {
             target.prompt_start = true;
+            target.authenticated_prompt = source.authenticated_prompt;
             target.exit_status = source.exit_status;
         }
     }

@@ -349,7 +349,7 @@ fn apply_parsed_osc(
                 &mut terminal.active,
                 &mut terminal.selection,
                 &terminal.viewport,
-                terminal.on_alt_screen,
+                terminal.shell_prompt_trust.authenticated,
                 &mut metadata.current_prompt_row,
                 &mut metadata.shell_integration_phase,
                 &mut metadata.command_metas,

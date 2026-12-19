@@ -20,6 +20,7 @@ use terminal41::MouseModifiers;
 use terminal41::apply_host_input;
 use terminal41::host;
 use terminal41::prompt::command_block_view_for_screen_row;
+use terminal41::prompt::rerun_text_for_prompt;
 use terminal41::selection::SelectionMode;
 use terminal41::selection::extend_document_selection;
 use terminal41::selection::extend_rendered_selection;
@@ -76,7 +77,7 @@ use crate::MULTI_CLICK_WINDOW;
 use crate::app::WindowLifecycleEvent;
 use crate::format_duration;
 use crate::mouse_report_position_from_pixels;
-use crate::popup_rerun_command_text;
+use crate::popup_copy_command_text;
 use crate::popup_rerun_paste;
 use crate::renderer;
 use crate::renderer::PermissionChoice;
@@ -1446,6 +1447,11 @@ fn open_gutter_popup(host: &mut WindowHost) -> bool {
     }
     terminal.select_command_for_prompt(block.prompt);
     let duration_text = block.duration.map(format_duration);
+    let rerun = rerun_text_for_prompt(
+        block.prompt,
+        &terminal.metadata.command_metas,
+        terminal.active(),
+    );
     drop(guard);
     if previous_popup_tab.is_some_and(|previous| previous != tab_id) {
         close_gutter_popup(&host.render, &mut host.input);
@@ -1456,6 +1462,7 @@ fn open_gutter_popup(host: &mut WindowHost) -> bool {
         Some(renderer::GutterPopup {
             tab_id,
             text: Arc::new(GutterPopupText {
+                rerun,
                 command: block.command,
                 command_and_output: block.command_and_output,
                 output: block.output,
@@ -1499,7 +1506,7 @@ fn execute_popup_action(
             let Some(bracketed_paste_enabled) = prepare_popup_rerun(host, tab_id) else {
                 return;
             };
-            let Some(cmd) = text.command.clone() else {
+            let Some(cmd) = text.rerun.clone() else {
                 host.notify_interaction_changed();
                 return;
             };
@@ -1549,7 +1556,7 @@ fn execute_popup_action(
                 let mut terminal = target.terminal.lock();
                 let screen = terminal.active();
                 let text = match copy {
-                    GutterCopyAction::Command => text.command.clone().map(popup_rerun_command_text),
+                    GutterCopyAction::Command => text.command.clone().map(popup_copy_command_text),
                     GutterCopyAction::CommandAndOutput => text.command_and_output.clone(),
                     GutterCopyAction::Output => text.output.clone(),
                 };
@@ -2801,11 +2808,14 @@ mod tests {
             let (mut host, _) = headless_host();
             let tab = TabId(1);
             let mut term = TestTerm::new(6, 8, 100, 16, 8);
+            term.set_shell_prompt_token(Some("local"));
             term.clipboard = clip41::Clipboard::in_memory();
             term.process(
                 b"\x1b]133;A\x07$ \x1b]133;B\x07a\x1b]133;C\x070123456789abcd\x1b]133;D;0\x07",
             );
-            term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07b\x1b]133;C\x07ok\x1b]133;D;0\x07");
+            term.process(
+                b"\x1b]133;A\x07$ \x1b]133;B;term41=local\x07b\x1b]133;C\x07ok\x1b]133;D;0\x07",
+            );
             term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07c\x1b]133;C\x07no\x1b]133;D;0\x07");
             term.process(b"\x1b]133;A\x07$ next");
             term.set_viewport_offset(u32::MAX);
@@ -2819,6 +2829,11 @@ mod tests {
             host.mouse.pos = (0.0, f64::from(tab_bar + 4 * 16 + 8));
 
             assert!(open_gutter_popup(&mut host));
+            {
+                let state = host.render.input_state.lock();
+                let popup = state.gutter_popup.as_ref().unwrap();
+                assert_eq!(popup.text.rerun.as_deref(), Some("b"));
+            }
             {
                 let mut terminal = terminal.lock();
                 terminal.resize(20, 8);
@@ -2895,6 +2910,7 @@ mod tests {
         let state = host.render.input_state.lock();
         let popup = state.gutter_popup.as_ref().unwrap();
         assert_eq!(popup.text.command.as_ref().unwrap().text, "b");
+        assert!(popup.text.rerun.is_none());
     }
 
     #[cfg(unix)]
@@ -2943,7 +2959,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .hovered_item,
-            Some(3)
+            Some(2)
         );
         handle_mouse_wheel(&mut host, 0.0, -1.0, false);
         assert!(host.render.input_state.lock().gutter_popup.is_some());

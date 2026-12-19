@@ -248,8 +248,55 @@ mod tests {
     use super::command_block_view_for_screen_row;
     use super::next_command_block_after;
     use super::previous_command_block_matching;
+    use crate::prompt::rerun_text_for_prompt;
     use crate::screen;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn rerun_requires_authenticated_visible_cells_even_with_metadata() {
+        for (marker, cells, expected) in [
+            ("133;B", "echo", None),
+            ("633;B", "echo", None),
+            ("133;B;term41=wrong", "echo", None),
+            ("133;B;term41=local", "", None),
+            ("133;B;term41=local", "\u{db}201~", None),
+            ("133;B;term41=local", "echo \x1b[8msecret\x1b[28m", None),
+            ("133;B;term41=local", " echo ok ", Some(" echo ok ")),
+        ] {
+            let mut term = TestTerm::new(8, 5, 100, 16, 8);
+            term.set_shell_prompt_token(Some("local"));
+            term.process(
+                format!("\x1b]133;A\x07$ \x1b]{marker}\x07{cells}\x1b]633;E;other\x07").as_bytes(),
+            );
+            let metas = &term.metadata.command_metas;
+            let prompt = command_block_document(&term.active, metas).blocks[0].prompt;
+            assert_eq!(
+                rerun_text_for_prompt(prompt, metas, &term.active).as_deref(),
+                expected,
+                "{marker}: {cells:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rerun_trust_stays_with_the_archived_prompt_after_reflow() {
+        let mut term = TestTerm::new(20, 8, 100, 16, 8);
+        term.set_shell_prompt_token(Some("local"));
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=local\x07echo hello\r\n\x1b]133;C\x07\x1b[8mhidden output\x1b[0m\r\n\x1b]133;D;0\x07");
+        term.process(b"\x1b]133;A\x07$ \x1b]133;B\x07other");
+        term.resize(8, 8);
+        let metas = &term.metadata.command_metas;
+        let doc = command_block_document(&term.active, metas);
+        assert_eq!(doc.blocks[0].prompt.active_abs_row, None);
+        assert_eq!(
+            rerun_text_for_prompt(doc.blocks[0].prompt, metas, &term.active).as_deref(),
+            Some("echo hello")
+        );
+        assert_eq!(
+            rerun_text_for_prompt(doc.blocks[1].prompt, metas, &term.active),
+            None
+        );
+    }
 
     #[test]
     fn command_block_view_prefers_observed_command_text() {

@@ -766,6 +766,56 @@ pub fn command_text_at(
     if text.is_empty() { None } else { Some(text) }
 }
 
+/// Capture only visible command cells from an authenticated prompt. Neither
+/// active metadata nor a later prompt can supply missing command text.
+pub fn rerun_text_for_prompt(
+    prompt: PromptRef,
+    command_metas: &HashMap<u64, CommandMeta>,
+    screen: &Screen,
+) -> Option<String> {
+    if !rendered_row_matches_prompt(screen, prompt) {
+        return None;
+    }
+    rendered_row_info(screen, prompt.rendered_row)?
+        .row
+        .authenticated_prompt?;
+    let range = rendered_command_text_range(prompt, command_metas, screen)?;
+    let info = rendered_row_info(screen, range.start.row)?;
+    let last = last_row_in_range(range)?;
+    for index in range.start.row..=last {
+        let row = info
+            .rows
+            .get(info.local + (index - range.start.row) as usize)?;
+        let start = if index == range.start.row {
+            range.start.col as usize
+        } else {
+            0
+        };
+        let end = if index == range.end.row {
+            range.end.col as usize
+        } else {
+            row.wrapped_text_limit()
+        };
+        if row
+            .attrs
+            .get(start..end)?
+            .iter()
+            .any(|attrs| attrs.contains(font41::attrs::CellAttrs::HIDDEN))
+        {
+            return None;
+        }
+    }
+    let text = extract_rendered_range_text(screen, range);
+    // Bracketed paste strips end markers, including a CSI byte at the
+    // end of a UTF-8 character. Never preview text that paste would alter.
+    if text.chars().any(|ch| ch.is_control() && ch != '\n')
+        || text.as_bytes().windows(5).any(|bytes| bytes == b"\x9b201~")
+    {
+        return None;
+    }
+    (!text.trim().is_empty()).then_some(text)
+}
+
 /// Extract the command text associated with a rendered prompt.
 pub fn command_text_for_prompt(
     prompt: PromptRef,

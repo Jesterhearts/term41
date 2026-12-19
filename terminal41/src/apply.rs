@@ -192,9 +192,9 @@ pub(crate) fn apply(
             }
             return dispatch::PendingApplication::None;
         }
-        if !terminal.shell_prompt_trust.observe(
+        use crate::osc::shell_integration::MarkerObservation;
+        match terminal.shell_prompt_trust.observe(
             bytes,
-            effects,
             terminal.metadata.shell_integration_phase,
             terminal.on_alt_screen,
             terminal
@@ -203,7 +203,16 @@ pub(crate) fn apply(
                 .as_deref()
                 .filter(|_| terminal.metadata.current_directory_is_local_uri),
         ) {
-            return dispatch::PendingApplication::None;
+            MarkerObservation::Ignore => return dispatch::PendingApplication::None,
+            MarkerObservation::Apply => {}
+            MarkerObservation::AuthenticatedFinish(exit) => {
+                effects.command_finished = Some(exit);
+                crate::osc::shell_integration::record_authenticated_finish(
+                    &mut terminal.active,
+                    terminal.metadata.current_prompt_row,
+                    exit,
+                );
+            }
         }
         effects.input_context_changed |=
             terminal.last_executed_shell_prompt() != executed_prompt_before;
