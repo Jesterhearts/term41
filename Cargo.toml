@@ -68,7 +68,7 @@ pty-pipe41           = { path = "pty-pipe41" }
 renderer-hw41        = { path = "renderer-hw41" }
 renderer-sw41        = { path = "renderer-sw41" }
 renderer41           = { path = "renderer41" }
-runtime41            = { path = "runtime41", version = "0.3.1" }
+runtime41            = { path = "runtime41" }
 rusqlite             = { version = "0.44.0", features = ["bundled"] }
 rustix               = "1.1.6"
 scripting41          = { path = "scripting41" }
@@ -87,7 +87,7 @@ unicode-segmentation = "1.14.0"
 unicode-width        = "0.2.3"
 utils41              = { path = "utils41" }
 vte-mode41           = { path = "vte-mode41" }
-vtepp                = { path = "vtepp", version = "0.3.1" }
+vtepp                = { path = "vtepp" }
 windows-sys          = "0.101.0"
 winit                = { version = "0.30.13", default-features = false, features = ["rwh_06", "wayland", "wayland-dlopen", "x11"] }
 
