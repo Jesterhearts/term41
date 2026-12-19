@@ -164,8 +164,8 @@ fn prepare_column_shift_in_rows(
     }
 }
 
-/// Update the slices of the block anchored at `top` and `col` after painting
-/// any newly occupied cells.
+/// Update all slices after extending the final grapheme. Its starting byte
+/// must stay the same in the new text.
 pub(crate) fn replace_text(
     grid: &mut Grid,
     top: usize,

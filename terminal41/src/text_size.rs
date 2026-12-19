@@ -15,6 +15,7 @@ use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 pub(crate) const MAX_TEXT_BYTES: usize = 4096;
+const _: () = assert!(MAX_TEXT_BYTES <= u16::MAX as usize);
 
 /// Text geometry relative to the grid, before scaling to pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,6 +111,8 @@ pub struct TextSlice {
     pub row_offset: u8,
     pub size: TextSize,
     pub text: SmolStr,
+    // Byte offset in text. Extending the final grapheme preserves its start.
+    pub(crate) last_grapheme_start: u16,
     // Only an OSC 66 block written without an explicit width can grow.
     pub(crate) natural_width: bool,
 }

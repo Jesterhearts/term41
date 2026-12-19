@@ -278,6 +278,13 @@ impl SizedWriter<'_> {
         for row in top..end {
             grid::sized::erase_intersecting(&mut screen.grid, row, columns.clone(), false);
         }
+        let (last_grapheme_start, last) = if self.natural_width {
+            (0, text)
+        } else {
+            text.grapheme_indices(true)
+                .next_back()
+                .expect("nonempty sized text")
+        };
         let text = SmolStr::new(text);
         let style = screen_style(screen);
         for row_index in top..end {
@@ -308,19 +315,18 @@ impl SizedWriter<'_> {
                 size: self.size,
                 natural_width: self.natural_width,
                 text: text.clone(),
+                last_grapheme_start: last_grapheme_start as u16,
             });
         }
         screen.cursor.col += width as u32;
-        if let Some(last) = text.graphemes(true).next_back() {
-            set_target_last_char(
-                screen,
-                WriteTarget::Main {
-                    preserve_top_origin_scrollback: self.preserve_scrollback,
-                },
-                SmolStr::new(last),
-                crate::sized_grapheme_width(last),
-            );
-        }
+        set_target_last_char(
+            screen,
+            WriteTarget::Main {
+                preserve_top_origin_scrollback: self.preserve_scrollback,
+            },
+            SmolStr::new(last),
+            crate::sized_grapheme_width(last),
+        );
         screen.grapheme_continuation = true;
     }
 }
@@ -348,14 +354,14 @@ pub(super) fn extend_sized_predecessor(
     {
         return None;
     }
-    let previous = slice.text.graphemes(true).next_back()?;
+    let previous = &slice.text[usize::from(slice.last_grapheme_start)..];
     let extended = SmolStr::from_iter([previous, suffix]);
     // A standalone prepend mark also has zero width, but belongs with the next
     // base.
     if extended.graphemes(true).nth(1).is_some() {
         return None;
     }
-    let text = if previous.len() == slice.text.len() {
+    let text = if slice.last_grapheme_start == 0 {
         extended.clone()
     } else {
         SmolStr::from_iter([slice.text.as_str(), suffix])
@@ -933,10 +939,11 @@ mod tests {
         for mode in [b"".as_slice(), b"\x1b[?2027h"] {
             let mut term = TestTerm::new_80x24();
             term.process(mode);
-            term.process("\x1b]66;s=2:w=1;CA\x07\u{301}\x1b[b".as_bytes());
+            term.process("\x1b]66;s=2:w=1;\u{754c}A\x07\u{301}".as_bytes());
+            term.process("\u{323}\x1b[b".as_bytes());
             let row = term.visible_row(0);
-            assert_eq!(row.sized_text()[0].text, "CA\u{301}");
-            assert_eq!(&row.cells()[2..4], &["A\u{301}", " "]);
+            assert_eq!(row.sized_text()[0].text, "\u{754c}A\u{301}\u{323}");
+            assert_eq!(&row.cells()[2..4], &["A\u{301}\u{323}", " "]);
             assert_eq!(term.cursor(), (0, 3));
         }
     }
