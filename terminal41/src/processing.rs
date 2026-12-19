@@ -204,8 +204,7 @@ fn command_limit(
     }
     let (command, _) = crate::osc::split_osc(prefix);
     match crate::osc::osc_number(command) {
-        // Include both separators and the maximum clipboard selector.
-        Some(52) => command.len() + 18 + 1024 * 1024,
+        Some(52) => command.len() + crate::osc::MAX_CLIPBOARD_FIELDS,
         Some(5113) => command.len() + 1 + 16384,
         // Invalid links must reach the handler to clear the previous link.
         Some(8) => vtepp::MAX_OSC_LEN,

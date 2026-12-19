@@ -885,7 +885,8 @@ Notes:
   `merge_extra_dirs = false` to make `binary_dirs` replace the default list. Each executable scan
   checks a 750 ms deadline between filesystem operations and allows 100,000 directories and entries
   combined and 4 MiB of names, paths, and comparison keys. If a scan runs out of time or space, only
-  fully scanned directories contribute suggestions. A single filesystem call can take longer.
+  fully scanned directories contribute suggestions. A single filesystem call can take longer. A
+  consistently slow directory can prevent later directories from appearing in completions.
 
   Set `deep_history_integration = true` to let `shellhist41` attempt read-only discovery of the
   active shell history and merge those entries into editor history navigation and completion. For

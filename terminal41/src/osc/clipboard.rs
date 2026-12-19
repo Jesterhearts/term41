@@ -12,6 +12,9 @@ use crate::io::clipboard::queue_clipboard_approval;
 
 // Decoding is one parser action, even with automatic approval.
 const MAX_ENCODED_WRITE_BYTES: usize = 1024 * 1024;
+const MAX_SELECTOR_BYTES: usize = 16;
+// Both separators follow the command number: ;selection;payload
+pub(crate) const MAX_CLIPBOARD_FIELDS: usize = 2 + MAX_SELECTOR_BYTES + MAX_ENCODED_WRITE_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ClipboardAction {
@@ -32,7 +35,7 @@ pub(super) fn parse(
     let mut fields = rest.splitn(2, |&byte| byte == b';');
     let pc = fields.next()?;
     let pd = fields.next()?;
-    if pc.len() > 16
+    if pc.len() > MAX_SELECTOR_BYTES
         || !pc
             .iter()
             .all(|b| matches!(b, b'c' | b'p' | b's' | b'q' | b'0'..=b'7'))
@@ -191,6 +194,31 @@ mod tests {
             payload.pop();
         }
         assert_eq!(decode_osc52(b"YW\nJj").unwrap(), b"abc");
+    }
+
+    #[test]
+    fn maximum_write_survives_parser_slices_and_overflow_preserves_clipboard() {
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = Clipboard::in_memory();
+        term.protocol.feature_permissions.clipboard.write = PermissionPolicy::Allow;
+        for extra in [false, true] {
+            term.clipboard.set(ClipboardKind::Clipboard, "old");
+            term.process(b"\x1b]52;cccccccccccccccc;");
+            let chunk = b"YWJj".repeat(1024);
+            for _ in 0..MAX_ENCODED_WRITE_BYTES / chunk.len() {
+                term.process(&chunk);
+            }
+            if extra {
+                term.process(b" ");
+            }
+            term.process(b"\x07");
+            let text = term.clipboard.get(ClipboardKind::Clipboard).unwrap();
+            if extra {
+                assert_eq!(text, "old");
+            } else {
+                assert_eq!(text.len(), MAX_ENCODED_WRITE_BYTES / 4 * 3);
+            }
+        }
     }
 
     #[test]

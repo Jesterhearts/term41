@@ -407,6 +407,7 @@ mod tests {
         write_executable(second.join("two"));
         write_executable(second.join("three"));
         write_executable(extra.join("two"));
+        let first_dir_bytes = first.as_os_str().len();
         let config = CommandEditorConfig {
             binary_dirs: vec![extra],
             ..Default::default()
@@ -432,6 +433,11 @@ mod tests {
             },
             ScanBudget {
                 bytes: 1,
+                ..ScanBudget::new()
+            },
+            ScanBudget {
+                // Enough for the directory, too little for its executable.
+                bytes: first_dir_bytes + 1,
                 ..ScanBudget::new()
             },
         ] {

@@ -32,6 +32,7 @@ use crate::metadata::is_metadata_character;
 use crate::screen::ActiveDisplay;
 
 mod clipboard;
+pub(crate) use clipboard::MAX_CLIPBOARD_FIELDS;
 mod color_query;
 mod directory;
 mod hyperlink;
