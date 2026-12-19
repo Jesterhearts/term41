@@ -350,6 +350,66 @@ fn queue_permission_requests(
     notify
 }
 
+#[derive(Default)]
+pub(crate) struct WindowEffects {
+    pub(crate) input_context_changed: bool,
+    pub(crate) resize_request: Option<(u32, u32)>,
+    pub(crate) bell: bool,
+    pub(crate) command_finished: Option<i32>,
+    pub(crate) reply_error: Option<io::Error>,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct PendingEffects(Arc<Mutex<Option<WindowEffects>>>);
+
+impl PendingEffects {
+    /// Only the transition from empty to pending needs a window event.
+    /// Taking the batch under the same lock rearms the next notification.
+    pub(crate) fn publish(
+        &self,
+        writer: &pty_pipe41::PtyReplyWriter,
+        mut effects: TerminalEffects,
+    ) -> Option<TabMessage> {
+        // Stop at the first rejection so later replies cannot overtake it.
+        let replies = std::mem::take(&mut effects.clipboard_replies);
+        let result = writer
+            .write(std::mem::take(&mut effects.host_bytes), None)
+            .and_then(|()| {
+                replies
+                    .into_iter()
+                    .try_for_each(|reply| reply.enqueue_reply(writer))
+            });
+        if effects.is_empty() && result.is_ok() {
+            return None;
+        }
+        debug_assert!(
+            effects.clipboard_requests.is_empty()
+                && effects.kitty_file_requests.is_empty()
+                && effects.iterm_downloads.is_empty()
+                && effects.dropped_iterm_downloads == 0
+                && !effects.text_area_changed
+        );
+        let mut slot = self.0.lock();
+        let notify = slot.is_none();
+        let pending = slot.get_or_insert_default();
+        pending.input_context_changed |= effects.input_context_changed;
+        pending.bell |= effects.bell;
+        pending.resize_request = effects.resize_request.or(pending.resize_request);
+        pending.command_finished = effects.command_finished.or(pending.command_finished);
+        if let Err(error) = result {
+            pending.reply_error = Some(error);
+        }
+        notify.then(|| TabMessage::TerminalEffects(self.clone()))
+    }
+
+    pub(crate) fn take(&self) -> WindowEffects {
+        self.0
+            .lock()
+            .take()
+            .expect("one notification per pending batch")
+    }
+}
+
 pub(crate) struct SessionView {
     pub(crate) renderer: Arc<term41::RenderWake>,
     pub(crate) startup_redraw: Option<WindowProxy>,
@@ -573,6 +633,8 @@ pub(crate) fn spawn_session(
     let foreground = pty.foreground();
     let worker_foreground = foreground.clone();
     let disable_input = writer.input_shutdown();
+    let replies = writer.reply_writer();
+    let pending_effects = PendingEffects::default();
     let start_terminal = Box::new(move || {
         let Some(worker) = worker.upgrade() else {
             disable_input();
@@ -615,8 +677,8 @@ pub(crate) fn spawn_session(
                     &mut effects,
                     process_group,
                 );
-                if !effects.is_empty() {
-                    events.send(AppEvent::Tab(id, TabMessage::TerminalEffects(effects)));
+                if let Some(message) = pending_effects.publish(&replies, effects) {
+                    events.send(AppEvent::Tab(id, message));
                 }
                 if notify_permissions {
                     events.send(AppEvent::Tab(id, TabMessage::PermissionRequestsReady));

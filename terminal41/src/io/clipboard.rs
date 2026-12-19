@@ -281,17 +281,12 @@ impl ClipboardReply {
         }
     }
 
-    pub fn enqueue(
+    /// Keep the recipient check attached until the PTY writes the reply.
+    pub fn enqueue_reply(
         self,
-        writer: &mut pty_pipe41::PtyWriter,
+        writer: &pty_pipe41::PtyReplyWriter,
     ) -> std::io::Result<()> {
-        let bytes = self.data.into_bytes();
-        match self.foreground {
-            Some((foreground, group)) => {
-                writer.write_owned_foreground_reply(bytes, foreground, group)
-            }
-            None => writer.write_owned_reply(bytes),
-        }
+        writer.write(self.data.into_bytes(), self.foreground)
     }
 }
 

@@ -32,7 +32,7 @@ use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
-use super::apply_terminal_effects;
+use super::apply_window_effects;
 use super::discard_tab_permissions;
 use super::handle_cursor_moved;
 use super::handle_key_event;
@@ -254,7 +254,7 @@ impl WindowHost {
             TabMessage::LaunchCommandFinished(code) => {
                 super::notifications::command_finished(self, id, code.map(i64::from));
             }
-            TabMessage::TerminalEffects(effects) => apply_terminal_effects(self, id, effects),
+            TabMessage::TerminalEffects(effects) => apply_window_effects(self, id, effects.take()),
             TabMessage::PtyWriteFailed(error) => {
                 show_toast(
                     self,

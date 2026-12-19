@@ -35,6 +35,38 @@ pub struct PtyWriter {
     pub(super) worker: Option<thread::JoinHandle<()>>,
 }
 
+/// A producer for terminal replies. Dropping the owning [`PtyWriter`] still
+/// shuts down input even when the terminal task holds this handle.
+pub struct PtyReplyWriter {
+    queue: Arc<parking_lot::Mutex<WriterQueue>>,
+    pump: Arc<Notify>,
+}
+
+impl PtyReplyWriter {
+    /// Queue a complete reply, checking any foreground restriction before
+    /// each native write. A full or closed queue rejects the entire reply.
+    /// The foreground check and the following OS write are not atomic.
+    pub fn write(
+        &self,
+        bytes: Vec<u8>,
+        recipient: Option<(PtyForeground, u32)>,
+    ) -> io::Result<()> {
+        if bytes.is_empty() && recipient.is_none() {
+            return Ok(());
+        }
+        let mut data = Cow::Owned(bytes);
+        let mut permitted = recipient.map(|(foreground, group)| {
+            Box::new(move || foreground.process_group() == Some(group))
+                as Box<dyn Fn() -> bool + Send>
+        });
+        self.queue
+            .lock()
+            .enqueue(&mut data, InputKind::Reply, &mut permitted, None, None)?;
+        self.pump.notify_one();
+        Ok(())
+    }
+}
+
 /// Space owned by a follow-up input message until it is sent or dropped.
 pub struct WriteReservation {
     queue: Arc<parking_lot::Mutex<WriterQueue>>,
@@ -745,6 +777,14 @@ impl PtyWriter {
             .map(|_| ())
     }
 
+    /// Share the bounded reply queue with the terminal task.
+    pub fn reply_writer(&self) -> PtyReplyWriter {
+        PtyReplyWriter {
+            queue: self.queue.clone(),
+            pump: self.pump.clone(),
+        }
+    }
+
     /// Queue a complete terminal reply without waiting for a pending paste.
     /// An interrupt can discard the reply before its first successful write.
     pub fn write_reply(
@@ -759,7 +799,7 @@ impl PtyWriter {
         &mut self,
         data: Vec<u8>,
     ) -> io::Result<()> {
-        self.enqueue_reply(Cow::Owned(data), None)
+        self.reply_writer().write(data, None)
     }
 
     fn enqueue_reply(
@@ -772,34 +812,6 @@ impl PtyWriter {
         }
         self.enqueue(data, InputKind::Reply, permitted, None, None)
             .map(|_| ())
-    }
-
-    /// Deliver a sensitive reply only while its recipient is in the foreground.
-    /// A foreground check and the following OS write are not atomic.
-    pub fn write_foreground_reply(
-        &mut self,
-        data: &[u8],
-        foreground: PtyForeground,
-        group: u32,
-    ) -> io::Result<()> {
-        self.enqueue_reply(
-            Cow::Borrowed(data),
-            Some(Box::new(move || foreground.process_group() == Some(group))),
-        )
-    }
-
-    /// Transfer a sensitive reply's buffer and check its recipient before
-    /// each native write, as with [`Self::write_foreground_reply`].
-    pub fn write_owned_foreground_reply(
-        &mut self,
-        data: Vec<u8>,
-        foreground: PtyForeground,
-        group: u32,
-    ) -> io::Result<()> {
-        self.enqueue_reply(
-            Cow::Owned(data),
-            Some(Box::new(move || foreground.process_group() == Some(group))),
-        )
     }
 
     #[cfg(all(test, windows))]

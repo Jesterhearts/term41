@@ -11,7 +11,6 @@ use input_encoding41::KittyKeyEventType;
 use input_encoding41::kitty_encode_ime_commit;
 use input_encoding41::latin_shortcut_letter;
 use terminal41::HostInput;
-use terminal41::TerminalEffects;
 use terminal41::apply_host_input;
 use terminal41::selection::search_active;
 use terminal41::view::SearchAction;
@@ -101,37 +100,39 @@ pub(crate) fn emit_host_input(
     true
 }
 
+#[cfg(test)]
 pub(crate) fn apply_terminal_effects(
     host: &mut WindowHost,
     tab_id: TabId,
-    effects: TerminalEffects,
+    effects: terminal41::TerminalEffects,
+) {
+    let writer = host.input.endpoints[&tab_id].writer.reply_writer();
+    if let Some(message) = crate::session::PendingEffects::default().publish(&writer, effects) {
+        host.handle_tab_message(tab_id, message);
+    }
+}
+
+pub(super) fn apply_window_effects(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    effects: crate::session::WindowEffects,
 ) {
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
-    let TerminalEffects {
-        host_bytes,
-        clipboard_replies,
-        input_context_changed: _,
+    let crate::session::WindowEffects {
+        reply_error,
+        input_context_changed,
         resize_request,
-        text_area_changed: _,
         bell,
         command_finished,
-        clipboard_requests,
-        kitty_file_requests,
-        iterm_downloads,
-        dropped_iterm_downloads,
     } = effects;
-    // Stop at the first rejected reply so a later response cannot overtake it.
-    let reply_result = target.writer.write_owned_reply(host_bytes).and_then(|()| {
-        clipboard_replies
-            .into_iter()
-            .try_for_each(|reply| reply.enqueue(&mut target.writer))
-    });
-    if let Some((request, key)) = super::shell_editing::confirm_shell_submission(target) {
+    if input_context_changed
+        && let Some((request, key)) = super::shell_editing::confirm_shell_submission(target)
+    {
         enqueue_persistent_command_history(host, request, key);
     }
-    if let Err(error) = reply_result {
+    if let Some(error) = reply_error {
         show_pty_reply_error(host, error);
     }
     if let Some((cols, rows)) = resize_request
@@ -146,12 +147,9 @@ pub(crate) fn apply_terminal_effects(
     if let Some(exit) = command_finished {
         super::notifications::command_finished(host, tab_id, Some(exit.into()));
     }
-    debug_assert!(
-        clipboard_requests.is_empty()
-            && kitty_file_requests.is_empty()
-            && iterm_downloads.is_empty()
-            && dropped_iterm_downloads == 0
-    );
+    if !input_context_changed {
+        return;
+    }
     let has_cached_editor_view = {
         let state = host.render.input_state.lock();
         state.command_editor_views.contains_key(&tab_id)
@@ -1588,6 +1586,57 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn stalled_window_does_not_delay_replies_or_accumulate_effects() {
+        use terminal41::TerminalEffects;
+
+        let (endpoint, _pty, mut reader) = ready_echo_pty(TabId(1), TestTerm::new_80x24().inner);
+        let writer = endpoint.writer.reply_writer();
+        let pending = crate::session::PendingEffects::default();
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[5n");
+        assert!(pending.publish(&writer, term.effects).is_none());
+        let Some(TabMessage::TerminalEffects(notification)) = pending.publish(
+            &writer,
+            TerminalEffects {
+                input_context_changed: true,
+                bell: true,
+                ..Default::default()
+            },
+        ) else {
+            panic!("missing window notification");
+        };
+        for i in 1..=1000 {
+            let effects = TerminalEffects {
+                resize_request: Some((i, 24)),
+                command_finished: Some(i as i32),
+                ..Default::default()
+            };
+            assert!(pending.publish(&writer, effects).is_none());
+        }
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[6n\x07");
+        assert!(pending.publish(&writer, term.effects).is_none());
+        assert_eq!(
+            read_pty_until(&mut reader, b"R", Duration::from_secs(5)),
+            b"\x1b[0n\x1b[1;1R"
+        );
+        let batch = notification.take();
+        assert!(batch.bell && batch.input_context_changed);
+        assert_eq!(batch.resize_request, Some((1000, 24)));
+        assert_eq!(batch.command_finished, Some(1000));
+        assert!(batch.reply_error.is_none());
+        drop(endpoint);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[5n");
+        assert!(pending.publish(&writer, term.effects).is_some());
+        assert_eq!(
+            pending.take().reply_error.unwrap().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn color_table_and_cursor_queries_leave_room_for_typing_and_ctrl_c() {
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -1599,16 +1648,21 @@ mod tests {
             .unwrap();
         let _occupied = reserve_remaining_input(writer);
         drop(interactive);
+        let pending = crate::session::PendingEffects::default();
+        let replies = writer.reply_writer();
+        let mut messages = Vec::new();
         for query in [b"\x1b[2;2$u".as_slice(), b"\x1b[6n"] {
             let mut term = TestTerm::new_80x24();
             term.process(query);
             assert!(!term.effects.host_bytes.is_empty());
-            host.handle_tab_message(tab, TabMessage::TerminalEffects(term.effects));
-            assert_eq!(
-                host.render.input_state.lock().toast.take().unwrap().text,
-                "Terminal replies were dropped: the input queue is full"
-            );
+            messages.extend(pending.publish(&replies, term.effects));
         }
+        assert_eq!(messages.len(), 1);
+        host.handle_tab_message(tab, messages.pop().unwrap());
+        assert_eq!(
+            host.render.input_state.lock().toast.take().unwrap().text,
+            "Terminal replies were dropped: the input queue is full"
+        );
         press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
         press_ctrl_c(&mut host);
         assert_eq!(
@@ -1654,7 +1708,7 @@ mod tests {
         let (mut host, _) = headless_host();
         host.input.endpoints.insert(tab, endpoint);
 
-        host.handle_tab_message(tab, TabMessage::TerminalEffects(term.effects));
+        apply_terminal_effects(&mut host, tab, term.effects);
         assert_eq!(
             host.render.input_state.lock().toast.as_ref().unwrap().text,
             "Terminal replies were dropped: the input queue is full"

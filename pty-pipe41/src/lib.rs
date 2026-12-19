@@ -66,6 +66,7 @@ use windows::PtySize;
 #[cfg(windows)]
 use windows::pty_size;
 pub use writer::InputDelivery;
+pub use writer::PtyReplyWriter;
 pub use writer::PtyWriter;
 pub use writer::WriteReservation;
 

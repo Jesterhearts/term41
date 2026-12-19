@@ -24,7 +24,6 @@ use smol_str::SmolStr;
 use terminal41::KittyFileRequest;
 use terminal41::TermSnapshotOutput;
 use terminal41::Terminal;
-use terminal41::TerminalEffects;
 use terminal41::TerminalThread;
 use terminal41::io::clipboard::ClipboardApproval;
 use winit::event::MouseButton;
@@ -143,7 +142,7 @@ pub(crate) enum WindowMessage {
 /// Worker replies addressed to a session follow it across window moves.
 pub(crate) enum TabMessage {
     LaunchCommandFinished(Option<u32>),
-    TerminalEffects(TerminalEffects),
+    TerminalEffects(crate::session::PendingEffects),
     PtyWriteFailed(String),
     ClipboardWritten(clip41::WriteOutcome),
     PermissionRequestsReady,

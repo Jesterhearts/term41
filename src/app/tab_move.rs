@@ -1827,7 +1827,7 @@ mod tests {
         let source = transfer.app.windows.get_mut(&transfer.origin.id).unwrap();
         let effects = terminal41::TerminalProcessor::new()
             .process_bytes(&mut source.input.endpoints[&MOVED].terminal.lock(), b"");
-        source.handle_tab_message(MOVED, TabMessage::TerminalEffects(effects));
+        crate::window_host::input::apply_terminal_effects(source, MOVED, effects);
         source
             .input
             .endpoints

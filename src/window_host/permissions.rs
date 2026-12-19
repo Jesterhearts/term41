@@ -581,7 +581,7 @@ mod tests {
     ) {
         let effects =
             processor.process_bytes(&mut host.input.endpoints[&tab_id].terminal.lock(), b"");
-        host.handle_tab_message(tab_id, TabMessage::TerminalEffects(effects));
+        crate::window_host::input::apply_terminal_effects(host, tab_id, effects);
     }
 
     fn clipboard_approvals(bytes: &[u8]) -> Vec<ClipboardApproval> {
@@ -707,7 +707,7 @@ mod tests {
         // A previous notification can observe coalesced requests before their
         // effect batch reaches the window.
         host.handle_tab_message(id, TabMessage::PermissionRequestsReady);
-        host.handle_tab_message(id, TabMessage::TerminalEffects(effects));
+        crate::window_host::input::apply_terminal_effects(&mut host, id, effects);
         drain_terminal_replies(&mut host, id, &mut processor);
         assert_eq!(
             read_pty_until(&mut reader, b"EPERM\x1b\\", Duration::from_secs(5)),
