@@ -13,6 +13,7 @@ use super::resize::reflow_archived_grid;
 use crate::image::PlacedImage;
 use crate::image::VirtualAnchors;
 use crate::image::VirtualParent;
+use crate::lifecycle_ops::BlockPlaceholderIdentities;
 use crate::lifecycle_ops::PlaceholderScan;
 use crate::selection::Selection;
 use crate::selection::SelectionMode;
@@ -27,6 +28,7 @@ pub(crate) struct CommandBlock {
     /// Exclusive output end in block-local coordinates.
     pub finished: Option<ReflowPosition>,
     pub(crate) prompt_markers: Vec<(usize, Option<i32>)>,
+    pub(crate) placeholders: Mutex<Option<Box<BlockPlaceholderIdentities>>>,
 }
 
 pub(crate) fn command_block_rendered_rows_len(block: &CommandBlock) -> usize {
@@ -161,6 +163,7 @@ impl CommandArchive {
             duration,
             finished,
             prompt_markers,
+            placeholders: Mutex::default(),
         };
         self.rendered_rows += command_block_rendered_rows_len(&block) + 1;
         self.blocks.push_back(block);
@@ -244,6 +247,7 @@ impl CommandArchive {
         *self.kitty_anchors.get_mut() = None;
         let mut base = self.row_base;
         for block in &mut self.blocks {
+            *block.placeholders.get_mut() = None;
             self.selection_text_changed |= self
                 .watched_selection
                 .as_ref()
@@ -310,6 +314,7 @@ impl CommandArchive {
         self.placeholder_blocks.clear();
         let mut base = new_base;
         for (number, block) in self.blocks.iter_mut().enumerate() {
+            *block.placeholders.get_mut() = None;
             block.base = base;
             if !block.images.is_empty() {
                 self.image_blocks.push_back(number);

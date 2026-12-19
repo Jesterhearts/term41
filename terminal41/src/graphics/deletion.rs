@@ -156,7 +156,7 @@ pub(super) fn handle_kitty_delete(
     let mut affected = HashSet::new();
     if uppercase && selector != b'f' {
         for screen in [&*screen, &*stash] {
-            affected.extend(lifecycle_ops::referenced_kitty_image_ids(screen, store));
+            affected.extend(lifecycle_ops::placed_kitty_image_ids(screen));
         }
     }
     let virtual_anchors = if matches!(selector, 0 | b'a' | b'c' | b'p' | b'q' | b'x' | b'y') {
@@ -246,9 +246,15 @@ pub(super) fn reclaim_kitty_images(
         return;
     }
     for screen in screens {
-        let referenced = lifecycle_ops::referenced_kitty_image_ids(screen, store);
-        affected.retain(|id| !referenced.contains(id));
+        for id in lifecycle_ops::placed_kitty_image_ids(screen) {
+            affected.remove(&id);
+            if affected.is_empty() {
+                return;
+            }
+        }
     }
+    // Placeholder text can only reference images with a virtual placement.
+    // Keep those images even if the text is offscreen or temporarily absent.
     for id in affected {
         if store.virtual_placement(id, 0).is_none() {
             store.remove(id);
@@ -724,6 +730,21 @@ mod tests {
         let images = visible_images(&term);
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].kitty_image_id, Some(7));
+    }
+
+    #[test]
+    fn kitty_delete_all_preserves_a_virtual_placement_before_its_text_arrives() {
+        let mut term = TestTerm::new(10, 3, 20, 16, 8);
+        term.process(&kitty_virtual_rgba(7, &[255; 8]));
+        term.process(b"\x1b_Ga=p,i=7,p=1,C=1,q=2\x1b\\");
+        assert_eq!(visible_images(&term).len(), 1);
+        term.process(b"\x1b_Ga=d,d=A\x1b\\");
+        assert!(visible_images(&term).is_empty());
+        term.process(kitty_placeholder(7).as_bytes());
+        let images = visible_images(&term);
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].kitty_image_id, Some(7));
+        assert!(images[0].clip_cell.is_some());
     }
 
     #[test]
