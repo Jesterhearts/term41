@@ -426,6 +426,14 @@ impl Terminal {
             .map(|(logical, physical)| (logical.as_path(), physical.as_path()))
     }
 
+    /// Prefer the physical path captured by the hook for filesystem operations.
+    /// Older hooks may only have reported a local URI.
+    pub fn shell_filesystem_directory(&self) -> Option<&std::path::Path> {
+        self.shell_prompt_directory()
+            .map(|(_, physical)| physical)
+            .or_else(|| self.local_reported_directory())
+    }
+
     /// The effective history file reported by the local shell.
     pub fn shell_prompt_history_path(&self) -> Option<&std::path::Path> {
         self.shell_prompt_history_file()?.path()

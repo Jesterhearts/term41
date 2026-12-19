@@ -320,7 +320,7 @@ pub(crate) fn launch_from_endpoint(
             reported: target
                 .terminal
                 .lock()
-                .local_reported_directory()
+                .shell_filesystem_directory()
                 .map(std::path::Path::to_owned),
             initial: target.shell_history.directory.clone(),
             home: super::session_completion_home(target),
@@ -432,6 +432,20 @@ mod tests {
         ));
         assert!(actions.try_recv().is_err());
     }
+    #[cfg(unix)]
+    #[test]
+    fn launch_uses_the_physical_prompt_directory_despite_later_directory_reports() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("local"));
+        term.process(b"\x1b]7;file://localhost/logical\x07\x1b]133;P;term41=local;file://localhost/physical\x07\x1b]133;A\x07$ \x1b]133;B;term41=local\x07\x1b]7;file://localhost/other\x07");
+        let (endpoint, _pty, _reader) = test_pty(TabId(1), term.inner, "exec cat");
+        let launch = super::launch_from_endpoint(&endpoint, None);
+        assert_eq!(
+            launch.directory_source.unwrap().reported.as_deref(),
+            Some(std::path::Path::new("/physical"))
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn relative_window_and_tab_launches_use_the_same_local_base() {

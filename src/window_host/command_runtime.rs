@@ -309,7 +309,7 @@ fn editor_command_words(
         return Default::default();
     };
     let terminal = endpoint.terminal.lock();
-    let current_dir = super::command_editor::completion_directory(&terminal);
+    let current_dir = terminal.shell_filesystem_directory();
     let key = CatalogKey::new(
         config,
         endpoint.shell_history.environment.as_deref(),

@@ -955,9 +955,10 @@ Notes:
   colon is treated as the argument; for example, `Open new window in dir: Documents` launches a new
   window with `Documents` resolved relative to the active session's current directory, and
   `Open new tab in dir: Documents` does the same for a new tab in the current window. Both use the
-  local foreground process directory when available, then the local directory reported by an
-  authenticated shell prompt. If neither is available, they use the session's launch directory. Tab
-  fills the currently highlighted palette row into the palette input, and Enter on an
+  local foreground process directory when available, then the physical directory captured by the
+  shell hook. Older hooks can supply a local directory URI at an authenticated prompt. If these
+  paths are unavailable, term41 tries the session's launch directory and then the home directory.
+  Tab fills the currently highlighted palette row into the palette input, and Enter on an
   argument-bearing row without an argument fills the `: ` prompt instead of running an empty
   argument.
 

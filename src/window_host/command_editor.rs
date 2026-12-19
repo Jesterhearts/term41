@@ -33,13 +33,6 @@ impl CommandEditorContext {
     }
 }
 
-pub(crate) fn completion_directory(terminal: &Terminal) -> Option<&std::path::Path> {
-    terminal
-        .shell_prompt_directory()
-        .map(|(_, physical)| physical)
-        .or_else(|| terminal.local_reported_directory())
-}
-
 pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<CommandEditorContext> {
     if terminal.on_alt_screen()
         || !matches!(
@@ -53,7 +46,9 @@ pub(crate) fn command_editor_view_context(terminal: &Terminal) -> Option<Command
         current_dir: terminal
             .local_reported_directory()
             .map(std::path::Path::to_owned),
-        filesystem_dir: completion_directory(terminal).map(std::path::Path::to_owned),
+        filesystem_dir: terminal
+            .shell_filesystem_directory()
+            .map(std::path::Path::to_owned),
         bracketed_paste: terminal.modes.bracketed_paste,
         bash_multiline_replay: terminal.bash_multiline_replay(),
     })
