@@ -393,8 +393,8 @@ the read is canceled. OSC 52 writes accept up to 1 MiB of base64 text, including
 accept up to 1 MiB of clipboard text before encoding. Larger writes are ignored. Larger reads return
 an empty reply and ring the bell. These limits also apply when you allow access without a prompt.
 
-The terminal limits titles, directory reports, and text sizing commands to 16 KiB. Most other OSC
-metadata has a 128 KiB limit. Bulk image data and OSC 8 links retain the 32 MiB parser ceiling. The
+The terminal limits titles, directory reports, hyperlinks, and text sizing commands to 16 KiB. Most
+other OSC metadata has a 128 KiB limit. Bulk image data retains the 32 MiB parser ceiling. The
 terminal discards unfinished OSC and APC payloads after 30 seconds of inactivity. It still
 recognizes the end of the sequence so the remaining payload cannot appear as ordinary text. Kitty
 file transfers also expire after 30 seconds without progress. All unfinished Kitty downloads in a

@@ -206,9 +206,7 @@ fn command_limit(
     match crate::osc::osc_number(command) {
         Some(52) => command.len() + crate::osc::MAX_CLIPBOARD_FIELDS,
         Some(5113) => command.len() + 1 + 16384,
-        // Invalid links must reach the handler to clear the previous link.
-        Some(8) => vtepp::MAX_OSC_LEN,
-        Some(0..=2 | 7 | 66) => vtepp::STRING_PREFIX_LEN,
+        Some(0..=2 | 7 | 8 | 66) => vtepp::STRING_PREFIX_LEN,
         _ => METADATA_LIMIT,
     }
 }
@@ -504,7 +502,11 @@ impl TerminalProcessor {
                             &action,
                             Action::CsiDispatch { .. } | Action::EscDispatch { .. }
                         );
-                        pending = apply::apply(&mut access, action, &mut effects);
+                        if matches!(action, Action::CancelOsc) {
+                            crate::osc::cancel(access.terminal(), parser.discarded_osc_command());
+                        } else {
+                            pending = apply::apply(&mut access, action, &mut effects);
+                        }
                         if can_resize && !effects.text_area_changed {
                             let viewport = &access.terminal().viewport;
                             effects.text_area_changed =
@@ -685,6 +687,26 @@ mod tests {
             assert!(term.metadata.current_title.is_none());
             assert_eq!(term.row_text(0).trim_end(), "X");
         }
+    }
+
+    #[test]
+    fn discarded_metadata_preserves_transfers_and_closes_invalid_links() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=YQ==\x07");
+        term.process(
+            b"\x1b]5113;id=test;ac=send;q=2\x07\x1b]5113;id=test;ac=file;fid=1;n=YQ==\x07",
+        );
+        term.process(b"\x1b]8;;https://example.com\x07");
+        for code in ["2", "8"] {
+            term.process(format!("\x1b]{code};;").as_bytes());
+            term.process(&vec![b'x'; vtepp::STRING_PREFIX_LEN]);
+            term.process(b"\x07");
+            assert_eq!(term.active.current_hyperlink.is_some(), code == "2");
+        }
+        term.process(b"\x1b]1337;FileEnd\x07\x1b]5113;id=test;ac=end_data;fid=1;d=Yg==\x07");
+        assert_eq!(term.effects.iterm_downloads.len(), 2);
+        assert_eq!(term.effects.iterm_downloads[0].bytes, b"a");
+        assert_eq!(term.effects.iterm_downloads[1].bytes, b"b");
     }
 
     #[test]

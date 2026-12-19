@@ -279,6 +279,40 @@ fn split_key_value(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     Some((&bytes[..i], &bytes[i + 1..]))
 }
 
+pub(super) fn cancel(
+    terminal: &mut Terminal,
+    discarded: Option<u16>,
+) {
+    // An explicit cancellation or unknown prefix could have dropped a file
+    // part. Never offer a partial download.
+    if matches!(discarded, None | Some(1337)) {
+        terminal.images.iterm_chunked.cancel();
+    }
+    if matches!(discarded, None | Some(5113)) {
+        terminal.protocol.kitty_transfers = Default::default();
+    }
+    if discarded == Some(8) {
+        apply_hyperlink(terminal, HyperlinkAction::Clear);
+    }
+}
+
+fn apply_hyperlink(
+    terminal: &mut Terminal,
+    action: HyperlinkAction<'_>,
+) {
+    let screen = &mut terminal.active;
+    let current = match screen.active_display {
+        ActiveDisplay::Main => &mut screen.current_hyperlink,
+        ActiveDisplay::Status => {
+            let Some(status) = screen.status_line.as_mut() else {
+                return;
+            };
+            &mut status.current_hyperlink
+        }
+    };
+    hyperlink::apply(action, &mut terminal.hyperlinks, current);
+}
+
 fn apply_parsed_osc(
     action: ParsedOscAction<'_>,
     terminator: vtepp::OscTerminator,
@@ -309,19 +343,7 @@ fn apply_parsed_osc(
                 &mut metadata.current_directory_is_local_uri,
             );
         }
-        SetHyperlink(action) => {
-            let screen = &mut terminal.active;
-            let current_hyperlink = match screen.active_display {
-                ActiveDisplay::Main => &mut screen.current_hyperlink,
-                ActiveDisplay::Status => {
-                    let Some(status) = screen.status_line.as_mut() else {
-                        return;
-                    };
-                    &mut status.current_hyperlink
-                }
-            };
-            hyperlink::apply(action, &mut terminal.hyperlinks, current_hyperlink);
-        }
+        SetHyperlink(action) => apply_hyperlink(terminal, action),
         ColorControl(action) => color_query::apply(
             action,
             &mut effects.host_bytes,

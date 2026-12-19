@@ -399,6 +399,7 @@ pub struct Parser {
     escaping_string: Option<State>,
     dcs_charset_restore: bool,
     string_overflow: bool,
+    discarded_osc_command: Option<u16>,
 }
 
 impl Default for Parser {
@@ -436,6 +437,7 @@ impl Parser {
             escaping_string: None,
             dcs_charset_restore: false,
             string_overflow: false,
+            discarded_osc_command: None,
         }
     }
 
@@ -466,6 +468,13 @@ impl Parser {
     /// The usual cancellation action follows at the end of the string.
     pub fn discard_string(&mut self) {
         if self.receiving_string() {
+            // Keep only the command number so the consumer can cancel the
+            // affected transfer without dropping unrelated multipart data.
+            let prefix = &self.string_buf[..self.string_buf.len().min(STRING_PREFIX_LEN)];
+            self.discarded_osc_command = prefix
+                .iter()
+                .position(|&b| b == b';')
+                .and_then(|end| std::str::from_utf8(&prefix[..end]).ok()?.parse().ok());
             self.string_buf = Vec::new();
             self.string_overflow = true;
         }
@@ -699,6 +708,9 @@ impl Parser {
             State::DcsPassthrough => Some(RawAction::CancelDcs),
             State::OscString => {
                 let data = std::mem::take(&mut self.string_buf);
+                if !overflow {
+                    self.discarded_osc_command = None;
+                }
                 if let Some(terminator) = terminator.filter(|_| !overflow) {
                     Some(RawAction::OscDispatch(data, terminator))
                 } else {
@@ -1298,6 +1310,12 @@ impl<'a> Iterator for ParseIter<'a> {
 }
 
 impl<'a> ParseIter<'a> {
+    /// Immediately after `CancelOsc`, return the command number if the
+    /// payload was discarded for size or inactivity and its number was known.
+    pub fn discarded_osc_command(&self) -> Option<u16> {
+        self.parser.discarded_osc_command
+    }
+
     /// Restore UTF-8 when the host applies a terminal reset.
     pub fn reset_text_encoding(&mut self) {
         self.parser.text_mode = TextMode::Utf8;

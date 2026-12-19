@@ -259,10 +259,7 @@ impl Transfers {
                             ("STARTED", None)
                         })
                     }
-                } else {
-                    let Some(file) = session.files.get_mut(fid) else {
-                        return;
-                    };
+                } else if let Some(file) = session.files.get_mut(fid) {
                     let last = action == "end_data";
                     let data = fields.get("d").copied().unwrap_or_default();
                     if let Err(error) = file.append(data, limit, available, last) {
@@ -287,6 +284,10 @@ impl Transfers {
                         }
                         Ok(("PROGRESS", Some(file.bytes.len())))
                     }
+                } else {
+                    // A paused file can expire while its session remains
+                    // active.
+                    Err("ENOENT")
                 }
             }
             "status" => return,
@@ -418,6 +419,25 @@ mod tests {
             send(&mut term, "end_data;fid=1");
         }
         assert!(term.effects.iterm_downloads.is_empty());
+    }
+
+    #[test]
+    fn unknown_file_reports_an_error_unless_the_session_is_silent() {
+        for quiet in [0, 1, 2] {
+            let mut term = TestTerm::new_80x24();
+            send(&mut term, &format!("send;q={quiet}"));
+            let _ = term.take_pending_output();
+            send(&mut term, "end_data;fid=1");
+            let reply = term.take_pending_output();
+            if quiet == 2 {
+                assert!(reply.is_empty());
+            } else {
+                assert_eq!(
+                    reply,
+                    b"\x1b]5113;ac=status;id=test;fid=1;st=RU5PRU5U\x1b\\"
+                );
+            }
+        }
     }
 
     #[test]

@@ -387,6 +387,31 @@ mod tests {
     }
 
     #[test]
+    fn parser_worker_decodes_a_large_single_part_upload() {
+        let runtime = crate::thread::parser_runtime().unwrap();
+        runtime
+            .block_on(runtime.spawn(async {
+                let term = Mutex::new(TestTerm::new_80x24().inner);
+                let mut processor = TerminalProcessor::new();
+                let pixels = vec![42; 4096];
+                let input = format!(
+                    "\x1b_Ga=t,f=32,s=32,v=32,i=7;{}\x1b\\",
+                    BASE64.encode(&pixels)
+                );
+                for slice in input.as_bytes().chunks(super::PARSE_SLICE) {
+                    let (consumed, _) =
+                        processor.process(TerminalAccess::Shared(&mut term.lock()), slice, None);
+                    assert_eq!(consumed, slice.len());
+                }
+                assert_eq!(
+                    term.lock().kitty_images().get(7).unwrap().frames[0].pixels,
+                    pixels
+                );
+            }))
+            .unwrap();
+    }
+
+    #[test]
     fn idle_worker_wakes_for_unfinished_files_and_strings() {
         let mut terminal = TestTerm::new_80x24().inner;
         let mut processor = TerminalProcessor::new();

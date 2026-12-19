@@ -33,7 +33,7 @@ pub(crate) fn parser_runtime() -> std::io::Result<&'static Runtime> {
             Builder::new_multi_thread()
                 .worker_threads(cpus.clamp(2, 4))
                 // Image decoding can hand a worker's other tabs to Tokio.
-                // Bound concurrent decodes even when many tabs are streaming.
+                // Limit extra handoff threads when many tabs are streaming.
                 .max_blocking_threads(2)
                 .enable_time()
                 .thread_name("term-parser")
