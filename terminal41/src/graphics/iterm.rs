@@ -25,7 +25,8 @@ pub(crate) fn handle_iterm_graphics(
         chunked.push(chunk, payload_limit);
         None
     } else if image41::iterm::is_file_end(rest) {
-        chunked.finish(payload_limit)
+        let mut completed = std::mem::take(chunked);
+        access.without_lock(|| completed.finish(payload_limit))
     } else if rest.starts_with(b"MultipartFile=") {
         if let Some(header) = image41::iterm::parse_multipart_start(rest) {
             chunked.begin(header);
@@ -34,7 +35,7 @@ pub(crate) fn handle_iterm_graphics(
         }
         None
     } else {
-        image41::iterm::parse_file(rest, payload_limit)
+        access.without_lock(|| image41::iterm::parse_file(rest, payload_limit))
     };
     let Some(cmd) = cmd else {
         return;

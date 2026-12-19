@@ -90,7 +90,7 @@ impl<'a> KittyTransmissionState<'a> {
 }
 
 pub(crate) fn handle_kitty_graphics(
-    data: &[u8],
+    mut data: Vec<u8>,
     access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut crate::TerminalEffects,
 ) {
@@ -98,7 +98,31 @@ pub(crate) fn handle_kitty_graphics(
         return;
     }
 
-    let parsed = image41::kitty::parse_command(&data[1..]);
+    // Limit work on a missing separator. A rejected chunk cannot be
+    // skipped without invalidating the rest of its upload.
+    const MAX_CONTROL_BYTES: usize = 4096;
+    let control = &data[1..];
+    let separator = control
+        .iter()
+        .take(MAX_CONTROL_BYTES + 1)
+        .position(|&b| b == b';');
+    let end = separator.unwrap_or(control.len());
+    if end > MAX_CONTROL_BYTES {
+        access.terminal().images.kitty_chunked.clear();
+        return;
+    }
+    let mut parsed = image41::kitty::parse_command(&control[..end]);
+    if let Some(separator) = separator {
+        let start = separator + 2;
+        // Reuse the APC buffer. Large single-part uploads can take longer
+        // than a parser slice just to move the payload to its start.
+        if data.len() - start > 4096 {
+            access.without_lock(|| drop(data.drain(..start)));
+        } else {
+            drop(data.drain(..start));
+        }
+        parsed.payload = data;
+    }
     let terminal = access.terminal();
     let limits = terminal.protocol.limits;
     let chunked = &mut terminal.images.kitty_chunked;
@@ -1001,6 +1025,20 @@ mod tests {
             assert_eq!(term.take_pending_output(), b"\x1b_Gi=0;EINVAL\x1b\\");
             assert_eq!(snapshot(&term), before, "{identity}");
         }
+    }
+
+    #[test]
+    fn oversized_control_data_cancels_the_previous_kitty_upload() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7,m=1;/wAA\x1b\\");
+        term.process(format!("\x1b_G{};/w==\x1b\\", "x".repeat(4097)).as_bytes());
+        term.process(b"\x1b_Gm=0;/w==\x1b\\");
+        assert!(term.kitty_images().get(7).is_none());
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=8;AP8A/w==\x1b\\");
+        assert_eq!(
+            term.kitty_images().get(8).unwrap().frames[0].pixels,
+            [0, 255, 0, 255]
+        );
     }
 
     #[test]

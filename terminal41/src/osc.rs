@@ -151,12 +151,25 @@ pub(crate) fn bounded_metadata(
 pub(super) fn handle_osc(
     payload: &[u8],
     terminator: vtepp::OscTerminator,
-    terminal: &mut Terminal,
+    access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
 ) {
-    let action =
-        parse_osc_with_permissions(payload, &terminal.protocol.feature_permissions.clipboard);
-    apply_parsed_osc(action, terminator, terminal, effects);
+    let permissions = &access.terminal().protocol.feature_permissions.clipboard;
+    let action = if payload.len() > 4096 {
+        // A single completed string can span many PTY slices. Keep decoding
+        // off the terminal lock and recheck policy before applying the result.
+        let permissions = permissions.clone();
+        let action = access.without_lock(|| parse_osc_with_permissions(payload, &permissions));
+        if matches!(action, ParsedOscAction::Clipboard(_))
+            && access.terminal().protocol.feature_permissions.clipboard != permissions
+        {
+            return;
+        }
+        action
+    } else {
+        parse_osc_with_permissions(payload, permissions)
+    };
+    apply_parsed_osc(action, terminator, access.terminal(), effects);
 }
 
 #[cfg(test)]

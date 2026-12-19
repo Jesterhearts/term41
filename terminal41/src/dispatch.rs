@@ -10,7 +10,6 @@ use crate::C1Mode;
 use crate::DecColorSpace;
 use crate::DecColorState;
 use crate::FeaturePermissions;
-use crate::Terminal;
 use crate::TerminalEffects;
 use crate::TerminalModes;
 use crate::Vt52CursorAddr;
@@ -365,11 +364,12 @@ pub(super) fn apply_vt52_action(
 
 pub(super) fn apply_osc_action(
     action: OscAction,
-    terminal: &mut Terminal,
+    access: &mut crate::processing::TerminalAccess<'_, '_>,
     effects: &mut TerminalEffects,
 ) {
     match action {
         OscAction::TextSizing(data) => {
+            let terminal = access.terminal();
             let active = &mut terminal.active;
             let view = screen::screen_viewport(active, &terminal.viewport);
             let preserve_scrollback = !terminal.on_alt_screen;
@@ -382,7 +382,7 @@ pub(super) fn apply_osc_action(
                 terminal.modes.grapheme_mode,
             );
         }
-        OscAction::Standard(data, terminator) => handle_osc(&data, terminator, terminal, effects),
+        OscAction::Standard(data, terminator) => handle_osc(&data, terminator, access, effects),
         OscAction::ItermGraphics(_) => {
             unreachable!("image actions are dispatched before OSC application")
         }

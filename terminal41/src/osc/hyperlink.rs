@@ -10,9 +10,16 @@ pub(super) enum HyperlinkAction<'a> {
 }
 
 pub(super) fn parse(rest: &[u8]) -> HyperlinkAction<'_> {
+    const MAX_PARAMS_BYTES: usize = 1024;
+    // A missing separator must not require scanning a whole bulk payload.
+    if rest.len() > MAX_PARAMS_BYTES + 1 + crate::screen::hyperlink::MAX_URI_BYTES {
+        return HyperlinkAction::Clear;
+    }
     let (params, uri) = split_osc(rest);
 
-    if uri.is_empty() || uri.len() > crate::screen::hyperlink::MAX_URI_BYTES || params.len() > 1024
+    if uri.is_empty()
+        || uri.len() > crate::screen::hyperlink::MAX_URI_BYTES
+        || params.len() > MAX_PARAMS_BYTES
     {
         return HyperlinkAction::Clear;
     }

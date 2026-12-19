@@ -275,7 +275,7 @@ fn shell_markers_preserve_the_eviction_boundary_until_the_grid_restarts() {
         crate::osc::handle_osc(
             marker,
             vtepp::OscTerminator::Bell,
-            &mut term.inner,
+            &mut crate::processing::TerminalAccess::Exclusive(&mut term.inner),
             &mut term.effects,
         );
         assert_eq!(term.metadata.command_metas.retained_from, first);

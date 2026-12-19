@@ -242,6 +242,7 @@ pub(crate) fn apply(
         && !matches!(
             action,
             dispatch::TerminalAction::Osc(dispatch::OscAction::ItermGraphics(_))
+                | dispatch::TerminalAction::Apc(_)
         )
     {
         trace!("Classified action: {:?}", action);
@@ -482,11 +483,11 @@ fn apply_classified(
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Osc(action) => {
-            dispatch::apply_osc_action(action, terminal, effects);
+            dispatch::apply_osc_action(action, access, effects);
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Apc(dispatch::ApcAction::KittyGraphics(data)) => {
-            graphics::handle_kitty_graphics(&data, access, effects);
+            graphics::handle_kitty_graphics(data, access, effects);
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Apc(dispatch::ApcAction::Cancel) => {
