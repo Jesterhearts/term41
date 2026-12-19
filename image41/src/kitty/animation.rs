@@ -68,7 +68,9 @@ pub(super) struct StoredImage {
     frames: Vec<AnimationFrame>,
     mode: PlaybackMode,
     current: usize,
-    started_at: Instant,
+    // An expired gap can reach further back than Instant can represent.
+    settled_at: Instant,
+    frame_elapsed: Duration,
     completed_loops: u64,
     loop_limit: Option<u64>,
 }
@@ -96,7 +98,8 @@ impl StoredImage {
             }],
             mode: PlaybackMode::Stopped,
             current: 0,
-            started_at: Instant::now(),
+            settled_at: Instant::now(),
+            frame_elapsed: Duration::ZERO,
             completed_loops: 0,
             loop_limit: None,
         }
@@ -159,10 +162,11 @@ fn playback_position(
     if image.mode == PlaybackMode::Stopped {
         return position;
     }
+    let mut elapsed = image
+        .frame_elapsed
+        .saturating_add(now.saturating_duration_since(image.settled_at));
     if image.frames.len() == 1 {
-        position.elapsed = now
-            .saturating_duration_since(image.started_at)
-            .min(image.frames[0].gap);
+        position.elapsed = elapsed.min(image.frames[0].gap);
         return position;
     }
     let (cycle, timed_frames) = image
@@ -175,7 +179,6 @@ fn playback_position(
         return position;
     }
 
-    let mut elapsed = now.saturating_duration_since(image.started_at);
     loop {
         // Skip whole cycles so a long-hidden tab takes O(frame count), not
         // O(elapsed time).
@@ -272,7 +275,8 @@ fn settle_playback(
 ) {
     let position = playback_position(image, now);
     image.current = position.index;
-    image.started_at = now - position.elapsed;
+    image.settled_at = now;
+    image.frame_elapsed = position.elapsed;
     image.completed_loops = position.completed_loops;
     if position.finished {
         image.mode = PlaybackMode::Stopped;
@@ -282,32 +286,26 @@ fn settle_playback(
 fn clamp_elapsed_to_gap(
     image: &mut StoredImage,
     index: usize,
-    now: Instant,
 ) {
-    let gap = image.frames[index].gap;
-    if index == image.current && now.saturating_duration_since(image.started_at) > gap {
+    if index == image.current {
         // A shorter gap may expire now. Time spent in the old gap does not
         // count toward later frames.
-        image.started_at = now - gap;
+        image.frame_elapsed = image.frame_elapsed.min(image.frames[index].gap);
     }
 }
 
 fn select_frame(
     image: &mut StoredImage,
     index: usize,
-    now: Instant,
 ) {
     image.current = index;
-    image.started_at = now;
+    image.frame_elapsed = Duration::ZERO;
     if image.mode == PlaybackMode::Loading {
-        normalize_loading_playhead(image, now);
+        normalize_loading_playhead(image);
     }
 }
 
-fn normalize_loading_playhead(
-    image: &mut StoredImage,
-    now: Instant,
-) {
+fn normalize_loading_playhead(image: &mut StoredImage) {
     let index = image.current;
     if image.frames[index..]
         .iter()
@@ -319,7 +317,7 @@ fn normalize_loading_playhead(
         // Wait on the last timed frame with its gap already expired, so an
         // appended timed frame can play immediately.
         image.current = previous;
-        image.started_at = now - image.frames[previous].gap;
+        image.frame_elapsed = image.frames[previous].gap;
     }
 }
 
@@ -532,7 +530,7 @@ impl KittyImageStore {
             );
             frame.gap = frame_gap(cmd.z_index, frame.gap);
             frame.revision = revision;
-            clamp_elapsed_to_gap(image, index, now);
+            clamp_elapsed_to_gap(image, index);
             index
         } else {
             let mut pixels = match base {
@@ -575,7 +573,7 @@ impl KittyImageStore {
         settle_playback(image, now);
         if let Some(index) = affected {
             image.frames[index].gap = frame_gap(cmd.z_index, image.frames[index].gap);
-            clamp_elapsed_to_gap(image, index, now);
+            clamp_elapsed_to_gap(image, index);
         }
         let entering_loading = cmd.width == 2 && image.mode != PlaybackMode::Loading;
         if cmd.width != 0 {
@@ -585,7 +583,7 @@ impl KittyImageStore {
                 _ => PlaybackMode::Running,
             };
             if image.mode == PlaybackMode::Stopped || mode == PlaybackMode::Stopped {
-                image.started_at = now;
+                image.frame_elapsed = Duration::ZERO;
             }
             image.mode = mode;
             image.completed_loops = 0;
@@ -593,9 +591,9 @@ impl KittyImageStore {
         if let Some(index) = selected
             && index != image.current
         {
-            select_frame(image, index, now);
+            select_frame(image, index);
         } else if entering_loading {
-            normalize_loading_playhead(image, now);
+            normalize_loading_playhead(image);
         }
         if cmd.height != 0 {
             image.loop_limit = (cmd.height > 1).then_some(u64::from(cmd.height - 1));
@@ -692,7 +690,7 @@ impl KittyImageStore {
         if index < image.current {
             image.current -= 1;
         } else if index == image.current {
-            select_frame(image, index.min(image.frames.len() - 1), now);
+            select_frame(image, index.min(image.frames.len() - 1));
         }
         self.mark_image_updated(id);
         Ok(())

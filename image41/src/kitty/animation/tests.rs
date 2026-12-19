@@ -402,6 +402,22 @@ fn entering_loading_after_selecting_a_gapless_tail_waits_on_the_last_timed_frame
 }
 
 #[test]
+fn loading_can_expire_a_gap_that_predates_the_clock() {
+    let now = Instant::now();
+    let mut store = store();
+    append(&mut store, [255, 255, 255, 255], "z=-1", now);
+    // Force underflow even on platforms that support instants before boot.
+    store.images.get_mut(&7).unwrap().frames[0].gap = Duration::MAX;
+    control(&mut store, "s=2,c=2", now);
+    assert_eq!(pixels(&store, now), [255, 0, 0, 255]);
+
+    let later = now + Duration::from_millis(1);
+    control(&mut store, "r=1,z=100", later);
+    append(&mut store, [0, 0, 255, 255], "z=30", later);
+    assert_eq!(pixels(&store, later), [0, 0, 255, 255]);
+}
+
+#[test]
 fn loading_waits_without_redraws_and_resumes_when_a_frame_arrives() {
     let now = Instant::now();
     let mut store = store();
