@@ -809,6 +809,10 @@ Notes:
   verified exit status as the gutter. Without a verified finish, the result stays unknown. Jumps
   still use ordinary shell integration exit reports for other prompts.
 
+  Once the hook reports that execution has started, extra command, output, or finish markers from
+  other integrations cannot change the command's timing or output boundaries. A new prompt starts a
+  separate block so that nested shells can still provide their own command navigation.
+
   On Windows, PowerShell loads the term41 hook as a `.ps1` file. An effective execution policy of
   `Restricted` blocks it. PowerShell still opens an interactive prompt, but term41's hooks and
   command editor are unavailable in that session. Term41 does not change the policy. To check it,

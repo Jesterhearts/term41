@@ -253,6 +253,62 @@ mod tests {
     use crate::test_support::TestTerm;
 
     #[test]
+    fn nested_shell_gets_its_own_result_during_hooked_output() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("local"));
+        term.process(
+            b"\x1b]133;A;term41=local;bash=1\x07$ \x1b]133;B;term41=local\x07ssh host\r\n\
+              \x1b]133;C;term41=local\x07welcome\r\n\
+              \x1b]633;A\x07> \x1b]633;B\x07false\r\n\x1b]633;C\x07\x1b]633;D;1\x07",
+        );
+        let doc = command_block_document(&term.active, &term.metadata.command_metas);
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(doc.blocks[0].exit_status, None);
+        assert_eq!(doc.blocks[0].duration, None);
+        assert_eq!(doc.blocks[1].state, CommandBlockState::Failed);
+        assert_eq!(term.effects.command_finished, None);
+    }
+
+    #[test]
+    fn hook_boundaries_survive_other_integrations_and_screen_switches() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("local"));
+        term.process(
+            b"\x1b]133;A;term41=local;bash=1\x07$ \x1b]133;B;term41=local\x07echo one\
+                       \x1b]633;C\x07\r\n\x1b]133;C;term41=local\x07one",
+        );
+        let prompt = term.metadata.current_prompt_row.unwrap();
+        let start = term.metadata.command_metas[&prompt].started_at.unwrap();
+        term.process(
+            b"\x1b[?1049h\x1b[?1049l\x1b]633;B\x07\x1b]133;C\x07\x1b]633;D;1\x07\
+                       \x1b]133;D;9;term41=wrong\x07 two",
+        );
+        let running = command_block_document(&term.active, &term.metadata.command_metas);
+        assert_eq!(running.blocks[0].state, CommandBlockState::Running);
+        assert_eq!(term.metadata.command_metas[&prompt].started_at, Some(start));
+        assert_eq!(term.effects.command_finished, None);
+        term.process(b"\x1b]133;D;0;term41=local\x07");
+        let end = term.metadata.command_metas[&prompt].finished_at.unwrap();
+        assert_eq!(term.effects.command_finished.take(), Some(0));
+        term.process(b"tail\x1b]633;C\x07\x1b]133;D;7\x07\x1b]133;B\x07");
+        for archived in [false, true] {
+            if archived {
+                term.process(
+                    b"\r\n\x1b]633;A\x07$ \x1b]633;B\x07next\r\n\x1b]633;C\x07out\x1b]633;D;1\x07",
+                );
+            }
+            let doc = command_block_document(&term.active, &term.metadata.command_metas);
+            let block = &doc.blocks[0];
+            assert_eq!(block.duration, Some(end.duration_since(start)));
+            assert_eq!(block.state, CommandBlockState::Succeeded);
+            assert_eq!(block.output.as_deref(), Some("one two"));
+            if archived {
+                assert_eq!(doc.blocks[1].state, CommandBlockState::Failed);
+            }
+        }
+    }
+
+    #[test]
     fn navigation_and_blocks_agree_on_verified_results_before_and_after_archiving() {
         for (start, finish, expected) in [
             ("133;B;term41=local", "133;D;0;term41=local", Some(0)),

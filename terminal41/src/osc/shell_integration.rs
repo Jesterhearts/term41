@@ -86,8 +86,17 @@ fn parse_fish_abbreviations(capabilities: &[u8]) -> Option<FishAbbreviations> {
     })
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum HookOutput {
+    #[default]
+    Unverified,
+    Running,
+    Finished,
+}
+
 #[derive(Default)]
 pub(crate) struct ShellPromptTrust {
+    output: HookOutput,
     pub(crate) token: Option<String>,
     /// Older hooks authenticate B only. Keep ordinary A cleanup until a
     /// verified A arrives.
@@ -166,10 +175,12 @@ impl ShellPromptTrust {
     }
 
     pub(crate) fn reset_prompt_for_screen_switch(&mut self) {
+        let output = self.output;
         let fish_completion = self
             .fish_execution_allows_history
             .zip(self.execution_prompt);
         self.reset_prompt();
+        self.output = output;
         if let Some((history_enabled, execution_prompt)) = fish_completion {
             self.fish_execution_allows_history = Some(history_enabled);
             self.execution_prompt = Some(execution_prompt);
@@ -200,6 +211,14 @@ impl ShellPromptTrust {
             return MarkerObservation::Apply;
         }
         let (kind, args) = split_osc(rest);
+        // A new prompt can belong to a nested shell. Until then, another
+        // integration cannot move the hook's command or output boundaries.
+        match (self.output, kind) {
+            (_, b"A") => self.output = HookOutput::Unverified,
+            (HookOutput::Running | HookOutput::Finished, b"B" | b"C")
+            | (HookOutput::Finished, b"D") => return MarkerObservation::Ignore,
+            _ => {}
+        }
         if self.drawing_hooked_prompt
             && phase == ShellIntegrationPhase::Prompt
             && protocol == b"133"
@@ -297,6 +316,7 @@ impl ShellPromptTrust {
                 let (token, history) = split_osc(args);
                 if protocol == b"133" && self.matches_token(token) {
                     if let Some((prompt, shell)) = execution_prompt {
+                        self.output = HookOutput::Running;
                         if shell == Some(PromptShell::Fish) && history == b"fish-history-pending" {
                             self.execution_prompt = execution_prompt;
                             self.fish_execution_allows_history = Some(
@@ -347,9 +367,14 @@ impl ShellPromptTrust {
                             Some((prompt, history_enabled && policy == b"fish-history"));
                     }
                     self.reset_prompt();
+                    self.output = HookOutput::Finished;
                     return MarkerObservation::AuthenticatedFinish(exit);
                 }
+                // An invalid finish cancels pending history permission, but
+                // the hook can still report the actual end of execution.
+                let output = self.output;
                 self.reset_prompt();
+                self.output = output;
             }
             None => {}
         }
@@ -807,7 +832,7 @@ pub(super) fn parse_osc_633(rest: &[u8]) -> Option<VscodeShellIntegrationAction>
     }
 }
 
-/// Record the verified status separately from the exit reported for navigation.
+/// Record the verified status separately from the raw shell report.
 /// Later unauthenticated D markers must not recolor a completed prompt.
 pub(crate) fn record_authenticated_finish(
     screen: &mut Screen,
@@ -829,7 +854,7 @@ pub(super) fn apply(
     screen: &mut Screen,
     selection: &mut Option<crate::selection::Selection>,
     viewport: &Viewport,
-    prompt_authenticated: bool,
+    trust: &ShellPromptTrust,
     current_prompt_row: &mut Option<u64>,
     shell_integration_phase: &mut ShellIntegrationPhase,
     command_metas: &mut CommandMetas,
@@ -855,7 +880,7 @@ pub(super) fn apply(
             if let Some(prompt_abs) = *current_prompt_row {
                 if let Some(local) = absolute_to_local(screen, prompt_abs) {
                     screen.grid.rows.edit_shell_marks(local, |row| {
-                        row.authenticated_prompt = prompt_authenticated.then(Default::default);
+                        row.authenticated_prompt = trust.authenticated.then(Default::default);
                     });
                 }
                 let command_col = screen.cursor.col;
@@ -870,6 +895,19 @@ pub(super) fn apply(
         }
         ShellIntegrationAction::OutputStart => {
             *shell_integration_phase = ShellIntegrationPhase::Output;
+            // An ordinary C can precede the hook. Archived text extraction
+            // finds the first marked row, so retire the superseded mark.
+            if (trust.output == HookOutput::Running || trust.execution_prompt.is_some())
+                && let Some(previous) = current_prompt_row.and_then(|abs| command_metas.get(&abs))
+                && let Some(local) = previous
+                    .output_row
+                    .and_then(|abs| absolute_to_local(screen, abs))
+            {
+                screen.grid.rows.edit_shell_marks(local, |row| {
+                    row.output_start = false;
+                    row.output_start_col = None;
+                });
+            }
             let output_col = screen.cursor.col;
             let abs = mark_current_row(screen, viewport, |row| {
                 row.output_start = true;
@@ -884,7 +922,6 @@ pub(super) fn apply(
             }
         }
         ShellIntegrationAction::CommandFinished { exit } => {
-            *shell_integration_phase = ShellIntegrationPhase::Finished;
             if let Some(abs) = *current_prompt_row
                 && let Some(local) = absolute_to_local(screen, abs)
             {
@@ -893,6 +930,10 @@ pub(super) fn apply(
                     .rows
                     .edit_shell_marks(local, |row| row.exit_status = Some(exit));
             }
+            if trust.output == HookOutput::Running {
+                return;
+            }
+            *shell_integration_phase = ShellIntegrationPhase::Finished;
             if let Some(prompt_abs) = *current_prompt_row
                 && let Some(meta) = command_metas.get_mut(&prompt_abs)
             {
