@@ -407,6 +407,38 @@ fn frame_delete_with_conflicting_ids_replies_without_deleting_the_image() {
 }
 
 #[test]
+fn frame_edits_reserve_the_full_destination_even_when_storage_is_full() {
+    let mut term = TestTerm::new_80x24();
+    seed(&mut term);
+    term.protocol.limits.kitty_graphics_storage_bytes = 8;
+    let busy = term.inner.images.render_budget.reserve(4, 8).unwrap();
+    let patch = "a=f,i=7,r=1,s=1,v=1";
+    let compose = b"\x1b_Ga=c,i=7,r=1,c=1,w=1,x=1,C=1\x1b\\";
+    send(&mut term, patch, &[0, 255, 0, 255]);
+    term.process(compose);
+    assert_eq!(
+        term.take_pending_output(),
+        b"\x1b_Gi=7,r=1;ENOSPC\x1b\\\x1b_Gi=7;ENOSPC\x1b\\"
+    );
+    assert_eq!(
+        visible(&term, Instant::now())[0].image.frames[0].pixels,
+        [255, 0, 0, 255].repeat(2)
+    );
+
+    drop(busy);
+    send(&mut term, patch, &[0, 255, 0, 255]);
+    term.process(compose);
+    assert_eq!(
+        term.take_pending_output(),
+        b"\x1b_Gi=7,r=1;OK\x1b\\\x1b_Gi=7;OK\x1b\\"
+    );
+    assert_eq!(
+        visible(&term, Instant::now())[0].image.frames[0].pixels,
+        [0, 255, 0, 255].repeat(2)
+    );
+}
+
+#[test]
 fn frame_quota_failure_preserves_the_image_and_deletion_returns_capacity() {
     let mut term = TestTerm::new_80x24();
     seed(&mut term);
@@ -448,6 +480,35 @@ fn frame_edits_reach_completed_blocks_and_stale_placements_do_not_bind_reused_id
     );
     send(&mut term, "a=t,i=7,s=1,v=1", &[0, 0, 255, 255]);
     assert!(visible(&term, Instant::now()).is_empty());
+}
+
+#[test]
+fn shared_terminal_composes_an_approved_file_frame() {
+    let path =
+        std::env::temp_dir().join(format!("term41-shared-frame-{}.rgba", std::process::id()));
+    std::fs::write(&path, [0, 255, 0, 255]).unwrap();
+    let mut term = TestTerm::new_80x24();
+    seed(&mut term);
+    send(
+        &mut term,
+        "a=f,i=7,t=f,s=1,v=1,c=1",
+        path.as_os_str().as_encoded_bytes(),
+    );
+    let file = term.effects.kitty_file_requests.pop().unwrap().prepare();
+    std::fs::remove_file(path).unwrap();
+    let terminal = parking_lot::Mutex::new(term.inner);
+    let mut guard = terminal.lock();
+    let effects = crate::Terminal::apply_prepared_kitty_file_shared(&mut guard, file);
+    assert_eq!(effects.host_bytes, b"\x1b_Gi=7,r=2;OK\x1b\\");
+    let mut effects = crate::TerminalEffects::default();
+    super::handle_kitty_graphics(
+        b"Ga=c,i=7,r=2,c=1,C=1",
+        &mut crate::processing::TerminalAccess::Shared(&mut guard),
+        &mut effects,
+    );
+    assert_eq!(effects.host_bytes, b"\x1b_Gi=7;OK\x1b\\");
+    let root = guard.images.kitty_images.get(7).unwrap();
+    assert_eq!(root.frames[0].pixels, [0, 255, 0, 255, 255, 0, 0, 255]);
 }
 
 #[test]

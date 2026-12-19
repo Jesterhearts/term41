@@ -38,6 +38,7 @@ pub struct TerminalProtocolState {
 /// Image-protocol storage and image-id allocation state.
 #[derive(Debug, Default)]
 pub struct TerminalImageState {
+    pub(crate) render_budget: crate::image::RenderBudget,
     pub(crate) next_image_id: u64,
     pub(crate) screen_epoch: u64,
     pub(crate) pending_kitty_displays: Vec<crate::graphics::PendingKittyDisplay>,

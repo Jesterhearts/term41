@@ -310,7 +310,7 @@ pub(super) fn finish_kitty_file_request(
     }
     let queued = {
         let mut terminal = target.terminal.lock();
-        let effects = terminal.apply_prepared_kitty_file(file);
+        let effects = terminal41::Terminal::apply_prepared_kitty_file_shared(&mut terminal, file);
         terminal.queue_host_reply(&effects.host_bytes)
     };
     target.terminal_thread.notify();

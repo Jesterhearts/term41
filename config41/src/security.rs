@@ -53,10 +53,13 @@ pub struct TerminalLimits {
     /// Maximum base64 payload bytes accepted for one kitty graphics command.
     pub kitty_graphics_payload_bytes: usize,
     /// Maximum decoded kitty image bytes retained for reusable images.
+    /// Also caps shared in-flight render bytes when starting a Kitty frame
+    /// edit.
     pub kitty_graphics_storage_bytes: usize,
     /// Maximum wire payload bytes for a Sixel or iTerm2 image transfer.
     pub inline_graphics_payload_bytes: usize,
     /// Maximum decoded RGBA bytes retained by inline placements per terminal.
+    /// Also caps shared in-flight render bytes when starting a sixel render.
     pub inline_graphics_decoded_bytes: usize,
 }
 

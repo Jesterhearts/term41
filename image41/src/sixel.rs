@@ -144,7 +144,22 @@ impl SixelRaster<'_> {
 
     /// Paint into one RGBA buffer after the caller approves its byte cost.
     pub fn render(self) -> Option<DecodedImage> {
-        let mut pixels = vec![0u8; self.bytes];
+        let size = self.size();
+        self.render_padded(size)
+    }
+
+    /// Paint at the top left of a single RGBA buffer with transparent padding.
+    /// Reject a canvas smaller than the raster or beyond the measured limits.
+    pub fn render_padded(
+        self,
+        (width, height): (u32, u32),
+    ) -> Option<DecodedImage> {
+        let stride = width as usize;
+        if stride < self.display_width || (height as usize) < self.display_height {
+            return None;
+        }
+        let bytes = checked_size(stride, height as usize, self.max_bytes)?;
+        let mut pixels = vec![0u8; bytes];
         let output = palette::cast::from_component_slice_mut::<Srgba<u8>>(&mut pixels);
         let source = &mut output[..self.width * self.height];
         source.fill(self.background);
@@ -158,20 +173,25 @@ impl SixelRaster<'_> {
 
         // Aspect correction only expands one axis. Walk backwards so unread
         // source pixels survive, and scale once even for repeated overdraw.
-        if self.display_height != self.height {
-            for y in (0..self.display_height).rev() {
-                let start = (y * self.height / self.display_height) * self.width;
-                output.copy_within(start..start + self.width, y * self.width);
-            }
-        } else if self.display_width != self.width {
+        if self.display_width != self.width {
             for y in (0..self.height).rev() {
                 for x in (0..self.display_width).rev() {
-                    output[y * self.display_width + x] =
+                    output[y * stride + x] =
                         output[y * self.width + x * self.width / self.display_width];
                 }
             }
+        } else if self.display_height != self.height || stride != self.width {
+            for y in (0..self.display_height).rev() {
+                let start = (y * self.height / self.display_height) * self.width;
+                output.copy_within(start..start + self.width, y * stride);
+            }
         }
-        let (width, height) = self.size();
+        // The packed source may have occupied part of the right padding.
+        if stride > self.display_width {
+            for row in output.chunks_exact_mut(stride).take(self.display_height) {
+                row[self.display_width..].fill(Srgba::new(0, 0, 0, 0));
+            }
+        }
         Some(DecodedImage::single_frame(width, height, pixels))
     }
 }
@@ -566,6 +586,27 @@ mod tests {
         assert_eq!((tall.width, tall.height), (1, 12));
         assert_eq!(tall.frames[0].pixels, square.frames[0].pixels.repeat(2));
         assert!(parse_sixel(default_sixel_params(), b"\"2;1~", 47).is_none());
+    }
+
+    #[test]
+    fn padded_rasters_preserve_scaled_rows_and_clear_source_pixels_in_padding() {
+        let params = sixel_params(b"\x1bP7;1q");
+        for payload in [b"\"1;1;3;3@BA", b"\"2;3;3;3@BA", b"\"3;2;3;3@BA"] {
+            let raster = measure_sixel(params, payload, 6 * 6 * 4, Srgb::new(0, 0, 0)).unwrap();
+            assert!(raster.clone().render_padded((2, 6)).is_none());
+            assert!(raster.clone().render_padded((6, 7)).is_none());
+            let packed = raster.clone().render().unwrap();
+            let padded = raster.render_padded((6, 6)).unwrap();
+            let mut expected = vec![0; 6 * 6 * 4];
+            for (row, pixels) in expected.as_chunks_mut::<24>().0.iter_mut().zip(
+                packed.frames[0]
+                    .pixels
+                    .chunks_exact(packed.width as usize * 4),
+            ) {
+                row[..pixels.len()].copy_from_slice(pixels);
+            }
+            assert_eq!(padded.frames[0].pixels, expected);
+        }
     }
 
     #[test]

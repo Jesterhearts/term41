@@ -426,6 +426,92 @@ fn frame_pixels_mut(image: &mut DecodedImage) -> &mut [u8] {
     &mut frame.pixels
 }
 
+enum Canvas {
+    Frame(DecodedImage),
+    Background { width: u32, height: u32, rgba: u32 },
+}
+
+struct FrameTarget {
+    store: super::KittyPlacementLookup,
+    id: u32,
+    generation: u64,
+    output_bytes: usize,
+    index: Option<usize>,
+    // Composition preserves the clock. Transmissions settle it at publication.
+    gap: Option<Duration>,
+}
+
+/// Validated pixel work. Snapshots share pixels until `render` runs.
+pub struct KittyFrameEdit {
+    target: FrameTarget,
+    canvas: Canvas,
+    patch: FramePatch,
+}
+
+struct FramePatch {
+    // None copies a disjoint rectangle within the destination.
+    source: Option<DecodedImage>,
+    src: Rectangle,
+    dst: Rectangle,
+    overwrite: bool,
+}
+
+/// Completed pixels awaiting publication in the original store.
+pub struct RenderedKittyFrame {
+    target: FrameTarget,
+    image: DecodedImage,
+}
+
+impl FramePatch {
+    fn apply(
+        self,
+        image: &mut DecodedImage,
+    ) {
+        let width = image.width;
+        let pixels = frame_pixels_mut(image);
+        if let Some(source) = self.source {
+            compose_pixels(pixels, width, &source, self.src, self.dst, self.overwrite);
+        } else {
+            for row in 0..self.src.height {
+                let [source_row, destination_row] = pixels
+                    .get_disjoint_mut([
+                        self.src.row_bytes(row, width),
+                        self.dst.row_bytes(row, width),
+                    ])
+                    .expect("validated disjoint rectangles");
+                compose_row(destination_row, source_row, self.overwrite);
+            }
+        }
+    }
+}
+
+impl KittyFrameEdit {
+    /// Full RGBA allocation needed by `render`, even for a one-pixel edit.
+    pub fn output_bytes(&self) -> usize {
+        self.target.output_bytes
+    }
+
+    /// Allocate, copy and blend pixels without borrowing the store.
+    pub fn render(self) -> RenderedKittyFrame {
+        let mut image = match self.canvas {
+            Canvas::Frame(image) => image,
+            Canvas::Background {
+                width,
+                height,
+                rgba,
+            } => {
+                let pixels = rgba.to_be_bytes().repeat(width as usize * height as usize);
+                DecodedImage::single_frame(width, height, pixels)
+            }
+        };
+        self.patch.apply(&mut image);
+        RenderedKittyFrame {
+            target: self.target,
+            image,
+        }
+    }
+}
+
 impl KittyImageStore {
     /// Identify a 1-based frame for deferred commands without retaining pixels.
     pub fn frame_identity(
@@ -471,9 +557,21 @@ impl KittyImageStore {
         max_bytes: usize,
         now: Instant,
     ) -> Result<u32, KittyAnimationError> {
+        let edit = self.plan_transmission(id, cmd, patch, max_bytes)?;
+        Ok(self.apply_in_place(edit, now))
+    }
+
+    /// Validate a transmission and retain only the pixels needed to render it.
+    pub fn plan_transmission(
+        &self,
+        id: u32,
+        cmd: &KittyCommand,
+        patch: DecodedImage,
+        max_bytes: usize,
+    ) -> Result<KittyFrameEdit, KittyAnimationError> {
         let image = self
             .images
-            .get_mut(&id)
+            .get(&id)
             .ok_or(KittyAnimationError::MissingImage)?;
         let width = image.root().width;
         let height = image.root().height;
@@ -513,41 +611,114 @@ impl KittyImageStore {
             width: patch.width,
             height: patch.height,
         };
-        let overwrite = cmd.cell_x_offset == 1;
+        let canvas = match target.or(base) {
+            Some(index) => Canvas::Frame(image.frames[index].image.clone()),
+            None => Canvas::Background {
+                width,
+                height,
+                rgba: cmd.cell_y_offset,
+            },
+        };
+        let previous = target.map_or(DEFAULT_GAP, |index| image.frames[index].gap);
+        Ok(KittyFrameEdit {
+            target: FrameTarget {
+                store: self.placements.clone(),
+                id,
+                generation: image.update_generation,
+                output_bytes: bytes,
+                index: target,
+                gap: Some(frame_gap(cmd.z_index, previous)),
+            },
+            canvas,
+            patch: FramePatch {
+                source: Some(patch),
+                src,
+                dst,
+                overwrite: cmd.cell_x_offset == 1,
+            },
+        })
+    }
+
+    // Synchronous callers can reuse unique pixels since the store never
+    // leaves their exclusive borrow between validation and publication.
+    fn apply_in_place(
+        &mut self,
+        edit: KittyFrameEdit,
+        now: Instant,
+    ) -> u32 {
+        if let Some(index) = edit.target.index {
+            drop(edit.canvas);
+            let image = self
+                .images
+                .get_mut(&edit.target.id)
+                .expect("validated image");
+            edit.patch.apply(&mut image.frames[index].image);
+            self.publish_frame(edit.target, None, now)
+        } else {
+            let rendered = edit.render();
+            self.publish_frame(rendered.target, Some(rendered.image), now)
+        }
+    }
+
+    /// Recheck the render and append limits before publication.
+    /// A different store or a changed animation returns `MissingImage`.
+    pub fn commit_frame(
+        &mut self,
+        rendered: RenderedKittyFrame,
+        max_bytes: usize,
+        now: Instant,
+    ) -> Result<u32, KittyAnimationError> {
+        let target = rendered.target;
+        if !Arc::ptr_eq(&target.store.0, &self.placements.0)
+            || self.image_update_generation(target.id) != target.generation
+        {
+            return Err(KittyAnimationError::MissingImage);
+        }
+        if target.output_bytes > max_bytes
+            || (target.index.is_none()
+                && self.used_bytes.saturating_add(target.output_bytes) > max_bytes)
+        {
+            return Err(KittyAnimationError::StorageLimitExceeded);
+        }
+        Ok(self.publish_frame(target, Some(rendered.image), now))
+    }
+
+    fn publish_frame(
+        &mut self,
+        target: FrameTarget,
+        pixels: Option<DecodedImage>,
+        now: Instant,
+    ) -> u32 {
+        let image = self.images.get_mut(&target.id).expect("validated image");
         let revision = self.next_generation;
         self.next_generation = self.next_generation.wrapping_add(1).max(1);
         image.update_generation = revision;
-        settle_playback(image, now);
-        let index = if let Some(index) = target {
+        if target.gap.is_some() {
+            settle_playback(image, now);
+        }
+        let index = if let Some(index) = target.index {
             let frame = &mut image.frames[index];
-            compose_pixels(
-                frame_pixels_mut(&mut frame.image),
-                width,
-                &patch,
-                src,
-                dst,
-                overwrite,
-            );
-            frame.gap = frame_gap(cmd.z_index, frame.gap);
+            if let Some(pixels) = pixels {
+                frame.image = pixels;
+            }
             frame.revision = revision;
-            clamp_elapsed_to_gap(image, index);
+            if let Some(gap) = target.gap {
+                frame.gap = gap;
+                clamp_elapsed_to_gap(image, index);
+            }
             index
         } else {
-            let mut pixels = match base {
-                Some(index) => image.frames[index].image.frames[0].pixels.clone(),
-                None => cmd.cell_y_offset.to_be_bytes().repeat(bytes / 4),
-            };
-            compose_pixels(&mut pixels, width, &patch, src, dst, overwrite);
+            let pixels = pixels.expect("appends always render a new frame");
+            self.used_bytes += super::image_storage_bytes(&pixels);
             image.frames.push(AnimationFrame {
-                image: DecodedImage::single_frame(width, height, pixels),
-                gap: frame_gap(cmd.z_index, DEFAULT_GAP),
+                image: pixels,
+                gap: target.gap.expect("only transmissions append"),
                 revision,
                 identity: KittyFrameIdentity(revision),
             });
-            self.used_bytes += bytes;
             image.frames.len() - 1
         };
-        Ok(index as u32 + 1)
+        index as u32 + 1
     }
 
     /// Apply frame selection, timing, playback mode, and loop count.
@@ -609,9 +780,20 @@ impl KittyImageStore {
         id: u32,
         cmd: &KittyCommand,
     ) -> Result<(), KittyAnimationError> {
+        let edit = self.plan_composition(id, cmd)?;
+        self.apply_in_place(edit, Instant::now());
+        Ok(())
+    }
+
+    /// Validate a composition and snapshot its source and destination.
+    pub fn plan_composition(
+        &self,
+        id: u32,
+        cmd: &KittyCommand,
+    ) -> Result<KittyFrameEdit, KittyAnimationError> {
         let image = self
             .images
-            .get_mut(&id)
+            .get(&id)
             .ok_or(KittyAnimationError::MissingImage)?;
         let source = frame_index(cmd.rows, image.frames.len())?;
         let destination = frame_index(cmd.columns, image.frames.len())?;
@@ -632,35 +814,26 @@ impl KittyImageStore {
         };
         validate_rectangle(src, width, height)?;
         validate_rectangle(dst, width, height)?;
-        if source == destination {
-            if rectangles_overlap(src, dst) {
-                return Err(KittyAnimationError::InvalidArgument);
-            }
-            let pixels = frame_pixels_mut(&mut image.frames[destination].image);
-            for row in 0..src.height {
-                let [source_row, destination_row] = pixels
-                    .get_disjoint_mut([src.row_bytes(row, width), dst.row_bytes(row, width)])
-                    .expect("validated disjoint rectangles");
-                compose_row(destination_row, source_row, cmd.no_move_cursor);
-            }
-        } else {
-            let [source_frame, destination_frame] = image
-                .frames
-                .get_disjoint_mut([source, destination])
-                .expect("validated distinct frame indices");
-            compose_pixels(
-                frame_pixels_mut(&mut destination_frame.image),
-                width,
-                &source_frame.image,
+        if source == destination && rectangles_overlap(src, dst) {
+            return Err(KittyAnimationError::InvalidArgument);
+        }
+        Ok(KittyFrameEdit {
+            target: FrameTarget {
+                store: self.placements.clone(),
+                id,
+                generation: image.update_generation,
+                output_bytes: super::image_storage_bytes(image.root()),
+                index: Some(destination),
+                gap: None,
+            },
+            canvas: Canvas::Frame(image.frames[destination].image.clone()),
+            patch: FramePatch {
+                source: (source != destination).then(|| image.frames[source].image.clone()),
                 src,
                 dst,
-                cmd.no_move_cursor,
-            );
-        }
-        image.frames[destination].revision = self.next_generation;
-        image.update_generation = self.next_generation;
-        self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        Ok(())
+                overwrite: cmd.no_move_cursor,
+            },
+        })
     }
 
     /// Delete a 1-based frame, clamping zero to the root and large numbers to

@@ -489,11 +489,12 @@ pub(super) fn decode_kitty_file_request(request: &KittyFileRequest) -> Option<De
 }
 
 pub(crate) fn apply_decoded_kitty_file_request(
-    terminal: &mut Terminal,
+    access: &mut crate::processing::TerminalAccess<'_, '_>,
     request: KittyFileRequest,
     decoded: Option<DecodedImage>,
     pending_output: &mut Vec<u8>,
 ) {
+    let terminal = access.terminal();
     if !request.allowed_by(terminal) {
         deny_kitty_file_request(request, pending_output);
         return;
@@ -568,12 +569,13 @@ pub(crate) fn apply_decoded_kitty_file_request(
                     &cmd,
                     image_id,
                     decoded,
-                    store,
-                    limits,
+                    access,
+                    Some(request.policy_generation),
                     request.c1_mode,
                     pending_output,
                 );
             }
+            return;
         }
         (KittyFileAction::Query, Some(_)) => {
             send_kitty_response(

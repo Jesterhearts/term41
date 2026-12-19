@@ -925,6 +925,42 @@ struct InlineImageUsage {
     kitty_placements: AtomicUsize,
 }
 
+/// Kitty frame edits and sixels share this counter across both screens.
+/// Each admission checks the total against the requesting protocol's limit.
+/// Retained pixels have separate charges so a full store can still redraw.
+#[derive(Debug, Default)]
+pub(crate) struct RenderBudget(Arc<AtomicUsize>);
+
+impl RenderBudget {
+    pub(crate) fn reserve(
+        &self,
+        bytes: usize,
+        limit: usize,
+    ) -> Option<RenderCharge> {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                used.checked_add(bytes).filter(|&total| total <= limit)
+            })
+            .ok()?;
+        Some(RenderCharge {
+            used: self.0.clone(),
+            bytes,
+        })
+    }
+}
+
+#[must_use = "hold until the rendered pixels are retained or discarded"]
+pub(crate) struct RenderCharge {
+    used: Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl Drop for RenderCharge {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct InlineImageBudget(Arc<InlineImageUsage>);
 
@@ -1343,6 +1379,16 @@ fn composite_plan(
 }
 
 impl SixelPlan {
+    pub(super) fn output_bytes(
+        &self,
+        raster: &image41::sixel::SixelRaster<'_>,
+    ) -> usize {
+        match self {
+            Self::Composite { required, .. } => *required,
+            Self::Overlay | Self::Replace => raster.bytes(),
+        }
+    }
+
     pub(super) fn same_source(
         &self,
         current: &Self,
@@ -1374,65 +1420,46 @@ pub(super) fn render_sixel(
     raster: image41::sixel::SixelRaster<'_>,
     plan: &SixelPlan,
 ) -> Option<DecodedImage> {
-    let mut patch = raster.render()?;
     let SixelPlan::Composite {
         base,
         visible,
         size,
-        required,
         ..
     } = plan
     else {
-        return Some(patch);
+        return raster.render();
     };
-    let (width, height) = *size;
+    let (patch_width, patch_height) = raster.size();
+    let mut image = raster.render_padded(*size)?;
     let old_stride = base.width as usize * 4;
+    let overlap = base.width.min(patch_width) as usize * 4;
     let old_pixels = &base.frames[0].pixels[visible.clone()];
-    let patch_stride = patch.width as usize * 4;
-    if *size == (patch.width, patch.height) {
-        for (dest, source) in Arc::make_mut(&mut patch.frames)[0]
-            .pixels
-            .chunks_exact_mut(patch_stride)
-            .zip(old_pixels.chunks_exact(old_stride))
+    let stride = image.width as usize * 4;
+    for (row, (dest, source)) in Arc::get_mut(&mut image.frames)?[0]
+        .pixels
+        .chunks_exact_mut(stride)
+        .zip(old_pixels.chunks_exact(old_stride))
+        .enumerate()
+    {
+        // A tiny patch should only need alpha checks inside its bounds.
+        let end = if row < patch_height as usize {
+            overlap
+        } else {
+            0
+        };
+        dest[end..old_stride].copy_from_slice(&source[end..]);
+        for (dest, source) in dest[..end]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(source.as_chunks::<4>().0)
         {
-            for (dest, source) in dest
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(source.as_chunks::<4>().0)
-            {
-                if dest[3] == 0 {
-                    *dest = *source;
-                }
+            if dest[3] == 0 {
+                *dest = *source;
             }
         }
-        Some(patch)
-    } else {
-        let stride = width as usize * 4;
-        let mut pixels = vec![0; *required];
-        for (dest, source) in pixels
-            .chunks_exact_mut(stride)
-            .zip(old_pixels.chunks_exact(old_stride))
-        {
-            dest[..old_stride].copy_from_slice(source);
-        }
-        for (dest, source) in pixels
-            .chunks_exact_mut(stride)
-            .zip(patch.frames[0].pixels.chunks_exact(patch_stride))
-        {
-            for (dest, source) in dest
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(source.as_chunks::<4>().0)
-            {
-                if source[3] != 0 {
-                    *dest = *source;
-                }
-            }
-        }
-        Some(DecodedImage::single_frame(width, height, pixels))
     }
+    Some(image)
 }
 
 pub(super) fn retain_iterm_replacement(

@@ -669,6 +669,13 @@ pub(super) fn render_and_place_sixel(
     // Allow one retry for a resize. Repeated changes must not stall PTY
     // processing.
     for _ in 0..2 {
+        let terminal = access.terminal();
+        let Some(_charge) = terminal.images.render_budget.reserve(
+            plan.output_bytes(&raster),
+            terminal.protocol.limits.inline_graphics_decoded_bytes,
+        ) else {
+            return;
+        };
         let Some(image) = access.without_lock(|| crate::image::render_sixel(raster.clone(), &plan))
         else {
             return;
@@ -789,17 +796,25 @@ pub fn apply_prepared_kitty_file(
     terminal: &mut Terminal,
     file: crate::PreparedKittyFile,
 ) -> TerminalEffects {
+    apply_kitty_file_with_access(TerminalAccess::Exclusive(terminal), file)
+}
+
+pub(crate) fn apply_kitty_file_with_access(
+    mut access: TerminalAccess<'_, '_>,
+    file: crate::PreparedKittyFile,
+) -> TerminalEffects {
     if file.denied {
         return deny_kitty_file_request(file.request);
     }
-    let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
+    let dirty_before = snapshot_dirty::snapshot_dirty_baseline(access.terminal());
     let mut effects = TerminalEffects::default();
     graphics::apply_decoded_kitty_file_request(
-        terminal,
+        &mut access,
         file.request,
         file.image,
         &mut effects.host_bytes,
     );
+    let terminal = access.terminal();
     terminal.settle_scrollback();
     snapshot_dirty::mark_snapshot_dirty_after(
         terminal,

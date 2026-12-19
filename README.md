@@ -448,6 +448,13 @@ placements hidden while their parent has no placeholder cells. Each terminal can
 physical Kitty placements, with up to 16 direct placements at the same cell. Physical placement
 metadata also counts toward the inline graphics limit.
 
+Kitty frame edits and Sixel renders share a separate budget for temporary output buffers in each
+terminal. Before rendering, the terminal reserves the full output size, even for a one-pixel patch.
+The total reserved must fit `kitty_graphics_storage_bytes` when starting a Kitty edit or
+`inline_graphics_decoded_bytes` when starting a Sixel render. Both default to 128 MiB. If there is
+too little space, Kitty returns `ENOSPC` and Sixel skips the update. The terminal releases the
+reservation when it stores or discards the result.
+
 While an encoded Kitty file placement (`t=f`, `f=100`) awaits approval, the terminal keeps up to 32
 distinct spatial delete checks for that placement. On approval, a matching check returns `ENOENT`.
 If more checks were needed and none of the saved checks match, the terminal rejects the placement

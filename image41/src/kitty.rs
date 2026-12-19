@@ -19,8 +19,10 @@ mod command;
 mod decode;
 
 pub use animation::KittyAnimationError;
+pub use animation::KittyFrameEdit;
 pub use animation::KittyFrameIdentity;
 pub use animation::KittyPresentation;
+pub use animation::RenderedKittyFrame;
 use animation::StoredImage;
 pub use command::ChunkedTransmission;
 pub use command::ChunkedTransmissionError;

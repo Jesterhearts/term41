@@ -40,6 +40,58 @@ fn pixels(
 }
 
 #[test]
+fn rendered_composition_cannot_overwrite_a_newer_edit() {
+    let now = Instant::now();
+    let mut store = store();
+    append(&mut store, [0, 255, 0, 255], "", now);
+    let edit = store
+        .plan_composition(7, &parse_command(b"r=2,c=1,C=1"))
+        .unwrap();
+    let rendered = edit.render();
+    assert_eq!(pixels(&store, now), [255, 0, 0, 255]);
+
+    append(&mut store, [0, 0, 255, 255], "r=1", now);
+    let revision = store.image_update_generation(7);
+    assert_eq!(
+        store.commit_frame(rendered, 1024, now),
+        Err(KittyAnimationError::MissingImage)
+    );
+    assert_eq!(store.image_update_generation(7), revision);
+    assert_eq!(pixels(&store, now), [0, 0, 255, 255]);
+}
+
+#[test]
+fn rendered_append_rechecks_store_identity_and_available_space() {
+    let now = Instant::now();
+    let mut original = store();
+    let mut other = store();
+    let plan = |store: &KittyImageStore| {
+        store
+            .plan_transmission(7, &parse_command(b"c=1"), pixel([0, 0, 255, 128]), 8)
+            .unwrap()
+    };
+    assert_eq!(
+        other.commit_frame(plan(&original).render(), 8, now),
+        Err(KittyAnimationError::MissingImage)
+    );
+    let edit = plan(&original);
+    original.store(8, pixel([0; 4]), 8).unwrap();
+    assert_eq!(
+        original.commit_frame(edit.render(), 8, now),
+        Err(KittyAnimationError::StorageLimitExceeded)
+    );
+    assert_eq!(original.frame_identity(7, 2), None);
+    assert_eq!(original.used_bytes, 8);
+    let rendered = original
+        .plan_transmission(7, &parse_command(b"c=1"), pixel([0, 0, 255, 128]), 12)
+        .unwrap()
+        .render();
+    assert_eq!(original.commit_frame(rendered, 12, now), Ok(2));
+    control(&mut original, "c=2", now);
+    assert_eq!(pixels(&original, now), [127, 0, 128, 255]);
+}
+
+#[test]
 fn frames_blend_over_background_and_snapshot_their_base() {
     let now = Instant::now();
     let mut store = KittyImageStore::new();

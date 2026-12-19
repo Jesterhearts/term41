@@ -199,9 +199,6 @@ pub(crate) fn handle_kitty_graphics(
         None
     };
     let terminal = access.terminal();
-    let screen_epoch = terminal.images.screen_epoch;
-    let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
-    let cell_size = CellDimensions::from_terminal(terminal);
     let limits = terminal.protocol.limits;
     let file_policy = KittyFilePolicy {
         permission: terminal.protocol.feature_permissions.kitty_graphics_files,
@@ -213,6 +210,27 @@ pub(crate) fn handle_kitty_graphics(
     } else {
         &mut effects.kitty_file_requests
     };
+    if matches!(cmd.action, b'a' | b'c') {
+        animation::handle_control(&cmd, access, c1_mode, pending_output);
+        return;
+    }
+    if cmd.action == b'f' {
+        animation::handle_frame(
+            &cmd,
+            decoded,
+            access,
+            c1_mode,
+            pending_output,
+            limits,
+            file_requests,
+            file_policy,
+        );
+        apply_auto_approved(access, auto_approved, pending_output);
+        return;
+    }
+    let screen_epoch = terminal.images.screen_epoch;
+    let reading_position = screen::reading_position(&terminal.active, &terminal.viewport);
+    let cell_size = CellDimensions::from_terminal(terminal);
     let request_start = file_requests.len();
     let store = &mut terminal.images.kitty_images;
     let previous_identity = file::replacement_identity(store, &cmd);
@@ -258,17 +276,6 @@ pub(crate) fn handle_kitty_graphics(
                 cell_size,
             );
         }
-        b'f' => animation::handle_frame(
-            &cmd,
-            decoded,
-            store,
-            c1_mode,
-            pending_output,
-            limits,
-            file_requests,
-            file_policy,
-        ),
-        b'a' | b'c' => animation::handle_control(&cmd, store, c1_mode, pending_output),
         _ => {}
     }
     file::record_file_requests(
@@ -282,10 +289,17 @@ pub(crate) fn handle_kitty_graphics(
         remove_detached_screen_placements(&mut terminal.stash, store);
     }
     screen::restore_reading_position(&mut terminal.active, &terminal.viewport, reading_position);
+    apply_auto_approved(access, auto_approved, pending_output);
+}
+
+fn apply_auto_approved(
+    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    auto_approved: Vec<KittyFileRequest>,
+    pending_output: &mut Vec<u8>,
+) {
     for request in auto_approved {
         let decoded = access.without_lock(|| decode_kitty_file_request(&request));
-        let terminal = access.terminal();
-        apply_decoded_kitty_file_request(terminal, request, decoded, pending_output);
+        apply_decoded_kitty_file_request(access, request, decoded, pending_output);
     }
 }
 
@@ -1096,6 +1110,27 @@ mod tests {
             assert!(crate::apply::sixel_plan(&term.inner, &raster).is_none());
             drop(held);
         }
+    }
+
+    #[test]
+    fn transparent_sixel_reserves_the_composite_before_replacing_the_base() {
+        let mut term = TestTerm::new(10, 8, 0, 1, 1);
+        term.protocol.limits.inline_graphics_decoded_bytes = 16;
+        term.process(b"\x1bP7;1q\"1;1;2;2#1;2;100;0;0@A\x1b\\\x1b[H");
+        let original = visible_images(&term).pop().unwrap();
+        let busy = term.inner.images.render_budget.reserve(4, 16).unwrap();
+        let patch = b"\x1bP7;1q#2;2;0;100;0@\x1b\\";
+        term.process(patch);
+        assert_eq!(term.cursor(), (0, 0));
+        assert_eq!(visible_images(&term)[0].id, original.id);
+
+        drop(busy);
+        term.process(patch);
+        let updated = visible_images(&term).pop().unwrap();
+        assert_ne!(updated.id, original.id);
+        assert_eq!(updated.image.frames[0].pixels[..4], [0, 255, 0, 255]);
+        assert_eq!(updated.image.frames[0].pixels[12..], [255, 0, 0, 255]);
+        assert!(term.inner.images.render_budget.reserve(16, 16).is_some());
     }
 
     #[test]
