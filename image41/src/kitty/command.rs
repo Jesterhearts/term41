@@ -285,7 +285,7 @@ fn apply_key(
 /// Accumulates chunks for a multi-part kitty graphics transmission.
 #[derive(Debug, Default)]
 pub struct ChunkedTransmission {
-    /// The command from the first chunk (carries the control keys).
+    /// Control keys from the first chunk. Its payload moves into `payload`.
     pub cmd: Option<KittyCommand>,
     /// Accumulated base64 payload across chunks.
     pub payload: Vec<u8>,
@@ -324,37 +324,37 @@ impl ChunkedTransmission {
     /// arrives (`m=0`), or `None` while accumulating (`m=1`).
     pub fn feed(
         &mut self,
-        cmd: KittyCommand,
+        mut cmd: KittyCommand,
         max_payload_bytes: usize,
     ) -> Result<Option<KittyCommand>, ChunkedTransmissionError> {
         self.discard_interrupted_transmission(&cmd);
-        let more = cmd.more;
-        let quiet = cmd.quiet;
         if self.payload.len().saturating_add(cmd.payload.len()) > max_payload_bytes {
             self.clear();
             return Err(ChunkedTransmissionError::PayloadLimitExceeded);
         }
-        self.payload.extend_from_slice(&cmd.payload);
-
-        if self.cmd.is_none() {
-            self.cmd = Some(cmd);
-        }
-
-        if let Some(ref mut stored) = self.cmd {
-            stored.more = more;
-            if quiet != 0 {
-                stored.quiet = quiet;
+        let Some(mut first) = self.cmd.take() else {
+            if cmd.more != 1 {
+                cmd.more = 0;
+                return Ok(Some(cmd));
             }
+            self.payload = std::mem::take(&mut cmd.payload);
+            self.cmd = Some(cmd);
+            return Ok(None);
+        };
+
+        self.payload.extend_from_slice(&cmd.payload);
+        if cmd.quiet != 0 {
+            first.quiet = cmd.quiet;
         }
 
-        if more == 1 {
+        if cmd.more == 1 {
+            self.cmd = Some(first);
             return Ok(None);
         }
 
-        let mut final_cmd = self.cmd.take().unwrap();
-        final_cmd.payload = std::mem::take(&mut self.payload);
-        final_cmd.more = 0;
-        Ok(Some(final_cmd))
+        first.payload = std::mem::take(&mut self.payload);
+        first.more = 0;
+        Ok(Some(first))
     }
 }
 
@@ -517,6 +517,27 @@ mod tests {
         assert_eq!(final_cmd.format, 100);
         assert_eq!(final_cmd.image_id, 5);
         assert_eq!(final_cmd.payload, b"AAAABBBBCCCC");
+    }
+
+    #[test]
+    fn first_chunk_reuses_the_parsed_payload() {
+        let mut chunks = ChunkedTransmission::new();
+        let single = parse_command(b"m=0;AAAA");
+        let buffer = single.payload.as_ptr();
+        let complete = chunks.feed(single, 4).unwrap().unwrap();
+        assert_eq!(complete.payload.as_ptr(), buffer);
+        assert!(chunks.feed(parse_command(b"m=0;AAAA"), 3).is_err());
+
+        let first = parse_command(b"i=5,m=1;AAAA");
+        let buffer = first.payload.as_ptr();
+        assert!(chunks.feed(first, 8).unwrap().is_none());
+        assert_eq!(chunks.payload.as_ptr(), buffer);
+        assert!(chunks.cmd.as_ref().unwrap().payload.is_empty());
+        let last = parse_command(b"q=2,m=0;BBBB");
+        let complete = chunks.feed(last, 8).unwrap().unwrap();
+        assert_eq!(complete.payload, b"AAAABBBB");
+        assert_eq!(complete.image_id, 5);
+        assert_eq!(complete.quiet, 2);
     }
 
     #[test]

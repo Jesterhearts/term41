@@ -104,10 +104,13 @@ pub fn parse_file(
     max_payload_bytes: usize,
 ) -> Option<ItermCommand> {
     let body = rest.strip_prefix(b"File=")?;
-    let colon = body.iter().position(|&b| b == b':')?;
+    let colon = body
+        .iter()
+        .take(MAX_HEADER_BYTES + 1)
+        .position(|&b| b == b':')?;
     let (args, tail) = body.split_at(colon);
     let b64 = &tail[1..];
-    if args.len() > MAX_HEADER_BYTES || b64.len() > max_payload_bytes {
+    if b64.len() > max_payload_bytes {
         return None;
     }
 
@@ -207,6 +210,9 @@ fn parse_u32(s: &[u8]) -> Option<u32> {
 }
 
 fn decode_base64(s: &[u8]) -> Option<Vec<u8>> {
+    if !s.iter().any(u8::is_ascii_whitespace) {
+        return BASE64.decode(s).ok();
+    }
     // Tolerate embedded whitespace - long payloads arriving under tmux
     // pass-through are sometimes wrapped.
     let filtered: Vec<u8> = s
@@ -294,6 +300,18 @@ mod tests {
     const RED_PIXEL_PNG_B64: &str =
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/\
          iZk9HQAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn file_header_limit_includes_the_last_argument_byte() {
+        let args = "x".repeat(MAX_HEADER_BYTES);
+        let valid = format!("File={args}:Y WJj");
+        assert_eq!(
+            parse_file(valid.as_bytes(), PAYLOAD_LIMIT).unwrap().payload,
+            b"abc"
+        );
+        let invalid = format!("File={args}x:YWJj");
+        assert!(parse_file(invalid.as_bytes(), PAYLOAD_LIMIT).is_none());
+    }
 
     #[test]
     fn parse_file_extracts_inline_flag_and_payload() {

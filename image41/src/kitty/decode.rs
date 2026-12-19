@@ -11,7 +11,8 @@ use crate::DecodedImage;
 /// Decode a base64 payload, optionally decompress, then interpret as pixels.
 ///
 /// Returns `None` on any decoding failure (bad base64, corrupt PNG, wrong
-/// dimensions, etc.).
+/// dimensions, etc.). Compressed payloads must contain one complete zlib
+/// stream. Compressed RGB and RGBA must match the declared pixel count.
 pub fn decode_payload(
     cmd: &KittyCommand,
     raw_b64: &[u8],
@@ -201,34 +202,70 @@ fn decode_data(
     if !matches!(cmd.compression, 0 | b'z') {
         return None;
     }
-    let data_limit = if cmd.format == 100 {
-        payload_limit
-    } else {
-        if rgba_bytes(cmd.width, cmd.height)? > decoded_limit {
-            return None;
+    let inflate_limit = match cmd.format {
+        100 => payload_limit,
+        24 | 32 => {
+            let rgba = rgba_bytes(cmd.width, cmd.height)?;
+            if rgba == 0 || rgba > decoded_limit {
+                return None;
+            }
+            if cmd.format == 24 { rgba / 4 * 3 } else { rgba }
         }
-        decoded_limit
+        _ => return None,
     };
     let pixels = if cmd.compression == b'z' {
-        let mut inflated = Vec::new();
-        flate2::read::ZlibDecoder::new(&data[..])
-            .take((data_limit as u64).saturating_add(1))
-            .read_to_end(&mut inflated)
-            .ok()?;
-        inflated
+        inflate(&data, inflate_limit)?
     } else {
+        // Uncompressed file ranges can include padding after the last pixel.
+        if cmd.format != 100 && data.len() > decoded_limit {
+            return None;
+        }
         data
     };
-
-    if pixels.len() > data_limit && (cmd.format != 100 || cmd.compression == b'z') {
-        return None;
-    }
 
     match cmd.format {
         100 => crate::decode_png_or_jpeg_bounded(&pixels, decoded_limit),
         24 => decode_rgb(&pixels, cmd.width, cmd.height),
-        32 => decode_rgba(&pixels, cmd.width, cmd.height),
+        32 => decode_rgba(pixels, cmd.width, cmd.height),
         _ => None,
+    }
+}
+
+fn inflate(
+    data: &[u8],
+    limit: usize,
+) -> Option<Vec<u8>> {
+    use flate2::Decompress;
+    use flate2::FlushDecompress;
+    use flate2::Status;
+
+    let mut decoder = Decompress::new(true);
+    let mut output = Vec::new();
+    loop {
+        let consumed = decoder.total_in() as usize;
+        let written = output.len();
+        let input = &data[consumed..];
+        let status = if written == limit {
+            // Check the trailer without growing a full image buffer.
+            decoder.decompress(input, &mut [0], FlushDecompress::None)
+        } else {
+            if written == output.capacity() {
+                let growth = written.max(8192).min(limit - written);
+                output.try_reserve_exact(growth).ok()?;
+            }
+            decoder.decompress_vec(input, &mut output, FlushDecompress::None)
+        }
+        .ok()?;
+        if decoder.total_out() > limit as u64 {
+            return None;
+        }
+        // Only StreamEnd confirms that the decoder verified the checksum.
+        if status == Status::StreamEnd {
+            return (decoder.total_in() == data.len() as u64).then_some(output);
+        }
+        if decoder.total_in() == consumed as u64 && output.len() == written {
+            return None;
+        }
     }
 }
 
@@ -284,7 +321,7 @@ fn decode_rgb(
 }
 
 fn decode_rgba(
-    data: &[u8],
+    mut data: Vec<u8>,
     width: u32,
     height: u32,
 ) -> Option<DecodedImage> {
@@ -293,11 +330,10 @@ fn decode_rgba(
         return None;
     }
 
-    Some(DecodedImage::single_frame(
-        width,
-        height,
-        data[..expected].to_vec(),
-    ))
+    data.truncate(expected);
+    // The storage budget counts pixel bytes, so do not retain excess capacity.
+    data.shrink_to_fit();
+    Some(DecodedImage::single_frame(width, height, data))
 }
 
 pub(crate) fn rgba_bytes(
@@ -345,16 +381,56 @@ mod tests {
         std::fs::remove_dir(dir).unwrap();
     }
 
-    #[test]
-    fn bounded_decode_rejects_expansion_and_dimension_overflow() {
+    fn compress(bytes: &[u8]) -> Vec<u8> {
         use std::io::Write;
-
-        use base64::Engine;
 
         let mut encoder =
             flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-        encoder.write_all(&[0; 1024]).unwrap();
-        let payload = base64::engine::general_purpose::STANDARD.encode(encoder.finish().unwrap());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn compressed_raw_pixels_must_match_the_declared_size() {
+        for (header, size) in [(b"f=24,s=1,v=1,o=z", 3), (b"f=32,s=1,v=1,o=z", 4)] {
+            let cmd = parse_command(header);
+            let decode = |bytes: &[u8]| decode_data(&cmd, compress(bytes), 1024, 1024);
+            assert!(decode(&[0; 5][..size - 1]).is_none());
+            assert!(decode(&[0; 5][..size + 1]).is_none());
+            let image = decode(&[1, 2, 3, 255][..size]).unwrap();
+            assert_eq!(image.frames[0].pixels, [1, 2, 3, 255]);
+        }
+    }
+
+    #[test]
+    fn inflation_requires_one_complete_stream_with_a_valid_checksum() {
+        let pixels = vec![42; 32768];
+        let mut stream = compress(&pixels);
+        assert_eq!(inflate(&stream, pixels.len()).unwrap(), pixels);
+        assert!(inflate(&stream, pixels.len() - 1).is_none());
+        assert!(inflate(&stream[..stream.len() - 1], pixels.len()).is_none());
+        stream.push(0);
+        assert!(inflate(&stream, pixels.len()).is_none());
+        stream.pop();
+        *stream.last_mut().unwrap() ^= 1;
+        assert!(inflate(&stream, pixels.len()).is_none());
+    }
+
+    #[test]
+    fn rgba_reuses_exact_buffers_and_discards_uncompressed_padding() {
+        let cmd = parse_command(b"f=32,s=1,v=1");
+        let pixels = vec![1, 2, 3, 4];
+        let buffer = pixels.as_ptr();
+        let image = decode_data(&cmd, pixels, 4, 4).unwrap();
+        assert_eq!(image.frames[0].pixels.as_ptr(), buffer);
+        let padded = decode_data(&cmd, vec![1, 2, 3, 4, 5], 5, 5).unwrap();
+        assert_eq!(padded.frames[0].pixels, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn bounded_decode_rejects_expansion_and_dimension_overflow() {
+        use base64::Engine;
+        let payload = base64::engine::general_purpose::STANDARD.encode(compress(&[0; 1024]));
         let compressed = parse_command(b"a=f,f=32,s=1,v=1,o=z");
         assert!(decode_payload_bounded(&compressed, payload.as_bytes(), 16).is_none());
 
@@ -399,6 +475,10 @@ mod tests {
             .unwrap()
             .write_image_data(&[1, 2, 3, 255])
             .unwrap();
+        let compressed = parse_command(b"a=t,f=100,o=z");
+        let image = decode_data(&compressed, compress(&png), png.len(), 4).unwrap();
+        assert_eq!(image.frames[0].pixels, [1, 2, 3, 255]);
+        assert!(decode_data(&compressed, compress(&png), png.len() - 1, 4).is_none());
         let payload = base64::engine::general_purpose::STANDARD.encode(png);
         let cmd = parse_command(b"a=t,f=100");
         assert_eq!(
