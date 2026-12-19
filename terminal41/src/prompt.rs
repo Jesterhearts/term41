@@ -1011,7 +1011,7 @@ fn navigation_rows<'a>(
     rows.iter()
         .take(len)
         .enumerate()
-        .filter(move |(_, row)| row.prompt_start && keep(row.exit_status))
+        .filter(move |(_, row)| row.prompt_start && keep(row.command_exit_status()))
         .map(move |(local, _)| base + local as u64)
 }
 

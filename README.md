@@ -804,6 +804,10 @@ Notes:
   per-child-process and temporary; term41 logs a warning when it cannot identify the shell or has no
   hook implementation for it.
 
+  For a prompt authenticated by the hook, jumps to successful or failed commands use the same
+  verified exit status as the gutter. Without a verified finish, the result stays unknown. Jumps
+  still use ordinary shell integration exit reports for other prompts.
+
   On Windows, PowerShell loads the term41 hook as a `.ps1` file. An effective execution policy of
   `Restricted` blocks it. PowerShell still opens an interactive prompt, but term41's hooks and
   command editor are unavailable in that session. Term41 does not change the policy. To check it,

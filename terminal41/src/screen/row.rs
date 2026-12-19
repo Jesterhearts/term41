@@ -581,6 +581,12 @@ impl Row {
         self.may_have_kitty_placeholder = false;
     }
 
+    /// A missing verified finish leaves a hooked command's outcome unknown.
+    pub(crate) fn command_exit_status(&self) -> Option<i32> {
+        self.authenticated_prompt
+            .map_or(self.exit_status, |prompt| prompt.exit_status)
+    }
+
     pub(crate) fn clear_shell_marks(&mut self) {
         self.prompt_start = false;
         self.authenticated_prompt = None;

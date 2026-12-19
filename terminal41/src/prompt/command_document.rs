@@ -93,7 +93,7 @@ pub fn command_block_view_for_prompt(
     let duration = info
         .archived_duration
         .or_else(|| command_duration_for_prompt(prompt, command_metas));
-    let exit_status = info.row.exit_status;
+    let exit_status = info.row.command_exit_status();
     let state = command_block_state(meta, exit_status, archived);
 
     CommandBlockView {
@@ -251,6 +251,40 @@ mod tests {
     use crate::prompt::rerun_text_for_prompt;
     use crate::screen;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn navigation_and_blocks_agree_on_verified_results_before_and_after_archiving() {
+        for (start, finish, expected) in [
+            ("133;B;term41=local", "133;D;0;term41=local", Some(0)),
+            ("133;B;term41=local", "133;D;7;term41=local", Some(7)),
+            ("133;B;term41=local", "133;D;0", None),
+            ("633;B", "633;D;0", Some(99)),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("local"));
+            term.process(
+                format!(
+                    "\x1b]133;A\x07$ \x1b]{start}\x07echo \
+                     hello\r\n\x1b]133;C\x07hello\r\n\x1b]{finish}\x07\x1b]633;D;99\x07"
+                )
+                .as_bytes(),
+            );
+            for archived in [false, true] {
+                if archived {
+                    term.process(b"\x1b]133;A\x07$ next");
+                    term.resize(8, 8);
+                }
+                let doc = command_block_document(&term.active, &term.metadata.command_metas);
+                let block = &doc.blocks[0];
+                assert_eq!(block.prompt.active_abs_row.is_none(), archived);
+                assert_eq!(block.exit_status, expected);
+                let mut matches = crate::prompt::navigation_prompt_rows(&term.active, |status| {
+                    status == expected
+                });
+                assert_eq!(matches.next(), Some(block.prompt.rendered_row));
+            }
+        }
+    }
 
     #[test]
     fn rerun_requires_authenticated_visible_cells_even_with_metadata() {

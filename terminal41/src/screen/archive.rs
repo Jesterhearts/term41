@@ -420,7 +420,7 @@ fn command_block_prompt_markers(grid: &Grid) -> Vec<(usize, Option<i32>)> {
         .iter()
         .enumerate()
         .filter(|(_, row)| row.prompt_start)
-        .map(|(index, row)| (index, row.exit_status))
+        .map(|(index, row)| (index, row.command_exit_status()))
         .collect()
 }
 
