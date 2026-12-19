@@ -1,81 +1,10 @@
-use std::borrow::Cow;
+use sized_text41::parse;
 
 use super::*;
 use crate::LineAttr;
 use crate::TextSize;
 use crate::TextSlice;
-use crate::text_size::Alignment;
 use crate::text_size::MAX_TEXT_BYTES;
-
-struct SizedText<'a> {
-    size: TextSize,
-    width: u8,
-    text: Cow<'a, str>,
-}
-
-fn parse(payload: &[u8]) -> Option<SizedText<'_>> {
-    let args = payload.strip_prefix(b"66;")?;
-    let separator = args.iter().position(|&byte| byte == b';')?;
-    let text = &args[separator + 1..];
-    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
-        return None;
-    }
-    let metadata = std::str::from_utf8(&args[..separator]).ok()?;
-    let (mut scale, mut width, mut n, mut d) = (1, 0, 0, 0);
-    let (mut horizontal, mut vertical) = (Alignment::Start, Alignment::Start);
-    for field in metadata.split(':').filter(|field| !field.is_empty()) {
-        let (key, value) = field.split_once('=')?;
-        match key {
-            "s" => scale = number(value, 1, 7)?,
-            "w" => width = number(value, 0, 7)?,
-            "n" => n = number(value, 0, 15)?,
-            "d" => d = number(value, 0, 15)?,
-            "h" => horizontal = alignment(value)?,
-            "v" => vertical = alignment(value)?,
-            _ => {}
-        }
-    }
-    if d != 0 && n >= d {
-        return None;
-    }
-    let mut size = TextSize::integral(scale, scale);
-    if n != 0 && d != 0 {
-        size.numerator = n;
-        size.denominator = d;
-        size.horizontal = horizontal;
-        size.vertical = vertical;
-    }
-    let text = String::from_utf8_lossy(text);
-    let text = if text.chars().any(invalid_text_char) {
-        Cow::Owned(text.chars().filter(|&ch| !invalid_text_char(ch)).collect())
-    } else {
-        text
-    };
-    (!text.is_empty()).then_some(SizedText { size, width, text })
-}
-
-fn invalid_text_char(ch: char) -> bool {
-    let code = ch as u32;
-    ch.is_control() || (0xfdd0..=0xfdef).contains(&code) || code & 0xffff >= 0xfffe
-}
-
-fn number(
-    value: &str,
-    min: u8,
-    max: u8,
-) -> Option<u8> {
-    let number = value.parse().ok()?;
-    (min..=max).contains(&number).then_some(number)
-}
-
-fn alignment(value: &str) -> Option<Alignment> {
-    match value {
-        "0" => Some(Alignment::Start),
-        "1" => Some(Alignment::End),
-        "2" => Some(Alignment::Center),
-        _ => None,
-    }
-}
 
 pub(crate) fn put_sized_text(
     screen: &mut Screen,

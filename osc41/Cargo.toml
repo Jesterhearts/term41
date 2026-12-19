@@ -1,0 +1,22 @@
+[package]
+name    = "osc41"
+version = "0.3.1"
+edition = "2024"
+
+[[bench]]
+harness = false
+name    = "parsing"
+
+[dependencies]
+base64.workspace         = true
+icu_properties.workspace = true
+percent-encoding         = "2.3.2"
+vtepp.workspace          = true
+
+[dev-dependencies]
+allocation-counter     = "0.8.1"
+sized-text41.workspace = true
+vte-mode41.workspace   = true
+
+[lints]
+workspace = true

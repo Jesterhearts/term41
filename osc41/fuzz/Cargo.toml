@@ -1,0 +1,25 @@
+[package]
+name    = "osc41-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+members = ["."]
+
+[[bin]]
+bench = false
+doc   = false
+name  = "escape_sequences"
+path  = "fuzz_targets/escape_sequences.rs"
+test  = false
+
+[dependencies]
+libfuzzer-sys = "0.4.12"
+osc41         = { path = "..", version = "0.3.1" }
+sized-text41  = { path = "../../sized-text41", version = "0.3.1" }
+vte-mode41    = { path = "../../vte-mode41", version = "0.3.1" }
+vtepp         = { path = "../../vtepp", version = "0.3.1" }

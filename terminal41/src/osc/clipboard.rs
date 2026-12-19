@@ -4,17 +4,13 @@ use clip41::Clipboard;
 use clip41::ClipboardKind;
 use config41::ClipboardPermissions;
 use config41::PermissionPolicy;
+use osc41::MAX_ENCODED_WRITE_BYTES;
+use osc41::MAX_SELECTOR_BYTES;
 
 use crate::C1Mode;
 use crate::io::clipboard::ClipboardReads;
 use crate::io::clipboard::ClipboardRequest;
 use crate::io::clipboard::queue_clipboard_approval;
-
-// Decoding is one parser action, even with automatic approval.
-const MAX_ENCODED_WRITE_BYTES: usize = 1024 * 1024;
-const MAX_SELECTOR_BYTES: usize = 16;
-// Both separators follow the command number: ;selection;payload
-pub(crate) const MAX_CLIPBOARD_FIELDS: usize = 2 + MAX_SELECTOR_BYTES + MAX_ENCODED_WRITE_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ClipboardAction {

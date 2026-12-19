@@ -15,11 +15,13 @@ futures-util                   = { version = "0.3.34", default-features = false,
 icu_properties.workspace       = true
 image41.workspace              = true
 log.workspace                  = true
+osc41.workspace                = true
 palette.workspace              = true
 parking_lot.workspace          = true
 percent-encoding               = "2.3.2"
 pty-pipe41.workspace           = true
 serde.workspace                = true
+sized-text41.workspace         = true
 smol_str.workspace             = true
 tokio                          = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 tracing.workspace              = true

@@ -10,97 +10,11 @@ use icu_properties::props::EmojiModifierBase;
 use icu_properties::props::GeneralCategory;
 use icu_properties::props::GraphemeClusterBreak;
 use icu_properties::props::RegionalIndicator;
+pub(crate) use sized_text41::MAX_TEXT_BYTES;
+pub use sized_text41::TextSize;
 use smol_str::SmolStr;
 use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
-
-pub(crate) const MAX_TEXT_BYTES: usize = 4096;
-const _: () = assert!(MAX_TEXT_BYTES <= u16::MAX as usize);
-
-/// Text geometry relative to the grid, before scaling to pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TextSize {
-    pub(crate) columns_per_cell: u8,
-    pub(crate) rows: u8,
-    pub(crate) numerator: u8,
-    pub(crate) denominator: u8,
-    pub(crate) horizontal: Alignment,
-    pub(crate) vertical: Alignment,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Alignment {
-    #[default]
-    Start,
-    End,
-    Center,
-}
-
-impl Alignment {
-    fn offset(
-        self,
-        spare: f32,
-    ) -> f32 {
-        match self {
-            Self::Start => 0.0,
-            Self::End => spare,
-            Self::Center => spare / 2.0,
-        }
-    }
-}
-
-impl TextSize {
-    pub(crate) const fn integral(
-        columns_per_cell: u8,
-        rows: u8,
-    ) -> Self {
-        Self {
-            columns_per_cell,
-            rows,
-            numerator: 1,
-            denominator: 1,
-            horizontal: Alignment::Start,
-            vertical: Alignment::Start,
-        }
-    }
-
-    pub fn columns_per_cell(self) -> u8 {
-        self.columns_per_cell
-    }
-
-    pub fn rows(self) -> u8 {
-        self.rows
-    }
-
-    fn fraction(self) -> f32 {
-        f32::from(self.numerator) / f32::from(self.denominator)
-    }
-
-    /// Horizontal offset in grid cells and scale relative to the base font.
-    pub fn horizontal_layout(
-        self,
-        columns: usize,
-    ) -> (f32, f32) {
-        let fraction = self.fraction();
-        (
-            self.horizontal.offset(columns as f32 * (1.0 - fraction)),
-            f32::from(self.columns_per_cell) * fraction,
-        )
-    }
-
-    /// Vertical offset in grid rows and scale relative to the base font.
-    pub fn vertical_layout(
-        self,
-        row_offset: u8,
-    ) -> (f32, f32) {
-        let height = f32::from(self.rows);
-        let scale = height * self.fraction();
-        (
-            self.vertical.offset(height - scale) - f32::from(row_offset),
-            scale,
-        )
-    }
-}
 
 /// The part of a kitty text block that occupies one grid row. Slices carry
 /// the text so a row can be rendered even when its anchor is off screen.

@@ -185,31 +185,7 @@ pub fn apply_host_input(
 
 pub(crate) const PAYLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn command_limit(
-    kind: vtepp::StringKind,
-    prefix: &[u8],
-) -> usize {
-    // Leave space for shell metadata fields of up to 64 KiB plus framing.
-    const METADATA_LIMIT: usize = 128 * 1024;
-    if kind == vtepp::StringKind::Apc {
-        // A graphics payload needs a separator after its control fields.
-        return if prefix.starts_with(b"G") && prefix.contains(&b';') {
-            vtepp::MAX_OSC_LEN
-        } else {
-            vtepp::STRING_PREFIX_LEN
-        };
-    }
-    if prefix.starts_with(b"1337;File=") || prefix.starts_with(b"1337;FilePart=") {
-        return vtepp::MAX_OSC_LEN;
-    }
-    let (command, _) = crate::osc::split_osc(prefix);
-    match crate::osc::osc_number(command) {
-        Some(52) => command.len() + crate::osc::MAX_CLIPBOARD_FIELDS,
-        Some(5113) => command.len() + 1 + 16384,
-        Some(0..=2 | 7 | 8 | 66) => vtepp::STRING_PREFIX_LEN,
-        _ => METADATA_LIMIT,
-    }
-}
+use osc41::command_limit;
 
 struct ParserFrame {
     parser: vtepp::Parser,
@@ -1136,6 +1112,32 @@ mod tests {
         processor.finish_input(&mut term.inner);
 
         assert_eq!(term.row_text(0), legacy.row_text(0));
+    }
+
+    #[test]
+    fn malformed_osc_yields_at_deadline_and_resumes_at_next_command() {
+        let mut processor = TerminalProcessor::new();
+        let mut term = TestTerm::new_80x24();
+        let malformed = b"\x1b]66;s=0;ignored\x07";
+        let input = [malformed.as_slice(), b"\x1b]2;resumed\x07"].concat();
+        let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_millis(4);
+        let clock = std::cell::Cell::new(start);
+        let mut budget = super::BatchBudget {
+            deadline,
+            now: &|| clock.replace(deadline),
+            remaining_repeats: 1024,
+        };
+        let (consumed, _) = processor.process(
+            TerminalAccess::Exclusive(&mut term.inner),
+            &input,
+            Some(&mut budget),
+        );
+        assert_eq!(consumed, malformed.len());
+        assert!(term.metadata.current_title.is_none());
+        processor.process_bytes(&mut term.inner, &input[consumed..]);
+        assert_eq!(term.metadata.current_title.as_deref(), Some("resumed"));
+        assert_eq!(term.cell_char(0, 0), ' ');
     }
 
     #[test]

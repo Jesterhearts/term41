@@ -16,6 +16,7 @@ members = [
   "hooks41",
   "image41",
   "input-encoding41",
+  "osc41",
   "pty-pipe41",
   "renderer-hw41",
   "renderer-sw41",
@@ -24,6 +25,7 @@ members = [
   "scripting41",
   "selftest41",
   "shellhist41",
+  "sized-text41",
   "terminal41",
   "utils41",
   "vte-mode41",
@@ -53,6 +55,7 @@ input-encoding41     = { path = "input-encoding41" }
 libc                 = "0.2.191"
 log                  = "0.4.35"
 nucleo-matcher       = "0.3.1"
+osc41                = { path = "osc41" }
 palette              = {
   version          = "0.7.7",
   default-features = false,
@@ -75,6 +78,7 @@ scripting41          = { path = "scripting41" }
 serde                = { version = "1.0.230", features = ["derive"] }
 serde_json           = "1.0.157"
 shellhist41          = { path = "shellhist41" }
+sized-text41         = { path = "sized-text41" }
 smol_str             = { version = "0.3.7", features = ["serde"] }
 tempfile             = "3.27.0"
 terminal41           = { path = "terminal41" }

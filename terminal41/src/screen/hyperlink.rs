@@ -4,7 +4,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 const MAX_LINKS: usize = 4096;
-pub(crate) const MAX_URI_BYTES: usize = 4096;
+use osc41::hyperlink::MAX_URI_BYTES;
 pub(crate) const MAX_ID_BYTES: usize = 256;
 
 /// Identifier for a hyperlink interned in [`HyperlinkRegistry`]. Stored

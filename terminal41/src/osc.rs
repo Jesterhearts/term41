@@ -32,7 +32,7 @@ use crate::metadata::is_metadata_character;
 use crate::screen::ActiveDisplay;
 
 mod clipboard;
-pub(crate) use clipboard::MAX_CLIPBOARD_FIELDS;
+
 mod color_query;
 mod directory;
 mod hyperlink;
@@ -127,16 +127,7 @@ impl TryFrom<u16> for OscCommand {
     }
 }
 
-/// Split an OSC payload into its numeric command prefix and the remainder.
-///
-/// OSC commands have the shape `cmd;args`; when no semicolon is present the
-/// whole payload is the command and `args` is empty.
-pub(super) fn split_osc(payload: &[u8]) -> (&[u8], &[u8]) {
-    match payload.iter().position(|&b| b == b';') {
-        Some(i) => (&payload[..i], &payload[i + 1..]),
-        None => (payload, &[]),
-    }
-}
+pub(super) use osc41::split_osc;
 
 pub(crate) fn bounded_metadata(
     text: &str,
@@ -178,9 +169,7 @@ fn parse_osc(payload: &[u8]) -> ParsedOscAction<'_> {
     parse_osc_with_permissions(payload, &config41::ClipboardPermissions::default())
 }
 
-pub(super) fn osc_number(bytes: &[u8]) -> Option<u16> {
-    std::str::from_utf8(bytes).ok()?.parse().ok()
-}
+pub(super) use osc41::osc_number;
 
 fn parse_osc_with_permissions<'a>(
     payload: &'a [u8],
@@ -216,7 +205,7 @@ fn parse_osc_with_permissions<'a>(
             })
         }
         OscCommand::SetIconAndTitle | OscCommand::SetIcon | OscCommand::SetTitle => {
-            title::parse(rest)
+            osc41::parse_title(rest)
                 .map(ParsedOscAction::SetTitle)
                 .unwrap_or(ParsedOscAction::Unsupported)
         }
@@ -274,10 +263,7 @@ fn parse_dynamic_color_reset(
         .unwrap_or(ParsedOscAction::Unsupported)
 }
 
-fn split_key_value(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
-    let i = bytes.iter().position(|&b| b == b'=')?;
-    Some((&bytes[..i], &bytes[i + 1..]))
-}
+use osc41::split_key_value;
 
 pub(super) fn cancel(
     terminal: &mut Terminal,

@@ -2,25 +2,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use icu_properties::CodePointMapData;
 use icu_properties::props::BinaryProperty;
 use icu_properties::props::ExtendedPictographic;
-use icu_properties::props::GeneralCategory;
+pub(crate) use osc41::is_metadata_character;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::screen::grid::Grid;
 use crate::screen::grid::ReflowPosition;
-
-/// Protocol fields must be valid without removing or replacing characters.
-pub(crate) fn is_metadata_character(ch: char) -> bool {
-    !matches!(
-        CodePointMapData::<GeneralCategory>::new().get(ch),
-        GeneralCategory::Control
-            | GeneralCategory::Format
-            | GeneralCategory::LineSeparator
-            | GeneralCategory::ParagraphSeparator
-    )
-}
 
 /// Strip controls, format characters and Unicode line and paragraph separators
 /// from a label, or replace each with the supplied marker. Preserve emoji

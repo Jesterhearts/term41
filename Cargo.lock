@@ -62,6 +62,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocation-counter"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beb9e990c0a33699f1984d85a6abead615ccc72dd8130bf3e15dcabe2ca149c9"
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3092,6 +3098,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "osc41"
+version = "0.3.1"
+dependencies = [
+ "allocation-counter",
+ "base64 0.23.1",
+ "icu_properties",
+ "percent-encoding",
+ "sized-text41",
+ "vte-mode41",
+ "vtepp",
+]
+
+[[package]]
 name = "oxideav-av1"
 version = "0.1.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4518,6 +4537,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
+name = "sized-text41"
+version = "0.3.1"
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4901,12 +4924,14 @@ dependencies = [
  "icu_properties",
  "image41",
  "log",
+ "osc41",
  "palette",
  "parking_lot 0.13.0",
  "percent-encoding",
  "png",
  "pty-pipe41",
  "serde",
+ "sized-text41",
  "smol_str 0.3.7",
  "tokio",
  "tracing",
