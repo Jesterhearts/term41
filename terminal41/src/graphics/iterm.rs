@@ -102,7 +102,7 @@ fn place_iterm_image(
     else {
         return;
     };
-    let Some(image) = crate::image::retain_iterm_replacement(
+    let Some((image, placement_charge)) = crate::image::retain_iterm_replacement(
         screen,
         image,
         inline_limit,
@@ -120,7 +120,7 @@ fn place_iterm_image(
         id,
         PlacedImage {
             image,
-            placement_charge: None,
+            placement_charge,
             kitty_geometry: None,
             sixel_geometry: None,
             iterm_geometry: geometry.uses_relative_dimensions().then_some(geometry),
@@ -245,7 +245,7 @@ mod tests {
             &mut term.inner.protocol,
             TerminalLimits {
                 inline_graphics_payload_bytes: PNG.len(),
-                inline_graphics_decoded_bytes: 4,
+                inline_graphics_decoded_bytes: crate::image::PlacementCharge::BYTES + 4,
                 ..TerminalLimits::default()
             },
         );

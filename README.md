@@ -445,8 +445,8 @@ canvas and counts toward `kitty_graphics_storage_bytes` (128 MiB by default); ea
 most 4096 frames. New frames that exceed either limit return `ENOSPC` without changing the image.
 Each screen can retain up to 256 placements descended from virtual Kitty placements, including
 placements hidden while their parent has no placeholder cells. Each terminal can retain up to 4,096
-physical Kitty placements, with up to 16 direct placements at the same cell. Physical placement
-metadata also counts toward the inline graphics limit.
+physical placements across Kitty, Sixel, and iTerm2, with up to 16 direct placements at the same
+cell. Each physical placement's metadata counts toward `inline_graphics_decoded_bytes`.
 
 Kitty frame edits and Sixel renders share a separate budget for temporary output buffers in each
 terminal. Before rendering, the terminal reserves the full output size, even for a one-pixel patch.
@@ -464,9 +464,9 @@ To try terminal-driven playback, run `python3 examples/kitty_animation.py`. The 
 uploading the frames, and the terminal plays three loops.
 
 Sixel and iTerm2 transfers default to a 32 MiB payload limit, including all parts of a multipart
-transfer. Each tab retains up to 128 MiB of decoded pixels across inline placements, including
-Sixel, iTerm2, and Kitty images without an ID. The limit includes all animation frames and images in
-scrollback. The terminal refuses new placements that would exceed this limit. Set these limits in
+transfer. Each tab retains up to 128 MiB of placement metadata and decoded pixels by default. Pixels
+count for Sixel, iTerm2, and Kitty images without an ID, including all animation frames and images
+in scrollback. The terminal refuses new placements that would exceed this limit. Set these limits in
 `[security.limits]`. Inline animations can contain at most 4,096 frames, and placements are limited
 to 4,096 cells and 32,768 pixels per axis. Hover over a named iTerm2 inline image to see its `name`
 in a tooltip. term41 does not use the name as a local path.

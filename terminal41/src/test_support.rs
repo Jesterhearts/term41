@@ -85,7 +85,7 @@ pub(crate) fn place_test_image(
     let id = term.images.next_image_id;
     term.images.next_image_id += 1;
     let pixels = [0, 0, 0, 255].repeat(height_px as usize);
-    let image = term
+    let (image, placement_charge) = term
         .active
         .inline_image_budget
         .retain(
@@ -97,7 +97,7 @@ pub(crate) fn place_test_image(
         id,
         crate::PlacedImage {
             image,
-            placement_charge: None,
+            placement_charge,
             kitty_geometry: None,
             sixel_geometry: None,
             iterm_geometry: None,

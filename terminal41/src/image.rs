@@ -187,7 +187,7 @@ pub(crate) fn kitty_image_layout(
 pub struct PlacedImage {
     /// Inline pixels or a reference to shared Kitty frame data.
     pub image: PlacedImageData,
-    pub(crate) placement_charge: Option<Arc<PlacementCharge>>,
+    pub(crate) placement_charge: Arc<PlacementCharge>,
     pub(crate) kitty_geometry: Option<KittyPlacementGeometry>,
     pub(crate) sixel_geometry: Option<SixelPlacementGeometry>,
     pub(crate) iterm_geometry: Option<ItermPlacementGeometry>,
@@ -922,8 +922,11 @@ pub enum PlacedImageData {
 #[derive(Debug, Default)]
 struct InlineImageUsage {
     bytes: AtomicUsize,
-    kitty_placements: AtomicUsize,
+    placements: AtomicUsize,
 }
+
+const MAX_PLACEMENTS: usize = 4096;
+pub(crate) const MAX_DIRECT_PLACEMENTS_PER_CELL: usize = 16;
 
 /// Kitty frame edits and sixels share this counter across both screens.
 /// Each admission checks the total against the requesting protocol's limit.
@@ -969,9 +972,12 @@ impl InlineImageBudget {
         &self,
         image: DecodedImage,
         limit: usize,
-    ) -> Option<PlacedImageData> {
-        self.retain_pixels(image, limit)
-            .map(PlacedImageData::Inline)
+    ) -> Option<(PlacedImageData, Arc<PlacementCharge>)> {
+        let charge = self.reserve_placement(limit)?;
+        Some((
+            PlacedImageData::Inline(self.retain_pixels(image, limit)?),
+            charge,
+        ))
     }
 
     fn retain_pixels(
@@ -1002,18 +1008,18 @@ impl InlineImageBudget {
         Some(())
     }
 
-    pub(crate) fn reserve_kitty_placement(
+    pub(crate) fn reserve_placement(
         &self,
         limit: usize,
     ) -> Option<Arc<PlacementCharge>> {
         self.0
-            .kitty_placements
+            .placements
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                (count < 4096).then_some(count + 1)
+                (count < MAX_PLACEMENTS).then_some(count + 1)
             })
             .ok()?;
         if self.reserve_bytes(PlacementCharge::BYTES, limit).is_none() {
-            self.0.kitty_placements.fetch_sub(1, Ordering::Relaxed);
+            self.0.placements.fetch_sub(1, Ordering::Relaxed);
             return None;
         }
         Some(Arc::new(PlacementCharge(self.clone())))
@@ -1033,7 +1039,7 @@ impl PlacementCharge {
 impl Drop for PlacementCharge {
     fn drop(&mut self) {
         self.0.0.bytes.fetch_sub(Self::BYTES, Ordering::Relaxed);
-        self.0.0.kitty_placements.fetch_sub(1, Ordering::Relaxed);
+        self.0.0.placements.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1278,9 +1284,10 @@ pub(super) fn retain_inline_replacement(
     anchor: (usize, u32),
     rows: usize,
     cell_height: u32,
-) -> Option<PlacedImageData> {
-    retain_inline_replacement_pixels(screen, image, limit, anchor, rows, cell_height)
-        .map(PlacedImageData::Inline)
+) -> Option<(PlacedImageData, Arc<PlacementCharge>)> {
+    let (image, charge) =
+        retain_inline_replacement_pixels(screen, image, limit, anchor, rows, cell_height)?;
+    Some((PlacedImageData::Inline(image), charge))
 }
 
 fn sixel_patch_base(
@@ -1321,22 +1328,21 @@ pub(super) fn sixel_plan(
         return replacement_fits(screen, raster.bytes(), limit, anchor, rows, cell_height)
             .then_some(SixelPlan::Replace);
     }
-    let used = screen.inline_image_budget.0.bytes.load(Ordering::Relaxed);
     if let Some(placed) = sixel_patch_base(screen, anchor)
-        && let Some(plan) = composite_plan(placed, raster.size(), used, limit)
+        && let Some(plan) = composite_plan(placed, raster.size())
+        && inline_placement_fits(screen, plan.output_bytes(raster), limit, anchor, |p| {
+            p.id == placed.id
+        })
     {
         return Some(plan);
     }
-    used.checked_add(raster.bytes())
-        .is_some_and(|total| total <= limit)
+    inline_placement_fits(screen, raster.bytes(), limit, anchor, |_| false)
         .then_some(SixelPlan::Overlay)
 }
 
 fn composite_plan(
     placed: &PlacedImage,
     patch_size: (u32, u32),
-    used: usize,
-    limit: usize,
 ) -> Option<SixelPlan> {
     let PlacedImageData::Inline(old) = &placed.image else {
         return None;
@@ -1360,14 +1366,6 @@ fn composite_plan(
     }
     let size = (patch_size.0.max(old_width), patch_size.1.max(old_height));
     let required = bytes(size.0, size.1)?;
-    let reclaimable = if Arc::strong_count(old) == 1 {
-        old.bytes
-    } else {
-        0
-    };
-    if used.saturating_sub(reclaimable).checked_add(required)? > limit {
-        return None;
-    }
     Some(SixelPlan::Composite {
         id: placed.id,
         // Share only the frames so the budget can still reclaim the placement.
@@ -1469,14 +1467,18 @@ pub(super) fn retain_iterm_replacement(
     anchor: (usize, u32),
     rows: usize,
     cell_height: u32,
-) -> Option<PlacedImageData> {
-    let image = retain_inline_replacement_pixels(screen, image, limit, anchor, rows, cell_height)?;
-    Some(PlacedImageData::Iterm {
-        image,
-        cell_height,
-        clipped_top_px: 0,
-        clip_rows: None,
-    })
+) -> Option<(PlacedImageData, Arc<PlacementCharge>)> {
+    let (image, charge) =
+        retain_inline_replacement_pixels(screen, image, limit, anchor, rows, cell_height)?;
+    Some((
+        PlacedImageData::Iterm {
+            image,
+            cell_height,
+            clipped_top_px: 0,
+            clip_rows: None,
+        },
+        charge,
+    ))
 }
 
 fn retain_inline_replacement_pixels(
@@ -1486,13 +1488,15 @@ fn retain_inline_replacement_pixels(
     (row, col): (usize, u32),
     rows: usize,
     cell_height: u32,
-) -> Option<Arc<InlineImage>> {
+) -> Option<(Arc<InlineImage>, Arc<PlacementCharge>)> {
     let bytes = decoded_bytes(&image)?;
     if !replacement_fits(screen, bytes, limit, (row, col), rows, cell_height) {
         return None;
     }
     remove_overlapping(&mut screen.images, row, rows, col, cell_height);
-    screen.inline_image_budget.retain_pixels(image, limit)
+    let budget = &screen.inline_image_budget;
+    let charge = budget.reserve_placement(limit)?;
+    Some((budget.retain_pixels(image, limit)?, charge))
 }
 
 fn replacement_fits(
@@ -1503,29 +1507,47 @@ fn replacement_fits(
     rows: usize,
     cell_height: u32,
 ) -> bool {
-    let used = screen.inline_image_budget.0.bytes.load(Ordering::Relaxed);
-    if used.checked_add(bytes).is_some_and(|total| total <= limit) {
-        return true;
-    }
-    let reclaimable: usize = screen
-        .images
-        .values()
-        .filter_map(|placed| {
-            if !placed.is_kitty
-                && overlaps(placed, row, rows, col, cell_height)
-                && let PlacedImageData::Inline(image) | PlacedImageData::Iterm { image, .. } =
-                    &placed.image
-                && Arc::strong_count(image) == 1
-            {
-                Some(image.bytes)
-            } else {
-                None
+    inline_placement_fits(screen, bytes, limit, (row, col), |placed| {
+        !placed.is_kitty && overlaps(placed, row, rows, col, cell_height)
+    })
+}
+
+fn inline_placement_fits(
+    screen: &Screen,
+    pixels: usize,
+    limit: usize,
+    anchor: (usize, u32),
+    replaces: impl Fn(&PlacedImage) -> bool,
+) -> bool {
+    let usage = &screen.inline_image_budget.0;
+    let mut bytes = usage.bytes.load(Ordering::Relaxed);
+    let mut count = usage.placements.load(Ordering::Relaxed);
+    let mut at_anchor = 0;
+    for placed in screen.images.values() {
+        if !replaces(placed) {
+            if placed.relative_to.is_none() && (placed.row, placed.col) == anchor {
+                at_anchor += 1;
             }
-        })
-        .sum();
-    used.saturating_sub(reclaimable)
-        .checked_add(bytes)
-        .is_some_and(|total| total <= limit)
+            continue;
+        }
+        // Pixels and placement metadata can outlive the grid entry
+        // independently.
+        if Arc::strong_count(&placed.placement_charge) == 1 {
+            count -= 1;
+            bytes -= PlacementCharge::BYTES;
+        }
+        if let PlacedImageData::Inline(image) | PlacedImageData::Iterm { image, .. } = &placed.image
+            && Arc::strong_count(image) == 1
+        {
+            bytes -= image.bytes;
+        }
+    }
+    count < MAX_PLACEMENTS
+        && at_anchor < MAX_DIRECT_PLACEMENTS_PER_CELL
+        && bytes
+            .checked_add(PlacementCharge::BYTES)
+            .and_then(|total| total.checked_add(pixels))
+            .is_some_and(|total| total <= limit)
 }
 
 pub(super) fn retain_inline_kitty(
@@ -1549,11 +1571,11 @@ pub(super) fn retain_inline_kitty(
                 && Arc::strong_count(inline) == 1
             {
                 evict.push(id);
-                let metadata_bytes = placement
-                    .placement_charge
-                    .as_ref()
-                    .filter(|charge| Arc::strong_count(charge) == 1)
-                    .map_or(0, |_| PlacementCharge::BYTES);
+                let metadata_bytes = if Arc::strong_count(&placement.placement_charge) == 1 {
+                    PlacementCharge::BYTES
+                } else {
+                    0
+                };
                 reclaim = reclaim.saturating_sub(inline.bytes.saturating_add(metadata_bytes));
                 if reclaim == 0 {
                     break;
@@ -1567,8 +1589,7 @@ pub(super) fn retain_inline_kitty(
             screen.images.remove(&id);
         }
     }
-    let charge = budget.reserve_kitty_placement(limit)?;
-    Some((budget.retain(image, limit)?, charge))
+    budget.retain(image, limit)
 }
 
 fn remove_overlapping(
@@ -1901,7 +1922,7 @@ mod tests {
     #[test]
     fn sixel_can_replace_an_image_at_the_inline_budget_limit() {
         let mut term = TestTerm::new_80x24();
-        term.inner.protocol.limits.inline_graphics_decoded_bytes = 4;
+        term.inner.protocol.limits.inline_graphics_decoded_bytes = PlacementCharge::BYTES + 4;
         term.inner
             .place_sixel_image(DecodedImage::single_frame(1, 1, vec![0; 4]));
         let old = *term.active.images.keys().next().unwrap();
@@ -1918,7 +1939,7 @@ mod tests {
     #[test]
     fn inline_pixels_share_a_budget_between_screens() {
         let mut term = TestTerm::new_80x24();
-        term.inner.protocol.limits.inline_graphics_decoded_bytes = 8;
+        term.inner.protocol.limits.inline_graphics_decoded_bytes = 2 * (PlacementCharge::BYTES + 4);
         let make_image = || DecodedImage::single_frame(1, 1, vec![255; 4]);
         term.inner.place_sixel_image(make_image());
         term.process(b"\x1b[?1049h");

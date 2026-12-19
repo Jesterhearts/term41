@@ -1089,10 +1089,87 @@ mod tests {
         assert_eq!(term.take_pending_output(), b"\x1b_Gi=7;ENOSPC\x1b\\");
     }
 
+    const ITERM_PIXEL: &[u8] = concat!(
+        "\x1b]1337;File=inline=1;doNotMoveCursor=1:",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/",
+        "iZk9HQAAAABJRU5ErkJggg==\x07",
+    )
+    .as_bytes();
+
+    #[test]
+    fn inline_protocols_share_placement_slots_and_reuse_them_on_redraw() {
+        let mut term = TestTerm::new_80x24();
+        let budget = &term.active.inline_image_budget;
+        let slots: Vec<_> = (0..4095)
+            .map(|_| budget.reserve_placement(usize::MAX).unwrap())
+            .collect();
+        term.process(ITERM_PIXEL);
+        assert_eq!(term.active.images.len(), 1);
+        term.process(b"\x1b[2G\x1bP7q@\x1b\\");
+        term.process(ITERM_PIXEL);
+        assert_eq!(term.cursor(), (0, 1));
+        assert_eq!(term.active.images.len(), 1);
+        term.process(b"\x1b[H\x1bP7q@\x1b\\\x1b[H");
+        assert!(
+            term.active
+                .images
+                .values()
+                .next()
+                .unwrap()
+                .sixel_geometry
+                .is_some()
+        );
+        term.process(b"\x1b[2G");
+        term.process(ITERM_PIXEL);
+        assert_eq!(term.active.images.len(), 1);
+        drop(slots);
+        term.process(ITERM_PIXEL);
+        assert_eq!(term.active.images.len(), 2);
+    }
+
+    #[test]
+    fn direct_placements_share_the_cell_limit_across_protocols() {
+        let mut term = TestTerm::new_80x24();
+        let kitty = b"\x1b_Ga=T,f=32,s=1,v=1,C=1;/wAA/w==\x1b\\";
+        term.process(ITERM_PIXEL);
+        for _ in 0..16 {
+            term.process(kitty);
+        }
+        assert_eq!(term.active.images.len(), 16);
+        term.process(b"\x1bP7;1q@\x1b\\");
+        assert_eq!(term.active.images.len(), 16);
+        assert_eq!(term.cursor(), (0, 0));
+        term.process(b"\x1bP7q@\x1b\\");
+        assert_eq!(term.active.images.len(), 16);
+        assert!(
+            term.active
+                .images
+                .values()
+                .any(|p| p.sixel_geometry.is_some())
+        );
+    }
+
+    #[test]
+    fn iterm_redraw_needs_room_for_metadata_and_pixels() {
+        let mut term = TestTerm::new_80x24();
+        let limit = crate::image::PlacementCharge::BYTES + 4;
+        term.protocol.limits.inline_graphics_decoded_bytes = limit;
+        term.process(ITERM_PIXEL);
+        let old = *term.active.images.keys().next().unwrap();
+        term.protocol.limits.inline_graphics_decoded_bytes = limit - 1;
+        term.process(ITERM_PIXEL);
+        assert!(term.active.images.contains_key(&old));
+        term.protocol.limits.inline_graphics_decoded_bytes = limit;
+        term.process(ITERM_PIXEL);
+        assert_eq!(term.active.images.len(), 1);
+        assert!(!term.active.images.contains_key(&old));
+    }
+
     #[test]
     fn sixel_budget_before_render_only_credits_replaceable_pixels() {
         let mut term = TestTerm::new(10, 8, 0, 1, 1);
-        term.protocol.limits.inline_graphics_decoded_bytes = 16;
+        term.protocol.limits.inline_graphics_decoded_bytes =
+            crate::image::PlacementCharge::BYTES + 16;
         term.process(b"\x1bP7q\"1;1;2;2@\x1b\\");
         for header in [b"\x1bP7q".as_slice(), b"\x1bP7;1q"] {
             let mut parser = vtepp::Parser::new();
@@ -1115,10 +1192,16 @@ mod tests {
     #[test]
     fn transparent_sixel_reserves_the_composite_before_replacing_the_base() {
         let mut term = TestTerm::new(10, 8, 0, 1, 1);
-        term.protocol.limits.inline_graphics_decoded_bytes = 16;
+        let limit = crate::image::PlacementCharge::BYTES + 16;
+        term.protocol.limits.inline_graphics_decoded_bytes = limit;
         term.process(b"\x1bP7;1q\"1;1;2;2#1;2;100;0;0@A\x1b\\\x1b[H");
         let original = visible_images(&term).pop().unwrap();
-        let busy = term.inner.images.render_budget.reserve(4, 16).unwrap();
+        let busy = term
+            .inner
+            .images
+            .render_budget
+            .reserve(limit - 12, limit)
+            .unwrap();
         let patch = b"\x1bP7;1q#2;2;0;100;0@\x1b\\";
         term.process(patch);
         assert_eq!(term.cursor(), (0, 0));
@@ -1130,7 +1213,13 @@ mod tests {
         assert_ne!(updated.id, original.id);
         assert_eq!(updated.image.frames[0].pixels[..4], [0, 255, 0, 255]);
         assert_eq!(updated.image.frames[0].pixels[12..], [255, 0, 0, 255]);
-        assert!(term.inner.images.render_budget.reserve(16, 16).is_some());
+        assert!(
+            term.inner
+                .images
+                .render_budget
+                .reserve(limit, limit)
+                .is_some()
+        );
     }
 
     #[test]
@@ -1152,7 +1241,8 @@ mod tests {
             crate::apply::try_place_sixel(&mut term.inner, &raster, rendered, original).unwrap();
         assert!(retry.same_source(&plan(&term)));
         let rendered = crate::image::render_sixel(raster.clone(), &retry).unwrap();
-        term.protocol.limits.inline_graphics_decoded_bytes = 16;
+        term.protocol.limits.inline_graphics_decoded_bytes =
+            crate::image::PlacementCharge::BYTES + 16;
         let base = term.active.images.values().next().unwrap().clone();
         assert!(crate::apply::try_place_sixel(&mut term.inner, &raster, rendered, retry).is_none());
         assert!(term.active.images.contains_key(&base.id));
@@ -1166,7 +1256,7 @@ mod tests {
             &mut term.inner.protocol,
             TerminalLimits {
                 inline_graphics_payload_bytes: 4,
-                inline_graphics_decoded_bytes: 48,
+                inline_graphics_decoded_bytes: crate::image::PlacementCharge::BYTES + 48,
                 ..TerminalLimits::default()
             },
         );
@@ -1297,7 +1387,8 @@ mod tests {
     #[test]
     fn transparent_sixel_redraw_reuses_the_budget_and_preserves_unpainted_pixels() {
         let mut term = TestTerm::new(10, 8, 0, 1, 1);
-        term.protocol.limits.inline_graphics_decoded_bytes = 16;
+        term.protocol.limits.inline_graphics_decoded_bytes =
+            crate::image::PlacementCharge::BYTES + 16;
         term.process(b"\x1bP7;1q\"1;1;2;2#1;2;100;0;0@A\x1b\\");
         let original = visible_images(&term).pop().unwrap();
         assert_eq!((original.image.width, original.image.height), (2, 2));

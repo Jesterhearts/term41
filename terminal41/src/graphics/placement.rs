@@ -69,14 +69,13 @@ pub(super) fn prepare_kitty_placement(
             .images
             .values()
             .filter(|placement| {
-                placement.is_kitty
-                    && placement.relative_to.is_none()
+                placement.relative_to.is_none()
                     && placement.row == row
                     && placement.col == col
                     && Some(placement.id) != existing
                     && !(replace_root && placement.kitty_image_id == Some(kitty_image_id))
             })
-            .nth(15)
+            .nth(crate::image::MAX_DIRECT_PLACEMENTS_PER_CELL - 1)
             .is_some()
     {
         return Err("ENOSPC");
@@ -125,7 +124,7 @@ pub(super) fn prepare_kitty_placement(
         .ok_or("ENOSPC")?
     } else {
         let placement_charge = previous_slot
-            .and_then(|(placement, _)| placement.placement_charge.clone())
+            .map(|(placement, _)| placement.placement_charge.clone())
             .or_else(|| {
                 let stash = replacement_stash?;
                 // Both screens share this budget, and replacing a root
@@ -140,14 +139,10 @@ pub(super) fn prepare_kitty_placement(
                             .flat_map(|block| block.images.values());
                         screen.images.values().chain(archived)
                     })
-                    .filter(|placement| placement.kitty_image_id == Some(kitty_image_id))
-                    .find_map(|placement| placement.placement_charge.clone())
+                    .find(|placement| placement.kitty_image_id == Some(kitty_image_id))
+                    .map(|placement| placement.placement_charge.clone())
             })
-            .or_else(|| {
-                screen
-                    .inline_image_budget
-                    .reserve_kitty_placement(inline_limit)
-            })
+            .or_else(|| screen.inline_image_budget.reserve_placement(inline_limit))
             .ok_or("ENOSPC")?;
         let image = crate::image::PlacedImageData::Kitty {
             generation: store.image_generation(kitty_image_id),
@@ -163,7 +158,7 @@ pub(super) fn prepare_kitty_placement(
         move_cursor: from_cursor && !cmd.no_move_cursor,
         placement: PlacedImage {
             image,
-            placement_charge: Some(placement_charge),
+            placement_charge,
             kitty_geometry: Some(geometry),
             sixel_geometry: None,
             iterm_geometry: None,

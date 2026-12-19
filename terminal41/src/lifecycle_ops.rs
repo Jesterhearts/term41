@@ -1927,7 +1927,7 @@ mod tests {
             ]),
             play_count: None,
         };
-        let replacement = term
+        let (replacement, _) = term
             .active
             .inline_image_budget
             .retain(image, usize::MAX)

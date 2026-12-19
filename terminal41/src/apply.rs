@@ -735,7 +735,7 @@ pub(super) fn place_sixel_image(
             terminal.active.inline_image_budget.retain(image, limit)
         }
     };
-    let Some(image) = retained else {
+    let Some((image, placement_charge)) = retained else {
         return;
     };
 
@@ -745,7 +745,7 @@ pub(super) fn place_sixel_image(
         id,
         PlacedImage {
             image,
-            placement_charge: None,
+            placement_charge,
             kitty_geometry: None,
             sixel_geometry: Some(crate::image::SixelPlacementGeometry {
                 cell_height: terminal.cell_height,
