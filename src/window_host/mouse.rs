@@ -1542,8 +1542,8 @@ fn execute_popup_action(
             } else {
                 show_toast(
                     host,
-                    "A command with tabs or line breaks needs bracketed paste or the editor; use \
-                     Copy Command",
+                    "Rerun needs bracketed paste or the editor for commands with control \
+                     characters. Use Copy Command instead.",
                 );
             }
         }

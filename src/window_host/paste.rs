@@ -569,9 +569,9 @@ pub(crate) fn finish_local_paste(
             (
                 LocalPasteTarget::Terminal(target),
                 PendingPasteInput::Terminal(TerminalPastePhase::Reading),
-            ) if !target.bracketed && text.contains(['\r', '\n']) => {
+            ) if !target.bracketed && text.chars().any(|ch| ch != '\t' && ch.is_control()) => {
                 if text.len() > MAX_RAW_PASTE_REVIEW_BYTES {
-                    Err("Multiline paste is too large to review without bracketed paste")
+                    Err("Paste is too large to review without bracketed paste")
                 } else if !raw_paste_target_matches(endpoint, target) {
                     Err(PASTE_TARGET_CHANGED)
                 } else {
@@ -657,7 +657,7 @@ pub(super) fn resolve_raw_paste(
     let review = pending.review().unwrap();
     let devices = (&mut host.keyboard, &mut host.mouse);
     let result = if decision == PermissionDecision::Deny {
-        Err("Multiline paste canceled")
+        Err("Paste canceled")
     } else if Instant::now() >= review.deadline {
         Err("Clipboard paste request expired")
     } else if !active
@@ -947,6 +947,7 @@ mod tests {
             ("", false, b"|".as_slice()),
             ("arg", true, b"|"),
             ("arg", false, b"arg\r|"),
+            ("a\t\u{100}", false, "a\t\u{100}\r|".as_bytes()),
         ] {
             host.input.endpoints[&tab]
                 .terminal
@@ -1071,7 +1072,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn raw_multiline_paste_requires_review_and_defaults_to_deny() {
+    fn raw_paste_with_controls_requires_review_and_defaults_to_deny() {
         let (mut host, replies) = super::super::test_support::headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
@@ -1091,6 +1092,12 @@ mod tests {
             ("one\rtwo", Some(NamedKey::Enter), b"|".as_slice()),
             ("one\ntwo", Some(NamedKey::Escape), b"|"),
             ("one\r\ntwo\n", None, b"one\r\ntwo\nx|"),
+            ("a\x1bb", Some(NamedKey::Enter), b"|"),
+            ("\x18\x05", Some(NamedKey::Escape), b"|"),
+            ("\x15", Some(NamedKey::Escape), b"|"),
+            ("\x17", Some(NamedKey::Escape), b"|"),
+            ("\x7f", Some(NamedKey::Escape), b"|"),
+            ("a\u{9b}b", None, "a\u{9b}bx|".as_bytes()),
         ] {
             let start = begin_raw_paste_test(&mut host, tab, text);
             press_test_key(&mut host, Key::Character("x".into()), KeyCode::KeyX, false);
@@ -1104,8 +1111,12 @@ mod tests {
                 .permission_modal
                 .clone()
                 .unwrap();
-            assert!(modal.feature().starts_with("Tab 1: Paste with line breaks"));
-            assert!(modal.feature().contains("may submit commands immediately"));
+            assert!(
+                modal
+                    .feature()
+                    .starts_with("Tab 1: Paste control characters")
+            );
+            assert!(modal.feature().contains("may edit or submit commands"));
             assert!(
                 modal
                     .feature()

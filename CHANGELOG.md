@@ -49,8 +49,11 @@ Summarizes changes since `0.2.2`.
 - Running `term41` again normally opens a window in the existing process. After upgrading, close all
   windows and relaunch term41 to use the new version. Use `--cmd` for a dedicated process.
 - Software-only builds (`--no-default-features`) now omit `renderer-hw41` and `wgpu`.
-- Clipboard operations run off the window thread. Multiline pastes require confirmation, and
-  `Ctrl+C` can interrupt a paste.
+- Clipboard operations run off the window thread. When bracketed paste is off, term41 asks you to
+  review terminal pastes that contain control characters other than tabs. `Ctrl+C` can interrupt a
+  paste.
+- Rerun requires bracketed paste or the command editor for commands that contain control characters,
+  including tabs.
 - History deletion now shows full commands and working directories for review. History suggestions
   refresh when another instance saves a command.
 - Limited recording size and Lua resource use, and restricted which files Kitty graphics can read.

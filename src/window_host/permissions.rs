@@ -435,8 +435,8 @@ fn show_permission_modal(
                 }
             }
             format!(
-                "Paste with line breaks without bracketed paste? This may submit commands \
-                 immediately.\nClipboard text (escaped):\n{escaped}"
+                "Paste control characters without bracketed paste? This may edit or submit \
+                 commands immediately.\nClipboard text (escaped):\n{escaped}"
             )
         }
     };

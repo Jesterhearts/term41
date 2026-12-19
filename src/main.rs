@@ -196,7 +196,7 @@ fn popup_rerun_paste(
         return Some((text, PopupRerunPasteTarget::Terminal(PasteMode::Bracketed)));
     }
 
-    if text.contains(['\r', '\n', '\t']) {
+    if text.contains(char::is_control) {
         return None;
     }
 
@@ -742,8 +742,13 @@ mod tests {
     }
 
     #[test]
-    fn popup_rerun_rejects_multiline_without_bracketed_mode() {
-        let paste = popup_rerun_paste("cargo test\ncargo publish".into(), false, false);
-        assert!(paste.is_none());
+    fn popup_rerun_rejects_controls_without_editor_or_bracketed_paste() {
+        for control in ('\0'..='\x1f').chain('\x7f'..='\u{9f}') {
+            let command = format!("cargo{control}test");
+            assert!(
+                popup_rerun_paste(command, false, false).is_none(),
+                "{control:?}"
+            );
+        }
     }
 }
