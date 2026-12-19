@@ -248,7 +248,7 @@ mod tests {
             let body = "\u{e9}".repeat(MAX_PASTE_WRITE);
             let paste = [open, body.as_bytes(), close].concat();
             for offset in [0, 1, open.len() + 1, MAX_PASTE_WRITE] {
-                let (mut writer, attempted, respond) = stepped_writer(paste.len() + 2);
+                let (mut writer, attempted, respond) = stepped_writer(paste.len() * 2);
                 writer.begin_deferred_write().unwrap();
                 writer.write(b"\r").unwrap();
                 writer.finish_deferred_paste(&paste, true).unwrap();
@@ -278,10 +278,8 @@ mod tests {
                     assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), close[1..]);
                     respond.send(Ok(close.len() - 1)).unwrap();
                 }
-                for expected in [b"\x03", b"!"] {
-                    assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
-                    respond.send(Ok(1)).unwrap();
-                }
+                assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"\x03");
+                respond.send(Ok(1)).unwrap();
             }
         }
     }
@@ -301,10 +299,8 @@ mod tests {
         respond.send(Ok(1)).unwrap();
         assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), &paste[3..5]);
         respond.send(Ok(2)).unwrap();
-        for expected in [b"\x03".as_slice(), b"reply"] {
-            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
-            respond.send(Ok(expected.len())).unwrap();
-        }
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"\x03");
+        respond.send(Ok(1)).unwrap();
     }
 
     #[test]

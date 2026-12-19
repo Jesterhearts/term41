@@ -482,6 +482,12 @@ in a tooltip. term41 does not use the name as a local path.
 - copy/paste, primary selection, hyperlink opening, and image paste as wallpaper
 - closing a window with multiple live sessions requires confirmation
 
+Each tab reserves 64 KiB of its 128 MiB input queue for interactive input. Terminal replies and bulk
+pastes cannot use that space. An interrupt and its key release can use another 128 bytes even when
+the queue is full. When you send an interrupt, term41 cancels pending pastes and discards unsent
+reply batches already in the writer queue. If a batch has started writing, term41 finishes it to
+avoid splitting an escape sequence. A blocked PTY can still delay the interrupt.
+
 Pasting a wallpaper updates the current window and the saved wallpaper used by new windows. Clearing
 the saved wallpaper restores the configured background in all open windows.
 

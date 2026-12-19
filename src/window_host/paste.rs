@@ -2357,9 +2357,9 @@ mod tests {
             assert!(!super::super::shell_editing_active(endpoint));
             std::fs::write(&read, b"").unwrap();
             let suffix = if replay {
-                b"\x1b[99;5:1ureplyindependent|\x1b[99;5:3u".as_slice()
+                b"\x1b[99;5:1uindependent|\x1b[99;5:3u".as_slice()
             } else {
-                b"\x03replyindependent|"
+                b"\x03independent|"
             };
             let output = read_pty_until(&mut reader, suffix, timeout);
             let prefix = output.strip_suffix(suffix).unwrap_or_else(|| {

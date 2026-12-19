@@ -193,7 +193,7 @@ pub(super) fn report_terminal_focus(
         HostInput::FocusChanged { focused },
     );
     target.pending_focus_report = None;
-    match target.writer.write_owned_reply(effects.host_bytes) {
+    match target.writer.write_focus_report(effects.host_bytes) {
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
             // The latest transition replaces any earlier report that could not
             // be queued.
@@ -1588,6 +1588,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn color_table_and_cursor_queries_leave_room_for_typing_and_ctrl_c() {
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, TestTerm::new_80x24().inner);
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        // Simulate a full shared queue without allocating 128 MiB of replies.
+        let interactive = writer
+            .reserve_write(pty_pipe41::PtyWriter::INTERACTIVE_HEADROOM)
+            .unwrap();
+        let _occupied = reserve_remaining_input(writer);
+        drop(interactive);
+        for query in [b"\x1b[2;2$u".as_slice(), b"\x1b[6n"] {
+            let mut term = TestTerm::new_80x24();
+            term.process(query);
+            assert!(!term.effects.host_bytes.is_empty());
+            host.handle_tab_message(tab, TabMessage::TerminalEffects(term.effects));
+            assert_eq!(
+                host.render.input_state.lock().toast.take().unwrap().text,
+                "Terminal replies were dropped: the input queue is full"
+            );
+        }
+        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
+        press_ctrl_c(&mut host);
+        assert_eq!(
+            read_pty_until(&mut reader, b"\x03", Duration::from_secs(5)),
+            b"a\x03"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn rejected_clipboard_reply_reports_failure_and_stops_the_reply_batch() {
         use super::super::test_support::PTY_MARKER;
 
@@ -1614,7 +1645,10 @@ mod tests {
 
         // Leave room for the leading replies and cursor report, but not the
         // larger clipboard reply, even if the leading replies drain quickly.
-        let headroom = endpoint.writer.reserve_write(24).unwrap();
+        let headroom = endpoint
+            .writer
+            .reserve_write(pty_pipe41::PtyWriter::INTERACTIVE_HEADROOM + 24)
+            .unwrap();
         let reservations = reserve_remaining_input(&mut endpoint.writer);
         drop(headroom);
         let (mut host, _) = headless_host();
