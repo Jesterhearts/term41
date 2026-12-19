@@ -9,7 +9,7 @@ use vtepp::Params;
 
 use crate::DecodedImage;
 
-// Bound sparse images as well as the final RGBA buffer.
+// Bound the source raster as well as the final RGBA buffer.
 const MAX_AXIS: usize = 32_768;
 
 fn checked_size(
@@ -21,18 +21,14 @@ fn checked_size(
     (width <= MAX_AXIS && height <= MAX_AXIS && bytes <= max_bytes).then_some(bytes)
 }
 
-struct SixelRow {
-    default_color: Srgba<u8>,
-    cursor: usize,
-    pixels: [Vec<Srgba<u8>>; 6],
-}
-
 #[derive(Default)]
 struct RasterExtent {
     width: usize,
     declared_height: usize,
     painted_height: usize,
     band: usize,
+    written_bands: usize,
+    column: usize,
     pixel_aspect: Option<(usize, usize)>,
 }
 
@@ -40,24 +36,25 @@ impl RasterExtent {
     fn height(
         &self,
         opaque: bool,
-        written_bands: usize,
     ) -> usize {
         if opaque && self.declared_height == 0 {
-            written_bands * 6
+            self.written_bands * 6
         } else {
             self.painted_height.max(self.declared_height)
         }
     }
 }
 
-impl SixelRow {
-    fn new(color: Srgba<u8>) -> Self {
-        Self {
-            default_color: color,
-            cursor: 0,
-            pixels: [vec![], vec![], vec![], vec![], vec![], vec![]],
-        }
-    }
+/// Validated raster dimensions and the immutable payload that produced them.
+pub struct SixelRaster<'a> {
+    string: &'a [u8],
+    background: Srgba<u8>,
+    width: usize,
+    height: usize,
+    display_width: usize,
+    display_height: usize,
+    bytes: usize,
+    max_bytes: usize,
 }
 
 /// Parse DCS sixel parameters and payload bytes into a static RGBA image.
@@ -81,9 +78,16 @@ pub fn parse_sixel_with_background(
     max_bytes: usize,
     background: Srgb<u8>,
 ) -> Option<DecodedImage> {
-    let mut palette = default_palette();
-    let mut palette_entry = 0;
+    measure_sixel(params, string, max_bytes, background)?.render()
+}
 
+/// Check dimensions and paint work without allocating pixel storage.
+pub fn measure_sixel(
+    params: Params,
+    string: &[u8],
+    max_bytes: usize,
+    background: Srgb<u8>,
+) -> Option<SixelRaster<'_>> {
     let transparent = transparent_background(&params);
     let background = if transparent {
         Srgba::new(0, 0, 0, 0)
@@ -98,31 +102,9 @@ pub fn parse_sixel_with_background(
         Some(7..=9) => (1, 1),
         _ => (2, 1),
     };
-    let mut extent = RasterExtent {
-        pixel_aspect: Some(pixel_aspect),
-        ..RasterExtent::default()
-    };
-    let mut rows = vec![];
-    // Overdrawing the same pixels does not grow the output, but still costs
-    // work. Allow several full passes over a canvas that fills the byte budget.
-    let mut paint_remaining = max_bytes.max(256 * 1024);
-
-    let mut cursor = 0;
-    while cursor < string.len() {
-        cursor += process_data(
-            &mut palette,
-            &mut palette_entry,
-            &mut rows,
-            &mut extent,
-            &string[cursor..],
-            background,
-            max_bytes,
-            &mut paint_remaining,
-        )?;
-    }
-
+    let extent = scan(string, !transparent, max_bytes, Some(pixel_aspect), None)?;
     let width = extent.width;
-    let height = extent.height(!transparent, rows.len());
+    let height = extent.height(!transparent);
     if width == 0 || height == 0 {
         return None;
     }
@@ -134,129 +116,172 @@ pub fn parse_sixel_with_background(
     let display_width = width.checked_mul(pad)?.div_ceil(short);
     let display_height = height.checked_mul(pan)?.div_ceil(short);
     let bytes = checked_size(display_width, display_height, max_bytes)?;
-    let mut pixels = vec![0u8; bytes];
-    let output = palette::cast::from_component_slice_mut::<Srgba<u8>>(&mut pixels);
-    for (y, dest) in output.chunks_exact_mut(display_width).enumerate() {
-        let source_y = y * height / display_height;
-        let Some(band) = rows.get(source_y / 6) else {
-            dest.fill(background);
-            continue;
-        };
-        let source = &band.pixels[source_y % 6];
-        // Square and tall pixels both allow a single copy per scanline.
-        if display_width == width {
-            let count = source.len().min(width);
-            dest[..count].copy_from_slice(&source[..count]);
-            dest[count..].fill(band.default_color);
-        } else {
-            for (x, pixel) in dest.iter_mut().enumerate() {
-                let source_x = x * width / display_width;
-                *pixel = source.get(source_x).copied().unwrap_or(band.default_color);
-            }
-        }
+    Some(SixelRaster {
+        string,
+        background,
+        width,
+        height,
+        display_width,
+        display_height,
+        bytes,
+        max_bytes,
+    })
+}
+
+impl SixelRaster<'_> {
+    pub fn size(&self) -> (u32, u32) {
+        (self.display_width as u32, self.display_height as u32)
     }
 
-    Some(DecodedImage::single_frame(
-        display_width as u32,
-        display_height as u32,
-        pixels,
-    ))
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub fn transparent(&self) -> bool {
+        self.background.alpha == 0
+    }
+
+    /// Paint into one RGBA buffer after the caller approves its byte cost.
+    pub fn render(self) -> Option<DecodedImage> {
+        let mut pixels = vec![0u8; self.bytes];
+        let output = palette::cast::from_component_slice_mut::<Srgba<u8>>(&mut pixels);
+        let source = &mut output[..self.width * self.height];
+        source.fill(self.background);
+        scan(
+            self.string,
+            self.background.alpha != 0,
+            self.max_bytes,
+            None,
+            Some((source, self.width)),
+        )?;
+
+        // Aspect correction only expands one axis. Walk backwards so unread
+        // source pixels survive, and scale once even for repeated overdraw.
+        if self.display_height != self.height {
+            for y in (0..self.display_height).rev() {
+                let start = (y * self.height / self.display_height) * self.width;
+                output.copy_within(start..start + self.width, y * self.width);
+            }
+        } else if self.display_width != self.width {
+            for y in (0..self.height).rev() {
+                for x in (0..self.display_width).rev() {
+                    output[y * self.display_width + x] =
+                        output[y * self.width + x * self.width / self.display_width];
+                }
+            }
+        }
+        let (width, height) = self.size();
+        Some(DecodedImage::single_frame(width, height, pixels))
+    }
 }
 
 pub fn transparent_background(params: &Params) -> bool {
     params.iter().nth(1).and_then(|p| p.first()) == Some(&1)
 }
 
-fn process_data(
-    palette: &mut [Srgba<u8>; 256],
-    palette_entry: &mut usize,
-    rows: &mut Vec<SixelRow>,
-    extent: &mut RasterExtent,
+fn scan(
     string: &[u8],
-    background: Srgba<u8>,
+    opaque: bool,
     max_bytes: usize,
-    paint_remaining: &mut usize,
-) -> Option<usize> {
-    let opaque = background.alpha != 0;
-    match string[0] {
-        0x3F..=0x7E | b'!' => {
-            let (byte, count, consumed) = if string[0] == b'!' {
-                let (count, digits) = usize::from_radix_10_checked(&string[1..]);
-                let Some(&byte @ 0x3F..=0x7E) = string.get(1 + digits) else {
-                    return Some(1 + digits);
+    pixel_aspect: Option<(usize, usize)>,
+    mut canvas: Option<(&mut [Srgba<u8>], usize)>,
+) -> Option<RasterExtent> {
+    let mut palette = default_palette();
+    let mut palette_entry = 0;
+    let mut extent = RasterExtent {
+        pixel_aspect,
+        ..RasterExtent::default()
+    };
+    // Overdrawing the same pixels costs work without growing the output.
+    let mut paint_remaining = max_bytes.max(256 * 1024);
+    let mut cursor = 0;
+    while cursor < string.len() {
+        let string = &string[cursor..];
+        cursor += match string[0] {
+            0x3F..=0x7E | b'!' => {
+                let (byte, count, consumed) = if string[0] == b'!' {
+                    let (count, digits) = usize::from_radix_10_checked(&string[1..]);
+                    let Some(&byte @ 0x3F..=0x7E) = string.get(1 + digits) else {
+                        cursor += 1 + digits;
+                        continue;
+                    };
+                    (byte, if digits == 0 { 1 } else { count? }, 2 + digits)
+                } else {
+                    (string[0], 1, 1)
                 };
-                (byte, if digits == 0 { 1 } else { count? }, 2 + digits)
-            } else {
-                (string[0], 1, 1)
-            };
-            if count == 0 {
-                return Some(consumed);
+                if count == 0 {
+                    cursor += consumed;
+                    continue;
+                }
+                let start = extent.column;
+                let end = start.checked_add(count)?;
+                if end > MAX_AXIS || extent.band > (MAX_AXIS - 1) / 6 {
+                    return None;
+                }
+                extent.written_bands = extent.band + 1;
+                let mask = byte - 0x3F;
+                if mask != 0 {
+                    let last_pixel = extent.band * 6 + (u8::BITS - mask.leading_zeros()) as usize;
+                    extent.painted_height = extent.painted_height.max(last_pixel);
+                }
+                if mask != 0 || opaque {
+                    let width = extent.width.max(end);
+                    checked_size(width, extent.height(opaque), max_bytes)?;
+                    extent.width = width;
+                }
+                if mask != 0 {
+                    paint_remaining = paint_remaining
+                        .checked_sub(count.checked_mul(mask.count_ones() as usize)?)?;
+                    if let Some((pixels, stride)) = &mut canvas {
+                        paint_run(
+                            pixels,
+                            *stride,
+                            extent.band,
+                            start..end,
+                            mask,
+                            palette[palette_entry],
+                        );
+                    }
+                }
+                extent.column = end;
+                consumed
             }
-            let start = rows.get(extent.band).map_or(0, |row| row.cursor);
-            let end = start.checked_add(count)?;
-            if end > MAX_AXIS || extent.band > (MAX_AXIS - 1) / 6 {
-                return None;
+            b'"' => 1 + process_raster(&mut extent, opaque, &string[1..], max_bytes)?,
+            b'#' => 1 + process_color(&mut palette, &mut palette_entry, &string[1..]),
+            b'$' => {
+                extent.column = 0;
+                1
             }
-            let written_bands = rows.len().max(extent.band + 1);
-            let mask = byte - 0x3F;
-            if mask != 0 {
-                let last_pixel = extent.band * 6 + (u8::BITS - mask.leading_zeros()) as usize;
-                extent.painted_height = extent.painted_height.max(last_pixel);
+            b'-' => {
+                extent.band += 1;
+                extent.column = 0;
+                1
             }
-            if mask != 0 || opaque {
-                let width = extent.width.max(end);
-                checked_size(width, extent.height(opaque, written_bands), max_bytes)?;
-                extent.width = width;
-            }
-            // Materialize skipped bands only when data reaches a later band.
-            rows.resize_with(written_bands, || SixelRow::new(background));
-            let row = &mut rows[extent.band];
-            if mask != 0 {
-                *paint_remaining =
-                    paint_remaining.checked_sub(count.checked_mul(mask.count_ones() as usize)?)?;
-                write_sixel(row, end, mask, palette[*palette_entry]);
-            }
-            row.cursor = end;
-            Some(consumed)
-        }
-        b'"' => Some(1 + process_raster(extent, opaque, rows.len(), &string[1..], max_bytes)?),
-        b'#' => Some(1 + process_color(palette, palette_entry, &string[1..])),
-        b'$' => {
-            if let Some(row) = rows.get_mut(extent.band) {
-                row.cursor = 0;
-            }
-            Some(1)
-        }
-        b'-' => {
-            extent.band += 1;
-            Some(1)
-        }
-        _ => Some(1),
+            _ => 1,
+        };
     }
+    Some(extent)
 }
 
-fn write_sixel(
-    row: &mut SixelRow,
-    end_x: usize,
+fn paint_run(
+    pixels: &mut [Srgba<u8>],
+    stride: usize,
+    band: usize,
+    columns: std::ops::Range<usize>,
     mask: u8,
     color: Srgba<u8>,
 ) {
     for bit in 0..6 {
-        if mask & (1 << bit) == 0 {
-            continue;
+        if mask & (1 << bit) != 0 {
+            let offset = (band * 6 + bit) * stride;
+            pixels[offset + columns.start..offset + columns.end].fill(color);
         }
-
-        if end_x > row.pixels[bit].len() {
-            row.pixels[bit].resize(end_x, row.default_color);
-        }
-        row.pixels[bit][row.cursor..end_x].fill(color);
     }
 }
 
 fn process_raster(
     extent: &mut RasterExtent,
     opaque: bool,
-    written_bands: usize,
     string: &[u8],
     max_bytes: usize,
 ) -> Option<usize> {
@@ -278,11 +303,7 @@ fn process_raster(
         .map(|(pan, pad)| (pan.max(1), pad.max(1)));
     extent.width = extent.width.max(next(0)?);
     extent.declared_height = extent.declared_height.max(next(0)?);
-    checked_size(
-        extent.width,
-        extent.height(opaque, written_bands),
-        max_bytes,
-    )?;
+    checked_size(extent.width, extent.height(opaque), max_bytes)?;
     // An unrepresentable aspect ratio does not invalidate the raster size.
     extent.pixel_aspect = aspect;
     Some(processed)
@@ -404,6 +425,19 @@ const fn default_palette() -> [Srgba<u8>; 256] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn measurement_checks_scaled_declarations_and_paint_beyond_them() {
+        let measure = |payload, limit| {
+            measure_sixel(default_sixel_params(), payload, limit, Srgb::new(0, 0, 0))
+        };
+        assert!(measure(&b"\"3;2;4;3"[..], 79).is_none());
+        let raster = measure(b"\"3;2;4;3", 80).unwrap();
+        assert_eq!(raster.size(), (4, 5));
+        assert_eq!(raster.bytes(), 80);
+        assert!(measure(b"\"3;2;4;3!5@", 80).is_none());
+        assert!(measure(b"\"3;2;4;3~", 80).is_none());
+    }
 
     #[test]
     fn short_unpainted_background_fits_the_declared_byte_budget() {

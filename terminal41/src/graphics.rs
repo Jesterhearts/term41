@@ -1076,6 +1076,28 @@ mod tests {
     }
 
     #[test]
+    fn sixel_budget_before_render_only_credits_replaceable_pixels() {
+        let mut term = TestTerm::new(10, 8, 0, 1, 1);
+        term.protocol.limits.inline_graphics_decoded_bytes = 16;
+        term.process(b"\x1bP7q\"1;1;2;2@\x1b\\");
+        for header in [b"\x1bP7q".as_slice(), b"\x1bP7;1q"] {
+            let mut parser = vtepp::Parser::new();
+            let Some(vtepp::Action::Hook { params, .. }) = parser.parse(header).next() else {
+                panic!("expected a sixel hook");
+            };
+            let raster =
+                image41::sixel::measure_sixel(params, b"\"2;1;2;1@", 16, term.palette.bg).unwrap();
+            term.process(b"\x1b[1;2H");
+            assert!(!crate::apply::sixel_fits(&term.inner, &raster));
+            term.process(b"\x1b[H");
+            assert!(crate::apply::sixel_fits(&term.inner, &raster));
+            let held = term.active.images.values().next().unwrap().image.clone();
+            assert!(!crate::apply::sixel_fits(&term.inner, &raster));
+            drop(held);
+        }
+    }
+
+    #[test]
     fn sixel_checks_wire_bytes_and_decoded_size_independently() {
         let mut term = TestTerm::new_80x24();
         settings::set_terminal_limits(

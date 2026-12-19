@@ -1247,22 +1247,72 @@ pub(super) fn retain_inline_replacement(
         .map(PlacedImageData::Inline)
 }
 
-pub(super) fn retain_sixel_patch(
-    screen: &mut Screen,
-    mut patch: DecodedImage,
-    limit: usize,
+fn sixel_patch_base(
+    screen: &Screen,
     (row, col): (usize, u32),
-) -> Option<(PlacedImageData, (u32, u32))> {
-    let size = (patch.width, patch.height);
-    let budget = &screen.inline_image_budget;
-    let previous = screen.images.values().rev().find(|placed| {
+) -> Option<&PlacedImage> {
+    screen.images.values().rev().find(|placed| {
         placed.row == row
             && placed.col == col
             && placed.relative_to.is_none()
             && placed.z_index == 0
             && placed.cell_x_offset == 0
             && placed.cell_y_offset == 0
-    });
+    })
+}
+
+fn sixel_composite_size(
+    placed: &PlacedImage,
+    (width, height): (u32, u32),
+    used: usize,
+    limit: usize,
+) -> Option<((u32, u32), usize)> {
+    let PlacedImageData::Inline(old) = &placed.image else {
+        return None;
+    };
+    placed.sixel_geometry?;
+    let width = width.max(old.image.width);
+    let height = height.max(placed.display_height);
+    let required = usize::try_from(u64::from(width) * u64::from(height))
+        .ok()?
+        .checked_mul(4)?;
+    let reclaimable = if Arc::strong_count(old) == 1 {
+        old.bytes
+    } else {
+        0
+    };
+    (used.saturating_sub(reclaimable).checked_add(required)? <= limit)
+        .then_some(((width, height), required))
+}
+
+pub(super) fn sixel_fits(
+    screen: &Screen,
+    raster: &image41::sixel::SixelRaster<'_>,
+    limit: usize,
+    anchor: (usize, u32),
+    rows: usize,
+    cell_height: u32,
+) -> bool {
+    if !raster.transparent() {
+        return replacement_fits(screen, raster.bytes(), limit, anchor, rows, cell_height);
+    }
+    let used = screen.inline_image_budget.0.bytes.load(Ordering::Relaxed);
+    used.checked_add(raster.bytes())
+        .is_some_and(|total| total <= limit)
+        || sixel_patch_base(screen, anchor)
+            .and_then(|base| sixel_composite_size(base, raster.size(), used, limit))
+            .is_some()
+}
+
+pub(super) fn retain_sixel_patch(
+    screen: &mut Screen,
+    mut patch: DecodedImage,
+    limit: usize,
+    anchor: (usize, u32),
+) -> Option<(PlacedImageData, (u32, u32))> {
+    let size = (patch.width, patch.height);
+    let budget = &screen.inline_image_budget;
+    let previous = sixel_patch_base(screen, anchor);
     let composite = previous.and_then(|placed| {
         let PlacedImageData::Inline(old) = &placed.image else {
             return None;
@@ -1286,17 +1336,8 @@ pub(super) fn retain_sixel_patch(
         {
             return None;
         }
-        let (width, height) = (old_width.max(patch.width), old_height.max(patch.height));
-        let required = bytes(width, height)?;
         let used = budget.0.bytes.load(Ordering::Relaxed);
-        let reclaimable = if Arc::strong_count(old) == 1 {
-            old.bytes
-        } else {
-            0
-        };
-        if used.saturating_sub(reclaimable).saturating_add(required) > limit {
-            return None;
-        }
+        let ((width, height), required) = sixel_composite_size(placed, size, used, limit)?;
         let old_stride = bytes(old_width, 1)?;
         let old_start = bytes(old_width, geometry.clipped_top_px)?;
         let old_end = bytes(old_width, geometry.clipped_top_px + old_height)?;
@@ -1383,32 +1424,45 @@ fn retain_inline_replacement_pixels(
     rows: usize,
     cell_height: u32,
 ) -> Option<Arc<InlineImage>> {
-    let budget = &screen.inline_image_budget;
     let bytes = decoded_bytes(&image)?;
-    let used = budget.0.bytes.load(Ordering::Relaxed);
-    if used.saturating_add(bytes) > limit {
-        let reclaimable: usize = screen
-            .images
-            .values()
-            .filter_map(|placed| {
-                if !placed.is_kitty
-                    && overlaps(placed, row, rows, col, cell_height)
-                    && let PlacedImageData::Inline(image) | PlacedImageData::Iterm { image, .. } =
-                        &placed.image
-                    && Arc::strong_count(image) == 1
-                {
-                    Some(image.bytes)
-                } else {
-                    None
-                }
-            })
-            .sum();
-        if used.saturating_sub(reclaimable).saturating_add(bytes) > limit {
-            return None;
-        }
+    if !replacement_fits(screen, bytes, limit, (row, col), rows, cell_height) {
+        return None;
     }
     remove_overlapping(&mut screen.images, row, rows, col, cell_height);
-    budget.retain_pixels(image, limit)
+    screen.inline_image_budget.retain_pixels(image, limit)
+}
+
+fn replacement_fits(
+    screen: &Screen,
+    bytes: usize,
+    limit: usize,
+    (row, col): (usize, u32),
+    rows: usize,
+    cell_height: u32,
+) -> bool {
+    let used = screen.inline_image_budget.0.bytes.load(Ordering::Relaxed);
+    if used.checked_add(bytes).is_some_and(|total| total <= limit) {
+        return true;
+    }
+    let reclaimable: usize = screen
+        .images
+        .values()
+        .filter_map(|placed| {
+            if !placed.is_kitty
+                && overlaps(placed, row, rows, col, cell_height)
+                && let PlacedImageData::Inline(image) | PlacedImageData::Iterm { image, .. } =
+                    &placed.image
+                && Arc::strong_count(image) == 1
+            {
+                Some(image.bytes)
+            } else {
+                None
+            }
+        })
+        .sum();
+    used.saturating_sub(reclaimable)
+        .checked_add(bytes)
+        .is_some_and(|total| total <= limit)
 }
 
 pub(super) fn retain_inline_kitty(

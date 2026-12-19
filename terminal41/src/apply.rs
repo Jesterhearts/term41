@@ -628,25 +628,50 @@ fn rebase_selection_before_clearing_blocks(terminal: &mut Terminal) {
     }
 }
 
-/// Place a fully-decoded sixel image at the current cursor position.
+fn sixel_placement(
+    terminal: &Terminal,
+    size: (u32, u32),
+) -> Option<((usize, u32), u32)> {
+    let layout = crate::image::image_layout(
+        size,
+        (None, None),
+        false,
+        (terminal.cell_width, terminal.cell_height),
+        (0, 0),
+    )?;
+    let row = screen::active_row_index(&terminal.active, &terminal.viewport);
+    let col = crate::parser::visible_cursor_column(&terminal.active, &terminal.viewport);
+    Some(((row, col), layout.rows))
+}
+
+pub(super) fn sixel_fits(
+    terminal: &Terminal,
+    raster: &image41::sixel::SixelRaster<'_>,
+) -> bool {
+    let Some((anchor, rows)) = sixel_placement(terminal, raster.size()) else {
+        return false;
+    };
+    crate::image::sixel_fits(
+        &terminal.active,
+        raster,
+        terminal.protocol.limits.inline_graphics_decoded_bytes,
+        anchor,
+        rows as usize,
+        terminal.cell_height,
+    )
+}
+
+/// Place a fully decoded sixel image at the current cursor position.
 pub fn place_sixel_image(
     terminal: &mut Terminal,
     image: image41::DecodedImage,
     transparent: bool,
 ) {
-    let Some(layout) = crate::image::image_layout(
-        (image.width, image.height),
-        (None, None),
-        false,
-        (terminal.cell_width, terminal.cell_height),
-        (0, 0),
-    ) else {
+    let Some(((row, col), image_rows)) = sixel_placement(terminal, (image.width, image.height))
+    else {
         return;
     };
     let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
-    let row = screen::active_row_index(&terminal.active, &terminal.viewport);
-    let col = crate::parser::visible_cursor_column(&terminal.active, &terminal.viewport);
-    let image_rows = layout.rows;
     let limit = terminal.protocol.limits.inline_graphics_decoded_bytes;
     let size = (image.width, image.height);
     let (image, (display_width, display_height)) = if transparent {
