@@ -302,6 +302,26 @@ fn synchronized_update_index(modes: BorrowedParams<'_>) -> Option<usize> {
         .position(|group| group.first() == Some(&(PrivateMode::SynchronizedUpdate as u16)))
 }
 
+pub(crate) fn apply_columns(
+    access: &mut TerminalAccess<'_, '_>,
+    cols: u16,
+    effects: &mut TerminalEffects,
+) -> bool {
+    let terminal = access.terminal();
+    let old_cols = terminal.viewport.cols;
+    let trusted_prompt = terminal.trusted_shell_prompt();
+    let action = ParsedCsiAction::Resize(crate::parser::ResizeCsiAction::Columns(cols));
+    apply_classified(
+        access,
+        dispatch::TerminalAction::Csi(dispatch::CsiAction::Parsed(action)),
+        effects,
+        trusted_prompt,
+    );
+    let changed = access.terminal().viewport.cols != old_cols;
+    effects.text_area_changed |= changed;
+    changed
+}
+
 fn apply_classified(
     access: &mut TerminalAccess<'_, '_>,
     action: dispatch::TerminalAction<'_>,

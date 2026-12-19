@@ -355,12 +355,15 @@ impl TerminalProcessor {
             let mut pending = dispatch::PendingApplication::None;
             let mut actions = 0_u8;
             let mut yielded = false;
+            let mut pending_columns = None;
+            let mut check_deadline = false;
 
             loop {
                 // Limit how many slow actions can run past the batch deadline
                 // while still sharing each clock read across several actions.
-                if actions == 8 {
+                if actions == 8 || check_deadline {
                     actions = 0;
+                    check_deadline = false;
                     if budget
                         .as_ref()
                         .is_some_and(|budget| budget.deadline_reached())
@@ -375,6 +378,24 @@ impl TerminalProcessor {
                     break;
                 };
                 actions += 1;
+                let terminal = access.terminal();
+                if terminal.protocol.feature_permissions.host_resize
+                    && let Some(cols) =
+                        crate::parser::requested_columns(&action, &terminal.active, &terminal.modes)
+                {
+                    // An intervening standard width replaces any saved DECCOLM
+                    // reset width, even when we skip its physical reflow.
+                    if pending_columns == Some(80) && cols == 132 {
+                        terminal.modes.deccolm_saved_cols = Some(80);
+                    }
+                    pending_columns = Some(cols);
+                    continue;
+                }
+                // The next action may observe the width. It has already been
+                // parsed, so finish it before yielding to the runtime.
+                if let Some(cols) = pending_columns.take() {
+                    check_deadline = apply::apply_columns(&mut access, cols, &mut effects);
+                }
                 let reply_start = effects.host_bytes.len();
                 match frame.dcs.consume(action) {
                     dcs::HookAccumulation::Pending => {}
@@ -433,6 +454,9 @@ impl TerminalProcessor {
                 if !matches!(pending, dispatch::PendingApplication::None) {
                     break;
                 }
+            }
+            if let Some(cols) = pending_columns {
+                apply::apply_columns(&mut access, cols, &mut effects);
             }
             *offset += parser.tell();
             if yielded {
@@ -671,6 +695,91 @@ mod tests {
 
         term.process(b"\x1b[1$~\x1b[0$~");
         assert!(term.take_pending_output().is_empty());
+    }
+
+    #[test]
+    fn adjacent_column_requests_skip_intermediate_reflows() {
+        let mut term = TestTerm::new_80x24();
+        term.allow_host_resize();
+        term.process(b"\x1b[5;20r");
+        let snapshot = crate::snapshot::snapshot_terminal(&mut term.inner);
+        term.process(&b"\x1b[132$|\x1b[80$|".repeat(32));
+        assert!(!snapshot.visuals.resized());
+        assert_eq!(term.take_pending_host_resize(), None);
+        assert_eq!(term.viewport.cols, 80);
+        assert_eq!((term.active.scroll_top, term.active.scroll_bottom), (4, 19));
+    }
+
+    #[test]
+    fn macro_column_change_reports_the_return_to_the_original_width() {
+        let mut term = TestTerm::new_80x24();
+        term.allow_host_resize();
+        term.protocol.feature_permissions.macros = config41::ProgramAllowlist::AllowAll;
+        // Macro 1 ends with CSI 132 $ |.
+        term.process(b"\x1bP1;1;1!z1B5B313332247C\x1b\\");
+        term.process(b"\x1b[1*z\x1b[?2048h\x1b[80$|");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b[48;24;132;384;1056t\x1b[48;24;80;384;640t"
+        );
+    }
+
+    #[test]
+    fn coalesced_columns_preserve_mode_reset_and_command_order() {
+        let mut term = TestTerm::new(100, 24, 100, 16, 8);
+        term.allow_host_resize();
+        term.process(b"\x1b[?40h\x1b[132$|\x1b[80$|\x1b[132$|\x1b[1;120H\x1b[6n\x1b[?3l");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;120R");
+        assert_eq!(term.viewport.cols, 80);
+        assert_eq!(term.take_pending_host_resize(), Some((80, 24)));
+    }
+
+    #[test]
+    fn deadline_flushes_only_the_consumed_column_requests() {
+        check_column_yield(&b"\x1b[132$|\x1b[80$|".repeat(4), 80, b"\x1b[132$|", 132);
+    }
+
+    #[test]
+    fn column_reflow_checks_the_deadline_before_another_run() {
+        check_column_yield(b"\x1b[132$|X", 132, b"\x1b[80$|", 80);
+    }
+
+    fn check_column_yield(
+        prefix: &[u8],
+        first_cols: u32,
+        suffix: &[u8],
+        final_cols: u32,
+    ) {
+        let mut term = TestTerm::new(100, 24, 100, 16, 8);
+        term.allow_host_resize();
+        let terminal = Mutex::new(term.inner);
+        let mut terminal = terminal.lock();
+        let mut processor = TerminalProcessor::new();
+        let start = Instant::now();
+        let deadline = start + std::time::Duration::from_millis(4);
+        let first = std::cell::Cell::new(true);
+        let mut budget = BatchBudget {
+            deadline,
+            now: &|| {
+                if first.replace(false) {
+                    start
+                } else {
+                    deadline
+                }
+            },
+            remaining_repeats: 1024,
+        };
+        let data = [prefix, suffix].concat();
+        let (consumed, effects) = processor.process(
+            TerminalAccess::Shared(&mut terminal),
+            &data,
+            Some(&mut budget),
+        );
+        assert_eq!(consumed, prefix.len());
+        assert_eq!(effects.resize_request, Some((first_cols, 24)));
+        assert!(effects.text_area_changed);
+        let effects = processor.process_bytes(&mut terminal, &data[consumed..]);
+        assert_eq!(effects.resize_request, Some((final_cols, 24)));
     }
 
     #[test]

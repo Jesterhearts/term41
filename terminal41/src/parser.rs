@@ -37,10 +37,35 @@ mod status;
 mod text;
 pub(crate) mod write;
 
+pub(crate) fn requested_columns(
+    action: &vtepp::Action<'_>,
+    screen: &Screen,
+    modes: &TerminalModes,
+) -> Option<u16> {
+    let vtepp::Action::CsiDispatch {
+        params,
+        intermediates,
+        action: '|',
+    } = action
+    else {
+        return None;
+    };
+    if modes.vt52_mode || intermediates.as_slice() != b"$" {
+        return None;
+    }
+    match csi_parse(screen, modes, params, b"$", '|') {
+        ParsedCsiAction::Resize(csi::resize::ResizeCsiAction::Columns(cols @ (80 | 132))) => {
+            Some(cols)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) use self::csi::CsiPreparation;
 pub(crate) use self::csi::csi_apply;
 pub(crate) use self::csi::csi_parse;
 pub(crate) use self::csi::csi_preparation;
+pub(crate) use self::csi::resize::ResizeCsiAction;
 pub(crate) use self::esc::esc_apply;
 pub(crate) use self::esc::esc_parse;
 pub(crate) use self::status::apply_status_line_csi;
