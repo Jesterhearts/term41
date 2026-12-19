@@ -89,6 +89,9 @@ fn parse_fish_abbreviations(capabilities: &[u8]) -> Option<FishAbbreviations> {
 #[derive(Default)]
 pub(crate) struct ShellPromptTrust {
     pub(crate) token: Option<String>,
+    /// Older hooks authenticate B only. Keep ordinary A cleanup until a
+    /// verified A arrives.
+    pub(crate) uses_hook_prompt_starts: bool,
     pub(crate) authenticated: bool,
     pub(crate) prompt_id: u64,
     pub(crate) executed_prompt: Option<(u64, bool)>,
@@ -154,6 +157,7 @@ impl ShellPromptTrust {
     pub(crate) fn reset_prompt(&mut self) {
         *self = Self {
             token: self.token.take(),
+            uses_hook_prompt_starts: self.uses_hook_prompt_starts,
             prompt_id: self.prompt_id,
             executed_prompt: self.executed_prompt,
             accepted_history_text: self.accepted_history_text.take(),
@@ -280,6 +284,7 @@ impl ShellPromptTrust {
                     self.directory = None;
                     self.history = None;
                     if serial.is_some() {
+                        self.uses_hook_prompt_starts = true;
                         return MarkerObservation::AuthenticatedPromptStart;
                     }
                 }

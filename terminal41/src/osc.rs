@@ -368,7 +368,9 @@ fn apply_parsed_osc(
             if terminal.on_alt_screen {
                 return;
             }
-            if matches!(action, ShellIntegrationAction::PromptStart) {
+            if matches!(action, ShellIntegrationAction::PromptStart)
+                && !terminal.shell_prompt_trust.uses_hook_prompt_starts
+            {
                 terminal.activity.clear_transient_activity();
             }
             shell_integration::apply(
@@ -530,6 +532,34 @@ mod tests {
             assert_eq!(result.state, crate::ActivityState::Error);
             assert_eq!(result.progress, None);
         }
+    }
+
+    #[test]
+    fn only_fresh_hook_prompts_clear_activity_after_integration_starts() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("local"));
+        let prompt = b"\x1b]133;A;term41=local;bash=1\x07$ \x1b]133;B;term41=local\x07";
+        term.process(prompt);
+        term.process(b"\x1b]7501;state=working:id=build:progress=25\x07");
+        let activity = crate::snapshot::snapshot_terminal(&mut term)
+            .activity
+            .unwrap();
+        for marker in [
+            prompt.as_slice(),
+            b"\x1b]133;A\x07",
+            b"\x1b]633;A\x07",
+            b"\x1b]133;A;term41=wrong;bash=2\x07",
+        ] {
+            term.process(marker);
+            assert_eq!(
+                crate::snapshot::snapshot_terminal(&mut term)
+                    .activity
+                    .as_ref(),
+                Some(&activity)
+            );
+        }
+        term.process(b"\x1b]133;A;term41=local;bash=2\x07");
+        assert_eq!(crate::snapshot::snapshot_terminal(&mut term).activity, None);
     }
 
     #[test]

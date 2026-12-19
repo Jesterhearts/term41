@@ -200,6 +200,7 @@ pub(crate) fn apply(
             MarkerObservation::Apply => {}
             MarkerObservation::AuthenticatedPromptStart => {
                 terminal.kitty_keyboard.clear_main_stack();
+                terminal.activity.clear_transient_activity();
             }
             MarkerObservation::AuthenticatedFinish(exit) => {
                 effects.command_finished = Some(exit);

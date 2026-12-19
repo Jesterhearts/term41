@@ -339,6 +339,7 @@ impl Terminal {
         token: Option<&str>,
     ) {
         self.shell_prompt_trust.token = token.map(str::to_owned);
+        self.shell_prompt_trust.uses_hook_prompt_starts = false;
         self.shell_prompt_trust.executed_prompt = None;
         self.shell_prompt_trust.reset_prompt();
     }
