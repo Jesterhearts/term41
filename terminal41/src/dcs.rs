@@ -264,16 +264,10 @@ fn apply_dcs_action(
         ParsedDcsAction::Sixel { params, payload } => {
             let limit = terminal.protocol.limits.inline_graphics_decoded_bytes;
             let background = terminal.palette.bg;
-            // Placement checks the budget again because rendering releases the
-            // lock.
             if let Some(raster) = access
                 .without_lock(|| image41::sixel::measure_sixel(params, &payload, limit, background))
-                && apply::sixel_fits(access.terminal(), &raster)
             {
-                let transparent = raster.transparent();
-                if let Some(image) = access.without_lock(|| raster.render()) {
-                    apply::place_sixel_image(access.terminal(), image, transparent);
-                }
+                apply::render_and_place_sixel(access, raster);
             }
         }
         ParsedDcsAction::AssignUserPreferredSupplementalSet { ps, payload } => {

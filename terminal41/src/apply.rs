@@ -644,14 +644,12 @@ fn sixel_placement(
     Some(((row, col), layout.rows))
 }
 
-pub(super) fn sixel_fits(
+pub(super) fn sixel_plan(
     terminal: &Terminal,
     raster: &image41::sixel::SixelRaster<'_>,
-) -> bool {
-    let Some((anchor, rows)) = sixel_placement(terminal, raster.size()) else {
-        return false;
-    };
-    crate::image::sixel_fits(
+) -> Option<crate::image::SixelPlan> {
+    let (anchor, rows) = sixel_placement(terminal, raster.size())?;
+    crate::image::sixel_plan(
         &terminal.active,
         raster,
         terminal.protocol.limits.inline_graphics_decoded_bytes,
@@ -661,38 +659,77 @@ pub(super) fn sixel_fits(
     )
 }
 
+pub(super) fn render_and_place_sixel(
+    access: &mut crate::processing::TerminalAccess<'_, '_>,
+    raster: image41::sixel::SixelRaster<'_>,
+) {
+    let Some(mut plan) = sixel_plan(access.terminal(), &raster) else {
+        return;
+    };
+    // Allow one retry for a resize. Repeated changes must not stall PTY
+    // processing.
+    for _ in 0..2 {
+        let Some(image) = access.without_lock(|| crate::image::render_sixel(raster.clone(), &plan))
+        else {
+            return;
+        };
+        let Some(retry) = try_place_sixel(access.terminal(), &raster, image, plan) else {
+            return;
+        };
+        plan = retry;
+    }
+}
+
+/// Return a new plan only when the pixels need to be rendered again.
+pub(super) fn try_place_sixel(
+    terminal: &mut Terminal,
+    raster: &image41::sixel::SixelRaster<'_>,
+    image: image41::DecodedImage,
+    plan: crate::image::SixelPlan,
+) -> Option<crate::image::SixelPlan> {
+    if raster.transparent() {
+        // Recheck the budget and base under the same lock as removal.
+        let current = sixel_plan(terminal, raster)?;
+        if !plan.same_source(&current) {
+            return Some(current);
+        }
+    }
+    place_sixel_image(terminal, image, raster.size(), plan);
+    None
+}
+
 /// Place a fully decoded sixel image at the current cursor position.
-pub fn place_sixel_image(
+pub(super) fn place_sixel_image(
     terminal: &mut Terminal,
     image: image41::DecodedImage,
-    transparent: bool,
+    patch_size: (u32, u32),
+    plan: crate::image::SixelPlan,
 ) {
-    let Some(((row, col), image_rows)) = sixel_placement(terminal, (image.width, image.height))
-    else {
+    use crate::image::SixelPlan;
+    let Some(((row, col), image_rows)) = sixel_placement(terminal, patch_size) else {
         return;
     };
     let dirty_before = snapshot_dirty::snapshot_dirty_baseline(terminal);
     let limit = terminal.protocol.limits.inline_graphics_decoded_bytes;
-    let size = (image.width, image.height);
-    let (image, (display_width, display_height)) = if transparent {
-        let Some(retained) =
-            crate::image::retain_sixel_patch(&mut terminal.active, image, limit, (row, col))
-        else {
-            return;
-        };
-        retained
-    } else {
-        let Some(image) = crate::image::retain_inline_replacement(
+    let (display_width, display_height) = (image.width, image.height);
+    let retained = match plan {
+        SixelPlan::Replace => crate::image::retain_inline_replacement(
             &mut terminal.active,
             image,
             limit,
             (row, col),
             image_rows as usize,
             terminal.cell_height,
-        ) else {
-            return;
-        };
-        (image, size)
+        ),
+        SixelPlan::Overlay | SixelPlan::Composite { .. } => {
+            if let SixelPlan::Composite { id, .. } = plan {
+                terminal.active.images.remove(&id);
+            }
+            terminal.active.inline_image_budget.retain(image, limit)
+        }
+    };
+    let Some(image) = retained else {
+        return;
     };
 
     let id = terminal.images.next_image_id;

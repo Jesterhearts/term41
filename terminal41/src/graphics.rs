@@ -1088,13 +1088,40 @@ mod tests {
             let raster =
                 image41::sixel::measure_sixel(params, b"\"2;1;2;1@", 16, term.palette.bg).unwrap();
             term.process(b"\x1b[1;2H");
-            assert!(!crate::apply::sixel_fits(&term.inner, &raster));
+            assert!(crate::apply::sixel_plan(&term.inner, &raster).is_none());
             term.process(b"\x1b[H");
-            assert!(crate::apply::sixel_fits(&term.inner, &raster));
+            let plan = crate::apply::sixel_plan(&term.inner, &raster).unwrap();
+            assert!(plan.same_source(&crate::apply::sixel_plan(&term.inner, &raster).unwrap()));
             let held = term.active.images.values().next().unwrap().image.clone();
-            assert!(!crate::apply::sixel_fits(&term.inner, &raster));
+            assert!(crate::apply::sixel_plan(&term.inner, &raster).is_none());
             drop(held);
         }
+    }
+
+    #[test]
+    fn transparent_sixel_rechecks_the_base_after_rendering() {
+        let mut term = TestTerm::new(10, 8, 0, 1, 1);
+        let mut parser = vtepp::Parser::new();
+        let Some(vtepp::Action::Hook { params, .. }) = parser.parse(b"\x1bP7;1q").next() else {
+            panic!("expected a sixel hook");
+        };
+        let raster = image41::sixel::measure_sixel(params, b"?@", 16, term.palette.bg).unwrap();
+        let plan = |term: &TestTerm| crate::apply::sixel_plan(&term.inner, &raster).unwrap();
+        let empty = plan(&term);
+        term.process(b"\x1bP7;1q@A\x1b\\\x1b[H");
+        let original = plan(&term);
+        assert!(!empty.same_source(&original));
+        let rendered = crate::image::render_sixel(raster.clone(), &original).unwrap();
+        term.process(b"\x1bP7;1qA@\x1b\\\x1b[H");
+        let retry =
+            crate::apply::try_place_sixel(&mut term.inner, &raster, rendered, original).unwrap();
+        assert!(retry.same_source(&plan(&term)));
+        let rendered = crate::image::render_sixel(raster.clone(), &retry).unwrap();
+        term.protocol.limits.inline_graphics_decoded_bytes = 16;
+        let base = term.active.images.values().next().unwrap().clone();
+        assert!(crate::apply::try_place_sixel(&mut term.inner, &raster, rendered, retry).is_none());
+        assert!(term.active.images.contains_key(&base.id));
+        assert_eq!(term.cursor(), (0, 0));
     }
 
     #[test]

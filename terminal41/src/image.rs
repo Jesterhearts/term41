@@ -1261,142 +1261,178 @@ fn sixel_patch_base(
     })
 }
 
-fn sixel_composite_size(
-    placed: &PlacedImage,
-    (width, height): (u32, u32),
-    used: usize,
-    limit: usize,
-) -> Option<((u32, u32), usize)> {
-    let PlacedImageData::Inline(old) = &placed.image else {
-        return None;
-    };
-    placed.sixel_geometry?;
-    let width = width.max(old.image.width);
-    let height = height.max(placed.display_height);
-    let required = usize::try_from(u64::from(width) * u64::from(height))
-        .ok()?
-        .checked_mul(4)?;
-    let reclaimable = if Arc::strong_count(old) == 1 {
-        old.bytes
-    } else {
-        0
-    };
-    (used.saturating_sub(reclaimable).checked_add(required)? <= limit)
-        .then_some(((width, height), required))
+pub(super) enum SixelPlan {
+    Replace,
+    Overlay,
+    Composite {
+        id: u64,
+        base: DecodedImage,
+        visible: std::ops::Range<usize>,
+        size: (u32, u32),
+        required: usize,
+    },
 }
 
-pub(super) fn sixel_fits(
+pub(super) fn sixel_plan(
     screen: &Screen,
     raster: &image41::sixel::SixelRaster<'_>,
     limit: usize,
     anchor: (usize, u32),
     rows: usize,
     cell_height: u32,
-) -> bool {
+) -> Option<SixelPlan> {
     if !raster.transparent() {
-        return replacement_fits(screen, raster.bytes(), limit, anchor, rows, cell_height);
+        return replacement_fits(screen, raster.bytes(), limit, anchor, rows, cell_height)
+            .then_some(SixelPlan::Replace);
     }
     let used = screen.inline_image_budget.0.bytes.load(Ordering::Relaxed);
+    if let Some(placed) = sixel_patch_base(screen, anchor)
+        && let Some(plan) = composite_plan(placed, raster.size(), used, limit)
+    {
+        return Some(plan);
+    }
     used.checked_add(raster.bytes())
         .is_some_and(|total| total <= limit)
-        || sixel_patch_base(screen, anchor)
-            .and_then(|base| sixel_composite_size(base, raster.size(), used, limit))
-            .is_some()
+        .then_some(SixelPlan::Overlay)
 }
 
-pub(super) fn retain_sixel_patch(
-    screen: &mut Screen,
-    mut patch: DecodedImage,
+fn composite_plan(
+    placed: &PlacedImage,
+    patch_size: (u32, u32),
+    used: usize,
     limit: usize,
-    anchor: (usize, u32),
-) -> Option<(PlacedImageData, (u32, u32))> {
-    let size = (patch.width, patch.height);
-    let budget = &screen.inline_image_budget;
-    let previous = sixel_patch_base(screen, anchor);
-    let composite = previous.and_then(|placed| {
-        let PlacedImageData::Inline(old) = &placed.image else {
-            return None;
-        };
-        let geometry = placed.sixel_geometry?;
-        let [old_frame] = &*old.image.frames else {
-            return None;
-        };
-        let [patch_frame] = &*patch.frames else {
-            return None;
-        };
-        let (old_width, old_height) = (old.image.width, placed.display_height);
-        let bytes = |width, height| {
-            usize::try_from(u64::from(width) * u64::from(height))
-                .ok()?
-                .checked_mul(4)
-        };
-        if geometry.clipped_top_px.saturating_add(old_height) > old.image.height
-            || old_frame.pixels.len() != bytes(old_width, old.image.height)?
-            || patch_frame.pixels.len() != bytes(patch.width, patch.height)?
-        {
-            return None;
-        }
-        let used = budget.0.bytes.load(Ordering::Relaxed);
-        let ((width, height), required) = sixel_composite_size(placed, size, used, limit)?;
-        let old_stride = bytes(old_width, 1)?;
-        let old_start = bytes(old_width, geometry.clipped_top_px)?;
-        let old_end = bytes(old_width, geometry.clipped_top_px + old_height)?;
-        let old_pixels = &old_frame.pixels[old_start..old_end];
-        if (width, height) == size {
-            let patch_stride = bytes(width, 1)?;
-            for (dest, source) in Arc::make_mut(&mut patch.frames)[0]
-                .pixels
-                .chunks_exact_mut(patch_stride)
-                .zip(old_pixels.chunks_exact(old_stride))
-            {
-                for (dest, source) in dest
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(source.as_chunks::<4>().0)
-                {
-                    if dest[3] == 0 {
-                        *dest = *source;
-                    }
-                }
-            }
-            Some((placed.id, size, None))
-        } else {
-            let stride = bytes(width, 1)?;
-            let mut pixels = vec![0; required];
-            for (dest, source) in pixels
-                .chunks_exact_mut(stride)
-                .zip(old_pixels.chunks_exact(old_stride))
-            {
-                dest[..old_stride].copy_from_slice(source);
-            }
-            for (dest, source) in pixels
-                .chunks_exact_mut(stride)
-                .zip(patch_frame.pixels.chunks_exact(bytes(patch.width, 1)?))
-            {
-                for (dest, source) in dest
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(source.as_chunks::<4>().0)
-                {
-                    if source[3] != 0 {
-                        *dest = *source;
-                    }
-                }
-            }
-            Some((
-                placed.id,
-                (width, height),
-                Some(DecodedImage::single_frame(width, height, pixels)),
-            ))
-        }
-    });
-    if let Some((id, size, composed)) = composite {
-        screen.images.remove(&id);
-        return Some((budget.retain(composed.unwrap_or(patch), limit)?, size));
+) -> Option<SixelPlan> {
+    let PlacedImageData::Inline(old) = &placed.image else {
+        return None;
+    };
+    let geometry = placed.sixel_geometry?;
+    let [old_frame] = &*old.image.frames else {
+        return None;
+    };
+    let (old_width, old_height) = (old.image.width, placed.display_height);
+    let bytes = |width, height| {
+        usize::try_from(u64::from(width) * u64::from(height))
+            .ok()?
+            .checked_mul(4)
+    };
+    let bottom = geometry.clipped_top_px.checked_add(old_height)?;
+    if old_width == 0
+        || bottom > old.image.height
+        || old_frame.pixels.len() != bytes(old_width, old.image.height)?
+    {
+        return None;
     }
-    Some((budget.retain(patch, limit)?, size))
+    let size = (patch_size.0.max(old_width), patch_size.1.max(old_height));
+    let required = bytes(size.0, size.1)?;
+    let reclaimable = if Arc::strong_count(old) == 1 {
+        old.bytes
+    } else {
+        0
+    };
+    if used.saturating_sub(reclaimable).checked_add(required)? > limit {
+        return None;
+    }
+    Some(SixelPlan::Composite {
+        id: placed.id,
+        // Share only the frames so the budget can still reclaim the placement.
+        base: old.image.clone(),
+        visible: bytes(old_width, geometry.clipped_top_px)?..bytes(old_width, bottom)?,
+        size,
+        required,
+    })
+}
+
+impl SixelPlan {
+    pub(super) fn same_source(
+        &self,
+        current: &Self,
+    ) -> bool {
+        match (self, current) {
+            (Self::Replace, Self::Replace) | (Self::Overlay, Self::Overlay) => true,
+            (
+                Self::Composite {
+                    id, base, visible, ..
+                },
+                Self::Composite {
+                    id: new_id,
+                    base: new_base,
+                    visible: new_visible,
+                    ..
+                },
+            ) => {
+                id == new_id
+                    && visible == new_visible
+                    && base.width == new_base.width
+                    && Arc::ptr_eq(&base.frames, &new_base.frames)
+            }
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn render_sixel(
+    raster: image41::sixel::SixelRaster<'_>,
+    plan: &SixelPlan,
+) -> Option<DecodedImage> {
+    let mut patch = raster.render()?;
+    let SixelPlan::Composite {
+        base,
+        visible,
+        size,
+        required,
+        ..
+    } = plan
+    else {
+        return Some(patch);
+    };
+    let (width, height) = *size;
+    let old_stride = base.width as usize * 4;
+    let old_pixels = &base.frames[0].pixels[visible.clone()];
+    let patch_stride = patch.width as usize * 4;
+    if *size == (patch.width, patch.height) {
+        for (dest, source) in Arc::make_mut(&mut patch.frames)[0]
+            .pixels
+            .chunks_exact_mut(patch_stride)
+            .zip(old_pixels.chunks_exact(old_stride))
+        {
+            for (dest, source) in dest
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(source.as_chunks::<4>().0)
+            {
+                if dest[3] == 0 {
+                    *dest = *source;
+                }
+            }
+        }
+        Some(patch)
+    } else {
+        let stride = width as usize * 4;
+        let mut pixels = vec![0; *required];
+        for (dest, source) in pixels
+            .chunks_exact_mut(stride)
+            .zip(old_pixels.chunks_exact(old_stride))
+        {
+            dest[..old_stride].copy_from_slice(source);
+        }
+        for (dest, source) in pixels
+            .chunks_exact_mut(stride)
+            .zip(patch.frames[0].pixels.chunks_exact(patch_stride))
+        {
+            for (dest, source) in dest
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(source.as_chunks::<4>().0)
+            {
+                if source[3] != 0 {
+                    *dest = *source;
+                }
+            }
+        }
+        Some(DecodedImage::single_frame(width, height, pixels))
+    }
 }
 
 pub(super) fn retain_iterm_replacement(

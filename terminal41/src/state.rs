@@ -539,7 +539,8 @@ impl Terminal {
         &mut self,
         image: image41::DecodedImage,
     ) {
-        crate::apply::place_sixel_image(self, image, false);
+        let size = (image.width, image.height);
+        crate::apply::place_sixel_image(self, image, size, crate::image::SixelPlan::Replace);
         self.settle_scrollback();
     }
 

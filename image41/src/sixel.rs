@@ -46,6 +46,7 @@ impl RasterExtent {
 }
 
 /// Validated raster dimensions and the immutable payload that produced them.
+#[derive(Clone)]
 pub struct SixelRaster<'a> {
     string: &'a [u8],
     background: Srgba<u8>,
