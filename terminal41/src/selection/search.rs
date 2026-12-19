@@ -20,6 +20,10 @@ use crate::Screen;
 use crate::Viewport;
 use crate::screen;
 
+// 192 KiB of retained spans and at most as much scratch space for a wide row.
+const MATCH_LIMIT: usize = 8192;
+const MATCH_BATCH: usize = 1024;
+
 pub(crate) fn scan_deadline() -> Instant {
     Instant::now() + Duration::from_millis(1)
 }
@@ -59,8 +63,9 @@ pub struct SearchState {
     pub active: bool,
     /// Typed query. Empty query produces no matches.
     pub query: String,
-    /// All matches in document order.
+    /// The first 8192 matches in document order, or fewer while scanning.
     pub matches: VecDeque<MatchSpan>,
+    first_omitted: Option<MatchSpan>,
     /// Index of the "focused" match - the one `next`/`prev` cycle from,
     /// and the one the viewport scrolls to. Ignored when `matches` is empty.
     pub active_idx: usize,
@@ -83,6 +88,11 @@ pub struct SearchState {
 }
 
 impl SearchState {
+    /// Whether further matches were omitted from navigation and highlighting.
+    pub fn truncated(&self) -> bool {
+        self.first_omitted.is_some()
+    }
+
     /// Create an inactive empty search state.
     pub fn new() -> Self {
         Self::default()
@@ -184,6 +194,36 @@ impl SearchState {
         self.results_pending
     }
 
+    fn repair_truncated_prefix(
+        &mut self,
+        layout: &SearchLayout,
+    ) {
+        let Some(omitted) = self.first_omitted else {
+            return;
+        };
+        // Later edits cannot change the retained prefix. Eviction can remove
+        // the first omitted match even when all retained hits are archived.
+        self.dirty_rows.truncate(
+            self.dirty_rows
+                .partition_point(|range| range.start <= omitted.end_row),
+        );
+        let evicted = omitted.row < layout.first
+            || (layout.active_start..layout.active_base).contains(&omitted.row)
+            || omitted.end_row >= layout.end;
+        if self.matches.len() == MATCH_LIMIT && !evicted && self.dirty_rows.is_empty() {
+            return;
+        }
+        self.first_omitted = None;
+        let start = self
+            .dirty_rows
+            .front()
+            .map_or(omitted.end_row, |range| range.start);
+        self.dirty_rows.clear();
+        if start < layout.end {
+            self.queue_rows(start..layout.end);
+        }
+    }
+
     pub(crate) fn refresh_if_dirty(
         &mut self,
         screen: &Screen,
@@ -200,6 +240,7 @@ impl SearchState {
             return false;
         }
         let old_idx = self.active_idx;
+        let was_truncated = self.truncated();
         let layout = SearchLayout::new(screen, viewport, on_alt_screen);
         let focused = if self.results_pending {
             self.scan_focus
@@ -218,6 +259,7 @@ impl SearchState {
         }
         if screen_changed || self.restart {
             self.restart = false;
+            self.first_omitted = None;
             changed |= !self.matches.is_empty();
             self.matches.clear();
             self.dirty_rows.clear();
@@ -256,18 +298,43 @@ impl SearchState {
             }
         }
         changed |= replace_matches(&mut self.matches, layout.end..u64::MAX, Vec::new());
+        self.repair_truncated_prefix(&layout);
         loop {
             self.prepare_scan(&layout);
             let Some(scan) = &mut self.scan else {
                 break;
             };
-            let Some((rows, matches)) =
-                scan.advance(&self.query, screen, viewport, &layout, deadline)
-            else {
+            let Some((rows, matches)) = scan.advance(
+                &self.query,
+                screen,
+                viewport,
+                &layout,
+                &self.matches,
+                deadline,
+            ) else {
                 break;
             };
             let end = rows.end;
+            let prefix = self
+                .matches
+                .partition_point(|span| span.end_row < rows.start);
+            let suffix = self.matches.partition_point(|span| span.end_row < end);
+            if prefix + matches.len() + (self.matches.len() - suffix) > MATCH_LIMIT {
+                // New hits displaced the old suffix. Continue scanning in order
+                // so edits there cannot leave a stale truncation marker.
+                self.matches.truncate(suffix);
+                scan.end = layout.end;
+                scan.done = end >= layout.end;
+                changed = true;
+            }
             changed |= replace_matches(&mut self.matches, rows, matches);
+            if let Some(span) = scan.first_omitted {
+                self.first_omitted = Some(span);
+                self.scan = None;
+                self.tail = None;
+                self.dirty_rows.clear();
+                break;
+            }
             let done = scan.done;
             if done {
                 self.tail = scan.tail.take();
@@ -275,7 +342,7 @@ impl SearchState {
             }
             // Following a wrapped line can cover later queued edits too.
             self.discard_before(end);
-            if !done || deadline.is_some_and(|time| Instant::now() >= time) {
+            if deadline.is_some_and(|time| !done || Instant::now() >= time) {
                 break;
             }
         }
@@ -294,7 +361,11 @@ impl SearchState {
         };
         self.scan_focus = focused.filter(|_| pending);
         let pending_changed = std::mem::replace(&mut self.results_pending, pending) != pending;
-        changed || pending_changed || old_idx != self.active_idx
+        // Partial results are hidden. Rebuilding every snapshot row for each
+        // batch would only repaint the same pending search.
+        pending_changed
+            || (!pending
+                && (changed || old_idx != self.active_idx || was_truncated != self.truncated()))
     }
 }
 
@@ -318,6 +389,11 @@ fn replace_matches(
     // Only an interior edit needs to move the surviving matches aside.
     matches.drain(start..end);
     if !replacement.is_empty() {
+        // Irregular batch sizes can otherwise double capacity past the limit.
+        if matches.len() + replacement.len() > matches.capacity() {
+            let capacity = (matches.len() + replacement.len()).next_power_of_two();
+            matches.reserve_exact(capacity - matches.len());
+        }
         let tail = matches.len() - start;
         matches.rotate_right(tail);
         matches.extend(replacement);
@@ -699,13 +775,22 @@ fn recompute_matches(
     let layout = SearchLayout::new(screen, viewport, search.on_alt_screen);
     search.active_base = layout.active_base;
     let mut scan = SearchScan::new(&search.query, layout.first..layout.end, false);
-    if let Some((_, matches)) = scan.advance(&search.query, screen, viewport, &layout, None) {
+    if let Some((_, matches)) = scan.advance(
+        &search.query,
+        screen,
+        viewport,
+        &layout,
+        &search.matches,
+        None,
+    ) {
         search.matches = matches.into();
+        search.first_omitted = scan.first_omitted;
         search.tail = scan.tail;
     }
 }
 
 fn reset_scan(search: &mut SearchState) {
+    search.first_omitted = None;
     search.restart = false;
     search.dirty_rows.clear();
     search.scan = None;
@@ -800,6 +885,7 @@ struct SearchScan {
     end: u64,
     rewind: bool,
     done: bool,
+    first_omitted: Option<MatchSpan>,
     matcher: QueryMatcher,
     tail: Option<WrappedTail>,
 }
@@ -815,6 +901,7 @@ impl SearchScan {
             end: rows.end,
             rewind,
             done: false,
+            first_omitted: None,
             matcher: QueryMatcher::new(query.as_bytes()),
             tail: None,
         }
@@ -826,6 +913,7 @@ impl SearchScan {
         screen: &Screen,
         viewport: &Viewport,
         layout: &SearchLayout,
+        existing: &VecDeque<MatchSpan>,
         deadline: Option<Instant>,
     ) -> Option<(Range<u64>, Vec<MatchSpan>)> {
         let expired = || deadline.is_some_and(|time| Instant::now() >= time);
@@ -857,6 +945,7 @@ impl SearchScan {
             self.rewind = false;
         }
         let start = self.next;
+        let limit = MATCH_LIMIT - existing.partition_point(|span| span.end_row < start);
         let mut matches = Vec::new();
         for (base, rows, local) in layout.blocks(screen, start) {
             let first = self.next.max(base);
@@ -872,7 +961,9 @@ impl SearchScan {
                 }
             }
             for id in first..last {
-                if self.next > start && expired() {
+                if self.next > start
+                    && (expired() || (deadline.is_some() && matches.len() >= MATCH_BATCH))
+                {
                     return Some((start..self.next, matches));
                 }
                 let index = local.start + (id - base) as usize;
@@ -883,8 +974,18 @@ impl SearchScan {
                     });
                 }
                 let row = &rows[index];
-                self.matcher
-                    .scan_row(query.as_bytes(), id, row, viewport.cols, &mut matches);
+                if let Some(span) = self.matcher.scan_row(
+                    query.as_bytes(),
+                    id,
+                    row,
+                    viewport.cols,
+                    &mut matches,
+                    limit,
+                ) {
+                    self.first_omitted = Some(span);
+                    self.done = true;
+                    return Some((start..layout.end, matches));
+                }
                 self.next = id + 1;
                 if !row.wrapped || self.next == last {
                     self.matcher.clear();
@@ -929,6 +1030,7 @@ impl QueryMatcher {
         self.matched.clear();
     }
 
+    /// Return the first match that does not fit in the index.
     fn scan_row(
         &mut self,
         query: &[u8],
@@ -936,7 +1038,8 @@ impl QueryMatcher {
         row: &Row,
         cols: u32,
         matches: &mut Vec<MatchSpan>,
-    ) {
+        limit: usize,
+    ) -> Option<MatchSpan> {
         let cells = searchable_cells(row, cols);
         for (col, cell) in cells.iter().enumerate() {
             // A match must cover a contiguous selection of visible text.
@@ -962,16 +1065,21 @@ impl QueryMatcher {
                     while cells.get(end_col + 1).is_some_and(SmolStr::is_empty) {
                         end_col += 1;
                     }
-                    matches.push(MatchSpan {
+                    let span = MatchSpan {
                         row: start.row,
                         start_col: start.col,
                         end_col: end_col as u32,
                         end_row: id,
-                    });
+                    };
+                    if matches.len() == limit {
+                        return Some(span);
+                    }
+                    matches.push(span);
                     self.clear();
                 }
             }
         }
+        None
     }
 }
 
@@ -1046,6 +1154,7 @@ mod tests {
         term.update_search(SearchAction::Append("x"));
         term.refresh_search_matches(None);
         assert_eq!(term.search.matches.len(), 8192);
+        assert!(!term.search.truncated());
         assert!(term.search.matches.capacity() >= 8192);
 
         term.update_search(SearchAction::Close);
@@ -1055,6 +1164,112 @@ mod tests {
             crate::selection::selection_text(term.selection(), term.active()).as_deref(),
             Some("x")
         );
+    }
+
+    #[test]
+    fn dense_search_limits_navigation_and_exposes_truncation() {
+        let mut term = TestTerm::new(100, 4, 100, 16, 8);
+        term.process(format!("{}\r\n", "x".repeat(100)).repeat(90).as_bytes());
+        term.scroll_viewport_up(u32::MAX);
+        term.open_search();
+        term.update_search_with_deadline(SearchAction::Append("x"), Instant::now());
+        term.update_search_with_deadline(SearchAction::Previous, Instant::now());
+        assert!(term.search.results_pending());
+        term.refresh_search_matches(None);
+        assert_eq!(term.search.matches.len(), MATCH_LIMIT);
+        assert!(term.search.matches.capacity() <= MATCH_LIMIT);
+        assert_eq!(term.search.active_idx, MATCH_LIMIT - 1);
+        assert_eq!(term.search.matches.back().unwrap().end_col, 91);
+        let (mut publisher, mut output) = crate::terminal_snapshot_buffer(&mut term.inner);
+        crate::publish_terminal_snapshot(&mut term.inner, &mut publisher);
+        output.update();
+        let bar = output.read().search.as_ref().unwrap();
+        assert!(bar.truncated);
+        assert_eq!(bar.match_count, MATCH_LIMIT);
+        term.update_search(SearchAction::Next);
+        assert_eq!(term.search.active_idx, 0);
+        term.update_search(SearchAction::Append("y"));
+        term.refresh_search_matches(None);
+        assert!(!term.search.truncated());
+        assert!(term.search.matches.is_empty());
+    }
+
+    #[test]
+    fn archived_matches_lose_truncation_when_only_the_extra_hit_is_erased() {
+        let mut term = TestTerm::new(128, 4, 64, 16, 8);
+        term.process(format!("{}\r\n", "x".repeat(128)).repeat(64).as_bytes());
+        term.process(b"\x1b]133;A\x07x");
+        term.open_search();
+        term.update_search(SearchAction::Append("x"));
+        term.refresh_search_matches(None);
+        assert!(term.search.truncated());
+        assert_eq!(term.search.matches.len(), MATCH_LIMIT);
+        term.process(b"\r\x1b[2K");
+        term.refresh_search_matches(None);
+        assert!(!term.search.truncated());
+        assert_eq!(term.search.matches.len(), MATCH_LIMIT);
+        let mut reference = SearchState::new();
+        open_search(&mut reference);
+        let _ = search_append(&mut reference, term.active(), term.viewport(), "x");
+        assert_eq!(term.search.matches, reference.matches);
+
+        // Scrolling past the history limit can evict the archived hits too.
+        term.process("\r\n".repeat(68).as_bytes());
+        term.refresh_search_matches(None);
+        recompute_matches(&mut reference, term.active(), term.viewport());
+        assert!(reference.matches.is_empty());
+        assert_eq!(term.search.matches, reference.matches);
+        assert!(!term.search.truncated());
+    }
+
+    #[test]
+    fn inserting_matches_can_displace_an_unchanged_suffix() {
+        let mut term = TestTerm::new(128, 6, 64, 16, 8);
+        let line = format!("{}\r\n", "x".repeat(128));
+        term.process(line.repeat(60).as_bytes());
+        term.process(b"\r\n");
+        term.process(line.repeat(4).as_bytes());
+        term.open_search();
+        term.update_search(SearchAction::Append("x"));
+        term.refresh_search_matches(None);
+        assert_eq!(term.search.matches.len(), MATCH_LIMIT);
+        assert!(!term.search.truncated());
+
+        term.process(b"\x1b[1;1Hx");
+        term.refresh_search_matches(None);
+        assert!(!term.search.results_pending());
+        assert!(term.search.truncated());
+        assert_eq!(term.search.matches.len(), MATCH_LIMIT);
+        assert_eq!(term.search.matches.back().unwrap().end_col, 126);
+    }
+
+    #[test]
+    fn dense_search_refills_after_edits_and_eviction() {
+        let mut term = TestTerm::new(100, 4, 80, 16, 8);
+        term.process(format!("{}\r\n", "x".repeat(100)).repeat(83).as_bytes());
+        term.open_search();
+        term.update_search(SearchAction::Append("x"));
+        term.refresh_search_matches(None);
+        assert!(term.search.truncated());
+        for edit in [
+            b"\x1b[4;1Hxxx".as_slice(),
+            b"\x1b[1;1H\x1b[2K",
+            b"\x1b[2;1H\x1b[2K",
+            &[b'x'; 100],
+            b"\x1b[4;1H\r\n",
+        ] {
+            term.process(edit);
+            term.refresh_search_matches(Some(Instant::now()));
+            term.refresh_search_matches(None);
+            let mut reference = SearchState::new();
+            open_search(&mut reference);
+            let _ = search_append(&mut reference, term.active(), term.viewport(), "x");
+            assert_eq!(term.search.matches, reference.matches);
+            assert_eq!(term.search.truncated(), reference.truncated());
+            assert!(term.search.matches.capacity() <= MATCH_LIMIT);
+        }
+        assert!(term.active.grid.total_popped > 0);
+        assert!(!term.search.truncated());
     }
 
     #[test]

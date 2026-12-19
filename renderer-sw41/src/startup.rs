@@ -1912,6 +1912,7 @@ mod tests {
             snap.search = Some(terminal41::SearchSnapshot {
                 query: query.to_owned(),
                 pending: false,
+                truncated: false,
                 match_count: 1,
                 active_idx: 0,
             });
@@ -2493,6 +2494,7 @@ mod tests {
         snap.search = Some(terminal41::SearchSnapshot {
             query: "z".into(),
             pending: false,
+            truncated: false,
             active_idx: 0,
             match_count: 1,
         });

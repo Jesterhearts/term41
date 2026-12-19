@@ -134,6 +134,8 @@ impl RowSnapshot {
 pub struct SearchSnapshot {
     pub query: String,
     pub pending: bool,
+    /// More matches exist beyond the navigable prefix.
+    pub truncated: bool,
     pub match_count: usize,
     pub active_idx: usize,
 }
@@ -525,6 +527,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
     let search = search_state(&terminal.search).map(|s| SearchSnapshot {
         query: s.query.clone(),
         pending: s.results_pending(),
+        truncated: s.truncated(),
         match_count: if s.results_pending() {
             0
         } else {

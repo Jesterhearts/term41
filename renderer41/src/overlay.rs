@@ -393,6 +393,7 @@ pub fn search_bar(
         _ if search.pending => "  (searching...)".to_owned(),
         0 if search.query.is_empty() => String::new(),
         0 => "  (no match)".to_owned(),
+        count if search.truncated => format!("  ({}/{count}+)", search.active_idx + 1),
         count => format!("  ({}/{count})", search.active_idx + 1),
     };
     let caret_x = (prefix.len() + field.caret_col) as f32 * layout.cell_w;
