@@ -140,7 +140,12 @@ pub(super) fn split_osc(payload: &[u8]) -> (&[u8], &[u8]) {
 
 fn is_metadata_character(ch: char) -> bool {
     !ch.is_control()
-        && CodePointMapData::<GeneralCategory>::new().get(ch) != GeneralCategory::Format
+        && !matches!(
+            CodePointMapData::<GeneralCategory>::new().get(ch),
+            GeneralCategory::Format
+                | GeneralCategory::LineSeparator
+                | GeneralCategory::ParagraphSeparator
+        )
 }
 
 pub(crate) fn bounded_metadata(
@@ -1043,6 +1048,31 @@ mod tests {
         let mut term = osc_terminal_with_clipboard();
         dispatch_osc(&mut term, b"0;hello");
         assert_eq!(term.metadata.current_title.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn osc_metadata_excludes_line_and_paragraph_separators() {
+        for separator in ['\u{2028}', '\u{2029}'] {
+            let mut term = osc_terminal_with_clipboard();
+            dispatch_osc(&mut term, format!("2;build {separator}done").as_bytes());
+            assert_eq!(term.metadata.current_title.as_deref(), Some("build done"));
+
+            dispatch_osc(&mut term, b"8;;https://example.com");
+            assert!(term.active.current_hyperlink.is_some());
+            dispatch_osc(
+                &mut term,
+                format!("8;;https://example.com/a{separator}b").as_bytes(),
+            );
+            assert!(term.active.current_hyperlink.is_none());
+
+            dispatch_osc(&mut term, b"633;A");
+            dispatch_osc(&mut term, format!("633;E;echo a{separator}b").as_bytes());
+            assert!(
+                term.metadata.command_metas[&0]
+                    .untrusted_command_line
+                    .is_none()
+            );
+        }
     }
 
     #[test]
@@ -1959,11 +1989,15 @@ mod process_tests {
 
     #[cfg(unix)]
     #[test]
-    fn directory_reports_with_nul_leave_terminal_cwd_unchanged() {
+    fn directory_reports_with_nul_or_unicode_line_breaks_leave_terminal_cwd_unchanged() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b]7;file:///tmp/initial\x07");
         for report in [
             b"\x1b]7;file:///tmp/bad%00path\x07".as_slice(),
+            b"\x1b]7;file:///tmp/bad%E2%80%A8path\x07",
+            b"\x1b]7;file:///tmp/bad%E2%80%A9path\x07",
+            "\x1b]633;P;Cwd=/tmp/bad\u{2028}path\x07".as_bytes(),
+            "\x1b]633;P;Cwd=/tmp/bad\u{2029}path\x07".as_bytes(),
             b"\x1b]633;P;Cwd=/tmp/bad\0path\x07",
             b"\x1b]1337;CurrentDir=/tmp/bad\0path\x07",
             b"\x1b]1337;CurrentDir=file:///tmp/bad%00path\x07",
