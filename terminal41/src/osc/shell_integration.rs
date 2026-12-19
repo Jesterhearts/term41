@@ -123,6 +123,7 @@ impl std::fmt::Debug for ShellPromptTrust {
 pub(crate) enum MarkerObservation {
     Ignore,
     Apply,
+    AuthenticatedPromptStart,
     AuthenticatedFinish(i32),
 }
 
@@ -278,6 +279,9 @@ impl ShellPromptTrust {
                     self.fish_execution_allows_history = None;
                     self.directory = None;
                     self.history = None;
+                    if serial.is_some() {
+                        return MarkerObservation::AuthenticatedPromptStart;
+                    }
                 }
             }
             Some(ShellIntegrationAction::OutputStart) => {

@@ -205,6 +205,9 @@ pub(crate) fn apply(
         ) {
             MarkerObservation::Ignore => return dispatch::PendingApplication::None,
             MarkerObservation::Apply => {}
+            MarkerObservation::AuthenticatedPromptStart => {
+                terminal.kitty_keyboard.clear_main_stack();
+            }
             MarkerObservation::AuthenticatedFinish(exit) => {
                 effects.command_finished = Some(exit);
                 crate::osc::shell_integration::record_authenticated_finish(

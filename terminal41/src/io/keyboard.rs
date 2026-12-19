@@ -91,6 +91,11 @@ impl KittyKeyboardState {
         self.alternate_screen = alternate_screen;
     }
 
+    /// Discard modes left behind by programs that exited without popping them.
+    pub(crate) fn clear_main_stack(&mut self) {
+        self.stacks[0].clear();
+    }
+
     /// `CSI > flags u`. Pushes a new entry. Trims the bottom of the stack
     /// once we exceed the internal stack cap so a runaway pusher can't grow
     /// memory.
@@ -244,6 +249,37 @@ mod integration_tests {
         term.process(b"\x1b[?0u");
         assert!(term.take_pending_output().is_empty());
         assert_eq!(term.kitty_keyboard.current().bits(), 3);
+    }
+
+    #[test]
+    fn authenticated_prompt_clears_only_the_main_stack() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("local"));
+        let start = b"\x1b]133;A;term41=local;bash=1\x07";
+        term.process(b"\x1b[>1u\x1b[>3u\x1b[?1049h\x1b[>2u");
+        term.process(start);
+        term.process(b"\x1b[?1049l\x1b[?u");
+        assert_eq!(term.take_pending_output(), b"\x1b[?3u");
+
+        term.process(start);
+        term.process(b"\x1b[?u\x1b[<u\x1b[?u\x1b[?1049h\x1b[?u");
+        assert_eq!(term.take_pending_output(), b"\x1b[?0u\x1b[?0u\x1b[?2u");
+    }
+
+    #[test]
+    fn untrusted_starts_and_prompt_redraws_preserve_keyboard_flags() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("local"));
+        term.process(b"\x1b[>3u\x1b]133;A\x07\x1b]133;A;term41=wrong;bash=1\x07");
+        assert_eq!(term.kitty_keyboard.current().bits(), 3);
+
+        let start = b"\x1b]133;A;term41=local;bash=1\x07";
+        term.process(start);
+        term.process(b"\x1b[>2u\x1b]133;B;term41=local\x07");
+        term.process(start);
+        assert_eq!(term.kitty_keyboard.current().bits(), 2);
+        term.process(b"\x1b]133;A;term41=local;bash=2\x07");
+        assert!(term.kitty_keyboard.current().is_empty());
     }
 
     #[test]
