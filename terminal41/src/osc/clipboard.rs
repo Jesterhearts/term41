@@ -10,6 +10,9 @@ use crate::io::clipboard::ClipboardReads;
 use crate::io::clipboard::ClipboardRequest;
 use crate::io::clipboard::queue_clipboard_approval;
 
+// Decoding is one parser action, even with automatic approval.
+const MAX_ENCODED_WRITE_BYTES: usize = 1024 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum ClipboardAction {
     Read {
@@ -57,8 +60,8 @@ pub(super) fn parse(
     if permissions.write == PermissionPolicy::Deny {
         return None;
     }
-    if permissions.write == PermissionPolicy::Ask && pd.len() > 1024 * 1024 {
-        debug!("Clipboard write exceeds the approval payload limit");
+    if pd.len() > MAX_ENCODED_WRITE_BYTES {
+        debug!("Clipboard write exceeds the OSC 52 payload limit");
         return None;
     }
     let decoded = decode_osc52(pd)?;
@@ -157,6 +160,9 @@ fn resolve_selectors(pc: &[u8]) -> Vec<ClipboardKind> {
 /// Base64 decode with whitespace stripping. Some apps fold long payloads
 /// with embedded newlines, and xterm tolerates that.
 fn decode_osc52(data: &[u8]) -> Option<Vec<u8>> {
+    if !data.iter().any(u8::is_ascii_whitespace) {
+        return BASE64.decode(data).ok();
+    }
     let filtered: Vec<u8> = data
         .iter()
         .copied()
@@ -169,6 +175,23 @@ fn decode_osc52(data: &[u8]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn automatic_and_prompted_writes_share_the_encoded_limit() {
+        let mut payload = b"c;".to_vec();
+        payload.extend_from_slice(&b"YWJj".repeat(MAX_ENCODED_WRITE_BYTES / 4));
+        for write in [PermissionPolicy::Allow, PermissionPolicy::Ask] {
+            let permissions = ClipboardPermissions {
+                write,
+                ..Default::default()
+            };
+            assert!(parse(&payload, &permissions).is_some());
+            payload.push(b' ');
+            assert!(parse(&payload, &permissions).is_none());
+            payload.pop();
+        }
+        assert_eq!(decode_osc52(b"YW\nJj").unwrap(), b"abc");
+    }
 
     #[test]
     fn osc_52_read_uses_the_first_requested_selection() {

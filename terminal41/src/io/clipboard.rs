@@ -30,6 +30,8 @@ const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 // host generates more replies than we can hold while waiting.
 const MAX_DEFERRED_REPLY_BYTES: usize = 64 * 1024;
 const INLINE_REPLY_TEXT_BYTES: usize = 4096;
+// A started OSC reply must finish before the writer can send an interrupt.
+const MAX_REPLY_TEXT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug)]
 struct PendingClipboardRead {
@@ -521,6 +523,15 @@ fn finish_clipboard_read(
             return;
         }
     };
+    // Use the same complete, empty response as a failed read. Truncating
+    // would silently change what the application pastes.
+    let text = text.filter(|text| {
+        if text.len() > MAX_REPLY_TEXT_BYTES {
+            output.bell = true;
+            return false;
+        }
+        true
+    });
     match text {
         Some(text) if text.len() > INLINE_REPLY_TEXT_BYTES => {
             output.clipboard_replies.push(ClipboardReply {
@@ -811,6 +822,27 @@ mod tests {
             write,
         };
         term
+    }
+
+    #[test]
+    fn oversized_osc52_read_returns_empty_and_preserves_following_replies() {
+        let mut term = crate::test_support::TestTerm::new_80x24();
+        term.clipboard = Clipboard::in_memory();
+        term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Allow;
+        term.clipboard.set(
+            ClipboardKind::Clipboard,
+            &"x".repeat(MAX_REPLY_TEXT_BYTES + 1),
+        );
+        term.process(b"\x1b]52;c;?\x07\x1b[5n");
+        assert!(term.effects.bell);
+        assert_eq!(term.take_pending_output(), b"\x1b]52;c;\x1b\\\x1b[0n");
+        term.clipboard
+            .set(ClipboardKind::Clipboard, &"x".repeat(MAX_REPLY_TEXT_BYTES));
+        term.process(b"\x1b]52;c;?\x07");
+        assert_eq!(
+            term.take_pending_output().len(),
+            base64::encoded_len(MAX_REPLY_TEXT_BYTES, true).unwrap() + b"\x1b]52;c;\x1b\\".len()
+        );
     }
 
     #[test]
