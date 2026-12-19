@@ -1170,11 +1170,11 @@ mod tests {
         let mut snap = output.read().as_ref().clone();
         let row = std::sync::Arc::make_mut(&mut snap.rows[0]);
         let geometry = font41::DrcsGeometryClass::Col80Line24;
-        let mut definitions = std::collections::HashMap::new();
+        let mut definitions = font41::DrcsGlyphMap::default();
         for (slot, full_cell) in [true, false].into_iter().enumerate() {
             let glyph_id = slot as u16;
             row.cells[slot] = font41::encode_drcs_cell(glyph_id).unwrap();
-            definitions.insert(
+            std::sync::Arc::make_mut(&mut definitions).insert(
                 (geometry, glyph_id),
                 font41::DrcsGlyphDef {
                     glyph_id,
@@ -1185,7 +1185,7 @@ mod tests {
                 },
             );
         }
-        snap.drcs_glyphs = definitions.into();
+        snap.drcs_glyphs = definitions;
         let mut fonts = FontSystem::new(None, 16.0, 1);
         let glyphs = collect_row_glyphs(&mut fonts, &snap, &snap.rows[0], 0, 2, None, false, false);
         assert_eq!(glyphs.len(), 2);

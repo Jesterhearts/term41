@@ -34,7 +34,7 @@ pub enum GeometryClass {
 }
 
 /// One DRCS glyph definition decoded from the terminal protocol.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlyphDef {
     /// Glyph id within the loaded DRCS set.
     pub glyph_id: u16,
@@ -49,7 +49,125 @@ pub struct GlyphDef {
 }
 
 /// Shared map of DRCS glyph definitions keyed by geometry and glyph id.
-pub type GlyphMap = Arc<HashMap<(GeometryClass, u16), GlyphDef>>;
+pub type GlyphMap = Arc<GlyphTable>;
+
+type Key = (GeometryClass, u16);
+type Buffer = HashMap<Key, Arc<GlyphDef>>;
+
+/// Snapshots share unchanged buffers and individual glyphs within edited
+/// buffers.
+#[derive(Debug, Clone, Default)]
+pub struct GlyphTable {
+    buffers: Vec<Option<Arc<Buffer>>>,
+}
+
+impl GlyphTable {
+    fn buffer(
+        &self,
+        index: usize,
+    ) -> Option<&Buffer> {
+        self.buffers.get(index)?.as_deref()
+    }
+
+    pub fn get(
+        &self,
+        key: &Key,
+    ) -> Option<&GlyphDef> {
+        self.buffer(usize::from(key.1 / GLYPHS_PER_SET))?
+            .get(key)
+            .map(Arc::as_ref)
+    }
+
+    pub fn contains_key(
+        &self,
+        key: &Key,
+    ) -> bool {
+        self.get(key).is_some()
+    }
+
+    pub fn len(&self) -> usize {
+        self.buffers
+            .iter()
+            .flatten()
+            .map(|buffer| buffer.len())
+            .sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buffers.iter().all(Option::is_none)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &Key> {
+        self.buffers
+            .iter()
+            .flatten()
+            .flat_map(|buffer| buffer.keys())
+    }
+
+    pub fn buffer_glyphs(
+        &self,
+        id: u8,
+    ) -> impl Iterator<Item = (&Key, &GlyphDef)> {
+        self.buffer(usize::from(id))
+            .into_iter()
+            .flatten()
+            .map(|(key, glyph)| (key, glyph.as_ref()))
+    }
+
+    pub fn insert(
+        &mut self,
+        key: Key,
+        glyph: GlyphDef,
+    ) {
+        let index = usize::from(key.1 / GLYPHS_PER_SET);
+        if index >= self.buffers.len() {
+            self.buffers.resize(index + 1, None);
+        }
+        let buffer = self.buffers[index].get_or_insert_with(Arc::default);
+        Arc::make_mut(buffer).insert(key, Arc::new(glyph));
+    }
+
+    /// Erase one geometry, or the complete buffer when geometry is absent.
+    pub fn erase(
+        &mut self,
+        id: u8,
+        geometry: Option<GeometryClass>,
+    ) {
+        let Some(slot) = self.buffers.get_mut(usize::from(id)) else {
+            return;
+        };
+        if let (Some(buffer), Some(geometry)) = (slot.as_mut(), geometry) {
+            let glyphs = Arc::make_mut(buffer);
+            glyphs.retain(|key, _| key.0 != geometry);
+            if !glyphs.is_empty() {
+                glyphs.shrink_to_fit();
+                return;
+            }
+        }
+        *slot = None;
+    }
+}
+
+impl std::ops::Index<&Key> for GlyphTable {
+    type Output = GlyphDef;
+
+    fn index(
+        &self,
+        key: &Key,
+    ) -> &GlyphDef {
+        self.get(key).expect("missing DRCS glyph")
+    }
+}
+
+impl FromIterator<(Key, GlyphDef)> for GlyphTable {
+    fn from_iter<T: IntoIterator<Item = (Key, GlyphDef)>>(iter: T) -> Self {
+        let mut table = Self::default();
+        for (key, glyph) in iter {
+            table.insert(key, glyph);
+        }
+        table
+    }
+}
 
 /// Session-local downloadable fonts used by one shaping or rasterization call.
 #[derive(Clone, Copy)]
@@ -276,16 +394,20 @@ mod tests {
         let geometry = GeometryClass::Col80Line24;
         let mut pixels = vec![0; 100];
         pixels[99] = 1;
-        let glyphs = Arc::new(HashMap::from([(
-            (geometry, glyph_id),
-            GlyphDef {
-                glyph_id,
-                width: 10,
-                height: 10,
-                full_cell: false,
-                pixels,
-            },
-        )]));
+        let glyphs = Arc::new(
+            [(
+                (geometry, glyph_id),
+                GlyphDef {
+                    glyph_id,
+                    width: 10,
+                    height: 10,
+                    full_cell: false,
+                    pixels,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
         let context = Context {
             geometry,
             glyphs: &glyphs,
@@ -300,10 +422,14 @@ mod tests {
     #[test]
     fn rasterize_falls_back_to_same_column_geometry() {
         let glyph_id = 7;
-        let glyphs: GlyphMap = Arc::new(HashMap::from([(
-            (GeometryClass::Col80Line24, glyph_id),
-            single_pixel_glyph(glyph_id),
-        )]));
+        let glyphs: GlyphMap = Arc::new(
+            [(
+                (GeometryClass::Col80Line24, glyph_id),
+                single_pixel_glyph(glyph_id),
+            )]
+            .into_iter()
+            .collect(),
+        );
         let context = Context {
             geometry: GeometryClass::Col80Line48,
             glyphs: &glyphs,
@@ -317,22 +443,26 @@ mod tests {
     #[test]
     fn rasterize_prefers_matching_column_family() {
         let glyph_id = 9;
-        let glyphs: GlyphMap = Arc::new(HashMap::from([
-            (
-                (GeometryClass::Col80Line24, glyph_id),
-                GlyphDef {
-                    pixels: vec![1],
-                    ..single_pixel_glyph(glyph_id)
-                },
-            ),
-            (
-                (GeometryClass::Col132Line48, glyph_id),
-                GlyphDef {
-                    pixels: vec![0],
-                    ..single_pixel_glyph(glyph_id)
-                },
-            ),
-        ]));
+        let glyphs: GlyphMap = Arc::new(
+            [
+                (
+                    (GeometryClass::Col80Line24, glyph_id),
+                    GlyphDef {
+                        pixels: vec![1],
+                        ..single_pixel_glyph(glyph_id)
+                    },
+                ),
+                (
+                    (GeometryClass::Col132Line48, glyph_id),
+                    GlyphDef {
+                        pixels: vec![0],
+                        ..single_pixel_glyph(glyph_id)
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
         let context = Context {
             geometry: GeometryClass::Col80Line48,
             glyphs: &glyphs,

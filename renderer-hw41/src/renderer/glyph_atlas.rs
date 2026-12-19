@@ -846,7 +846,6 @@ fn upload_glyph(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use super::*;
     use crate::graphics_device;
@@ -961,7 +960,7 @@ mod tests {
                         },
                     )
                 })
-                .collect::<HashMap<_, _>>(),
+                .collect(),
         )
     }
 

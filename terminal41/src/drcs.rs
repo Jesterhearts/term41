@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -15,6 +14,10 @@ use crate::charset::CharacterSet;
 
 const NUMBERED_BUFFER_COUNT: usize = 2;
 const MAX_BUFFERS: usize = 256;
+// Budget for the shared definition, bitmap allocation and spare hash buckets.
+// Sparse buffers also pay for their table, designation and directory entries.
+const GLYPH_OVERHEAD: usize = 128;
+const BUFFER_OVERHEAD: usize = 256;
 static NEXT_GLYPH_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,17 +35,9 @@ pub struct GlyphPattern {
 }
 
 #[derive(Debug, Clone)]
-struct Variation {
-    geometry: DrcsGeometryClass,
-    glyphs: Vec<Option<GlyphPattern>>,
-    storage_bytes: usize,
-}
-
-#[derive(Debug, Clone)]
 struct Buffer {
     designator: Vec<u8>,
     charset_size: CharsetSize,
-    variations: HashMap<DrcsGeometryClass, Variation>,
     serial: u64,
 }
 
@@ -51,7 +46,7 @@ pub struct DrcsStore {
     buffers: Vec<Option<Buffer>>,
     next_serial: u64,
     total_storage_bytes: usize,
-    render_glyphs: std::sync::OnceLock<DrcsGlyphMap>,
+    render_glyphs: DrcsGlyphMap,
     render_generation: u64,
 }
 
@@ -71,7 +66,7 @@ impl DrcsStore {
     pub fn clear(&mut self) {
         self.buffers.fill(None);
         self.total_storage_bytes = 0;
-        self.render_glyphs.take();
+        self.render_glyphs = Default::default();
         self.render_generation = 0;
     }
 
@@ -80,9 +75,7 @@ impl DrcsStore {
     }
 
     pub fn render_glyphs(&self) -> DrcsGlyphMap {
-        self.render_glyphs
-            .get_or_init(|| self.build_render_glyphs())
-            .clone()
+        self.render_glyphs.clone()
     }
 
     pub fn designation_for_buffer(
@@ -147,25 +140,37 @@ impl DrcsStore {
                 && load.erase_control != 2
                 && (load.erase_control != 0 || geometry != load.geometry)
         };
-        let erased_bytes = previous
-            .into_iter()
-            .flat_map(|buffer| buffer.variations.values())
-            .filter(|variation| !retains_geometry(variation.geometry))
-            .map(|variation| variation.storage_bytes)
-            .sum::<usize>();
-        let previous_variation = previous
-            .filter(|_| retains_geometry(load.geometry))
-            .and_then(|buffer| buffer.variations.get(&load.geometry));
-        let mut total_storage_bytes = self.total_storage_bytes - erased_bytes;
-        let mut variation_storage_bytes =
-            previous_variation.map_or(0, |variation| variation.storage_bytes);
+        let id = buffer_idx as u8;
+        let mut total_storage_bytes = self.total_storage_bytes;
+        if previous.is_none() {
+            total_storage_bytes += BUFFER_OVERHEAD;
+        }
+        let mut erased = 0;
+        if !retains_geometry(load.geometry) {
+            for (&(geometry, _), glyph) in self.render_glyphs.buffer_glyphs(id) {
+                if !retains_geometry(geometry) {
+                    total_storage_bytes -= glyph_storage_bytes(glyph);
+                    erased += 1;
+                }
+            }
+        }
 
         // An entirely rejected load must leave the old fonts and designation
         // intact.
         let mut accepted = Vec::new();
-        for (slot, glyph) in load.glyphs {
-            let previous_size = previous_variation
-                .and_then(|variation| variation.glyphs[slot].as_ref())
+        let mut changed = false;
+        for (slot, pattern) in load.glyphs {
+            let glyph = DrcsGlyphDef {
+                glyph_id: glyph_id(id, slot as u16),
+                width: pattern.width,
+                height: pattern.height,
+                full_cell: pattern.full_cell,
+                pixels: pattern.pixels,
+            };
+            let key = (load.geometry, glyph.glyph_id);
+            let old = self.render_glyphs.get(&key);
+            let previous_size = old
+                .filter(|_| retains_geometry(load.geometry))
                 .map_or(0, glyph_storage_bytes);
             let new_size = glyph_storage_bytes(&glyph);
             let total_after_replacement = total_storage_bytes - previous_size + new_size;
@@ -174,41 +179,35 @@ impl DrcsStore {
                 continue;
             }
             total_storage_bytes = total_after_replacement;
-            variation_storage_bytes = variation_storage_bytes - previous_size + new_size;
-            accepted.push((slot, glyph));
+            changed |= old != Some(&glyph);
+            accepted.push((key, glyph));
         }
         if accepted.is_empty() {
             return None;
         }
 
-        let mut variations = self.buffers[buffer_idx]
-            .take()
-            .map(|buffer| buffer.variations)
-            .unwrap_or_default();
-        variations.retain(|&geometry, _| retains_geometry(geometry));
-        let variation = variations
-            .entry(load.geometry)
-            .or_insert_with(|| Variation {
-                geometry: load.geometry,
-                glyphs: vec![None; charset_len(load.charset_size)],
-                storage_bytes: 0,
-            });
-        for (slot, glyph) in accepted {
-            variation.glyphs[slot] = Some(glyph);
+        // Identical downloads still update designation precedence. An erase
+        // can also remove slots that the download did not replace.
+        if changed || erased > accepted.len() {
+            let glyphs = Arc::make_mut(&mut self.render_glyphs);
+            if erased != 0 {
+                let geometry = (retains_buffer && load.erase_control == 0).then_some(load.geometry);
+                glyphs.erase(id, geometry);
+            }
+            for (key, glyph) in accepted {
+                glyphs.insert(key, glyph);
+            }
+            // Snapshots from different tabs can reach the same renderer.
+            self.render_generation = NEXT_GLYPH_GENERATION.fetch_add(1, Ordering::Relaxed);
         }
-        variation.storage_bytes = variation_storage_bytes;
 
         self.total_storage_bytes = total_storage_bytes;
         self.buffers[buffer_idx] = Some(Buffer {
             designator: load.designator,
             charset_size: load.charset_size,
-            variations,
             serial: self.next_serial,
         });
         self.next_serial += 1;
-        self.render_glyphs.take();
-        // Snapshots from different tabs can reach the same renderer.
-        self.render_generation = NEXT_GLYPH_GENERATION.fetch_add(1, Ordering::Relaxed);
         Some((buffer_idx as u8, load.charset_size))
     }
 
@@ -234,36 +233,6 @@ impl DrcsStore {
         }
         self.buffers.push(None);
         Some(index)
-    }
-
-    fn build_render_glyphs(&self) -> DrcsGlyphMap {
-        let mut glyphs = HashMap::new();
-        for (buffer_idx, buffer) in self.buffers.iter().enumerate() {
-            let Some(buffer) = buffer else {
-                continue;
-            };
-            for variation in buffer.variations.values() {
-                for (table_idx, glyph) in variation.glyphs.iter().enumerate() {
-                    let Some(glyph) = glyph else {
-                        continue;
-                    };
-                    glyphs.insert(
-                        (
-                            variation.geometry,
-                            glyph_id(buffer_idx as u8, table_idx as u16),
-                        ),
-                        DrcsGlyphDef {
-                            glyph_id: glyph_id(buffer_idx as u8, table_idx as u16),
-                            width: glyph.width,
-                            height: glyph.height,
-                            full_cell: glyph.full_cell,
-                            pixels: glyph.pixels.clone(),
-                        },
-                    );
-                }
-            }
-        }
-        Arc::new(glyphs)
     }
 }
 
@@ -499,8 +468,8 @@ fn parse_pattern(
     })
 }
 
-fn glyph_storage_bytes(glyph: &GlyphPattern) -> usize {
-    glyph.pixels.len()
+fn glyph_storage_bytes(glyph: &DrcsGlyphDef) -> usize {
+    GLYPH_OVERHEAD + glyph.pixels.len()
 }
 
 #[cfg(test)]
@@ -806,9 +775,48 @@ mod integration_tests {
     }
 
     #[test]
+    fn tiny_glyphs_pay_for_each_variant_and_release_space_on_erase() {
+        let mut term = TestTerm::new_80x24();
+        term.inner.protocol.limits.drcs_storage_bytes = 256 + 2 * (128 + 1);
+        term.process(b"\x1bP1;1;1;1;0;2;1;0{ @~\x1b\\");
+        term.process(b"\x1bP1;1;1;1;2;2;1;0{ @~;~\x1b\\");
+        let before = term.drcs_render_glyphs();
+        assert_eq!(before.len(), 2);
+        assert!(before.contains_key(&(DrcsGeometryClass::Col132Line24, 0)));
+
+        term.process(b"\x1bP1;1;2;1;0;2;1;0{ @~\x1b\\");
+        assert_eq!(term.drcs_render_glyphs().len(), 1);
+        term.process(b"\x1bP1;2;1;1;0;2;1;0{ @~\x1b\\");
+        assert_eq!(term.drcs_render_glyphs().len(), 2);
+    }
+
+    #[test]
+    fn snapshots_share_unchanged_definitions() {
+        let mut term = TestTerm::new_80x24();
+        let download = b"\x1bP1;1;0;1;0;2;1;0{ @~;~\x1b\\";
+        term.process(download);
+        let before = crate::snapshot::snapshot_terminal(&mut term.inner);
+        term.process(download);
+        let repeated = crate::snapshot::snapshot_terminal(&mut term.inner);
+        assert_eq!(before.drcs_generation, repeated.drcs_generation);
+        assert!(Arc::ptr_eq(&before.drcs_glyphs, &repeated.drcs_glyphs));
+
+        term.process(b"\x1bP1;1;1;1;0;2;1;0{ @?\x1b\\");
+        let after = term.drcs_render_glyphs();
+        let geometry = DrcsGeometryClass::Col80Line24;
+        assert_eq!(before.drcs_glyphs[&(geometry, 0)].pixels, [1]);
+        assert_eq!(after[&(geometry, 0)].pixels, [0]);
+        assert!(std::ptr::eq(
+            &before.drcs_glyphs[&(geometry, 1)],
+            &after[&(geometry, 1)]
+        ));
+    }
+
+    #[test]
     fn decdld_over_budget_replacement_preserves_existing_glyph() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.inner.protocol.limits.drcs_storage_bytes = 6 * 16;
+        term.inner.protocol.limits.drcs_storage_bytes =
+            super::BUFFER_OVERHEAD + super::GLYPH_OVERHEAD + 6 * 16;
         let geometry = DrcsGeometryClass::Col80Line24;
         let key = (geometry, 0);
         term.process(b"\x1bP1;1;1;6;0;2;16;0{ @~\x1b\\");
@@ -827,7 +835,8 @@ mod integration_tests {
     #[test]
     fn decdld_rejected_download_does_not_shadow_working_font() {
         let mut term = TestTerm::new_80x24();
-        term.inner.protocol.limits.drcs_storage_bytes = 6 * 16;
+        term.inner.protocol.limits.drcs_storage_bytes =
+            super::BUFFER_OVERHEAD + super::GLYPH_OVERHEAD + 6 * 16;
         term.process(b"\x1bP1;1;1;6;0;2;16;0{ @~\x1b\\");
         let before = crate::snapshot::snapshot_terminal(&mut term.inner);
 

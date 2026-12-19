@@ -246,16 +246,20 @@ fn drcs_contexts_are_isolated_between_calls() {
     let mut fonts = FontSystem::new(None, 18.0, 1);
     let geometry = DrcsGeometryClass::Col80Line24;
     let glyph_map = |pixels| {
-        Arc::new(HashMap::from([(
-            (geometry, 0),
-            DrcsGlyphDef {
-                glyph_id: 0,
-                width: 2,
-                height: 2,
-                pixels,
-                full_cell: true,
-            },
-        )]))
+        Arc::new(
+            [(
+                (geometry, 0),
+                DrcsGlyphDef {
+                    glyph_id: 0,
+                    width: 2,
+                    height: 2,
+                    pixels,
+                    full_cell: true,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        )
     };
     let first = glyph_map(vec![255, 0, 0, 0]);
     let second = glyph_map(vec![0, 0, 0, 255]);

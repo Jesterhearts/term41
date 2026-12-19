@@ -48,7 +48,8 @@ pub struct TerminalLimits {
     pub drcs_payload_bytes: usize,
     /// Maximum bytes accumulated for one XTGETTCAP capability query payload.
     pub xtgettcap_payload_bytes: usize,
-    /// Maximum decoded DRCS glyph storage retained by the terminal.
+    /// DRCS budget: decoded pixels plus 128 bytes per glyph variant and
+    /// 256 bytes per occupied font buffer. Excludes older snapshots.
     pub drcs_storage_bytes: usize,
     /// Maximum base64 payload bytes accepted for one kitty graphics command.
     pub kitty_graphics_payload_bytes: usize,
