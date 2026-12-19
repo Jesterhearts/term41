@@ -804,36 +804,69 @@ pub(crate) fn load_font(
     })
 }
 
+// Allow large multilingual collections while bounding each owned snapshot.
+const MAX_FONT_BYTES: u64 = 128 * 1024 * 1024;
+
+fn open_font_snapshot(
+    path: &std::path::Path,
+    previous: Option<Arc<Vec<u8>>>,
+) -> std::io::Result<Arc<Vec<u8>>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Discovery and loading can be separated by a file replacement.
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_FONT_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "expected a regular font file of at most 128 MiB",
+        ));
+    }
+    read_font_snapshot(file, metadata.len() as usize, previous.unwrap_or_default())
+}
+
 fn read_font_snapshot(
-    mut file: std::fs::File,
+    mut file: impl Read,
+    length: usize,
     previous: Arc<Vec<u8>>,
 ) -> std::io::Result<Arc<Vec<u8>>> {
     let mut buffer = [0; 64 * 1024];
     let mut matched = 0;
-    loop {
-        let count = match file.read(&mut buffer) {
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            result => result?,
-        };
-        if count == 0 {
-            return Ok(if matched == previous.len() {
-                previous
-            } else {
-                Arc::new(previous[..matched].to_vec())
-            });
-        }
-        let chunk = &buffer[..count];
-        if !previous[matched..].starts_with(chunk) {
+    let mut snapshot = None::<Vec<u8>>;
+    while matched < length {
+        let count = buffer.len().min(length - matched);
+        let chunk = &mut buffer[..count];
+        file.read_exact(chunk)?;
+        if let Some(data) = &mut snapshot {
+            data.extend_from_slice(chunk);
+        } else if !previous[matched..].starts_with(chunk) {
             // The prefix already matched. Finish the new snapshot without
             // seeking back or reopening a path that may have been replaced.
-            let mut data = Vec::with_capacity(previous.len().max(matched + count));
+            let mut data = Vec::with_capacity(length);
             data.extend_from_slice(&previous[..matched]);
             data.extend_from_slice(chunk);
-            file.read_to_end(&mut data)?;
-            return Ok(Arc::new(data));
+            snapshot = Some(data);
         }
         matched += count;
     }
+    // Reject growth instead of parsing a truncated collection or following
+    // a file that is still being written.
+    if file.read(&mut buffer[..1])? != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "font grew during loading",
+        ));
+    }
+    Ok(match snapshot {
+        Some(data) => Arc::new(data),
+        None if length == previous.len() => previous,
+        None => Arc::new(previous[..length].to_vec()),
+    })
 }
 
 fn shared_font_data_from_source(source: &fontdb::Source) -> Option<SharedFontData> {
@@ -847,10 +880,11 @@ fn shared_font_data_from_source(source: &fontdb::Source) -> Option<SharedFontDat
         LazyLock::new(ArcSwap::default);
     // Keep only the font alive during I/O. Publication retries never read disk.
     let cached = FILES.load().get(path).and_then(Weak::upgrade);
-    let data = match cached {
-        Some(previous) => read_font_snapshot(std::fs::File::open(path).ok()?, previous).ok()?,
-        None => Arc::new(std::fs::read(path).ok()?),
-    };
+    let data = open_font_snapshot(path, cached)
+        .inspect_err(|error| {
+            warn!("Skipping font {}: {error}", path.display());
+        })
+        .ok()?;
     loop {
         let files = FILES.load();
         if let Some(previous) = files.get(path).and_then(Weak::upgrade)
@@ -1036,6 +1070,27 @@ mod tests {
         let weak = Arc::downgrade(&first);
         drop(first);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn reject_font_changes_during_snapshot() {
+        for previous in [b"".as_slice(), b"abc"] {
+            let cached = Arc::new(previous.to_vec());
+            assert!(read_font_snapshot(b"abcd".as_slice(), 3, cached.clone()).is_err());
+            assert!(read_font_snapshot(b"ab".as_slice(), 3, cached).is_err());
+        }
+    }
+
+    #[test]
+    fn oversized_font_is_rejected_on_initial_load_and_refresh() {
+        let path =
+            std::env::temp_dir().join(format!("term41-oversized-{}.ttf", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_FONT_BYTES + 1).unwrap();
+        assert!(open_font_snapshot(&path, None).is_err());
+        assert!(open_font_snapshot(&path, Some(Arc::new(vec![1]))).is_err());
+        std::fs::remove_file(path).unwrap();
+        assert!(open_font_snapshot(&std::env::temp_dir(), None).is_err());
     }
 
     #[test]

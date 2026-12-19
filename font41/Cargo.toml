@@ -17,5 +17,8 @@ resvg                    = { version = "0.51.0", default-features = false }
 smol_str.workspace       = true
 utils41                  = { workspace = true, features = ["png"] }
 
+[target."cfg(unix)".dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true

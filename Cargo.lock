@@ -1387,6 +1387,7 @@ dependencies = [
  "fontdb",
  "harfrust",
  "icu_properties",
+ "libc",
  "log",
  "raqote",
  "read-fonts",
