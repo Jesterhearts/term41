@@ -100,24 +100,80 @@ pub(crate) fn put_sized_text(
     let writer = SizedWriter {
         viewport,
         size: command.size,
-        natural_width: command.width == 0,
         insert_mode,
         preserve_scrollback,
     };
+    let scale = usize::from(command.size.columns_per_cell());
     if command.width != 0 {
-        writer.write(screen, &command.text, usize::from(command.width));
-    } else {
-        screen::ensure_cursor_row_exists(screen, viewport);
-        for cluster in command.text.graphemes(true) {
-            let width = crate::sized_grapheme_width(cluster);
-            if width != 0 {
-                writer.write(screen, cluster, width);
-            } else if (!grapheme_mode || screen.grapheme_continuation)
+        let width = usize::from(command.width) * scale;
+        if command.text.len() <= MAX_TEXT_BYTES
+            && let Some(top) = writer.place(screen, width)
+        {
+            let (start, _) = command
+                .text
+                .grapheme_indices(true)
+                .next_back()
+                .expect("nonempty sized text");
+            let block = TextSlice {
+                col: screen.cursor.col as usize,
+                width,
+                row_offset: 0,
+                size: command.size,
+                natural_width: false,
+                text: SmolStr::new(&command.text),
+                last_grapheme_start: start as u16,
+            };
+            writer.write_run(screen, top, &[block]);
+        }
+        return;
+    }
+
+    screen::ensure_cursor_row_exists(screen, viewport);
+    let mut clusters = command
+        .text
+        .graphemes(true)
+        .map(|text| (text, crate::sized_grapheme_width(text)))
+        .peekable();
+    let mut run = Vec::new();
+    while let Some((cluster, base_width)) = clusters.next() {
+        if base_width == 0 {
+            if (!grapheme_mode || screen.grapheme_continuation)
                 && extend_predecessor(&writer, screen, cluster, grapheme_mode)
             {
                 screen.grapheme_continuation = true;
             }
+            continue;
         }
+        if cluster.len() > MAX_TEXT_BYTES {
+            continue;
+        }
+        let Some(top) = writer.place(screen, base_width * scale) else {
+            continue;
+        };
+        let mut col = screen.cursor.col as usize;
+        let limit = writer.run_end(screen, top);
+        run.clear();
+        let (mut text, mut width) = (cluster, base_width * scale);
+        loop {
+            run.push(TextSlice {
+                col,
+                width,
+                row_offset: 0,
+                size: command.size,
+                natural_width: true,
+                text: SmolStr::new(text),
+                last_grapheme_start: 0,
+            });
+            col += width;
+            let Some((next, next_width)) = clusters.next_if(|&(text, width)| {
+                width != 0 && text.len() <= MAX_TEXT_BYTES && col + width * scale <= limit
+            }) else {
+                break;
+            };
+            text = next;
+            width = next_width * scale;
+        }
+        writer.write_run(screen, top, &run);
     }
 }
 
@@ -169,25 +225,19 @@ fn extend_predecessor(
 struct SizedWriter<'a> {
     viewport: &'a Viewport,
     size: TextSize,
-    natural_width: bool,
     insert_mode: bool,
     preserve_scrollback: bool,
 }
 
 impl SizedWriter<'_> {
-    fn write(
+    fn place(
         &self,
         screen: &mut Screen,
-        text: &str,
-        base_width: usize,
-    ) {
-        if text.len() > MAX_TEXT_BYTES {
-            return;
-        }
+        width: usize,
+    ) -> Option<usize> {
         let viewport = &screen::screen_viewport(screen, self.viewport);
-        let width = base_width * usize::from(self.size.columns_per_cell());
         if width > viewport.cols as usize {
-            return;
+            return None;
         }
 
         screen::ensure_cursor_row_exists(screen, viewport);
@@ -201,11 +251,11 @@ impl SizedWriter<'_> {
             } else if width <= cols.saturating_sub(screen.left_margin as usize) {
                 fit.col = cols - width;
             } else {
-                return;
+                return None;
             }
         }
         if !fit.skip_lower_slices(screen, viewport, width) {
-            return;
+            return None;
         }
 
         let height = u32::from(self.size.rows());
@@ -237,7 +287,7 @@ impl SizedWriter<'_> {
             fit.source_row(screen, viewport, row)
                 .is_some_and(|row| row.line_attr != LineAttr::Normal)
         }) {
-            return;
+            return None;
         }
         // When the block moves up without scrolling, its top lands on a
         // different row whose lower slices are still in place.
@@ -248,7 +298,7 @@ impl SizedWriter<'_> {
             let cols = print_cols_at(screen, viewport.cols, fit.col as u32) as usize;
             let next = skip_lower_slices_in_row(row, fit.col, width, cols);
             if next + width > cols {
-                return;
+                return None;
             }
             fit.skipped_slice |= next != fit.col;
             fit.col = next;
@@ -263,9 +313,46 @@ impl SizedWriter<'_> {
         let top = screen::active_row_index(screen, &view);
         let end = top + height as usize;
         screen.grid.ensure_row_count(end, view.cols);
+        Some(top)
+    }
+
+    fn run_end(
+        &self,
+        screen: &Screen,
+        top: usize,
+    ) -> usize {
         let col = screen.cursor.col as usize;
-        let columns = col..col + width;
+        // An insertion can move or erase the next reserved slice.
+        // A block moved up from below the scroll region can straddle its
+        // bottom margin. The next block must then check scrolling again.
+        if self.insert_mode
+            || (screen.cursor.row <= screen.scroll_bottom
+                && screen.cursor.row + u32::from(self.size.rows()) > screen.scroll_bottom + 1)
+        {
+            return col;
+        }
+        let view = screen::screen_viewport(screen, self.viewport);
+        let cols = main_print_cols(screen, &view) as usize;
+        screen.grid.rows[top]
+            .sized_text
+            .iter()
+            .find(|slice| slice.row_offset != 0 && slice.col >= col)
+            .map_or(cols, |slice| cols.min(slice.col))
+    }
+
+    fn write_run(
+        &self,
+        screen: &mut Screen,
+        top: usize,
+        run: &[TextSlice],
+    ) {
+        let end = top + usize::from(self.size.rows());
+        let col = screen.cursor.col as usize;
+        let last = run.last().expect("nonempty sized run");
+        let columns = col..last.columns().end;
+        let width = columns.len();
         if self.insert_mode {
+            let view = screen::screen_viewport(screen, self.viewport);
             let end_col = insert_end_col(screen, &view, screen.cursor.col);
             grid::sized::insert_columns(
                 &mut screen.grid,
@@ -278,28 +365,22 @@ impl SizedWriter<'_> {
         for row in top..end {
             grid::sized::erase_intersecting(&mut screen.grid, row, columns.clone(), false);
         }
-        let (last_grapheme_start, last) = if self.natural_width {
-            (0, text)
-        } else {
-            text.grapheme_indices(true)
-                .next_back()
-                .expect("nonempty sized text")
-        };
-        let text = SmolStr::new(text);
         let style = screen_style(screen);
+        crate::image::clear_anchored_cells(
+            &mut screen.images,
+            top,
+            end,
+            columns.start,
+            columns.end,
+        );
         for row_index in top..end {
-            crate::image::clear_anchored_cells(
-                &mut screen.images,
-                row_index,
-                row_index + 1,
-                columns.start,
-                columns.end,
-            );
             screen.grid.track_selection_row(row_index);
             let row = &mut screen.grid.rows[row_index];
             let row_offset = (row_index - top) as u8;
             if row_offset == 0 {
-                write_styled_glyph(row, col, width, style, &text);
+                for block in run {
+                    write_styled_glyph(row, block.col, block.width, style, &block.text);
+                }
             } else {
                 if row.has_wide_cells {
                     clear_overlapping_cells(row, columns.start, columns.end, style);
@@ -308,24 +389,32 @@ impl SizedWriter<'_> {
                 row.spaces[columns.clone()].fill(crate::screen::row::CellSpace::Ordinary);
                 fill_row_style(row, col, width, style);
             }
-            row.insert_text_slice(TextSlice {
-                col,
-                width,
-                row_offset,
-                size: self.size,
-                natural_width: self.natural_width,
-                text: text.clone(),
-                last_grapheme_start: last_grapheme_start as u16,
-            });
+            let index = row.sized_text.partition_point(|slice| slice.col < col);
+            row.sized_text.splice(
+                index..index,
+                run.iter().map(|block| TextSlice {
+                    row_offset,
+                    ..block.clone()
+                }),
+            );
         }
         screen.cursor.col += width as u32;
+        let (text, last_width) = if last.natural_width {
+            (
+                last.text.clone(),
+                last.width / usize::from(self.size.columns_per_cell()),
+            )
+        } else {
+            let text = &last.text[usize::from(last.last_grapheme_start)..];
+            (SmolStr::new(text), crate::sized_grapheme_width(text))
+        };
         set_target_last_char(
             screen,
             WriteTarget::Main {
                 preserve_top_origin_scrollback: self.preserve_scrollback,
             },
-            SmolStr::new(last),
-            crate::sized_grapheme_width(last),
+            text,
+            last_width,
         );
         screen.grapheme_continuation = true;
     }
@@ -756,6 +845,70 @@ mod tests {
         assert_eq!(text.len(), 2);
         assert_eq!(text[0].text, "e\u{301}");
         assert_eq!(text[1].columns(), 2..6);
+    }
+
+    #[test]
+    fn repeat_uses_the_final_cluster_at_its_unscaled_width() {
+        let mut term = TestTerm::new_80x24();
+        term.process("\x1b[?2027h\x1b]66;s=2;ab\u{754c}\x07\x1b[2b".as_bytes());
+        let row = term.visible_row(0);
+        assert_eq!(row.sized_text().len(), 3);
+        assert_eq!(row.cells()[8], "\u{754c}");
+        assert_eq!(row.cells()[10], "\u{754c}");
+        assert_eq!(term.cursor_col(), 12);
+    }
+
+    #[test]
+    fn natural_insertions_recheck_the_margin_after_each_cluster() {
+        let mut term = TestTerm::new(9, 3, 10, 16, 8);
+        term.process(b"\x1b[1;4H\x1b]66;s=3;x\x07");
+        // The first insertion shifts x past the margin. The second starts
+        // inside the margins, so it leaves x in place.
+        term.process(b"\x1b[?69h\x1b[4;6s\x1b[H\x1b[4h\x1b]66;s=3;ab\x07");
+        assert_eq!(term.cursor(), (0, 6));
+        assert_eq!(term.visible_row(0).cells()[6], "x");
+        assert_eq!(term.visible_row(2).sized_text_at(6).unwrap().text, "x");
+    }
+
+    #[test]
+    fn natural_runs_match_separate_writes_across_placement_boundaries() {
+        for setup in [
+            "\x1b[1;5H\x1b]66;s=2;X\x07\x1b[2;1H",
+            "\x1b[?69h\x1b[2;9s\x1b[1;2H",
+            "\x1b[?7l\x1b[1;3H",
+            "\x1b[1;3r\x1b[4;1H",
+            "\x1b]66;s=2;abcdef\x07\x1b[1;3H\x1b[4h",
+        ] {
+            let mut together = TestTerm::new(12, 4, 10, 16, 8);
+            let mut separate = TestTerm::new(12, 4, 10, 16, 8);
+            together.process(setup.as_bytes());
+            separate.process(setup.as_bytes());
+            let clusters = [
+                "a",
+                "b",
+                "\u{0600}\u{301}",
+                "\u{754c}",
+                "c",
+                "e\u{301}",
+                "f",
+                "g",
+            ];
+            together.process(format!("\x1b]66;s=2;{}\x07", clusters.concat()).as_bytes());
+            for cluster in clusters {
+                separate.process(format!("\x1b]66;s=2;{cluster}\x07").as_bytes());
+            }
+            assert_eq!(together.cursor(), separate.cursor(), "{setup:?}");
+            for row in 0..4 {
+                let actual = together.visible_row(row);
+                let expected = separate.visible_row(row);
+                assert_eq!(actual.cells(), expected.cells(), "{setup:?} row {row}");
+                assert_eq!(
+                    actual.sized_text(),
+                    expected.sized_text(),
+                    "{setup:?} row {row}"
+                );
+            }
+        }
     }
 
     #[test]
