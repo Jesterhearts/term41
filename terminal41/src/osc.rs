@@ -10,8 +10,6 @@ use clip41::ClipboardKind;
 use config41::ClipboardPermissions;
 #[cfg(test)]
 use config41::PermissionPolicy;
-use icu_properties::CodePointMapData;
-use icu_properties::props::GeneralCategory;
 
 use self::clipboard::ClipboardAction;
 use self::color_query::ColorControlAction;
@@ -30,6 +28,7 @@ use crate::activity::{
 use crate::dynamic_color::DynamicColorTarget;
 #[cfg(test)]
 use crate::io::clipboard::ClipboardRequest;
+use crate::metadata::is_metadata_character;
 use crate::screen::ActiveDisplay;
 
 mod clipboard;
@@ -138,25 +137,12 @@ pub(super) fn split_osc(payload: &[u8]) -> (&[u8], &[u8]) {
     }
 }
 
-fn is_metadata_character(ch: char) -> bool {
-    !ch.is_control()
-        && !matches!(
-            CodePointMapData::<GeneralCategory>::new().get(ch),
-            GeneralCategory::Format
-                | GeneralCategory::LineSeparator
-                | GeneralCategory::ParagraphSeparator
-        )
-}
-
 pub(crate) fn bounded_metadata(
     text: &str,
     max_bytes: usize,
 ) -> String {
     let end = text.floor_char_boundary(max_bytes.min(text.len()));
-    text[..end]
-        .chars()
-        .filter(|&ch| is_metadata_character(ch))
-        .collect()
+    crate::single_line_display_text(&text[..end], None)
 }
 
 /// Dispatch an OSC payload to the appropriate handler. Unrecognised commands
@@ -1048,6 +1034,16 @@ mod tests {
         let mut term = osc_terminal_with_clipboard();
         dispatch_osc(&mut term, b"0;hello");
         assert_eq!(term.metadata.current_title.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn osc_title_keeps_joined_emoji_and_drops_stray_joiners() {
+        let mut term = osc_terminal_with_clipboard();
+        dispatch_osc(&mut term, "2;👩🏽\u{200d}💻 a\u{200d}b".as_bytes());
+        assert_eq!(
+            term.metadata.current_title.as_deref(),
+            Some("👩🏽\u{200d}💻 ab")
+        );
     }
 
     #[test]
@@ -2029,6 +2025,9 @@ mod process_tests {
               \x1b]1337;SetUserVar=a\xffb=MQ==\x07\
               \x1b]1337;SetUserVar==MQ==\x07",
         );
+        for ch in ['\u{2028}', '\u{2029}', '\u{202e}'] {
+            term.process(format!("\x1b]1337;SetUserVar=a{ch}b=MQ==\x07").as_bytes());
+        }
         assert_eq!(term.metadata.user_vars.len(), 1);
         assert_eq!(term.metadata.user_vars["project"], "1");
 

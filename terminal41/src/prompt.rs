@@ -131,10 +131,7 @@ fn display_command_text_at(
 }
 
 fn flatten_status_command_text(command: &str) -> Option<String> {
-    let sanitized: String = command
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .collect();
+    let sanitized = crate::single_line_display_text(command, Some(' '));
     let flattened = sanitized.split_whitespace().collect::<Vec<_>>().join(" ");
     (!flattened.is_empty()).then_some(flattened)
 }
@@ -1210,6 +1207,14 @@ mod tests {
         assert_eq!(
             term.indicator_status_text().as_deref(),
             Some("/ > tmp > project")
+        );
+    }
+
+    #[test]
+    fn status_command_flattens_separators_and_format_characters() {
+        assert_eq!(
+            super::flatten_status_command_text("echo\u{2028}a\u{2029}b\u{202e}c").as_deref(),
+            Some("echo a b c")
         );
     }
 

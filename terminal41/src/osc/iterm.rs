@@ -50,7 +50,7 @@ fn parse_user_var(assignment: &[u8]) -> Option<ParsedOscAction<'_>> {
     }
     let name = std::str::from_utf8(name).ok()?;
     // iTerm2 reserves dots for qualified variable names.
-    if name.contains('.') || name.chars().any(char::is_control) {
+    if name.contains('.') || !name.chars().all(super::is_metadata_character) {
         return None;
     }
 

@@ -2,8 +2,81 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use icu_properties::CodePointMapData;
+use icu_properties::props::BinaryProperty;
+use icu_properties::props::ExtendedPictographic;
+use icu_properties::props::GeneralCategory;
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::screen::grid::Grid;
 use crate::screen::grid::ReflowPosition;
+
+/// Protocol fields must be valid without removing or replacing characters.
+pub(crate) fn is_metadata_character(ch: char) -> bool {
+    !matches!(
+        CodePointMapData::<GeneralCategory>::new().get(ch),
+        GeneralCategory::Control
+            | GeneralCategory::Format
+            | GeneralCategory::LineSeparator
+            | GeneralCategory::ParagraphSeparator
+    )
+}
+
+/// Strip controls, format characters and Unicode line and paragraph separators
+/// from a label, or replace each with the supplied marker. Preserve emoji
+/// joiners within a grapheme and the three standard subdivision flag sequences.
+pub fn single_line_display_text(
+    text: &str,
+    replacement: Option<char>,
+) -> String {
+    let mut output = String::with_capacity(text.len());
+    for grapheme in text.graphemes(true) {
+        if is_subdivision_flag(grapheme) {
+            output.push_str(grapheme);
+            continue;
+        }
+        let mut chars = grapheme.chars().peekable();
+        while let Some(ch) = chars.next() {
+            // Unicode rule GB11 keeps the following pictograph in this same
+            // grapheme only when the joiner connects two pictographs.
+            let emoji_joiner = ch == '\u{200d}'
+                && chars
+                    .peek()
+                    .copied()
+                    .is_some_and(ExtendedPictographic::for_char);
+            if emoji_joiner || is_metadata_character(ch) {
+                output.push(ch);
+            } else if let Some(marker) = replacement {
+                output.push(marker);
+            }
+        }
+    }
+    output
+}
+
+fn is_subdivision_flag(grapheme: &str) -> bool {
+    // Only accept complete England, Scotland and Wales flags. Other tag
+    // characters could carry arbitrary invisible text.
+    matches!(
+        grapheme,
+        "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}"
+            | "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}"
+            | "\u{1f3f4}\u{e0067}\u{e0062}\u{e0077}\u{e006c}\u{e0073}\u{e007f}"
+    )
+}
+
+#[test]
+fn labels_keep_emoji_but_filter_unrelated_joiners_and_tags() {
+    let emoji = "👩🏽\u{200d}💻 👩\u{200d}❤\u{fe0f}\u{200d}👩 🇯🇵 1\u{fe0f}\u{20e3}";
+    let flag = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+    for text in [emoji, flag] {
+        assert_eq!(single_line_display_text(text, Some('?')), text);
+    }
+    assert_eq!(
+        single_line_display_text("a\u{200d}💻\u{200d}b\u{e0067}👩\u{200d}", Some('?')),
+        "a?💻?b?👩?"
+    );
+}
 
 /// Current OSC 133 shell-integration phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

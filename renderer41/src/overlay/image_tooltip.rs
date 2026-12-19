@@ -33,7 +33,7 @@ pub fn image_tooltip(
         })
         .max_by(|left, right| image_render_order(left, right, layout))?;
     let name = image.name.as_deref()?.trim();
-    let name = name.replace(char::is_control, " ");
+    let name = terminal41::single_line_display_text(name, Some(' '));
     let padding = layout.cell_w * 0.5;
     let max_cells = ((surface_w - 2.0 * padding) / layout.cell_w) as usize;
     let height = layout.cell_h * 1.5;
@@ -125,6 +125,10 @@ mod tests {
         assert!(tooltip(&images, (11.0, 49.0)).is_none());
         let overlay = tooltip(&images, (13.0, 49.0)).unwrap();
         assert_eq!(overlay.labels[0].cells.concat(), "picture.png");
+
+        images[0].name = Some("a\u{2028}b\u{2029}c\u{202e}d".into());
+        let overlay = tooltip(&images, (13.0, 49.0)).unwrap();
+        assert_eq!(overlay.labels[0].cells.concat(), "a b c d");
 
         let mut covering = images[0].clone();
         covering.name = None;

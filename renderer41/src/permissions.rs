@@ -253,10 +253,7 @@ pub(crate) fn permission_lines(
 ) -> Vec<String> {
     let mut lines = Vec::new();
     for line in feature.lines() {
-        let sanitized: String = line
-            .chars()
-            .map(|ch| if ch.is_control() { '?' } else { ch })
-            .collect();
+        let sanitized = terminal41::single_line_display_text(line, Some('?'));
         let mut cells = 0;
         let mut start = 0;
         for (offset, grapheme) in sanitized.grapheme_indices(true) {
@@ -406,6 +403,18 @@ mod tests {
         stale.acknowledge_if_readable(narrow, now);
         assert_eq!(modal.layout(narrow).page.unwrap().0, 0);
         assert!(!modal.navigate(narrow, true, now));
+    }
+
+    #[test]
+    fn permission_details_mark_hidden_characters_and_keep_explicit_lines() {
+        assert_eq!(
+            permission_lines("👩\u{200d}💻\u{2028}a", 32),
+            ["👩\u{200d}💻?a"]
+        );
+        assert_eq!(
+            permission_lines("Read\r\n/a\u{2028}b\u{2029}c\u{202e}d\t e\u{301}", 32),
+            ["Read", "/a?b?c?d? e\u{301}"]
+        );
     }
 
     #[test]

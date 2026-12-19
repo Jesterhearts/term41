@@ -350,15 +350,16 @@ fn decode_text(
     if text.chars().any(char::is_control) {
         return None;
     }
-    // Strip direction overrides and invisible separators before showing text in
-    // the window chrome.
-    text.retain(|ch| {
-        !matches!(ch,
-            '\u{00ad}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-        )
-    });
-    Some(text)
+    // Keep excluding the reserved code point in the U+2060..U+206F range.
+    text.retain(|ch| ch != '\u{2065}');
+    Some(crate::single_line_display_text(&text, None))
+}
+
+#[test]
+fn activity_text_rejects_controls_and_strips_invisible_separators() {
+    let text = STANDARD.encode("a\u{2028}b\u{2029}c\u{2065}\u{202e}\u{600} d");
+    assert_eq!(decode_text(&text, 64).as_deref(), Some("abc d"));
+    assert_eq!(decode_text(&STANDARD.encode("a\nb"), 64), None);
 }
 
 fn parse_percent(value: &str) -> Option<u8> {
