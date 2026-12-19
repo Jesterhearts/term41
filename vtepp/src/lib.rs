@@ -26,13 +26,17 @@ use vte_mode41::TextMode;
 const MAX_PARAMS: usize = 32;
 const MAX_INTERMEDIATES: usize = 4;
 
-/// Maximum OSC string payload retained before further bytes are dropped.
-///
-/// Protects against unterminated OSC streams exhausting memory while leaving
-/// ample room for legitimate uses such as base64-encoded clipboard payloads in
-/// OSC 52 - generous enough to hold a raw image pasted to the system clipboard.
-/// Maximum payload the parser delivers for one OSC string.
+/// Maximum payload the parser delivers for one OSC or APC string.
 pub const MAX_OSC_LEN: usize = 32 * 1024 * 1024;
+
+/// The prefix available when choosing a tighter limit for a large string.
+pub const STRING_PREFIX_LEN: usize = 16 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StringKind {
+    Osc,
+    Apc,
+}
 
 // ---------------------------------------------------------------------------
 // Params
@@ -389,13 +393,9 @@ pub struct Parser {
     utf8_fallback_next: u8,
     utf8_needed: u8,
 
-    // OSC string accumulator - the payload is taken out on dispatch, leaving
-    // an empty Vec ready to accept the next sequence without reallocating.
-    osc_buf: Vec<u8>,
-
-    // APC string accumulator - same pattern as osc_buf. Used by the kitty
-    // graphics protocol (ESC _ G ...).
-    apc_buf: Vec<u8>,
+    string_buf: Vec<u8>,
+    string_limit: usize,
+    command_limit: Option<fn(StringKind, &[u8]) -> usize>,
     escaping_string: Option<State>,
     dcs_charset_restore: bool,
     string_overflow: bool,
@@ -430,12 +430,81 @@ impl Parser {
             utf8_len: 0,
             utf8_fallback_next: 0,
             utf8_needed: 0,
-            osc_buf: Vec::new(),
-            apc_buf: Vec::new(),
+            string_buf: Vec::new(),
+            string_limit: MAX_OSC_LEN,
+            command_limit: None,
             escaping_string: None,
             dcs_charset_restore: false,
             string_overflow: false,
         }
+    }
+
+    /// Choose a command-specific payload limit once a string grows past
+    /// STRING_PREFIX_LEN bytes. The chooser receives exactly that prefix.
+    /// Limits are clamped to STRING_PREFIX_LEN..=MAX_OSC_LEN.
+    pub fn with_command_limit(
+        text_mode: TextMode,
+        limit: fn(StringKind, &[u8]) -> usize,
+    ) -> Self {
+        Self {
+            command_limit: Some(limit),
+            string_limit: STRING_PREFIX_LEN,
+            ..Self::with_text_mode(text_mode)
+        }
+    }
+
+    /// True while an unfinished OSC or APC can still produce a payload.
+    pub fn receiving_string(&self) -> bool {
+        !self.string_overflow
+            && matches!(
+                self.escaping_string.unwrap_or(self.state),
+                State::OscString | State::ApcString
+            )
+    }
+
+    /// Release the payload while preserving UTF-8 and terminator state.
+    /// The usual cancellation action follows at the end of the string.
+    pub fn discard_string(&mut self) {
+        if self.receiving_string() {
+            self.string_buf = Vec::new();
+            self.string_overflow = true;
+        }
+    }
+
+    fn append_string(
+        &mut self,
+        bytes: &[u8],
+    ) {
+        if self.string_overflow {
+            return;
+        }
+        let mut bytes = bytes;
+        if self.string_limit == STRING_PREFIX_LEN
+            && bytes.len() > STRING_PREFIX_LEN - self.string_buf.len()
+        {
+            let (prefix, rest) = bytes.split_at(STRING_PREFIX_LEN - self.string_buf.len());
+            self.string_buf.extend_from_slice(prefix);
+            bytes = rest;
+            let kind = if self.state == State::OscString {
+                StringKind::Osc
+            } else {
+                StringKind::Apc
+            };
+            let limit = self.command_limit.expect("prefix limit requires a chooser");
+            self.string_limit = limit(kind, &self.string_buf).clamp(STRING_PREFIX_LEN, MAX_OSC_LEN);
+        }
+        if bytes.len() > self.string_limit - self.string_buf.len() {
+            self.discard_string();
+            return;
+        }
+        // Geometric growth can otherwise almost double the payload budget.
+        if self.string_buf.capacity().saturating_mul(2) > self.string_limit
+            && bytes.len() > self.string_buf.capacity() - self.string_buf.len()
+        {
+            self.string_buf
+                .reserve_exact(self.string_limit - self.string_buf.len());
+        }
+        self.string_buf.extend_from_slice(bytes);
     }
 
     /// Parse a chunk of bytes, returning an iterator of actions.
@@ -622,11 +691,14 @@ impl Parser {
     ) -> Option<RawAction> {
         self.reset_string_utf8();
         let overflow = std::mem::take(&mut self.string_overflow);
+        if self.command_limit.is_some() {
+            self.string_limit = STRING_PREFIX_LEN;
+        }
         match state {
             State::DcsPassthrough if terminator.is_some() => Some(RawAction::Unhook),
             State::DcsPassthrough => Some(RawAction::CancelDcs),
             State::OscString => {
-                let data = std::mem::take(&mut self.osc_buf);
+                let data = std::mem::take(&mut self.string_buf);
                 if let Some(terminator) = terminator.filter(|_| !overflow) {
                     Some(RawAction::OscDispatch(data, terminator))
                 } else {
@@ -634,7 +706,7 @@ impl Parser {
                 }
             }
             State::ApcString => {
-                let data = std::mem::take(&mut self.apc_buf);
+                let data = std::mem::take(&mut self.string_buf);
                 if terminator.is_some() && !overflow {
                     Some(RawAction::ApcDispatch(data))
                 } else {
@@ -1067,7 +1139,7 @@ impl Parser {
                 exit
             }
             _ => {
-                append_string(&mut self.osc_buf, &mut self.string_overflow, &[byte]);
+                self.append_string(&[byte]);
                 None
             }
         }
@@ -1077,7 +1149,7 @@ impl Parser {
         &mut self,
         byte: u8,
     ) -> Option<RawAction> {
-        append_string(&mut self.apc_buf, &mut self.string_overflow, &[byte]);
+        self.append_string(&[byte]);
         None
     }
 
@@ -1086,23 +1158,6 @@ impl Parser {
         _byte: u8,
     ) -> Option<RawAction> {
         None
-    }
-}
-
-fn append_string(
-    buffer: &mut Vec<u8>,
-    overflow: &mut bool,
-    bytes: &[u8],
-) {
-    if *overflow {
-        return;
-    }
-    if bytes.len() > MAX_OSC_LEN - buffer.len() {
-        // An oversized payload can leave tens of MiB allocated in the parser.
-        drop(std::mem::take(buffer));
-        *overflow = true;
-    } else {
-        buffer.extend_from_slice(bytes);
     }
 }
 
@@ -1211,12 +1266,7 @@ impl<'a> Iterator for ParseIter<'a> {
                 if n > 0 {
                     let buf = &self.data[start..start + n];
                     self.parser.reset_string_utf8();
-                    let buffer = if self.parser.state == State::OscString {
-                        &mut self.parser.osc_buf
-                    } else {
-                        &mut self.parser.apc_buf
-                    };
-                    append_string(buffer, &mut self.parser.string_overflow, buf);
+                    self.parser.append_string(buf);
                     self.pos += n;
                     continue;
                 }
@@ -1537,6 +1587,62 @@ mod tests {
         assert_eq!(collect(b"\x1b[2 P"), vec![Owned::Csi(vec![b' '], 'P')]);
         assert_eq!(collect(b"\x1b[3 Q"), vec![Owned::Csi(vec![b' '], 'Q')]);
         assert_eq!(collect(b"\x1b[1 R"), vec![Owned::Csi(vec![b' '], 'R')]);
+    }
+
+    #[test]
+    fn discarded_strings_preserve_boundaries_and_release_storage() {
+        for start in [b"\x1b]".as_slice(), b"\x1b_"] {
+            let mut parser = Parser::new();
+            assert!(parser.parse(start).next().is_none());
+            assert!(parser.parse(b"data\xe2").next().is_none());
+            parser.discard_string();
+            assert_eq!(parser.string_buf.capacity(), 0);
+            assert!(!parser.receiving_string());
+            assert!(parser.parse(b"\x9c\xb3hidden\x1b").next().is_none());
+            let actions: Vec<_> = parser.parse(b"\\X").collect();
+            assert!(matches!(
+                actions.as_slice(),
+                [
+                    Action::CancelOsc | Action::CancelApc,
+                    Action::PrintAscii(b"X")
+                ]
+            ));
+
+            assert!(parser.parse(start).next().is_none());
+            assert!(parser.parse(b"data\x1b").next().is_none());
+            assert!(parser.receiving_string());
+            parser.discard_string();
+            assert!(matches!(
+                parser.parse(b"\\").next(),
+                Some(Action::CancelOsc | Action::CancelApc)
+            ));
+        }
+    }
+
+    #[test]
+    fn command_limit_uses_the_same_prefix_across_chunks() {
+        let mut parser = Parser::with_command_limit(TextMode::Utf8, |kind, prefix| {
+            assert_eq!(kind, StringKind::Osc);
+            assert_eq!(prefix.len(), STRING_PREFIX_LEN);
+            STRING_PREFIX_LEN + 1
+        });
+        for split in [0, 3, STRING_PREFIX_LEN, STRING_PREFIX_LEN + 1] {
+            let input = vec![b'x'; STRING_PREFIX_LEN + 1];
+            assert!(parser.parse(b"\x1b]").next().is_none());
+            assert!(parser.parse(&input[..split]).next().is_none());
+            assert!(parser.parse(&input[split..]).next().is_none());
+            assert!(
+                matches!(parser.parse(b"\x07").next(), Some(Action::OscDispatch(data, _)) if data == input)
+            );
+            assert!(parser.parse(b"\x1b]").next().is_none());
+            assert!(parser.parse(&input).next().is_none());
+            assert!(parser.parse(b"x").next().is_none());
+            assert_eq!(parser.string_buf.capacity(), 0);
+            assert!(matches!(
+                parser.parse(b"tail\x07").next(),
+                Some(Action::CancelOsc)
+            ));
+        }
     }
 
     #[test]

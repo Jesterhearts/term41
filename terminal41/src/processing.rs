@@ -1,3 +1,4 @@
+use std::time::Duration;
 use std::time::Instant;
 
 use parking_lot::MutexGuard;
@@ -182,16 +183,49 @@ pub fn apply_host_input(
     effects
 }
 
+pub(crate) const PAYLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn command_limit(
+    kind: vtepp::StringKind,
+    prefix: &[u8],
+) -> usize {
+    // Leave space for shell metadata fields of up to 64 KiB plus framing.
+    const METADATA_LIMIT: usize = 128 * 1024;
+    if kind == vtepp::StringKind::Apc {
+        // A graphics payload needs a separator after its control fields.
+        return if prefix.starts_with(b"G") && prefix.contains(&b';') {
+            vtepp::MAX_OSC_LEN
+        } else {
+            vtepp::STRING_PREFIX_LEN
+        };
+    }
+    if prefix.starts_with(b"1337;File=") || prefix.starts_with(b"1337;FilePart=") {
+        return vtepp::MAX_OSC_LEN;
+    }
+    let (command, _) = crate::osc::split_osc(prefix);
+    match crate::osc::osc_number(command) {
+        // Include both separators and the maximum clipboard selector.
+        Some(52) => command.len() + 18 + 1024 * 1024,
+        Some(5113) => command.len() + 1 + 16384,
+        // Invalid links must reach the handler to clear the previous link.
+        Some(8) => vtepp::MAX_OSC_LEN,
+        Some(0..=2 | 7 | 66) => vtepp::STRING_PREFIX_LEN,
+        _ => METADATA_LIMIT,
+    }
+}
+
 struct ParserFrame {
     parser: vtepp::Parser,
+    string_deadline: Option<Instant>,
     dcs: dcs::HookAccumulator,
     reset_caller_encoding: bool,
 }
 
-impl Default for ParserFrame {
-    fn default() -> Self {
+impl ParserFrame {
+    fn new(mode: vte_mode41::TextMode) -> Self {
         Self {
-            parser: vtepp::Parser::new(),
+            parser: vtepp::Parser::with_command_limit(mode, command_limit),
+            string_deadline: None,
             dcs: dcs::HookAccumulator::default(),
             reset_caller_encoding: false,
         }
@@ -247,7 +281,18 @@ impl TerminalAccess<'_, '_> {
     ) -> T {
         match self {
             Self::Exclusive(_) => work(),
-            Self::Shared(guard) => MutexGuard::unlocked(guard, work),
+            Self::Shared(guard) => MutexGuard::unlocked(guard, || {
+                // Let Tokio hand other tabs to another worker during image
+                // decoding. Tests and embedders can use a single-thread
+                // runtime.
+                if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+                    handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                }) {
+                    tokio::task::block_in_place(work)
+                } else {
+                    work()
+                }
+            }),
         }
     }
 }
@@ -271,12 +316,42 @@ impl TerminalProcessor {
     /// Create a processor with one parser frame.
     pub fn new() -> Self {
         Self {
-            frames: vec![ParserFrame::default()],
+            frames: vec![ParserFrame::new(vte_mode41::TextMode::Utf8)],
             macro_inputs: Vec::new(),
             remaining_macro_bytes: 1024 * 1024,
             remaining_macro_invocations: 256,
             repeat: None,
         }
+    }
+
+    /// Next time an unfinished payload needs attention, even on an idle PTY.
+    pub fn payload_deadline(
+        &self,
+        terminal: &Terminal,
+    ) -> Option<Instant> {
+        self.frames
+            .iter()
+            .filter_map(|frame| frame.string_deadline)
+            .chain(terminal.protocol.kitty_transfers.deadline())
+            .min()
+    }
+
+    /// Release inactive payloads. Call at the deadline when no input arrives.
+    pub fn expire_payloads(
+        &mut self,
+        terminal: &mut Terminal,
+        now: Instant,
+    ) {
+        for frame in &mut self.frames {
+            if frame
+                .string_deadline
+                .is_some_and(|deadline| deadline <= now)
+            {
+                frame.parser.discard_string();
+                frame.string_deadline = None;
+            }
+        }
+        terminal.protocol.kitty_transfers.expire(now);
     }
 
     /// Process a byte slice from the PTY and apply resulting actions.
@@ -307,6 +382,9 @@ impl TerminalProcessor {
     ) -> (usize, TerminalEffects) {
         let standalone = matches!(access, TerminalAccess::Exclusive(_));
         let terminal = access.terminal();
+        if self.payload_deadline(terminal).is_some() {
+            self.expire_payloads(terminal, Instant::now());
+        }
         let viewport_before = (terminal.viewport.cols, terminal.viewport.rows);
         // Committed host changes precede the commands in this PTY batch,
         // including commands that disable future reports. Keep their effects
@@ -400,11 +478,22 @@ impl TerminalProcessor {
                 match frame.dcs.consume(action) {
                     dcs::HookAccumulation::Pending => {}
                     dcs::HookAccumulation::Complete(hook) => {
+                        check_deadline = true;
                         access.terminal().settle_scrollback();
                         dcs::dispatch_hook(hook, &mut access, &mut effects);
                     }
                     dcs::HookAccumulation::NotDcs(action) => {
                         use vtepp::Action;
+                        check_deadline |= match &action {
+                            Action::OscDispatch(..) | Action::ApcDispatch(_) => true,
+                            Action::PrintAscii(run) => run.len() >= 1024,
+                            Action::PrintText(run) => run.len() >= 256,
+                            Action::CsiDispatch { action, .. } => matches!(
+                                action,
+                                'J' | 'S' | 'T' | 'L' | 'M' | 'h' | 'l' | 't' | 'x' | 'v' | 'z'
+                            ),
+                            _ => false,
+                        };
                         if matches!(&action, Action::ApcDispatch(_))
                             || matches!(&action, Action::OscDispatch(data, _) if data
                                 .strip_prefix(b"1337;")
@@ -458,7 +547,13 @@ impl TerminalProcessor {
             if let Some(cols) = pending_columns {
                 apply::apply_columns(&mut access, cols, &mut effects);
             }
-            *offset += parser.tell();
+            let consumed = parser.tell();
+            *offset += consumed;
+            if !frame.parser.receiving_string() {
+                frame.string_deadline = None;
+            } else if consumed != 0 {
+                frame.string_deadline = Some(Instant::now() + PAYLOAD_IDLE_TIMEOUT);
+            }
             if yielded {
                 break;
             }
@@ -484,11 +579,7 @@ impl TerminalProcessor {
                         self.remaining_macro_invocations -= 1;
                         self.remaining_macro_bytes -= bytes.len();
                         let text_mode = frame.parser.text_mode();
-                        self.frames.push(ParserFrame {
-                            parser: vtepp::Parser::with_text_mode(text_mode),
-                            dcs: dcs::HookAccumulator::default(),
-                            reset_caller_encoding: false,
-                        });
+                        self.frames.push(ParserFrame::new(text_mode));
                         self.macro_inputs.push(MacroInput {
                             bytes: bytes.to_owned(),
                             offset: 0,
@@ -552,9 +643,12 @@ impl TerminalProcessor {
 
     pub(crate) fn finish_input_with_access(
         &mut self,
-        access: TerminalAccess<'_, '_>,
+        mut access: TerminalAccess<'_, '_>,
     ) -> TerminalEffects {
         debug_assert!(!self.has_pending_work());
+        self.frames[0].parser.discard_string();
+        self.frames[0].string_deadline = None;
+        access.terminal().protocol.kitty_transfers = Default::default();
         if !self.frames[0].parser.finish_input() {
             return TerminalEffects::default();
         }
@@ -570,6 +664,90 @@ mod tests {
     use super::*;
     use crate::snapshot::snapshot_terminal;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn idle_strings_expire_without_dispatching_their_tail() {
+        for (start, tail) in [
+            (b"\x1b]2;title".as_slice(), b"hidden\x07X".as_slice()),
+            (b"\x1b_Ga=t;", b"hidden\x1b\\X"),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            let mut processor = TerminalProcessor::new();
+            processor.process_bytes(&mut term.inner, start);
+            let deadline = processor.payload_deadline(&term.inner).unwrap();
+            processor.process_bytes(&mut term.inner, b"");
+            assert_eq!(processor.payload_deadline(&term.inner), Some(deadline));
+            processor.expire_payloads(&mut term.inner, deadline - Duration::from_nanos(1));
+            assert_eq!(processor.payload_deadline(&term.inner), Some(deadline));
+            processor.expire_payloads(&mut term.inner, deadline);
+            assert_eq!(processor.payload_deadline(&term.inner), None);
+            let effects = processor.process_bytes(&mut term.inner, tail);
+            assert!(effects.host_bytes.is_empty());
+            assert!(term.metadata.current_title.is_none());
+            assert_eq!(term.row_text(0).trim_end(), "X");
+        }
+    }
+
+    #[test]
+    fn processor_limits_metadata_before_the_terminator_and_preserves_bulk_commands() {
+        let mut term = TestTerm::new_80x24();
+        let mut processor = TerminalProcessor::new();
+        let payload = vec![b'a'; vtepp::STRING_PREFIX_LEN];
+        for (prefix, retained) in [
+            (b"\x1b]2;".as_slice(), false),
+            (b"\x1b_X", false),
+            (b"\x1b_G", false),
+            (b"\x1b_Ga=t;", true),
+            (b"\x1b]1337;FilePart=", true),
+            (b"\x1b]1337;File=", true),
+            (b"\x1b]52;c;", true),
+        ] {
+            processor.process_bytes(&mut term.inner, prefix);
+            processor.process_bytes(&mut term.inner, &payload);
+            assert_eq!(processor.payload_deadline(&term.inner).is_some(), retained);
+            processor.process_bytes(&mut term.inner, b"\x18");
+        }
+        processor.process_bytes(&mut term.inner, b"\x1b]0052;cccccccccccccccc;");
+        processor.process_bytes(&mut term.inner, &vec![b'A'; 1024 * 1024]);
+        assert!(processor.payload_deadline(&term.inner).is_some());
+        processor.process_bytes(&mut term.inner, b"A");
+        assert!(processor.payload_deadline(&term.inner).is_none());
+    }
+
+    #[test]
+    fn expensive_actions_check_deadline_before_consuming_more_input() {
+        for prefix in [
+            b"\x1b]2;title\x07".as_slice(),
+            b"\x1b_Ga=q;\x1b\\",
+            b"\x1bPq\x1b\\",
+            b"\x1b[2J",
+        ] {
+            let terminal = Mutex::new(TestTerm::new_80x24().inner);
+            let mut terminal = terminal.lock();
+            let mut processor = TerminalProcessor::new();
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(4);
+            let first = std::cell::Cell::new(true);
+            let mut budget = BatchBudget {
+                deadline,
+                now: &|| {
+                    if first.replace(false) {
+                        start
+                    } else {
+                        deadline
+                    }
+                },
+                remaining_repeats: 1024,
+            };
+            let input = [prefix, b"X"].concat();
+            let (consumed, _) = processor.process(
+                TerminalAccess::Shared(&mut terminal),
+                &input,
+                Some(&mut budget),
+            );
+            assert_eq!(consumed, prefix.len());
+        }
+    }
 
     #[test]
     fn sixel_unlocks_and_parser_slices_leave_palette_work_for_batch_end() {

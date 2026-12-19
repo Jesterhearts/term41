@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -10,6 +11,7 @@ use flate2::Status;
 use crate::ItermDownload;
 use crate::MAX_PERMISSION_REQUESTS;
 use crate::TerminalEffects;
+use crate::processing::PAYLOAD_IDLE_TIMEOUT;
 
 #[derive(Debug, Default)]
 pub(crate) struct Transfers {
@@ -19,17 +21,38 @@ pub(crate) struct Transfers {
 #[derive(Debug)]
 struct Session {
     quiet: u8,
+    deadline: Instant,
     files: HashMap<String, Incoming>,
 }
 
 #[derive(Debug)]
 struct Incoming {
+    deadline: Instant,
     name: String,
     expected: Option<usize>,
     encoded: usize,
     bytes: Vec<u8>,
     inflater: Option<Decompress>,
     stream_end: bool,
+}
+
+fn append_bytes(
+    bytes: &mut Vec<u8>,
+    chunk: &[u8],
+    max: usize,
+) -> Result<(), &'static str> {
+    let required = bytes.len().checked_add(chunk.len()).ok_or("EFBIG")?;
+    if required > max {
+        return Err("EFBIG");
+    }
+    if required > bytes.capacity() {
+        // Spare capacity also consumes the shared budget. Keep geometric
+        // growth, but never reserve past the space left by sibling files.
+        let target = bytes.capacity().saturating_mul(2).max(required).min(max);
+        bytes.reserve_exact(target - bytes.len());
+    }
+    bytes.extend_from_slice(chunk);
+    Ok(())
 }
 
 fn decode(value: &str) -> Result<Vec<u8>, &'static str> {
@@ -54,6 +77,7 @@ impl Incoming {
     fn new(
         fields: &Fields<'_>,
         limit: usize,
+        deadline: Instant,
     ) -> Result<Self, &'static str> {
         if !matches!(fields.get("ft"), None | Some(&"regular"))
             || !matches!(fields.get("tt"), None | Some(&"simple" | &"rsync"))
@@ -78,6 +102,7 @@ impl Incoming {
             return Err("EINVAL");
         }
         Ok(Self {
+            deadline,
             name,
             expected,
             encoded: 0,
@@ -91,6 +116,7 @@ impl Incoming {
         &mut self,
         data: &str,
         limit: usize,
+        available: usize,
         last: bool,
     ) -> Result<(), &'static str> {
         self.encoded = self.encoded.checked_add(data.len()).ok_or("EFBIG")?;
@@ -101,7 +127,7 @@ impl Incoming {
         if chunk.len() > 4096 {
             return Err("EFBIG");
         }
-        let max = self.expected.unwrap_or(limit).min(limit);
+        let max = self.expected.unwrap_or(limit).min(limit).min(available);
         if let Some(inflater) = &mut self.inflater {
             let mut remaining = chunk.as_slice();
             let mut buffer = [0; 8192];
@@ -115,21 +141,15 @@ impl Incoming {
                     .map_err(|_| "EINVAL")?;
                 let consumed = (inflater.total_in() - before.0) as usize;
                 let written = (inflater.total_out() - before.1) as usize;
-                if self.bytes.len().saturating_add(written) > max {
-                    return Err("EFBIG");
-                }
                 self.stream_end = status == Status::StreamEnd;
                 if consumed == 0 && written == 0 && !self.stream_end {
                     return Err("EINVAL");
                 }
                 remaining = &remaining[consumed..];
-                self.bytes.extend_from_slice(&buffer[..written]);
+                append_bytes(&mut self.bytes, &buffer[..written], max)?;
             }
         } else {
-            if self.bytes.len().saturating_add(chunk.len()) > max {
-                return Err("EFBIG");
-            }
-            self.bytes.extend(chunk);
+            append_bytes(&mut self.bytes, &chunk, max)?;
         }
         if last && self.expected.is_some_and(|size| size != self.bytes.len()) {
             return Err("EINVAL");
@@ -139,6 +159,26 @@ impl Incoming {
 }
 
 impl Transfers {
+    pub(crate) fn deadline(&self) -> Option<Instant> {
+        self.sessions
+            .values()
+            .flat_map(|session| {
+                std::iter::once(session.deadline)
+                    .chain(session.files.values().map(|file| file.deadline))
+            })
+            .min()
+    }
+
+    pub(crate) fn expire(
+        &mut self,
+        now: Instant,
+    ) {
+        self.sessions.retain(|_, session| {
+            session.files.retain(|_, file| file.deadline > now);
+            session.deadline > now
+        });
+    }
+
     pub(crate) fn apply(
         &mut self,
         payload: &[u8],
@@ -153,6 +193,9 @@ impl Transfers {
         let id = fields["id"];
         let action = fields["ac"];
         let fid = fields.get("fid").copied().unwrap_or_default();
+        let now = Instant::now();
+        self.expire(now);
+        let deadline = now + PAYLOAD_IDLE_TIMEOUT;
         let quiet = match action {
             "send" | "receive" => match fields.get("q") {
                 None | Some(&"0") => 0,
@@ -176,6 +219,7 @@ impl Transfers {
                         id.to_owned(),
                         Session {
                             quiet,
+                            deadline,
                             files: HashMap::new(),
                         },
                     );
@@ -190,20 +234,27 @@ impl Transfers {
                 Ok(("CANCELED", None))
             }
             "file" | "data" | "end_data" if !fid.is_empty() => {
-                let full = self
-                    .sessions
-                    .values()
-                    .map(|session| session.files.len())
-                    .sum::<usize>()
-                    >= MAX_PERMISSION_REQUESTS;
+                // At most four files are live. Derive the budget from their
+                // buffers so every removal immediately returns its space.
+                let mut available = limit;
+                let mut count = 0;
+                for (session_id, session) in &self.sessions {
+                    for (file_id, file) in &session.files {
+                        if session_id != id || file_id != fid {
+                            available = available.saturating_sub(file.bytes.capacity());
+                        }
+                        count += 1;
+                    }
+                }
                 let session = self.sessions.get_mut(id).unwrap();
                 if action == "file" {
                     if session.files.remove(fid).is_some() {
                         Err("EINVAL")
-                    } else if full {
+                    } else if count >= MAX_PERMISSION_REQUESTS {
                         Err("EBUSY")
                     } else {
-                        Incoming::new(&fields, limit).map(|file| {
+                        Incoming::new(&fields, limit, deadline).map(|file| {
+                            session.deadline = deadline;
                             session.files.insert(fid.to_owned(), file);
                             ("STARTED", None)
                         })
@@ -214,10 +265,11 @@ impl Transfers {
                     };
                     let last = action == "end_data";
                     let data = fields.get("d").copied().unwrap_or_default();
-                    if let Err(error) = file.append(data, limit, last) {
+                    if let Err(error) = file.append(data, limit, available, last) {
                         session.files.remove(fid);
                         Err(error)
                     } else if last {
+                        session.deadline = deadline;
                         let file = session.files.remove(fid).unwrap();
                         let size = file.bytes.len();
                         if effects.offer_download(ItermDownload {
@@ -229,6 +281,10 @@ impl Transfers {
                             Err("EBUSY")
                         }
                     } else {
+                        if !data.is_empty() {
+                            file.deadline = deadline;
+                            session.deadline = deadline;
+                        }
                         Ok(("PROGRESS", Some(file.bytes.len())))
                     }
                 }
@@ -362,6 +418,72 @@ mod tests {
             send(&mut term, "end_data;fid=1");
         }
         assert!(term.effects.iterm_downloads.is_empty());
+    }
+
+    #[test]
+    fn idle_files_expire_independently_and_late_data_cannot_complete_them() {
+        let mut term = TestTerm::new_80x24();
+        send(&mut term, "send;q=2");
+        send(&mut term, "file;fid=1;n=YQ==");
+        send(&mut term, "data;fid=1;d=YQ==");
+        send(&mut term, "file;fid=2;n=Yg==");
+        let transfers = &mut term.inner.protocol.kitty_transfers;
+        let now = std::time::Instant::now();
+        transfers
+            .sessions
+            .get_mut("test")
+            .unwrap()
+            .files
+            .get_mut("1")
+            .unwrap()
+            .deadline = now;
+        assert_eq!(transfers.deadline(), Some(now));
+        transfers.expire(now);
+        assert_eq!(transfers.sessions["test"].files.len(), 1);
+        send(&mut term, "end_data;fid=1");
+        send(&mut term, "end_data;fid=2;d=Yg==");
+        assert_eq!(term.effects.iterm_downloads.len(), 1);
+        assert_eq!(term.effects.iterm_downloads[0].bytes, b"b");
+        let transfers = &mut term.inner.protocol.kitty_transfers;
+        transfers.expire(transfers.deadline().unwrap());
+        assert_eq!(transfers.deadline(), None);
+    }
+
+    #[test]
+    fn compressed_output_counts_against_space_reserved_by_other_files() {
+        let mut term = TestTerm::new_80x24();
+        term.inner.protocol.limits.inline_graphics_payload_bytes = 20;
+        send(&mut term, "send;q=2");
+        send(&mut term, "file;fid=1;n=YQ==");
+        send(&mut term, "data;fid=1;d=YWJjZGVmZ2g=");
+        send(&mut term, "data;fid=1;d=aQ==");
+        // File 1 holds nine bytes and has reserved sixteen. The compressed
+        // input fits its wire budget, but "hello" needs five more bytes.
+        send(&mut term, "file;fid=2;n=Yg==;zip=zlib");
+        send(&mut term, "end_data;fid=2;d=eJzLSM3JyQcABiwCFQ==");
+        assert!(term.effects.iterm_downloads.is_empty());
+        send(&mut term, "end_data;fid=1");
+        send(&mut term, "file;fid=2;n=Yg==;zip=zlib");
+        send(&mut term, "end_data;fid=2;d=eJzLSM3JyQcABiwCFQ==");
+        assert_eq!(term.effects.iterm_downloads[1].bytes, b"hello");
+    }
+
+    #[test]
+    fn concurrent_sessions_share_the_decoded_payload_limit() {
+        let mut term = TestTerm::new_80x24();
+        term.inner.protocol.limits.inline_graphics_payload_bytes = 8;
+        send(&mut term, "send;q=2");
+        send(&mut term, "file;fid=1;n=YQ==");
+        send(&mut term, "data;fid=1;d=YWJjZGVm");
+        term.process(
+            b"\x1b]5113;id=other;ac=send;q=2\x07\x1b]5113;id=other;ac=file;fid=2;n=Yg==\x07",
+        );
+        term.process(b"\x1b]5113;id=other;ac=end_data;fid=2;d=YWJj\x07");
+        assert!(term.effects.iterm_downloads.is_empty());
+        send(&mut term, "end_data;fid=1");
+        assert_eq!(term.effects.iterm_downloads[0].bytes, b"abcdef");
+        term.process(b"\x1b]5113;id=other;ac=file;fid=2;n=Yg==\x07\x1b]5113;id=other;ac=end_data;fid=2;d=YWJj\x07");
+        assert_eq!(term.effects.iterm_downloads[1].bytes, b"abc");
     }
 
     #[test]

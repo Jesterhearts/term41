@@ -55,6 +55,23 @@ const TERMINAL_BATCH_TIME_BUDGET: Duration = Duration::from_millis(4);
 // for a new snapshot and a renderer wakeup after each slice.
 const PARSE_SLICE: usize = 4096;
 
+fn next_wake_deadline(
+    processor: &mut TerminalProcessor,
+    terminal: &mut Terminal,
+    now: Instant,
+) -> Option<Instant> {
+    // A stalled sender may never wake the task with another PTY read.
+    processor.expire_payloads(terminal, now);
+    terminal
+        .modes
+        .synchronized_update_since
+        .map(|start| start + SYNCHRONIZED_UPDATE_TIMEOUT)
+        .into_iter()
+        .chain(terminal.pending_clipboard_read.deadline())
+        .chain(processor.payload_deadline(terminal))
+        .min()
+}
+
 pub(crate) async fn run_terminal_task(
     wake: &Arc<tokio::sync::Notify>,
     terminal: Arc<Mutex<Terminal>>,
@@ -206,13 +223,7 @@ pub(crate) async fn run_terminal_task(
             publish_terminal_snapshot(&mut terminal, &mut snapshot_publisher);
             // Host changes can wake the task without any new PTY output.
             drain_host_reports(&mut terminal, &mut host_effects);
-            let deadline = terminal
-                .modes
-                .synchronized_update_since
-                .map(|start| start + SYNCHRONIZED_UPDATE_TIMEOUT)
-                .into_iter()
-                .chain(terminal.pending_clipboard_read.deadline())
-                .min();
+            let deadline = next_wake_deadline(&mut processor, &mut terminal, Instant::now());
             (deadline, terminal.search.scan_pending())
         };
         if !host_effects.is_empty() {
@@ -373,6 +384,32 @@ mod tests {
             *replies.lock(),
             [(b"\x1b[0n".to_vec(), 1), (b"\x1b[1;1R".to_vec(), 0)]
         );
+    }
+
+    #[test]
+    fn idle_worker_wakes_for_unfinished_files_and_strings() {
+        let mut terminal = TestTerm::new_80x24().inner;
+        let mut processor = TerminalProcessor::new();
+        let start = Instant::now();
+        processor.process_bytes(
+            &mut terminal,
+            b"\x1b]5113;id=test;ac=send;q=2\x07\x1b]5113;id=test;ac=file;fid=1;n=YQ==\x07",
+        );
+        let file_deadline = terminal.protocol.kitty_transfers.deadline().unwrap();
+        processor.process_bytes(&mut terminal, b"\x1b]2;unfinished");
+        let first = super::next_wake_deadline(&mut processor, &mut terminal, start);
+        assert_eq!(first, Some(file_deadline));
+        let next = super::next_wake_deadline(&mut processor, &mut terminal, file_deadline);
+        assert_eq!(terminal.protocol.kitty_transfers.deadline(), None);
+        if let Some(next) = next {
+            assert!(next > file_deadline);
+            assert_eq!(
+                super::next_wake_deadline(&mut processor, &mut terminal, next),
+                None
+            );
+        }
+        processor.process_bytes(&mut terminal, b"hidden\x07");
+        assert!(terminal.metadata.current_title.is_none());
     }
 
     #[test]
