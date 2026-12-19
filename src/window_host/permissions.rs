@@ -191,7 +191,7 @@ fn resolve_permission_request(
             requested_at,
             target,
             text,
-        } => resolve_raw_paste(host, tab_id, requested_at, target, &text, decision),
+        } => resolve_raw_paste(host, tab_id, requested_at, target, text, decision),
     }
 }
 

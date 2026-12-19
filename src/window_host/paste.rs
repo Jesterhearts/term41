@@ -6,9 +6,8 @@ use clip41::ClipboardKind;
 use input_encoding41::ctrl_byte;
 use input_encoding41::latin_shortcut_letter;
 use smol_str::SmolStr;
-use terminal41::HostInput;
+use terminal41::C1Mode;
 use terminal41::Terminal;
-use terminal41::apply_host_input;
 use terminal41::selection::search_active;
 use terminal41::view::SearchAction;
 use winit::keyboard::Key;
@@ -42,21 +41,66 @@ pub(crate) enum LocalPasteDestination {
     Search,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum LocalPasteTarget {
-    Terminal(PasteTerminalState),
+enum LocalPasteTarget {
+    Terminal(PasteTerminalState, C1Mode),
     Editor(PasteTerminalState),
     Search,
 }
 
-impl LocalPasteTarget {
-    fn destination(self) -> LocalPasteDestination {
+pub(crate) enum PreparedLocalPaste {
+    Terminal(PasteTerminalState, Vec<u8>, Option<C1Mode>),
+    Review(PasteTerminalState, String),
+    Editor(PasteTerminalState, String),
+    Search(String),
+    Rejected(LocalPasteDestination, &'static str),
+}
+
+impl PreparedLocalPaste {
+    fn destination(&self) -> LocalPasteDestination {
         match self {
-            Self::Terminal(_) => LocalPasteDestination::Terminal,
-            Self::Editor(_) => LocalPasteDestination::Editor,
-            Self::Search => LocalPasteDestination::Search,
+            Self::Terminal(..) | Self::Review(..) => LocalPasteDestination::Terminal,
+            Self::Editor(..) => LocalPasteDestination::Editor,
+            Self::Search(_) => LocalPasteDestination::Search,
+            Self::Rejected(destination, _) => *destination,
         }
     }
+}
+
+fn prepare_local_paste(
+    target: LocalPasteTarget,
+    text: Option<String>,
+) -> PreparedLocalPaste {
+    let Some(text) = text.filter(|text| !text.is_empty()) else {
+        let destination = match target {
+            LocalPasteTarget::Terminal(..) => LocalPasteDestination::Terminal,
+            LocalPasteTarget::Editor(_) => LocalPasteDestination::Editor,
+            LocalPasteTarget::Search => LocalPasteDestination::Search,
+        };
+        return PreparedLocalPaste::Rejected(destination, "Clipboard paste returned no text");
+    };
+    let (target, c1) = match target {
+        LocalPasteTarget::Search => return PreparedLocalPaste::Search(text),
+        LocalPasteTarget::Editor(state) => return PreparedLocalPaste::Editor(state, text),
+        LocalPasteTarget::Terminal(state, c1) => (state, c1),
+    };
+    if target.bracketed {
+        let mut bytes = Vec::with_capacity(text.len() + 12);
+        terminal41::io::clipboard::paste(&mut bytes, c1, true, &text);
+        // The writer accounts for length. Scrubbing repeated end markers
+        // can leave a small payload backed by a large clipboard allocation.
+        bytes.shrink_to_fit();
+        return PreparedLocalPaste::Terminal(target, bytes, Some(c1));
+    }
+    if text.chars().any(|ch| ch != '\t' && ch.is_control()) {
+        if text.len() > MAX_RAW_PASTE_REVIEW_BYTES {
+            return PreparedLocalPaste::Rejected(
+                LocalPasteDestination::Terminal,
+                "Paste is too large to review without bracketed paste",
+            );
+        }
+        return PreparedLocalPaste::Review(target, text);
+    }
+    PreparedLocalPaste::Terminal(target, text.into_bytes(), None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,7 +257,10 @@ pub(crate) fn request_local_paste(
     let requested_at = Instant::now();
     let (target, input) = match destination {
         LocalPasteDestination::Terminal => (
-            LocalPasteTarget::Terminal(PasteTerminalState::capture(&terminal, endpoint)),
+            LocalPasteTarget::Terminal(
+                PasteTerminalState::capture(&terminal, endpoint),
+                terminal.modes.c1_mode,
+            ),
             PendingPasteInput::Terminal(TerminalPastePhase::Reading),
         ),
         LocalPasteDestination::Editor => (
@@ -226,12 +273,14 @@ pub(crate) fn request_local_paste(
         ),
     };
     let started = terminal.clipboard.read_text_async(kind, move |text| {
+        // The platform clipboard worker scans and frames the paste before
+        // waking the window. Only the in-memory backend calls us inline.
+        let paste = prepare_local_paste(target, text);
         proxy.send_tab_event(
             tab_id,
             TabMessage::LocalPasteReady {
                 requested_at,
-                target,
-                text,
+                paste,
             },
         );
     });
@@ -529,20 +578,19 @@ pub(crate) fn finish_local_paste(
     host: &mut WindowHost,
     tab_id: TabId,
     requested_at: Instant,
-    target: LocalPasteTarget,
-    text: Option<String>,
+    paste: PreparedLocalPaste,
 ) {
     let Some(endpoint) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
     let Some(mut pending) = endpoint.pending_local_paste.take_if(|pending| {
         pending.requested_at == requested_at
-            && pending.destination() == target.destination()
+            && pending.destination() == paste.destination()
             && pending.review().is_none()
     }) else {
         return;
     };
-    let exited = target.destination() != LocalPasteDestination::Search
+    let exited = paste.destination() != LocalPasteDestination::Search
         && endpoint.route.exited.load(Ordering::Acquire);
     let active = host.input.active_tab == Some(tab_id);
     let result = if exited {
@@ -551,12 +599,13 @@ pub(crate) fn finish_local_paste(
         Err("Paste canceled because the tab is no longer active")
     } else if requested_at.elapsed() >= LOCAL_PASTE_TIMEOUT {
         Err("Clipboard paste request expired")
-    } else if let Some(text) = text.filter(|text| !text.is_empty()) {
-        match (target, &mut pending.input) {
-            (LocalPasteTarget::Search, PendingPasteInput::Search(keys)) => {
+    } else {
+        match (paste, &mut pending.input) {
+            (PreparedLocalPaste::Rejected(_, reason), _) => Err(reason),
+            (PreparedLocalPaste::Search(text), PendingPasteInput::Search(keys)) => {
                 apply_search_paste(endpoint, &text, keys)
             }
-            (LocalPasteTarget::Editor(target), PendingPasteInput::Editor(actions)) => {
+            (PreparedLocalPaste::Editor(target, text), PendingPasteInput::Editor(actions)) => {
                 match super::insert_command_editor_paste(host, tab_id, text, Some(target)) {
                     Ok(true) => {
                         replay_editor_actions(host, tab_id, target, std::mem::take(actions));
@@ -567,12 +616,10 @@ pub(crate) fn finish_local_paste(
                 }
             }
             (
-                LocalPasteTarget::Terminal(target),
+                PreparedLocalPaste::Review(target, text),
                 PendingPasteInput::Terminal(TerminalPastePhase::Reading),
-            ) if !target.bracketed && text.chars().any(|ch| ch != '\t' && ch.is_control()) => {
-                if text.len() > MAX_RAW_PASTE_REVIEW_BYTES {
-                    Err("Paste is too large to review without bracketed paste")
-                } else if !raw_paste_target_matches(endpoint, target) {
+            ) => {
+                if !raw_paste_target_matches(endpoint, target) {
                     Err(PASTE_TARGET_CHANGED)
                 } else {
                     pending.input = PendingPasteInput::Terminal(TerminalPastePhase::Reviewing(
@@ -592,13 +639,11 @@ pub(crate) fn finish_local_paste(
                 }
             }
             (
-                LocalPasteTarget::Terminal(target),
+                PreparedLocalPaste::Terminal(target, bytes, c1),
                 PendingPasteInput::Terminal(TerminalPastePhase::Reading),
-            ) => finish_terminal_paste(endpoint, target, &text),
+            ) => finish_terminal_paste(endpoint, target, bytes, c1),
             _ => unreachable!("the clipboard reply matched the pending paste destination"),
         }
-    } else {
-        Err("Clipboard paste returned no text")
     };
     if let Err(reason) = result {
         let endpoint = host.input.endpoints.get_mut(&tab_id).unwrap();
@@ -645,7 +690,7 @@ pub(super) fn resolve_raw_paste(
     tab_id: TabId,
     requested_at: Instant,
     target: PasteTerminalState,
-    text: &str,
+    text: String,
     decision: PermissionDecision,
 ) {
     if !raw_paste_pending(&host.input, tab_id, requested_at) {
@@ -666,7 +711,7 @@ pub(super) fn resolve_raw_paste(
     {
         Err(PASTE_TARGET_CHANGED)
     } else {
-        finish_terminal_paste(endpoint, target, text)
+        finish_terminal_paste(endpoint, target, text.into_bytes(), None)
     };
     if let Err(reason) = result {
         let canceled = cancel_pending_paste(endpoint, &pending, devices, tab_id);
@@ -680,20 +725,15 @@ pub(super) fn resolve_raw_paste(
 fn finish_terminal_paste(
     endpoint: &mut InputEndpoint,
     target: PasteTerminalState,
-    text: &str,
+    bytes: Vec<u8>,
+    framing: Option<C1Mode>,
 ) -> Result<(), &'static str> {
     let mut terminal = endpoint.terminal.lock();
-    if !target.matches(&terminal, endpoint) {
+    if !target.matches(&terminal, endpoint)
+        || target.bracketed.then_some(terminal.modes.c1_mode) != framing
+    {
         return Err(PASTE_TARGET_CHANGED);
     }
-    let bytes = apply_host_input(
-        &mut terminal,
-        HostInput::PasteText {
-            text,
-            mode: terminal41::PasteMode::Terminal,
-        },
-    )
-    .host_bytes;
     if bytes.is_empty()
         || (target.bracketed
             && matches!(
@@ -705,7 +745,7 @@ fn finish_terminal_paste(
     }
     endpoint
         .writer
-        .finish_deferred_paste(&bytes, target.bracketed)
+        .finish_deferred_paste_owned(bytes, target.bracketed)
         .map_err(|_| "Could not paste: terminal input is full or closed; queued input canceled")?;
     super::shell_editing::invalidate_shell_submission(&mut endpoint.shell_editing, &terminal);
     reset_viewport_and_invalidate(&mut terminal);
@@ -897,17 +937,17 @@ mod tests {
             ..target
         };
         assert_eq!(
-            finish_terminal_paste(&mut endpoint, stale, "later"),
+            finish_terminal_paste(&mut endpoint, stale, b"later".to_vec(), None),
             Err("Paste canceled because the terminal state changed")
         );
         assert_eq!(
-            finish_terminal_paste(&mut endpoint, target, ""),
+            finish_terminal_paste(&mut endpoint, target, Vec::new(), None),
             Err("Clipboard paste contained no usable text")
         );
         endpoint.writer.begin_deferred_write().unwrap();
         let reservations = reserve_remaining_input(&mut endpoint.writer);
         assert_eq!(
-            finish_terminal_paste(&mut endpoint, target, "later"),
+            finish_terminal_paste(&mut endpoint, target, b"later".to_vec(), None),
             Err("Could not paste: terminal input is full or closed; queued input canceled")
         );
         drop(reservations);
@@ -1020,6 +1060,37 @@ mod tests {
                 let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
                 assert_eq!(capture_pty_input(writer, &mut reader, timeout), b"|");
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepared_bracketed_paste_rechecks_c1_mode_before_releasing_enter() {
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?2004h");
+        term.clipboard = clip41::Clipboard::in_memory();
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let timeout = Duration::from_secs(5);
+
+        for (mode, expected) in [
+            (b"\x1b G", b"|".as_slice()),
+            (b"\x1b G", b"\x9b200~ab\x9b201~\r|"),
+        ] {
+            begin_raw_paste_test(&mut host, tab, "a\x1b[201~b");
+            press_test_key(
+                &mut host,
+                Key::Named(NamedKey::Enter),
+                KeyCode::Enter,
+                false,
+            );
+            terminal41::TerminalProcessor::new()
+                .process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), mode);
+            dispatch_local_paste_reply(&mut host, &replies, timeout);
+            handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
+            let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+            assert_eq!(capture_pty_input(writer, &mut reader, timeout), expected);
         }
     }
 

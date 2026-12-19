@@ -34,9 +34,9 @@ use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
 use winit::window::Window;
 
-use super::paste::LocalPasteTarget;
 use super::paste::PasteTerminalState;
 use super::paste::PendingLocalPaste;
+use super::paste::PreparedLocalPaste;
 use crate::app::WindowAddress;
 use crate::app::WindowProxy;
 use crate::command_catalog::CommandCatalog;
@@ -160,8 +160,7 @@ pub(crate) enum TabMessage {
     },
     LocalPasteReady {
         requested_at: Instant,
-        target: LocalPasteTarget,
-        text: Option<String>,
+        paste: PreparedLocalPaste,
     },
 }
 

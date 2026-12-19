@@ -319,10 +319,9 @@ impl WindowHost {
             }
             TabMessage::LocalPasteReady {
                 requested_at,
-                target,
-                text,
+                paste,
             } => {
-                super::finish_local_paste(self, id, requested_at, target, text);
+                super::finish_local_paste(self, id, requested_at, paste);
             }
         }
     }

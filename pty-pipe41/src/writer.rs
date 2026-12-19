@@ -359,13 +359,13 @@ impl WriterQueue {
 
     fn finish_deferred_paste(
         &mut self,
-        data: &[u8],
+        data: Cow<'_, [u8]>,
         bracketed: bool,
     ) -> io::Result<()> {
         self.check_open()?;
         let deferred = self.deferred.take().unwrap_or_default();
         let plan = PastePlan::new(
-            data,
+            &data,
             std::iter::once(0..data.len()),
             bracketed,
             EditKeys::Encoded(Vec::new()),
@@ -376,7 +376,7 @@ impl WriterQueue {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         self.push_paste(
-            data.to_vec(),
+            data.into_owned(),
             WriterPaste {
                 plan,
                 held: deferred,
@@ -943,7 +943,23 @@ impl PtyWriter {
         data: &[u8],
         bracketed: bool,
     ) -> io::Result<()> {
-        self.queue.lock().finish_deferred_paste(data, bracketed)?;
+        self.queue
+            .lock()
+            .finish_deferred_paste(Cow::Borrowed(data), bracketed)?;
+        self.pump.notify_one();
+        Ok(())
+    }
+
+    /// Like [`Self::finish_deferred_paste`], but move the prepared buffer
+    /// into the queue without copying it under the queue lock.
+    pub fn finish_deferred_paste_owned(
+        &mut self,
+        data: Vec<u8>,
+        bracketed: bool,
+    ) -> io::Result<()> {
+        self.queue
+            .lock()
+            .finish_deferred_paste(Cow::Owned(data), bracketed)?;
         self.pump.notify_one();
         Ok(())
     }
@@ -1345,6 +1361,31 @@ pub(crate) mod tests {
         let guard = queue.chunks[1].permitted.as_ref().unwrap();
         assert!(!guard());
         assert_eq!(queue.chunks[2].bytes, b"c");
+    }
+
+    #[test]
+    fn owned_paste_keeps_its_allocation_and_releases_held_input_after_delivery() {
+        let mut writer = PtyWriter {
+            queue: Arc::new(parking_lot::Mutex::new(WriterQueue {
+                capacity: MAX_QUEUED_INPUT,
+                ..WriterQueue::default()
+            })),
+            pump: Arc::new(Notify::new()),
+            #[cfg(windows)]
+            worker: None,
+        };
+        let paste = vec![b'x'; MAX_PASTE_WRITE + 1];
+        let allocation = paste.as_ptr();
+        writer.begin_deferred_write().unwrap();
+        writer.write(b"\r").unwrap();
+        writer.finish_deferred_paste_owned(paste, false).unwrap();
+
+        let mut queue = writer.queue.lock();
+        let chunk = queue.start_chunk().unwrap();
+        assert_eq!(chunk.bytes.as_ptr(), allocation);
+        assert_eq!(queue.bytes, chunk.bytes.len() + 1);
+        queue.finish_chunk(chunk.bytes.len());
+        assert_eq!(queue.start_chunk().unwrap().bytes, b"\r");
     }
 
     #[test]
