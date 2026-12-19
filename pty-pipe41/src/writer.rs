@@ -330,42 +330,30 @@ impl WriterQueue {
         Ok(EnqueueOutcome::Queued)
     }
 
-    fn enqueue_paste_edit(
-        &mut self,
-        data: Vec<u8>,
-        plan: PastePlan,
+    fn check_paste_edit(
+        &self,
+        bytes: usize,
         predecessor: Option<&InputDelivery>,
-        delivery: InputDelivery,
-    ) -> io::Result<InputDelivery> {
+    ) -> io::Result<()> {
         self.check_open()?;
         if predecessor.is_some_and(InputDelivery::discarded) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        if self.deferred.is_some() || data.len() > self.shared_available() {
+        if self.deferred.is_some() || bytes > self.shared_available() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        self.push_paste(
-            data,
-            WriterPaste {
-                plan,
-                held: HeldInput {
-                    bytes: Vec::new(),
-                    delivery: delivery.clone(),
-                },
-            },
-        );
-        Ok(delivery)
+        Ok(())
     }
 
     fn finish_deferred_paste(
         &mut self,
-        data: Cow<'_, [u8]>,
+        data: &mut Cow<'_, [u8]>,
         bracketed: bool,
     ) -> io::Result<()> {
         self.check_open()?;
         let deferred = self.deferred.take().unwrap_or_default();
         let plan = PastePlan::new(
-            &data,
+            data,
             std::iter::once(0..data.len()),
             bracketed,
             EditKeys::Encoded(Vec::new()),
@@ -376,7 +364,7 @@ impl WriterQueue {
             return Err(io::ErrorKind::WouldBlock.into());
         }
         self.push_paste(
-            data.into_owned(),
+            std::mem::take(data).into_owned(),
             WriterPaste {
                 plan,
                 held: deferred,
@@ -922,12 +910,21 @@ impl PtyWriter {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let plan = PastePlan::new(&data, spans, bracketed, edit_keys)?;
-        let delivery = self.queue.lock().enqueue_paste_edit(
-            data,
+        let delivery = InputDelivery::held(&self.queue);
+        let paste = WriterPaste {
             plan,
-            predecessor,
-            InputDelivery::held(&self.queue),
-        )?;
+            held: HeldInput {
+                bytes: Vec::new(),
+                delivery: delivery.clone(),
+            },
+        };
+        {
+            // On rejection, release the lock before freeing the edit and its
+            // potentially large arrays of paste spans and encoded key runs.
+            let mut queue = self.queue.lock();
+            queue.check_paste_edit(data.len(), predecessor)?;
+            queue.push_paste(data, paste);
+        }
         self.pump.notify_one();
         Ok(delivery)
     }
@@ -945,7 +942,7 @@ impl PtyWriter {
     ) -> io::Result<()> {
         self.queue
             .lock()
-            .finish_deferred_paste(Cow::Borrowed(data), bracketed)?;
+            .finish_deferred_paste(&mut Cow::Borrowed(data), bracketed)?;
         self.pump.notify_one();
         Ok(())
     }
@@ -957,9 +954,11 @@ impl PtyWriter {
         data: Vec<u8>,
         bracketed: bool,
     ) -> io::Result<()> {
+        // Drop a rejected buffer only after releasing the queue lock.
+        let mut data = Cow::Owned(data);
         self.queue
             .lock()
-            .finish_deferred_paste(Cow::Owned(data), bracketed)?;
+            .finish_deferred_paste(&mut data, bracketed)?;
         self.pump.notify_one();
         Ok(())
     }
@@ -1361,6 +1360,19 @@ pub(crate) mod tests {
         let guard = queue.chunks[1].permitted.as_ref().unwrap();
         assert!(!guard());
         assert_eq!(queue.chunks[2].bytes, b"c");
+    }
+
+    #[test]
+    fn rejected_owned_paste_stays_with_the_caller() {
+        let mut queue = WriterQueue {
+            capacity: 4096,
+            ..Default::default()
+        };
+        let mut data = Cow::Owned(vec![b'x'; 8192]);
+        let result = queue.finish_deferred_paste(&mut data, false);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(data.len(), 8192);
+        assert!(queue.chunks.is_empty());
     }
 
     #[test]

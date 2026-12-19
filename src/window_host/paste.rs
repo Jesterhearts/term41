@@ -1065,6 +1065,33 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn oversized_unbracketed_multiline_paste_cancels_queued_enter() {
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.clipboard = clip41::Clipboard::in_memory();
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let timeout = Duration::from_secs(5);
+        let text = "x".repeat(MAX_RAW_PASTE_REVIEW_BYTES) + "\n";
+        begin_raw_paste_test(&mut host, tab, &text);
+        press_test_key(
+            &mut host,
+            Key::Named(NamedKey::Enter),
+            KeyCode::Enter,
+            false,
+        );
+        dispatch_local_paste_reply(&mut host, &replies, timeout);
+        handle_key_release(&mut host, PhysicalKey::Code(KeyCode::Enter));
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+        assert!(endpoint.pending_local_paste.is_none());
+        assert_eq!(
+            capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
+            b"|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn prepared_bracketed_paste_rechecks_c1_mode_before_releasing_enter() {
         let (mut host, replies) = headless_host();
         let tab = TabId(1);
