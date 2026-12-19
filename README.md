@@ -389,7 +389,16 @@ to adding a per-process allowlist.
 OSC 52 clipboard reads and writes default to asking for each request. Allowing from the confirmation
 modal applies only to the single clipboard request that triggered the prompt. Read approvals require
 a foreground process group the terminal can verify. If the platform or session does not provide one,
-the read is canceled.
+the read is canceled. OSC 52 writes accept up to 1 MiB of base64 text, including whitespace. Reads
+accept up to 1 MiB of clipboard text before encoding. Larger writes are ignored. Larger reads return
+an empty reply and ring the bell. These limits also apply when you allow access without a prompt.
+
+The terminal limits titles, directory reports, and text sizing commands to 16 KiB. Most other OSC
+metadata has a 128 KiB limit. Bulk image data and OSC 8 links retain the 32 MiB parser ceiling. The
+terminal discards unfinished OSC and APC payloads after 30 seconds of inactivity. It still
+recognizes the end of the sequence so the remaining payload cannot appear as ordinary text. Kitty
+file transfers also expire after 30 seconds without progress. All unfinished Kitty downloads in a
+tab share `inline_graphics_payload_bytes` (32 MiB by default) for decoded file data.
 
 <details>
 <summary><strong>Feature Set</strong></summary>
@@ -406,6 +415,8 @@ overlays. They use [`renderer41`](renderer41/) for shared layout, text shaping, 
 - configurable VSync, GPU power preference, and window opacity with the GPU renderer
 - startup software paint path for low time-to-first-paint
 - tabs, multiple windows, and background images
+
+The font loader skips files larger than 128 MiB and files that change length while it reads them.
 
 Window opacity requires a graphics surface that supports alpha compositing. On opaque-only surfaces,
 term41 draws at full opacity to preserve the configured colors.
@@ -438,6 +449,10 @@ term41 draws at full opacity to preserve the configured colors.
 - GIF and video in MP4, MOV, WebM, MKV, and AVI containers with the `oxideav` feature. Playback
   depends on the codec inside the container; tested combinations include H.264 in MP4 and MOV, VP8
   in WebM, VP9 in MKV, and Motion JPEG in AVI.
+
+Kitty graphics control fields have a combined limit of 4 KiB per command. Compressed uploads must
+contain one complete zlib stream. For raw RGB and RGBA, its output must exactly match the declared
+pixel dimensions.
 
 Kitty animation commands (`a=f`, `a=a`, `a=c`, and `a=d,d=f/F`) work without OxideAV. Frames share
 one clock across physical and Unicode placeholder placements. Each frame is stored as a full RGBA
@@ -476,7 +491,8 @@ in a tooltip. term41 does not use the name as a local path.
 - Kitty keyboard protocol, with Caps Lock and Num Lock reporting on Windows, X11, and Wayland. macOS
   reports Caps Lock and does not expose a Num Lock state.
 - xterm mouse tracking modes and encodings
-- scrollback search
+- scrollback search highlights and navigates the first 8,192 matches in document order. A `+` after
+  the count means more matches exist. Narrow the query to reach them.
 - OSC 133 / OSC 633 shell integration with prompt navigation and gutter status markers
 - Desktop notifications when a command finishes while its window is unfocused
 - copy/paste, primary selection, hyperlink opening, and image paste as wallpaper
@@ -866,19 +882,23 @@ Notes:
   default binary-dir list is platform-based and includes common user tool directories such as
   `~/.cargo/bin` and the `dirs` crate's per-user executable directory, usually `~/.local/bin` on
   Linux. User-supplied `binary_dirs` are merged into that list by default; set
-  `merge_extra_dirs = false` to make `binary_dirs` replace the default list. Set
-  `deep_history_integration = true` to let `shellhist41` attempt read-only discovery of the active
-  shell history and merge those entries into editor history navigation and completion. For Up/Down
-  recall, term41 reserves up to half of `max_history` (rounded down) for the most recent eligible
-  commands found only in shell history. In-session commands still come first, followed by persistent
-  history for the current directory, persistent global fallback, and then shell-only commands.
-  Duplicate commands appear once, and either source can fill slots the other leaves unused. Shell
-  history discovery supports Bash, Zsh, Fish, PowerShell/PowerShell Core, and active Atuin sessions.
-  Bash, Zsh, and PowerShell hooks report their current history file and whether native history is
-  disabled. Bash writes timestamps before commands, not after them. In a shared history file,
-  unstamped commands and continuation lines can look identical; the current shell's settings do not
-  tell term41 how other shells wrote the file. Term41 uses the next timestamp as the record
-  boundary; it cannot recover any missing boundaries between two timestamps. After the last
+  `merge_extra_dirs = false` to make `binary_dirs` replace the default list. Each executable scan
+  checks a 750 ms deadline between filesystem operations and allows 100,000 directories and entries
+  combined and 4 MiB of names, paths, and comparison keys. If a scan runs out of time or space, only
+  fully scanned directories contribute suggestions. A single filesystem call can take longer.
+
+  Set `deep_history_integration = true` to let `shellhist41` attempt read-only discovery of the
+  active shell history and merge those entries into editor history navigation and completion. For
+  Up/Down recall, term41 reserves up to half of `max_history` (rounded down) for the most recent
+  eligible commands found only in shell history. In-session commands still come first, followed by
+  persistent history for the current directory, persistent global fallback, and then shell-only
+  commands. Duplicate commands appear once, and either source can fill slots the other leaves
+  unused. Shell history discovery supports Bash, Zsh, Fish, PowerShell/PowerShell Core, and active
+  Atuin sessions. Bash, Zsh, and PowerShell hooks report their current history file and whether
+  native history is disabled. Bash writes timestamps before commands, not after them. In a shared
+  history file, unstamped commands and continuation lines can look identical; the current shell's
+  settings do not tell term41 how other shells wrote the file. Term41 uses the next timestamp as the
+  record boundary; it cannot recover any missing boundaries between two timestamps. After the last
   timestamp, it skips a multiline tail rather than guessing where commands end. This can omit a
   genuine final multiline entry. A newline-terminated, single-line tail is still eligible when the
   shell reports timestamped or line-based history. When Bash's `HISTTIMEFORMAT` is unset, term41
