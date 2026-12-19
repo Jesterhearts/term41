@@ -208,6 +208,19 @@ mod terminal_effects_tests {
     }
 
     #[test]
+    fn command_hooks_keep_reporting_when_the_prompt_wrapper_is_missing() {
+        let mut term = TestTerm::new_80x24();
+        term.set_shell_prompt_token(Some("local"));
+        for exit in [0, 3, 7] {
+            term.process(
+                format!("\x1b]133;C;term41=local\x07out\x1b]133;D;{exit};term41=local\x07")
+                    .as_bytes(),
+            );
+            assert_eq!(term.effects.command_finished.take(), Some(exit));
+        }
+    }
+
+    #[test]
     fn only_a_hook_completion_during_output_reports_an_exit() {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("local"));

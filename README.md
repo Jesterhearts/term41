@@ -193,7 +193,8 @@ status and any message. A new `OSC 9;4` progress report can replace an earlier `
 or error in the tab. A later completion or error can still appear if the program leaves progress
 set. On the main screen, term41 clears unfinished `OSC 9;4` progress when shell integration reports
 a new prompt (`OSC 133;A` or `OSC 633;A`). Once the shell hook authenticates a prompt start, only a
-fresh authenticated prompt clears unfinished activity. Redraws preserve it.
+fresh authenticated prompt clears unfinished activity. Redraws and ordinary nested shell prompts
+preserve it.
 
 ## Building
 
@@ -810,8 +811,10 @@ Notes:
   still use ordinary shell integration exit reports for other prompts.
 
   Once the hook reports that execution has started, extra command, output, or finish markers from
-  other integrations cannot change the command's timing or output boundaries. A new prompt starts a
-  separate block so that nested shells can still provide their own command navigation.
+  other integrations cannot change the command's timing or output boundaries. A nested shell can
+  start a separate block with its own prompt. If another integration reports a finish followed by a
+  prompt before the hook runs, term41 can still match the hook's finish to the previous command
+  until the new command starts.
 
   On Windows, PowerShell loads the term41 hook as a `.ps1` file. An effective execution policy of
   `Restricted` blocks it. PowerShell still opens an interactive prompt, but term41's hooks and

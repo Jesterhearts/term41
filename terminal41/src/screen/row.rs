@@ -77,6 +77,7 @@ impl CellSpace {
 /// completion can supply the status displayed in the gutter.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct AuthenticatedPrompt {
+    pub id: u64,
     pub exit_status: Option<i32>,
 }
 

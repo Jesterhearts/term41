@@ -91,6 +91,8 @@ enum HookOutput {
     #[default]
     Unverified,
     Running,
+    AwaitingHookFinish,
+    Archived(Instant),
     Finished,
 }
 
@@ -136,6 +138,12 @@ pub(crate) enum MarkerObservation {
     Ignore,
     Apply,
     AuthenticatedPromptStart,
+    UnpromptedOutputStart,
+    ArchivedFinish {
+        id: u64,
+        exit: i32,
+        started: Instant,
+    },
     AuthenticatedFinish(i32),
 }
 
@@ -202,20 +210,46 @@ impl ShellPromptTrust {
     pub(crate) fn observe(
         &mut self,
         bytes: &[u8],
-        phase: ShellIntegrationPhase,
+        metadata: &crate::TerminalMetadata,
         on_alt_screen: bool,
-        logical: Option<&std::path::Path>,
     ) -> MarkerObservation {
         let (protocol, rest) = split_osc(bytes);
         if !matches!(protocol, b"133" | b"633") || on_alt_screen {
             return MarkerObservation::Apply;
         }
         let (kind, args) = split_osc(rest);
+        let phase = metadata.shell_integration_phase;
         // A new prompt can belong to a nested shell. Until then, another
         // integration cannot move the hook's command or output boundaries.
         match (self.output, kind) {
-            (_, b"A") => self.output = HookOutput::Unverified,
-            (HookOutput::Running | HookOutput::Finished, b"B" | b"C")
+            (HookOutput::Archived(started), b"D") => {
+                let (exit, args) = split_osc(args);
+                if protocol == b"133"
+                    && self.matches_token(split_osc(args).0)
+                    && let Some(exit) = parse_exit_status(exit)
+                {
+                    self.output = HookOutput::Unverified;
+                    return MarkerObservation::ArchivedFinish {
+                        id: self.prompt_id,
+                        exit,
+                        started,
+                    };
+                }
+                return MarkerObservation::Ignore;
+            }
+            (HookOutput::Archived(_), b"B" | b"C") => self.output = HookOutput::Unverified,
+            (HookOutput::Finished | HookOutput::AwaitingHookFinish, b"C")
+                if protocol == b"133" && self.matches_token(split_osc(args).0) =>
+            {
+                // A prompt theme can replace the prompt while the command
+                // hooks keep running. Never reuse the completed prompt row.
+                self.reset_prompt();
+                return MarkerObservation::UnpromptedOutputStart;
+            }
+            (
+                HookOutput::Running | HookOutput::AwaitingHookFinish | HookOutput::Finished,
+                b"B" | b"C",
+            )
             | (HookOutput::Finished, b"D") => return MarkerObservation::Ignore,
             _ => {}
         }
@@ -233,6 +267,10 @@ impl ShellPromptTrust {
                 if kind == b"H" {
                     self.pending_history = parse_history_file(value);
                 } else if let Some(path) = local_file_path(value) {
+                    let logical = metadata
+                        .current_directory
+                        .as_deref()
+                        .filter(|_| metadata.current_directory_is_local_uri);
                     self.pending_directory = Some((logical.unwrap_or(&path).to_owned(), path));
                 }
             }
@@ -279,6 +317,19 @@ impl ShellPromptTrust {
                 let serial = (protocol == b"133" && self.matches_token(token))
                     .then(|| parse_prompt_serial(shell_serial))
                     .flatten();
+                // A second precmd hook can emit D,A before our hook runs.
+                // Accept a late finish until the new command starts.
+                self.output = if self.output == HookOutput::AwaitingHookFinish
+                    && serial.is_none()
+                    && let Some(started) = metadata
+                        .current_prompt_row
+                        .and_then(|row| metadata.command_metas.get(&row))
+                        .and_then(|meta| meta.started_at)
+                {
+                    HookOutput::Archived(started)
+                } else {
+                    HookOutput::Unverified
+                };
                 if phase == ShellIntegrationPhase::Prompt
                     && serial.is_some()
                     && serial == self.prompt_serial
@@ -372,9 +423,11 @@ impl ShellPromptTrust {
                 }
                 // An invalid finish cancels pending history permission, but
                 // the hook can still report the actual end of execution.
-                let output = self.output;
+                let running = self.output != HookOutput::Unverified;
                 self.reset_prompt();
-                self.output = output;
+                if running {
+                    self.output = HookOutput::AwaitingHookFinish;
+                }
             }
             None => {}
         }
@@ -880,7 +933,12 @@ pub(super) fn apply(
             if let Some(prompt_abs) = *current_prompt_row {
                 if let Some(local) = absolute_to_local(screen, prompt_abs) {
                     screen.grid.rows.edit_shell_marks(local, |row| {
-                        row.authenticated_prompt = trust.authenticated.then(Default::default);
+                        row.authenticated_prompt = trust.authenticated.then_some(
+                            crate::screen::row::AuthenticatedPrompt {
+                                id: trust.prompt_id,
+                                exit_status: None,
+                            },
+                        );
                     });
                 }
                 let command_col = screen.cursor.col;
@@ -930,7 +988,7 @@ pub(super) fn apply(
                     .rows
                     .edit_shell_marks(local, |row| row.exit_status = Some(exit));
             }
-            if trust.output == HookOutput::Running {
+            if trust.output == HookOutput::AwaitingHookFinish {
                 return;
             }
             *shell_integration_phase = ShellIntegrationPhase::Finished;

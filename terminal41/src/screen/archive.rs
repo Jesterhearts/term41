@@ -65,6 +65,34 @@ struct ArchivedKittyAnchors {
 }
 
 impl CommandArchive {
+    /// A second prompt hook can archive the command before our finish arrives.
+    /// Match by ID because resize can move the row and eviction can remove it.
+    pub(crate) fn finish_last_prompt(
+        &mut self,
+        id: u64,
+        exit: i32,
+        duration: Duration,
+    ) {
+        let Some(block) = self.blocks.back_mut() else {
+            return;
+        };
+        for (index, status) in &mut block.prompt_markers {
+            let Some(mut prompt) = block.grid.rows[*index].authenticated_prompt else {
+                continue;
+            };
+            if prompt.id == id && prompt.exit_status.is_none() {
+                prompt.exit_status = Some(exit);
+                block.grid.rows.edit_shell_marks(*index, |row| {
+                    row.authenticated_prompt = Some(prompt);
+                    row.exit_status = Some(exit);
+                });
+                *status = Some(exit);
+                block.duration = Some(duration);
+                return;
+            }
+        }
+    }
+
     pub(crate) fn has_images(&self) -> bool {
         *self
             .has_images

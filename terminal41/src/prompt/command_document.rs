@@ -253,6 +253,33 @@ mod tests {
     use crate::test_support::TestTerm;
 
     #[test]
+    fn verified_finish_updates_the_command_archived_by_an_earlier_prompt_hook() {
+        for protocol in ["133", "633"] {
+            let mut term = TestTerm::new_80x24();
+            term.set_shell_prompt_token(Some("local"));
+            term.process(
+                b"\x1b]133;A;term41=local;zsh=1\x07$ \x1b]133;B;term41=local\x07false\r\n\
+                  \x1b]133;C;term41=local\x07out",
+            );
+            term.process(format!("\x1b]{protocol};D;0\x07\x1b]{protocol};A\x07").as_bytes());
+            assert_eq!(term.effects.command_finished, None);
+            term.resize(5, 8);
+            term.process(b"\x1b]133;D;1;term41=local\x07\x1b]133;A;term41=local;zsh=2\x07$ \x1b]133;B;term41=local\x07");
+            assert_eq!(term.effects.command_finished, Some(1));
+            let doc = command_block_document(&term.active, &term.metadata.command_metas);
+            assert_eq!(doc.blocks.len(), 2);
+            assert_eq!(doc.blocks[0].state, CommandBlockState::Failed);
+            assert_eq!(doc.blocks[0].exit_status, Some(1));
+            assert_eq!(
+                crate::prompt::navigation_prompt_rows(&term.active, |exit| exit == Some(1)).next(),
+                Some(doc.blocks[0].prompt.rendered_row)
+            );
+            assert!(doc.blocks[0].duration.is_some());
+            assert_eq!(doc.blocks[1].state, CommandBlockState::Editing);
+        }
+    }
+
+    #[test]
     fn nested_shell_gets_its_own_result_during_hooked_output() {
         let mut term = TestTerm::new_80x24();
         term.set_shell_prompt_token(Some("local"));
@@ -281,7 +308,7 @@ mod tests {
         let start = term.metadata.command_metas[&prompt].started_at.unwrap();
         term.process(
             b"\x1b[?1049h\x1b[?1049l\x1b]633;B\x07\x1b]133;C\x07\x1b]633;D;1\x07\
-                       \x1b]133;D;9;term41=wrong\x07 two",
+                       \x1b]133;D;9;term41=wrong\x07\x1b]133;D;bad;term41=local\x07 two",
         );
         let running = command_block_document(&term.active, &term.metadata.command_metas);
         assert_eq!(running.blocks[0].state, CommandBlockState::Running);

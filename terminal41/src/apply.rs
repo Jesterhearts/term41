@@ -186,18 +186,24 @@ pub(crate) fn apply(
             return dispatch::PendingApplication::None;
         }
         use crate::osc::shell_integration::MarkerObservation;
-        match terminal.shell_prompt_trust.observe(
-            bytes,
-            terminal.metadata.shell_integration_phase,
-            terminal.on_alt_screen,
-            terminal
-                .metadata
-                .current_directory
-                .as_deref()
-                .filter(|_| terminal.metadata.current_directory_is_local_uri),
-        ) {
+        match terminal
+            .shell_prompt_trust
+            .observe(bytes, &terminal.metadata, terminal.on_alt_screen)
+        {
             MarkerObservation::Ignore => return dispatch::PendingApplication::None,
             MarkerObservation::Apply => {}
+            MarkerObservation::ArchivedFinish { id, exit, started } => {
+                effects.command_finished = Some(exit);
+                terminal
+                    .active
+                    .archive
+                    .finish_last_prompt(id, exit, started.elapsed());
+                terminal.snapshot.mark_all();
+                return dispatch::PendingApplication::None;
+            }
+            MarkerObservation::UnpromptedOutputStart => {
+                terminal.metadata.current_prompt_row = None;
+            }
             MarkerObservation::AuthenticatedPromptStart => {
                 terminal.kitty_keyboard.clear_main_stack();
                 terminal.activity.clear_transient_activity();
