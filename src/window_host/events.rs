@@ -193,41 +193,40 @@ fn wayland_grid_resize_keeps_the_requested_size_after_backend_rounding() {
 
 fn window_attributes(
     size: winit::dpi::Size,
-    fullscreen: bool,
+    maximized: bool,
     opacity: f32,
 ) -> winit::window::WindowAttributes {
-    // Wayland remembers the windowed size for when we leave fullscreen.
+    // Keep the windowed size so Wayland can restore it on a titlebar drag.
     Window::default_attributes()
         .with_decorations(false)
         .with_resizable(true)
         .with_title("term41")
         .with_transparent(opacity < 1.0)
         .with_inner_size(size)
-        .with_fullscreen(fullscreen.then_some(winit::window::Fullscreen::Borderless(None)))
+        .with_maximized(maximized)
 }
 
 #[test]
-fn fullscreen_preserves_the_windowed_size_for_restore() {
+fn maximized_startup_preserves_the_windowed_size_for_restore() {
     let size = winit::dpi::Size::Physical(PhysicalSize::new(800, 480));
     let windowed = window_attributes(size, false, 1.0);
     assert_eq!(windowed.inner_size, Some(size));
+    assert!(!windowed.maximized);
     assert!(windowed.fullscreen.is_none());
-    let fullscreen = window_attributes(size, true, 1.0);
-    assert_eq!(fullscreen.inner_size, Some(size));
-    assert!(matches!(
-        fullscreen.fullscreen,
-        Some(winit::window::Fullscreen::Borderless(None))
-    ));
+    let maximized = window_attributes(size, true, 1.0);
+    assert_eq!(maximized.inner_size, Some(size));
+    assert!(maximized.maximized);
+    assert!(maximized.fullscreen.is_none());
 }
 
 pub(crate) fn create_window(
     event_loop: &ActiveEventLoop,
     size: winit::dpi::Size,
-    fullscreen: bool,
+    maximized: bool,
     opacity: f32,
     #[cfg(target_os = "linux")] activation: Option<winit::window::ActivationToken>,
 ) -> Result<Arc<Window>, OsError> {
-    let attrs = window_attributes(size, fullscreen, opacity);
+    let attrs = window_attributes(size, maximized, opacity);
     #[cfg(target_os = "linux")]
     let attrs = attrs.with_name(super::DESKTOP_APP_ID, super::DESKTOP_APP_ID);
     #[cfg(target_os = "linux")]

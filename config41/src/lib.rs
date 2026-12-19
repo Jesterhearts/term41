@@ -276,6 +276,7 @@ impl TryFrom<String> for WindowDimensions {
 pub struct Config {
     pub reload: ConfigReload,
     pub log_level: log::LevelFilter,
+    /// Start maximized. Keep the `fullscreen` key for compatibility.
     pub fullscreen: bool,
     pub dimensions: WindowDimensions,
     pub opacity: f32,

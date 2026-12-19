@@ -746,8 +746,7 @@ fn start_shell(
     events: WindowEventSender,
     lifetime: WindowWorkerLifetime,
 ) -> io::Result<StartingShell> {
-    // Fullscreen has no known grid until the compositor reports the display
-    // size.
+    // The maximized grid depends on the size the compositor assigns.
     let dimensions = if prepared.config.fullscreen {
         config41::WindowDimensions::default()
     } else {
