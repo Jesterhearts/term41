@@ -207,7 +207,10 @@ pub fn set_feature_permissions(
     protocol: &mut TerminalProtocolState,
     permissions: FeaturePermissions,
 ) {
-    if protocol.feature_permissions.kitty_graphics_files != permissions.kitty_graphics_files {
+    if protocol.feature_permissions.kitty_graphics_files != permissions.kitty_graphics_files
+        || protocol.feature_permissions.kitty_graphics_temporary_media
+            != permissions.kitty_graphics_temporary_media
+    {
         protocol.kitty_file_policy_generation =
             protocol.kitty_file_policy_generation.wrapping_add(1);
     }

@@ -71,7 +71,20 @@ impl KittyFileRequest {
         terminal: &Terminal,
     ) -> bool {
         self.policy_generation == terminal.protocol.kitty_file_policy_generation
-            && terminal.protocol.feature_permissions.kitty_graphics_files != PermissionPolicy::Deny
+            && self.permitted_by(&terminal.protocol.feature_permissions)
+    }
+
+    /// Recheck the live configuration just before starting a worker job.
+    pub fn permitted_by(
+        &self,
+        permissions: &config41::FeaturePermissions,
+    ) -> bool {
+        permissions.kitty_graphics_files != PermissionPolicy::Deny
+            && super::unsupported_transmission(
+                &self.cmd,
+                permissions.kitty_graphics_temporary_media,
+            )
+            .is_none()
     }
 
     /// Load the approved file without borrowing the terminal.
@@ -121,7 +134,11 @@ impl KittyFileRequest {
                     .map(char::from),
             );
         }
-        format!("Read image file\n{path}")
+        match self.cmd.transmission {
+            b's' => format!("Read and unlink shared memory\n{path}"),
+            b't' => format!("Read and delete temporary image\n{path}"),
+            _ => format!("Read image file\n{path}"),
+        }
     }
 }
 
@@ -428,13 +445,17 @@ pub(super) fn make_file_request(
     limits: TerminalLimits,
     policy_generation: u64,
 ) -> Result<Option<KittyFileRequest>, &'static str> {
-    if cmd.transmission != b'f' {
+    if !matches!(cmd.transmission, b'f' | b't' | b's') {
         return Ok(None);
     }
     let Some(path) = image41::kitty::file_payload_path(&cmd.payload) else {
         return Err("EINVAL");
     };
-    let path = image41::kitty::resolve_file_payload_path(&path, false).ok_or("EINVAL")?;
+    let path = match cmd.transmission {
+        b'f' => image41::kitty::resolve_file_payload_path(&path, false),
+        medium => image41::kitty::temporary_media_path(medium, &path),
+    }
+    .ok_or("EINVAL")?;
     let mut cmd = cmd.clone();
     // An append must remain an append if other frames arrive while
     // this request waits for file permission.
@@ -488,7 +509,7 @@ pub(super) fn decode_kitty_file_request(request: &KittyFileRequest) -> Option<De
     image41::kitty::decode_file_payload_with_limits(
         &request.cmd,
         &request.path,
-        false,
+        matches!(request.cmd.transmission, b't' | b's'),
         request.limits.kitty_graphics_payload_bytes,
         kitty_decode_limit(&request.cmd, request.limits),
     )
@@ -1461,8 +1482,46 @@ pub(super) mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_temporary_file_query_is_unsupported_and_never_requests_approval() {
+    fn temporary_media_requires_current_permission_and_consumes_only_the_approved_name() {
+        use std::io::Write;
+        for (medium, root) in [('t', "/tmp"), ('s', "/dev/shm")] {
+            let name = format!("tty-graphics-protocol-{}-{medium}", std::process::id());
+            let path = std::path::Path::new(root).join(&name);
+            std::fs::File::create_new(&path)
+                .unwrap()
+                .write_all(&[0, 1, 2, 3, 4])
+                .unwrap();
+            let input = if medium == 's' {
+                format!("/{name}")
+            } else {
+                path.display().to_string()
+            };
+            let encoded = BASE64.encode(input);
+            let query = format!("\x1b_Ga=q,t={medium},f=32,s=1,v=1,O=1,S=4,i=7;{encoded}\x1b\\");
+            let mut term = TestTerm::new_80x24();
+            let mut permissions = term.inner.protocol.feature_permissions.clone();
+            permissions.kitty_graphics_temporary_media = true;
+            settings::set_feature_permissions(&mut term.inner.protocol, permissions.clone());
+            term.process(query.as_bytes());
+            let request = term.effects.kitty_file_requests.pop().unwrap();
+            assert!(request.permission_feature().contains(&name));
+            permissions.kitty_graphics_temporary_media = false;
+            settings::set_feature_permissions(&mut term.inner.protocol, permissions.clone());
+            assert!(!request.allowed_by(&term.inner));
+            assert!(path.exists());
+            permissions.kitty_graphics_temporary_media = true;
+            permissions.kitty_graphics_files = PermissionPolicy::Allow;
+            settings::set_feature_permissions(&mut term.inner.protocol, permissions);
+            term.process(query.as_bytes());
+            assert_eq!(term.take_pending_output(), b"\x1b_Gi=7;OK\x1b\\");
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn a_temporary_file_query_is_disabled_by_default_and_never_requests_approval() {
         let path = write_temp_payload("tty-graphics-protocol-denied", &[1, 2, 3, 4]);
         let encoded = BASE64.encode(path.to_string_lossy().as_bytes());
         let mut term = TestTerm::new_80x24();

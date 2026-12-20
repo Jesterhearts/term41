@@ -61,6 +61,7 @@ impl CellDimensions {
 #[derive(Clone, Copy)]
 struct KittyFilePolicy {
     permission: PermissionPolicy,
+    temporary_media: bool,
     generation: u64,
 }
 
@@ -150,7 +151,11 @@ pub(crate) fn handle_kitty_graphics(
     if parsed.action == b'q'
         && let Some(action) = parsed.feature_query
     {
-        send_kitty_feature_reply(&parsed, action, c1_mode, pending_output);
+        let permissions = &terminal.protocol.feature_permissions;
+        let files = permissions.kitty_graphics_files != PermissionPolicy::Deny
+            && unsupported_transmission(&parsed, permissions.kitty_graphics_temporary_media)
+                .is_none();
+        send_kitty_feature_reply(&parsed, action, c1_mode, pending_output, files);
         return;
     }
     chunked.discard_interrupted_transmission(&parsed);
@@ -226,6 +231,10 @@ pub(crate) fn handle_kitty_graphics(
     let limits = terminal.protocol.limits;
     let file_policy = KittyFilePolicy {
         permission: terminal.protocol.feature_permissions.kitty_graphics_files,
+        temporary_media: terminal
+            .protocol
+            .feature_permissions
+            .kitty_graphics_temporary_media,
         generation: terminal.protocol.kitty_file_policy_generation,
     };
     let mut auto_approved = Vec::new();
@@ -327,9 +336,12 @@ fn apply_auto_approved(
     }
 }
 
-fn unsupported_transmission(cmd: &image41::kitty::KittyCommand) -> Option<&'static str> {
-    if cmd.transmission == b's'
-        || cmd.transmission == b't' && !image41::kitty::TEMPORARY_FILE_TRANSMISSION_SUPPORTED
+fn unsupported_transmission(
+    cmd: &image41::kitty::KittyCommand,
+    temporary_media: bool,
+) -> Option<&'static str> {
+    if matches!(cmd.transmission, b's' | b't')
+        && !(temporary_media && cfg!(all(target_os = "linux", feature = "native-session")))
     {
         Some("ENOTSUP")
     } else {
@@ -579,6 +591,7 @@ fn send_kitty_feature_reply(
     action: u8,
     c1_mode: C1Mode,
     output: &mut Vec<u8>,
+    files: bool,
 ) {
     use std::fmt::Write as _;
     if cmd.image_id == 0 || cmd.image_number != 0 || cmd.quiet != 0 {
@@ -594,7 +607,7 @@ fn send_kitty_feature_reply(
             if matches!(cmd.format, 24 | 100) {
                 let _ = write!(options, ",f={}", cmd.format);
             }
-            if matches!(cmd.transmission, b't' | b'f') && unsupported_transmission(cmd).is_none() {
+            if matches!(cmd.transmission, b't' | b'f' | b's') && files {
                 let _ = write!(options, ",t={}", char::from(cmd.transmission));
             }
             if cmd.compression == b'z' {
@@ -653,7 +666,7 @@ fn handle_kitty_query(
     file_policy: KittyFilePolicy,
 ) {
     let id = response_image_id(cmd);
-    if let Some(message) = unsupported_transmission(cmd) {
+    if let Some(message) = unsupported_transmission(cmd, file_policy.temporary_media) {
         send_kitty_response(cmd, id, false, message, c1_mode, pending_output);
         return;
     }
@@ -695,7 +708,7 @@ fn handle_kitty_transmit(
     file_policy: KittyFilePolicy,
     screen_epoch: u64,
 ) {
-    if let Some(message) = unsupported_transmission(cmd) {
+    if let Some(message) = unsupported_transmission(cmd, file_policy.temporary_media) {
         send_kitty_response(
             cmd,
             response_image_id(cmd),
@@ -711,7 +724,7 @@ fn handle_kitty_transmit(
         .transpose();
     let anchor = match target.and_then(|target| {
         let anchor = target.as_ref().and_then(|target| target.anchor);
-        if cmd.transmission != b'f' {
+        if !matches!(cmd.transmission, b'f' | b't' | b's') {
             return Ok((None, anchor));
         }
         let action = KittyFileAction::Transmit {

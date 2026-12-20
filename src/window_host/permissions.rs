@@ -261,8 +261,7 @@ fn resolve_kitty_file_request(
                 let config = config41::config();
                 let permitted = terminal.upgrade().is_some_and(|terminal| {
                     approved.allowed_by(&terminal.lock())
-                        && config.feature_permissions.kitty_graphics_files
-                            != config41::PermissionPolicy::Deny
+                        && approved.permitted_by(&config.feature_permissions)
                 });
                 let file = if permitted {
                     approved.prepare_with_limits(config.limits)

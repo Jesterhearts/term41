@@ -25,6 +25,8 @@ pub struct FeaturePermissions {
     pub clipboard: ClipboardPermissions,
     /// Permission gate for host-driven kitty graphics file reads.
     pub kitty_graphics_files: PermissionPolicy,
+    /// Also allow requests to consume temporary files and shared memory.
+    pub kitty_graphics_temporary_media: bool,
     /// Let terminal output request a change to the window grid size.
     pub host_resize: bool,
     /// Allow OSC 9 and 777 messages to reach the desktop.
@@ -202,6 +204,8 @@ struct KittyGraphicsPermissionsConfig {
     #[serde(deserialize_with = "permission_policy_opt")]
     #[serde(default)]
     files: Option<PermissionPolicy>,
+    #[serde(default, deserialize_with = "crate::deserialize::bool_default")]
+    temporary_media: bool,
 }
 
 #[derive(Deserialize, Default)]
@@ -261,6 +265,7 @@ pub(crate) fn build_security(raw: Option<SecuritySettings>) -> BuiltSecurity {
                 write: clipboard.write.unwrap_or_default(),
             },
             kitty_graphics_files: kitty_graphics.files.unwrap_or_default(),
+            kitty_graphics_temporary_media: kitty_graphics.temporary_media,
             host_resize: features.host_resize,
             notifications: features.notifications,
             screen_checksums: features.screen_checksums,

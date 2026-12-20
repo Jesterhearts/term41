@@ -657,6 +657,16 @@ mod tests {
 
     #[test]
     fn kitty_graphics_file_permission_defaults_to_ask() {
+        assert!(
+            !parse("[security.kitty_graphics]\nfiles = \"allow\"")
+                .feature_permissions
+                .kitty_graphics_temporary_media
+        );
+        assert!(
+            parse("[security.kitty_graphics]\ntemporary_media = true")
+                .feature_permissions
+                .kitty_graphics_temporary_media
+        );
         assert_eq!(
             parse("").feature_permissions.kitty_graphics_files,
             PermissionPolicy::Ask

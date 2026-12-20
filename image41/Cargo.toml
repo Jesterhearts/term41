@@ -27,7 +27,7 @@ zune-jpeg             = "0.5.15"
 png.workspace = true
 
 [target."cfg(unix)".dependencies]
-rustix = { workspace = true, features = ["fs"], optional = true }
+rustix = { workspace = true, features = ["fs", "process"], optional = true }
 
 [features]
 default    = ["file-media", "oxideav"]

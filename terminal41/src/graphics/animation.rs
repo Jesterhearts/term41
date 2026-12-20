@@ -44,12 +44,12 @@ pub(super) fn handle_frame(
             return;
         }
     };
-    if let Some(message) = unsupported_transmission(cmd) {
+    if let Some(message) = unsupported_transmission(cmd, file_policy.temporary_media) {
         send_kitty_response(cmd, id, false, message, c1_mode, pending_output);
         return;
     }
     if !matches!(cmd.format, 24 | 32 | 100)
-        || !matches!(cmd.transmission, b'd' | b'f' | b't')
+        || !matches!(cmd.transmission, b'd' | b'f' | b't' | b's')
         || !matches!(cmd.compression, 0 | b'z')
     {
         send_kitty_response(cmd, id, false, "EINVAL", c1_mode, pending_output);

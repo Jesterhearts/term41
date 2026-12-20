@@ -39,6 +39,7 @@ pub use decode::decode_payload_with_limits;
 pub use decode::file_payload_path;
 pub use decode::resolve_file_payload_path;
 pub(crate) use decode::rgba_bytes;
+pub use decode::temporary_media_path;
 
 /// Apply source-rectangle cropping to a decoded image.
 pub fn crop_source_rect(
