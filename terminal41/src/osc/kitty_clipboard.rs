@@ -51,6 +51,14 @@ impl Reply {
         parts: &Formats,
     ) {
         self.status(out, if self.primary { "OK:loc=primary" } else { "OK" });
+        self.data(out, parts);
+    }
+
+    fn data(
+        &self,
+        out: &mut Vec<u8>,
+        parts: &Formats,
+    ) {
         for (name, data) in parts {
             let mime = STANDARD.encode(name);
             for chunk in data.chunks(4096) {
@@ -73,6 +81,15 @@ pub(crate) fn paste_event(
     mode: C1Mode,
     kind: ClipboardKind,
 ) -> Vec<u8> {
+    announce(mode, kind, mime::TEXT.as_bytes(), None)
+}
+
+fn announce(
+    mode: C1Mode,
+    kind: ClipboardKind,
+    types: &[u8],
+    password: Option<&str>,
+) -> Vec<u8> {
     let mut out = Vec::new();
     let reply = Reply {
         mode,
@@ -80,8 +97,80 @@ pub(crate) fn paste_event(
         operation: "read",
         primary: kind == ClipboardKind::Primary,
     };
-    reply.read(&mut out, &vec![(".".into(), mime::TEXT.as_bytes().into())]);
+    let mut status = String::from(if reply.primary {
+        "OK:loc=primary"
+    } else {
+        "OK"
+    });
+    if let Some(password) = password {
+        status.push_str(":pw=");
+        status.push_str(password);
+    }
+    reply.status(&mut out, &status);
+    reply.data(&mut out, &vec![(".".into(), types.into())]);
     out
+}
+
+pub(crate) struct PasteGrant {
+    pub(crate) deadline: Instant,
+    #[cfg(feature = "native-session")]
+    kind: ClipboardKind,
+    #[cfg(feature = "native-session")]
+    password: String,
+    #[cfg(feature = "native-session")]
+    text: std::sync::Arc<[u8]>,
+    #[cfg(feature = "native-session")]
+    foreground: (pty_pipe41::PtyForeground, u32),
+}
+
+impl std::fmt::Debug for PasteGrant {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.debug_struct("PasteGrant").finish_non_exhaustive()
+    }
+}
+
+#[cfg(feature = "native-session")]
+impl Terminal {
+    /// Announce a user paste. A fresh random nonce authorizes one read of
+    /// the captured text only, even if the system clipboard changes.
+    pub fn kitty_paste_event(
+        &mut self,
+        kind: ClipboardKind,
+        formats: mime::PasteFormats,
+        recipient: Option<(pty_pipe41::PtyForeground, u32)>,
+        nonce: Option<[u8; 24]>,
+    ) -> Vec<u8> {
+        self.protocol.paste_grant = None;
+        if !self.paste_events_enabled() {
+            return Vec::new();
+        }
+        if let (Some(text), Some(foreground), Some(nonce)) = (formats.text, recipient, nonce)
+            && text.len() <= MAX_BYTES
+            && foreground.0.process_group() == Some(foreground.1)
+        {
+            // The protocol password is itself a UTF-8 string.
+            let password = STANDARD.encode(STANDARD.encode(nonce));
+            self.protocol.paste_grant = Some(PasteGrant {
+                kind,
+                foreground,
+                text,
+                password,
+                deadline: Instant::now() + std::time::Duration::from_secs(10),
+            });
+        }
+        announce(
+            self.modes.c1_mode,
+            kind,
+            &formats.names,
+            self.protocol
+                .paste_grant
+                .as_ref()
+                .map(|grant| grant.password.as_str()),
+        )
+    }
 }
 
 #[derive(Debug)]
@@ -174,6 +263,8 @@ impl Transfer {
 
 #[derive(Default)]
 struct Packet<'a> {
+    password: Option<&'a [u8]>,
+    name: Option<&'a [u8]>,
     action: &'a [u8],
     mime: Option<&'a [u8]>,
     location: &'a [u8],
@@ -194,6 +285,8 @@ fn parse(data: &[u8]) -> Packet<'_> {
             continue;
         };
         match key {
+            b"pw" => packet.password = Some(value),
+            b"name" => packet.name = Some(value),
             b"status" => packet.response = true,
             b"type" => packet.action = value,
             b"mime" => packet.mime = Some(value),
@@ -311,5 +404,30 @@ pub(super) fn apply(
         }
         Operation::Read(names)
     };
+    #[cfg(feature = "native-session")]
+    if let Operation::Read(names) = &operation
+        && names.len() == 1
+        && mime::is_text(&names[0])
+        && packet
+            .name
+            .is_some_and(|name| decode(name).is_ok_and(|name| !name.is_empty()))
+        && let Some(grant) = term.protocol.paste_grant.take_if(|grant| {
+            grant.kind == kind && packet.password == Some(grant.password.as_bytes())
+        })
+    {
+        if grant.deadline <= Instant::now()
+            || grant.foreground.0.process_group() != Some(grant.foreground.1)
+        {
+            return reply.status(out, "EPERM");
+        }
+        return clipboard::submit_paste(
+            term,
+            effects,
+            kind,
+            reply,
+            grant.foreground,
+            vec![(names[0].clone(), grant.text)],
+        );
+    }
     clipboard::submit_kitty(term, effects, kind, operation, reply);
 }

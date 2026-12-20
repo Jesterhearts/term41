@@ -417,9 +417,12 @@ where supported. They list only plain text and use the supported representations
 A write with no supported format fails. Listing formats does not prompt for access.
 
 When `CSI ? 5522 h` is active, a terminal paste sends a MIME list instead of the text, even if
-bracketed paste is active. A subsequent read still needs permission. term41 does not issue paste
-passwords or remember credentials. Use `CSI ? 5522 l` to restore normal pasting. If clipboard reads
-are denied, user pastes keep their normal behavior.
+bracketed paste is active. When the desktop can verify the foreground process group and capture
+plain text, it includes a one-time password in the `OK` packet. For ten seconds, the recipient can
+use the password and a nonempty `name` to request that text from the same selection without a second
+prompt. This grants access only to the captured text. Other formats and later reads follow the
+normal read policy. term41 does not store reusable passwords. Use `CSI ? 5522 l` to restore normal
+pasting. If clipboard reads are denied, user pastes keep their normal behavior.
 
 The terminal limits titles, directory reports, hyperlinks, and text sizing commands to 16 KiB. Most
 other OSC metadata has a 128 KiB limit. Bulk image data retains the 32 MiB parser ceiling. The

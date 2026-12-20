@@ -100,6 +100,7 @@ impl<'a> ControlState<'a> {
         self.iterm_chunked.cancel();
         self.protocol.kitty_transfers = Default::default();
         self.protocol.kitty_clipboard = None;
+        self.protocol.paste_grant = None;
         self.kitty_chunked.clear();
         *self.screen_epoch = self.screen_epoch.wrapping_add(1);
         crate::parser::apply_hard_reset_state()

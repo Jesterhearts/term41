@@ -48,6 +48,12 @@ enum LocalPasteTarget {
 }
 
 pub(crate) enum PreparedLocalPaste {
+    Kitty(
+        PasteTerminalState,
+        C1Mode,
+        ClipboardKind,
+        clip41::mime::PasteFormats,
+    ),
     Terminal(PasteTerminalState, Vec<u8>, Option<C1Mode>),
     Review(PasteTerminalState, String),
     Editor(PasteTerminalState, String),
@@ -58,7 +64,9 @@ pub(crate) enum PreparedLocalPaste {
 impl PreparedLocalPaste {
     fn destination(&self) -> LocalPasteDestination {
         match self {
-            Self::Terminal(..) | Self::Review(..) => LocalPasteDestination::Terminal,
+            Self::Terminal(..) | Self::Review(..) | Self::Kitty(..) => {
+                LocalPasteDestination::Terminal
+            }
             Self::Editor(..) => LocalPasteDestination::Editor,
             Self::Search(_) => LocalPasteDestination::Search,
             Self::Rejected(destination, _) => *destination,
@@ -81,13 +89,6 @@ fn prepare_local_paste(
     let (target, c1) = match target {
         LocalPasteTarget::Search => return PreparedLocalPaste::Search(text),
         LocalPasteTarget::Editor(state) => return PreparedLocalPaste::Editor(state, text),
-        LocalPasteTarget::Terminal(state, c1, kind) if state.paste_events => {
-            return PreparedLocalPaste::Terminal(
-                state,
-                terminal41::io::clipboard::paste_event(c1, kind),
-                Some(c1),
-            );
-        }
         LocalPasteTarget::Terminal(state, c1, _) => (state, c1),
     };
     if target.bracketed {
@@ -282,18 +283,43 @@ pub(crate) fn request_local_paste(
             PendingPasteInput::Search(Vec::new()),
         ),
     };
-    let started = terminal.clipboard.read_text_async(kind, move |text| {
-        // The platform clipboard worker scans and frames the paste before
-        // waking the window. Only the in-memory backend calls us inline.
-        let paste = prepare_local_paste(target, text);
-        proxy.send_tab_event(
-            tab_id,
-            TabMessage::LocalPasteReady {
-                requested_at,
-                paste,
+    let started = if let LocalPasteTarget::Terminal(state, c1, selection) = target
+        && state.paste_events
+    {
+        terminal.clipboard.paste_formats(
+            selection,
+            requested_at + LOCAL_PASTE_TIMEOUT,
+            move |formats| {
+                let paste = match formats {
+                    Some(formats) => PreparedLocalPaste::Kitty(state, c1, selection, formats),
+                    None => PreparedLocalPaste::Rejected(
+                        LocalPasteDestination::Terminal,
+                        "Clipboard paste returned no formats",
+                    ),
+                };
+                proxy.send_tab_event(
+                    tab_id,
+                    TabMessage::LocalPasteReady {
+                        requested_at,
+                        paste,
+                    },
+                );
             },
-        );
-    });
+        )
+    } else {
+        terminal.clipboard.read_text_async(kind, move |text| {
+            // The platform clipboard worker scans and frames the paste before
+            // waking the window. Only the in-memory backend calls us inline.
+            let paste = prepare_local_paste(target, text);
+            proxy.send_tab_event(
+                tab_id,
+                TabMessage::LocalPasteReady {
+                    requested_at,
+                    paste,
+                },
+            );
+        })
+    };
     drop(terminal);
     if started {
         endpoint.pending_local_paste = Some(PendingLocalPaste {
@@ -611,6 +637,24 @@ pub(crate) fn finish_local_paste(
         Err("Clipboard paste request expired")
     } else {
         match (paste, &mut pending.input) {
+            (
+                PreparedLocalPaste::Kitty(target, c1, kind, formats),
+                PendingPasteInput::Terminal(TerminalPastePhase::Reading),
+            ) => {
+                let mut nonce = [0; 24];
+                let random = getrandom::fill(&mut nonce).ok().map(|()| nonce);
+                let recipient = target
+                    .foreground
+                    .map(|group| (endpoint.foreground.clone(), group));
+                let mut terminal = endpoint.terminal.lock();
+                if !target.matches(&terminal, endpoint) || terminal.modes.c1_mode != c1 {
+                    Err(PASTE_TARGET_CHANGED)
+                } else {
+                    let bytes = terminal.kitty_paste_event(kind, formats, recipient, random);
+                    drop(terminal);
+                    finish_terminal_paste(endpoint, target, bytes, Some(c1))
+                }
+            }
             (PreparedLocalPaste::Rejected(_, reason), _) => Err(reason),
             (PreparedLocalPaste::Search(text), PendingPasteInput::Search(keys)) => {
                 apply_search_paste(endpoint, &text, keys)
@@ -1102,22 +1146,56 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn kitty_paste_sends_only_the_type_list_to_the_foreground_pty() {
+    fn kitty_paste_password_reads_only_the_original_text_once() {
         let (mut host, replies) = headless_host();
         let tab = TabId(1);
         let mut term = TestTerm::new_80x24();
+        term.apply_settings((&config41::Config::default()).into());
         term.process(b"\x1b[?2004;5522h");
         term.clipboard = clip41::Clipboard::in_memory();
         let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
         let timeout = Duration::from_secs(5);
         begin_raw_paste_test(&mut host, tab, "private text");
         dispatch_local_paste_reply(&mut host, &replies, timeout);
-        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+        let event = capture_pty_input(&mut endpoint.writer, &mut reader, timeout);
+        let password = std::str::from_utf8(&event)
+            .unwrap()
+            .strip_prefix("\x1b]5522;type=read:status=OK:pw=")
+            .unwrap()
+            .strip_suffix(concat!(
+                "\x1b\\",
+                "\x1b]5522;type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==\x1b\\",
+                "\x1b]5522;type=read:status=DONE\x1b\\|"
+            ))
+            .unwrap();
+        assert_eq!(password.len(), 44);
+        let query =
+            format!("\x1b]5522;type=read:name=UGFzdGUgZXZlbnQ=:pw={password};dGV4dC9wbGFpbg==\x07");
+        let mut processor = terminal41::TerminalProcessor::new();
+        let mut terminal = endpoint.terminal.lock();
+        terminal.clipboard.set(ClipboardKind::Clipboard, "later");
+        let mut effects = processor.process_bytes(&mut terminal, query.as_bytes());
+        assert!(effects.clipboard_requests.is_empty());
+        effects
+            .clipboard_replies
+            .pop()
+            .unwrap()
+            .enqueue_reply(&endpoint.writer.reply_writer())
+            .unwrap();
         assert_eq!(
-            capture_pty_input(writer, &mut reader, timeout),
+            processor
+                .process_bytes(&mut terminal, query.as_bytes())
+                .clipboard_requests
+                .len(),
+            1
+        );
+        drop(terminal);
+        assert_eq!(
+            capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
             concat!(
                 "\x1b]5522;type=read:status=OK\x1b\\",
-                "\x1b]5522;type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==\x1b\\",
+                "\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;cHJpdmF0ZSB0ZXh0\x1b\\",
                 "\x1b]5522;type=read:status=DONE\x1b\\|"
             )
             .as_bytes()

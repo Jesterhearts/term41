@@ -366,6 +366,13 @@ impl TerminalProcessor {
             .chain(
                 terminal
                     .protocol
+                    .paste_grant
+                    .as_ref()
+                    .map(|grant| grant.deadline),
+            )
+            .chain(
+                terminal
+                    .protocol
                     .kitty_clipboard
                     .as_ref()
                     .map(|transfer| transfer.deadline),
@@ -389,6 +396,10 @@ impl TerminalProcessor {
             }
         }
         terminal.protocol.kitty_transfers.expire(now);
+        terminal
+            .protocol
+            .paste_grant
+            .take_if(|grant| grant.deadline <= now);
         if terminal
             .protocol
             .kitty_clipboard
@@ -716,6 +727,7 @@ impl TerminalProcessor {
         self.frames[0].string_deadline = None;
         access.terminal().protocol.kitty_transfers = Default::default();
         access.terminal().protocol.kitty_clipboard = None;
+        access.terminal().protocol.paste_grant = None;
         if !self.frames[0].parser.finish_input() {
             return TerminalEffects::default();
         }

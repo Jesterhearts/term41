@@ -222,6 +222,7 @@ pub fn set_feature_permissions(
     }
     if protocol.feature_permissions.clipboard != permissions.clipboard {
         protocol.kitty_clipboard = None;
+        protocol.paste_grant = None;
     }
     protocol.feature_permissions = permissions;
 }

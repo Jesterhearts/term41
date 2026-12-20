@@ -107,6 +107,8 @@ struct KittyJob {
 }
 
 enum KittyStage {
+    #[cfg(feature = "native-session")]
+    Paste(Formats),
     Start(Operation),
     Pending(mpsc::Receiver<Response>),
 }
@@ -595,6 +597,41 @@ pub(crate) fn submit_kitty(
     }
 }
 
+#[cfg(feature = "native-session")]
+pub(crate) fn submit_paste(
+    terminal: &mut crate::Terminal,
+    output: &mut crate::TerminalEffects,
+    kind: ClipboardKind,
+    reply: KittyReply,
+    foreground: (Foreground, u32),
+    parts: Formats,
+) {
+    let reads = &mut terminal.pending_clipboard_read;
+    if reads.waiting.len() >= crate::effects::MAX_PERMISSION_REQUESTS {
+        return reply.status(&mut output.host_bytes, "EBUSY");
+    }
+    let job = KittyJob {
+        reply,
+        kind,
+        foreground: Some(foreground),
+        following: Vec::new(),
+        stage: KittyStage::Paste(parts),
+        write_completed: None,
+        write: false,
+        list: false,
+        deadline: Some(Instant::now() + REQUEST_TIMEOUT),
+    };
+    reads
+        .waiting
+        .push_back(QueuedClipboardRequest::Kitty(Box::new(job)));
+    drain_clipboard_read(
+        &mut terminal.clipboard,
+        reads,
+        &terminal.protocol.feature_permissions.clipboard,
+        output,
+    );
+}
+
 fn advance_kitty(
     clipboard: &mut Clipboard,
     reads: &mut ClipboardReads,
@@ -624,6 +661,18 @@ fn advance_kitty(
             Err(if job.write { "EIO" } else { "EBUSY" })
         } else {
             let receiver = match job.stage {
+                #[cfg(feature = "native-session")]
+                KittyStage::Paste(parts) => {
+                    output.clipboard_replies.push(ClipboardReply {
+                        data: ClipboardReplyData::Kitty {
+                            parts,
+                            reply: job.reply,
+                        },
+                        foreground: job.foreground,
+                    });
+                    reads.release_host_replies(job.following, output);
+                    return Poll::Ready(());
+                }
                 KittyStage::Start(operation) => {
                     let wake = reads.wake_target();
                     let (tx, rx) = mpsc::sync_channel(1);

@@ -196,7 +196,12 @@ fn apply_private_mode(
             set_national_replacement_mode(modes, [screens.active, screens.stash], enable);
         }
         PrivateMode::BracketedPaste => modes.bracketed_paste = enable,
-        PrivateMode::PasteEvents => modes.paste_events = enable,
+        PrivateMode::PasteEvents => {
+            modes.paste_events = enable;
+            if !enable {
+                state.protocol.paste_grant = None;
+            }
+        }
         PrivateMode::AlternateScroll => modes.alternate_scroll = enable,
         PrivateMode::Decbkm => modes.legacy_keys.backspace_sends_bs = enable,
         PrivateMode::NumLock => modes.legacy_keys.num_lock = enable,

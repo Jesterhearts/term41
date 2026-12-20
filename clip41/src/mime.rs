@@ -15,6 +15,11 @@ pub const TEXT: &str = "text/plain";
 pub const UTF8: &str = "text/plain;charset=utf-8";
 pub type Formats = Vec<(String, Arc<[u8]>)>;
 
+pub struct PasteFormats {
+    pub names: Arc<[u8]>,
+    pub text: Option<Arc<[u8]>>,
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub enum Operation {
     List,
@@ -83,6 +88,55 @@ pub(super) fn list(names: impl Iterator<Item = String>) -> Formats {
 }
 
 impl Clipboard {
+    /// Capture the available names and at most one plain text snapshot for
+    /// a user paste. Leave other representations behind the read policy.
+    pub fn paste_formats(
+        &mut self,
+        kind: ClipboardKind,
+        deadline: Instant,
+        complete: impl FnOnce(Option<PasteFormats>) + Clone + Send + 'static,
+    ) -> bool {
+        let mut clipboard = Self {
+            backend: self.backend.clone(),
+        };
+        self.submit_formats(kind, Operation::List, deadline, move |response| {
+            let Response::Data(mut parts) = response else {
+                return complete(None);
+            };
+            let Some((_, types)) = parts.pop() else {
+                return complete(None);
+            };
+            if types.is_empty() {
+                return complete(None);
+            }
+            if !std::str::from_utf8(&types).is_ok_and(|s| s.split_ascii_whitespace().any(is_text)) {
+                return complete(Some(PasteFormats {
+                    names: types,
+                    text: None,
+                }));
+            }
+            let pending = complete.clone();
+            let names = types.clone();
+            if !clipboard.submit_formats(
+                kind,
+                Operation::Read(vec![TEXT.into()]),
+                deadline,
+                move |response| {
+                    let text = match response {
+                        Response::Data(mut parts) => parts.pop().map(|(_, data)| data),
+                        _ => None,
+                    };
+                    pending(Some(PasteFormats { names, text }));
+                },
+            ) {
+                complete(Some(PasteFormats {
+                    names: types,
+                    text: None,
+                }));
+            }
+        })
+    }
+
     /// Submit an ordered MIME operation. A false return means the worker
     /// rejected it and will not call `complete`.
     pub fn submit_formats(
