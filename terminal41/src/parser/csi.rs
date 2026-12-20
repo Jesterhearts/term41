@@ -825,7 +825,7 @@ fn move_main_cursor(
             screen.cursor.col = (screen.cursor.col + u32::from(count.max(1))).min(limit);
         }
         CursorMove::Backward(count) => {
-            super::move_backward(screen, viewport, u32::from(count.max(1)));
+            super::move_backward(screen, viewport, count);
         }
         CursorMove::Position { row, col } => {
             let row = u32::from(row.max(1)) - 1;

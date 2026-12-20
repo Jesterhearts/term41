@@ -698,8 +698,9 @@ pub(crate) fn visible_cursor_column(
 fn move_backward(
     screen: &mut Screen,
     viewport: &Viewport,
-    mut count: u32,
+    count: u16,
 ) {
+    let mut count = u32::from(count.max(1));
     let visible = visible_cursor_column(screen, viewport);
     let reverse = screen.autowrap && screen.reverse_wrap;
     // In reverse-wrap mode the first step consumes a pending wrap.

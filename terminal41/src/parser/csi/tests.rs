@@ -920,6 +920,31 @@ fn decawm_on_wraps_normally() {
 }
 
 #[test]
+fn pending_wrap_counts_as_a_step_only_in_reverse_wrap_mode() {
+    for motion in [b"\x08".as_slice(), b"\x1b[0D"] {
+        for (mode, expected) in [(b"\x1b[?45l", "abcdefghXj"), (b"\x1b[?45h", "abcdefghiX")] {
+            let mut term = setup_term();
+            term.process(mode);
+            term.process(b"abcdefghij");
+            term.process(motion);
+            term.process(b"X");
+            assert_eq!(term.row_text(0), expected);
+        }
+    }
+}
+
+#[test]
+fn reverse_wrap_respects_horizontal_margins_and_row_width() {
+    let mut term = setup_term();
+    term.process(b"\x1b[?45habcdefghijk\x1b[?69h\x1b[3;8s\x1b[2;3H\x08\x1b[6n");
+    assert_eq!(term.take_pending_output(), b"\x1b[1;8R");
+
+    let mut term = setup_term();
+    term.process(b"\x1b[?45h\x1b#6abcdef\x1b[2D\x1b[6n");
+    assert_eq!(term.take_pending_output(), b"\x1b[1;5R");
+}
+
+#[test]
 fn reverse_wrap_crosses_soft_breaks_for_bs_and_cub() {
     for motion in [b"\x08\x08".as_slice(), b"\x1b[2D"] {
         let mut term = setup_term();
