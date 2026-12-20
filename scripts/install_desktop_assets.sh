@@ -15,7 +15,8 @@ Options:
     --exec COMMAND     Exact Exec= command to write into the .desktop file.
     --exec-path PATH   Quote a binary path for Exec=. Relative paths are resolved
                        from the current directory. By default, the installer
-                       must find term41 and writes its absolute path.
+                       must find term41 and writes its absolute path. Both
+                       forms append --terminal-uri %u for desktop launches.
     --data-home DIR    XDG data directory to install into.
                        Defaults to XDG_DATA_HOME if absolute, otherwise ~/.local/share.
     --uninstall        Remove the installed desktop file and icon assets.
@@ -88,7 +89,7 @@ quote_exec_path() {
             printf '/bin/sh -c '
             # The launched shell expands its own positional argument.
             # shellcheck disable=SC2016
-            quote_exec_argument 'exec "$1"'
+            quote_exec_argument 'exec "$@"'
             printf ' term41 '
             ;;
     esac
@@ -328,7 +329,7 @@ main() {
             --exec-path)
                 shift
                 [ "$#" -gt 0 ] && [ -n "$1" ] || die "--exec-path requires a binary path"
-                exec_command=$(quote_exec_path "$1")
+                exec_command="$(quote_exec_path "$1") --terminal-uri %u"
                 ;;
             --data-home)
                 shift
@@ -363,7 +364,7 @@ main() {
 
     if [ -z "$exec_command" ]; then
         default_exec=$(default_exec_path "$root")
-        exec_command=$(quote_exec_path "$default_exec")
+        exec_command="$(quote_exec_path "$default_exec") --terminal-uri %u"
     fi
     install_desktop_assets "$root" "$data_home" "$exec_command"
 }

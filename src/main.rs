@@ -286,7 +286,73 @@ fn mouse_report_position_from_pixels(
     }
 }
 
-fn parse_launch_command(args: Vec<OsString>) -> Result<Option<LaunchCommand>, &'static str> {
+enum LaunchTarget {
+    Shell(Option<PathBuf>),
+    Command(LaunchCommand),
+}
+
+fn terminal_uri(uri: &str) -> Result<LaunchTarget, &'static str> {
+    use osc41::directory::DirectoryAction;
+    use osc41::directory::parse_file_uri;
+
+    let rest = uri
+        .split_once("://")
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("terminal"))
+        .map(|(_, rest)| rest)
+        .ok_or("expected a terminal:// URI")?;
+    if rest.is_empty() || rest.eq_ignore_ascii_case("localhost") {
+        return Ok(LaunchTarget::Shell(None));
+    }
+    if rest.contains(['?', '#']) {
+        return Err("terminal:// URIs cannot contain a query or fragment");
+    }
+    for escape in rest.split('%').skip(1) {
+        if !escape
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+        {
+            return Err("invalid percent escape in terminal:// URI");
+        }
+    }
+    // Use the same path decoding and platform rules as OSC 7.
+    let Some(DirectoryAction::Set {
+        path,
+        local_uri: true,
+    }) = parse_file_uri(format!("file://{rest}").as_bytes())
+    else {
+        return Err("expected a local absolute directory in terminal:// URI");
+    };
+    #[cfg(windows)]
+    if !matches!(path.components().next(), Some(std::path::Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
+    {
+        return Err("terminal:// requires a local drive path");
+    }
+    Ok(LaunchTarget::Shell(Some(path)))
+}
+
+fn parse_launch_command(args: Vec<OsString>) -> Result<LaunchTarget, &'static str> {
+    // Desktop launchers omit %u for menu launches. Never interpret a desktop
+    // operand as a program, even if the launcher supplies another URI scheme.
+    let uri_args = match args.as_slice() {
+        [flag, rest @ ..] if flag == "--terminal-uri" => Some(rest),
+        [first, ..]
+            if first
+                .as_encoded_bytes()
+                .get(..b"terminal:".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"terminal:")) =>
+        {
+            Some(args.as_slice())
+        }
+        _ => None,
+    };
+    if let Some(operands) = uri_args {
+        return match operands {
+            [] => Ok(LaunchTarget::Shell(None)),
+            [uri] => terminal_uri(uri.to_str().ok_or("expected a UTF-8 terminal:// URI")?),
+            _ => Err("a terminal:// URI must be the only operand"),
+        };
+    }
     let mut args = args.into_iter().peekable();
     match args.peek().and_then(|arg| arg.to_str()) {
         #[cfg(windows)]
@@ -296,7 +362,7 @@ fn parse_launch_command(args: Vec<OsString>) -> Result<Option<LaunchCommand>, &'
                 .next()
                 .filter(|command| !command.is_empty() && args.next().is_none())
                 .ok_or("--cmd requires exactly one nonempty COMMAND_STRING operand")?;
-            return Ok(Some(LaunchCommand::Cmd(command)));
+            return Ok(LaunchTarget::Command(LaunchCommand::Cmd(command)));
         }
         Some("--") => {
             args.next();
@@ -304,14 +370,87 @@ fn parse_launch_command(args: Vec<OsString>) -> Result<Option<LaunchCommand>, &'
         _ => {}
     }
     let argv: Vec<_> = args.collect();
-    Ok((!argv.is_empty()).then_some(LaunchCommand::Argv(argv)))
+    if argv.is_empty() {
+        Ok(LaunchTarget::Shell(None))
+    } else {
+        Ok(LaunchTarget::Command(LaunchCommand::Argv(argv)))
+    }
+}
+
+#[test]
+fn terminal_uri_opens_only_a_shell() {
+    for args in [
+        vec![],
+        vec!["--terminal-uri"],
+        vec!["terminal://"],
+        vec!["terminal://localhost"],
+    ] {
+        assert!(matches!(
+            parse_launch_command(args.into_iter().map(OsString::from).collect()),
+            Ok(LaunchTarget::Shell(None))
+        ));
+    }
+    let (uri, expected) = if cfg!(windows) {
+        (
+            "TERMINAL://Localhost/C:/two%20words%2520",
+            "C:/two words%20",
+        )
+    } else {
+        ("TERMINAL://Localhost/two%20words%2520", "/two words%20")
+    };
+    for args in [vec![uri], vec!["--terminal-uri", uri]] {
+        let LaunchTarget::Shell(Some(path)) =
+            parse_launch_command(args.into_iter().map(OsString::from).collect()).unwrap()
+        else {
+            panic!("expected a shell with a working directory");
+        };
+        assert_eq!(path, PathBuf::from(expected));
+    }
+}
+
+#[test]
+fn terminal_uri_rejects_invalid_or_ambiguous_launches() {
+    for args in [
+        &["terminal://remote/tmp"][..],
+        &["terminal://user@localhost/tmp"],
+        &["terminal:/tmp"],
+        &["terminal:///tmp?cmd=id"],
+        &["terminal:///tmp#fragment"],
+        &["terminal:///tmp/%00"],
+        &["terminal:///tmp/%0A"],
+        &["terminal:///tmp/%2"],
+        &["terminal:///tmp/%zz"],
+        &["terminal:///tmp", "id"],
+        &["--terminal-uri", "id"],
+        &["--terminal-uri", "file:///tmp"],
+        &["--terminal-uri", "terminal://", "id"],
+    ] {
+        assert!(
+            parse_launch_command(args.iter().map(OsString::from).collect()).is_err(),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn terminal_uri_is_literal_after_a_separator_or_program() {
+    for first in ["--", "echo"] {
+        let args = [first, "terminal:///tmp"].map(OsString::from);
+        let LaunchTarget::Command(LaunchCommand::Argv(argv)) =
+            parse_launch_command(args.clone().into()).unwrap()
+        else {
+            panic!("expected ordinary argv");
+        };
+        assert_eq!(argv, args[usize::from(first == "--")..]);
+    }
 }
 
 #[test]
 fn ordinary_cli_preserves_argv_after_the_separator() {
     let argv = ["--cmd", r#"C:\Program Files\app.exe"#, "two words", ""];
     let args = ["--"].into_iter().chain(argv).map(OsString::from).collect();
-    let Some(LaunchCommand::Argv(parsed)) = parse_launch_command(args).unwrap() else {
+    let LaunchTarget::Command(LaunchCommand::Argv(parsed)) = parse_launch_command(args).unwrap()
+    else {
         panic!("expected ordinary argv");
     };
     assert_eq!(parsed, argv.map(OsString::from));
@@ -320,7 +459,7 @@ fn ordinary_cli_preserves_argv_after_the_separator() {
 #[test]
 fn ordinary_cli_does_not_infer_cmd_mode() {
     let argv = ["cmd.exe", "/C", r#"type "source file.txt""#];
-    let Some(LaunchCommand::Argv(parsed)) =
+    let LaunchTarget::Command(LaunchCommand::Argv(parsed)) =
         parse_launch_command(argv.map(OsString::from).into()).unwrap()
     else {
         panic!("expected ordinary argv");
@@ -332,7 +471,7 @@ fn ordinary_cli_does_not_infer_cmd_mode() {
 #[test]
 fn cmd_cli_preserves_exactly_one_quoted_command_string() {
     let command = r#"".\copy file.cmd" "source file.txt""#;
-    let Some(LaunchCommand::Cmd(parsed)) =
+    let LaunchTarget::Command(LaunchCommand::Cmd(parsed)) =
         parse_launch_command(["--cmd", command].map(OsString::from).into()).unwrap()
     else {
         panic!("expected a cmd command string");
@@ -362,8 +501,10 @@ fn main() -> ExitCode {
     match args.first().and_then(|arg| arg.to_str()) {
         Some("--help" | "-h") => {
             println!(
-                "Usage: term41 [--] [COMMAND [ARG ...]]\n\nOptions:\n  -h, --help     Show this \
-                 help\n  -V, --version  Show the version"
+                "Usage: term41 [--] [COMMAND [ARG ...]]\n       term41 [--terminal-uri] \
+                 terminal://[localhost]/PATH\n\nOpen a local directory in the default \
+                 shell.\n\nOptions:\n  -h, --help     Show this help\n  -V, --version  Show the \
+                 version"
             );
             #[cfg(windows)]
             println!(
@@ -378,8 +519,8 @@ fn main() -> ExitCode {
         }
         _ => {}
     }
-    let command = match parse_launch_command(args) {
-        Ok(command) => command,
+    let target = match parse_launch_command(args) {
+        Ok(target) => target,
         Err(error) => {
             eprintln!("term41: {error}");
             return ExitCode::FAILURE;
@@ -424,7 +565,7 @@ fn main() -> ExitCode {
     #[cfg(target_os = "linux")]
     window_host::enable_download_picker_diagnostics();
 
-    let result = run_launch(start_time, command, umask);
+    let result = run_launch(start_time, target, umask);
     result.unwrap_or_else(|error| {
         eprintln!("Failed to launch term41: {error}");
         ExitCode::FAILURE
@@ -433,7 +574,7 @@ fn main() -> ExitCode {
 
 fn run_launch(
     start_time: Instant,
-    command: Option<LaunchCommand>,
+    target: LaunchTarget,
     umask: Option<u16>,
 ) -> std::io::Result<ExitCode> {
     #[cfg(windows)]
@@ -449,7 +590,11 @@ fn run_launch(
         }
     }
 
-    let cwd = match std::env::current_dir() {
+    let (directory, command) = match target {
+        LaunchTarget::Shell(directory) => (directory, None),
+        LaunchTarget::Command(command) => (None, Some(command)),
+    };
+    let cwd = match directory.map_or_else(std::env::current_dir, Ok) {
         Ok(path) => Some(path.into_os_string()),
         Err(error) if command.is_some() => {
             return Err(std::io::Error::new(

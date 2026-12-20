@@ -261,7 +261,9 @@ scripts/install_desktop_assets.sh --exec-path "$HOME/.cargo/bin/term41"
 ```
 
 Use `--exec` to supply a complete Desktop Entry command with arguments or a wrapper, for example
-`scripts/install_desktop_assets.sh --exec 'env RUST_LOG=warn term41'`.
+`scripts/install_desktop_assets.sh --exec 'env RUST_LOG=warn term41 --terminal-uri %u'`. The default
+installer and `--exec-path` include `--terminal-uri %u` automatically. Rerun the installer to update
+existing launchers.
 
 ### Cargo Features
 
@@ -350,6 +352,11 @@ content. These timings stop at the application's presentation call, before displ
 
 `term41 [--] [COMMAND [ARG ...]]` starts a shell by default or launches a program with the specified
 arguments. Use `--` to stop term41 from interpreting the first argument as an option.
+
+`term41 terminal:///tmp/my%20project` opens the default shell in `/tmp/my project`. Use an absolute
+local directory with an empty host or `localhost`. On Windows, use `terminal:///C:/Projects`.
+`terminal://` alone opens the shell in the usual working directory. A URI cannot specify a command,
+query, fragment, or extra arguments. Use `--` before a command whose name starts with `terminal:`.
 
 On Windows, direct launches with a bare program name (such as `tool.exe`) search only `PATH`. The
 current directory is not searched implicitly. To run an executable from the directory you invoked

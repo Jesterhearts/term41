@@ -10,22 +10,24 @@ mkdir -p "$(dirname "$executable")"
 export TERM41_LAUNCH_MARKER="$scratch/launched"
 cat > "$executable" <<'EOF'
 #!/bin/sh
-printf '%s\n' "$0" > "$TERM41_LAUNCH_MARKER"
+printf '%s\n' "$0" "$@" > "$TERM41_LAUNCH_MARKER"
 EOF
 chmod +x "$executable"
 
 export XDG_DATA_HOME="$scratch/data"
 installer="$root/scripts/install_desktop_assets.sh"
 check_launchers() {
+    executable_path=$1
+    shift
     for id in com.jesterhearts.term41 term41; do
-        gio launch "$XDG_DATA_HOME/applications/$id.desktop"
+        gio launch "$XDG_DATA_HOME/applications/$id.desktop" "$@"
         for _attempt in 1 2 3 4 5; do
             if [ -s "$TERM41_LAUNCH_MARKER" ]; then
                 break
             fi
             sleep 1
         done
-        test "$(cat "$TERM41_LAUNCH_MARKER")" = "$1"
+        test "$(cat "$TERM41_LAUNCH_MARKER")" = "$(printf '%s\n' "$executable_path" --terminal-uri "$@")"
         rm "$TERM41_LAUNCH_MARKER"
     done
 }
@@ -64,12 +66,13 @@ cp "$executable" "$installer_path/term41"
 install_with_cargo_paths
 for id in com.jesterhearts.term41 term41; do
     desktop="$XDG_DATA_HOME/applications/$id.desktop"
-    grep -Fx "Exec=\"$installer_path/term41\"" "$desktop"
+    grep -Fx "Exec=\"$installer_path/term41\" --terminal-uri %u" "$desktop"
     grep -Fx 'Categories=System;TerminalEmulator;' "$desktop"
     grep -Fx 'Keywords=terminal;shell;pty;' "$desktop"
     grep -Fx 'MimeType=x-scheme-handler/terminal;application/x-terminal-emulator;' "$desktop"
 done
 check_launchers "$installer_path/term41"
+check_launchers "$installer_path/term41" 'terminal:///tmp/two%20words'
 
 install_with_cargo_paths --exec 'true --literal-argument'
 for id in com.jesterhearts.term41 term41; do
@@ -77,6 +80,7 @@ for id in com.jesterhearts.term41 term41; do
 done
 install_with_cargo_paths --exec-path "$executable"
 check_launchers "$executable"
+check_launchers "$executable" 'terminal:///tmp/two%20words'
 
 bare_dir="$scratch/invocation directory"
 bare_name=term41-off-path
