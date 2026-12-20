@@ -86,6 +86,12 @@ function mount({ BrowserTerminal }) {
     request();
   });
   listen(input, "compositionstart", () => (composing = true));
+  listen(input, "copy", (e) => {
+    const text = app.selected_text();
+    if (!text || !e.clipboardData) return;
+    e.clipboardData.setData("text/plain", text);
+    e.preventDefault();
+  });
   listen(input, "compositionend", (e) => {
     composing = false;
     app.text(e.data || "");
@@ -117,7 +123,11 @@ function mount({ BrowserTerminal }) {
       // Only intercept the local cancel and erase-line shortcuts.
       if (e.ctrlKey && (e.shiftKey || !["KeyC", "KeyU"].includes(e.code)))
         return;
-      if (e.ctrlKey && e.code === "KeyC" && window.getSelection()?.toString())
+      if (
+        e.ctrlKey &&
+        e.code === "KeyC" &&
+        (app.has_selection() || window.getSelection()?.toString())
+      )
         return;
       if (e.key === "Escape" && type === "keydown") cancel();
       if (app.key(e)) {
@@ -129,15 +139,57 @@ function mount({ BrowserTerminal }) {
   listen(canvas, "contextmenu", (e) => {
     if (app.mouse_active()) e.preventDefault();
   });
+  let selecting;
+  listen(canvas, "lostpointercapture", (e) => {
+    if (selecting === e.pointerId) selecting = undefined;
+  });
+  function position(e) {
+    const r = canvas.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    const pixel = (offset, length, size) =>
+      Math.min(size - 1, Math.max(0, (offset * size) / length));
+    return [
+      pixel(e.clientX - r.left, r.width, canvas.width),
+      pixel(e.clientY - r.top, r.height, canvas.height),
+    ];
+  }
+  // Mouse presses include the click count, so a double-click drag can
+  // expand by whole words from the moment the second press lands.
+  listen(canvas, "mousedown", (e) => {
+    if (selecting === undefined || e.button !== 0) return;
+    const point = position(e);
+    if (!point) return;
+    app.select(
+      ...point,
+      Math.max(1, e.detail),
+      e.shiftKey && !app.mouse_active(),
+    );
+    e.preventDefault();
+    request();
+  });
   for (const type of ["pointerdown", "pointerup", "pointermove", "wheel"])
     listen(canvas, type, (e) => {
-      if (!app.mouse_active()) return;
+      const reporting = app.mouse_active();
+      if (
+        type === "pointerdown" &&
+        e.button === 0 &&
+        (!reporting || e.shiftKey)
+      )
+        selecting = e.pointerId;
+      const local = selecting !== undefined && selecting === e.pointerId;
+      if (!reporting && !local) return;
       if (type === "wheel" && !e.deltaY) return;
+      const point = position(e);
+      if (!point) return;
       if (type === "pointerdown") canvas.setPointerCapture(e.pointerId);
-      const r = canvas.getBoundingClientRect();
-      if (!r.width || !r.height) return;
-      const pixel = (offset, length, size) =>
-        Math.min(size - 1, Math.max(0, (offset * size) / length));
+      if (local) {
+        if (type === "pointerdown" && e.pointerType === "mouse") return;
+        app.select(...point, type === "pointerdown" ? 1 : 0, false);
+        if (type === "pointerup") selecting = undefined;
+        e.preventDefault();
+        request();
+        return;
+      }
       const button =
         type === "wheel"
           ? e.deltaY < 0
@@ -152,15 +204,7 @@ function mount({ BrowserTerminal }) {
                   ? 1
                   : -1
             : e.button;
-      app.pointer(
-        type,
-        button,
-        pixel(e.clientX - r.left, r.width, canvas.width),
-        pixel(e.clientY - r.top, r.height, canvas.height),
-        e.shiftKey,
-        e.altKey,
-        e.ctrlKey,
-      );
+      app.pointer(type, button, ...point, e.shiftKey, e.altKey, e.ctrlKey);
       e.preventDefault();
       request();
     });

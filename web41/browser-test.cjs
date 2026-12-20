@@ -88,6 +88,48 @@ async function test(type) {
       ),
     );
     console.log(type.name(), browser.version(), first, start);
+    const copy = () =>
+      page.locator("textarea").evaluate((input) => {
+        const data = new DataTransfer();
+        const event = new Event("copy", { cancelable: true });
+        Object.defineProperty(event, "clipboardData", { value: data });
+        input.dispatchEvent(event);
+        return data.getData("text/plain");
+      });
+    const box = await canvas.boundingBox();
+    const title = { x: 4, y: box.height - 81 };
+    const drag = async (from, to) => {
+      await page.mouse.move(box.x + from.x, box.y + from.y);
+      await page.mouse.down();
+      await page.mouse.move(box.x + to.x, box.y + to.y, { steps: 4 });
+      await page.mouse.up();
+      await frame();
+    };
+    await drag(title, { ...title, x: 49 });
+    assert.equal(await copy(), "term41");
+    assert((await stats()).ink > start.ink);
+    await canvas.click({ position: title });
+    await frame();
+    assert.equal(await copy(), "");
+    assert.equal((await stats()).ink, start.ink);
+    await canvas.dblclick({ position: title });
+    assert.equal(await copy(), "term41");
+    await canvas.click({
+      position: { ...title, x: 126 },
+      modifiers: ["Shift"],
+    });
+    assert.equal(await copy(), "term41    Local");
+    await page.mouse.move(box.x + title.x, box.y + title.y);
+    await page.mouse.down({ clickCount: 2 });
+    await page.mouse.move(box.x + 100, box.y + title.y);
+    await page.mouse.up({ clickCount: 2 });
+    assert.equal(await copy(), "term41    Local");
+    await canvas.click({ position: title, clickCount: 3 });
+    assert.equal((await copy()).trim(), "term41    Local terminal demos");
+    await canvas.click({ position: title });
+    console.log(
+      "drag highlighting, copy, clear, word and line selection passed",
+    );
     await enter("help");
     assert((await stats()).ink > start.ink);
     for (const [command, result] of Object.entries({
@@ -120,6 +162,10 @@ async function test(type) {
       if (command === "mouse") {
         await canvas.click({ position: { x: 20, y: 40 } });
         await wait("\\u{1b}[<0;3;3m");
+        await page.keyboard.down("Shift");
+        await drag({ x: 49, y: 9 }, { x: 4, y: 9 });
+        await page.keyboard.up("Shift");
+        assert.equal(await copy(), "Escape");
       }
       await page.keyboard.press("Escape");
       await wait("prompt");
@@ -181,6 +227,12 @@ async function test(type) {
     });
     await frame();
     assert.equal((await stats()).width, small.width * 2);
+    await enter("query");
+    await wait("DA1");
+    await canvas.dblclick({ position: { x: 5, y: 9 } });
+    assert.equal(await copy(), "Escape");
+    await page.keyboard.press("Escape");
+    await wait("prompt");
     await page.keyboard.type("anim");
     await page.keyboard.press("Tab");
     await page.keyboard.press("Enter");

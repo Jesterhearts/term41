@@ -9,6 +9,8 @@ use terminal41::KittyKeys;
 use terminal41::MouseButton;
 use terminal41::MouseEventKind;
 use terminal41::MouseModifiers;
+use terminal41::selection;
+use terminal41::selection::SelectionMode;
 use utils41::Instant;
 use wasm_bindgen::Clamped;
 use wasm_bindgen::prelude::*;
@@ -61,6 +63,52 @@ impl BrowserTerminal {
 
     pub fn mouse_active(&self) -> bool {
         self.app.mouse_active()
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let term = &self.app.terminal;
+        selection::selection_text(term.selection(), term.active())
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.app.terminal.selection().is_some_and(|s| !s.is_empty())
+    }
+
+    // A zero click count extends the original drag, including reverse drags.
+    pub fn select(
+        &mut self,
+        x: u32,
+        y: u32,
+        clicks: u32,
+        extend: bool,
+    ) {
+        let term = &mut self.app.terminal;
+        let col = x / term.cell_width();
+        let row = y / term.cell_height();
+        let screen = term.active();
+        let viewport = term.viewport();
+        let alt = term.on_alt_screen();
+        let next = if clicks == 0 || (extend && term.selection().is_some()) {
+            let Some(current) = term.selection() else {
+                return;
+            };
+            let anchor = extend.then(|| current.restart_at_ordered_start());
+            let current = anchor.as_ref().unwrap_or(current);
+            let Some(next) =
+                selection::extend_rendered_selection(current, screen, viewport, alt, col, row)
+            else {
+                return;
+            };
+            Some(next)
+        } else {
+            let mode = match clicks {
+                1 => SelectionMode::Char,
+                2 => SelectionMode::Word,
+                _ => SelectionMode::Line,
+            };
+            selection::start_rendered_selection(screen, viewport, alt, col, row, mode)
+        };
+        term.set_selection(next);
     }
 
     pub fn state(&self) -> String {
