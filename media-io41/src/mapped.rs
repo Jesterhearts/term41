@@ -143,3 +143,54 @@ pub fn delete_on_close(file: std::fs::File) -> Option<()> {
     };
     (ok != 0).then_some(())
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn snapshot_respects_posix_range_and_keeps_the_name_until_cleanup() {
+    use rustix::shm;
+    let name = format!("/term41-{}", std::process::id());
+    let fd = shm::open(
+        &name,
+        shm::OFlags::CREATE | shm::OFlags::EXCL | shm::OFlags::RDWR,
+        shm::Mode::RUSR | shm::Mode::WUSR,
+    )
+    .unwrap();
+    rustix::fs::ftruncate(&fd, 16384).unwrap();
+    let range = snapshot(&name, 2, 4, 4);
+    let oversized = snapshot(&name, 2, 5, 4);
+    shm::unlink(&name).unwrap();
+    assert_eq!(range, Some(vec![0; 4]));
+    assert_eq!(oversized, None);
+    assert_eq!(snapshot(&name, 2, 4, 4), None);
+}
+
+#[cfg(windows)]
+#[test]
+fn snapshot_releases_its_windows_mapping() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Memory::CreateFileMappingW;
+    use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+    let name = format!("term41-{}", std::process::id());
+    let wide: Vec<_> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: A page-file mapping uses the sentinel file handle. The name
+    // is NUL-terminated and stays alive throughout the call.
+    let handle = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE,
+            0,
+            4096,
+            wide.as_ptr(),
+        )
+    };
+    assert!(!handle.is_null());
+    let range = snapshot(&name, 2, 4, 4);
+    let oversized = snapshot(&name, 2, 5, 4);
+    // SAFETY: This is the sole handle returned by CreateFileMappingW.
+    unsafe { CloseHandle(handle) };
+    assert_eq!(range, Some(vec![0; 4]));
+    assert_eq!(oversized, None);
+    assert_eq!(snapshot(&name, 2, 4, 4), None);
+}
