@@ -14,8 +14,8 @@ Install a user-local .desktop launcher and hicolor icon assets for term41.
 Options:
     --exec COMMAND     Exact Exec= command to write into the .desktop file.
     --exec-path PATH   Quote a binary path for Exec=. Relative paths are resolved
-                       from the current directory. Defaults to an installed
-                       term41 binary when found.
+                       from the current directory. By default, the installer
+                       must find term41 and writes its absolute path.
     --data-home DIR    XDG data directory to install into.
                        Defaults to XDG_DATA_HOME if absolute, otherwise ~/.local/share.
     --uninstall        Remove the installed desktop file and icon assets.
@@ -52,15 +52,12 @@ set_default_data_home() {
     data_home="$HOME/.local/share"
 }
 
-default_exec_command() {
+default_exec_path() {
     root=$1
 
-    if command -v "$app_name" >/dev/null 2>&1; then
-        command -v "$app_name"
-        return
-    fi
-
+    path_match=$(command -v "$app_name" || true)
     for candidate in \
+        "$path_match" \
         ${CARGO_INSTALL_ROOT:+"$CARGO_INSTALL_ROOT/bin/$app_name"} \
         ${CARGO_HOME:+"$CARGO_HOME/bin/$app_name"} \
         ${HOME:+"$HOME/.cargo/bin/$app_name"} \
@@ -71,7 +68,7 @@ default_exec_command() {
         fi
     done
 
-    printf '%s\n' "$app_name"
+    die "could not find $app_name; install it or pass --exec-path PATH"
 }
 
 quote_exec_path() {
@@ -146,7 +143,8 @@ Exec=$exec_command
 Icon=$icon_name
 Terminal=false
 Categories=System;TerminalEmulator;
-Keywords=shell;prompt;command;terminal;console;
+Keywords=terminal;shell;pty;
+MimeType=x-scheme-handler/terminal;application/x-terminal-emulator;
 StartupNotify=true
 EOF
 
@@ -364,11 +362,8 @@ main() {
     fi
 
     if [ -z "$exec_command" ]; then
-        default_exec=$(default_exec_command "$root")
-        case $default_exec in
-            */*) exec_command=$(quote_exec_path "$default_exec") ;;
-            *) exec_command=$(quote_exec_argument "$default_exec") ;;
-        esac
+        default_exec=$(default_exec_path "$root")
+        exec_command=$(quote_exec_path "$default_exec")
     fi
     install_desktop_assets "$root" "$data_home" "$exec_command"
 }

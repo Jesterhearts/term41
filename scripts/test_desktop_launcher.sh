@@ -62,6 +62,13 @@ check_launchers "$cargo_root/bin/term41"
 
 cp "$executable" "$installer_path/term41"
 install_with_cargo_paths
+for id in com.jesterhearts.term41 term41; do
+    desktop="$XDG_DATA_HOME/applications/$id.desktop"
+    grep -Fx "Exec=\"$installer_path/term41\"" "$desktop"
+    grep -Fx 'Categories=System;TerminalEmulator;' "$desktop"
+    grep -Fx 'Keywords=terminal;shell;pty;' "$desktop"
+    grep -Fx 'MimeType=x-scheme-handler/terminal;application/x-terminal-emulator;' "$desktop"
+done
 check_launchers "$installer_path/term41"
 
 install_with_cargo_paths --exec 'true --literal-argument'
@@ -91,14 +98,16 @@ install_with_cargo_paths
 check_launchers "$fixture_home/.cargo/bin/term41"
 
 fallback_repo="$scratch/fallback-repo"
-launch_path="$scratch/launch-path"
-mkdir -p "$fallback_repo/scripts" "$launch_path"
+mkdir -p "$fallback_repo/scripts"
 ln -s "$root/resources" "$fallback_repo/resources"
 ln -s "$installer" "$fallback_repo/scripts/install_desktop_assets.sh"
-PATH="$installer_path" HOME="$fallback_repo" CARGO_INSTALL_ROOT='' CARGO_HOME='' \
-    sh "$fallback_repo/scripts/install_desktop_assets.sh"
-cp "$executable" "$launch_path/term41"
-PATH="$launch_path:$PATH" check_launchers "$launch_path/term41"
+if PATH="$installer_path" HOME="$fallback_repo" CARGO_INSTALL_ROOT='' CARGO_HOME='' \
+    sh "$fallback_repo/scripts/install_desktop_assets.sh" 2>"$scratch/missing-binary"; then
+    echo 'The installer accepted a missing executable' >&2
+    exit 1
+fi
+grep -F 'could not find term41' "$scratch/missing-binary"
+check_launchers "$fixture_home/.cargo/bin/term41"
 
 svg=icons/hicolor/scalable/apps/term41.svg
 png=icons/hicolor/128x128/apps/term41.png

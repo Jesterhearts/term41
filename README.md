@@ -252,8 +252,9 @@ On Linux, install the desktop launcher and icon assets for the current user with
 scripts/install_desktop_assets.sh
 ```
 
-The launcher uses an installed `term41` binary when one is found. To point the desktop entry at a
-specific binary, including a path that contains spaces:
+The installer writes the absolute path to `term41` in the launcher. It searches `PATH`, Cargo's
+installation directories, and `target/release`. If it cannot find the binary, it stops with an
+error. To specify a binary, including a path that contains spaces:
 
 ```sh
 scripts/install_desktop_assets.sh --exec-path "$HOME/.cargo/bin/term41"
