@@ -1383,6 +1383,7 @@ impl AppHost {
             },
             modals: ModalRuntime::default(),
         };
+        host.update_monitor_size();
         if let Some(start_terminal) = start_terminal {
             start_terminal().map_err(|error| LaunchReply::PossiblyStarted(error.to_string()))?;
         }

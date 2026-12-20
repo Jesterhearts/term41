@@ -18,6 +18,37 @@ pub(crate) enum ResizeCsiAction {
 const VALID_SCREEN_LINE_COUNTS: &[u16] = &[24, 25, 36, 48];
 const VALID_PAGE_LINE_COUNTS: &[u16] = &[24, 25, 36, 48, 72, 144];
 
+pub(super) fn monitor_cells(
+    pixels: Option<(u32, u32)>,
+    cell_width: u32,
+    cell_height: u32,
+) -> Option<(u32, u32)> {
+    let (width, height) = pixels?;
+    let cols = width.checked_div(cell_width)?;
+    let rows = height.checked_div(cell_height)?;
+    (cols > 0 && rows > 0).then_some((cols, rows))
+}
+
+pub(super) fn requested_grid(
+    rows: u16,
+    cols: u16,
+    monitor: Option<(u32, u32)>,
+) -> Option<(u32, u32)> {
+    let cols = if cols == 0 {
+        monitor?.0
+    } else {
+        u32::from(cols)
+    };
+    let rows = if rows == 0 {
+        monitor?.1
+    } else {
+        u32::from(rows)
+    };
+    // Bound both texture dimensions and backing cell storage even when a
+    // host accepts arbitrary PTY-driven resizes.
+    (cols <= 2048 && rows <= 1024 && cols * rows <= 524_288).then_some((cols, rows))
+}
+
 pub(super) fn valid_page_lines(lines: u16) -> Option<u32> {
     VALID_PAGE_LINE_COUNTS
         .contains(&lines)

@@ -304,6 +304,11 @@ pub(super) enum MainCsiAction<'a> {
     ReportPixelSize,
     ReportCellSize,
     ReportTextSize,
+    ReportScreenSize,
+    RequestGrid {
+        rows: u16,
+        cols: u16,
+    },
     RepeatLastChar {
         count: u16,
     },
@@ -505,6 +510,8 @@ impl TryFrom<u16> for DsrParameters {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u16)]
 pub enum WinManipulationAction {
+    RequestGrid = 8,
+    ReportScreenSize = 19,
     TitlePush = 22,
     TitlePop = 23,
     ReportPixels = 14,
@@ -522,6 +529,8 @@ impl TryFrom<u16> for WinManipulationAction {
             14 => Ok(Self::ReportPixels),
             16 => Ok(Self::ReportCellSize),
             18 => Ok(Self::ReportTextSize),
+            8 => Ok(Self::RequestGrid),
+            19 => Ok(Self::ReportScreenSize),
             _ => Err(()),
         }
     }

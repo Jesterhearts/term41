@@ -21,6 +21,9 @@ pub(crate) const SYNCHRONIZED_UPDATE_TIMEOUT: Duration = Duration::from_millis(1
 /// Security-sensitive protocol state and VT extension storage.
 #[derive(Debug, Default)]
 pub struct TerminalProtocolState {
+    /// Physical size of the host monitor for XTWINOPS. Headless hosts can
+    /// leave this unset to decline screen-size queries.
+    pub monitor_pixels: Option<(u32, u32)>,
     /// Host-configured permission gates for optional terminal features.
     pub feature_permissions: FeaturePermissions,
     pub(crate) kitty_file_policy_generation: u64,

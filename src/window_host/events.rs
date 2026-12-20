@@ -535,6 +535,7 @@ impl WindowHost {
                 start_terminal,
             } => {
                 self.input.endpoints.insert(tab_id, *endpoint);
+                self.update_monitor_size();
                 let input = self.finish_tab_focus(focus_request, Some(tab_id));
                 sync_tab_visibility(&self.input, tab_id);
                 if let Err(error) = start_terminal() {
@@ -691,6 +692,7 @@ impl WindowHost {
         tab_id: TabId,
         activated_at: Option<u64>,
     ) {
+        self.update_monitor_size();
         if activated_at.is_some() && activated_at == self.tab_transfer_focus_generation() {
             activate_input_tab(self, Some(tab_id));
             self.finish_input_transfer(tab_id);
@@ -889,6 +891,17 @@ impl WindowHost {
             && (self.metrics.window_size != applied.into() || applied != size)
         {
             self.handle_resize(applied);
+        }
+    }
+
+    pub(crate) fn update_monitor_size(&self) {
+        let pixels = self
+            .window
+            .as_ref()
+            .and_then(|window| window.current_monitor())
+            .map(|monitor| monitor.size().into());
+        for endpoint in self.input.endpoints.values() {
+            endpoint.terminal.lock().protocol.monitor_pixels = pixels;
         }
     }
 
@@ -1165,7 +1178,12 @@ impl WindowHost {
                 return;
             }
 
+            WindowEvent::Moved(_) => {
+                self.update_monitor_size();
+                return;
+            }
             WindowEvent::Resized(size) => {
+                self.update_monitor_size();
                 self.handle_resize(size);
                 return;
             }
@@ -1259,6 +1277,7 @@ impl WindowHost {
             }
 
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.update_monitor_size();
                 update_hovered_tab_bar_button(&self.render, None);
                 RenderEvent::ScaleFactorChanged { scale_factor }
             }

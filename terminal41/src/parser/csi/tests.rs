@@ -9,6 +9,25 @@ use crate::selection::start_rendered_selection;
 use crate::test_support::TestTerm;
 
 #[test]
+fn window_operations_distinguish_monitor_and_current_grid() {
+    let mut t = TestTerm::new(80, 24, 0, 16, 8);
+    t.process(b"\x1b[19t\x1b[8;30;100t");
+    assert!(t.effects.host_bytes.is_empty());
+    assert!(t.take_pending_host_resize().is_none());
+    t.protocol.monitor_pixels = Some((1920, 1080));
+    t.process(b"\x1b[19t");
+    assert_eq!(t.take_pending_output(), b"\x1b[9;67;240t");
+    t.allow_host_resize();
+    t.process(b"\x1b[8;30;100t\x1b[18t");
+    assert_eq!(t.take_pending_host_resize(), Some((100, 30)));
+    assert_eq!(t.take_pending_output(), b"\x1b[8;24;80t");
+    t.process(b"\x1b[8;0;120t");
+    assert_eq!(t.take_pending_host_resize(), Some((120, 67)));
+    t.process(b"\x1b[8;65535;65535t\x1b[8;30;100;1t");
+    assert!(t.take_pending_host_resize().is_none());
+}
+
+#[test]
 fn checksum_reports_require_permission_and_use_the_requested_cells() {
     let mut t = TestTerm::new(10, 2, 0, 16, 8);
     t.process(b"ABC\x1b[1#y\x1b[1;1;1;1;1;3*y");

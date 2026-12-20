@@ -518,6 +518,16 @@ in a tooltip. term41 does not use the name as a local path.
 
 - Kitty keyboard protocol, with Caps Lock and Num Lock reporting on Windows, X11, and Wayland. macOS
   reports Caps Lock and does not expose a Num Lock state.
+- xterm `modifyOtherKeys` levels 0, 1 and 2 (`CSI > 4 ; level m`, query `CSI ? 4 m`) in legacy
+  keyboard mode. Kitty encoding takes priority. `?67` selects BS instead of DEL. `?1035` controls
+  the Num Lock override for the application keypad. Alt uses the Meta escape setting (`?1036`) until
+  an application sets or resets `?1039` explicitly.
+- ANSI keyboard lock (`CSI 2 h`) blocks typing into the session while keeping local shortcuts
+  available. Resetting send/receive mode (`CSI 12 l`) echoes keyboard text, BS, Tab, CR and LF
+  locally. Use it only when the remote side does not echo.
+- OSC 22 selects a standard pointer name such as `text` or `pointer`. An empty name resets it. OSC 9
+  and `OSC 777;notify;title;message` can request desktop notifications. iTerm2
+  `OSC 1337;Copy=:base64` uses the clipboard write policy.
 - xterm mouse tracking modes and encodings
 - scrollback search highlights and navigates the first 8,192 matches in document order. A `+` after
   the count means more matches exist. Narrow the query to reach them.
@@ -525,6 +535,15 @@ in a tooltip. term41 does not use the name as a local path.
 - Desktop notifications when a command finishes while its window is unfocused
 - copy/paste, primary selection, hyperlink opening, and image paste as wallpaper
 - closing a window with multiple live sessions requires confirmation
+
+On `?1049h` the alternate screen starts at the primary cursor position. Use `CSI H` to start at the
+top left. Smooth scroll mode (`?4`) paces live output at scroll boundaries, with one frame per batch
+of scrolled rows. It does not interpolate pixel positions.
+
+`CSI 19 t` reports the monitor size in whole cells when available. `CSI 8 ; rows ; columns t`
+requests a window resize. A zero dimension uses the monitor capacity on that axis. Requests require
+`security.features.host_resize` and are limited to 2,048 columns, 1,024 rows and 524,288 cells. The
+window manager decides the final size. `CSI 18 t` reports the current grid.
 
 Each tab reserves 64 KiB of its 128 MiB input queue for interactive input. Terminal replies and bulk
 pastes cannot use that space. An interrupt and its key release can use another 128 bytes even when

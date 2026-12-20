@@ -569,6 +569,15 @@ mod tests {
     }
 
     #[test]
+    fn terminal_host_permissions_are_independent_and_opt_in() {
+        let defaults = parse("").feature_permissions;
+        assert!(!defaults.notifications && !defaults.screen_checksums && !defaults.host_resize);
+        let allowed = parse("[security.features]\nnotifications = true\nscreen_checksums = true\n")
+            .feature_permissions;
+        assert!(allowed.notifications && allowed.screen_checksums && !allowed.host_resize);
+    }
+
+    #[test]
     fn macros_allowlist_defaults_to_deny_all() {
         assert_eq!(
             parse("").feature_permissions.macros,

@@ -179,6 +179,17 @@ fn parse_main_plain_csi<'a>(
                 };
 
                 match ps {
+                    WinManipulationAction::RequestGrid if params.len() == 3 => {
+                        ParsedCsiAction::Main(MainCsiAction::RequestGrid {
+                            rows: nth_group_param(&params, 1, 0),
+                            cols: nth_group_param(&params, 2, 0),
+                        })
+                    }
+                    WinManipulationAction::ReportScreenSize if params.len() == 1 => {
+                        ParsedCsiAction::Main(MainCsiAction::ReportScreenSize)
+                    }
+                    WinManipulationAction::RequestGrid
+                    | WinManipulationAction::ReportScreenSize => ParsedCsiAction::Unsupported,
                     WinManipulationAction::TitlePush => {
                         ParsedCsiAction::Main(MainCsiAction::PushTitle)
                     }
@@ -579,6 +590,28 @@ fn apply_main_csi(
                 modes.c1_mode,
                 format_args!("6;{};{}t", cell_height, cell_width),
             );
+        }
+        MainCsiAction::RequestGrid { rows, cols } => {
+            // The host confirms the actual geometry asynchronously. Leave
+            // the grid and PTY unchanged until that confirmation arrives.
+            if protocol.feature_permissions.host_resize {
+                let monitor =
+                    resize::monitor_cells(protocol.monitor_pixels, cell_width, cell_height);
+                if let Some(size) = resize::requested_grid(rows, cols, monitor) {
+                    effects.resize_request = Some(size);
+                }
+            }
+        }
+        MainCsiAction::ReportScreenSize => {
+            if let Some((cols, rows)) =
+                resize::monitor_cells(protocol.monitor_pixels, cell_width, cell_height)
+            {
+                conformance::write_csi(
+                    pending_output,
+                    modes.c1_mode,
+                    format_args!("9;{rows};{cols}t"),
+                );
+            }
         }
         MainCsiAction::ReportTextSize => {
             conformance::write_csi(
@@ -1016,6 +1049,8 @@ pub(crate) fn csi_preparation(action: &ParsedCsiAction<'_>) -> CsiPreparation {
             | MainCsiAction::ReportPixelSize
             | MainCsiAction::ReportCellSize
             | MainCsiAction::ReportTextSize
+            | MainCsiAction::ReportScreenSize
+            | MainCsiAction::RequestGrid { .. }
             | MainCsiAction::RepeatLastChar { .. }
             | MainCsiAction::SetGraphicsRendition { .. }
             | MainCsiAction::InsertLines { .. }
