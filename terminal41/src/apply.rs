@@ -257,6 +257,8 @@ fn apply_action(
                 terminal.metadata.current_prompt_row = None;
             }
             MarkerObservation::AuthenticatedPromptStart => {
+                terminal.modes.pointer = cursor_icon::CursorIcon::Default;
+                terminal.modes.keyboard_locked = false;
                 terminal.kitty_keyboard.clear_main_stack();
                 terminal.activity.clear_transient_activity();
             }

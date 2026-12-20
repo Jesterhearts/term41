@@ -74,6 +74,9 @@ pub fn command_limit(
     if prefix.starts_with(b"1337;File=") || prefix.starts_with(b"1337;FilePart=") {
         return vtepp::MAX_OSC_LEN;
     }
+    if prefix.starts_with(b"1337;Copy=:") {
+        return b"1337;Copy=:".len() + MAX_ENCODED_WRITE_BYTES;
+    }
     let (command, _) = split_osc(prefix);
     match osc_number(command) {
         Some(52) => command.len() + MAX_CLIPBOARD_FIELDS,

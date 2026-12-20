@@ -1982,9 +1982,7 @@ fn update_tab_drag(
 pub(crate) fn finish_tab_drag(host: &mut WindowHost) {
     host.render.input_state.lock().tab_drag = None;
     host.mouse.mouse_buttons.set(MouseButton::Left, false);
-    if let Some(w) = &host.window {
-        w.set_cursor(winit::window::CursorIcon::Default);
-    }
+    update_pointer(host);
     host.notify_interaction_changed();
 }
 
@@ -2100,7 +2098,7 @@ pub(super) fn update_pointer(host: &WindowHost) {
             direction.into()
         } else if super::modal_input_owner(host).is_none()
             && matches!(pointer_hit_at(host), PointerHit::Other)
-            && tab_at_mouse(&host.mouse, &host.render, &host.metrics).is_none()
+            && !is_in_tab_bar(&host.mouse, &host.render)
             && let Some(tab) = host.input.active_tab
             && let Some(target) = host.input.endpoints.get(&tab)
         {

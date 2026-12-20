@@ -1252,6 +1252,9 @@ impl WindowHost {
                     }
                 }
                 set_window_focus(self, f);
+                if f {
+                    super::mouse::update_pointer(self);
+                }
                 self.notify_interaction_changed();
                 return;
             }

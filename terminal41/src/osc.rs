@@ -281,9 +281,11 @@ fn parse_osc_with_permissions<'a>(
             })
         }
         // Numeric subcommands belong to ConEmu, including progress (9;4).
-        OscCommand::ConEmu if !matches!(rest, [b'0'..=b'9', b';', ..]) => std::str::from_utf8(rest)
-            .map(|s| ParsedOscAction::Notify(bounded_metadata(s, 512)))
-            .unwrap_or(ParsedOscAction::Unsupported),
+        OscCommand::ConEmu if !matches!(rest, [b'4'] | [b'0'..=b'9', b';', ..]) => {
+            std::str::from_utf8(rest)
+                .map(|s| ParsedOscAction::Notify(bounded_metadata(s, 512)))
+                .unwrap_or(ParsedOscAction::Unsupported)
+        }
         OscCommand::KittyTransfer => ParsedOscAction::KittyTransfer(rest),
         OscCommand::ConEmu => activity::parse_progress(rest)
             .map(ParsedOscAction::Progress)
@@ -403,6 +405,13 @@ fn apply_parsed_osc(
             if terminal.on_alt_screen {
                 return;
             }
+            if matches!(
+                action,
+                ShellIntegrationAction::PromptStart
+                    | ShellIntegrationAction::CommandFinished { .. }
+            ) {
+                terminal.modes.pointer = cursor_icon::CursorIcon::Default;
+            }
             if matches!(action, ShellIntegrationAction::PromptStart)
                 && !terminal.shell_prompt_trust.uses_hook_prompt_starts
             {
@@ -446,7 +455,7 @@ fn apply_parsed_osc(
         Progress(report) => terminal.activity.apply_progress(report),
         Pointer(icon) => terminal.modes.pointer = icon,
         Notify(message) => {
-            if permissions.notifications && !message.is_empty() {
+            if permissions.notifications && !message.trim().is_empty() {
                 effects.notification = Some(message);
             }
         }
@@ -683,6 +692,30 @@ mod tests {
 
     fn osc_terminal_with_clipboard() -> TestTerm {
         osc_terminal(4, 2, ALLOW_CLIPBOARD)
+    }
+
+    #[test]
+    fn pointer_effects_follow_changes_and_return_to_the_shell() {
+        let mut t = TestTerm::new_80x24();
+        t.process(b"\x1b]22;wait\x07");
+        assert!(std::mem::take(&mut t.effects.pointer_changed));
+        t.process(b"\x1b]22;wait\x07");
+        assert!(!t.effects.pointer_changed);
+        t.process(b"\x1b]133;A\x07");
+        assert!(std::mem::take(&mut t.effects.pointer_changed));
+        assert_eq!(t.modes.pointer, cursor_icon::CursorIcon::Default);
+        t.process(b"\x1b]22;pointer\x07\x1bc");
+        assert!(!t.effects.pointer_changed);
+    }
+
+    #[test]
+    fn iterm_copy_uses_the_clipboard_limit_above_the_metadata_limit() {
+        let mut term = osc_terminal_with_clipboard();
+        term.process(format!("\x1b]1337;Copy=:{}\x07", "YWJj".repeat(40_000)).as_bytes());
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).unwrap().len(),
+            120_000
+        );
     }
 
     #[test]
