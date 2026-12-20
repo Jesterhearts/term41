@@ -780,6 +780,41 @@ pub(crate) fn restore_dectabsr(
     true
 }
 
+pub(crate) fn write_primary_device_attributes(
+    output: &mut Vec<u8>,
+    modes: &TerminalModes,
+    protocol: &crate::TerminalProtocolState,
+) {
+    let macros = protocol.can_use_macros();
+    let keys = protocol.can_program_keys();
+    let mut level = modes.conformance_level.da1_code();
+    if !macros && !keys {
+        level = level.min(63);
+    }
+
+    let limits = protocol.limits;
+    let sixel =
+        limits.inline_graphics_payload_bytes > 0 && limits.inline_graphics_decoded_bytes > 0;
+    let drcs = limits.drcs_payload_bytes > 0 && limits.drcs_storage_bytes > 0;
+    let features = [
+        (protocol.feature_permissions.host_resize, ";1"),
+        (sixel, ";4"),
+        (true, ";6"), // Selective erase.
+        (drcs, ";7"),
+        (keys, ";8"),
+        (true, ";9;15"),     // National replacement sets and DEC Technical.
+        (true, ";21;22;28"), // Horizontal scrolling, color and rectangles.
+        (macros, ";32"),
+    ];
+    conformance::write_csi(output, modes.c1_mode, format_args!("?{level}"));
+    for (enabled, codes) in features {
+        if enabled {
+            output.extend_from_slice(codes.as_bytes());
+        }
+    }
+    output.push(b'c');
+}
+
 pub(crate) fn write_device_status(
     output: &mut Vec<u8>,
     c1_mode: C1Mode,

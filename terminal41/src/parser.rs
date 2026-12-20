@@ -902,7 +902,7 @@ mod integration_tests {
     fn da1_reports_lower_conformance_by_default() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[c");
-        assert_eq!(term.take_pending_output(), b"\x1b[?63;4;7;21;22;28c");
+        assert_eq!(term.take_pending_output(), b"\x1b[?63;4;6;7;9;15;21;22;28c");
     }
 
     #[test]
@@ -935,7 +935,7 @@ mod integration_tests {
     fn da1_with_zero_param_also_replies() {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[0c");
-        assert_eq!(term.take_pending_output(), b"\x1b[?63;4;7;21;22;28c");
+        assert_eq!(term.take_pending_output(), b"\x1b[?63;4;6;7;9;15;21;22;28c");
     }
 
     #[test]
@@ -954,7 +954,7 @@ mod integration_tests {
         assert!(term.active.attrs.is_empty());
         assert_eq!((term.active.scroll_top, term.active.scroll_bottom), (0, 2));
         term.process(b"\x1b[c");
-        assert_eq!(term.take_pending_output(), b"\x1b[?61;4;7;21;22;28c");
+        assert_eq!(term.take_pending_output(), b"\x1b[?61;4;6;7;9;15;21;22;28c");
         let row_text: String = term
             .visible_row(0)
             .cells
@@ -1003,7 +1003,41 @@ mod integration_tests {
             },
         );
         term.process(b"\x1b[c");
-        assert_eq!(term.take_pending_output(), b"\x1b[?64;4;7;8;21;22;28c");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b[?64;4;6;7;8;9;15;21;22;28c"
+        );
+    }
+
+    #[test]
+    fn da1_tracks_permissions_and_zero_resource_limits() {
+        let mut term = TestTerm::new_80x24();
+        term.protocol.feature_permissions = FeaturePermissions {
+            host_resize: true,
+            macros: ProgramAllowlist::AllowAll,
+            udks: ProgramAllowlist::AllowAll,
+            ..FeaturePermissions::default()
+        };
+        term.process(b"\x1b G\x1b[c");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x9b?64;1;4;6;7;8;9;15;21;22;28;32c"
+        );
+        settings::set_terminal_limits(
+            &mut term.inner.protocol,
+            TerminalLimits {
+                inline_graphics_decoded_bytes: 0,
+                drcs_payload_bytes: 0,
+                udk_storage_bytes: 0,
+                macro_invocation_depth: 0,
+                ..TerminalLimits::default()
+            },
+        );
+        term.process(b"\x1b[c\x1b[?25n\x1b[?62n");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x9b?63;1;6;9;15;21;22;28c\x9b?21n\x9b0*{"
+        );
     }
 
     #[test]

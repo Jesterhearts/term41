@@ -190,9 +190,17 @@ fn level_label(level: u16) -> Option<LevelLabel> {
 
 fn feature_label(code: u16) -> Option<FeatureLabel> {
     match code {
+        1 => Some(FeatureLabel {
+            short: "132col",
+            long: "132 columns (1)",
+        }),
         4 => Some(FeatureLabel {
             short: "Sixel",
             long: "Sixel graphics (4)",
+        }),
+        6 => Some(FeatureLabel {
+            short: "SelErase",
+            long: "Selective erase (6)",
         }),
         7 => Some(FeatureLabel {
             short: "DRCS",
@@ -201,6 +209,14 @@ fn feature_label(code: u16) -> Option<FeatureLabel> {
         8 => Some(FeatureLabel {
             short: "UDK",
             long: "User-defined keys (8)",
+        }),
+        9 => Some(FeatureLabel {
+            short: "NRCS",
+            long: "National replacement character sets (9)",
+        }),
+        15 => Some(FeatureLabel {
+            short: "Tech",
+            long: "DEC Technical characters (15)",
         }),
         21 => Some(FeatureLabel {
             short: "HScroll",

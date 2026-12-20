@@ -456,6 +456,18 @@ term41 draws at full opacity to preserve the configured colors.
 - VT420 page/geometry controls, rectangular-area controls, and DEC status lines
 - VT420 macros and DEC user-defined keys with allowlist-based gating
 
+With autowrap enabled, `CSI ? 45 h` lets Backspace and cursor backward (`CSI Ps D`) cross soft line
+breaks. They stop at a hard break or the top margin. `CSI ? 45 l` restores the default.
+
+DA1 reports the terminal's capabilities under the current permissions and resource limits. DEC
+status queries report unavailable user-defined keys as locked and unavailable macro storage as
+empty. `CSI ? 62 n` reports free space in 16-byte units. `CSI ? 63 ; Pid n` returns the request ID
+and a four-digit hexadecimal checksum (the negative sum of decoded macro bytes modulo 65536).
+
+XTGETTCAP returns the recognized, permitted names from a batch in one reply, in request order. If
+none of the requested names resolve, it returns `DCS 0+r ST`. `RGB` reports 8 bits per color
+component and `Co` reports 256 indexed colors.
+
 ### Images and Media
 
 - sixel graphics

@@ -316,7 +316,7 @@ fn fragmented_da1_request_replies_after_final_byte() {
     t.process(b"\x1b[");
     assert!(t.take_pending_output().is_empty());
     t.process(b"c");
-    assert_eq!(t.take_pending_output(), b"\x1b[?63;4;7;21;22;28c");
+    assert_eq!(t.take_pending_output(), b"\x1b[?63;4;6;7;9;15;21;22;28c");
 }
 
 #[test]

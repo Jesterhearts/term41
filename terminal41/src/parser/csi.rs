@@ -507,10 +507,6 @@ fn apply_main_csi(
         current_title,
         ..
     } = metadata;
-    let crate::TerminalProtocolState {
-        feature_permissions,
-        ..
-    } = protocol;
     let crate::TerminalEffects {
         host_bytes: pending_output,
         ..
@@ -525,20 +521,7 @@ fn apply_main_csi(
     match action {
         MainCsiAction::MoveCursor(movement) => move_main_cursor(screen, &viewport, movement),
         MainCsiAction::ReportPrimaryDeviceAttrs => {
-            let macro_allowed = feature_permissions.macros.allow();
-            let udk_allowed = feature_permissions.udks.allow();
-            let level = if macro_allowed || udk_allowed {
-                modes.conformance_level.da1_code()
-            } else {
-                modes.conformance_level.da1_code().min(63)
-            };
-            let udk_feature = if udk_allowed { ";8" } else { "" };
-            let macro_feature = if macro_allowed { ";32" } else { "" };
-            conformance::write_csi(
-                pending_output,
-                modes.c1_mode,
-                format_args!("?{level};4;7{udk_feature};21;22;28{macro_feature}c"),
-            );
+            crate::report::write_primary_device_attributes(pending_output, modes, protocol);
         }
         MainCsiAction::DeviceStatusReport { selector } => {
             let Ok(selector) = DsrParameters::try_from(selector) else {
@@ -1435,8 +1418,11 @@ mod tests;
 fn da1_and_da3_require_an_omitted_or_zero_parameter() {
     let mut term = TestTerm::new_80x24();
     for (request, reply) in [
-        (b"\x1b[c".as_slice(), b"\x1b[?63;4;7;21;22;28c".as_slice()),
-        (b"\x1b[0c", b"\x1b[?63;4;7;21;22;28c"),
+        (
+            b"\x1b[c".as_slice(),
+            b"\x1b[?63;4;6;7;9;15;21;22;28c".as_slice(),
+        ),
+        (b"\x1b[0c", b"\x1b[?63;4;6;7;9;15;21;22;28c"),
         (b"\x1b[=c", b"\x1bP!|00000000\x1b\\"),
         (b"\x1b[=0c", b"\x1bP!|00000000\x1b\\"),
     ] {
