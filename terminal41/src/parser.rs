@@ -649,6 +649,11 @@ pub(crate) fn apply_hard_reset_state(
     viewport.rows = total_rows.saturating_sub(screen::status_line_rows(screen));
     *modes = TerminalModes {
         alternate_scroll: modes.alternate_scroll,
+        legacy_keys: crate::LegacyKeys {
+            backspace_sends_bs: false,
+            modify_other_keys: crate::ModifyOtherKeys::Off,
+            ..modes.legacy_keys
+        },
         ..TerminalModes::new()
     };
     modes.conformance_level = conformance_level;

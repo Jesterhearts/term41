@@ -461,6 +461,17 @@ fn legacy_encode_key(
         return Some(bytes);
     }
 
+    let mut modifiers = modifiers;
+    if !modes.vt52
+        && modes.kitty.is_empty()
+        && legacy.modify_other_keys == terminal41::ModifyOtherKeys::ExceptLegacy
+        && modifiers.contains(ModifiersState::ALT | ModifiersState::SHIFT)
+        && legacy.alt_escape.unwrap_or(legacy.meta_escape)
+        && matches!(key, Key::Character(_))
+    {
+        // Level one preserves an ESC-prefixed shifted character.
+        modifiers.remove(ModifiersState::CONTROL);
+    }
     if !modes.vt52
         && modes.kitty.is_empty()
         && location != KeyLocation::Numpad
@@ -474,7 +485,6 @@ fn legacy_encode_key(
     {
         return Some(bytes);
     }
-    let mut modifiers = modifiers;
     if !legacy.alt_escape.unwrap_or(legacy.meta_escape)
         && matches!(
             key,
@@ -683,6 +693,14 @@ mod tests {
         );
         term.process(b"\x1b[>4;1m");
         assert_eq!(encode(&term, i.clone(), ModifiersState::CONTROL), b"\t");
+        assert_eq!(
+            encode(
+                &term,
+                Key::Character("X".into()),
+                ModifiersState::ALT | ModifiersState::SHIFT | ModifiersState::CONTROL
+            ),
+            b"\x1bX"
+        );
         term.process(b"\x1b[>4n\x1b[?67h\x1b[?1036l");
         assert_eq!(
             encode(
@@ -694,6 +712,18 @@ mod tests {
         );
         assert_eq!(encode(&term, i.clone(), ModifiersState::ALT), b"i");
         term.process(b"\x1b[?1039h");
+        assert_eq!(
+            encode(
+                &term,
+                Key::Named(NamedKey::Backspace),
+                ModifiersState::CONTROL
+            ),
+            b"\x7f"
+        );
+        assert_eq!(
+            encode(&term, Key::Named(NamedKey::Backspace), ModifiersState::ALT),
+            b"\x1b\x08"
+        );
         assert_eq!(encode(&term, i, ModifiersState::ALT), b"\x1bi");
     }
     #[test]

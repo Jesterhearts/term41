@@ -81,6 +81,24 @@ fn invalid_parameters_and_encoded_c1_do_not_move_the_cursor() {
 }
 
 #[test]
+fn keyboard_resets_preserve_modifier_preferences_and_restore_inherited_alt() {
+    let mut t = TestTerm::new_80x24();
+    t.process(b"\x1b[?1039s\x1b[?1039l\x1b[?1039r");
+    assert_eq!(t.modes.legacy_keys.alt_escape, None);
+    t.process(b"\x1b[?67;1039h\x1b[?1035;1036l\x1b[>4;2;1m\x1b[?4m\x1b[!p");
+    t.process(b"\x1b[?67$p\x1b[?1036$p\x1b[?1039$p\x1b[?4m");
+    assert_eq!(
+        t.take_pending_output(),
+        b"\x1b[>4;2m\x1b[?67;1$y\x1b[?1036;2$y\x1b[?1039;1$y\x1b[>4;0m"
+    );
+    t.process(b"\x1bc\x1b[?67$p\x1b[?1035$p\x1b[?1036$p\x1b[?1039$p");
+    assert_eq!(
+        t.take_pending_output(),
+        b"\x1b[?67;2$y\x1b[?1035;2$y\x1b[?1036;2$y\x1b[?1039;1$y"
+    );
+}
+
+#[test]
 fn keyboard_modes_query_save_and_reset() {
     let mut t = TestTerm::new_80x24();
     t.process(b"\x1b[>4;1m\x1bP$q>4m\x1b\\");

@@ -445,10 +445,10 @@ pub(crate) fn csi_parse<'a>(
                 intermediate: intermediates[0],
                 params,
             },
-            (b'>', 'm' | 'n') if params.get(0) == Some(&[4][..]) && params.len() <= 2 => {
+            (b'>', 'm' | 'n') if params.get(0) == Some(&[4][..]) => {
                 use crate::ModifyOtherKeys;
                 let level = match (action, params.get(1)) {
-                    (_, None) | ('m', Some([0])) => ModifyOtherKeys::Off,
+                    ('n', _) | (_, None) | ('m', Some([0])) => ModifyOtherKeys::Off,
                     ('m', Some([1])) => ModifyOtherKeys::ExceptLegacy,
                     ('m', Some([2])) => ModifyOtherKeys::All,
                     _ => return ParsedCsiAction::Unsupported,
@@ -1431,8 +1431,7 @@ pub(crate) fn csi_apply(
             modes.keyboard_locked = false;
             modes.local_echo = false;
             modes.smooth_scroll = false;
-            modes.legacy_keys = crate::LegacyKeys::DEFAULT;
-            modes.saved_alt_escape = None;
+            modes.legacy_keys.modify_other_keys = crate::ModifyOtherKeys::Off;
             *cursor_style = default_cursor_style;
             if let ParsedCsiAction::SetConformanceLevel { level, c1_mode } = reset {
                 modes.conformance_level = level;

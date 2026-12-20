@@ -31,13 +31,17 @@ pub fn modify_other_key(
         Key::Named(NamedKey::Escape) => 27,
         _ => return None,
     };
-    if level == ModifyOtherKeys::ExceptLegacy
-        && (has_control_byte && !mods.shift_key()
-            || parameter == 3
-            || matches!(code, 27 | 127)
-            || code == 9 && parameter == 2)
-    {
-        return None;
+    if level == ModifyOtherKeys::ExceptLegacy {
+        let preserve = match code {
+            9 => mods.shift_key() && !mods.control_key(),
+            13 => false,
+            27 | 127 => true,
+            32 => !mods.control_key(),
+            _ => !mods.control_key() || has_control_byte && !mods.shift_key(),
+        };
+        if preserve {
+            return None;
+        }
     }
     Some(encode_csi_bytes(format_args!("27;{parameter};{code}~"), c1))
 }
@@ -182,6 +186,43 @@ pub(super) fn legacy_modifier_param(mods: ModifiersState) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modified_named_keys_keep_legacy_exceptions_at_level_one() {
+        use terminal41::ModifyOtherKeys::All;
+        use terminal41::ModifyOtherKeys::ExceptLegacy;
+        use winit::keyboard::Key;
+        let encode = |key, mods, level| {
+            modify_other_key(
+                &Key::Named(key),
+                mods,
+                level,
+                key == NamedKey::Space,
+                C1Mode::EightBit,
+            )
+        };
+        let alt = ModifiersState::ALT;
+        let shift = ModifiersState::SHIFT;
+        let ctrl = ModifiersState::CONTROL;
+        for level in [ExceptLegacy, All] {
+            assert_eq!(encode(NamedKey::Tab, alt, level).unwrap(), b"\x9b27;3;9~");
+            assert_eq!(
+                encode(NamedKey::Enter, alt, level).unwrap(),
+                b"\x9b27;3;13~"
+            );
+            assert_eq!(
+                encode(NamedKey::Space, ctrl, level).unwrap(),
+                b"\x9b27;5;32~"
+            );
+        }
+        for key in [NamedKey::Space, NamedKey::Tab, NamedKey::Escape] {
+            assert_eq!(encode(key, alt | shift, ExceptLegacy), None);
+        }
+        assert_eq!(
+            encode(NamedKey::Escape, ctrl, All).unwrap(),
+            b"\x9b27;5;27~"
+        );
+    }
 
     #[test]
     fn vt52_arrows_and_pf_keys_ignore_ansi_modifier_and_c1_modes() {
