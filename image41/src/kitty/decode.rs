@@ -1,6 +1,10 @@
+#[cfg(feature = "file-media")]
 use std::fs::File;
+#[cfg(feature = "file-media")]
 use std::io::Read;
+#[cfg(feature = "file-media")]
 use std::io::Seek;
+#[cfg(feature = "file-media")]
 use std::io::SeekFrom;
 use std::path::Path;
 use std::path::PathBuf;
@@ -75,6 +79,7 @@ pub fn resolve_file_payload_path(
     (!delete && path.is_absolute()).then(|| path.to_owned())
 }
 
+#[cfg(feature = "file-media")]
 pub fn decode_file_payload_from_path(
     cmd: &KittyCommand,
     path: &Path,
@@ -84,6 +89,7 @@ pub fn decode_file_payload_from_path(
     decode_file_payload_with_limits(cmd, path, delete, max_bytes, max_bytes)
 }
 
+#[cfg(feature = "file-media")]
 pub fn decode_file_payload_with_limits(
     cmd: &KittyCommand,
     path: &Path,
@@ -103,6 +109,7 @@ pub fn decode_file_payload_with_limits(
 }
 
 #[cfg(unix)]
+#[cfg(feature = "file-media")]
 fn read_file_payload(
     path: &Path,
     cmd: &KittyCommand,
@@ -122,6 +129,7 @@ fn read_file_payload(
 }
 
 #[cfg(target_os = "linux")]
+#[cfg(feature = "file-media")]
 fn open_regular_kitty_file(
     parent: impl rustix::fd::AsFd,
     path: &Path,
@@ -152,6 +160,7 @@ fn open_regular_kitty_file(
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(feature = "file-media")]
 fn open_regular_kitty_file(
     parent: impl rustix::fd::AsFd,
     path: &Path,
@@ -180,6 +189,7 @@ fn open_regular_kitty_file(
 }
 
 #[cfg(not(unix))]
+#[cfg(feature = "file-media")]
 fn read_file_payload(
     path: &Path,
     cmd: &KittyCommand,
@@ -269,6 +279,7 @@ fn inflate(
     }
 }
 
+#[cfg(feature = "file-media")]
 fn read_ranged_file(
     mut file: File,
     cmd: &KittyCommand,
@@ -350,7 +361,7 @@ mod tests {
     use super::*;
     use crate::kitty::parse_command;
 
-    #[cfg(unix)]
+    #[cfg(all(unix, feature = "file-media"))]
     #[test]
     fn refuses_temporary_file_transfers_and_preserves_the_file() {
         let timestamp = std::time::SystemTime::UNIX_EPOCH

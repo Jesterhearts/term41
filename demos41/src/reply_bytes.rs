@@ -1,9 +1,9 @@
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Utf8Boundary(vtepp::Utf8Boundary);
+pub struct Utf8Boundary(vtepp::Utf8Boundary);
 
 impl Utf8Boundary {
     #[cfg(unix)]
-    pub(crate) fn advance(
+    pub fn advance(
         &mut self,
         bytes: &[u8],
     ) {
@@ -12,14 +12,14 @@ impl Utf8Boundary {
         }
     }
 
-    pub(crate) fn continuation(
+    pub fn continuation(
         &mut self,
         byte: u8,
     ) -> bool {
         self.0.continuation(byte)
     }
 
-    pub(crate) fn continuation_at(
+    pub fn continuation_at(
         self,
         bytes: &[u8],
         index: usize,
@@ -33,7 +33,7 @@ impl Utf8Boundary {
         boundary.continuation(bytes[index])
     }
 
-    pub(crate) fn control_starts(
+    pub fn control_starts(
         mut self,
         bytes: &[u8],
         escape: [u8; 2],

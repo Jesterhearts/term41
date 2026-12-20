@@ -606,6 +606,7 @@ dependencies = [
  "arboard",
  "log",
  "rustix 1.1.6",
+ "utils41",
  "windows-sys 0.101.0",
 ]
 
@@ -701,6 +702,16 @@ dependencies = [
  "tracing",
  "utils41",
  "winit",
+]
+
+[[package]]
+name = "console_error_panic_hook"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a06aeb73f470f66dcdbf7223caeebb85984942f22f1adb2a088cf9668146bbbc"
+dependencies = [
+ "cfg-if",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -974,6 +985,13 @@ name = "deltae"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5729f5117e208430e437df2f4843f5e5952997175992d1414f94c57d61e270b4"
+
+[[package]]
+name = "demos41"
+version = "0.3.1"
+dependencies = [
+ "vtepp",
+]
 
 [[package]]
 name = "deranged"
@@ -4322,6 +4340,7 @@ version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
  "crossterm",
+ "demos41",
  "image41",
  "pty-pipe41",
  "ratatui",
@@ -5481,6 +5500,7 @@ version = "0.3.1"
 dependencies = [
  "palette",
  "png",
+ "web-time",
 ]
 
 [[package]]
@@ -5762,6 +5782,24 @@ checksum = "5a6580f308b1fad9207618087a65c04e7a10bc77e02c8e84e9b00dd4b12fa0bb"
 dependencies = [
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "web41"
+version = "0.3.1"
+dependencies = [
+ "clip41",
+ "config41",
+ "console_error_panic_hook",
+ "demos41",
+ "font41",
+ "input-encoding41",
+ "renderer-sw41",
+ "terminal41",
+ "utils41",
+ "wasm-bindgen",
+ "web-sys",
+ "winit",
 ]
 
 [[package]]

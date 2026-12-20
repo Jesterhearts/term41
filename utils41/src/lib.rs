@@ -116,3 +116,6 @@ pub fn blend_colors(
         lerp_u8(a.blue, b.blue, t),
     )
 }
+
+/// Monotonic frame and protocol clock, also available in browsers.
+pub use web_time::Instant;

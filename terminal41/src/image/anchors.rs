@@ -237,7 +237,8 @@ mod tests {
     #[ignore = "run with --release --ignored --nocapture to time image scrolling"]
     fn benchmark_image_scroll() {
         use std::hint::black_box;
-        use std::time::Instant;
+
+        use utils41::Instant;
 
         for count in [0, 100, 1000] {
             for deferred in [false, true] {

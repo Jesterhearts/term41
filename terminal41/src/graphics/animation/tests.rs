@@ -1,8 +1,8 @@
 use std::time::Duration;
-use std::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use utils41::Instant;
 
 use crate::test_support::TestTerm;
 
@@ -483,6 +483,7 @@ fn frame_edits_reach_completed_blocks_and_stale_placements_do_not_bind_reused_id
 }
 
 #[test]
+#[cfg(feature = "native-session")]
 fn shared_terminal_composes_an_approved_file_frame() {
     let path =
         std::env::temp_dir().join(format!("term41-shared-frame-{}.rgba", std::process::id()));
@@ -512,6 +513,7 @@ fn shared_terminal_composes_an_approved_file_frame() {
 }
 
 #[test]
+#[cfg(feature = "native-session")]
 fn file_frame_uses_existing_permission_flow_and_rejects_replaced_targets() {
     let path = std::env::temp_dir().join(format!("term41-animation-{}.rgba", std::process::id()));
     std::fs::write(&path, [0, 255, 0, 255]).unwrap();
@@ -602,6 +604,7 @@ fn deferred_file_frame_rejects_a_deleted_base() {
 }
 
 #[test]
+#[cfg(feature = "native-session")]
 fn deferred_file_frames_preserve_append_intent_and_allow_successive_edits() {
     let path = std::env::temp_dir().join(format!(
         "term41-animation-queue-{}.rgba",

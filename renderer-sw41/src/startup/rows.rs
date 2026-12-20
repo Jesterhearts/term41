@@ -477,7 +477,7 @@ mod tests {
             height: 16,
             has_wallpaper: false,
         };
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let mut glyph_cache = GlyphCache::new();
         for (slow_off, rapid_off) in [(true, false), (false, true)] {
             let mut pixels = [0; 24 * 16];
@@ -527,7 +527,7 @@ mod tests {
             height: HEIGHT,
             has_wallpaper: false,
         };
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let mut glyph_cache = GlyphCache::new();
         let mut pixels = [0; WIDTH * HEIGHT];
         paint_backgrounds(&mut pixels, &paint, None, &ImageCoverage::default());

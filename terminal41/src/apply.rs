@@ -1,6 +1,5 @@
-use std::time::Instant;
-
 use config41::EmojiCompatibilityMode;
+use utils41::Instant;
 use vtepp::Action;
 
 use crate::KittyFileRequest;

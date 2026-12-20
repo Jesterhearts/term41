@@ -41,6 +41,7 @@ mod processing;
 pub mod prompt;
 mod protocol_state;
 mod report;
+#[cfg(feature = "native-session")]
 mod runtime;
 mod screen;
 pub mod selection;
@@ -51,6 +52,7 @@ mod snapshot_dirty;
 mod state;
 #[doc(hidden)]
 pub mod test_support;
+#[cfg(feature = "native-session")]
 mod thread;
 /// Read-only view/navigation helpers for renderer and UI code.
 pub mod view;
@@ -146,11 +148,15 @@ pub use crate::snapshot::TermSnapshotInput;
 pub use crate::snapshot::TermSnapshotOutput;
 pub use crate::snapshot::TermSnapshotPublisher;
 pub use crate::snapshot::publish_terminal_snapshot;
+pub use crate::snapshot::snapshot_at;
 pub use crate::snapshot::snapshot_sticky_prompt;
+pub use crate::snapshot::snapshot_terminal;
 pub use crate::snapshot::sticky_prompt_for_snapshot;
 pub use crate::snapshot::terminal_snapshot_buffer;
 pub use crate::state::Terminal;
+#[cfg(feature = "native-session")]
 pub use crate::thread::TerminalOutputEnd;
+#[cfg(feature = "native-session")]
 pub use crate::thread::TerminalThread;
 
 #[cfg(test)]
@@ -1034,7 +1040,7 @@ mod emoji_compatibility_tests {
     fn grapheme_mode_uses_font_advances_for_ambiguous_symbols() {
         let mut term = TestTerm::new_80x24();
         // Embedded Fairfax HD has a one-cell triangle and a two-cell U+E5E4.
-        let fonts = font41::FontSystem::new(None, 16.0, 1);
+        let fonts = font41::FontSystem::embedded(16.0, 1);
         term.set_grapheme_fonts(&fonts);
         term.process("\x1b[?2027h▶\u{E5E4}X\x1b[6n".as_bytes());
 

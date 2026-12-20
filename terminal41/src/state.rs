@@ -233,6 +233,33 @@ impl Terminal {
         cell_width: u32,
         palette: ColorPalette,
     ) -> Self {
+        Self::with_clipboard(
+            cols,
+            rows,
+            scrollback_limit,
+            default_status_display,
+            feature_permissions,
+            limits,
+            cell_height,
+            cell_width,
+            palette,
+            Clipboard::new(),
+        )
+    }
+
+    /// Construct without initializing the process clipboard.
+    pub fn with_clipboard(
+        cols: u32,
+        rows: u32,
+        scrollback_limit: u32,
+        default_status_display: StatusLineMode,
+        feature_permissions: FeaturePermissions,
+        limits: TerminalLimits,
+        cell_height: u32,
+        cell_width: u32,
+        palette: ColorPalette,
+        clipboard: Clipboard,
+    ) -> Self {
         let cols = cols.max(1);
         let rows = rows.max(MIN_MAIN_ROWS);
         let default_status_display = match default_status_display {
@@ -265,7 +292,7 @@ impl Terminal {
             viewport: Viewport { rows, cols, top: 0 },
             on_alt_screen: false,
             cell_height,
-            clipboard: Clipboard::new(),
+            clipboard,
             pending_clipboard_read: Default::default(),
             modes: TerminalModes::new(),
             pending_resize_report: Vec::new(),

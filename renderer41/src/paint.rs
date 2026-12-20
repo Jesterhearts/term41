@@ -972,7 +972,7 @@ mod tests {
             );
         }
 
-        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        let mut fonts = font41::FontSystem::embedded(16.0, 1);
         let glyphs =
             crate::text::collect_row_glyphs(&mut fonts, snap, row, 0, 3, snap.cursor, false, false);
         assert!(glyphs.is_empty());

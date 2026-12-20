@@ -11,7 +11,7 @@ clip41.workspace               = true
 config41.workspace             = true
 flate2.workspace               = true
 font41.workspace               = true
-futures-util                   = { version = "0.3.34", default-features = false, features = ["std"] }
+futures-util                   = { version = "0.3.34", default-features = false, features = ["std"], optional = true }
 icu_properties.workspace       = true
 image41.workspace              = true
 log.workspace                  = true
@@ -19,11 +19,11 @@ osc41.workspace                = true
 palette.workspace              = true
 parking_lot.workspace          = true
 percent-encoding               = "2.3.2"
-pty-pipe41.workspace           = true
+pty-pipe41                     = { workspace = true, optional = true }
 serde.workspace                = true
 sized-text41.workspace         = true
 smol_str.workspace             = true
-tokio                          = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
+tokio                          = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"], optional = true }
 tracing.workspace              = true
 triple_buffer.workspace        = true
 unicode-segmentation.workspace = true
@@ -34,7 +34,13 @@ vtepp.workspace                = true
 
 [dev-dependencies]
 png.workspace = true
-pty-pipe41    = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(not(target_arch="wasm32"))'.dev-dependencies]
+pty-pipe41 = { workspace = true, features = ["test-support"] }
+
+[features]
+default        = ["native-session"]
+native-session = ["clip41/system-clipboard", "config41/file-config", "dep:futures-util", "dep:pty-pipe41", "dep:tokio", "font41/system-fonts", "image41/file-media"]
 
 [lints]
 workspace = true

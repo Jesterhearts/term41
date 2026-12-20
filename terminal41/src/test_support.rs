@@ -114,7 +114,7 @@ pub(crate) fn place_test_image(
             cell_x_offset: 0,
             cell_y_offset: 0,
             z_index: 0,
-            placed_at: std::time::Instant::now(),
+            placed_at: utils41::Instant::now(),
         },
     );
     id

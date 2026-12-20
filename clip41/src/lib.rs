@@ -10,28 +10,37 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
+#[cfg(feature = "system-clipboard")]
 use std::sync::OnceLock;
+#[cfg(feature = "system-clipboard")]
 use std::sync::mpsc;
 use std::task::Poll;
-use std::time::Instant;
 
+#[cfg(feature = "system-clipboard")]
 use arboard::Clipboard as ArboardClipboard;
+use utils41::Instant;
 
+#[cfg(feature = "system-clipboard")]
 mod worker;
+#[cfg(feature = "system-clipboard")]
 mod worker_process;
 
+#[cfg(feature = "system-clipboard")]
 pub use worker_process::configure_platform_worker;
 
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+#[cfg(feature = "system-clipboard")]
 pub use worker_process::run_platform_worker;
 
+#[cfg(feature = "system-clipboard")]
 #[cfg(target_os = "linux")]
 const RAW_CLIPBOARD_HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Release clipboard ownership and stop the platform helpers with a bounded
 /// wait.
+#[cfg(feature = "system-clipboard")]
 pub fn shutdown_platform_workers() {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+    let deadline = utils41::Instant::now() + std::time::Duration::from_millis(300);
     #[cfg(target_os = "linux")]
     let raw_children = raw_children::close();
     #[cfg(not(target_os = "linux"))]
@@ -62,6 +71,7 @@ pub enum WriteOutcome {
     Failed,
 }
 
+#[cfg(feature = "system-clipboard")]
 impl WriteOutcome {
     fn combine(
         self,
@@ -107,15 +117,33 @@ pub enum ClipboardRead<Text = String> {
     Pending(PendingText),
 }
 
+/// Memory reads always finish inline.
+#[cfg(not(feature = "system-clipboard"))]
+#[derive(Debug)]
+pub enum PendingText {}
+
+#[cfg(not(feature = "system-clipboard"))]
+impl PendingText {
+    pub fn poll(&self) -> Poll<Option<String>> {
+        match *self {}
+    }
+
+    pub fn deadline(&self) -> Instant {
+        match *self {}
+    }
+}
+
+#[cfg(feature = "system-clipboard")]
 #[derive(Debug)]
 pub struct PendingText {
     receiver: mpsc::Receiver<Result<String, arboard::Error>>,
-    deadline: std::time::Instant,
+    deadline: utils41::Instant,
 }
 
+#[cfg(feature = "system-clipboard")]
 impl PendingText {
     pub fn poll(&self) -> Poll<Option<String>> {
-        if std::time::Instant::now() >= self.deadline {
+        if utils41::Instant::now() >= self.deadline {
             return Poll::Ready(None);
         }
         match self.receiver.try_recv() {
@@ -125,7 +153,7 @@ impl PendingText {
         }
     }
 
-    pub fn deadline(&self) -> std::time::Instant {
+    pub fn deadline(&self) -> utils41::Instant {
         self.deadline
     }
 }
@@ -136,6 +164,8 @@ pub struct Clipboard {
     backend: Arc<Backend>,
 }
 
+/// With system support, share the process clipboard. Otherwise each default is
+/// isolated.
 impl Default for Clipboard {
     fn default() -> Self {
         Self::new()
@@ -143,14 +173,17 @@ impl Default for Clipboard {
 }
 
 enum Backend {
+    #[cfg(feature = "system-clipboard")]
     Real(worker::ClipboardWorker),
     InMemory(Mutex<Selections>),
 }
 
+#[cfg(feature = "system-clipboard")]
 static CLIPBOARD: OnceLock<Arc<Backend>> = OnceLock::new();
 
 /// Latest deadline among active and queued clipboard writes, if any.
-pub fn pending_write_deadline() -> Option<std::time::Instant> {
+#[cfg(feature = "system-clipboard")]
+pub fn pending_write_deadline() -> Option<utils41::Instant> {
     match CLIPBOARD.get()?.as_ref() {
         Backend::Real(worker) => worker.pending_write_deadline(),
         Backend::InMemory(_) => None,
@@ -175,11 +208,24 @@ impl Selections {
     }
 }
 
+const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 impl Clipboard {
+    #[cfg(not(feature = "system-clipboard"))]
+    /// Create a private selection store without a platform worker.
+    pub fn new() -> Self {
+        Self::in_memory()
+    }
+
+    #[cfg(not(feature = "system-clipboard"))]
+    pub fn read_image(&mut self) -> Result<ClipboardImage, String> {
+        Err("memory clipboard contains text only".into())
+    }
+
     /// Open a handle to the process-wide clipboard.
     ///
     /// The platform worker is initialized on first use. When the platform
     /// clipboard is unavailable, requests share an in-memory clipboard.
+    #[cfg(feature = "system-clipboard")]
     pub fn new() -> Self {
         let backend = CLIPBOARD.get_or_init(|| match worker::spawn() {
             Ok(worker) => Arc::new(Backend::Real(worker)),
@@ -211,6 +257,7 @@ impl Clipboard {
         text: &str,
     ) {
         match self.backend.as_ref() {
+            #[cfg(feature = "system-clipboard")]
             Backend::Real(cb) => {
                 let result = worker::set_text(cb, kind, text);
                 if let Err(e) = result {
@@ -233,6 +280,7 @@ impl Clipboard {
         kind: ClipboardKind,
     ) -> Option<String> {
         match self.backend.as_ref() {
+            #[cfg(feature = "system-clipboard")]
             Backend::Real(cb) => match worker::get_text(cb, kind) {
                 Ok(text) => Some(text),
                 Err(e) => {
@@ -253,7 +301,11 @@ impl Clipboard {
         &mut self,
         kind: ClipboardKind,
     ) -> Option<ClipboardRead> {
-        self.begin_read_waking(kind, Some(std::thread::current()))
+        #[cfg(feature = "system-clipboard")]
+        let thread = Some(std::thread::current());
+        #[cfg(not(feature = "system-clipboard"))]
+        let thread = None;
+        self.begin_read_waking(kind, thread)
     }
 
     /// Begin reading and wake the given thread when the platform replies.
@@ -287,7 +339,7 @@ impl Clipboard {
         kind: ClipboardKind,
         wake: Option<impl FnOnce() + Send + 'static>,
     ) -> Option<ClipboardRead<Arc<String>>> {
-        self.begin_shared_read_before(kind, wake, Instant::now() + worker::REQUEST_TIMEOUT)
+        self.begin_shared_read_before(kind, wake, Instant::now() + REQUEST_TIMEOUT)
     }
 
     /// Begin a read with a deadline that includes time already spent waiting
@@ -298,10 +350,13 @@ impl Clipboard {
         wake: Option<impl FnOnce() + Send + 'static>,
         deadline: Instant,
     ) -> Option<ClipboardRead<Arc<String>>> {
+        #[cfg(not(feature = "system-clipboard"))]
+        let _ = wake;
         if Instant::now() >= deadline {
             return None;
         }
         match self.backend.as_ref() {
+            #[cfg(feature = "system-clipboard")]
             Backend::Real(worker) => {
                 let wake = wake.map(|wake| Box::new(wake) as worker::ReadWake);
                 let receiver =
@@ -326,6 +381,7 @@ impl Clipboard {
         callback: impl FnOnce(Option<String>) + Send + 'static,
     ) -> bool {
         match self.backend.as_ref() {
+            #[cfg(feature = "system-clipboard")]
             Backend::Real(worker) => worker::read_text_async(worker, kind, Box::new(callback)),
             Backend::InMemory(selections) => {
                 let text = selections.lock().unwrap().slot(kind).clone();
@@ -353,6 +409,7 @@ impl Clipboard {
         text: String,
     ) {
         match self.backend.as_ref() {
+            #[cfg(feature = "system-clipboard")]
             Backend::Real(worker) => {
                 if let Err(error) = worker::set_primary_selection(worker, text) {
                     warn!("could not copy primary selection: {error}");
@@ -382,8 +439,7 @@ impl Clipboard {
             text,
             completed: Some(Box::new(callback)),
         };
-        if let Err((error, _)) =
-            self.try_write_text_before(write, Instant::now() + worker::REQUEST_TIMEOUT)
+        if let Err((error, _)) = self.try_write_text_before(write, Instant::now() + REQUEST_TIMEOUT)
         {
             warn!("clipboard set failed: {error}");
             return false;
@@ -409,6 +465,7 @@ impl Clipboard {
             return Ok(());
         }
         match self.backend.as_ref() {
+            #[cfg(feature = "system-clipboard")]
             Backend::Real(worker) => worker::try_set_selections_before(worker, write, deadline),
             Backend::InMemory(selections) => {
                 {
@@ -443,6 +500,7 @@ impl Clipboard {
     /// returned RGBA pixels. Arboard cannot inspect image dimensions before
     /// native conversion. The configured Linux and Windows helpers limit their
     /// own memory use during conversion.
+    #[cfg(feature = "system-clipboard")]
     pub fn read_image(&mut self) -> Result<ClipboardImage, String> {
         let Backend::Real(cb) = self.backend.as_ref() else {
             return Err("clipboard does not hold a supported image".to_owned());
@@ -464,6 +522,7 @@ impl Clipboard {
 /// then runs `wl-paste` (Wayland) or `xclip` (X11) separately. Returns `None`
 /// if either worker is busy or the platform is unsupported. The caller can
 /// fall back to [`Clipboard::get_image`].
+#[cfg(feature = "system-clipboard")]
 pub fn get_raw_image_bytes() -> Option<Vec<u8>> {
     #[cfg(target_os = "linux")]
     {
@@ -477,6 +536,7 @@ pub fn get_raw_image_bytes() -> Option<Vec<u8>> {
     None
 }
 
+#[cfg(feature = "system-clipboard")]
 #[cfg(target_os = "linux")]
 fn read_system_raw_image_bytes() -> Option<Vec<u8>> {
     let wayland = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
@@ -490,6 +550,7 @@ fn read_system_raw_image_bytes() -> Option<Vec<u8>> {
     })
 }
 
+#[cfg(feature = "system-clipboard")]
 #[cfg(target_os = "linux")]
 fn read_raw_image_bytes(
     wayland: bool,
@@ -527,6 +588,7 @@ fn read_raw_image_bytes(
     None
 }
 
+#[cfg(feature = "system-clipboard")]
 #[cfg(target_os = "linux")]
 #[derive(Debug, PartialEq, Eq)]
 enum RawClipboardRead {
@@ -535,6 +597,7 @@ enum RawClipboardRead {
     Unavailable,
 }
 
+#[cfg(feature = "system-clipboard")]
 #[cfg(target_os = "linux")]
 fn wayland_clipboard_declined(stderr: &[u8]) -> bool {
     stderr.split(|&byte| byte == b'\n').any(|line| {
@@ -545,6 +608,7 @@ fn wayland_clipboard_declined(stderr: &[u8]) -> bool {
     })
 }
 
+#[cfg(feature = "system-clipboard")]
 #[cfg(target_os = "linux")]
 fn bounded_clipboard_output(command: &mut std::process::Command) -> RawClipboardRead {
     use std::fs::File;
@@ -552,7 +616,6 @@ fn bounded_clipboard_output(command: &mut std::process::Command) -> RawClipboard
     use std::io::Read;
     use std::os::fd::OwnedFd;
     use std::time::Duration;
-    use std::time::Instant;
 
     use rustix::event::PollFd;
     use rustix::event::PollFlags;
@@ -561,6 +624,7 @@ fn bounded_clipboard_output(command: &mut std::process::Command) -> RawClipboard
     use rustix::fs::OFlags;
     use rustix::fs::fcntl_getfl;
     use rustix::fs::fcntl_setfl;
+    use utils41::Instant;
 
     const MAX_BYTES: usize = 64 * 1024 * 1024;
     const MAX_STDERR: usize = 8 * 1024;
@@ -647,6 +711,7 @@ fn bounded_clipboard_output(command: &mut std::process::Command) -> RawClipboard
     result.unwrap_or(RawClipboardRead::Unavailable)
 }
 
+#[cfg(feature = "system-clipboard")]
 #[cfg(target_os = "linux")]
 mod raw_children {
     use std::io;
@@ -758,6 +823,7 @@ impl std::fmt::Debug for Clipboard {
         f: &mut std::fmt::Formatter<'_>,
     ) -> std::fmt::Result {
         let variant = match self.backend.as_ref() {
+            #[cfg(feature = "system-clipboard")]
             Backend::Real(_) => "real",
             Backend::InMemory(_) => "in-memory",
         };
@@ -767,6 +833,7 @@ impl std::fmt::Debug for Clipboard {
     }
 }
 
+#[cfg(feature = "system-clipboard")]
 #[cfg(target_os = "linux")]
 fn set_real(
     cb: &mut ArboardClipboard,
@@ -782,6 +849,7 @@ fn set_real(
     cb.set().clipboard(linux_kind).text(text.to_owned())
 }
 
+#[cfg(feature = "system-clipboard")]
 #[cfg(target_os = "linux")]
 fn get_real(
     cb: &mut ArboardClipboard,
@@ -798,6 +866,7 @@ fn get_real(
 
 // Primary selection stays in the application worker on single-clipboard
 // platforms.
+#[cfg(feature = "system-clipboard")]
 #[cfg(not(target_os = "linux"))]
 fn set_real(
     cb: &mut ArboardClipboard,
@@ -810,6 +879,7 @@ fn set_real(
     cb.set_text(text.to_owned())
 }
 
+#[cfg(feature = "system-clipboard")]
 #[cfg(not(target_os = "linux"))]
 fn get_real(
     cb: &mut ArboardClipboard,
@@ -821,6 +891,7 @@ fn get_real(
     cb.get_text()
 }
 
+#[cfg(feature = "system-clipboard")]
 #[cfg(test)]
 mod tests {
     #[cfg(target_os = "linux")]
@@ -899,8 +970,9 @@ mod tests {
     #[test]
     fn clipboard_helper_timeout_kills_and_reaps_the_child() {
         use std::time::Duration;
-        use std::time::Instant;
         use std::time::SystemTime;
+
+        use utils41::Instant;
 
         let stamp = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let pid_file =
@@ -960,5 +1032,16 @@ mod tests {
             assert!(clipboard.read_text_async(kind, move |text| send.send(text).unwrap()));
             assert_eq!(receive.try_recv().unwrap().as_deref(), Some(expected));
         }
+    }
+}
+
+#[test]
+fn isolated_selections() {
+    let mut a = Clipboard::in_memory();
+    let mut b = Clipboard::in_memory();
+    for kind in [ClipboardKind::Clipboard, ClipboardKind::Primary] {
+        a.set(kind, "local");
+        assert_eq!(a.get(kind).as_deref(), Some("local"));
+        assert_eq!(b.get(kind).as_deref(), Some(""));
     }
 }

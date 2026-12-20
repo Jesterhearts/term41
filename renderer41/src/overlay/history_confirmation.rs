@@ -156,7 +156,7 @@ fn resize_hint(
 
 #[test]
 fn a_compact_close_hint_does_not_unlock_confirmation() {
-    use std::time::Instant;
+    use utils41::Instant;
 
     use crate::Dialog;
     use crate::Overlays;
@@ -179,7 +179,7 @@ fn a_compact_close_hint_does_not_unlock_confirmation() {
         dialog: Some(Dialog::Confirmation(modal.clone())),
         ..Default::default()
     };
-    let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+    let mut fonts = font41::FontSystem::embedded(16.0, 1);
     let style = CardStyle::consent(layout.cell_h);
     let overlays = overlays.resolve();
     for surface in [(320.0, 72.0), (128.0, 40.0)] {

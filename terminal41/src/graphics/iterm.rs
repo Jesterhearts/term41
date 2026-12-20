@@ -1,4 +1,4 @@
-use std::time::Instant;
+use utils41::Instant;
 
 use crate::PlacedImage;
 use crate::Screen;
@@ -322,7 +322,7 @@ mod tests {
                 8.0,
                 term.kitty_images(),
                 term.palette(),
-                std::time::Instant::now(),
+                utils41::Instant::now(),
             )
             .next()
             .is_none()

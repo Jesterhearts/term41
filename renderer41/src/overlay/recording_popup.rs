@@ -144,7 +144,7 @@ pub fn recording_popup(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use utils41::Instant;
 
     use super::*;
 

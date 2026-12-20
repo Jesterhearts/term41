@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::sync::Weak;
 
 use image41::Frame;
+#[cfg(any(test, feature = "window"))]
 use image41::background::BackgroundFrame;
 use lru::LruCache;
 use renderer41::TabId;
@@ -20,6 +21,7 @@ use super::raster::blend_rgba_over;
 
 /// Sample the held startup frame once per output pixel. Full filtering can
 /// otherwise delay the first window configuration, especially for 4K video.
+#[cfg(feature = "window")]
 pub(super) fn paint_startup_preview(
     buffer: &mut [u32],
     width: usize,
@@ -59,6 +61,7 @@ pub(super) fn paint_startup_preview(
     true
 }
 
+#[cfg(any(test, feature = "window"))]
 pub(super) fn paint_scaled_wallpaper(
     buffer: &mut [u32],
     width: usize,
@@ -271,6 +274,7 @@ pub(super) fn paint_images(
     }
 }
 
+#[cfg(any(test, feature = "window"))]
 fn blit_scaled_rgba(
     buffer: &mut [u32],
     width: usize,

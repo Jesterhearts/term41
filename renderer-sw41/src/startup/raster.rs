@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn software_blit_keeps_the_fairfax_accent_inside_its_row() {
-        let mut fonts = FontSystem::new(None, 16.0, 4);
+        let mut fonts = FontSystem::embedded(16.0, 4);
         let glyph = fonts
             .shape_row(&["\u{1e4c}".into()], &[CellAttrs::empty()])
             .remove(0);

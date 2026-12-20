@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(snap.palette.fg, Srgb::new(100, 100, 100));
         assert_eq!(snap.palette.fg, snap.palette.bg);
 
-        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        let mut fonts = font41::FontSystem::embedded(16.0, 1);
         let layout = FrameLayout::new(&fonts, 0, true, 320);
         let style = CardStyle::new(&snap.palette, layout.cell_h);
         let overlays = crate::Overlays {
@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn long_paths_show_their_distinct_endings_in_the_query() {
-        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        let mut fonts = font41::FontSystem::embedded(16.0, 1);
         let layout = FrameLayout::new(&fonts, 0, true, 320);
         let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
         for ending in ["-one", "\u{754c}-two"] {
@@ -313,7 +313,7 @@ mod tests {
 
     #[test]
     fn wide_query_and_labels_respect_the_panel_columns() {
-        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        let mut fonts = font41::FontSystem::embedded(16.0, 1);
         let layout = FrameLayout::new(&fonts, 0, true, 320);
         let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
         let view = CommandPaletteView {
@@ -343,7 +343,7 @@ mod tests {
 
     #[test]
     fn narrow_palette_shows_each_log_level() {
-        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        let mut fonts = font41::FontSystem::embedded(16.0, 1);
         let layout = FrameLayout::new(&fonts, 0, true, 320);
         let style = CardStyle::new(&config41::ColorPalette::default(), layout.cell_h);
         let labels = Action::command_palette_actions()
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn narrow_palette_distinguishes_the_move_tab_actions() {
-        let mut fonts = font41::FontSystem::new(None, 18.0, 1);
+        let mut fonts = font41::FontSystem::embedded(18.0, 1);
         let view = CommandPaletteView {
             query: "Move Tab".into(),
             labels: [Action::MoveTabToNewWindow, Action::MoveTabToWindow]

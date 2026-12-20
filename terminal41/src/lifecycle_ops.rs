@@ -6,11 +6,11 @@ use std::collections::HashSet;
 use std::collections::VecDeque;
 #[cfg(test)]
 use std::sync::Arc;
-use std::time::Instant;
 
 use image41::kitty::KittyImageStore;
 use image41::kitty::KittyPlacementIndex;
 use image41::kitty::KittyPresentation;
+use utils41::Instant;
 
 use crate::ColorPalette;
 use crate::PlacedImage;

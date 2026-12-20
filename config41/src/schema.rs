@@ -15,6 +15,7 @@ use crate::StatusLineMode;
 use crate::VSync;
 use crate::command_editor::CommandEditorSettings;
 use crate::command_editor::KEEP_ALL_PERSISTENT_HISTORY;
+#[cfg(feature = "file-config")]
 use crate::command_editor::build_command_editor;
 use crate::compatibility::CompatibilitySettings;
 use crate::compatibility::ShellIntegrationSettings;
@@ -42,6 +43,7 @@ use crate::keybindings::KeybindingConfig;
 use crate::keybindings::Keybindings;
 use crate::palette::ColorsConfig;
 use crate::palette::build_palette;
+#[cfg(feature = "file-config")]
 use crate::runtime::expand_path;
 use crate::security::SecuritySettings;
 use crate::security::build_security;
@@ -187,6 +189,7 @@ fn bounded_integer(
 #[derive(Debug)]
 pub(crate) struct ParsedConfig {
     pub(crate) config: Config,
+    #[cfg(feature = "file-config")]
     pub(crate) configured_persistent_history_limit: Option<usize>,
     invalid_history: InvalidHistoryLimits,
 }
@@ -199,6 +202,7 @@ struct InvalidHistoryLimits {
 }
 
 impl ParsedConfig {
+    #[cfg(feature = "file-config")]
     pub(crate) fn valid_persistent_history_limit(&self) -> Option<usize> {
         self.invalid_history
             .max_persistent_history_per_dir
@@ -241,12 +245,34 @@ impl ParsedConfig {
     }
 }
 
-/// Parse a config TOML string into a [`Config`]. Split out from runtime file
-/// loading so tests can exercise the mapping logic without touching the
-/// filesystem.
+impl Config {
+    /// Parse without discovery, file reads or expansion. Explicit directories
+    /// replace supplied defaults unless `merge_extra_dirs` is explicitly true.
+    pub fn parse_embedded(
+        contents: &str,
+        dirs: Vec<std::path::PathBuf>,
+    ) -> Result<Self, toml::de::Error> {
+        parse_settings(
+            contents,
+            &"embedded",
+            |raw| crate::command_editor::resolve_editor(raw, dirs),
+            std::convert::identity,
+        )
+        .map(|parsed| parsed.resolve(None))
+    }
+}
+#[cfg(feature = "file-config")]
 pub(crate) fn parse_config(
     contents: &str,
     source: &dyn Display,
+) -> Result<ParsedConfig, toml::de::Error> {
+    parse_settings(contents, source, build_command_editor, expand_path)
+}
+fn parse_settings(
+    contents: &str,
+    source: &dyn Display,
+    build_command_editor: impl FnOnce(Option<CommandEditorSettings>) -> crate::CommandEditorConfig,
+    expand_path: fn(std::path::PathBuf) -> std::path::PathBuf,
 ) -> Result<ParsedConfig, toml::de::Error> {
     let (mut file, ignored_keys) = parse_config_file(contents)?;
     for key in ignored_keys {
@@ -270,17 +296,20 @@ pub(crate) fn parse_config(
             .as_mut()
             .and_then(|editor| editor.max_persistent_history_per_dir.take_error()),
     };
+    #[cfg(feature = "file-config")]
     let has_persistent_history_limit = file
         .command_editor
         .as_ref()
         .and_then(|editor| editor.max_persistent_history_per_dir.value())
         .is_some();
     let command_editor = build_command_editor(file.command_editor);
+    #[cfg(feature = "file-config")]
     let configured_persistent_history_limit =
         has_persistent_history_limit.then_some(command_editor.max_persistent_history_per_dir);
     let new_tab_text = file.new_tab_text.unwrap_or('⮒'.to_smolstr());
 
     let config = Config {
+        #[cfg(feature = "file-config")]
         reload: crate::ConfigReload::default(),
         log_level: file.log_level.unwrap_or(log::LevelFilter::Warn),
         fullscreen: file.fullscreen.unwrap_or_default(),
@@ -325,6 +354,7 @@ pub(crate) fn parse_config(
     };
     Ok(ParsedConfig {
         config,
+        #[cfg(feature = "file-config")]
         configured_persistent_history_limit,
         invalid_history,
     })

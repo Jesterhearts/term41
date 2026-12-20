@@ -1795,7 +1795,8 @@ mod tests {
     #[ignore = "run with --release --ignored --nocapture to time full scrollback"]
     fn benchmark_recycled_ascii_rows() {
         use std::hint::black_box;
-        use std::time::Instant;
+
+        use utils41::Instant;
 
         let input = b"0123456789 abcde".repeat(1024);
         for cols in [80, 160, 320] {

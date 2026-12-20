@@ -946,7 +946,7 @@ impl Reply {
             suffix,
         };
         Ok(match request {
-            b"\x1b[c" => Self::Da1,
+            demos41::DA1 => Self::Da1,
             b"\x1b[5n" => csi(b"", b"n"),
             b"\x1b[6n" => Self::CursorPosition,
             b"\x1b[?6n" => csi(b"?", b"R"),

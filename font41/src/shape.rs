@@ -1379,6 +1379,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "system-fonts")]
     fn a_ligature_cannot_take_cells_from_another_face_or_foreground() {
         let mut fonts = FontSystem::new(Some("Noto Serif".into()), 18.0, 1);
         fonts.pending_fonts.as_ref().unwrap().fonts.wait();
@@ -1413,7 +1414,7 @@ mod tests {
         // This face has a CFF outline for A, an SVG record for S, and a blank
         // space.
         let mixed = include_bytes!("../resources/fonts/mixed-cff-svg-test.otf");
-        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let mut fonts = FontSystem::embedded(18.0, 1);
         fonts.pending_fonts = None;
         fonts.fonts = Arc::new(crate::loader::FontSet {
             faces: vec![Arc::new(LazyFontFace::new(
@@ -1472,7 +1473,7 @@ mod tests {
     #[test]
     fn fallback_retries_uncovered_cells_of_an_overlapping_ligature() {
         let fixture = include_bytes!("../resources/fonts/fallback-ligature-test.ttc");
-        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let mut fonts = FontSystem::embedded(18.0, 1);
         fonts.pending_fonts = None;
         fonts.fonts = Arc::new(crate::loader::FontSet {
             faces: (0..2)
@@ -1527,7 +1528,7 @@ mod tests {
 
     #[test]
     fn fallback_family_loads_only_the_matching_bold_italic_face() {
-        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let mut fonts = FontSystem::embedded(18.0, 1);
         let fallback_faces =
             [(false, false), (true, false), (false, true), (true, true)].map(|(bold, italic)| {
                 Arc::new(LazyFontFace::new(
@@ -1600,7 +1601,7 @@ mod tests {
     #[test]
     fn unsupported_cluster_does_not_retry_the_selected_fallback_with_unchanged_coverage() {
         let fixture = include_bytes!("../resources/fonts/fallback-ligature-test.ttc");
-        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let mut fonts = FontSystem::embedded(18.0, 1);
         let faces = FontSet {
             faces: vec![Arc::new(LazyFontFace::new(
                 fontdb::Source::Binary(Arc::new(fixture)),
@@ -1657,7 +1658,7 @@ mod tests {
 
     #[test]
     fn unrestricted_fallback_preserves_the_glyphs_of_the_preferred_shape() {
-        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let mut fonts = FontSystem::embedded(18.0, 1);
         let cells = [
             SmolStr::new("A"),
             SmolStr::new("e\u{0301}"),

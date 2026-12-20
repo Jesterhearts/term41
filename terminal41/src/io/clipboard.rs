@@ -6,7 +6,6 @@ use std::sync::Weak;
 use std::sync::mpsc;
 use std::task::Poll;
 use std::time::Duration;
-use std::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -19,7 +18,9 @@ use clip41::WriteAdmissionError;
 use clip41::WriteOutcome;
 use config41::ClipboardPermissions;
 use config41::PermissionPolicy;
+#[cfg(feature = "native-session")]
 use tokio::sync::Notify;
+use utils41::Instant;
 use vte_mode41::C1Mode;
 
 use crate::conformance;
@@ -81,6 +82,7 @@ struct PendingClipboardApproval {
 
 #[derive(Debug, Default)]
 pub(crate) struct ClipboardReads {
+    #[cfg(feature = "native-session")]
     task_wake: Option<Arc<Notify>>,
     active: Option<PendingClipboardRead>,
     waiting: VecDeque<QueuedClipboardRequest>,
@@ -89,6 +91,7 @@ pub(crate) struct ClipboardReads {
 }
 
 impl ClipboardReads {
+    #[cfg(feature = "native-session")]
     pub(crate) fn set_task_wake(
         &mut self,
         wake: Arc<Notify>,
@@ -97,6 +100,11 @@ impl ClipboardReads {
     }
 
     fn wake_target(&self) -> ClipboardWake {
+        #[cfg(not(feature = "native-session"))]
+        {
+            ClipboardWake::Inline
+        }
+        #[cfg(feature = "native-session")]
         match &self.task_wake {
             Some(wake) => ClipboardWake::Task(wake.clone()),
             None => ClipboardWake::Thread(std::thread::current()),
@@ -127,7 +135,7 @@ impl ClipboardReads {
         true
     }
 
-    pub(crate) fn deadline(&self) -> Option<std::time::Instant> {
+    pub(crate) fn deadline(&self) -> Option<utils41::Instant> {
         self.active
             .as_ref()
             .map(|read| read.text.deadline())
@@ -195,12 +203,13 @@ impl ClipboardReads {
 #[derive(Debug)]
 enum ClipboardReadOrigin {
     Automatic,
-    Approved(pty_pipe41::PtyForeground, u32),
+    #[cfg(feature = "native-session")]
+    Approved(Foreground, u32),
 }
 
 pub struct ClipboardReply {
     data: ClipboardReplyData,
-    foreground: Option<(pty_pipe41::PtyForeground, u32)>,
+    foreground: Option<(Foreground, u32)>,
 }
 
 enum ClipboardReplyData {
@@ -244,7 +253,24 @@ impl std::fmt::Debug for ClipboardReply {
     }
 }
 
+#[cfg(feature = "native-session")]
+use pty_pipe41::PtyForeground as Foreground;
+// A portable host cannot grant a PTY foreground approval.
+#[cfg(not(feature = "native-session"))]
+#[derive(Debug)]
+enum Foreground {}
+
 impl ClipboardReply {
+    /// Extract only replies with no foreground guard. Preserve guarded writes
+    /// intact.
+    pub fn into_unguarded(self) -> Result<Vec<u8>, Self> {
+        if self.is_guarded() {
+            Err(self)
+        } else {
+            Ok(self.data.into_bytes())
+        }
+    }
+
     pub(crate) fn unguarded(bytes: Vec<u8>) -> Self {
         Self {
             data: ClipboardReplyData::Bytes(bytes),
@@ -275,7 +301,7 @@ impl ClipboardReply {
         }
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, unix, feature = "native-session"))]
     pub(crate) fn bytes(&self) -> &[u8] {
         match &self.data {
             ClipboardReplyData::Bytes(bytes) => bytes,
@@ -284,6 +310,7 @@ impl ClipboardReply {
     }
 
     /// Keep the recipient check attached until the PTY writes the reply.
+    #[cfg(feature = "native-session")]
     pub fn enqueue_reply(
         self,
         writer: &pty_pipe41::PtyReplyWriter,
@@ -323,6 +350,7 @@ fn start_clipboard_read(
 ) {
     let now = Instant::now();
     let deadline = *request.deadline.get_or_insert(now + REQUEST_TIMEOUT);
+    #[cfg(feature = "native-session")]
     if let ClipboardReadOrigin::Approved(foreground, group) = &request.origin
         && foreground.process_group() != Some(*group)
     {
@@ -436,9 +464,11 @@ pub(crate) fn drain_clipboard_read(
 ) {
     let permitted = |request: &QueuedClipboardRead| match permissions.read {
         PermissionPolicy::Allow => true,
-        PermissionPolicy::Ask => {
-            matches!(request.origin, ClipboardReadOrigin::Approved(..))
-        }
+        PermissionPolicy::Ask => match request.origin {
+            ClipboardReadOrigin::Automatic => false,
+            #[cfg(feature = "native-session")]
+            ClipboardReadOrigin::Approved(..) => true,
+        },
         PermissionPolicy::Deny => false,
     };
     loop {
@@ -513,11 +543,13 @@ fn finish_clipboard_read(
 ) {
     let foreground = match request.origin {
         ClipboardReadOrigin::Automatic => None,
+        #[cfg(feature = "native-session")]
         ClipboardReadOrigin::Approved(foreground, group)
             if foreground.process_group() == Some(group) =>
         {
             Some((foreground, group))
         }
+        #[cfg(feature = "native-session")]
         ClipboardReadOrigin::Approved(..) => {
             reads.release_host_replies(request.following_replies, output);
             return;
@@ -588,7 +620,7 @@ pub(crate) fn queue_clipboard_approval(
     }
     output.offer_clipboard_approval(ClipboardApproval {
         request,
-        sender,
+        _sender: sender,
         _wake: WakeClipboardWorker(reads.wake_target()),
     });
 }
@@ -599,7 +631,7 @@ pub(crate) fn queue_clipboard_approval(
 pub struct ClipboardApproval {
     request: Arc<ClipboardRequest>,
     // Disconnect the sender before waking the worker on denial.
-    sender: mpsc::SyncSender<QueuedClipboardRequest>,
+    _sender: mpsc::SyncSender<QueuedClipboardRequest>,
     _wake: WakeClipboardWorker,
 }
 
@@ -614,14 +646,22 @@ impl Drop for WakeClipboardWorker {
 
 #[derive(Debug)]
 enum ClipboardWake {
+    #[cfg(not(feature = "native-session"))]
+    Inline,
+    #[cfg(feature = "native-session")]
     Task(Arc<Notify>),
+    #[cfg(feature = "native-session")]
     Thread(std::thread::Thread),
 }
 
 impl ClipboardWake {
     fn notify(&self) {
         match self {
+            #[cfg(not(feature = "native-session"))]
+            Self::Inline => (),
+            #[cfg(feature = "native-session")]
             Self::Task(wake) => wake.notify_one(),
+            #[cfg(feature = "native-session")]
             Self::Thread(thread) => thread.unpark(),
         }
     }
@@ -637,9 +677,10 @@ impl ClipboardApproval {
     }
 
     /// Release this operation to the terminal worker at its original position.
+    #[cfg(feature = "native-session")]
     pub fn approve(
         self,
-        foreground: Option<(pty_pipe41::PtyForeground, u32)>,
+        foreground: Option<(Foreground, u32)>,
         write_completed: impl FnOnce(WriteOutcome) + Send + 'static,
     ) -> Result<(), &'static str> {
         let operation = match Arc::unwrap_or_clone(self.request) {
@@ -670,7 +711,7 @@ impl ClipboardApproval {
                 })
             }
         };
-        self.sender
+        self._sender
             .try_send(operation)
             .map_err(|_| "Clipboard request canceled: clipboard worker is unavailable")
     }
@@ -954,6 +995,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    #[cfg(feature = "native-session")]
     fn saturated_osc52_writes_retry_in_order_behind_a_delayed_read() {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
@@ -1141,6 +1183,7 @@ printf '\004\000\000\000\000end'
 
     #[cfg(unix)]
     #[test]
+    #[cfg(feature = "native-session")]
     fn approved_osc52_replies_preserve_clipboard_operations_and_pty_reply_order() {
         use pty_pipe41::LaunchCommand;
         use pty_pipe41::Pty;
@@ -1217,6 +1260,20 @@ printf '\004\000\000\000\000end'
         );
         assert!(term.effects.clipboard_replies[4].foreground.is_none());
         assert!(term.effects.host_bytes.is_empty());
+        let mut replies = term.effects.clipboard_replies.drain(..);
+        for reply in replies.by_ref().take(2) {
+            let bytes = reply.bytes().to_vec();
+            let guarded = reply.into_unguarded().unwrap_err();
+            assert!(guarded.is_guarded());
+            assert_eq!(guarded.bytes(), bytes);
+        }
+        let tail: Vec<_> = replies
+            .flat_map(|reply| reply.into_unguarded().unwrap())
+            .collect();
+        assert_eq!(
+            tail,
+            b"\x1b[0n\x1b]52;p;\x1b\\\x1b[0n\x1b]52;c;bmV3\x1b\\\x1b[1;1R"
+        );
     }
 
     #[test]
@@ -1240,6 +1297,7 @@ printf '\004\000\000\000\000end'
     }
 
     #[test]
+    #[cfg(feature = "native-session")]
     fn revoking_write_permission_releases_later_clipboard_and_pty_replies() {
         let mut term = clipboard_test_term(PermissionPolicy::Ask);
         term.clipboard.set(ClipboardKind::Clipboard, "old");
@@ -1338,6 +1396,7 @@ printf '\004\000\000\000\000end'
     }
 
     #[test]
+    #[cfg(feature = "native-session")]
     fn approved_osc52_write_can_wait_behind_an_earlier_read() {
         let mut term = clipboard_test_term(PermissionPolicy::Ask);
         term.clipboard.set(ClipboardKind::Clipboard, "old");

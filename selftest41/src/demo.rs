@@ -58,8 +58,9 @@ pub enum DemoId {
 }
 
 const DRCS_SAMPLE_SCRIPT: &str = include_str!("../resources/icon.drcs");
-const SIXEL_SAMPLE: &str = include_str!("../resources/icon.six");
-const DEMO_STEP_PAUSE: Duration = Duration::from_millis(1200);
+use demos41::SIXEL_SAMPLE;
+use demos41::STEP_PAUSE as DEMO_STEP_PAUSE;
+use demos41::run_sgr_demo;
 
 type ReadReplyFn<'a> = dyn FnMut(&[u8], Duration) -> io::Result<Vec<u8>> + 'a;
 pub(crate) const CLIPBOARD_REPLY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -558,33 +559,6 @@ fn missing_reset_reply_does_not_report_success() {
             .unwrap()
             .contains("reset state was not verified): <no reply>")
     );
-}
-
-fn run_sgr_demo(out: &mut impl Write) -> io::Result<()> {
-    heading(out, "SGR Styles")?;
-    line(
-        out,
-        "\x1b[1mBold\x1b[0m  \x1b[2mDim\x1b[0m  \x1b[3mItalic\x1b[0m  \x1b[7mReverse\x1b[0m  \
-         \x1b[8mConceal\x1b[0m",
-    )?;
-    line(out, "\x1b[4mSingle underline\x1b[0m")?;
-    line(out, "\x1b[21mDouble underline via SGR 21\x1b[0m")?;
-    line(out, "\x1b[4:2mDouble underline via 4:2\x1b[0m")?;
-    line(out, "\x1b[4:3mCurly underline\x1b[0m")?;
-    line(out, "\x1b[4:4mDotted underline\x1b[0m")?;
-    line(out, "\x1b[4:5mDashed underline\x1b[0m")?;
-    line(out, "\x1b[9mStrikethrough\x1b[0m  \x1b[53mOverline\x1b[0m")?;
-    line(out, "\x1b[38;5;202m256-color foreground\x1b[0m")?;
-    line(
-        out,
-        "\x1b[48;2;20;40;80m\x1b[38;2;240;240;255mTruecolor background\x1b[0m",
-    )?;
-    line(
-        out,
-        "\x1b[58;2;255;128;0m\x1b[4mColored underline\x1b[59;24m\x1b[0m",
-    )?;
-    line(out, "\x1b[5mBlink\x1b[0m  \x1b[6mRapid blink\x1b[0m")?;
-    Ok(())
 }
 
 fn run_charset_demo(out: &mut impl Write) -> io::Result<()> {

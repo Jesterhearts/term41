@@ -157,7 +157,7 @@ fn decode_image_with_budget(
     }
 }
 
-#[cfg(any(feature = "oxideav", test))]
+#[cfg(any(feature = "oxideav", all(test, feature = "file-media")))]
 fn is_animated_mime(mime: &str) -> bool {
     matches!(
         mime,
@@ -433,6 +433,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "file-media")]
     fn wallpaper_playback_uses_jpeg_exif_orientation() {
         let jpeg = asymmetric_jpeg();
         let source = decode_jpeg(&jpeg).unwrap();

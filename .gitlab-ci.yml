@@ -225,3 +225,12 @@ lint:
     - cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
     - cargo clippy --locked -p term41 --all-targets --no-default-features -- -D warnings
     - cargo clippy --locked -p term41 --all-targets --no-default-features --features hardware-accelerated -- -D warnings
+
+browser-build:
+  stage: test
+  script:
+    - rustup target add wasm32-unknown-unknown
+    - cargo install --locked trunk --version 0.21.14
+    - cargo install --locked wasm-bindgen-cli --version 0.2.130
+    - cargo test --locked -p web41 -p demos41
+    - NO_COLOR=true trunk build web41/index.html --release --locked

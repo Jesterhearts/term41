@@ -32,7 +32,7 @@ impl RecordingPopup {
         &self,
         geometry: crate::card::ConsentGeometry,
         gutter: f32,
-        now: std::time::Instant,
+        now: utils41::Instant,
     ) {
         self.presented.acknowledge(
             geometry,
@@ -49,7 +49,7 @@ impl RecordingPopup {
         crate::overlay::recording_popup_fits(self, geometry, gutter)
             && self
                 .presented
-                .visible_for(geometry, std::time::Instant::now())
+                .visible_for(geometry, utils41::Instant::now())
                 .is_some()
     }
 
@@ -80,7 +80,7 @@ impl HistoryConfirmationModal {
     pub fn acknowledge_if_readable(
         &self,
         geometry: crate::card::ConsentGeometry,
-        now: std::time::Instant,
+        now: utils41::Instant,
     ) {
         let fits = crate::overlay::history_confirmation_fits(
             &self.title,
@@ -97,7 +97,7 @@ impl HistoryConfirmationModal {
         geometry: crate::card::ConsentGeometry,
     ) -> bool {
         self.presented
-            .visible_for(geometry, std::time::Instant::now())
+            .visible_for(geometry, utils41::Instant::now())
             .is_some()
     }
 
@@ -193,7 +193,7 @@ impl HistoryDeletionView {
     pub fn acknowledge_if_reviewable(
         &self,
         geometry: crate::card::ConsentGeometry,
-        now: std::time::Instant,
+        now: utils41::Instant,
     ) {
         let visible = self.ready
             && !self.query.trim().is_empty()
@@ -207,7 +207,7 @@ impl HistoryDeletionView {
         geometry: crate::card::ConsentGeometry,
     ) -> bool {
         self.presented
-            .visible_for(geometry, std::time::Instant::now())
+            .visible_for(geometry, utils41::Instant::now())
             .is_some()
     }
 
@@ -356,7 +356,7 @@ impl ResolvedOverlays<'_> {
         presented: bool,
         geometry: crate::card::ConsentGeometry,
         gutter: f32,
-        now: std::time::Instant,
+        now: utils41::Instant,
     ) {
         if !presented {
             return;
@@ -374,11 +374,11 @@ impl ResolvedOverlays<'_> {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
-    use std::time::Instant;
 
     use commands41::CommandEditorCursorStyle;
     use terminal41::terminal_snapshot_buffer;
     use terminal41::test_support::TestTerm;
+    use utils41::Instant;
 
     use super::*;
 
@@ -401,7 +401,7 @@ mod tests {
         };
         let style = crate::card::CardStyle::new(&palette, layout.cell_h);
         let consent = crate::card::CardStyle::consent(layout.cell_h);
-        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        let mut fonts = font41::FontSystem::embedded(16.0, 1);
         let dialogs = [
             (
                 Dialog::Recording(RecordingPopup::new(vec!["Save recording?".into()])),

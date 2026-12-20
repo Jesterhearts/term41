@@ -14,13 +14,15 @@ lru                  = "0.19.2"
 palette.workspace    = true
 renderer41.workspace = true
 smol_str.workspace   = true
-softbuffer           = "0.4.8"
+softbuffer           = { version = "0.4.8", optional = true }
 terminal41.workspace = true
 utils41.workspace    = true
 winit.workspace      = true
 
 [features]
+default = ["window"]
 oxideav = ["image41/oxideav"]
+window  = ["dep:softbuffer", "terminal41/native-session"]
 
 [lints]
 workspace = true

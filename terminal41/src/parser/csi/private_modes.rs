@@ -1,6 +1,6 @@
 #![allow(clippy::too_many_arguments)]
 
-use std::time::Instant;
+use utils41::Instant;
 
 use super::resize::apply_deccolm;
 use crate::CursorStyle;

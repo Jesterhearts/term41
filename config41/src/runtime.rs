@@ -49,16 +49,6 @@ use watch_event::record_config_publication;
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
 
-pub(crate) fn dedupe_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for path in paths {
-        if !path.as_os_str().is_empty() && !out.iter().any(|existing| existing == &path) {
-            out.push(path);
-        }
-    }
-    out
-}
-
 /// Resolve `~` and `$VAR` / `${VAR}` references in a config-supplied
 /// path. Without this, `background_image = "~/foo.png"` is opened
 /// literally and fails with ENOENT, since Rust's `PathBuf` (unlike a

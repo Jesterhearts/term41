@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn only_block_cursors_invert_the_thumbnail_cell() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let mut term = terminal41::test_support::TestTerm::new(2, 1, 0, 16, 8);
         term.process(b"X\r");
         let (mut publisher, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
@@ -308,7 +308,7 @@ mod tests {
         let last_x = POINTER_INSET + WIDTH - 4;
         let y = POINTER_INSET + WINDOW_HEIGHT - 4;
         let columns = (last_x - first_x + 2) as u32;
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         for (attr, columns_per_cell) in [
             (terminal41::LineAttr::Normal, 1),
             (terminal41::LineAttr::DoubleWidth, 2),

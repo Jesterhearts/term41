@@ -95,6 +95,24 @@ pub fn kitty_encode_press(
     ))
 }
 
+// Reduce platform key data to the identities used by the protocol. Only
+// named keys need a location; physical keys contribute keypad and layout codes.
+enum ProtocolKey {
+    Character {
+        primary: u32,
+        shifted: Option<u32>,
+        base: Option<u32>,
+    },
+    Named(NamedKey, KeyLocation),
+    UnidentifiedFive,
+}
+struct ProtocolEvent<'a> {
+    key: ProtocolKey,
+    keypad: Option<u32>,
+    text: Option<&'a str>,
+    mod_bits: u8,
+    event_type: KittyKeyEventType,
+}
 fn kitty_encode_event(
     input: KittyInput<'_>,
     flags: KittyFlags,
@@ -107,7 +125,36 @@ fn kitty_encode_event(
         return None;
     }
 
-    let mod_bits = kitty_modifier_bits(input.modifiers, input.lock_keys);
+    let key = match input.key {
+        Key::Character(text) => ProtocolKey::Character {
+            primary: key_character(input.key_without_modifiers)
+                .or_else(|| text.chars().next())?
+                .to_lowercase()
+                .next()? as u32,
+            shifted: shifted_key_code(input.key, input.modifiers),
+            base: base_layout_code(input.physical),
+        },
+        Key::Named(named) => ProtocolKey::Named(*named, input.location),
+        Key::Unidentified(_) if input.physical == PhysicalKey::Code(KeyCode::Numpad5) => {
+            ProtocolKey::UnidentifiedFive
+        }
+        _ => return None,
+    };
+    let event = ProtocolEvent {
+        key,
+        keypad: kitty_numpad_physical_code(input.physical),
+        text: input.text,
+        mod_bits: kitty_modifier_bits(input.modifiers, input.lock_keys),
+        event_type: input.event_type,
+    };
+    encode_protocol_event(event, flags, c1_mode)
+}
+fn encode_protocol_event(
+    input: ProtocolEvent<'_>,
+    flags: KittyFlags,
+    c1_mode: C1Mode,
+) -> Option<(Vec<u8>, KittyKeyIdentity)> {
+    let mod_bits = input.mod_bits;
     let all_as_escape = flags.contains(KittyFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES);
     let disambiguate = all_as_escape || flags.contains(KittyFlags::DISAMBIGUATE_ESCAPE_CODES);
     let report_events = flags.contains(KittyFlags::REPORT_EVENT_TYPES);
@@ -120,9 +167,13 @@ fn kitty_encode_event(
         .is_some_and(|text| text.chars().any(is_associated_text_codepoint));
 
     let (identity, accepts_text) = match input.key {
-        Key::Character(text) => {
+        ProtocolKey::Character {
+            primary,
+            shifted,
+            base,
+        } => {
             if disambiguate
-                && let Some(code) = kitty_numpad_physical_code(input.physical)
+                && let Some(code) = input.keypad
                 && (all_as_escape
                     || report_events
                     || !produces_text
@@ -139,18 +190,8 @@ fn kitty_encode_event(
                     return None;
                 }
 
-                let primary = key_character(input.key_without_modifiers)
-                    .and_then(|ch| ch.to_lowercase().next())
-                    .or_else(|| text.to_lowercase().chars().next())?
-                    as u32;
-                let shifted = report_alternates
-                    .then(|| shifted_key_code(input.key, input.modifiers))
-                    .flatten()
-                    .filter(|code| *code != primary);
-                let base = report_alternates
-                    .then(|| base_layout_code(input.physical))
-                    .flatten()
-                    .filter(|code| *code != primary);
+                let shifted = shifted.filter(|code| report_alternates && *code != primary);
+                let base = base.filter(|code| report_alternates && *code != primary);
                 (
                     KittyKeyIdentity(KittyKeyForm::Character(KittyKeyCodes {
                         primary,
@@ -161,17 +202,15 @@ fn kitty_encode_event(
                 )
             }
         }
-        Key::Named(named) => kitty_named_identity(
-            *named,
-            input.location,
-            input.physical,
+        ProtocolKey::Named(named, location) => kitty_named_identity(
+            named,
+            location,
+            input.keypad,
             produces_text,
             mod_bits,
             flags,
         )?,
-        Key::Unidentified(_)
-            if disambiguate && input.physical == PhysicalKey::Code(KeyCode::Numpad5) =>
-        {
+        ProtocolKey::UnidentifiedFive if disambiguate => {
             (KittyKeyIdentity(KittyKeyForm::Letter('E')), false)
         }
         _ => return None,
@@ -361,7 +400,7 @@ pub fn kitty_encode_ime_commit(
 fn kitty_named_identity(
     named: NamedKey,
     location: KeyLocation,
-    physical: PhysicalKey,
+    physical: Option<u32>,
     produces_text: bool,
     mod_bits: u8,
     flags: KittyFlags,
@@ -503,9 +542,8 @@ fn shifted_key_code(
 fn kitty_named_numpad_form(
     named: NamedKey,
     location: KeyLocation,
-    physical: PhysicalKey,
+    physical_code: Option<u32>,
 ) -> Option<KittyKeyForm> {
-    let physical_code = kitty_numpad_physical_code(physical);
     if location != KeyLocation::Numpad && physical_code.is_none() {
         return None;
     }

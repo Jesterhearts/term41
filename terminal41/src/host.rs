@@ -3,8 +3,7 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use std::time::Instant;
-
+use utils41::Instant;
 use vte_mode41::C1Mode;
 
 use crate::MouseButton;
@@ -22,7 +21,7 @@ pub fn synchronized_update_active(since: Option<Instant>) -> bool {
     since.is_some_and(|start| synchronized_update_active_at(start, Instant::now()))
 }
 
-fn synchronized_update_active_at(
+pub(crate) fn synchronized_update_active_at(
     start: Instant,
     now: Instant,
 ) -> bool {
@@ -95,7 +94,8 @@ pub fn mouse_report(
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
-    use std::time::Instant;
+
+    use utils41::Instant;
 
     use super::*;
     use crate::HostInput;

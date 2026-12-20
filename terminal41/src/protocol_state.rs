@@ -1,8 +1,8 @@
 use std::time::Duration;
-use std::time::Instant;
 
 use config41::FeaturePermissions;
 use config41::TerminalLimits;
+use utils41::Instant;
 
 use crate::C1Mode;
 use crate::ConformanceLevel;

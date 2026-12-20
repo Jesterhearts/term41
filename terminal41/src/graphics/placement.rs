@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
-use std::time::Instant;
+
+use utils41::Instant;
 
 use super::CellDimensions;
 use super::deletion::remove_detached_screen_placements;
@@ -427,8 +428,11 @@ fn find_physical_placement<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "native-session")]
     use crate::graphics::file::tests::submit_kitty_transmission;
+    #[cfg(feature = "native-session")]
     use crate::graphics::file::tests::write_temp_payload;
+    #[cfg(feature = "native-session")]
     use crate::graphics::tests::kitty_virtual_rgba;
     use crate::graphics::tests::visible_images;
     use crate::test_support::TestTerm;
@@ -475,6 +479,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "native-session")]
     fn kitty_retransmission_counts_only_surviving_virtual_descendants() {
         let pixels = [0, 0, 255, 255];
         let path = write_temp_payload("replace-virtual-descendant", &pixels);
@@ -518,6 +523,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "native-session")]
     fn kitty_transmit_and_place_use_non_square_cells_for_cursor_advance() {
         let pixels = [255; 8 * 17 * 4];
         let path = write_temp_payload("non-square-cells", &pixels);

@@ -1,6 +1,5 @@
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
 
 use commands41::CommandLineView;
 use config41::CursorShape;
@@ -8,6 +7,7 @@ use font41::attrs::CellAttrs;
 use terminal41::RowSnapshot;
 use terminal41::TermSnapshot;
 use terminal41::selection::CapturedSelection;
+use utils41::Instant;
 
 use super::TabId;
 use crate::layout::command_cursor_shape;

@@ -31,7 +31,7 @@ pub fn parse_da1_reply(bytes: &[u8]) -> Option<CapabilityReport> {
     })
 }
 
-pub(crate) fn da1_reply_range(
+pub fn da1_reply_range(
     bytes: &[u8],
     utf8: Utf8Boundary,
 ) -> Option<std::ops::Range<usize>> {

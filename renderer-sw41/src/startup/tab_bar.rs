@@ -249,7 +249,7 @@ mod tests {
 
     #[test]
     fn software_tab_bar_paints_labels_and_controls_with_matching_terminal_colors() {
-        let mut fonts = FontSystem::new(None, 18.0, 4);
+        let mut fonts = FontSystem::embedded(18.0, 4);
         let cell_w = fonts.cell_width as usize;
         let bar_h = tab_bar_height(fonts.cell_height) as usize;
         let width = 60 * cell_w;
@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn software_tab_bar_paints_progress_on_the_inactive_tab() {
-        let mut font_system = FontSystem::new(None, 18.0, 4);
+        let mut font_system = FontSystem::embedded(18.0, 4);
         let cell_w = font_system.cell_width as usize;
         let bar_h = tab_bar_height(font_system.cell_height) as usize;
         let width = 60 * cell_w;
@@ -398,7 +398,7 @@ mod tests {
 
     #[test]
     fn tab_bar_returns_tooltip_without_painting_it() {
-        let mut font_system = FontSystem::new(None, 18.0, 4);
+        let mut font_system = FontSystem::embedded(18.0, 4);
         let cell_w = font_system.cell_width as usize;
         let bar_h = tab_bar_height(font_system.cell_height) as usize;
         let width = 40 * cell_w;
@@ -444,7 +444,7 @@ mod tests {
 
     #[test]
     fn wide_ellipses_paint_inside_the_tooltip_border() {
-        let mut fonts = FontSystem::new(None, 18.0, 4);
+        let mut fonts = FontSystem::embedded(18.0, 4);
         fonts.cell_width = 5;
         let snap = test_snapshot(60, 4, &[0]);
         let title = "\u{2026}".repeat(29);
@@ -497,7 +497,7 @@ mod tests {
 
     #[test]
     fn tooltip_paints_wrapped_text_panel_and_clips_to_surface() {
-        let mut font_system = FontSystem::new(None, 18.0, 4);
+        let mut font_system = FontSystem::embedded(18.0, 4);
         let cell_w = font_system.cell_width as usize;
         let cell_h = font_system.cell_height as usize;
         let bar_h = tab_bar_height(font_system.cell_height) as usize;

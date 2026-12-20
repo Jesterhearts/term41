@@ -1283,7 +1283,7 @@ mod integration_tests {
             let link = term.visible_row(0).links[3];
             term.inner.update_search(SearchAction::Open);
             term.inner
-                .update_search_with_deadline(SearchAction::Append(text), std::time::Instant::now());
+                .update_search_with_deadline(SearchAction::Append(text), utils41::Instant::now());
             assert!(term.search.results_pending());
             term.inner.refresh_search_matches(None);
             assert_eq!(term.search.matches.len(), 1);
@@ -2067,7 +2067,7 @@ mod integration_tests {
             term.cell_width(),
             term.kitty_images(),
             &term.palette,
-            std::time::Instant::now(),
+            utils41::Instant::now(),
         )
         .collect()
     }

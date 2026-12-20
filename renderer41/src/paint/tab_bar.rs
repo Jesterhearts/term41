@@ -923,7 +923,7 @@ mod tests {
     use super::*;
 
     fn test_fonts() -> FontSystem {
-        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let mut fonts = FontSystem::embedded(18.0, 1);
         fonts.cell_width = 10;
         fonts
     }

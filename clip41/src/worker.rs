@@ -18,13 +18,12 @@ use arboard::Clipboard as ArboardClipboard;
 use super::ClipboardImage;
 use super::ClipboardKind;
 use super::ClipboardWrite;
+pub(super) use super::REQUEST_TIMEOUT;
 use super::WriteAdmissionError;
 use super::WriteOutcome;
 use super::get_real;
 use super::set_real;
 use super::worker_process::ProcessClipboard;
-
-pub(super) const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 
 thread_local! {

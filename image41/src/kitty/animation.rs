@@ -1,7 +1,8 @@
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
+
+use utils41::Instant;
 
 use super::KittyCommand;
 use super::KittyImageStore;

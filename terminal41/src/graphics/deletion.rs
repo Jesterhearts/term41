@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::ops::Range;
-use std::time::Instant;
+
+use utils41::Instant;
 
 use super::CellDimensions;
 use super::animation;

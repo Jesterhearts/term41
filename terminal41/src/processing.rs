@@ -1,7 +1,7 @@
 use std::time::Duration;
-use std::time::Instant;
 
 use parking_lot::MutexGuard;
+use utils41::Instant;
 
 use crate::MouseButton;
 use crate::MouseEventKind;
@@ -255,9 +255,14 @@ impl TerminalAccess<'_, '_> {
         match self {
             Self::Exclusive(_) => work(),
             Self::Shared(guard) => MutexGuard::unlocked(guard, || {
+                #[cfg(not(feature = "native-session"))]
+                {
+                    work()
+                }
                 // Let Tokio hand other tabs to another worker during image
                 // decoding. Tests and embedders can use a single-thread
                 // runtime.
+                #[cfg(feature = "native-session")]
                 if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
                     handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
                 }) {
@@ -295,6 +300,33 @@ impl TerminalProcessor {
             remaining_macro_invocations: 256,
             repeat: None,
         }
+    }
+
+    /// Advance idle protocol work. Take a snapshot after a wake to release
+    /// synchronized output when its watchdog has expired.
+    /// Native clipboard replies may carry foreground guards. Use
+    /// `enqueue_reply` for a PTY or `into_unguarded` for a local consumer.
+    pub fn tick(
+        &mut self,
+        terminal: &mut Terminal,
+        now: Instant,
+    ) -> (TerminalEffects, Option<Instant>) {
+        self.expire_payloads(terminal, now);
+        let mut effects = TerminalEffects::default();
+        drain_host_reports(terminal, &mut effects);
+        let next = self
+            .payload_deadline(terminal)
+            .into_iter()
+            .chain(terminal.pending_clipboard_read.deadline())
+            .chain(
+                terminal
+                    .modes
+                    .synchronized_update_since
+                    .map(|start| start + crate::SYNCHRONIZED_UPDATE_TIMEOUT)
+                    .filter(|end| *end > now),
+            )
+            .min();
+        (effects, next)
     }
 
     /// Next time an unfinished payload needs attention, even on an idle PTY.
@@ -641,6 +673,21 @@ mod tests {
     use super::*;
     use crate::snapshot::snapshot_terminal;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn idle_tick_schedules_synchronized_output_release() {
+        let mut term = TestTerm::new_80x24();
+        let mut processor = TerminalProcessor::new();
+        processor.process_bytes(&mut term.inner, b"\x1b[?2026hA");
+        let now = Instant::now();
+        let (_, wake) = processor.tick(&mut term.inner, now);
+        assert!(crate::snapshot_at(&mut term.inner, now).synchronized_update_active);
+        let end = wake.unwrap();
+        assert!(processor.tick(&mut term.inner, end).1.is_none());
+        let snapshot = crate::snapshot_at(&mut term.inner, end);
+        assert!(!snapshot.synchronized_update_active);
+        assert_eq!(snapshot.rows[0].cells[0], "A");
+    }
 
     #[test]
     fn idle_strings_expire_without_dispatching_their_tail() {
@@ -1120,7 +1167,7 @@ mod tests {
         let mut term = TestTerm::new_80x24();
         let malformed = b"\x1b]66;s=0;ignored\x07";
         let input = [malformed.as_slice(), b"\x1b]2;resumed\x07"].concat();
-        let start = std::time::Instant::now();
+        let start = utils41::Instant::now();
         let deadline = start + std::time::Duration::from_millis(4);
         let clock = std::cell::Cell::new(start);
         let mut budget = super::BatchBudget {

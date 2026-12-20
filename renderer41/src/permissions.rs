@@ -1,7 +1,7 @@
 use std::time::Duration;
-use std::time::Instant;
 
 use unicode_segmentation::UnicodeSegmentation;
+use utils41::Instant;
 
 use crate::card::ConsentGeometry;
 use crate::card::ConsentPresentation;

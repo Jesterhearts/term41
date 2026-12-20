@@ -709,7 +709,7 @@ mod tests {
 
     #[test]
     fn clipped_preedit_keeps_the_grapheme_intersecting_the_start_of_selection() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let (offset, cells) = preedit_window("ae\u{301}x", (2, 4), 1, &mut fonts);
         assert_eq!(offset, 1);
         assert_eq!(cells.concat(), "e\u{301}");
@@ -790,7 +790,7 @@ mod tests {
 
     #[test]
     fn kitty_text_fits_a_wide_symbol_in_one_column_without_cropping_ink() {
-        let mut fonts = FontSystem::new(None, 20.0, 1);
+        let mut fonts = FontSystem::embedded(20.0, 1);
         let mut term = terminal41::test_support::TestTerm::new_80x24();
         term.process("\x1b]66;w=1;Ｍ\x07X".as_bytes());
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
@@ -833,7 +833,7 @@ mod tests {
 
     #[test]
     fn glyphs_keep_resolved_colors_at_their_origin_columns() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let mut term = terminal41::test_support::TestTerm::new_80x24();
         term.process(b"\x1b[38;2;17;83;149mA \x1b[2mBC");
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
@@ -850,7 +850,7 @@ mod tests {
 
     #[test]
     fn a_ligature_cannot_span_different_foreground_opacities() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let mut term = terminal41::test_support::TestTerm::new_80x24();
         // The embedded Fairfax HD face has a ligature for U+E026 followed by
         // U+E041.
@@ -895,7 +895,7 @@ mod tests {
         let snap = output.read();
         // Before installing system fonts both glyphs use the embedded fallback.
         for supersample in [1, 4] {
-            let mut fonts = FontSystem::new(None, 16.0, supersample);
+            let mut fonts = FontSystem::embedded(16.0, supersample);
             let glyphs =
                 collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 0, 2, None, false, false);
             let [regular, bold] = glyphs.as_slice() else {
@@ -931,7 +931,7 @@ mod tests {
 
     #[test]
     fn kitty_scaled_outline_uses_native_pixels_across_row_slices() {
-        let mut fonts = FontSystem::new(None, 16.0, 4);
+        let mut fonts = FontSystem::embedded(16.0, 4);
         let mut term = terminal41::test_support::TestTerm::new_80x24();
         term.process(b"\x1b]66;s=3:n=1:d=2;O\x07");
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
@@ -1008,7 +1008,7 @@ mod tests {
     fn fairfax_stacked_accent_fits_without_drawing_into_the_adjacent_row() {
         let row_top = 20.25;
         for supersample in [1, 4] {
-            let mut fonts = FontSystem::new(None, 16.0, supersample);
+            let mut fonts = FontSystem::embedded(16.0, supersample);
             let layout = GlyphLayout::line(terminal41::LineAttr::Normal);
             let cell_h = fonts.cell_height as f32 + 0.25;
             for (text, should_fit) in [("O", false), ("\u{1e4c}", true)] {
@@ -1139,7 +1139,7 @@ mod tests {
 
     #[test]
     fn a_cell_graphic_covers_the_fitted_row_band() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let glyph = fonts
             .shape_row(&["\u{2588}".into()], &[CellAttrs::empty()])
             .remove(0);
@@ -1186,7 +1186,7 @@ mod tests {
             );
         }
         snap.drcs_glyphs = definitions;
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let glyphs = collect_row_glyphs(&mut fonts, &snap, &snap.rows[0], 0, 2, None, false, false);
         assert_eq!(glyphs.len(), 2);
         let fitted = fonts.cell_height as f32 + 0.5;
@@ -1228,7 +1228,7 @@ mod tests {
         let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.read();
         assert_eq!(snap.rows[0].cells[1], "B");
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let glyphs = collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 0, 5, None, false, false);
         let columns: Vec<_> = glyphs.into_iter().map(|glyph| glyph.col).collect();
         assert_eq!(columns, [0, 4]);

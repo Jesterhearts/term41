@@ -70,7 +70,7 @@ pub fn image_tooltip(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use utils41::Instant;
 
     use super::*;
 
@@ -117,7 +117,7 @@ mod tests {
                     right: 120.0,
                     bottom: 96.0,
                 },
-                &mut font41::FontSystem::new(None, 16.0, 1),
+                &mut font41::FontSystem::embedded(16.0, 1),
             )
         };
         assert!(tooltip(&images, (13.0, 39.0)).is_none());

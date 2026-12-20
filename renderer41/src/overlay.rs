@@ -605,7 +605,7 @@ fn preedit_grapheme_range(
 
 #[cfg(test)]
 fn test_fonts() -> FontSystem {
-    FontSystem::new(None, 16.0, 1)
+    FontSystem::embedded(16.0, 1)
 }
 
 #[cfg(test)]
@@ -617,7 +617,7 @@ mod tests {
 
     #[test]
     fn find_keeps_the_live_bottom_match_in_the_grid() {
-        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        let mut fonts = font41::FontSystem::embedded(16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 16;
         for setup in [b"".as_slice(), b"\x1b[?1049h", b"\x1b[72t"] {
@@ -655,7 +655,7 @@ mod tests {
 
     #[test]
     fn find_ime_uses_the_visible_grapheme_caret_without_a_terminal_cursor() {
-        let fonts = font41::FontSystem::new(None, 16.0, 1);
+        let fonts = font41::FontSystem::embedded(16.0, 1);
         let mut term = terminal41::test_support::TestTerm::new(11, 3, 10, 16, 8);
         term.process(b"\x1b[?25l");
         term.update_search(SearchAction::Open);
@@ -1140,7 +1140,7 @@ mod tests {
 
     #[test]
     fn overlays_reserve_the_actual_ellipsis_width_and_keep_the_caret_aligned() {
-        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let mut fonts = FontSystem::embedded(18.0, 1);
         for (cell_width, suffix_width) in [(10, 1), (5, 2)] {
             fonts.cell_width = cell_width;
             let layout = FrameLayout::new(&fonts, 0, false, 320);

@@ -172,10 +172,10 @@ impl ShapedRows {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::time::Instant;
 
     use renderer41::TabId;
     use renderer41::frame_state::TerminalFrameMode;
+    use utils41::Instant;
 
     use super::super::GlyphCache;
     use super::super::Overlays;
@@ -188,7 +188,7 @@ mod tests {
     #[test]
     fn row_reuse_follows_snapshot_changes_and_paint_inputs() {
         let mut terminal = TerminalFrameCache::default();
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let mut snap = test_snapshot(4, 3, &[0, 1, 2]);
         for row in &mut snap.rows {
             Arc::make_mut(row).cells.fill("A".into());
@@ -264,6 +264,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "window")]
     #[ignore = "requires installed system fallback fonts; run separately with --ignored"]
     fn fallback_publication_only_retries_provisional_rows() {
         let mut fonts = FontSystem::new(None, 16.0, 1);
@@ -304,7 +305,7 @@ mod tests {
     #[test]
     fn downloaded_glyphs_follow_definition_and_geometry_changes() {
         let mut cache = ShapedRows::default();
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let mut snap = test_snapshot(1, 1, &[0]);
         Arc::make_mut(&mut snap.rows[0]).cells[0] = font41::encode_drcs_cell(0).unwrap();
         let mut draw = |snap: &TermSnapshot| {

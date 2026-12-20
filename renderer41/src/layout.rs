@@ -62,7 +62,7 @@ pub fn window_grid_dimensions(
 #[cfg(test)]
 #[test]
 fn window_grid_dimensions_reserve_chrome_and_keep_a_minimum_grid() {
-    let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+    let mut fonts = font41::FontSystem::embedded(16.0, 1);
     fonts.cell_width = 8;
     fonts.cell_height = 16;
     assert_eq!(window_grid_dimensions(&fonts, true, (80, 64)), (8, 2));
@@ -584,10 +584,9 @@ pub fn command_cursor_shape(
 
 #[cfg(test)]
 mod image_tests {
-    use std::time::Instant;
-
     use terminal41::test_support::TestTerm;
     use terminal41::view::SearchAction;
+    use utils41::Instant;
 
     use super::*;
 
@@ -1096,7 +1095,7 @@ mod row_tests {
         snap: &TermSnapshot,
         block_y_offset: f32,
     ) -> FrameLayout {
-        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        let mut fonts = font41::FontSystem::embedded(16.0, 1);
         fonts.cell_width = 10;
         fonts.cell_height = 20;
         let mut layout = FrameLayout::for_snapshot(&fonts, 0, true, 510, snap);

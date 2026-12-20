@@ -10,11 +10,12 @@ pub use drag_preview::DragPreviewImages;
 pub use drag_preview::drag_preview;
 mod drag_preview;
 
+#[cfg(feature = "window")]
 use std::num::NonZeroU32;
+#[cfg(feature = "window")]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use std::time::Instant;
 
 #[cfg(test)]
 use config41::ColorPalette;
@@ -22,9 +23,12 @@ use font41::FontSystem;
 use font41::GlyphRasterRequest;
 use font41::attrs::CellAttrs;
 use glyph_cache::GlyphCache;
+#[cfg(feature = "window")]
 use image41::background::BackgroundFrame;
+#[cfg(feature = "window")]
 use image41::background::BackgroundPlayback;
 use images::ImageCache;
+#[cfg(feature = "window")]
 use images::paint_scaled_wallpaper;
 #[cfg(test)]
 use images::paint_visible_images;
@@ -81,14 +85,19 @@ use renderer41::row_cache::SnapshotRows;
 use rows::RowPaint;
 use shaped_rows::ShapedRows;
 use smol_str::SmolStr;
+#[cfg(feature = "window")]
 use softbuffer::Context;
+#[cfg(feature = "window")]
 use softbuffer::Surface;
 use tab_bar::paint_tab_bar;
 use tab_bar::paint_tab_tooltip;
 use terminal41::TermSnapshot;
 use terminal41::VisibleImage;
+use utils41::Instant;
+#[cfg(feature = "window")]
 use winit::window::Window;
 
+#[cfg(feature = "window")]
 struct CachedBackground {
     path: PathBuf,
     playback: BackgroundPlayback,
@@ -101,9 +110,11 @@ struct CachedBackground {
 }
 
 // One composited surface per software presenter. A 3840x2160 surface fits.
+#[cfg(feature = "window")]
 const MAX_SCALED_WALLPAPER_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq)]
+#[cfg(feature = "window")]
 struct WallpaperKey {
     sequence: u64,
     width: usize,
@@ -113,11 +124,13 @@ struct WallpaperKey {
 }
 
 #[derive(Default)]
+#[cfg(feature = "window")]
 struct ScaledWallpaper {
     key: Option<WallpaperKey>,
     pixels: Box<[u32]>,
 }
 
+#[cfg(feature = "window")]
 impl ScaledWallpaper {
     fn store(
         &mut self,
@@ -139,6 +152,7 @@ impl ScaledWallpaper {
     }
 }
 
+#[cfg(feature = "window")]
 fn paint_live_wallpaper(
     scaled: &mut ScaledWallpaper,
     buffer: &mut [u32],
@@ -160,6 +174,7 @@ fn paint_live_wallpaper(
     painted
 }
 
+#[cfg(feature = "window")]
 impl CachedBackground {
     fn set_dim(
         &mut self,
@@ -239,13 +254,185 @@ fn paint_background(
     height: usize,
     backing: u32,
 ) -> (bool, Option<Instant>) {
+    #[cfg(feature = "window")]
     if let Some(background) = background {
         return background.paint(buffer, width, height, backing);
     }
+    #[cfg(not(feature = "window"))]
+    let _ = (background, width, height);
     buffer.fill(backing);
     (false, None)
 }
 
+#[cfg(not(feature = "window"))]
+enum CachedBackground {}
+/// Persistent shaping, glyph and image caches for a single terminal.
+pub struct Painter {
+    font_system: FontSystem,
+    app_started: Instant,
+    glyph_cache: GlyphCache,
+    drcs_glyphs: Option<font41::DrcsGlyphMap>,
+    gutter_enabled: bool,
+    background: Option<CachedBackground>,
+    bell_started: Option<Instant>,
+    terminal: TerminalFrameCache,
+}
+#[derive(Debug)]
+pub struct FrameResult {
+    pub next_redraw: Option<Instant>,
+    pub ime_anchor: Option<renderer41::overlay::ImeAnchor>,
+}
+impl Painter {
+    pub fn terminal(
+        font_system: FontSystem,
+        app_started: Instant,
+    ) -> Self {
+        Self::new(font_system, app_started, false)
+    }
+
+    fn new(
+        font_system: FontSystem,
+        app_started: Instant,
+        gutter_enabled: bool,
+    ) -> Self {
+        Self {
+            font_system,
+            app_started,
+            glyph_cache: GlyphCache::new(),
+            drcs_glyphs: None,
+            gutter_enabled,
+            background: None,
+            bell_started: None,
+            terminal: TerminalFrameCache::default(),
+        }
+    }
+
+    pub fn fonts(&self) -> &FontSystem {
+        &self.font_system
+    }
+
+    pub fn replace_fonts(
+        &mut self,
+        fonts: FontSystem,
+    ) {
+        self.font_system = fonts;
+        self.glyph_cache.clear();
+        self.invalidate();
+    }
+
+    /// Call after a failed presentation or a change of terminal identity.
+    pub fn invalidate(&mut self) {
+        self.terminal = TerminalFrameCache::default();
+    }
+
+    pub fn bell(
+        &mut self,
+        now: Instant,
+    ) {
+        self.bell_started = Some(now)
+    }
+
+    /// Rewrite the caller's entire row-major 0x00RRGGBB frame (stride = width).
+    /// No pixels are retained. A fresh buffer may be supplied on every call.
+    pub fn paint(
+        &mut self,
+        pixels: &mut [u32],
+        width: u32,
+        height: u32,
+        snap: TermSnapshot,
+        images: Vec<VisibleImage>,
+        now: Instant,
+    ) -> Result<FrameResult, &'static str> {
+        let len = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or("frame too large")?;
+        if len == 0 || width > i32::MAX as u32 || height > i32::MAX as u32 || len > pixels.len() {
+            return Err("invalid frame dimensions or short buffer");
+        }
+        let frame = self.draw(
+            &mut pixels[..len],
+            winit::dpi::PhysicalSize::new(width, height),
+            TabId(0),
+            snap,
+            images,
+            now,
+            TerminalFrameMode::Live,
+            None,
+            &Overlays::default().resolve(),
+            StartupChrome {
+                sampled_at: Some(now),
+                ..StartupChrome::default()
+            },
+        );
+        Ok(FrameResult {
+            next_redraw: frame.next_redraw,
+            ime_anchor: frame.ime_anchor,
+        })
+    }
+
+    fn draw(
+        &mut self,
+        buffer: &mut [u32],
+        size: winit::dpi::PhysicalSize<u32>,
+        tab_id: TabId,
+        snap: TermSnapshot,
+        visible_images: Vec<VisibleImage>,
+        sampled_at: Instant,
+        mode: TerminalFrameMode,
+        captured_selection: Option<Arc<terminal41::selection::CapturedSelection>>,
+        overlays: &ResolvedOverlays<'_>,
+        chrome: StartupChrome<'_>,
+    ) -> PaintedFrame {
+        let frame = self.terminal.prepare_frame(
+            tab_id,
+            snap,
+            visible_images,
+            self.app_started,
+            sampled_at,
+            mode,
+            captured_selection.as_ref(),
+        );
+        let terminal_deadline = (!mode.is_frozen())
+            .then(|| {
+                next_startup_redraw_deadline(
+                    &frame,
+                    &mut self.terminal.row_blinks,
+                    self.app_started,
+                    sampled_at,
+                )
+            })
+            .flatten();
+        let snap = &frame.snap;
+        if self.drcs_glyphs.as_ref().is_none_or(|glyphs| {
+            !Arc::ptr_eq(glyphs, &snap.drcs_glyphs)
+                && !(glyphs.is_empty() && snap.drcs_glyphs.is_empty())
+        }) {
+            self.glyph_cache.clear();
+            self.terminal.shaped.clear();
+            self.drcs_glyphs = Some(snap.drcs_glyphs.clone());
+        }
+        let mut painted = paint_frame(
+            buffer,
+            size,
+            &mut self.font_system,
+            &mut self.glyph_cache,
+            &mut self.terminal,
+            frame,
+            mode,
+            self.app_started,
+            self.gutter_enabled,
+            self.background.as_mut(),
+            self.bell_started,
+            overlays,
+            chrome,
+        );
+        painted.next_redraw = terminal_deadline
+            .into_iter()
+            .chain(painted.next_redraw)
+            .min();
+        painted
+    }
+}
 struct StartupFrame {
     snap: TermSnapshot,
     visible_images: Vec<VisibleImage>,
@@ -264,21 +451,16 @@ struct TerminalFrameCache {
     images: ImageCache,
 }
 
+#[cfg(feature = "window")]
 pub struct StartupPresenter {
     _context: Context<Arc<Window>>,
     surface: Surface<Arc<Window>, Arc<Window>>,
-    font_system: FontSystem,
-    app_started: Instant,
-    glyph_cache: GlyphCache,
-    drcs_glyphs: Option<font41::DrcsGlyphMap>,
-    gutter_enabled: bool,
-    background: Option<CachedBackground>,
-    bell_started: Option<Instant>,
+    painter: Painter,
     first_frame: bool,
-    terminal: TerminalFrameCache,
     ime_cursor_area: Option<(f32, f32, f32, f32)>,
 }
 
+#[cfg(feature = "window")]
 impl StartupPresenter {
     /// Use the application's start time to keep blink and animation phases
     /// consistent if the host later hands the window to the GPU renderer.
@@ -311,30 +493,23 @@ impl StartupPresenter {
         Some(Self {
             _context: context,
             surface,
-            font_system,
-            app_started,
-            glyph_cache: GlyphCache::new(),
+            painter: Painter::new(font_system, app_started, gutter_enabled),
             ime_cursor_area: None,
-            drcs_glyphs: None,
-            gutter_enabled,
-            background: None,
-            bell_started: None,
             first_frame: true,
-            terminal: TerminalFrameCache::default(),
         })
     }
 
     pub fn sync_loaded_fonts(&mut self) -> bool {
-        let generation = self.font_system.font_generation();
-        let changed = self.font_system.sync_loaded_fonts();
-        if generation != self.font_system.font_generation() {
-            self.glyph_cache.clear();
+        let generation = self.painter.font_system.font_generation();
+        let changed = self.painter.font_system.sync_loaded_fonts();
+        if generation != self.painter.font_system.font_generation() {
+            self.painter.glyph_cache.clear();
         }
         changed
     }
 
     pub fn font_system(&self) -> &FontSystem {
-        &self.font_system
+        &self.painter.font_system
     }
 
     pub fn recreate_surface(
@@ -356,7 +531,7 @@ impl StartupPresenter {
         self.surface.resize(width, height)?;
         let mut buffer = self.surface.buffer_mut()?;
         paint_background(
-            self.background.as_mut(),
+            self.painter.background.as_mut(),
             &mut buffer,
             width.get() as usize,
             height.get() as usize,
@@ -371,7 +546,7 @@ impl StartupPresenter {
         &self,
         size: winit::dpi::PhysicalSize<u32>,
     ) -> (u32, u32) {
-        startup_grid_dimensions(&self.font_system, self.gutter_enabled, size)
+        startup_grid_dimensions(&self.painter.font_system, self.painter.gutter_enabled, size)
     }
 
     pub fn set_layout(
@@ -379,10 +554,8 @@ impl StartupPresenter {
         fonts: FontSystem,
         gutter: bool,
     ) {
-        self.font_system = fonts;
-        self.gutter_enabled = gutter;
-        self.glyph_cache.clear();
-        self.terminal.rows.invalidate();
+        self.painter.replace_fonts(fonts);
+        self.painter.gutter_enabled = gutter;
     }
 
     /// Hold one frame until the GPU takes over or the software loop calls
@@ -396,7 +569,7 @@ impl StartupPresenter {
     ) {
         let dim = dim.clamp(0.0, 1.0);
         playback.set_active(false);
-        self.background = Some(CachedBackground {
+        self.painter.background = Some(CachedBackground {
             path,
             playback,
             frame,
@@ -414,7 +587,7 @@ impl StartupPresenter {
     ) {
         let dim = dim.clamp(0.0, 1.0);
         if !replace
-            && let Some(current) = &mut self.background
+            && let Some(current) = &mut self.painter.background
             && background
                 .as_ref()
                 .is_some_and(|(path, _)| *path == current.path)
@@ -423,7 +596,7 @@ impl StartupPresenter {
             current.set_dim(dim);
             return;
         }
-        self.background = background.and_then(|(path, playback)| {
+        self.painter.background = background.and_then(|(path, playback)| {
             let mut playback = playback?;
             playback.set_active(dim != 0.0);
             Some(CachedBackground {
@@ -438,7 +611,7 @@ impl StartupPresenter {
     }
 
     pub fn notify_bell(&mut self) {
-        self.bell_started = Some(Instant::now());
+        self.painter.bell_started = Some(Instant::now());
     }
 
     pub fn set_prepared_background(
@@ -450,7 +623,7 @@ impl StartupPresenter {
     ) {
         let dim = dim.clamp(0.0, 1.0);
         playback.set_active(dim != 0.0);
-        self.background = Some(CachedBackground {
+        self.painter.background = Some(CachedBackground {
             path,
             playback,
             frame: Some(first),
@@ -494,49 +667,19 @@ impl StartupPresenter {
             }
         };
 
-        let frame = self.terminal.prepare_frame(
+        let overlays = overlays.resolve();
+        let painted = self.painter.draw(
+            buffer.as_mut(),
+            size,
             tab_id,
             snap,
             visible_images,
-            self.app_started,
             sampled_at,
             mode,
-            captured_selection.as_ref(),
-        );
-        let terminal_deadline = (!mode.is_frozen())
-            .then(|| {
-                next_startup_redraw_deadline(
-                    &frame,
-                    &mut self.terminal.row_blinks,
-                    self.app_started,
-                    sampled_at,
-                )
-            })
-            .flatten();
-        let snap = &frame.snap;
-        if self.drcs_glyphs.as_ref().is_none_or(|glyphs| {
-            !Arc::ptr_eq(glyphs, &snap.drcs_glyphs)
-                && !(glyphs.is_empty() && snap.drcs_glyphs.is_empty())
-        }) {
-            self.glyph_cache.clear();
-            self.terminal.shaped.clear();
-            self.drcs_glyphs = Some(snap.drcs_glyphs.clone());
-        }
-        let overlays = overlays.resolve();
-        let painted = paint_frame(
-            buffer.as_mut(),
-            size,
-            &mut self.font_system,
-            &mut self.glyph_cache,
-            &mut self.terminal,
-            frame,
-            mode,
-            self.app_started,
-            self.gutter_enabled,
-            self.background.as_mut(),
-            self.bell_started,
+            captured_selection,
             &overlays,
             StartupChrome {
+                sampled_at: None,
                 tabs,
                 new_tab_text,
                 hovered_button,
@@ -555,7 +698,7 @@ impl StartupPresenter {
         );
         if let Err(err) = presented {
             warn!("startup presenter: present failed: {err}");
-            self.terminal.rows.invalidate();
+            self.painter.invalidate();
             return Err(err);
         }
 
@@ -572,24 +715,29 @@ impl StartupPresenter {
 
         if self.first_frame {
             self.first_frame = false;
-            info!("TTFP: {} ms", self.app_started.elapsed().as_millis());
+            info!(
+                "TTFP: {} ms",
+                self.painter.app_started.elapsed().as_millis()
+            );
         }
-        Ok(terminal_deadline
-            .into_iter()
-            .chain(painted.next_redraw)
-            .min())
+        Ok(painted.next_redraw)
     }
 }
 
 struct PaintedFrame {
     ime_anchor: Option<renderer41::overlay::ImeAnchor>,
+    #[cfg(feature = "window")]
     consent_geometry: renderer41::card::ConsentGeometry,
+    #[cfg(any(feature = "window", test))]
     gutter_px: f32,
     next_redraw: Option<Instant>,
 }
 
 #[derive(Default)]
 struct StartupChrome<'a> {
+    // A retained terminal scene freezes blink, but the window's tabs and
+    // bell must keep advancing. Embedders can supply their own frame clock.
+    sampled_at: Option<Instant>,
     tabs: &'a [TabBarEntry<'a>],
     new_tab_text: SmolStr,
     hovered_button: Option<TabBarHover>,
@@ -615,6 +763,7 @@ fn paint_frame(
     chrome: StartupChrome<'_>,
 ) -> PaintedFrame {
     let StartupChrome {
+        sampled_at,
         tabs,
         new_tab_text,
         hovered_button,
@@ -660,7 +809,7 @@ fn paint_frame(
     );
     let (has_wallpaper, background_deadline) =
         paint_background(background, buffer, width, height, pack_rgb(base.color));
-    let tab_sampled_at = Instant::now();
+    let tab_sampled_at = sampled_at.unwrap_or_else(Instant::now);
     let tab_tooltip = paint_tab_bar(
         font_system,
         glyph_cache,
@@ -734,8 +883,10 @@ fn paint_frame(
         None,
     );
     let bell_deadline = bell_started.and_then(|started| {
-        let sampled_at = Instant::now();
-        let alpha = renderer41::frame_state::bell_flash_alpha(sampled_at.duration_since(started))?;
+        let sampled_at = tab_sampled_at;
+        let alpha = renderer41::frame_state::bell_flash_alpha(
+            sampled_at.saturating_duration_since(started),
+        )?;
         let bell = renderer41::paint::bell_color(snap, alpha);
         fill_rect_rgba(
             buffer,
@@ -870,7 +1021,9 @@ fn paint_frame(
     });
     PaintedFrame {
         ime_anchor: overlays.ime_anchor(dialog_anchor, terminal_anchor),
+        #[cfg(feature = "window")]
         consent_geometry,
+        #[cfg(any(feature = "window", test))]
         gutter_px: chrome_layout.gutter_px,
         next_redraw: spark_deadline
             .into_iter()
@@ -1251,12 +1404,81 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn bell_expires_while_the_scene_time_is_unchanged() {
+        let scene_time = Instant::now();
+        let mut painter = Painter::terminal(FontSystem::embedded(18.0, 1), scene_time);
+        let bell = scene_time + Duration::from_millis(50);
+        painter.bell(bell);
+        let mut draw = |now| {
+            let mut pixels = vec![0; 9 * 18];
+            let frame = painter.draw(
+                &mut pixels,
+                winit::dpi::PhysicalSize::new(9, 18),
+                TabId(0),
+                test_snapshot(1, 1, &[0]),
+                vec![],
+                scene_time,
+                TerminalFrameMode::Live,
+                None,
+                &Overlays::default().resolve(),
+                StartupChrome {
+                    sampled_at: Some(now),
+                    ..StartupChrome::default()
+                },
+            );
+            frame.next_redraw
+        };
+        assert!(draw(bell).is_some_and(|wake| wake > bell));
+        assert_eq!(draw(bell + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn owned_pixels_match_the_window_paint_pass_after_invalidation() {
+        let now = Instant::now();
+        let fonts = FontSystem::embedded(18.0, 1);
+        let width = fonts.cell_width * 80;
+        let height = fonts.cell_height * 24;
+        let mut term =
+            terminal41::test_support::TestTerm::new(80, 24, 0, fonts.cell_height, fonts.cell_width);
+        term.process(b"\x1b[1;38;2;255;92;47mterm41\x1b[0m\x1b[6n");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;7R");
+        let snap = terminal41::snapshot_at(&mut term.inner, now);
+        let mut window = Painter::new(fonts.fork(), now, false);
+        let mut expected = vec![0; (width * height) as usize];
+        let frame = window.draw(
+            &mut expected,
+            winit::dpi::PhysicalSize::new(width, height),
+            TabId(1),
+            snap.clone(),
+            vec![],
+            now,
+            TerminalFrameMode::Live,
+            None,
+            &Overlays::default().resolve(),
+            StartupChrome::default(),
+        );
+        let mut painter = Painter::terminal(fonts, now);
+        for failed in [false, false, true] {
+            if failed {
+                painter.invalidate();
+            }
+            let mut pixels = vec![u32::MAX; expected.len()];
+            let result = painter
+                .paint(&mut pixels, width, height, snap.clone(), vec![], now)
+                .unwrap();
+            assert_eq!(result.ime_anchor, frame.ime_anchor);
+            assert_eq!(result.next_redraw, frame.next_redraw);
+            assert_eq!(pixels, expected);
+        }
+    }
+
     // cargo test --release -p renderer-sw41 software_redraw -- --ignored
     // --nocapture
     #[test]
     #[ignore = "release benchmark"]
     fn software_redraw() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let size = winit::dpi::PhysicalSize::new(200 * fonts.cell_width, 60 * fonts.cell_height);
         let mut pixels = vec![0; (size.width * size.height) as usize];
         let mut first = test_snapshot(200, 60, &(0..60).collect::<Vec<_>>());
@@ -1333,6 +1555,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "window")]
     fn scaled_wallpaper_uses_the_frame_sequence_dimensions_dimming_and_backing() {
         let frame = BackgroundFrame {
             known_opaque: false,
@@ -1402,6 +1625,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "window")]
     fn scaled_wallpaper_drops_the_previous_surface_when_the_window_exceeds_the_limit() {
         let mut scaled = ScaledWallpaper::default();
         let key = WallpaperKey {
@@ -1428,6 +1652,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "window")]
     fn startup_paints_the_preview_until_playback_supplies_pixels() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../resources/icon.png");
         let playback = BackgroundPlayback::open_with_activity(&path, false, false).unwrap();
@@ -1460,6 +1685,7 @@ mod tests {
 
     #[cfg(feature = "oxideav")]
     #[test]
+    #[cfg(feature = "window")]
     fn hidden_wallpaper_retains_frame_without_scheduling_redraw() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../image41/tests/fixtures/vp8-25fps.webm");
@@ -1490,7 +1716,7 @@ mod tests {
     fn command_completion_floors_fractional_glyph_positions() {
         let mut snap = test_snapshot(4, 2, &[0]);
         snap.input_caret = Some((0, 0));
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let mut cache = GlyphCache::new();
         let editor = commands41::CommandLineView {
             text: String::new(),
@@ -1531,7 +1757,7 @@ mod tests {
     #[test]
     fn tab_menu_uses_the_same_label_colors_in_reverse_video() {
         let mut snap = test_snapshot(40, 12, &[0]);
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let mut glyphs = GlyphCache::new();
         let menu = TabContextMenu {
             tab_id: renderer41::TabId(1),
@@ -1564,7 +1790,7 @@ mod tests {
     #[test]
     fn short_tab_menu_paints_each_label_within_its_action_row() {
         let snap = test_snapshot(40, 12, &[0]);
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let mut glyphs = GlyphCache::new();
         let menu = TabContextMenu {
             tab_id: renderer41::TabId(1),
@@ -1614,7 +1840,7 @@ mod tests {
         let mut snap = test_snapshot(8, 1, &[0]);
         snap.input_caret = Some((0, 2));
         Arc::make_mut(&mut snap.rows[0]).line_attr = terminal41::LineAttr::DoubleWidth;
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 16;
         let layout = FrameLayout::new(&fonts, 0, false, 16);
@@ -1644,7 +1870,7 @@ mod tests {
     fn last_column_wide_preedit_is_painted_beside_the_candidate_anchor() {
         let mut snap = test_snapshot(4, 1, &[0]);
         snap.input_caret = Some((0, 3));
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 16;
         let layout = FrameLayout::new(&fonts, 0, false, 16);
@@ -1685,7 +1911,7 @@ mod tests {
         .collect();
         images[0].name = Some("test image".into());
         let mut snap = test_snapshot(2, 2, &[0, 1]);
-        let mut fonts = FontSystem::new(None, 8.0, 1);
+        let mut fonts = FontSystem::embedded(8.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 8;
         for pinned in [true, false] {
@@ -1892,7 +2118,7 @@ mod tests {
 
     #[test]
     fn find_keeps_the_query_suffix_and_caret_visible_when_text_is_wide() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let layout = FrameLayout {
             cell_w: 8.0,
             cell_h: 16.0,
@@ -2035,7 +2261,7 @@ mod tests {
         )
         .next()
         .expect("deep Kitty image");
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 8;
         for (screen_col, x_offset, y_offset, image_height) in
@@ -2089,7 +2315,7 @@ mod tests {
 
     #[test]
     fn images_layer_around_explicit_backgrounds_and_text() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 16;
         let mut snap = test_snapshot(4, 1, &[0]);
@@ -2156,7 +2382,7 @@ mod tests {
 
     #[test]
     fn cursor_blink_reuses_filtered_image_pixels_and_blends_over_the_new_cursor() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 16;
         let mut snap = test_snapshot(1, 1, &[0]);
@@ -2233,7 +2459,7 @@ mod tests {
 
     #[test]
     fn hidden_working_tabs_do_not_schedule_spark_redraws() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 16;
         let mut snap = test_snapshot(12, 2, &[0, 1]);
@@ -2292,7 +2518,7 @@ mod tests {
         term.process("\x1b[?25l\x1b[38;2;255;0;0;48;2;0;0;255m\u{2584}\u{2580}".as_bytes());
         let (_, output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
         let snap = output.output_buffer();
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 16;
         let mut glyph_cache = GlyphCache::new();
@@ -2334,7 +2560,7 @@ mod tests {
         const TAB_HEIGHT: usize = 30;
         const ROWS: u32 = 42;
 
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 20;
         let mut snap = test_snapshot(8, ROWS, &(0..ROWS).collect::<Vec<_>>());
@@ -2384,7 +2610,7 @@ mod tests {
         const HEIGHT: usize = 396;
         const ROWS: u32 = 24;
 
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 16;
         let mut snap = test_snapshot(2, ROWS, &(0..ROWS).collect::<Vec<_>>());
@@ -2438,7 +2664,7 @@ mod tests {
         const TAB_HEIGHT: usize = 24;
         const ROWS: u32 = 36;
 
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 16;
         let mut snap = test_snapshot(2, ROWS, &(0..ROWS).collect::<Vec<_>>());
@@ -2483,7 +2709,7 @@ mod tests {
 
     #[test]
     fn find_paints_below_the_last_match_and_status_row() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         fonts.cell_width = 8;
         fonts.cell_height = 16;
         let (width, height) = (80, 50);
@@ -2548,7 +2774,7 @@ mod tests {
 
     #[test]
     fn large_status_line_marker_stays_in_its_gutter_and_reverses_with_the_border() {
-        let mut fonts = FontSystem::new(None, 48.0, 1);
+        let mut fonts = FontSystem::embedded(48.0, 1);
         let gutter = compute_gutter_width(fonts.cell_width) as usize;
         assert_eq!(gutter, 12);
         let glyph = status_line_marker_glyph(&mut fonts).unwrap();
@@ -2742,7 +2968,7 @@ mod tests {
         assert_eq!(resumed.snap.input_caret, Some((1, 1)));
         assert_ne!(resumed.blink_off, first.blink_off);
 
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let height = fonts.cell_height * 3;
         let layout = FrameLayout::new(&fonts, 0, false, height);
         let positions = [&first, &frozen, &resumed].map(|frame| {

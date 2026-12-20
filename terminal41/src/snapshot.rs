@@ -1,13 +1,13 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
-use std::time::Instant;
 
 use font41::attrs::CellAttrs;
 use palette::Srgb;
 use tracing::debug_span;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+use utils41::Instant;
 use utils41::blend_colors;
 
 use crate::ColorPalette;
@@ -238,7 +238,7 @@ pub struct SynchronizedScene {
     pub snapshot: Arc<TermSnapshot>,
     pub images: Arc<[crate::VisibleImage]>,
     pub sticky_prompt: Option<RowSnapshot>,
-    pub sampled_at: std::time::Instant,
+    pub sampled_at: utils41::Instant,
 }
 
 impl std::fmt::Debug for SynchronizedScene {
@@ -263,6 +263,7 @@ pub(crate) fn capture_synchronized_scene(terminal: &mut Terminal) {
 }
 
 fn capture_visuals(
+    now: Instant,
     terminal: &Terminal,
     snapshot: &mut TermSnapshot,
 ) {
@@ -290,7 +291,7 @@ fn capture_visuals(
         row_pitch,
         terminal.kitty_images(),
         terminal.palette(),
-        Instant::now(),
+        now,
     )
     .collect();
 }
@@ -427,8 +428,18 @@ pub fn publish_terminal_snapshot(
     publisher.write(Arc::new(snapshot));
 }
 
-/// Snapshot the terminal's visible state under the lock.
-pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
+/// Sample the viewport synchronously. This consumes row changes and retains
+/// shared rows for later snapshots. The caller can invalidate its renderer
+/// cache when it needs a full redraw.
+pub fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
+    snapshot_at(terminal, Instant::now())
+}
+/// Like `snapshot_terminal`, but sample images and synchronized output at
+/// `now`.
+pub fn snapshot_at(
+    terminal: &mut Terminal,
+    now: Instant,
+) -> TermSnapshot {
     terminal.refresh_search_matches(Some(crate::selection::search::scan_deadline()));
     let vp_rows = terminal.viewport.rows;
     let vp_cols = terminal.viewport.cols;
@@ -554,8 +565,10 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         None
     };
 
-    let synchronized_update_active =
-        host::synchronized_update_active(terminal.modes.synchronized_update_since);
+    let synchronized_update_active = terminal
+        .modes
+        .synchronized_update_since
+        .is_some_and(|start| host::synchronized_update_active_at(start, now));
     if !synchronized_update_active {
         terminal.modes.synchronized_update_since = None;
         terminal.synchronized_scene = None;
@@ -608,7 +621,7 @@ pub(crate) fn snapshot_terminal(terminal: &mut Terminal) -> TermSnapshot {
         reset_cached_rows,
     };
     if !synchronized_update_active {
-        capture_visuals(terminal, &mut snapshot);
+        capture_visuals(now, terminal, &mut snapshot);
     }
     snapshot
 }
@@ -1132,9 +1145,8 @@ fn udk_selector_label(selector: u16) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use config41::StatusLineMode;
+    use utils41::Instant;
 
     use super::*;
     use crate::FeaturePermissions;

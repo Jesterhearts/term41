@@ -398,7 +398,7 @@ fn compact_history_review_paints_whole_result_rows_and_can_scroll() {
             surface: size,
             tab_bar_h: 24.0,
         };
-        view.acknowledge_if_reviewable(geometry, std::time::Instant::now());
+        view.acknowledge_if_reviewable(geometry, utils41::Instant::now());
         let overlay =
             history_deletion(&view, &layout, &style, size, None, &mut super::test_fonts());
         let labels: Vec<_> = overlay
@@ -461,7 +461,7 @@ fn panning_reaches_both_escaped_tails_in_a_compact_review() {
     };
     assert_eq!(labels(&view), ("echo ".into(), "/tm".into()));
     assert!(!view.was_presented_at(geometry));
-    view.acknowledge_if_reviewable(geometry, std::time::Instant::now());
+    view.acknowledge_if_reviewable(geometry, utils41::Instant::now());
     let mut command = String::new();
     let mut cwd = String::new();
     loop {
@@ -486,7 +486,7 @@ fn panning_reaches_both_escaped_tails_in_a_compact_review() {
 #[test]
 fn history_windows_pack_visible_text_using_the_current_font() {
     let text = HistoryReviewText::new("a\u{2026}bc", true);
-    let mut fonts = font41::FontSystem::new(None, 18.0, 1);
+    let mut fonts = font41::FontSystem::embedded(18.0, 1);
     fonts.cell_width = 10;
     assert_eq!(text.cells(0, 3, &mut fonts), ["a", "\u{2026}", "b"]);
     fonts.cell_width = 5;

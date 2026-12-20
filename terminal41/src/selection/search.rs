@@ -6,9 +6,9 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::Duration;
-use std::time::Instant;
 
 use smol_str::SmolStr;
+use utils41::Instant;
 
 use super::coords::absolute_row_to_local;
 use super::model::Selection;

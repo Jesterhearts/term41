@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use std::time::Instant;
 
 use image41::DecodedImage;
 use image41::kitty::KittyPlacementIndex;
+use utils41::Instant;
 
 use crate::screen;
 use crate::screen::Screen;

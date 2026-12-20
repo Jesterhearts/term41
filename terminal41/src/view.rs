@@ -1,4 +1,4 @@
-use std::time::Instant;
+use utils41::Instant;
 
 use crate::HyperlinkRegistry;
 use crate::Row;
@@ -168,7 +168,7 @@ impl crate::Terminal {
 
     pub(crate) fn refresh_search_matches(
         &mut self,
-        deadline: Option<std::time::Instant>,
+        deadline: Option<utils41::Instant>,
     ) {
         let changed = self.search.refresh_if_dirty(
             &self.active,

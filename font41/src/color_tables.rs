@@ -13,6 +13,7 @@ impl ColorTables {
         self.colr || self.svg || self.sbix || self.cbdt
     }
 
+    #[cfg(feature = "system-fonts")]
     pub(super) fn score(self) -> u8 {
         // Prefer scalable color outlines when duplicate faces share the same
         // family/style/weight. This keeps a locally installed COLR/SVG Noto
@@ -30,6 +31,7 @@ pub(super) fn color_tables(rf: &read_fonts::FontRef<'_>) -> ColorTables {
     }
 }
 
+#[cfg(feature = "system-fonts")]
 pub(super) fn color_table_score(
     data: &[u8],
     face_index: u32,

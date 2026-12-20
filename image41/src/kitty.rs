@@ -29,7 +29,9 @@ pub use command::ChunkedTransmissionError;
 pub use command::KittyCommand;
 pub use command::parse_command;
 pub use decode::TEMPORARY_FILE_TRANSMISSION_SUPPORTED;
+#[cfg(feature = "file-media")]
 pub use decode::decode_file_payload_from_path;
+#[cfg(feature = "file-media")]
 pub use decode::decode_file_payload_with_limits;
 pub use decode::decode_payload;
 pub use decode::decode_payload_bounded;

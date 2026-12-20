@@ -296,6 +296,7 @@ impl FontSystem {
     ///
     /// Until a font set is installed, shaping uses the embedded Fairfax HD
     /// fallback.
+    #[cfg(feature = "system-fonts")]
     pub fn new(
         fonts_config: Option<String>,
         font_size: f32,
@@ -305,11 +306,19 @@ impl FontSystem {
         Self::with_pending_fonts(fonts_config, font_size, supersample, pending_fonts)
     }
 
+    /// Start with Fairfax HD alone. No discovery or worker is started.
+    pub fn embedded(
+        font_size: f32,
+        supersample: u32,
+    ) -> Self {
+        Self::with_pending_fonts(None, font_size, supersample, None::<loader::PendingFonts>)
+    }
+
     fn with_pending_fonts(
         fonts_config: Option<String>,
         font_size: f32,
         supersample: u32,
-        pending_fonts: loader::PendingFonts,
+        pending_fonts: impl Into<Option<loader::PendingFonts>>,
     ) -> Self {
         // New windows can share rasters before discovery publishes the first
         // set.
@@ -324,7 +333,7 @@ impl FontSystem {
         let mut font_system = Self {
             final_font: EMBEDDED.clone(),
             fonts: INITIAL.clone(),
-            pending_fonts: Some(pending_fonts),
+            pending_fonts: pending_fonts.into(),
             fallback_revision: 0,
             fallback_misses: 0,
             fallback_waiter: Default::default(),
@@ -405,12 +414,14 @@ impl FontSystem {
 
     /// Apply size and supersampling changes immediately and load any new font
     /// list on a background worker.
+    #[cfg(feature = "system-fonts")]
     pub fn reload(
         &mut self,
         fonts_config: Option<String>,
         font_size: f32,
         supersample: u32,
     ) {
+        #[cfg(feature = "system-fonts")]
         if self.fonts_config != fonts_config {
             self.pending_fonts = Some(loader::start_background_font_load(
                 fonts_config.clone(),
@@ -789,5 +800,6 @@ impl FontSystem {
     }
 }
 
+#[cfg(feature = "system-fonts")]
 #[cfg(test)]
 mod tests;

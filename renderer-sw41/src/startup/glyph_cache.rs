@@ -116,7 +116,7 @@ mod tests {
 
     #[test]
     fn target_resolution_axes_have_distinct_software_cache_entries() {
-        let mut fonts = FontSystem::new(None, 16.0, 2);
+        let mut fonts = FontSystem::embedded(16.0, 2);
         let glyph = fonts
             .shape_row(&["H".into()], &[CellAttrs::empty()])
             .remove(0);
@@ -155,7 +155,7 @@ mod tests {
 
     #[test]
     fn double_height_halves_share_a_target_resolution_software_raster() {
-        let mut fonts = FontSystem::new(None, 16.0, 2);
+        let mut fonts = FontSystem::embedded(16.0, 2);
         let mut snap = test_snapshot(2, 2, &[0, 1]);
         let mut cache = GlyphCache::new();
         let mut rasters = Vec::new();
@@ -186,7 +186,7 @@ mod tests {
 
     #[test]
     fn fitted_outline_has_a_distinct_software_cache_entry() {
-        let mut fonts = FontSystem::new(None, 16.0, 2);
+        let mut fonts = FontSystem::embedded(16.0, 2);
         let glyph = fonts
             .shape_row(&["H".into()], &[CellAttrs::empty()])
             .remove(0);
@@ -210,7 +210,7 @@ mod tests {
 
     #[test]
     fn synthetic_bold_has_a_distinct_software_cache_entry() {
-        let mut fonts = FontSystem::new(None, 16.0, 2);
+        let mut fonts = FontSystem::embedded(16.0, 2);
         let glyph = fonts
             .shape_row(&["H".into()], &[CellAttrs::empty()])
             .remove(0);
@@ -237,7 +237,7 @@ mod tests {
         let mut snap = test_snapshot(4, 1, &[0, 1]);
         snap.total_rows = 2;
         snap.status_line_row = Some(1);
-        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let mut fonts = FontSystem::embedded(18.0, 1);
         let mut cache = GlyphCache::new();
         let layout = FrameLayout::for_snapshot(&fonts, 12, false, 48, &snap);
         let mut pixels = [0; 64 * 48];
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn identical_tab_labels_reuse_rasters_and_keep_the_same_pixels() {
-        let mut fonts = FontSystem::new(None, 18.0, 1);
+        let mut fonts = FontSystem::embedded(18.0, 1);
         let mut cache = GlyphCache::new();
         let paint = |fonts: &mut FontSystem, cache: &mut GlyphCache| {
             let mut pixels = [0; 128 * 48];
@@ -293,7 +293,7 @@ mod tests {
 
     #[test]
     fn a_working_set_of_513_glyphs_stays_cached() {
-        let fonts = FontSystem::new(None, 18.0, 1);
+        let fonts = FontSystem::embedded(18.0, 1);
         let mut cache = GlyphCache::new();
         let glyphs: Vec<_> = (1..2000)
             .filter_map(|id| {
@@ -327,7 +327,7 @@ mod tests {
             },
             ink_rows: None,
         });
-        let fonts = FontSystem::new(None, 18.0, 1);
+        let fonts = FontSystem::embedded(18.0, 1);
         let mut cache = GlyphCache::new();
         let key = |id| request(id).cache_key(&fonts);
         let capacity = (GLYPH_CACHE_BYTES / glyph_cache_cost(&glyph)) as u16;

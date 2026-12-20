@@ -518,7 +518,7 @@ mod integration_tests {
 
     #[test]
     fn sized_literal_private_use_text_does_not_select_a_downloaded_slot() {
-        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        let mut fonts = font41::FontSystem::embedded(16.0, 1);
         for (sizing, input, expected) in [
             ("", "\u{f0001}\u{e007f}", "\u{f0001}\u{e007f}"),
             ("w=1", "\u{f0001}\u{e007f}", "\u{f0001}\u{e007f}"),
@@ -551,7 +551,7 @@ mod integration_tests {
     fn undefined_soft_charset_slot_does_not_render_as_a_nerd_font_icon() {
         let mut term = TestTerm::new_80x24();
         term.process("\x1bP1;1{ @~\x1b\\\x1b( @!\"\x1b(B\u{f0001}".as_bytes());
-        let mut fonts = font41::FontSystem::new(None, 16.0, 1);
+        let mut fonts = font41::FontSystem::embedded(16.0, 1);
 
         for is_defined in [false, true] {
             let glyphs = term.drcs_render_glyphs();
@@ -951,7 +951,7 @@ mod integration_tests {
     fn vtrex_trex_and_cactus_drcs_glyphs_rasterize_non_empty() {
         let term = vtrex_soft_font_terminal();
 
-        let mut font_system = font41::FontSystem::new(None, 16.0, 1);
+        let mut font_system = font41::FontSystem::embedded(16.0, 1);
         let glyphs = term.drcs_render_glyphs();
         let context = font41::DrcsContext {
             geometry: font41::DrcsGeometryClass::Col80Line24,

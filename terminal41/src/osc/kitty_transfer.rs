@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -7,6 +6,7 @@ use base64::engine::general_purpose::STANDARD_NO_PAD;
 use flate2::Decompress;
 use flate2::FlushDecompress;
 use flate2::Status;
+use utils41::Instant;
 
 use crate::ItermDownload;
 use crate::MAX_PERMISSION_REQUESTS;
@@ -448,7 +448,7 @@ mod tests {
         send(&mut term, "data;fid=1;d=YQ==");
         send(&mut term, "file;fid=2;n=Yg==");
         let transfers = &mut term.inner.protocol.kitty_transfers;
-        let now = std::time::Instant::now();
+        let now = utils41::Instant::now();
         transfers
             .sessions
             .get_mut("test")

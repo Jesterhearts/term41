@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
 mod app;
-mod capabilities;
+use demos41::capabilities;
 mod demo;
-mod reply_bytes;
+use demos41::reply_bytes;
 mod terminal_io;
 mod termination;
 mod ui;

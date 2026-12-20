@@ -1,7 +1,11 @@
+#[cfg(feature = "file-config")]
 use std::collections::BTreeMap;
+#[cfg(feature = "file-config")]
 use std::collections::HashSet;
 #[cfg(test)]
+#[cfg(feature = "file-config")]
 use std::fs;
+#[cfg(feature = "file-config")]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -9,12 +13,15 @@ use std::sync::Arc;
 pub use commands41::CommandCompletion as CommandCompletionConfig;
 pub use commands41::SubcommandCompletion as SubcommandCompletionConfig;
 use commands41::has_unsupported_shell_controls;
+#[cfg(feature = "file-config")]
 use indexmap::IndexMap;
 use serde::Deserialize;
+#[cfg(feature = "file-config")]
 use serde::Deserializer;
 
 use crate::dedupe_paths;
 use crate::deserialize::HistoryLimit;
+#[cfg(feature = "file-config")]
 use crate::expand_path;
 
 pub(crate) const KEEP_ALL_PERSISTENT_HISTORY: usize = usize::MAX;
@@ -35,13 +42,22 @@ pub struct CommandEditorConfig {
 
 impl Default for CommandEditorConfig {
     fn default() -> Self {
+        #[cfg(feature = "file-config")]
+        let dirs = default_binary_dirs();
+        #[cfg(not(feature = "file-config"))]
+        let dirs = Vec::new();
+        Self::with_dirs(dirs)
+    }
+}
+impl CommandEditorConfig {
+    fn with_dirs(binary_dirs: Vec<PathBuf>) -> Self {
         Self {
             enabled: false,
             vim_mode: false,
             completions: Arc::default(),
             completion_files: Vec::new(),
             command_completions: Arc::default(),
-            binary_dirs: default_binary_dirs(),
+            binary_dirs,
             merge_extra_dirs: true,
             deep_history_integration: false,
             max_history: 200,
@@ -90,27 +106,47 @@ pub(crate) struct CommandEditorSettings {
     pub(crate) max_persistent_history_per_dir: HistoryLimit<usize>,
 }
 
+#[cfg(feature = "file-config")]
 pub(crate) fn build_command_editor(raw: Option<CommandEditorSettings>) -> CommandEditorConfig {
-    let settings = raw.unwrap_or_default();
-    let defaults = CommandEditorConfig::default();
-    let merge_extra_dirs = settings
-        .merge_extra_dirs
-        .unwrap_or(defaults.merge_extra_dirs);
-    let binary_dirs = build_command_editor_binary_dirs(
-        defaults.binary_dirs,
-        settings.binary_dirs.unwrap_or_default(),
-        merge_extra_dirs,
-    );
-    let completion_files = dedupe_paths(
+    let mut settings = raw.unwrap_or_default();
+    let dirs = build_command_editor_binary_dirs(
+        default_binary_dirs(),
         settings
-            .completion_files
+            .binary_dirs
+            .take()
             .unwrap_or_default()
             .into_iter()
-            .map(|path| {
-                let path = expand_path(path);
-                std::path::absolute(&path).unwrap_or(path)
-            }),
+            .map(expand_path)
+            .collect(),
+        settings.merge_extra_dirs.unwrap_or(true),
     );
+    let files = settings
+        .completion_files
+        .take()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|path| {
+            let path = expand_path(path);
+            std::path::absolute(&path).unwrap_or(path)
+        });
+    settings.completion_files = Some(files.collect());
+    resolve_editor(Some(settings), dirs)
+}
+
+pub(crate) fn resolve_editor(
+    raw: Option<CommandEditorSettings>,
+    dirs: Vec<PathBuf>,
+) -> CommandEditorConfig {
+    let settings = raw.unwrap_or_default();
+    let completion_files = dedupe_paths(settings.completion_files.unwrap_or_default());
+    let defaults = CommandEditorConfig::with_dirs(Vec::new());
+    let merge_extra_dirs = settings
+        .merge_extra_dirs
+        .unwrap_or(settings.binary_dirs.is_none());
+    let binary_dirs = match settings.binary_dirs {
+        None => dedupe_paths(dirs),
+        Some(configured) => build_command_editor_binary_dirs(dirs, configured, merge_extra_dirs),
+    };
     let mut completions = settings.completions.unwrap_or_default();
     completions.retain(|text| !has_unsupported_shell_controls(text));
     CommandEditorConfig {
@@ -137,9 +173,11 @@ pub(crate) fn build_command_editor(raw: Option<CommandEditorSettings>) -> Comman
     }
 }
 
+#[cfg(feature = "file-config")]
 #[derive(Default)]
 pub(crate) struct CompletionCatalogs(BTreeMap<PathBuf, Vec<CommandCompletionConfig>>);
 
+#[cfg(feature = "file-config")]
 impl CompletionCatalogs {
     #[cfg(test)]
     pub(crate) fn refresh(
@@ -205,6 +243,7 @@ impl CompletionCatalogs {
     }
 }
 
+#[cfg(feature = "file-config")]
 pub(crate) fn read_catalog(path: &Path) -> std::io::Result<Option<Vec<CommandCompletionConfig>>> {
     match load_command_completion_file(path) {
         Ok(loaded) => Ok(Some(loaded.into_command_completions())),
@@ -223,6 +262,7 @@ pub(crate) fn read_catalog(path: &Path) -> std::io::Result<Option<Vec<CommandCom
     }
 }
 
+#[cfg(feature = "file-config")]
 fn load_command_completion_file(
     path: &Path
 ) -> Result<CommandCompletionFile, CommandCompletionLoadError> {
@@ -233,6 +273,7 @@ fn load_command_completion_file(
 }
 
 #[derive(Debug, thiserror::Error)]
+#[cfg(feature = "file-config")]
 enum CommandCompletionLoadError {
     #[error(transparent)]
     Io(std::io::Error),
@@ -242,6 +283,7 @@ enum CommandCompletionLoadError {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
+#[cfg(feature = "file-config")]
 enum CommandCompletionFile {
     Wrapped {
         commands: Vec<JsonCommandCompletion>,
@@ -250,6 +292,7 @@ enum CommandCompletionFile {
     Single(JsonCommandCompletion),
 }
 
+#[cfg(feature = "file-config")]
 impl CommandCompletionFile {
     fn into_command_completions(self) -> Vec<CommandCompletionConfig> {
         match self {
@@ -262,6 +305,7 @@ impl CommandCompletionFile {
 }
 
 #[derive(Deserialize)]
+#[cfg(feature = "file-config")]
 struct JsonCommandCompletion {
     command: String,
     #[serde(default, deserialize_with = "deserialize_json_subcommands")]
@@ -269,11 +313,13 @@ struct JsonCommandCompletion {
 }
 
 #[derive(Debug, Clone)]
+#[cfg(feature = "file-config")]
 struct JsonSubcommandCompletion {
     name: String,
     arguments: Vec<String>,
 }
 
+#[cfg(feature = "file-config")]
 fn deserialize_json_subcommands<'de, D>(
     deserializer: D
 ) -> Result<Vec<JsonSubcommandCompletion>, D::Error>
@@ -295,6 +341,7 @@ where
 
 #[derive(Deserialize)]
 #[serde(untagged)]
+#[cfg(feature = "file-config")]
 enum JsonSubcommands {
     List(Vec<JsonSubcommandListEntry>),
     // A repeated JSON key replaces its value without moving its first position.
@@ -303,6 +350,7 @@ enum JsonSubcommands {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
+#[cfg(feature = "file-config")]
 enum JsonSubcommandListEntry {
     Detail {
         name: String,
@@ -312,6 +360,7 @@ enum JsonSubcommandListEntry {
     Name(String),
 }
 
+#[cfg(feature = "file-config")]
 impl JsonSubcommandListEntry {
     fn into_subcommand(self) -> JsonSubcommandCompletion {
         match self {
@@ -326,6 +375,7 @@ impl JsonSubcommandListEntry {
 
 #[derive(Deserialize)]
 #[serde(untagged)]
+#[cfg(feature = "file-config")]
 enum JsonSubcommandValue {
     Arguments(Vec<String>),
     Detail {
@@ -334,6 +384,7 @@ enum JsonSubcommandValue {
     },
 }
 
+#[cfg(feature = "file-config")]
 impl JsonSubcommandValue {
     fn into_subcommand(
         self,
@@ -347,6 +398,7 @@ impl JsonSubcommandValue {
     }
 }
 
+#[cfg(feature = "file-config")]
 fn normalize_command_completions(
     commands: impl IntoIterator<Item = JsonCommandCompletion>
 ) -> Vec<CommandCompletionConfig> {
@@ -364,6 +416,7 @@ fn normalize_command_completions(
     merge_command_completions(&normalized)
 }
 
+#[cfg(feature = "file-config")]
 fn normalize_subcommands(
     subcommands: impl IntoIterator<Item = JsonSubcommandCompletion>
 ) -> Vec<SubcommandCompletionConfig> {
@@ -385,6 +438,7 @@ fn normalize_subcommands(
         .collect()
 }
 
+#[cfg(feature = "file-config")]
 fn merge_command_completions<'a>(
     commands: impl IntoIterator<Item = &'a CommandCompletionConfig>
 ) -> Vec<CommandCompletionConfig> {
@@ -401,6 +455,7 @@ fn merge_command_completions<'a>(
     .collect()
 }
 
+#[cfg(feature = "file-config")]
 fn merge_subcommand_completions<'a>(
     subcommands: impl IntoIterator<Item = &'a SubcommandCompletionConfig>
 ) -> Vec<SubcommandCompletionConfig> {
@@ -426,6 +481,7 @@ fn merge_subcommand_completions<'a>(
     .collect()
 }
 
+#[cfg(feature = "file-config")]
 fn group_by_name<'a, T>(
     entries: impl IntoIterator<Item = (&'a str, T)>
 ) -> IndexMap<&'a str, Vec<T>> {
@@ -441,13 +497,13 @@ fn build_command_editor_binary_dirs(
     configured_dirs: Vec<PathBuf>,
     merge_extra_dirs: bool,
 ) -> Vec<PathBuf> {
-    let configured_dirs = configured_dirs.into_iter().map(expand_path);
     if merge_extra_dirs {
         return dedupe_paths(default_dirs.into_iter().chain(configured_dirs));
     }
     dedupe_paths(configured_dirs)
 }
 
+#[cfg(feature = "file-config")]
 fn default_binary_dirs() -> Vec<PathBuf> {
     default_binary_dirs_for(
         dirs::executable_dir(),
@@ -456,6 +512,7 @@ fn default_binary_dirs() -> Vec<PathBuf> {
     )
 }
 
+#[cfg(feature = "file-config")]
 fn default_binary_dirs_for(
     executable_dir: Option<PathBuf>,
     home: Option<&Path>,
@@ -480,6 +537,7 @@ fn default_binary_dirs_for(
 }
 
 #[cfg(unix)]
+#[cfg(feature = "file-config")]
 fn platform_binary_dirs() -> Vec<PathBuf> {
     [
         "/opt/homebrew/bin",
@@ -494,10 +552,12 @@ fn platform_binary_dirs() -> Vec<PathBuf> {
 }
 
 #[cfg(windows)]
+#[cfg(feature = "file-config")]
 fn platform_binary_dirs() -> Vec<PathBuf> {
     Vec::new()
 }
 
+#[cfg(feature = "file-config")]
 #[cfg(test)]
 mod tests {
     use super::*;

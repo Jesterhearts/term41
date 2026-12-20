@@ -11,6 +11,7 @@ members = [
   "clip41",
   "commands41",
   "config41",
+  "demos41",
   "font41",
   "history41",
   "hooks41",
@@ -30,6 +31,7 @@ members = [
   "utils41",
   "vte-mode41",
   "vtepp",
+  "web41",
 ]
 
 [workspace.dependencies]
@@ -37,12 +39,13 @@ arc-swap             = "1.9.5"
 atomic_refcell       = "0.1.14"
 base64               = "0.23.1"
 bitflags             = "2.13.2"
-clip41               = { path = "clip41" }
+clip41               = { path = "clip41", default-features = false }
 commands41           = { path = "commands41" }
-config41             = { path = "config41" }
+config41             = { path = "config41", default-features = false }
+demos41              = { path = "demos41" }
 dirs                 = "7.0.0"
 flate2               = "1.1.11"
-font41               = { path = "font41" }
+font41               = { path = "font41", default-features = false }
 fontdb               = "0.24.0"
 getrandom            = "0.4.4"
 harfrust             = "0.16.2"
@@ -69,7 +72,7 @@ parking_lot          = { version = "0.13.0" }
 png                  = "0.18.1"
 pty-pipe41           = { path = "pty-pipe41" }
 renderer-hw41        = { path = "renderer-hw41" }
-renderer-sw41        = { path = "renderer-sw41" }
+renderer-sw41        = { path = "renderer-sw41", default-features = false }
 renderer41           = { path = "renderer41" }
 runtime41            = { path = "runtime41" }
 rusqlite             = { version = "0.44.0", features = ["bundled"] }
@@ -81,7 +84,7 @@ shellhist41          = { path = "shellhist41" }
 sized-text41         = { path = "sized-text41" }
 smol_str             = { version = "0.3.7", features = ["serde"] }
 tempfile             = "3.27.0"
-terminal41           = { path = "terminal41" }
+terminal41           = { path = "terminal41", default-features = false }
 tether-map           = "0.2.1"
 thiserror            = "2.0.21"
 tokio                = "1.54.2"
@@ -119,18 +122,18 @@ name    = "vte_parse"
 [dependencies]
 bitflags.workspace             = true
 cfg-if                         = "1.0.5"
-clip41.workspace               = true
+clip41                         = { workspace = true, features = ["system-clipboard"] }
 commands41.workspace           = true
-config41.workspace             = true
+config41                       = { workspace = true, features = ["file-config"] }
 dirs.workspace                 = true
 flate2.workspace               = true
-font41.workspace               = true
+font41                         = { workspace = true, features = ["system-fonts"] }
 fontdb.workspace               = true
 getrandom.workspace            = true
 harfrust.workspace             = true
 history41.workspace            = true
 hooks41.workspace              = true
-image41.workspace              = true
+image41                        = { workspace = true, features = ["file-media"] }
 infer.workspace                = true
 input-encoding41.workspace     = true
 log.workspace                  = true
@@ -140,7 +143,7 @@ parking_lot.workspace          = true
 png.workspace                  = true
 pty-pipe41.workspace           = true
 renderer-hw41                  = { workspace = true, optional = true }
-renderer-sw41.workspace        = true
+renderer-sw41                  = { workspace = true, features = ["window"] }
 renderer41.workspace           = true
 rfd                            = "0.18.0"
 runtime41.workspace            = true
@@ -150,7 +153,7 @@ serde_json.workspace           = true
 shellhist41.workspace          = true
 smol_str.workspace             = true
 tempfile.workspace             = true
-terminal41.workspace           = true
+terminal41                     = { workspace = true, features = ["native-session"] }
 time                           = { version = "0.3.55", features = ["formatting", "local-offset", "macros"] }
 tokio                          = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 tracing.workspace              = true

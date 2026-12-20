@@ -355,21 +355,15 @@ pub(super) fn graphics(out: &mut impl Write) -> io::Result<()> {
 }
 
 pub(super) fn animation(out: &mut impl Write) -> io::Result<()> {
-    heading(out, "Kitty: red, blue, then timed red/blue playback")?;
-    write!(
-        out,
-        "\x1b[4;2H\x1b_Ga=T,i=44,f=32,s=1,v=1,c=10,r=5,C=1,q=2;/wAA/w==\x1b\\\x1b_Ga=f,i=44,s=1,\
-         v=1,z=400,q=2;AP8A/w==\x1b\\\x1b_Ga=f,i=44,r=2,s=1,v=1,q=2;AAD//w==\x1b\\\x1b_Ga=f,i=44,\
-         s=1,v=1,q=2;AP8A/w==\x1b\\\x1b_Ga=c,i=44,r=2,c=3,w=1,h=1,q=2\x1b\\"
-    )?;
-    present_step(out)?;
-    write!(out, "\x1b_Ga=a,i=44,c=3,q=2\x1b\\")?;
-    present_step(out)?;
-    write!(
-        out,
-        "\x1b_Ga=a,i=44,c=1,q=2\x1b\\\x1b_Ga=d,d=f,i=44,r=3,q=2\x1b\\\x1b_Ga=a,i=44,r=1,z=400,s=2,\
-         q=2\x1b\\\x1b_Ga=a,i=44,s=3,v=6,q=2\x1b\\\x1b[10;1H"
-    )
+    let mut steps = demos41::ANIMATION.into_iter();
+    if let Some(first) = steps.next() {
+        out.write_all(first)?;
+    }
+    for step in steps {
+        present_step(out)?;
+        out.write_all(step)?;
+    }
+    Ok(())
 }
 
 pub(super) fn colors(out: &mut impl Write) -> io::Result<()> {

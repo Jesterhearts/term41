@@ -835,11 +835,10 @@ fn handle_kitty_place(
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64;
     use config41::TerminalLimits;
+    use utils41::Instant;
 
     use crate::settings;
     use crate::test_support::TestTerm;

@@ -3,10 +3,10 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
-use std::time::Instant;
 
 use config41::ColorPalette;
 use palette::Srgb;
+use utils41::Instant;
 
 use crate::text::blend;
 use crate::text::has_text_contrast;

@@ -1,0 +1,179 @@
+const error = document.querySelector("#error");
+function fail(e) {
+  error.textContent = String(e?.reason ?? e?.message ?? e);
+}
+window.addEventListener("error", fail);
+window.addEventListener("unhandledrejection", fail);
+window.addEventListener(
+  "TrunkApplicationStarted",
+  () => mount(window.wasmBindings),
+  { once: true },
+);
+function mount({ BrowserTerminal }) {
+  const canvas = document.querySelector("canvas"),
+    input = document.querySelector("textarea"),
+    panel = document.querySelector("main");
+  const app = new BrowserTerminal(canvas, devicePixelRatio),
+    controller = new AbortController();
+  let timer,
+    raf,
+    epoch = 0,
+    composing = false,
+    pendingResize = false;
+  function listen(el, type, fn) {
+    el.addEventListener(type, fn, { signal: controller.signal });
+  }
+  function cancel() {
+    epoch++;
+    clearTimeout(timer);
+    cancelAnimationFrame(raf);
+    raf = 0;
+  }
+  function request() {
+    clearTimeout(timer);
+    if (!raf && !document.hidden) raf = requestAnimationFrame(render);
+  }
+  function render() {
+    raf = 0;
+    if (!panel.clientWidth || !panel.clientHeight || document.hidden) return;
+    const scale = devicePixelRatio;
+    if (pendingResize) {
+      app.resize(panel.clientWidth * scale, panel.clientHeight * scale, scale);
+      pendingResize = false;
+    }
+    const delay = app.draw();
+    canvas.style.width = `${canvas.width / scale}px`;
+    canvas.style.height = `${canvas.height / scale}px`;
+    canvas.dataset.state = app.state();
+    if (delay >= 0) {
+      const current = epoch;
+      timer = setTimeout(() => {
+        if (current === epoch) request();
+      }, Math.ceil(delay));
+    }
+  }
+  function resize() {
+    pendingResize = true;
+    request();
+  }
+  function watchScale() {
+    matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener(
+      "change",
+      () => {
+        watchScale();
+        resize();
+      },
+      { once: true, signal: controller.signal },
+    );
+  }
+  watchScale();
+  const observer = new ResizeObserver(resize);
+  observer.observe(panel);
+  listen(window, "resize", resize);
+  listen(document, "visibilitychange", () => {
+    cancel();
+    app.hidden(document.hidden);
+    request();
+  });
+  listen(canvas, "focus", () => input.focus({ preventScroll: true }));
+  listen(input, "focus", () => {
+    app.focus(true);
+    request();
+  });
+  listen(input, "blur", () => {
+    composing = false;
+    app.focus(false);
+    request();
+  });
+  listen(input, "compositionstart", () => (composing = true));
+  listen(input, "compositionend", (e) => {
+    composing = false;
+    app.text(e.data || "");
+    input.value = "";
+    request();
+  });
+  listen(input, "input", (e) => {
+    if (composing || e.isComposing) return;
+    // Some engines also send an input notification after compositionend.
+    // Only consume text still present in the proxy after the commit.
+    const text = input.value;
+    input.value = "";
+    if (!text || e.inputType === "insertFromComposition") return;
+    app.text(text);
+    request();
+  });
+  for (const type of ["keydown", "keyup"])
+    listen(input, type, (e) => {
+      if (
+        composing ||
+        e.isComposing ||
+        e.keyCode === 229 ||
+        e.metaKey ||
+        e.altKey ||
+        /^F\d+$/.test(e.key) ||
+        (e.shiftKey && e.key === "Tab")
+      )
+        return;
+      // Only intercept the local cancel and erase-line shortcuts.
+      if (e.ctrlKey && (e.shiftKey || !["KeyC", "KeyU"].includes(e.code)))
+        return;
+      if (e.ctrlKey && e.code === "KeyC" && window.getSelection()?.toString())
+        return;
+      if (e.key === "Escape" && type === "keydown") cancel();
+      if (app.key(e)) {
+        e.preventDefault();
+        request();
+      }
+    });
+  listen(panel, "pointerdown", () => input.focus({ preventScroll: true }));
+  listen(canvas, "contextmenu", (e) => {
+    if (app.mouse_active()) e.preventDefault();
+  });
+  for (const type of ["pointerdown", "pointerup", "pointermove", "wheel"])
+    listen(canvas, type, (e) => {
+      if (!app.mouse_active()) return;
+      if (type === "wheel" && !e.deltaY) return;
+      if (type === "pointerdown") canvas.setPointerCapture(e.pointerId);
+      const r = canvas.getBoundingClientRect();
+      if (!r.width || !r.height) return;
+      const pixel = (offset, length, size) =>
+        Math.min(size - 1, Math.max(0, (offset * size) / length));
+      const button =
+        type === "wheel"
+          ? e.deltaY < 0
+            ? 3
+            : 4
+          : type === "pointermove"
+            ? e.buttons & 1
+              ? 0
+              : e.buttons & 2
+                ? 2
+                : e.buttons & 4
+                  ? 1
+                  : -1
+            : e.button;
+      app.pointer(
+        type,
+        button,
+        pixel(e.clientX - r.left, r.width, canvas.width),
+        pixel(e.clientY - r.top, r.height, canvas.height),
+        e.shiftKey,
+        e.altKey,
+        e.ctrlKey,
+      );
+      e.preventDefault();
+      request();
+    });
+  listen(window, "pagehide", (e) => {
+    cancel();
+    if (!e.persisted) {
+      observer.disconnect();
+      controller.abort();
+      app.free();
+    }
+  });
+  listen(window, "pageshow", resize);
+  error.textContent = "";
+  render();
+  input.focus({ preventScroll: true });
+}

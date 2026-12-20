@@ -1,19 +1,30 @@
+#[cfg(feature = "system-fonts")]
 use std::collections::HashSet;
+#[cfg(feature = "system-fonts")]
 use std::sync::Arc;
 
 use icu_properties::props::BinaryProperty;
 use icu_properties::props::EmojiPresentation;
+#[cfg(feature = "system-fonts")]
 use log::debug;
+#[cfg(feature = "system-fonts")]
 use log::info;
 
 use crate::attrs::CellAttrs;
+#[cfg(feature = "system-fonts")]
 use crate::charmap::charmap_lookup;
+#[cfg(feature = "system-fonts")]
 use crate::color_tables::color_table_score;
+#[cfg(feature = "system-fonts")]
 use crate::loader;
+#[cfg(feature = "system-fonts")]
 use crate::loader::LazyFontFace;
 
+#[cfg(feature = "system-fonts")]
 pub(crate) const NERD_SYMBOL_FAMILY: &str = "nerd font";
+#[cfg(feature = "system-fonts")]
 pub(crate) const NERD_SYMBOL_FAMILY_MONO: &str = "nerd font mono";
+#[cfg(feature = "system-fonts")]
 const NERD_SYMBOL_SAMPLE: &[char] = &[
     '\u{e0a0}',  // Powerline branch.
     '\u{e0b0}',  // Powerline separator.
@@ -40,6 +51,7 @@ pub(crate) struct FamilyVariants {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[cfg(feature = "system-fonts")]
 pub(crate) struct VariantStyle {
     pub(crate) is_bold: bool,
     pub(crate) is_italic: bool,
@@ -50,6 +62,7 @@ pub(crate) struct VariantStyle {
 /// back to a NORMAL face when no bold is available); we reject those fuzzy
 /// hits so a missing variant stays missing and the caller can record it as
 /// `None` in the family table.
+#[cfg(feature = "system-fonts")]
 pub(crate) fn load_family_variant(
     db: &fontdb::Database,
     fonts: &mut Vec<Arc<LazyFontFace>>,
@@ -94,6 +107,7 @@ pub(crate) fn load_family_variant(
     Some(idx)
 }
 
+#[cfg(feature = "system-fonts")]
 pub(crate) fn append_nerd_symbol_fallback(
     db: &fontdb::Database,
     fonts: &mut Vec<Arc<LazyFontFace>>,
@@ -115,6 +129,7 @@ pub(crate) fn append_nerd_symbol_fallback(
     info!("loaded Nerd Font symbol fallback: {family_name}");
 }
 
+#[cfg(feature = "system-fonts")]
 fn pick_nerd_symbol_face(
     db: &fontdb::Database,
     loaded_face_ids: &HashSet<fontdb::ID>,
@@ -154,10 +169,12 @@ fn pick_nerd_symbol_face(
         .map(|(_, id, name)| (id, name.to_owned()))
 }
 
+#[cfg(feature = "system-fonts")]
 pub(crate) fn nerd_symbol_family_priority(face: &fontdb::FaceInfo) -> Option<u8> {
     nerd_symbol_family(face).map(|(_, priority)| priority)
 }
 
+#[cfg(feature = "system-fonts")]
 fn nerd_symbol_family(face: &fontdb::FaceInfo) -> Option<(&str, u8)> {
     face.families
         .iter()
@@ -174,6 +191,7 @@ fn nerd_symbol_family(face: &fontdb::FaceInfo) -> Option<(&str, u8)> {
         .max_by_key(|&(_, priority)| priority)
 }
 
+#[cfg(feature = "system-fonts")]
 fn nerd_symbol_coverage_score(
     data: &[u8],
     face_index: u32,
@@ -189,6 +207,7 @@ fn nerd_symbol_coverage_score(
         .unwrap_or(u8::MAX)
 }
 
+#[cfg(feature = "system-fonts")]
 fn pick_named_family_face(
     db: &fontdb::Database,
     name: &str,
@@ -329,6 +348,7 @@ fn has_default_emoji_presentation(c: char) -> bool {
     EmojiPresentation::for_char(c)
 }
 
+#[cfg(feature = "system-fonts")]
 #[cfg(test)]
 mod tests {
     use super::*;

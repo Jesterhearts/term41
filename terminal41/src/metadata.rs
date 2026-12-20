@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::time::Instant;
 
 use icu_properties::props::BinaryProperty;
 use icu_properties::props::ExtendedPictographic;
 pub(crate) use osc41::is_metadata_character;
 use unicode_segmentation::UnicodeSegmentation;
+use utils41::Instant;
 
 use crate::screen::grid::Grid;
 use crate::screen::grid::ReflowPosition;

@@ -131,7 +131,7 @@ impl OverlayPainter<'_> {
 #[cfg(test)]
 #[test]
 fn software_toast_paints_the_truncated_wide_path() {
-    let mut fonts = FontSystem::new(None, 16.0, 1);
+    let mut fonts = FontSystem::embedded(16.0, 1);
     let mut glyph_cache = GlyphCache::new();
     let (width, height) = (56, 120);
     let layout = FrameLayout {
@@ -181,7 +181,7 @@ mod tests {
     fn modal_ime_underline_is_painted_beside_the_candidate_anchor() {
         use renderer41::PreeditField;
 
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let (width, height) = (320, 240);
         let layout = FrameLayout::new(&fonts, 0, true, height as u32);
         let palette = ColorPalette::default();
@@ -229,7 +229,7 @@ mod tests {
 
     #[test]
     fn close_confirmation_hides_the_toast() {
-        let mut fonts = FontSystem::new(None, 18.0, 4);
+        let mut fonts = FontSystem::embedded(18.0, 4);
         let (width, height) = (800, 600);
         let layout = FrameLayout::new(&fonts, 0, true, height as u32);
         let palette = ColorPalette::default();
@@ -264,7 +264,7 @@ mod tests {
 
     #[test]
     fn long_permission_prompt_paints_the_final_detail_and_allow_control() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let (width, height) = (640, 320);
         let layout = FrameLayout::new(&fonts, 0, true, height as u32);
         let geometry = ConsentGeometry {
@@ -277,7 +277,7 @@ mod tests {
             "x".repeat(4000)
         );
         let mut modal = PermissionModal::new(feature);
-        let now = std::time::Instant::now();
+        let now = utils41::Instant::now();
         let mut cache = GlyphCache::new();
         let mut paint = |modal: &PermissionModal| {
             let mut buffer = vec![0; width * height];
@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn permission_prompt_paints_buttons_in_their_hit_regions() {
-        let mut font_system = FontSystem::new(None, 18.0, 4);
+        let mut font_system = FontSystem::embedded(18.0, 4);
         let (width, height) = (800, 600);
         let layout = FrameLayout::new(&font_system, 0, true, height as u32);
         let mut buffer = vec![0; width * height];

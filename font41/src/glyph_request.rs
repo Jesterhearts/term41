@@ -104,7 +104,7 @@ mod tests {
 
     #[test]
     fn raster_key_distinguishes_identity_span_style_and_scale() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let glyph = fonts
             .shape_row(&["H".into()], &[CellAttrs::empty()])
             .remove(0);
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn raster_key_uses_foreground_only_for_fonts_that_paint_with_it() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let glyph = fonts
             .shape_row(&["H".into()], &[CellAttrs::empty()])
             .remove(0);
@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn raster_key_includes_drcs_geometry_only_for_downloaded_glyphs() {
-        let mut fonts = FontSystem::new(None, 16.0, 1);
+        let mut fonts = FontSystem::embedded(16.0, 1);
         let glyph = fonts
             .shape_row(&["H".into()], &[CellAttrs::empty()])
             .remove(0);

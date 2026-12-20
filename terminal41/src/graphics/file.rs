@@ -479,6 +479,12 @@ pub(super) fn handle_file_request(
 }
 
 pub(super) fn decode_kitty_file_request(request: &KittyFileRequest) -> Option<DecodedImage> {
+    #[cfg(not(feature = "native-session"))]
+    {
+        let _ = request;
+        None
+    }
+    #[cfg(feature = "native-session")]
     image41::kitty::decode_file_payload_with_limits(
         &request.cmd,
         &request.path,
@@ -658,6 +664,7 @@ pub(crate) fn deny_kitty_file_request(
     );
 }
 
+#[cfg(feature = "native-session")]
 #[cfg(test)]
 pub(super) mod tests {
     use base64::Engine;

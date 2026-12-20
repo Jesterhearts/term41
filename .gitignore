@@ -9,3 +9,6 @@ massif.out.*
 REFACTOR.md
 emojis.txt
 __pycache__/
+
+/dist/
+/web41/dist/

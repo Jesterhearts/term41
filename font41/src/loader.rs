@@ -1,9 +1,15 @@
+#[cfg(feature = "system-fonts")]
 use std::collections::HashMap;
+#[cfg(feature = "system-fonts")]
 use std::collections::HashSet;
+#[cfg(feature = "system-fonts")]
 use std::io::Read;
+#[cfg(feature = "system-fonts")]
 use std::path::PathBuf;
 use std::sync::Arc;
+#[cfg(feature = "system-fonts")]
 use std::sync::LazyLock;
+#[cfg(feature = "system-fonts")]
 use std::sync::Mutex;
 use std::sync::OnceLock;
 use std::sync::Weak;
@@ -12,21 +18,26 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread;
+#[cfg(feature = "system-fonts")]
 use std::time::Duration;
+#[cfg(feature = "system-fonts")]
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use harfrust::Font;
+#[cfg(feature = "system-fonts")]
 use log::info;
 use log::warn;
 use read_fonts::FontRef;
 use read_fonts::TableProvider;
 use read_fonts::collections::IntSet;
+#[cfg(feature = "system-fonts")]
 use read_fonts::tables::cmap::CmapIterLimits;
 use read_fonts::tables::head::Head;
 
 use crate::color_tables::ColorTables;
 use crate::color_tables::color_tables;
+#[cfg(feature = "system-fonts")]
 use crate::families;
 use crate::families::FamilyVariants;
 use crate::metrics::FontEmMetrics;
@@ -80,6 +91,7 @@ pub(crate) struct LazyFontFace {
 }
 
 impl LazyFontFace {
+    #[cfg(any(test, feature = "system-fonts"))]
     pub(crate) fn new(
         source: fontdb::Source,
         face_index: u32,
@@ -197,15 +209,18 @@ pub(crate) struct SystemFonts {
     revision: Arc<AtomicUsize>,
 }
 
+// Only the system worker receives these requests. Embedded sets have no sender.
+#[cfg_attr(not(feature = "system-fonts"), allow(dead_code))]
 enum FallbackRequest {
     Watch(Weak<thread::Thread>, usize),
     Scan,
     Load(usize),
-    #[cfg(test)]
+    #[cfg(all(test, feature = "system-fonts"))]
     Flush(mpsc::Sender<()>),
 }
 
 pub(crate) struct SystemFace {
+    #[cfg(feature = "system-fonts")]
     id: fontdb::ID,
     font: Arc<LazyFontFace>,
     coverage: OnceLock<Option<SystemCoverage>>,
@@ -219,6 +234,7 @@ pub(crate) struct SystemCoverage {
 }
 
 impl SystemFonts {
+    #[cfg(feature = "system-fonts")]
     fn new(
         database: Arc<fontdb::Database>,
         faces: Arc<[SystemFace]>,
@@ -285,6 +301,7 @@ impl SystemFonts {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "system-fonts")]
     pub(crate) fn flush(&self) {
         if let Some(tx) = &self.requests {
             let (done, rx) = mpsc::channel();
@@ -294,6 +311,7 @@ impl SystemFonts {
     }
 }
 
+#[cfg(feature = "system-fonts")]
 fn run_fallback_worker(
     database: Arc<fontdb::Database>,
     faces: Arc<[SystemFace]>,
@@ -351,6 +369,7 @@ fn run_fallback_worker(
     }
 }
 
+#[cfg(feature = "system-fonts")]
 fn read_coverage(
     database: &fontdb::Database,
     id: fontdb::ID,
@@ -391,6 +410,7 @@ impl SystemFace {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "system-fonts")]
     pub(crate) fn is_loaded(&self) -> bool {
         self.font.loaded.get().and_then(Option::as_ref).is_some()
     }
@@ -422,6 +442,7 @@ impl FontLoad {
         }
     }
 
+    #[cfg(feature = "system-fonts")]
     fn publish_cached(
         &self,
         fonts: Arc<FontSet>,
@@ -432,6 +453,7 @@ impl FontLoad {
         }
     }
 
+    #[cfg(feature = "system-fonts")]
     fn publish(
         &self,
         fonts: Arc<FontSet>,
@@ -445,14 +467,17 @@ impl FontLoad {
 
 pub(crate) type PendingFonts = Arc<FontLoad>;
 
+#[cfg(feature = "system-fonts")]
 const DATABASE_MAX_AGE: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
+#[cfg(feature = "system-fonts")]
 struct DatabaseCache {
     cached: Option<(Instant, Arc<FontDiscovery>)>,
     refresh: Option<Arc<OnceLock<Arc<FontDiscovery>>>>,
 }
 
+#[cfg(feature = "system-fonts")]
 static DATABASE: Mutex<DatabaseCache> = Mutex::new(DatabaseCache {
     cached: None,
     refresh: None,
@@ -460,16 +485,19 @@ static DATABASE: Mutex<DatabaseCache> = Mutex::new(DatabaseCache {
 
 // Face IDs and fallback coverage belong to one scan. Size, scale and shaping
 // plans belong to the window and do not affect which faces we load.
+#[cfg(feature = "system-fonts")]
 struct FontDiscovery {
     database: Arc<fontdb::Database>,
     sets: Mutex<HashMap<Option<String>, PreparedSet>>,
 }
 
+#[cfg(feature = "system-fonts")]
 enum PreparedSet {
     Loading(Arc<OnceLock<Arc<FontSet>>>),
     Ready(Weak<FontSet>),
 }
 
+#[cfg(feature = "system-fonts")]
 impl FontDiscovery {
     fn prepare_fonts(
         &self,
@@ -511,6 +539,7 @@ impl FontDiscovery {
     }
 }
 
+#[cfg(feature = "system-fonts")]
 pub(crate) fn load_fonts_from_database(
     db: Arc<fontdb::Database>,
     fonts_config: Option<&str>,
@@ -641,6 +670,7 @@ pub(crate) fn load_fonts_from_database(
     }
 }
 
+#[cfg(feature = "system-fonts")]
 fn load_fonts(
     output: &FontLoad,
     cache: &Mutex<DatabaseCache>,
@@ -683,6 +713,7 @@ fn load_fonts(
     output.publish(db.prepare_fonts(config));
 }
 
+#[cfg(feature = "system-fonts")]
 pub(crate) fn start_background_font_load(
     fonts_config: Option<String>,
     rescan: bool,
@@ -763,6 +794,7 @@ fn eligible_font_tables<'a>(font: &FontRef<'a>) -> Option<EligibleFontTables<'a>
     })
 }
 
+#[cfg(feature = "system-fonts")]
 pub(super) fn eligible_font_color_score(
     data: &[u8],
     face_index: u32,
@@ -805,8 +837,10 @@ pub(crate) fn load_font(
 }
 
 // Allow large multilingual collections while bounding each owned snapshot.
+#[cfg(feature = "system-fonts")]
 const MAX_FONT_BYTES: u64 = 128 * 1024 * 1024;
 
+#[cfg(feature = "system-fonts")]
 fn open_font_snapshot(
     path: &std::path::Path,
     previous: Option<Arc<Vec<u8>>>,
@@ -830,6 +864,7 @@ fn open_font_snapshot(
     read_font_snapshot(file, metadata.len() as usize, previous.unwrap_or_default())
 }
 
+#[cfg(feature = "system-fonts")]
 fn read_font_snapshot(
     mut file: impl Read,
     length: usize,
@@ -869,6 +904,7 @@ fn read_font_snapshot(
     })
 }
 
+#[cfg(feature = "system-fonts")]
 fn shared_font_data_from_source(source: &fontdb::Source) -> Option<SharedFontData> {
     let path = match source {
         fontdb::Source::Binary(data) => return Some(data.clone()),
@@ -903,6 +939,7 @@ fn shared_font_data_from_source(source: &fontdb::Source) -> Option<SharedFontDat
     }
 }
 
+#[cfg(feature = "system-fonts")]
 pub(crate) fn lazy_font_face(
     db: &fontdb::Database,
     id: fontdb::ID,
@@ -923,6 +960,7 @@ pub(crate) fn lazy_font_face(
 }
 
 #[cfg(test)]
+#[cfg(feature = "system-fonts")]
 mod tests {
     use smol_str::SmolStr;
 
@@ -1180,5 +1218,13 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(Arc::ptr_eq(&loaded, &face.load().unwrap()));
         assert_eq!(font_bytes(&loaded.data), crate::FAIRFAX_HD);
+    }
+}
+
+#[cfg(not(feature = "system-fonts"))]
+fn shared_font_data_from_source(source: &fontdb::Source) -> Option<SharedFontData> {
+    match source {
+        fontdb::Source::Binary(data) => Some(data.clone()),
+        _ => None,
     }
 }

@@ -18,7 +18,11 @@ smol_str.workspace       = true
 utils41                  = { workspace = true, features = ["png"] }
 
 [target."cfg(unix)".dependencies]
-libc.workspace = true
+libc = { workspace = true, optional = true }
+
+[features]
+default      = ["system-fonts"]
+system-fonts = ["dep:libc"]
 
 [lints]
 workspace = true

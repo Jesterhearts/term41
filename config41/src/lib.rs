@@ -5,9 +5,13 @@ extern crate log;
 extern crate palette as palette_crate;
 
 use std::collections::BTreeMap;
+#[cfg(feature = "file-config")]
 use std::fs;
+#[cfg(feature = "file-config")]
 use std::io;
+#[cfg(feature = "file-config")]
 use std::io::Read;
+#[cfg(feature = "file-config")]
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -20,6 +24,7 @@ mod compatibility;
 mod deserialize;
 pub mod keybindings;
 mod palette;
+#[cfg(feature = "file-config")]
 mod runtime;
 mod schema;
 mod security;
@@ -33,14 +38,21 @@ pub use compatibility::ShellIntegrationConfig;
 pub use palette::ColorPalette;
 pub use palette::default_bg;
 pub use palette::default_fg;
+#[cfg(feature = "file-config")]
 pub use runtime::ConfigChange;
+#[cfg(feature = "file-config")]
 pub use runtime::ConfigReload;
+#[cfg(feature = "file-config")]
 pub use runtime::config;
+#[cfg(feature = "file-config")]
 pub use runtime::data_dir_path;
-pub(crate) use runtime::dedupe_paths;
+#[cfg(feature = "file-config")]
 pub(crate) use runtime::expand_path;
+#[cfg(feature = "file-config")]
 pub use runtime::init_config;
+#[cfg(feature = "file-config")]
 pub use runtime::scripts_dir_path;
+#[cfg(feature = "file-config")]
 pub use runtime::shell_integration;
 pub use security::ClipboardPermissions;
 pub use security::FeaturePermissions;
@@ -48,6 +60,16 @@ pub use security::PermissionPolicy;
 pub use security::ProgramAllowlist;
 pub use security::ScriptPermissions;
 pub use security::TerminalLimits;
+
+pub(crate) fn dedupe_paths(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for path in paths {
+        if !path.as_os_str().is_empty() && !out.iter().any(|existing| existing == &path) {
+            out.push(path);
+        }
+    }
+    out
+}
 
 pub const DEFAULT_SCROLLBACK: u32 = 10_000;
 pub const MAX_MACRO_BYTES: usize = 6 * 1024;
@@ -57,6 +79,7 @@ pub const MAX_DECUDK_PAYLOAD_BYTES: usize = 2048;
 pub const MAX_DRCS_PAYLOAD_BYTES: usize = 64 * 1024;
 pub const MAX_DRCS_TOTAL_STORAGE_BYTES: usize = 256 * 1024;
 
+#[cfg(feature = "file-config")]
 fn read_regular_text(
     path: &Path,
     max_bytes: u64,
@@ -66,6 +89,7 @@ fn read_regular_text(
 
 /// Read a regular text file, returning `WouldBlock` if Linux detects an open
 /// writer. Where read leases are unavailable, use the normal bounded read.
+#[cfg(feature = "file-config")]
 pub fn read_completed_text(
     path: &Path,
     max_bytes: u64,
@@ -80,10 +104,12 @@ pub fn read_completed_text(
     read_regular_file(&file, max_bytes)
 }
 
+#[cfg(feature = "file-config")]
 fn open_regular_file(path: &Path) -> io::Result<fs::File> {
     open_regular_file_with(path, fs::OpenOptions::new())
 }
 
+#[cfg(feature = "file-config")]
 fn open_regular_file_with(
     path: &Path,
     mut options: fs::OpenOptions,
@@ -106,6 +132,7 @@ fn open_regular_file_with(
     Ok(file)
 }
 
+#[cfg(feature = "file-config")]
 fn read_regular_file(
     file: &fs::File,
     max_bytes: u64,
@@ -274,6 +301,7 @@ impl TryFrom<String> for WindowDimensions {
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    #[cfg(feature = "file-config")]
     pub reload: ConfigReload,
     pub log_level: log::LevelFilter,
     /// Start maximized. Keep the `fullscreen` key for compatibility.
@@ -315,6 +343,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "file-config")]
             reload: ConfigReload::default(),
             log_level: log::LevelFilter::Warn,
             fullscreen: false,
@@ -346,6 +375,7 @@ impl Default for Config {
     }
 }
 
+#[cfg(feature = "file-config")]
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -1116,4 +1146,20 @@ foreground = "not-a-color"
         );
         assert_eq!(cfg.palette.fg, Srgb::new(204, 204, 204));
     }
+}
+
+#[test]
+fn embedded_directories() {
+    let parse = |s| {
+        Config::parse_embedded(s, vec!["bin".into()])
+            .unwrap()
+            .command_editor
+            .binary_dirs
+    };
+    assert_eq!(parse(""), [PathBuf::from("bin")]);
+    assert!(parse("[command_editor]\nbinary_dirs=[]").is_empty());
+    assert_eq!(
+        parse("[command_editor]\nbinary_dirs=['extra']\nmerge_extra_dirs=true"),
+        [PathBuf::from("bin"), PathBuf::from("extra")]
+    );
 }
