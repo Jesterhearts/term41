@@ -786,20 +786,21 @@ pub(crate) fn handle_xtgettcap(
     feature_permissions: &FeaturePermissions,
     output: &mut Vec<u8>,
 ) {
-    let queries = parse_xtgettcap_payload(payload);
-    if queries.is_empty() {
-        return;
-    }
-
+    // Keep the existing single reply for a batch. An unsupported or denied
+    // capability must not hide other names the application can use.
+    let mut requested = false;
     let mut report = Vec::new();
-    for query in queries {
-        let XtGetTCapQuery::Capability { encoded_name, name } = query else {
-            write_xtgettcap_failure(output, c1_mode);
-            return;
+    for encoded_name in payload
+        .split(|&b| b == b';')
+        .filter(|part| !part.is_empty())
+    {
+        requested = true;
+        let Some(name) = hex::decode(encoded_name).and_then(|bytes| String::from_utf8(bytes).ok())
+        else {
+            continue;
         };
         let Some(value) = xtgettcap_value(&name, feature_permissions) else {
-            write_xtgettcap_failure(output, c1_mode);
-            return;
+            continue;
         };
 
         if !report.is_empty() {
@@ -810,37 +811,16 @@ pub(crate) fn handle_xtgettcap(
         report.extend_from_slice(hex_encode(value).as_bytes());
     }
 
+    if report.is_empty() {
+        if requested {
+            write_xtgettcap_failure(output, c1_mode);
+        }
+        return;
+    }
     conformance::push_dcs_prefix(output, c1_mode);
     output.extend_from_slice(b"1+r");
     output.extend_from_slice(&report);
     conformance::push_st(output, c1_mode);
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum XtGetTCapQuery<'a> {
-    Capability {
-        encoded_name: &'a [u8],
-        name: String,
-    },
-    Invalid,
-}
-
-fn parse_xtgettcap_payload(payload: &[u8]) -> Vec<XtGetTCapQuery<'_>> {
-    payload
-        .split(|&b| b == b';')
-        .filter(|part| !part.is_empty())
-        .map(parse_xtgettcap_query)
-        .collect()
-}
-
-fn parse_xtgettcap_query(encoded_name: &[u8]) -> XtGetTCapQuery<'_> {
-    let Some(decoded) = hex::decode(encoded_name) else {
-        return XtGetTCapQuery::Invalid;
-    };
-    let Ok(name) = String::from_utf8(decoded) else {
-        return XtGetTCapQuery::Invalid;
-    };
-    XtGetTCapQuery::Capability { encoded_name, name }
 }
 
 fn xtgettcap_value(
@@ -951,9 +931,15 @@ mod integration_tests {
     }
 
     #[test]
-    fn xtgettcap_rejects_unknown_or_malformed_capability_names() {
+    fn xtgettcap_keeps_recognized_names_in_request_order() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
-        term.process(b"\x1bP+q544E;6E6F7065\x1b\\");
+        term.process(b"\x1bP+q5a5a;436f;5;FF;;6B6631;6E6F7065\x1b\\");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1bP1+r436f=323536;6B6631=1B4F50\x1b\\"
+        );
+
+        term.process(b"\x1bP+q5a5a;6E6F7065\x1b\\");
         assert_eq!(term.take_pending_output(), b"\x1bP0+r\x1b\\");
 
         term.process(b"\x1bP+q5\x1b\\");
@@ -981,6 +967,8 @@ mod integration_tests {
         );
         term.process(b"\x1bP+q4D73\x1b\\");
         assert_eq!(term.take_pending_output(), b"\x1bP0+r\x1b\\");
+        term.process(b"\x1b G\x90+q4D73;436F\x9c");
+        assert_eq!(term.take_pending_output(), b"\x901+r436F=323536\x9c");
     }
 
     #[test]
