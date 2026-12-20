@@ -297,6 +297,14 @@ fn append_sgr_color(
     use crate::color::ColorSource;
     match source {
         ColorSource::Default => {}
+        ColorSource::Indexed(index @ 0..=15) if matches!(selector, 38 | 48) => {
+            let base = if index < 8 {
+                selector - 8
+            } else {
+                selector + 52
+            };
+            parts.push((base + index % 8).to_string());
+        }
         ColorSource::Indexed(index) => parts.push(format!("{selector};5;{index}")),
         ColorSource::Dec(_) | ColorSource::Direct => {
             let palette::rgb::Rgb {
@@ -598,9 +606,14 @@ fn cursor_report_restore_ends_grapheme_continuation() {
 fn sgr_report_uses_the_selected_display() {
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[3;38;5;10m\x1b[2$~\x1b[1$}\x1b[1;38;5;11m\x1bP$qm\x1b\\");
-    assert_eq!(term.take_pending_output(), b"\x1bP1$r0;1;38;5;11m\x1b\\");
+    assert_eq!(term.take_pending_output(), b"\x1bP1$r0;1;93m\x1b\\");
     term.process(b"\x1b[0$}\x1bP$qm\x1b\\");
-    assert_eq!(term.take_pending_output(), b"\x1bP1$r0;3;38;5;10m\x1b\\");
+    assert_eq!(term.take_pending_output(), b"\x1bP1$r0;3;92m\x1b\\");
+    term.process(b"\x1b[0;1;31;107;58;5;2m\x1bP$qm\x1b\\");
+    assert_eq!(
+        term.take_pending_output(),
+        b"\x1bP1$r0;1;31;107;58;5;2m\x1b\\"
+    );
 }
 
 pub(crate) fn restore_deccir(

@@ -195,7 +195,7 @@ impl TerminalModes {
         Self {
             mouse_tracking: MouseTracking::Off,
             mouse_encoding: MouseEncoding::Default,
-            alternate_scroll: false,
+            alternate_scroll: true,
             pointer: cursor_icon::CursorIcon::Default,
             keyboard_locked: false,
             local_echo: false,

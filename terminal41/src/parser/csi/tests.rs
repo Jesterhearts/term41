@@ -101,6 +101,20 @@ fn alternate_entry_preserves_position_and_restore_keeps_the_saved_slot() {
 }
 
 #[test]
+fn raw_c1_requires_eight_bit_controls_in_utf8() {
+    let input = b"A\x9b2;3HB\x1b G\x9b2;3HX\x1b[6n";
+    for size in [1, input.len()] {
+        let mut term = TestTerm::new_80x24();
+        for part in input.chunks(size) {
+            term.process(part);
+        }
+        assert_eq!(term.row_text(0).trim_end(), "A\u{fffd}2;3HB");
+        assert_eq!(term.row_text(1).trim_end(), "  X");
+        assert_eq!(term.effects.host_bytes, b"\x9b2;4R");
+    }
+}
+
+#[test]
 fn invalid_parameters_and_encoded_c1_do_not_move_the_cursor() {
     let input = b"A\x1b[1:2CB\xc2\x9b2;3H\x1b[4:3mX";
     for size in [1, input.len()] {

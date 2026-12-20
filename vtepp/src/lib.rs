@@ -1199,7 +1199,7 @@ impl<'a> Iterator for ParseIter<'a> {
 
         loop {
             if let Some(byte) = self.parser.next_utf8_fallback_byte() {
-                return Some(Action::Print8Bit(byte));
+                return Some(self.convert_raw(RawAction::Print8Bit(byte)));
             }
             if let Some(byte) = self.parser.pending_byte.take() {
                 if let Some(raw) = self.parser.process_byte(byte) {
@@ -1345,6 +1345,13 @@ impl<'a> ParseIter<'a> {
     ) -> Action<'a> {
         match raw {
             RawAction::Print(s) => Action::Print(s),
+            // A standalone continuation byte is neither text nor a control
+            // when the application has selected seven-bit controls.
+            RawAction::Print8Bit(0x80..=0x9f)
+                if !self.parser.accept_c1 && self.parser.text_mode == TextMode::Utf8 =>
+            {
+                Action::Print(SmolStr::new_inline("\u{fffd}"))
+            }
             RawAction::Print8Bit(b) => Action::Print8Bit(b),
             RawAction::Execute(b) => Action::Execute(b),
             RawAction::CsiDispatch {
@@ -1883,8 +1890,8 @@ mod tests {
     #[test]
     fn fallback_keeps_buffered_graphic_bytes_across_input_splits() {
         for (input, expected) in [
-            (b"\x80\x9b!".as_slice(), "\u{80}\u{9b}!"),
-            (b"\xe0\x80\x9f!", "\u{e0}\u{80}\u{9f}!"),
+            (b"\x80\x9b!".as_slice(), "\u{fffd}\u{fffd}!"),
+            (b"\xe0\x80\x9f!", "\u{e0}\u{fffd}\u{fffd}!"),
             (b"\xe9\xa0!".as_slice(), "\u{e9}\u{a0}!"),
             (b"\xed\xa0\xaf!", "\u{ed}\u{a0}\u{af}!"),
             ("\u{754c}!".as_bytes(), "\u{754c}!"),

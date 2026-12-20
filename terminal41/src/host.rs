@@ -116,7 +116,7 @@ mod tests {
     fn alternate_scroll_reports_and_restores_independently_of_mouse_modes() {
         let mut term = TestTerm::new_80x24();
         term.process(b"\x1b[?1007$p\x1b[?1007;1000;1006h\x1b[?1007$p\x1b[?1007s");
-        assert_eq!(term.take_pending_output(), b"\x1b[?1007;2$y\x1b[?1007;1$y");
+        assert_eq!(term.take_pending_output(), b"\x1b[?1007;1$y\x1b[?1007;1$y");
         term.process(b"\x1b[?1007l\x1b[?1007$p\x1b[?1007r\x1b[?1049h\x1b[?1007$p");
         assert_eq!(term.take_pending_output(), b"\x1b[?1007;2$y\x1b[?1007;1$y");
         assert_eq!(term.modes.mouse_tracking, MouseTracking::Normal);
