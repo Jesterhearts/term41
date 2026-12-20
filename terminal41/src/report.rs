@@ -835,7 +835,7 @@ fn xtgettcap_value(
     match name {
         "Co" | "colors" => Some(b"256"),
         "TN" | "name" => Some(b"xterm-256color"),
-        "RGB" => Some(b""),
+        "RGB" => Some(b"8"),
         "Ss" => Some(b"\x1b[%p1%d q"),
         "Se" => Some(b"\x1b[ q"),
         "Smulx" => Some(b"\x1b[4:%p1%dm"),
@@ -908,6 +908,16 @@ mod integration_tests {
         let mut term = TestTerm::new(20, 3, 100, 16, 8);
         term.process(b"\x1b[>0q");
         assert_eq!(term.take_pending_output(), b"\x1bP>|term41\x1b\\");
+    }
+
+    #[test]
+    fn xtgettcap_reports_bits_per_rgb_component_and_indexed_color_count() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1bP+q436f;524742;5a5a\x1b\\");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1bP1+r436f=323536;524742=38\x1b\\"
+        );
     }
 
     #[test]
