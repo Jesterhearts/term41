@@ -83,6 +83,8 @@ fn invalid_parameters_and_encoded_c1_do_not_move_the_cursor() {
 #[test]
 fn keyboard_modes_query_save_and_reset() {
     let mut t = TestTerm::new_80x24();
+    t.process(b"\x1b[>4;1m\x1bP$q>4m\x1b\\");
+    assert_eq!(t.take_pending_output(), b"\x1bP1$r>4;1m\x1b\\");
     t.process(b"\x1b[?1035s\x1b[?1035l\x1b[?1035$p\x1b[?1035r\x1b[?1035$p");
     t.process(b"\x1b[>4;2m\x1b[>4;3m\x1b[?4m\x1b[>4n\x1b[?4m");
     assert_eq!(

@@ -693,6 +693,9 @@ fn send_dec_modifier_press(
 ) -> std::io::Result<Option<super::ModifierPress>> {
     let (bytes, release_bytes) = {
         let terminal = target.terminal.lock();
+        if terminal.modes.keyboard_locked {
+            return Ok(None);
+        }
         (
             terminal.dec_modifier_key_report(key, true),
             terminal.dec_modifier_key_report(key, false),

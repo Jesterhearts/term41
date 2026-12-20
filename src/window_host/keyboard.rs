@@ -977,6 +977,8 @@ mod tests {
             ),
             (b"\x1b[>3u", true, b"\x1b[97;5:1uAa|"),
             (b"\x1b[>1u", false, b"\x1b[97;5uAa|"),
+            (b"\x1b[>4;2m\x1b[>1u", false, b"\x1b[97;5uAa|"),
+            (b"\x1b[>4;2m", false, b"\x1b[27;5;97~Aa|"),
             (b"", false, b"\x01Aa|"),
             (
                 b"\x1b[>31u",
@@ -1141,6 +1143,21 @@ mod tests {
         };
         keypad_begin(&mut host);
         host.keyboard.lock_keys = terminal41::KittyKeys::NUM_LOCK;
+        let mut processor = terminal41::TerminalProcessor::new();
+        processor.process_bytes(
+            &mut host.input.endpoints[&tab].terminal.lock(),
+            b"\x1b[?1035l",
+        );
+        press(
+            &mut host,
+            Key::Character("8".into()),
+            KeyCode::Numpad8,
+            KeyLocation::Numpad,
+        );
+        processor.process_bytes(
+            &mut host.input.endpoints[&tab].terminal.lock(),
+            b"\x1b[?1035h",
+        );
         press(
             &mut host,
             Key::Character("8".into()),
@@ -1148,7 +1165,6 @@ mod tests {
             KeyLocation::Numpad,
         );
         host.keyboard.lock_keys = terminal41::KittyKeys::empty();
-        let mut processor = terminal41::TerminalProcessor::new();
         processor.process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b>");
         keypad_up(&mut host);
         processor.process_bytes(
@@ -1160,7 +1176,7 @@ mod tests {
         let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
         assert_eq!(
             capture_pty_input(writer, &mut reader, timeout),
-            b"\x1bOx\x1bOx\x1b[A\x1b[A\x1bOn\x1bOn\x1bOu\x1bOu88\x1b[A\x1b[A\x1b[57419;1:1u\x1b[57419;1:2u\x1b[57419;1:3u\
+            b"\x1bOx\x1bOx\x1b[A\x1b[A\x1bOn\x1bOn\x1bOu\x1bOu\x1bOx\x1bOx88\x1b[A\x1b[A\x1b[57419;1:1u\x1b[57419;1:2u\x1b[57419;1:3u\
               \x1b[1;1:1E\x1b[1;1:2E\x1b[1;1:3E|"
         );
     }

@@ -96,6 +96,10 @@ pub(crate) fn handle_decrqss(
         .filter(|_| screen::status_line_selected(screen));
 
     match selector {
+        b">4m" => {
+            let level = terminal.modes.legacy_keys.modify_other_keys as u8;
+            conformance::write_dcs(out, c1_mode, format_args!("1$r>4;{level}m"));
+        }
         b"m" => {
             // The host can replay this SGR over any current rendition.
             let mut parts = vec!["0".into()];

@@ -894,6 +894,39 @@ mod tests {
     }
 
     #[test]
+    fn iterm_copy_honors_clipboard_denial_and_approval() {
+        for write in [PermissionPolicy::Deny, PermissionPolicy::Ask] {
+            let mut term = osc_terminal(
+                4,
+                2,
+                ClipboardPermissions {
+                    read: PermissionPolicy::Allow,
+                    write,
+                },
+            );
+            term.process(b"\x1b]1337;Copy=:aGVsbG8=\x07\x1b]1337;Copy=:\x07\x1b]1337;Copy=:?\x07");
+            assert_eq!(
+                term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+                Some("")
+            );
+            assert!(term.effects.host_bytes.is_empty());
+            assert_eq!(
+                term.effects.clipboard_requests.len(),
+                usize::from(write == PermissionPolicy::Ask)
+            );
+            if let Some(approval) = term.effects.clipboard_requests.first() {
+                assert_eq!(
+                    approval.request(),
+                    &ClipboardRequest::Write {
+                        kinds: vec![ClipboardKind::Clipboard],
+                        text: "hello".into(),
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn osc_52_ask_write_defers_clipboard_mutation() {
         let mut term = osc_terminal(
             4,
