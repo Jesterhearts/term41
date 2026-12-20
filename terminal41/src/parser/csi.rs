@@ -313,8 +313,18 @@ pub(crate) fn csi_parse<'a>(
                 intermediate: b'?',
                 params,
             },
-            'n' => ParsedCsiAction::PrivateDeviceStatusReport {
-                selector: first_group_param(&params, 0),
+            'n' => match (params.get(0), params.get(1), params.len()) {
+                (Some(&[selector]), None, 1) => ParsedCsiAction::PrivateDeviceStatusReport {
+                    selector,
+                    request_id: 0,
+                },
+                (Some([63]), Some(&[request_id]), 2) => {
+                    ParsedCsiAction::PrivateDeviceStatusReport {
+                        selector: 63,
+                        request_id,
+                    }
+                }
+                _ => ParsedCsiAction::Unsupported,
             },
             _ => ParsedCsiAction::Unsupported,
         },
@@ -1165,8 +1175,11 @@ pub(crate) fn csi_apply(
                 pending_output,
             );
         }
-        ParsedCsiAction::PrivateDeviceStatusReport { selector } => {
-            if selector == DsrParameters::Cpr as u16 {
+        ParsedCsiAction::PrivateDeviceStatusReport {
+            selector,
+            request_id,
+        } => match selector {
+            6 => {
                 let (row, col) = cursor_report_position(screen, viewport);
                 let page = screen
                     .page_memory
@@ -1178,15 +1191,17 @@ pub(crate) fn csi_apply(
                     modes.c1_mode,
                     format_args!("?{row};{col};{page}R"),
                 );
-            } else if selector == 25 && feature_permissions.udks.allow() {
-                let status = if udks.locked() { 20 } else { 21 };
-                conformance::write_csi(pending_output, modes.c1_mode, format_args!("?{status}n"));
-            } else if selector == 996 {
-                write_color_scheme_report(pending_output, modes.c1_mode, base_palette.bg);
-            } else if selector == 998 {
-                write_visibility_report(pending_output, modes.c1_mode, state.view_hidden);
             }
-        }
+            996 => write_color_scheme_report(pending_output, modes.c1_mode, base_palette.bg),
+            998 => write_visibility_report(pending_output, modes.c1_mode, state.view_hidden),
+            _ => crate::report::write_device_status(
+                pending_output,
+                modes.c1_mode,
+                state.protocol,
+                selector,
+                request_id,
+            ),
+        },
         ParsedCsiAction::QueryPrivateMode { mode: ps } => {
             let pm =
                 query_private_mode_by_id(modes, screen, on_alt_screen, dec_color, cursor_style, ps);

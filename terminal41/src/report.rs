@@ -780,6 +780,49 @@ pub(crate) fn restore_dectabsr(
     true
 }
 
+pub(crate) fn write_device_status(
+    output: &mut Vec<u8>,
+    c1_mode: C1Mode,
+    protocol: &crate::TerminalProtocolState,
+    selector: u16,
+    request_id: u16,
+) {
+    let status = match selector {
+        15 => "13", // No printer.
+        25 if protocol.can_program_keys() && !protocol.udks.locked() => "20",
+        25 => "21",
+        26 => "27;0;0;0", // Unknown keyboard language, ready, default type.
+        55 => "53",       // No DEC locator.
+        56 => "57;0",
+        62 => {
+            let blocks = if protocol.can_use_macros() {
+                protocol
+                    .macros
+                    .free_blocks(protocol.limits.macro_storage_bytes)
+            } else {
+                0
+            };
+            return conformance::write_csi(output, c1_mode, format_args!("{blocks}*{{"));
+        }
+        63 => {
+            let checksum = if protocol.can_use_macros() {
+                protocol.macros.checksum()
+            } else {
+                0
+            };
+            return conformance::write_dcs(
+                output,
+                c1_mode,
+                format_args!("{request_id}!~{checksum:04X}"),
+            );
+        }
+        75 => "70", // No data integrity error.
+        85 => "83", // Multiple sessions are not configured.
+        _ => return,
+    };
+    conformance::write_csi(output, c1_mode, format_args!("?{status}n"));
+}
+
 pub(crate) fn handle_xtgettcap(
     payload: &[u8],
     c1_mode: C1Mode,

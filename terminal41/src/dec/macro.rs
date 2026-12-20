@@ -8,12 +8,23 @@ pub const MAX_MACRO_ID: u16 = 63;
 pub struct MacroStore {
     definitions: BTreeMap<u16, Vec<u8>>,
     used_bytes: usize,
+    checksum: u16,
 }
 
 impl MacroStore {
     pub fn clear(&mut self) {
-        self.definitions.clear();
-        self.used_bytes = 0;
+        *self = Self::default();
+    }
+
+    pub(crate) fn free_blocks(
+        &self,
+        capacity: usize,
+    ) -> usize {
+        capacity.saturating_sub(self.used_bytes) / 16
+    }
+
+    pub(crate) fn checksum(&self) -> u16 {
+        self.checksum
     }
 
     pub fn define(
@@ -42,6 +53,16 @@ impl MacroStore {
         };
         if delete_existing {
             self.clear();
+        }
+        // DECCKSR is a change detector. Maintain the negative sum of decoded
+        // bytes on writes so repeated queries never scan the macro store.
+        if let Some(old) = self.definitions.get(&id) {
+            for &byte in old {
+                self.checksum = self.checksum.wrapping_add(u16::from(byte));
+            }
+        }
+        for &byte in &bytes {
+            self.checksum = self.checksum.wrapping_sub(u16::from(byte));
         }
         self.used_bytes = retained + bytes.len();
         if bytes.is_empty() {

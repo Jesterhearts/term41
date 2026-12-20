@@ -213,6 +213,7 @@ pub(super) enum ParsedCsiAction<'a> {
     },
     PrivateDeviceStatusReport {
         selector: u16,
+        request_id: u16,
     },
     QueryPrivateMode {
         mode: u16,
@@ -1058,10 +1059,45 @@ mod integration_tests {
             },
         );
         term.process(b"\x1b[?25n");
-        assert_eq!(term.take_pending_output(), b"\x1b[?21n");
+        assert_eq!(term.take_pending_output(), b"\x1b[?20n");
         term.process(b"\x1bP0;0|17/41\x1b\\");
         term.process(b"\x1b[?25n");
-        assert_eq!(term.take_pending_output(), b"\x1b[?20n");
+        assert_eq!(term.take_pending_output(), b"\x1b[?21n");
+    }
+
+    #[test]
+    fn private_dsr_reports_devices_and_hides_denied_features() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?15n\x1b[?25n\x1b[?26n\x1b[?55n\x1b[?56n\x1b[?75n\x1b[?85n");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b[?13n\x1b[?21n\x1b[?27;0;0;0n\x1b[?53n\x1b[?57;0n\x1b[?70n\x1b[?83n"
+        );
+        term.process(b"\x1b G\x9b?62n\x9b?63;42n");
+        assert_eq!(term.take_pending_output(), b"\x9b0*{\x9042!~0000\x9c");
+        term.process(b"\x9b?53n\x9b?15;1n\x9b?63;2;3n\x9b?63:1n\x9b?63;1:2n");
+        assert!(term.take_pending_output().is_empty());
+    }
+
+    #[test]
+    fn macro_reports_follow_decoded_storage_replacement_deletion_and_reset() {
+        let mut term = TestTerm::new_80x24();
+        term.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
+        settings::set_terminal_limits(
+            &mut term.inner.protocol,
+            TerminalLimits {
+                macro_storage_bytes: 32,
+                ..TerminalLimits::default()
+            },
+        );
+        term.process(b"\x1bP1;0;1!z4142\x1b\\\x1b[?62n\x1b[?63;7n");
+        assert_eq!(term.take_pending_output(), b"\x1b[1*{\x1bP7!~FF7D\x1b\\");
+        term.process(b"\x1bP1;0;0!zA\x1b\\\x1b[?63n");
+        assert_eq!(term.take_pending_output(), b"\x1bP0!~FFBF\x1b\\");
+        term.process(b"\x1bP1;0;0!z\x1b\\\x1b[?62n\x1b[?63n");
+        assert_eq!(term.take_pending_output(), b"\x1b[2*{\x1bP0!~0000\x1b\\");
+        term.process(b"\x1bP1;0;0!zABC\x1b\\\x1bc\x1b[?63n");
+        assert_eq!(term.take_pending_output(), b"\x1bP0!~0000\x1b\\");
     }
 
     #[test]

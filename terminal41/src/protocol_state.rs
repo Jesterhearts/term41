@@ -35,6 +35,20 @@ pub struct TerminalProtocolState {
     pub drcs: DrcsStore,
 }
 
+impl TerminalProtocolState {
+    pub(crate) fn can_program_keys(&self) -> bool {
+        self.feature_permissions.udks.allow()
+            && self.limits.udk_storage_bytes > 0
+            && self.limits.decudk_payload_bytes > 0
+    }
+
+    pub(crate) fn can_use_macros(&self) -> bool {
+        self.feature_permissions.macros.allow()
+            && self.limits.macro_storage_bytes > 0
+            && self.limits.macro_invocation_depth > 0
+    }
+}
+
 /// Image-protocol storage and image-id allocation state.
 #[derive(Debug, Default)]
 pub struct TerminalImageState {
