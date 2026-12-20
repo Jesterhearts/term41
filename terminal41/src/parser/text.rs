@@ -46,13 +46,7 @@ pub(crate) fn execute_with_scrollback_policy(
             screen.cursor.col = carriage_return_column(screen);
             screen.last_char = None;
         }
-        AsciiControlBytes::Backspace => {
-            let (left, _) = cursor_tab_columns(screen, viewport);
-            screen.cursor.col = super::visible_cursor_column(screen, viewport)
-                .saturating_sub(1)
-                .max(left);
-            screen.last_char = None;
-        }
+        AsciiControlBytes::Backspace => super::move_backward(screen, viewport, 1),
         AsciiControlBytes::HorizontalTab => {
             let (_, cols) = cursor_tab_columns(screen, viewport);
             screen.cursor.col = next_tab_stop(&screen.tab_stops, screen.cursor.col, cols);

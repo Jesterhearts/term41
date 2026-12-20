@@ -225,6 +225,7 @@ pub struct Screen {
     /// wraps to the next line. When false, the cursor stays at the right
     /// margin and overwrites the last column.
     pub(crate) autowrap: bool,
+    pub(crate) reverse_wrap: bool,
     /// DECCKM (`?1`) - when true, unmodified arrow keys send SS3 form
     /// (ESC O A/B/C/D) instead of CSI form (ESC [ A/B/C/D). Modified
     /// arrows still use the CSI modifier form. Default is false (normal
@@ -320,6 +321,7 @@ impl Screen {
             upss: UserPreferredSupplementalSet::DecSupplemental,
             charset: CharsetState::new(),
             autowrap: true,
+            reverse_wrap: false,
             app_cursor_keys: false,
             attr_change_extent: AttrChangeExtent::Stream,
             app_keypad: false,

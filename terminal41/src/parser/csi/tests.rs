@@ -920,6 +920,52 @@ fn decawm_on_wraps_normally() {
 }
 
 #[test]
+fn reverse_wrap_crosses_soft_breaks_for_bs_and_cub() {
+    for motion in [b"\x08\x08".as_slice(), b"\x1b[2D"] {
+        let mut term = setup_term();
+        term.process(b"\x1b[?45habcdefghijk");
+        term.process(motion);
+        term.process(b"X\x1b[6n");
+        assert_eq!(term.row_text(0), "abcdefghiX");
+        assert_eq!(term.row_text(1), "k         ");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;10R");
+    }
+}
+
+#[test]
+fn reverse_wrap_stops_at_hard_breaks_and_scroll_top() {
+    let mut term = setup_term();
+    term.process(b"\x1b[?45hA\r\n012345678901234567890\x1b[65535D\x1b[6n");
+    assert_eq!(term.take_pending_output(), b"\x1b[2;1R");
+    term.process(b"\x1b[3;4r\x1b[4;1H\x1b[65535D\x1b[6n");
+    assert_eq!(term.take_pending_output(), b"\x1b[3;1R");
+}
+
+#[test]
+fn reverse_wrap_consumes_pending_wrap_and_requires_autowrap() {
+    let mut term = setup_term();
+    term.process(b"\x1b[?45habcdefghij\x1b[DX\x08Yk\x1b[?7l\x08\x08Z");
+    assert_eq!(term.row_text(0), "abcdefghiY");
+    assert_eq!(term.row_text(1), "Z         ");
+}
+
+#[test]
+fn reverse_wrap_can_be_queried_saved_restored_and_reset() {
+    let mut term = setup_term();
+    term.process(b"\x1b[?45$p\x1b[?45h\x1b[?45s\x1b[?45l\x1b[?45$p\x1b[?45r\x1b[?45$p");
+    assert_eq!(
+        term.take_pending_output(),
+        b"\x1b[?45;2$y\x1b[?45;2$y\x1b[?45;1$y"
+    );
+    for reset in [b"\x1b[!p".as_slice(), b"\x1bc"] {
+        term.process(b"\x1b[?45h");
+        term.process(reset);
+        term.process(b"\x1b[?45$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?45;2$y");
+    }
+}
+
+#[test]
 fn ed_from_pending_wrap_erases_last_column() {
     let mut term = setup_term();
     term.process(b"abcdefghij");

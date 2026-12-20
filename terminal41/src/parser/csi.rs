@@ -832,16 +832,7 @@ fn move_main_cursor(
             screen.cursor.col = (screen.cursor.col + u32::from(count.max(1))).min(limit);
         }
         CursorMove::Backward(count) => {
-            let limit = if screen.cursor.col >= screen.left_margin {
-                screen.left_margin
-            } else {
-                0
-            };
-            screen.cursor.col = screen
-                .cursor
-                .col
-                .saturating_sub(u32::from(count.max(1)))
-                .max(limit);
+            super::move_backward(screen, viewport, u32::from(count.max(1)));
         }
         CursorMove::Position { row, col } => {
             let row = u32::from(row.max(1)) - 1;
@@ -998,6 +989,8 @@ pub(crate) fn csi_preparation(action: &ParsedCsiAction<'_>) -> CsiPreparation {
     use CsiPreparation::Resize;
     match action {
         ParsedCsiAction::Main(action) => match action {
+            // CUB needs the pending wrap to count its first step.
+            MainCsiAction::MoveCursor(CursorMove::Backward(_)) => None,
             MainCsiAction::MoveCursor(_)
             | MainCsiAction::EraseInDisplay { .. }
             | MainCsiAction::EraseInLine { .. }
@@ -1351,6 +1344,7 @@ pub(crate) fn csi_apply(
             screen.upss = charset::UserPreferredSupplementalSet::DecSupplemental;
             stash.upss = screen.upss;
             screen.autowrap = true;
+            screen.reverse_wrap = false;
             screen.app_cursor_keys = false;
             screen.attr_change_extent = grid::AttrChangeExtent::Stream;
             screen.app_keypad = false;

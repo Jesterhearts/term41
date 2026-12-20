@@ -155,6 +155,7 @@ fn apply_private_mode(
     let dec_color = &mut *state.colors.dec;
     match mode {
         PrivateMode::Decanm => modes.vt52_mode = !enable,
+        PrivateMode::ReverseWrap => screens.active.reverse_wrap = enable,
         PrivateMode::Deccolm => {
             if state.protocol.feature_permissions.host_resize {
                 apply_deccolm(
@@ -328,6 +329,7 @@ fn is_private_mode_enabled(
         mode::PrivateMode::Decckm => screen.app_cursor_keys,
         mode::PrivateMode::Decom => screen.origin_mode,
         mode::PrivateMode::Decawm => screen.autowrap,
+        mode::PrivateMode::ReverseWrap => screen.reverse_wrap,
         mode::PrivateMode::AllowDeccolm => modes.allow_deccolm,
         mode::PrivateMode::Deccolm => modes.deccolm_saved_cols.is_some(),
         mode::PrivateMode::Decatcum => dec_color.alternate_underline_text,

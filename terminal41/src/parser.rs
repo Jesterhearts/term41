@@ -606,6 +606,7 @@ pub(crate) fn apply_hard_reset_state(
         s.nrc_mode = false;
         s.upss = charset::UserPreferredSupplementalSet::DecSupplemental;
         s.autowrap = true;
+        s.reverse_wrap = false;
         s.app_cursor_keys = false;
         s.attr_change_extent = grid::AttrChangeExtent::Stream;
         s.app_keypad = false;
@@ -691,6 +692,40 @@ pub(crate) fn visible_cursor_column(
         .cursor
         .col
         .min(write::main_print_cols(screen, viewport) - 1)
+}
+
+fn move_backward(
+    screen: &mut Screen,
+    viewport: &Viewport,
+    mut count: u32,
+) {
+    let visible = visible_cursor_column(screen, viewport);
+    let reverse = screen.autowrap && screen.reverse_wrap;
+    // In reverse-wrap mode the first step consumes a pending wrap.
+    if reverse && screen.cursor.col > visible {
+        count -= 1;
+    }
+    screen.cursor.col = visible;
+    screen.last_char = None;
+    while count > 0 {
+        let (left, _) = cursor_tab_columns(screen, viewport);
+        let steps = count.min(screen.cursor.col - left);
+        screen.cursor.col -= steps;
+        count -= steps;
+        if count == 0 || !reverse || screen.cursor.row <= screen.scroll_top {
+            break;
+        }
+        let previous = screen.cursor.row - 1;
+        let index = screen::visible_row_index(screen, viewport, previous);
+        if !screen.grid.rows.get(index).is_some_and(|row| row.wrapped) {
+            break;
+        }
+        screen.cursor.row = previous;
+        screen.cursor.col = screen
+            .right_margin
+            .min(row_display_cols(screen, viewport, previous) - 1);
+        count -= 1;
+    }
 }
 
 fn cursor_tab_columns(
