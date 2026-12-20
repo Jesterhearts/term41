@@ -750,6 +750,80 @@ mod tests {
     }
 
     #[test]
+    fn kitty_clipboard_lists_and_returns_binary_formats_in_request_order() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        let mut term = osc_terminal_with_clipboard();
+        let types = STANDARD.encode("image/png text/html image/x-png image/png");
+        let stream = format!(
+            concat!(
+                "\x1b]5522;type=write\x07",
+                "\x1b]5522;type=walias:mime=aW1hZ2UvcG5n;{}\x07",
+                "\x1b]5522;type=wdata:mime=dGV4dC9odG1s;PGI+\x07",
+                "\x1b]5522;type=wdata:mime=aW1hZ2UvcG5n;AP8A\x07",
+                "\x1b]5522;type=wdata\x07",
+                "\x1b]5522;type=read;Lg==\x07",
+                "\x1b]5522;type=read;{}\x07",
+                "\x1b[5n"
+            ),
+            STANDARD.encode("image/x-png"),
+            types
+        );
+        for bytes in stream.as_bytes().chunks(3) {
+            term.process(bytes);
+        }
+        assert_eq!(
+            term.take_pending_output(),
+            format!(
+                concat!(
+                    "\x1b]5522;type=write:status=DONE\x1b\\",
+                    "\x1b]5522;type=read:status=OK\x1b\\",
+                    "\x1b]5522;type=read:status=DATA:mime=Lg==;{}\x1b\\",
+                    "\x1b]5522;type=read:status=DONE\x1b\\",
+                    "\x1b]5522;type=read:status=OK\x1b\\",
+                    "\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;AP8A\x1b\\",
+                    "\x1b]5522;type=read:status=DATA:mime=dGV4dC9odG1s;PGI+\x1b\\",
+                    "\x1b]5522;type=read:status=DATA:mime={};AP8A\x1b\\",
+                    "\x1b]5522;type=read:status=DONE\x1b\\\x1b[0n"
+                ),
+                STANDARD.encode("text/html image/png image/x-png"),
+                STANDARD.encode("image/x-png")
+            )
+            .as_bytes()
+        );
+        term.clipboard.set(ClipboardKind::Clipboard, "new");
+        term.process(b"\x1b]5522;type=read;aW1hZ2UvcG5n\x07");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b]5522;type=read:status=OK\x1b\\\x1b]5522;type=read:status=DONE\x1b\\"
+        );
+    }
+
+    #[test]
+    fn kitty_clipboard_accepts_more_than_the_osc52_limit() {
+        let mut term = osc_terminal_with_clipboard();
+        term.process(b"\x1b]5522;type=write\x07");
+        let packet = format!(
+            "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;{}\x07",
+            "QUFB".repeat(1024)
+        );
+        for _ in 0..342 {
+            term.process(packet.as_bytes());
+        }
+        term.process(b"\x1b]5522;type=wdata\x07");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b]5522;type=write:status=DONE\x1b\\"
+        );
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).unwrap().len(),
+            342 * 3072
+        );
+        term.process(b"\x1b]5522;type=read;dGV4dC9wbGFpbg==\x07");
+        assert!(term.take_pending_output().len() > 1024 * 1024);
+    }
+
+    #[test]
     fn kitty_clipboard_cancellation_and_invalid_data_preserve_previous_text() {
         let mut term = osc_terminal_with_clipboard();
         term.clipboard.set(ClipboardKind::Clipboard, "old");

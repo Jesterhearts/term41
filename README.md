@@ -96,7 +96,7 @@ individual cell backgrounds transparent.
 | Kitty text sizing protocol                     | Supported   | OSC 66 on the main display: explicit widths, integer and fractional scales, and alignment.                                   |
 | Kitty graphics shared memory (`t=s`)           | Opt-in      | POSIX shared memory on Linux and macOS, named mappings on Windows.                                                           |
 | Kitty graphics temporary-file payloads (`t=t`) | Opt-in      | Requires a file in a temporary directory with `tty-graphics-protocol` in its name.                                           |
-| Kitty clipboard (OSC 5522)                     | Partial     | UTF-8 text, MIME queries, chunked transfers and paste events. Uses the OSC 52 permissions.                                   |
+| Kitty clipboard (OSC 5522)                     | Partial     | MIME queries, multiple formats, chunked transfers and paste events. Uses the OSC 52 permissions.                             |
 | Kitty mouse pointer shapes                     | Unsupported | Reasonable if real applications use it; should stay scoped to terminal content.                                              |
 | Kitty color control (OSC 21)                   | Supported   | Ordered queries, updates, resets, named colors, alpha, visual bell, and seven background opacity rules.                      |
 | Kitty color stack (OSC 30001/30101)            | Supported   | Shares ten slots with xterm push, pop, and report (CSI # P/Q/R).                                                             |
@@ -169,7 +169,7 @@ the same session.
 | Host-triggered desktop notifications           | Unplanned   | Local attention and desktop integration should stay user-controlled.                              |
 | Host-driven tabs/windows/panes/session routing | Unplanned   | Local UI and input routing are not controlled by escape sequences.                                |
 | Arbitrary region styling extensions            | Unplanned   | Retroactive host styling makes spoofing and text ownership harder to reason about.                |
-| Rich non-text clipboard data                   | Unplanned   | Non-text clipboard formats expand local-integration and parser surface.                           |
+| Rich non-text clipboard data                   | Partial     | Wayland data control and the in-memory clipboard support arbitrary MIME formats.                  |
 | Hierarchical context signalling                | Unsupported | `OSC 3008` context markers emitted by systemd tools.                                              |
 | Glyph Protocol                                 | Unsupported | Interesting fit for session-local PUA glyphs once adoption stabilizes.                            |
 
@@ -410,13 +410,16 @@ the read is canceled. OSC 52 writes accept up to 1 MiB of base64 text, including
 accept up to 1 MiB of clipboard text before encoding. Larger writes are ignored. Larger reads return
 an empty reply and ring the bell. These limits also apply when you allow access without a prompt.
 
-OSC 5522 uses the same permissions and size limits. It accepts `text/plain` and
-`text/plain;charset=utf-8`, including plain text offered alongside other formats. It rejects writes
-without a supported representation. The text backend lists `text/plain` without reading clipboard
-contents. When `CSI ? 5522 h` is active, a terminal paste sends this MIME list instead of the text,
-even if bracketed paste is active. A subsequent read still needs permission. term41 does not issue
-paste passwords or remember credentials. Use `CSI ? 5522 l` to restore normal pasting. If clipboard
-reads are denied, user pastes keep their normal behavior.
+OSC 5522 uses the same permissions. It accepts up to 64 MiB of decoded data across 32 formats
+(including aliases). Wayland data control and the in-memory clipboard support arbitrary MIME
+formats. Other system backends offer plain text and can also transfer HTML on the regular clipboard
+where supported. They list only plain text and use the supported representations from a mixed write.
+A write with no supported format fails. Listing formats does not prompt for access.
+
+When `CSI ? 5522 h` is active, a terminal paste sends a MIME list instead of the text, even if
+bracketed paste is active. A subsequent read still needs permission. term41 does not issue paste
+passwords or remember credentials. Use `CSI ? 5522 l` to restore normal pasting. If clipboard reads
+are denied, user pastes keep their normal behavior.
 
 The terminal limits titles, directory reports, hyperlinks, and text sizing commands to 16 KiB. Most
 other OSC metadata has a 128 KiB limit. Bulk image data retains the 32 MiB parser ceiling. The

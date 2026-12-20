@@ -1,9 +1,15 @@
-//! Kitty OSC 5522 framing. Only the UTF-8 representation can cross the
-//! platform text clipboard boundary.
+//! Kitty OSC 5522 framing and bounded assembly of MIME representations.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use clip41::ClipboardKind;
+use clip41::mime::Formats;
+use clip41::mime::MAX_BYTES;
+use clip41::mime::MAX_TYPES;
+use clip41::mime::Operation;
+use clip41::mime::{
+    self,
+};
 use config41::PermissionPolicy;
 use utils41::Instant;
 
@@ -11,15 +17,11 @@ use crate::C1Mode;
 use crate::Terminal;
 use crate::TerminalEffects;
 use crate::conformance::write_osc;
-use crate::io::clipboard::ClipboardRequest;
 use crate::io::clipboard::{
     self,
 };
 use crate::processing::PAYLOAD_IDLE_TIMEOUT;
 
-const TEXT: &str = "text/plain";
-const UTF8: &str = "text/plain;charset=utf-8";
-const MAX_TYPES: usize = 32;
 const MAX_PACKET: usize = 4096_usize.div_ceil(3) * 4;
 
 #[derive(Debug, Clone)]
@@ -27,7 +29,6 @@ pub(crate) struct Reply {
     mode: C1Mode,
     id: String,
     operation: &'static str,
-    mime: &'static str,
     primary: bool,
 }
 
@@ -47,20 +48,22 @@ impl Reply {
     pub(crate) fn read(
         &self,
         out: &mut Vec<u8>,
-        data: &[u8],
+        parts: &Formats,
     ) {
         self.status(out, if self.primary { "OK:loc=primary" } else { "OK" });
-        let mime = STANDARD.encode(self.mime);
-        for chunk in data.chunks(4096) {
-            write_osc(
-                out,
-                self.mode,
-                format_args!(
-                    "5522;type=read:status=DATA{}:mime={mime};{}",
-                    self.id,
-                    STANDARD.encode(chunk)
-                ),
-            );
+        for (name, data) in parts {
+            let mime = STANDARD.encode(name);
+            for chunk in data.chunks(4096) {
+                write_osc(
+                    out,
+                    self.mode,
+                    format_args!(
+                        "5522;type=read:status=DATA{}:mime={mime};{}",
+                        self.id,
+                        STANDARD.encode(chunk)
+                    ),
+                );
+            }
         }
         self.status(out, "DONE");
     }
@@ -76,9 +79,8 @@ pub(crate) fn paste_event(
         id: String::new(),
         operation: "read",
         primary: kind == ClipboardKind::Primary,
-        mime: ".",
     };
-    reply.read(&mut out, TEXT.as_bytes());
+    reply.read(&mut out, &vec![(".".into(), mime::TEXT.as_bytes().into())]);
     out
 }
 
@@ -89,18 +91,12 @@ pub(crate) struct Transfer {
     reply: Reply,
     encoded: usize,
     parts: Vec<(String, Vec<u8>)>,
-    text_alias: Option<String>,
+    aliases: Vec<(String, String)>,
 }
 
 fn decode(value: &[u8]) -> Result<String, &'static str> {
     let bytes = STANDARD.decode(value).map_err(|_| "EINVAL")?;
     String::from_utf8(bytes).map_err(|_| "EINVAL")
-}
-
-fn text_type(mime: &str) -> Option<&'static str> {
-    [TEXT, UTF8]
-        .into_iter()
-        .find(|name| name.eq_ignore_ascii_case(mime))
 }
 
 impl Transfer {
@@ -109,25 +105,32 @@ impl Transfer {
         packet: Packet<'_>,
     ) -> Result<(), &'static str> {
         let mime = decode(packet.mime.ok_or("EINVAL")?)?;
-        if mime.is_empty() || mime.len() > 256 || !mime.bytes().all(|b| b.is_ascii_graphic()) {
+        if !mime::valid_name(&mime) {
             return Err("EINVAL");
         }
-        self.encoded += packet.payload.len();
-        if self.encoded > osc41::MAX_ENCODED_WRITE_BYTES || packet.payload.len() > MAX_PACKET {
+        if packet.payload.len() > MAX_PACKET {
             return Err("EFBIG");
         }
         self.deadline = Instant::now() + PAYLOAD_IDLE_TIMEOUT;
         if packet.action == b"walias" {
-            if decode(packet.payload)?
-                .split_ascii_whitespace()
-                .any(|name| text_type(name).is_some())
-            {
-                self.text_alias = Some(mime);
+            for alias in decode(packet.payload)?.split_ascii_whitespace() {
+                if !mime::valid_name(alias) {
+                    return Err("EINVAL");
+                }
+                if self.aliases.len() + self.parts.len() >= MAX_TYPES {
+                    return Err("EFBIG");
+                }
+                self.aliases.push((mime.clone(), alias.into()));
             }
             return Ok(());
         }
+        self.encoded += packet.payload.len();
+        // Padding is per representation, not per packet.
+        if self.encoded > MAX_BYTES.div_ceil(3) * 4 + 4 * MAX_TYPES {
+            return Err("EFBIG");
+        }
         if !self.parts.last().is_some_and(|(last, _)| *last == mime) {
-            if self.parts.len() >= MAX_TYPES {
+            if self.parts.len() + self.aliases.len() >= MAX_TYPES {
                 return Err("EFBIG");
             }
             if self.parts.iter().any(|(other, _)| *other == mime) {
@@ -144,18 +147,28 @@ impl Transfer {
         Ok(())
     }
 
-    fn finish(&self) -> Result<ClipboardRequest, &'static str> {
-        let mut text = None;
-        for (mime, payload) in &self.parts {
+    fn finish(&mut self) -> Result<Operation, &'static str> {
+        let mut parts = Formats::new();
+        let mut remaining = MAX_BYTES;
+        for (mime, payload) in self.parts.drain(..) {
             let bytes = STANDARD.decode(payload).map_err(|_| "EINVAL")?;
-            if text_type(mime).is_some() || self.text_alias.as_ref() == Some(mime) {
-                text = Some(String::from_utf8(bytes).map_err(|_| "EINVAL")?);
-            }
+            remaining = remaining.checked_sub(bytes.len()).ok_or("EFBIG")?;
+            parts.push((mime, bytes.into()));
         }
-        Ok(ClipboardRequest::Write {
-            kinds: vec![self.kind],
-            text: text.ok_or("ENOSYS")?,
-        })
+        let originals = parts.len();
+        for (target, alias) in self.aliases.drain(..) {
+            if parts.iter().any(|(n, _)| *n == alias) {
+                return Err("EINVAL");
+            }
+            let (_, data) = parts[..originals]
+                .iter()
+                .find(|(n, _)| *n == target)
+                .ok_or("EINVAL")?;
+            remaining = remaining.checked_sub(data.len()).ok_or("EFBIG")?;
+            parts.push((alias, data.clone()));
+        }
+        let operation = Operation::Write(parts);
+        operation.valid().then_some(operation).ok_or("EINVAL")
     }
 }
 
@@ -226,7 +239,9 @@ pub(super) fn apply(
         }
         if packet.action == b"wdata" && packet.mime.is_none() && packet.payload.is_empty() {
             match transfer.finish() {
-                Ok(request) => clipboard::submit_kitty(term, effects, request, transfer.reply),
+                Ok(operation) => {
+                    clipboard::submit_kitty(term, effects, transfer.kind, operation, transfer.reply)
+                }
                 Err(status) => transfer.reply.status(out, status),
             }
         } else if let Err(status) = transfer.append(packet) {
@@ -245,12 +260,11 @@ pub(super) fn apply(
         b"read" => ("read", permissions.read),
         _ => return,
     };
-    let mut reply = Reply {
+    let reply = Reply {
         mode,
         operation,
         id: packet.id,
         primary: packet.location == b"primary",
-        mime: ".",
     };
     let kind = match packet.location {
         b"" | b"clipboard" => ClipboardKind::Clipboard,
@@ -270,26 +284,32 @@ pub(super) fn apply(
             reply,
             encoded: 0,
             parts: Vec::new(),
-            text_alias: None,
+            aliases: Vec::new(),
         });
         return;
     }
     let Ok(types) = decode(packet.payload) else {
         return;
     };
-    if types == "." {
-        // This is the fixed set offered by the text backend. No clipboard
-        // data is read until an application asks for a representation.
-        return reply.read(out, TEXT.as_bytes());
-    }
-    let Some(mime) = types.split_ascii_whitespace().find_map(text_type) else {
-        return reply.read(out, &[]);
+    let operation = if types == "." {
+        Operation::List
+    } else {
+        let mut names = Vec::new();
+        for name in types.split_ascii_whitespace() {
+            if !mime::valid_name(name) {
+                return;
+            }
+            if !names.iter().any(|n| n == name) {
+                if names.len() >= MAX_TYPES {
+                    return;
+                }
+                names.push(name.to_owned());
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        Operation::Read(names)
     };
-    reply.mime = mime;
-    let request = ClipboardRequest::Read {
-        kind,
-        response_selector: Vec::new(),
-        c1_mode: mode,
-    };
-    clipboard::submit_kitty(term, effects, request, reply);
+    clipboard::submit_kitty(term, effects, kind, operation, reply);
 }
