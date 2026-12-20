@@ -26,7 +26,14 @@ use arboard::Error;
 use crate::ClipboardImage;
 use crate::ClipboardKind;
 use crate::get_real;
+use crate::mime::Formats;
+use crate::mime::Operation;
+use crate::mime::{
+    self,
+};
 use crate::set_real;
+mod formats;
+pub(super) use formats::native_formats;
 
 #[cfg(windows)]
 mod windows;
@@ -35,7 +42,7 @@ mod windows;
 const NATIVE_WORKER_MEMORY_LIMIT: usize = 768 * 1024 * 1024;
 
 const WORKER_ARG: &str = "--internal-clipboard-worker";
-const TEXT_FRAME_LIMIT: usize = 64 * 1024 * 1024;
+const TEXT_FRAME_LIMIT: usize = mime::MAX_BYTES + 2;
 const IMAGE_REPLY_HEADER_BYTES: usize = 1 + 2 * size_of::<u32>();
 const FRAME_LIMIT: usize = crate::MAX_CLIPBOARD_IMAGE_BYTES + IMAGE_REPLY_HEADER_BYTES;
 const PING: u8 = 0;
@@ -43,6 +50,7 @@ const READ_TEXT: u8 = 1;
 const WRITE_TEXT: u8 = 2;
 const READ_IMAGE: u8 = 3;
 const SHUTDOWN: u8 = 4;
+const FORMATS: u8 = 5;
 const OK: u8 = 0;
 const UNAVAILABLE: u8 = 1;
 const BACKEND_FAILED: u8 = 2;
@@ -504,6 +512,11 @@ fn run_request(
     let mut response = vec![OK];
     match request {
         [PING] => {}
+        [FORMATS, selection, action, body @ ..] => {
+            let operation = formats::decode_operation(*action, body)?;
+            let parts = native_formats(clipboard, decode_selection(*selection), operation)?;
+            formats::encode(&parts, &mut response);
+        }
         [READ_TEXT, selection] => {
             let text = get_real(clipboard, decode_selection(*selection))?;
             if text.len() > TEXT_FRAME_LIMIT - 1 {

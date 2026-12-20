@@ -9,7 +9,8 @@ log.workspace     = true
 utils41.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { workspace = true, features = ["event", "fs", "process"], optional = true }
+rustix          = { workspace = true, features = ["event", "fs", "process"], optional = true }
+wl-clipboard-rs = { version = "0.9.5", optional = true }
 
 [target."cfg(windows)".dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"], optional = true }
@@ -17,7 +18,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Securit
 [features]
 default              = ["system-clipboard"]
 system-clipboard     = ["dep:arboard", "dep:rustix", "dep:windows-sys"]
-wayland-data-control = ["arboard?/wayland-data-control", "system-clipboard"]
+wayland-data-control = ["arboard?/wayland-data-control", "dep:wl-clipboard-rs", "system-clipboard"]
 
 [lints]
 workspace = true

@@ -29,6 +29,7 @@ mod worker_process;
 pub use worker_process::configure_platform_worker;
 
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+pub mod mime;
 #[cfg(feature = "system-clipboard")]
 pub use worker_process::run_platform_worker;
 
@@ -194,9 +195,19 @@ pub fn pending_write_deadline() -> Option<utils41::Instant> {
 struct Selections {
     clipboard: Arc<String>,
     primary: Arc<String>,
+    formats: [mime::Formats; 2],
 }
 
 impl Selections {
+    fn set_text(
+        &mut self,
+        kind: ClipboardKind,
+        text: Arc<String>,
+    ) {
+        self.formats[kind as usize].clear();
+        *self.slot(kind) = text;
+    }
+
     fn slot(
         &mut self,
         kind: ClipboardKind,
@@ -265,7 +276,10 @@ impl Clipboard {
                 }
             }
             Backend::InMemory(selections) => {
-                *selections.lock().unwrap().slot(kind) = Arc::new(text.to_owned());
+                selections
+                    .lock()
+                    .unwrap()
+                    .set_text(kind, Arc::new(text.to_owned()));
             }
         }
     }
@@ -416,7 +430,10 @@ impl Clipboard {
                 }
             }
             Backend::InMemory(selections) => {
-                *selections.lock().unwrap().slot(ClipboardKind::Primary) = Arc::new(text);
+                selections
+                    .lock()
+                    .unwrap()
+                    .set_text(ClipboardKind::Primary, Arc::new(text));
             }
         }
     }
@@ -472,7 +489,7 @@ impl Clipboard {
                     let mut selections = selections.lock().unwrap();
                     let text = Arc::new(write.text);
                     for kind in write.kinds {
-                        *selections.slot(kind) = text.clone();
+                        selections.set_text(kind, text.clone());
                     }
                 }
                 if let Some(completed) = write.completed {

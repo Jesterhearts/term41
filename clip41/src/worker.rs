@@ -32,9 +32,13 @@ thread_local! {
 
 type Reply<T> = SyncSender<Result<T, arboard::Error>>;
 type TextCallback = Box<dyn FnOnce(Option<String>) + Send>;
+use crate::mime::Operation;
+use crate::mime::Response;
+type FormatCallback = Box<dyn FnOnce(Response) + Send>;
 pub(super) type ReadWake = Box<dyn FnOnce() + Send>;
 
 enum Request {
+    Formats(ClipboardKind, Operation, FormatCallback, Instant),
     GetText(ClipboardKind, Reply<String>, Option<ReadWake>, Instant),
     ReadText(ClipboardKind, TextCallback, Instant),
     SetText(ClipboardKind, String, Reply<()>, Instant),
@@ -48,6 +52,9 @@ enum Request {
 impl Request {
     fn write_info(&self) -> Option<WriteInfo> {
         let (kinds, deadline) = match self {
+            Self::Formats(kind, Operation::Write(_), _, deadline) => {
+                (std::slice::from_ref(kind), deadline)
+            }
             Self::SetText(kind, _, _, deadline) => (std::slice::from_ref(kind), deadline),
             Self::SetSelections(write, deadline) => (write.kinds.as_slice(), deadline),
             Self::SetPrimarySelection(_, deadline) => (&[ClipboardKind::Primary][..], deadline),
@@ -208,6 +215,64 @@ impl PlatformClipboard {
 }
 
 impl WorkerBackend {
+    fn formats(
+        &mut self,
+        kind: ClipboardKind,
+        operation: Operation,
+        deadline: Instant,
+    ) -> Response {
+        if Instant::now() >= deadline {
+            return Response::Failed;
+        }
+        let writing = matches!(operation, Operation::Write(_));
+        if let Operation::Write(parts) = &operation
+            && parts.len() == 1
+            && crate::mime::is_text(&parts[0].0)
+        {
+            let text = std::str::from_utf8(&parts[0].1).expect("validated text");
+            return self
+                .set(kind, text, deadline)
+                .map(Response::Written)
+                .unwrap_or(Response::Failed);
+        }
+        if let Operation::Read(names) = &operation
+            && names.len() == 1
+            && crate::mime::is_text(&names[0])
+        {
+            return match self.get_before(kind, false, deadline) {
+                Ok(text) if text.len() <= crate::mime::MAX_BYTES => {
+                    Response::Data(vec![(names[0].clone(), text.into_bytes().into())])
+                }
+                Err(arboard::Error::ContentNotAvailable) => Response::Data(vec![]),
+                _ => Response::Failed,
+            };
+        }
+        self.reconnect(deadline);
+        let result = match &mut self.clipboard {
+            Some(PlatformClipboard::Process(cb)) => cb.formats(kind, operation, deadline),
+            Some(PlatformClipboard::Direct(cb)) => {
+                super::worker_process::native_formats(cb, kind, operation)
+            }
+            None => Err(arboard::Error::ClipboardNotSupported),
+        };
+        self.release_failed_worker();
+        if writing {
+            let index = selection_index(kind);
+            self.write_outcomes[index] = Some(if result.is_ok() {
+                self.fallback[index] = FallbackText::System;
+                WriteOutcome::System
+            } else {
+                WriteOutcome::Failed
+            });
+        }
+        match result {
+            Ok(_) if writing => Response::Written(WriteOutcome::System),
+            Ok(data) => Response::Data(data),
+            Err(arboard::Error::ClipboardNotSupported) => Response::Unsupported,
+            Err(_) => Response::Failed,
+        }
+    }
+
     fn fallback_text(
         &self,
         kind: ClipboardKind,
@@ -421,6 +486,14 @@ fn run(
             }
         }
         match request {
+            Request::Formats(kind, operation, callback, deadline) => {
+                let result = backend.formats(kind, operation, deadline);
+                if matches!(result, Response::Written(_)) {
+                    note_copy(after_write, kind);
+                }
+                next = finish_request(&idle, after_write);
+                complete_callback(callback, result);
+            }
             Request::GetText(kind, reply, wake, deadline) => {
                 let result = backend.get_before(kind, ordered_after_copy, deadline);
                 next = finish_request(&idle, after_write);
@@ -490,8 +563,16 @@ fn apply_copy(
     deadline: Instant,
 ) -> Result<WriteOutcome, arboard::Error> {
     let outcome = backend.set(kind, text, deadline)?;
+    note_copy(_after_write, kind);
+    Ok(outcome)
+}
+
+fn note_copy(
+    _after_write: &Mutex<AfterWrite>,
+    _kind: ClipboardKind,
+) {
     #[cfg(target_os = "linux")]
-    if kind == ClipboardKind::Clipboard {
+    if _kind == ClipboardKind::Clipboard {
         // An image read started before this copy cannot invalidate its text.
         let mut state = _after_write.lock().unwrap();
         state.raw_image = match state.raw_image {
@@ -499,7 +580,6 @@ fn apply_copy(
             RawImageState::Idle | RawImageState::Observed => RawImageState::Idle,
         };
     }
-    Ok(outcome)
 }
 
 fn complete_callback<T>(
@@ -717,6 +797,20 @@ fn check_blocking_request() -> Result<(), String> {
         return Err("cannot wait for a clipboard request on the clipboard worker".to_owned());
     }
     Ok(())
+}
+
+pub(super) fn submit_formats(
+    worker: &ClipboardWorker,
+    kind: ClipboardKind,
+    operation: Operation,
+    deadline: Instant,
+    callback: FormatCallback,
+) -> bool {
+    send(
+        worker,
+        Request::Formats(kind, operation, callback, deadline),
+    )
+    .is_ok()
 }
 
 pub(super) fn get_text(
