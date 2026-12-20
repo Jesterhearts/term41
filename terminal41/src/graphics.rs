@@ -1104,12 +1104,62 @@ mod tests {
     }
 
     #[test]
-    fn kitty_shared_memory_query_is_explicitly_unsupported() {
+    fn kitty_shared_memory_query_is_disabled_by_default() {
         let mut term = TestTerm::new_80x24();
 
         term.process(b"\x1b_Ga=q,t=s,i=7;AAAA\x1b\\");
 
         assert_eq!(term.take_pending_output(), b"\x1b_Gi=7;ENOTSUP\x1b\\");
+    }
+
+    #[test]
+    fn temporary_media_feature_queries_follow_both_gates() {
+        let mut term = TestTerm::new_80x24();
+        for medium in ['s', 't'] {
+            let query = format!("\x1b_Ga=q,e=T,i=7,t={medium}\x1b\\");
+            for (enabled, policy) in [
+                (false, config41::PermissionPolicy::Allow),
+                (true, config41::PermissionPolicy::Deny),
+                (true, config41::PermissionPolicy::Ask),
+            ] {
+                let permissions = &mut term.protocol.feature_permissions;
+                permissions.kitty_graphics_temporary_media = enabled;
+                permissions.kitty_graphics_files = policy;
+                term.process(query.as_bytes());
+                let supported = enabled
+                    && policy != config41::PermissionPolicy::Deny
+                    && cfg!(feature = "native-session")
+                    && image41::kitty::TEMPORARY_FILE_TRANSMISSION_SUPPORTED;
+                let option = if supported {
+                    format!(",t={medium}")
+                } else {
+                    String::new()
+                };
+                assert_eq!(
+                    term.take_pending_output(),
+                    format!("\x1b_Gi=7,e=T{option};OK\x1b\\").as_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_temporary_transfers_never_reach_the_host() {
+        let mut term = TestTerm::new_80x24();
+        term.protocol
+            .feature_permissions
+            .kitty_graphics_temporary_media = true;
+        for params in [
+            "t=shm",
+            "t=t,t=s",
+            "t=s,O=-1",
+            "t=s,S=4294967296",
+            "t=s,O=0,O=1",
+        ] {
+            term.process(format!("\x1b_Ga=T,i=7,{params};L3Rlc3Q=\x1b\\").as_bytes());
+            assert_eq!(term.take_pending_output(), b"\x1b_Gi=7;EINVAL\x1b\\");
+            assert!(term.effects.kitty_file_requests.is_empty());
+        }
     }
 
     #[test]

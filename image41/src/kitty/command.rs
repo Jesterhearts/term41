@@ -18,9 +18,8 @@ pub struct KittyCommand {
     /// `f` - pixel format: 24 (RGB), 32 (RGBA, default), 100 (PNG by spec;
     /// term41 also accepts JPEG bytes as a compatibility extension).
     pub format: u32,
-    /// `t` - transmission medium: `d` direct, `f` file, `t` temp file.
-    /// The kitty protocol also defines `s` for shared memory; term41 parses
-    /// the value but intentionally rejects it in the terminal layer.
+    /// `t` - transmission medium: `d` direct, `f` file, `t` temporary file,
+    /// `s` shared memory. The terminal gates local access separately.
     pub transmission: u8,
     /// `o` - compression: 0 none, `z` zlib.
     pub compression: u8,
@@ -153,6 +152,31 @@ pub fn parse_command(payload: &[u8]) -> KittyCommand {
         }
     }
 
+    // A successful temporary transfer removes its source. Do not turn a
+    // malformed range or an ambiguous medium into a destructive operation.
+    if matches!(cmd.transmission, b't' | b's') {
+        let mut seen = [false; 3];
+        for field in control.split(|&byte| byte == b',') {
+            let mut parts = field.splitn(2, |&b| b == b'=');
+            let key = parts.next().unwrap_or_default();
+            let Some(index) = [b"t", b"S", b"O"]
+                .iter()
+                .position(|&id| id == key.trim_ascii())
+            else {
+                continue;
+            };
+            let value = parts.next().unwrap_or_default();
+            if key.len() != 1
+                || seen[index]
+                || (index == 0 && value.len() != 1)
+                || (index != 0 && parse_decimal_u32(value).is_none())
+            {
+                cmd.action = 0;
+                break;
+            }
+            seen[index] = true;
+        }
+    }
     if cmd.action == b'd' {
         let missing_identity = match cmd.delete.to_ascii_lowercase() {
             b'i' => cmd.image_id == 0,
