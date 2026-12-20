@@ -461,27 +461,38 @@ pub(super) fn apply(
     };
     #[cfg(feature = "native-session")]
     if let Operation::Read(names) = &operation
-        && names.len() == 1
-        && mime::is_text(&names[0])
+        && names.iter().all(|name| mime::is_text(name))
         && packet
             .name
             .is_some_and(|name| decode(name).is_ok_and(|name| !name.is_empty()))
-        && let Some(grant) = term.protocol.paste_grant.take_if(|grant| {
+        && let Some(grant) = term.protocol.paste_grant.as_ref().filter(|grant| {
             grant.kind == kind && packet.password == Some(grant.password.as_bytes())
         })
     {
         if grant.deadline <= Instant::now()
             || grant.foreground.0.process_group() != Some(grant.foreground.1)
         {
+            term.protocol.paste_grant = None;
             return reply.status(out, "EPERM");
         }
+        if term.pending_clipboard_read.is_full() || grant.text.len() * names.len() > MAX_BYTES {
+            return reply.status(out, "EBUSY");
+        }
+        let grant = term
+            .protocol
+            .paste_grant
+            .take()
+            .expect("matched paste grant");
         return clipboard::submit_paste(
             term,
             effects,
             kind,
             reply,
             grant.foreground,
-            vec![(names[0].clone(), grant.text)],
+            names
+                .iter()
+                .map(|name| (name.clone(), grant.text.clone()))
+                .collect(),
         );
     }
     clipboard::submit_kitty(term, effects, kind, operation, reply);

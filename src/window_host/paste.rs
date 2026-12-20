@@ -1170,8 +1170,10 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(password.len(), 44);
-        let query =
-            format!("\x1b]5522;type=read:name=UGFzdGUgZXZlbnQ=:pw={password};dGV4dC9wbGFpbg==\x07");
+        let query = format!(
+            "\x1b]5522;type=read:name=UGFzdGUgZXZlbnQ=:pw={password};\
+             dGV4dC9wbGFpbiB0ZXh0L3BsYWluO2NoYXJzZXQ9dXRmLTg=\x07"
+        );
         let mut processor = terminal41::TerminalProcessor::new();
         let mut terminal = endpoint.terminal.lock();
         terminal.clipboard.set(ClipboardKind::Clipboard, "later");
@@ -1196,6 +1198,8 @@ mod tests {
             concat!(
                 "\x1b]5522;type=read:status=OK\x1b\\",
                 "\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;cHJpdmF0ZSB0ZXh0\x1b\\",
+                "\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbjtjaGFyc2V0PXV0Zi04;\
+                 cHJpdmF0ZSB0ZXh0\x1b\\",
                 "\x1b]5522;type=read:status=DONE\x1b\\|"
             )
             .as_bytes()

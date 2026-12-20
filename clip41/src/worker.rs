@@ -25,6 +25,7 @@ use super::get_real;
 use super::set_real;
 use super::worker_process::ProcessClipboard;
 use crate::mime::Operation;
+use crate::mime::PasteFormats;
 use crate::mime::Response;
 
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
@@ -36,9 +37,11 @@ thread_local! {
 type Reply<T> = SyncSender<Result<T, arboard::Error>>;
 type TextCallback = Box<dyn FnOnce(Option<String>) + Send>;
 type FormatCallback = Box<dyn FnOnce(Response) + Send>;
+type PasteCallback = Box<dyn FnOnce(Option<PasteFormats>) + Send>;
 pub(super) type ReadWake = Box<dyn FnOnce() + Send>;
 
 enum Request {
+    Paste(ClipboardKind, PasteCallback, Instant),
     Formats(ClipboardKind, Operation, FormatCallback, Instant),
     GetText(ClipboardKind, Reply<String>, Option<ReadWake>, Instant),
     ReadText(ClipboardKind, TextCallback, Instant),
@@ -216,16 +219,75 @@ impl PlatformClipboard {
 }
 
 impl WorkerBackend {
+    fn local_formats(
+        &self,
+        kind: ClipboardKind,
+        operation: Operation,
+    ) -> Response {
+        match operation {
+            Operation::List => {
+                Response::Data(crate::mime::list(std::iter::once(crate::mime::TEXT.into())))
+            }
+            Operation::Read(names) => match &self.fallback[selection_index(kind)] {
+                FallbackText::Local(text) => crate::mime::read_selection(names, &[], text),
+                FallbackText::Empty => Response::Data(vec![]),
+                FallbackText::System => Response::Failed,
+            },
+            Operation::Write(_) => Response::Unsupported,
+        }
+    }
+
+    fn paste(
+        &mut self,
+        kind: ClipboardKind,
+        ordered_after_copy: bool,
+        deadline: Instant,
+    ) -> Option<PasteFormats> {
+        let Response::Data(mut parts) =
+            self.formats(kind, Operation::List, ordered_after_copy, deadline)
+        else {
+            return None;
+        };
+        let (_, names) = parts.pop()?;
+        if names.is_empty() {
+            return None;
+        }
+        let mut text = None;
+        if std::str::from_utf8(&names)
+            .ok()?
+            .split_ascii_whitespace()
+            .any(crate::mime::is_text)
+            && let Response::Data(mut parts) = self.formats(
+                kind,
+                Operation::Read(vec![crate::mime::TEXT.into()]),
+                ordered_after_copy,
+                deadline,
+            )
+        {
+            text = parts.pop().map(|(_, data)| data);
+        }
+        Some(PasteFormats { names, text })
+    }
+
     fn formats(
         &mut self,
         kind: ClipboardKind,
         operation: Operation,
+        ordered_after_copy: bool,
         deadline: Instant,
     ) -> Response {
         if Instant::now() >= deadline {
             return Response::Failed;
         }
         let writing = matches!(operation, Operation::Write(_));
+        // A failed or local copy must never expose older system contents.
+        if !writing && ordered_after_copy {
+            match self.write_outcomes[selection_index(kind)] {
+                Some(WriteOutcome::Failed) => return Response::Failed,
+                Some(WriteOutcome::LocalOnly) => return self.local_formats(kind, operation),
+                _ => {}
+            }
+        }
         if let Operation::Write(parts) = &operation
             && parts.len() == 1
             && crate::mime::is_text(&parts[0].0)
@@ -236,22 +298,14 @@ impl WorkerBackend {
                 .map(Response::Written)
                 .unwrap_or(Response::Failed);
         }
-        if let Operation::Read(names) = &operation
-            && names.len() == 1
-            && crate::mime::is_text(&names[0])
-            && !(cfg!(all(target_os = "linux", feature = "wayland-data-control"))
-                && std::env::var_os("WAYLAND_DISPLAY").is_some()
-                && self.clipboard.is_some())
-        {
-            return match self.get_before(kind, false, deadline) {
-                Ok(text) if text.len() <= crate::mime::MAX_BYTES => {
-                    Response::Data(vec![(names[0].clone(), text.into_bytes().into())])
-                }
-                Err(arboard::Error::ContentNotAvailable) => Response::Data(vec![]),
-                _ => Response::Failed,
-            };
+        if !cfg!(target_os = "linux") && kind == ClipboardKind::Primary && !writing {
+            return self.local_formats(kind, operation);
         }
         self.reconnect(deadline);
+        if self.clipboard.is_none() && !writing {
+            return self.local_formats(kind, operation);
+        }
+        let reading = matches!(operation, Operation::Read(_));
         let result = match &mut self.clipboard {
             Some(PlatformClipboard::Process(cb)) => cb.formats(kind, operation, deadline),
             Some(PlatformClipboard::Direct(cb)) => {
@@ -260,6 +314,9 @@ impl WorkerBackend {
             None => Err(arboard::Error::ClipboardNotSupported),
         };
         self.release_failed_worker();
+        if reading && result.as_ref().is_ok_and(|parts| !parts.is_empty()) {
+            self.fallback[selection_index(kind)] = FallbackText::System;
+        }
         if writing {
             let index = selection_index(kind);
             self.write_outcomes[index] = Some(if result.is_ok() {
@@ -490,8 +547,13 @@ fn run(
             }
         }
         match request {
+            Request::Paste(kind, callback, deadline) => {
+                let result = backend.paste(kind, ordered_after_copy, deadline);
+                next = finish_request(&idle, after_write);
+                complete_callback(callback, result);
+            }
             Request::Formats(kind, operation, callback, deadline) => {
-                let result = backend.formats(kind, operation, deadline);
+                let result = backend.formats(kind, operation, ordered_after_copy, deadline);
                 if matches!(result, Response::Written(_)) {
                     note_copy(after_write, kind);
                 }
@@ -649,6 +711,8 @@ fn finish_request(
     };
     drop(state);
     match expired.map(|read| read.request) {
+        Some(Request::Paste(_, callback, _)) => complete_callback(callback, None),
+        Some(Request::Formats(_, _, callback, _)) => complete_callback(callback, Response::Failed),
         Some(Request::ReadText(_, callback, _)) => complete_callback(callback, None),
         Some(Request::GetText(_, reply, wake, _)) => {
             complete_get_text(reply, wake, Err(read_timeout()));
@@ -734,8 +798,10 @@ fn try_admit(
         && state
             .pending_write_deadline()
             .is_some_and(|deadline| now < deadline)
-        && let Request::GetText(kind, _, _, deadline) | Request::ReadText(kind, _, deadline) =
-            &request
+        && let Request::GetText(kind, _, _, deadline)
+        | Request::ReadText(kind, _, deadline)
+        | Request::Paste(kind, _, deadline)
+        | Request::Formats(kind, Operation::Read(_) | Operation::List, _, deadline) = &request
     {
         let deadline = *deadline;
         let selection = selection_index(*kind);
@@ -803,6 +869,15 @@ fn check_blocking_request() -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn paste_formats(
+    worker: &ClipboardWorker,
+    kind: ClipboardKind,
+    deadline: Instant,
+    callback: PasteCallback,
+) -> bool {
+    admit(worker, Request::Paste(kind, callback, deadline), true).is_ok()
+}
+
 pub(super) fn submit_formats(
     worker: &ClipboardWorker,
     kind: ClipboardKind,
@@ -810,9 +885,10 @@ pub(super) fn submit_formats(
     deadline: Instant,
     callback: FormatCallback,
 ) -> bool {
-    send(
+    admit(
         worker,
         Request::Formats(kind, operation, callback, deadline),
+        true,
     )
     .is_ok()
 }
@@ -2112,6 +2188,38 @@ mod tests {
             read.try_recv(),
             Err(mpsc::TryRecvError::Disconnected)
         ));
+    }
+
+    #[test]
+    fn kitty_paste_waits_for_copy_and_keeps_the_local_result() {
+        let (worker, requests, idle) = idle_worker();
+        let kind = ClipboardKind::Clipboard;
+        begin_set_selections(&worker, vec![kind], "copied text".into(), Box::new(|_| {})).unwrap();
+        let (send, receive) = mpsc::channel();
+        assert!(paste_formats(
+            &worker,
+            kind,
+            Instant::now() + REQUEST_TIMEOUT,
+            Box::new(move |paste| send.send(paste).unwrap())
+        ));
+        let Request::SetSelections(write, _) = requests.recv().unwrap() else {
+            panic!("expected copy")
+        };
+        assert!(matches!(receive.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        let Some((Request::Paste(selected, callback, deadline), true)) =
+            finish_request(&idle, &worker.after_write)
+        else {
+            panic!("expected deferred paste")
+        };
+        let mut backend = WorkerBackend::default();
+        backend.fallback[selection_index(kind)] = FallbackText::Local(write.text);
+        backend.write_outcomes[selection_index(kind)] = Some(WriteOutcome::LocalOnly);
+        callback(backend.paste(selected, true, deadline));
+        let paste = receive.recv().unwrap().unwrap();
+        assert_eq!(&*paste.names, b"text/plain");
+        assert_eq!(&*paste.text.unwrap(), b"copied text");
+        backend.write_outcomes[selection_index(kind)] = Some(WriteOutcome::Failed);
+        assert!(backend.paste(kind, true, deadline).is_none());
     }
 
     #[test]

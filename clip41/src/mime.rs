@@ -87,9 +87,9 @@ pub(super) fn list(names: impl Iterator<Item = String>) -> Formats {
     vec![(".".into(), Arc::from(names.as_bytes()))]
 }
 
-fn read_selection(
+pub(super) fn read_selection(
     names: Vec<String>,
-    parts: &Formats,
+    parts: &[(String, Arc<[u8]>)],
     text: &str,
 ) -> Response {
     let mut result = Formats::new();
@@ -123,47 +123,45 @@ impl Clipboard {
         &mut self,
         kind: ClipboardKind,
         deadline: Instant,
-        complete: impl FnOnce(Option<PasteFormats>) + Clone + Send + 'static,
+        complete: impl FnOnce(Option<PasteFormats>) + Send + 'static,
     ) -> bool {
-        let mut clipboard = Self {
-            backend: self.backend.clone(),
-        };
-        self.submit_formats(kind, Operation::List, deadline, move |response| {
-            let Response::Data(mut parts) = response else {
-                return complete(None);
-            };
-            let Some((_, types)) = parts.pop() else {
-                return complete(None);
-            };
-            if types.is_empty() {
-                return complete(None);
+        if Instant::now() >= deadline {
+            return false;
+        }
+        match self.backend.as_ref() {
+            #[cfg(feature = "system-clipboard")]
+            Backend::Real(worker) => {
+                super::worker::paste_formats(worker, kind, deadline, Box::new(complete))
             }
-            if !std::str::from_utf8(&types).is_ok_and(|s| s.split_ascii_whitespace().any(is_text)) {
-                return complete(Some(PasteFormats {
-                    names: types,
-                    text: None,
-                }));
+            Backend::InMemory(selections) => {
+                let mut selections = selections.lock().unwrap();
+                let parts = &selections.formats[kind as usize];
+                let snapshot = if parts.is_empty() {
+                    let text = selections.slot(kind);
+                    PasteFormats {
+                        names: TEXT.as_bytes().into(),
+                        text: (text.len() <= MAX_BYTES).then(|| Arc::from(text.as_bytes())),
+                    }
+                } else {
+                    PasteFormats {
+                        names: parts
+                            .iter()
+                            .map(|(name, _)| name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .into_bytes()
+                            .into(),
+                        text: parts
+                            .iter()
+                            .find(|(name, _)| is_text(name))
+                            .map(|(_, data)| data.clone()),
+                    }
+                };
+                drop(selections);
+                complete(Some(snapshot));
+                true
             }
-            let pending = complete.clone();
-            let names = types.clone();
-            if !clipboard.submit_formats(
-                kind,
-                Operation::Read(vec![TEXT.into()]),
-                deadline,
-                move |response| {
-                    let text = match response {
-                        Response::Data(mut parts) => parts.pop().map(|(_, data)| data),
-                        _ => None,
-                    };
-                    pending(Some(PasteFormats { names, text }));
-                },
-            ) {
-                complete(Some(PasteFormats {
-                    names: types,
-                    text: None,
-                }));
-            }
-        })
+        }
     }
 
     /// Submit an ordered MIME operation. A false return means the worker

@@ -165,6 +165,10 @@ pub(crate) struct ClipboardReads {
 }
 
 impl ClipboardReads {
+    pub(crate) fn is_full(&self) -> bool {
+        self.waiting.len() >= crate::effects::MAX_PERMISSION_REQUESTS
+    }
+
     pub(crate) fn cancel_kitty_write(&mut self) {
         // A new transfer replaces any write still waiting for consent.
         // Leave unrelated replies at the same position in PTY order.
@@ -221,7 +225,7 @@ impl ClipboardReads {
         &mut self,
         request: QueuedClipboardRequest,
     ) -> bool {
-        if self.waiting.len() >= crate::effects::MAX_PERMISSION_REQUESTS {
+        if self.is_full() {
             return false;
         }
         self.waiting.push_back(request);
@@ -575,7 +579,7 @@ pub(crate) fn submit_kitty(
     if policy == PermissionPolicy::Deny {
         return reply.status(&mut output.host_bytes, "EPERM");
     }
-    if reads.waiting.len() >= crate::effects::MAX_PERMISSION_REQUESTS {
+    if reads.is_full() {
         return reply.status(&mut output.host_bytes, "EBUSY");
     }
     if policy == PermissionPolicy::Ask && !matches!(operation, Operation::List) {
@@ -607,9 +611,7 @@ pub(crate) fn submit_paste(
     parts: Formats,
 ) {
     let reads = &mut terminal.pending_clipboard_read;
-    if reads.waiting.len() >= crate::effects::MAX_PERMISSION_REQUESTS {
-        return reply.status(&mut output.host_bytes, "EBUSY");
-    }
+    debug_assert!(!reads.is_full());
     let job = KittyJob {
         reply,
         kind,
