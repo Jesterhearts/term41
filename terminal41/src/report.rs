@@ -881,10 +881,9 @@ pub(crate) fn handle_xtgettcap(
     feature_permissions: &FeaturePermissions,
     output: &mut Vec<u8>,
 ) {
-    // Keep the existing single reply for a batch. An unsupported or denied
-    // capability must not hide other names the application can use.
+    // Some clients parse just one capability per DCS.
     let mut requested = false;
-    let mut report = Vec::new();
+    let start = output.len();
     for encoded_name in payload
         .split(|&b| b == b';')
         .filter(|part| !part.is_empty())
@@ -903,27 +902,20 @@ pub(crate) fn handle_xtgettcap(
             continue;
         };
 
-        if !report.is_empty() {
-            report.push(b';');
-        }
-        report.extend_from_slice(encoded_name);
+        conformance::push_dcs_prefix(output, c1_mode);
+        output.extend_from_slice(b"1+r");
+        output.extend_from_slice(encoded_name);
         // Boolean terminfo capabilities have a name only.
         if !value.is_empty() {
-            report.push(b'=');
-            report.extend_from_slice(hex_encode(value).as_bytes());
+            output.push(b'=');
+            output.extend_from_slice(hex_encode(value).as_bytes());
         }
+        conformance::push_st(output, c1_mode);
     }
 
-    if report.is_empty() {
-        if requested {
-            write_xtgettcap_failure(output, c1_mode);
-        }
-        return;
+    if requested && output.len() == start {
+        write_xtgettcap_failure(output, c1_mode);
     }
-    conformance::push_dcs_prefix(output, c1_mode);
-    output.extend_from_slice(b"1+r");
-    output.extend_from_slice(&report);
-    conformance::push_st(output, c1_mode);
 }
 
 fn modified_key_capability(name: &str) -> Option<String> {
@@ -1164,7 +1156,7 @@ mod integration_tests {
         term.process(b"\x1bP+q436f;524742;5a5a\x1b\\");
         assert_eq!(
             term.take_pending_output(),
-            b"\x1bP1+r436f=323536;524742=38\x1b\\"
+            b"\x1bP1+r436f=323536\x1b\\\x1bP1+r524742=38\x1b\\"
         );
     }
 
@@ -1174,7 +1166,7 @@ mod integration_tests {
         term.process(b"\x1bP+q544E;636F6C6F7273;6B6631\x1b\\");
         assert_eq!(
             term.take_pending_output(),
-            b"\x1bP1+r544E=787465726D2D323536636F6C6F72;636F6C6F7273=323536;6B6631=1B4F50\x1b\\"
+            b"\x1bP1+r544E=787465726D2D323536636F6C6F72\x1b\\\x1bP1+r636F6C6F7273=323536\x1b\\\x1bP1+r6B6631=1B4F50\x1b\\"
         );
     }
 
@@ -1192,7 +1184,7 @@ mod integration_tests {
     fn xtgettcap_reports_flags_modes_and_modified_keys() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1bP+q5463;4245;6B555035;6B663235;6B663633;6B663634\x1b\\");
-        assert_eq!(term.take_pending_output(), b"\x1bP1+r5463;4245=1B5B3F3230303468;6B555035=1B5B313B3541;6B663235=1B5B313B3550;6B663633=1B5B313B3452\x1b\\");
+        assert_eq!(term.take_pending_output(), b"\x1bP1+r5463\x1b\\\x1bP1+r4245=1B5B3F3230303468\x1b\\\x1bP1+r6B555035=1B5B313B3541\x1b\\\x1bP1+r6B663235=1B5B313B3550\x1b\\\x1bP1+r6B663633=1B5B313B3452\x1b\\");
     }
 
     #[test]
@@ -1201,7 +1193,7 @@ mod integration_tests {
         term.process(b"\x1bP+q5a5a;436f;5;FF;;6B6631;6E6F7065\x1b\\");
         assert_eq!(
             term.take_pending_output(),
-            b"\x1bP1+r436f=323536;6B6631=1B4F50\x1b\\"
+            b"\x1bP1+r436f=323536\x1b\\\x1bP1+r6B6631=1B4F50\x1b\\"
         );
 
         term.process(b"\x1bP+q5a5a;6E6F7065\x1b\\");

@@ -473,9 +473,9 @@ status queries report unavailable user-defined keys as locked and unavailable ma
 empty. `CSI ? 62 n` reports free space in 16-byte units. `CSI ? 63 ; Pid n` returns the request ID
 and a four-digit hexadecimal checksum (the negative sum of decoded macro bytes modulo 65536).
 
-XTGETTCAP returns the recognized, permitted names from a batch in one reply, in request order. If
-none of the requested names resolve, it returns `DCS 0+r ST`. `RGB` reports 8 bits per color
-component and `Co` reports 256 indexed colors.
+XTGETTCAP sends a separate reply for each recognized, permitted name in request order. If none of
+the requested names resolve, it returns `DCS 0+r ST`. `RGB` reports 8 bits per color component and
+`Co` reports 256 indexed colors.
 
 XTGETTCAP also reports editing, cursor movement, styling, input modes and modified key sequences.
 Names `kf13` through `kf63` describe modified function keys. Boolean capabilities return the name
