@@ -128,6 +128,8 @@ pub struct HostMouse {
 /// How host-provided text should be pasted into the foreground program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasteMode {
+    /// A user paste from a clipboard selection can trigger a MIME query.
+    Clipboard(clip41::ClipboardKind),
     /// Follow the foreground program's negotiated mode 2004 state.
     Terminal,
     /// Always wrap the text in bracketed-paste markers.
@@ -184,15 +186,14 @@ pub fn apply_host_input(
             );
         }
         HostInput::PasteText { text, mode } => {
-            if terminal.modes.paste_events && matches!(mode, PasteMode::Terminal) {
-                effects.host_bytes = io::clipboard::paste_event(
-                    terminal.modes.c1_mode,
-                    clip41::ClipboardKind::Clipboard,
-                );
+            if let PasteMode::Clipboard(kind) = mode
+                && terminal.paste_events_enabled()
+            {
+                effects.host_bytes = io::clipboard::paste_event(terminal.modes.c1_mode, kind);
                 return effects;
             }
             let bracketed_paste = match mode {
-                PasteMode::Terminal => terminal.modes.bracketed_paste,
+                PasteMode::Terminal | PasteMode::Clipboard(_) => terminal.modes.bracketed_paste,
                 PasteMode::Bracketed => true,
             };
             io::clipboard::paste(

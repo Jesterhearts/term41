@@ -28,6 +28,7 @@ pub(crate) struct Reply {
     id: String,
     operation: &'static str,
     mime: &'static str,
+    primary: bool,
 }
 
 impl Reply {
@@ -47,16 +48,15 @@ impl Reply {
         &self,
         out: &mut Vec<u8>,
         data: &[u8],
-        primary: bool,
     ) {
-        self.status(out, if primary { "OK:loc=primary" } else { "OK" });
+        self.status(out, if self.primary { "OK:loc=primary" } else { "OK" });
         let mime = STANDARD.encode(self.mime);
         for chunk in data.chunks(4096) {
             write_osc(
                 out,
                 self.mode,
                 format_args!(
-                    "5522;type=read:status=DATA:mime={mime}{};{}",
+                    "5522;type=read:status=DATA{}:mime={mime};{}",
                     self.id,
                     STANDARD.encode(chunk)
                 ),
@@ -75,9 +75,10 @@ pub(crate) fn paste_event(
         mode,
         id: String::new(),
         operation: "read",
+        primary: kind == ClipboardKind::Primary,
         mime: ".",
     };
-    reply.read(&mut out, TEXT.as_bytes(), kind == ClipboardKind::Primary);
+    reply.read(&mut out, TEXT.as_bytes());
     out
 }
 
@@ -165,6 +166,7 @@ struct Packet<'a> {
     location: &'a [u8],
     id: String,
     payload: &'a [u8],
+    response: bool,
 }
 
 fn parse(data: &[u8]) -> Packet<'_> {
@@ -179,6 +181,7 @@ fn parse(data: &[u8]) -> Packet<'_> {
             continue;
         };
         match key {
+            b"status" => packet.response = true,
             b"type" => packet.action = value,
             b"mime" => packet.mime = Some(value),
             b"loc" => packet.location = value,
@@ -206,6 +209,10 @@ pub(super) fn apply(
     effects: &mut TerminalEffects,
 ) {
     let packet = parse(data);
+    // A PTY with echo enabled can send our own replies back to us.
+    if packet.response {
+        return;
+    }
     let permissions = &term.protocol.feature_permissions.clipboard;
     let mode = term.modes.c1_mode;
     let out = &mut effects.host_bytes;
@@ -242,6 +249,7 @@ pub(super) fn apply(
         mode,
         operation,
         id: packet.id,
+        primary: packet.location == b"primary",
         mime: ".",
     };
     let kind = match packet.location {
@@ -253,6 +261,9 @@ pub(super) fn apply(
         return reply.status(out, "EPERM");
     }
     if operation == "write" {
+        if packet.mime.is_some() || !packet.payload.is_empty() {
+            return reply.status(out, "EINVAL");
+        }
         term.protocol.kitty_clipboard = Some(Transfer {
             deadline: Instant::now() + PAYLOAD_IDLE_TIMEOUT,
             kind,
@@ -269,10 +280,10 @@ pub(super) fn apply(
     if types == "." {
         // This is the fixed set offered by the text backend. No clipboard
         // data is read until an application asks for a representation.
-        return reply.read(out, TEXT.as_bytes(), false);
+        return reply.read(out, TEXT.as_bytes());
     }
     let Some(mime) = types.split_ascii_whitespace().find_map(text_type) else {
-        return reply.read(out, &[], false);
+        return reply.read(out, &[]);
     };
     reply.mime = mime;
     let request = ClipboardRequest::Read {

@@ -704,6 +704,14 @@ mod tests {
     }
 
     #[test]
+    fn echoed_kitty_clipboard_replies_do_not_start_writes_or_trigger_more_replies() {
+        let mut term = osc_terminal_with_clipboard();
+        term.process(b"\x1b]5522;type=write:status=DONE\x07\x1b]5522;type=read:status=OK\x07\x1b]5522;type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==\x07\x1b]5522;type=read:status=DONE\x07");
+        assert!(term.effects.is_empty());
+        assert!(term.protocol.kitty_clipboard.is_none());
+    }
+
+    #[test]
     fn kitty_clipboard_round_trip_preserves_ids_chunk_boundaries_and_selection() {
         let stream = concat!(
             "\x1b]5522;type=write:loc=primary:id=w\x1b\\",
@@ -731,8 +739,8 @@ mod tests {
                 term.take_pending_output(),
                 concat!(
                     "\x1b]5522;type=write:status=DONE:id=w\x1b\\",
-                    "\x1b]5522;type=read:status=OK:id=r\x1b\\",
-                    "\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==:id=r;aGVsbG8=\x1b\\",
+                    "\x1b]5522;type=read:status=OK:loc=primary:id=r\x1b\\",
+                    "\x1b]5522;type=read:status=DATA:id=r:mime=dGV4dC9wbGFpbg==;aGVsbG8=\x1b\\",
                     "\x1b]5522;type=read:status=DONE:id=r\x1b\\",
                     "\x1b[0n"
                 )
@@ -856,7 +864,7 @@ mod tests {
             &mut term.inner,
             crate::processing::HostInput::PasteText {
                 text: "private",
-                mode: crate::processing::PasteMode::Terminal,
+                mode: crate::processing::PasteMode::Clipboard(ClipboardKind::Clipboard),
             },
         );
         assert_eq!(
@@ -867,6 +875,29 @@ mod tests {
                 "\x1b]5522;type=read:status=DONE\x1b\\"
             )
             .as_bytes()
+        );
+    }
+
+    #[test]
+    fn kitty_events_do_not_replace_rerun_text_or_a_paste_with_reads_denied() {
+        use crate::processing::HostInput;
+        use crate::processing::PasteMode;
+        use crate::processing::apply_host_input;
+        let mut term = osc_terminal_with_clipboard();
+        term.process(b"\x1b[?5522h");
+        let rerun = HostInput::PasteText {
+            text: "ls",
+            mode: PasteMode::Terminal,
+        };
+        assert_eq!(apply_host_input(&mut term.inner, rerun).host_bytes, b"ls");
+        term.protocol.feature_permissions.clipboard.read = PermissionPolicy::Deny;
+        let paste = HostInput::PasteText {
+            text: "hello",
+            mode: PasteMode::Clipboard(ClipboardKind::Clipboard),
+        };
+        assert_eq!(
+            apply_host_input(&mut term.inner, paste).host_bytes,
+            b"hello"
         );
     }
 

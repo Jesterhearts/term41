@@ -26,6 +26,14 @@ use vte_mode41::C1Mode;
 use crate::conformance;
 use crate::osc::kitty_clipboard::Reply as KittyReply;
 
+impl crate::Terminal {
+    /// If programs cannot request clipboard data, keep ordinary user pastes.
+    pub fn paste_events_enabled(&self) -> bool {
+        self.modes.paste_events
+            && self.protocol.feature_permissions.clipboard.read != PermissionPolicy::Deny
+    }
+}
+
 /// Announce the available text representation without disclosing its contents.
 pub fn paste_event(
     mode: C1Mode,
@@ -122,7 +130,8 @@ impl ClipboardReads {
                 {
                     pending.following_replies.take().unwrap_or_default()
                 }
-                QueuedClipboardRequest::KittyWrite(_, pending) => {
+                QueuedClipboardRequest::KittyWrite(_, pending)
+                | QueuedClipboardRequest::Completion(_, pending, _) => {
                     std::mem::take(&mut pending.following)
                 }
                 _ => continue,
@@ -279,7 +288,7 @@ impl ClipboardReplyData {
         match self {
             Self::Bytes(bytes) if output.is_empty() => *output = bytes,
             Self::Bytes(bytes) => output.extend(bytes),
-            Self::Kitty { text, reply } => reply.read(output, text.as_bytes(), false),
+            Self::Kitty { text, reply } => reply.read(output, text.as_bytes()),
             Self::Osc52 {
                 text,
                 selector,
@@ -639,9 +648,16 @@ pub(crate) fn drain_clipboard_read(
     loop {
         let now = Instant::now();
         if let Some(read) = reads.active.take() {
-            let text = if !permitted(&read.request) || now >= read.text.deadline() {
-                None
-            } else if let Poll::Ready(text) = read.text.poll() {
+            if !permitted(&read.request) || now >= read.text.deadline() {
+                let status = if permitted(&read.request) {
+                    "EBUSY"
+                } else {
+                    "EPERM"
+                };
+                fail_clipboard_read(reads, read.request, status, output);
+                continue;
+            }
+            let text = if let Poll::Ready(text) = read.text.poll() {
                 text
             } else {
                 reads.active = Some(read);
@@ -723,13 +739,34 @@ pub(crate) fn drain_clipboard_read(
                 start_clipboard_read(clipboard, reads, request, output);
             }
             QueuedClipboardRequest::Read(request) => {
-                finish_clipboard_read(reads, request, None, output);
+                let status = if permitted(&request) {
+                    "EBUSY"
+                } else {
+                    "EPERM"
+                };
+                fail_clipboard_read(reads, request, status, output);
             }
             QueuedClipboardRequest::Write(request) => {
                 finish_queued_write(clipboard, reads, request, permissions.write, now, output);
             }
             QueuedClipboardRequest::Approval(_) => unreachable!("approval has no nested approval"),
         }
+    }
+}
+
+fn fail_clipboard_read(
+    reads: &mut ClipboardReads,
+    request: QueuedClipboardRead,
+    status: &str,
+    output: &mut crate::TerminalEffects,
+) {
+    if let Some(reply) = request.kitty {
+        let mut bytes = Vec::new();
+        reply.status(&mut bytes, status);
+        output.append_host_bytes(bytes);
+        reads.release_host_replies(request.following_replies, output);
+    } else {
+        finish_clipboard_read(reads, request, None, output);
     }
 }
 
@@ -769,7 +806,7 @@ fn finish_clipboard_read(
                 Some(text) => ClipboardReplyData::Kitty { text, reply },
                 None => {
                     let mut bytes = Vec::new();
-                    reply.status(&mut bytes, "EBUSY");
+                    reply.read(&mut bytes, &[]);
                     ClipboardReplyData::Bytes(bytes)
                 }
             };

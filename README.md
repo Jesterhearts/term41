@@ -415,7 +415,8 @@ OSC 5522 uses the same permissions and size limits. It accepts `text/plain` and
 without a supported representation. The text backend lists `text/plain` without reading clipboard
 contents. When `CSI ? 5522 h` is active, a terminal paste sends this MIME list instead of the text,
 even if bracketed paste is active. A subsequent read still needs permission. term41 does not issue
-paste passwords or remember credentials. Use `CSI ? 5522 l` to restore normal pasting.
+paste passwords or remember credentials. Use `CSI ? 5522 l` to restore normal pasting. If clipboard
+reads are denied, user pastes keep their normal behavior.
 
 The terminal limits titles, directory reports, hyperlinks, and text sizing commands to 16 KiB. Most
 other OSC metadata has a 128 KiB limit. Bulk image data retains the 32 MiB parser ceiling. The
