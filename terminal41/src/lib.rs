@@ -121,6 +121,8 @@ pub use crate::processing::HostMouse;
 pub use crate::processing::PasteMode;
 pub use crate::processing::TerminalProcessor;
 pub use crate::processing::apply_host_input;
+pub use crate::protocol_state::LegacyKeys;
+pub use crate::protocol_state::ModifyOtherKeys;
 pub(crate) use crate::protocol_state::SYNCHRONIZED_UPDATE_TIMEOUT;
 pub use crate::protocol_state::TerminalImageState;
 pub use crate::protocol_state::TerminalModes;

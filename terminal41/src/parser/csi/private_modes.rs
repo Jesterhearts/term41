@@ -50,6 +50,17 @@ pub(super) fn apply_private_modes(
             // cursor using the same slot as ?1048h and ?1048l.
             (PrivateModeOperation::Save, PrivateMode::SaveCursor) => true,
             (PrivateModeOperation::Restore, PrivateMode::SaveCursor) => false,
+            // Preserve the distinction between inherited Meta and explicit reset.
+            (PrivateModeOperation::Save, PrivateMode::AltEscape) => {
+                state.modes.saved_alt_escape = Some(state.modes.legacy_keys.alt_escape);
+                continue;
+            }
+            (PrivateModeOperation::Restore, PrivateMode::AltEscape) => {
+                if let Some(saved) = state.modes.saved_alt_escape {
+                    state.modes.legacy_keys.alt_escape = saved;
+                }
+                continue;
+            }
             (PrivateModeOperation::Save, _) => {
                 let enabled = private_mode_enabled(&state, mode);
                 state.saved_modes.insert(mode, enabled);
@@ -184,6 +195,10 @@ fn apply_private_mode(
         }
         PrivateMode::BracketedPaste => modes.bracketed_paste = enable,
         PrivateMode::AlternateScroll => modes.alternate_scroll = enable,
+        PrivateMode::Decbkm => modes.legacy_keys.backspace_sends_bs = enable,
+        PrivateMode::NumLock => modes.legacy_keys.num_lock = enable,
+        PrivateMode::MetaEscape => modes.legacy_keys.meta_escape = enable,
+        PrivateMode::AltEscape => modes.legacy_keys.alt_escape = Some(enable),
         PrivateMode::FocusReporting => modes.focus_reporting = enable,
         PrivateMode::SynchronizedUpdate => {
             if enable {
@@ -349,6 +364,10 @@ fn is_private_mode_enabled(
         mode::PrivateMode::Utf8Mouse => modes.mouse_encoding == MouseEncoding::Utf8,
         mode::PrivateMode::SgrMouse => modes.mouse_encoding == MouseEncoding::Sgr,
         mode::PrivateMode::AlternateScroll => modes.alternate_scroll,
+        mode::PrivateMode::Decbkm => modes.legacy_keys.backspace_sends_bs,
+        mode::PrivateMode::NumLock => modes.legacy_keys.num_lock,
+        mode::PrivateMode::MetaEscape => modes.legacy_keys.meta_escape,
+        mode::PrivateMode::AltEscape => modes.legacy_keys.alt_escape.unwrap_or(false),
         mode::PrivateMode::UrxvtMouse => modes.mouse_encoding == MouseEncoding::Urxvt,
         mode::PrivateMode::SgrPixelsMouse => modes.mouse_encoding == MouseEncoding::SgrPixels,
         mode::PrivateMode::SaveCursor => screen.saved_cursor.is_some(),

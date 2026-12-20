@@ -207,6 +207,7 @@ pub(super) enum ParsedCsiAction<'a> {
     SelectiveEraseLine {
         mode: u16,
     },
+    ModifyOtherKeys(Option<crate::ModifyOtherKeys>),
     KittyKeyboard {
         intermediate: u8,
         params: BorrowedParams<'a>,

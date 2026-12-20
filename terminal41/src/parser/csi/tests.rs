@@ -9,6 +9,17 @@ use crate::selection::start_rendered_selection;
 use crate::test_support::TestTerm;
 
 #[test]
+fn keyboard_modes_query_save_and_reset() {
+    let mut t = TestTerm::new_80x24();
+    t.process(b"\x1b[?1035s\x1b[?1035l\x1b[?1035$p\x1b[?1035r\x1b[?1035$p");
+    t.process(b"\x1b[>4;2m\x1b[>4;3m\x1b[?4m\x1b[>4n\x1b[?4m");
+    assert_eq!(
+        t.effects.host_bytes,
+        b"\x1b[?1035;2$y\x1b[?1035;1$y\x1b[>4;2m\x1b[>4;0m"
+    );
+}
+
+#[test]
 fn column_edits_stay_inside_the_active_margins() {
     for (edit, expected) in [(b'}', "ABC DEFHIJ"), (b'~', "ABCEFG HIJ")] {
         let mut term = TestTerm::new(10, 4, 0, 16, 8);

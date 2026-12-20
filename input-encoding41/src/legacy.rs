@@ -5,6 +5,43 @@ use winit::keyboard::NamedKey;
 use crate::encode_csi_bytes;
 use crate::encode_ss3_bytes;
 
+/// Encode xterm's non-function keys. Preserve composed text and ordinary
+/// shifted letters, which already carry their Shift in the text itself.
+pub fn modify_other_key(
+    key: &winit::keyboard::Key,
+    mods: ModifiersState,
+    level: terminal41::ModifyOtherKeys,
+    has_control_byte: bool,
+    c1: C1Mode,
+) -> Option<Vec<u8>> {
+    use terminal41::ModifyOtherKeys;
+    use winit::keyboard::Key;
+    let parameter = legacy_modifier_param(mods);
+    if parameter == 0 || level == ModifyOtherKeys::Off {
+        return None;
+    }
+    let code = match key {
+        Key::Character(text) if parameter != 2 && text.chars().count() == 1 => {
+            text.chars().next()? as u32
+        }
+        Key::Named(NamedKey::Space) => 32,
+        Key::Named(NamedKey::Enter) => 13,
+        Key::Named(NamedKey::Tab) => 9,
+        Key::Named(NamedKey::Backspace) => 127,
+        Key::Named(NamedKey::Escape) => 27,
+        _ => return None,
+    };
+    if level == ModifyOtherKeys::ExceptLegacy
+        && (has_control_byte && !mods.shift_key()
+            || parameter == 3
+            || matches!(code, 27 | 127)
+            || code == 9 && parameter == 2)
+    {
+        return None;
+    }
+    Some(encode_csi_bytes(format_args!("27;{parameter};{code}~"), c1))
+}
+
 /// Encode a named key for legacy (non-Kitty) mode, using xterm-style
 /// modifier encoding. Plain keys use standard VT/xterm sequences;
 /// modified keys use the `CSI 1;mod X` (arrows/Home/End) or

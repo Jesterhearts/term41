@@ -87,6 +87,8 @@ pub enum Vt52CursorAddr {
 /// `&mut TerminalModes` instead of five separate parameters.
 #[derive(Debug)]
 pub struct TerminalModes {
+    pub legacy_keys: LegacyKeys,
+    pub(crate) saved_alt_escape: Option<Option<bool>>,
     /// Currently-active mouse tracking mode requested by the app via DECSET.
     pub mouse_tracking: MouseTracking,
     /// Wire encoding used for mouse events.
@@ -152,12 +154,42 @@ pub struct TerminalModes {
     pub vt52_mode: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct LegacyKeys {
+    pub backspace_sends_bs: bool,
+    pub num_lock: bool,
+    pub meta_escape: bool,
+    /// Winit exposes Alt as the traditional Meta key. An explicit Alt
+    /// setting overrides that fallback until the terminal resets.
+    pub alt_escape: Option<bool>,
+    pub modify_other_keys: ModifyOtherKeys,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModifyOtherKeys {
+    Off = 0,
+    ExceptLegacy = 1,
+    All = 2,
+}
+
+impl LegacyKeys {
+    pub const DEFAULT: Self = Self {
+        backspace_sends_bs: false,
+        num_lock: true,
+        meta_escape: true,
+        alt_escape: None,
+        modify_other_keys: ModifyOtherKeys::Off,
+    };
+}
+
 impl TerminalModes {
     pub(crate) fn new() -> Self {
         Self {
             mouse_tracking: MouseTracking::Off,
             mouse_encoding: MouseEncoding::Default,
             alternate_scroll: false,
+            legacy_keys: LegacyKeys::DEFAULT,
+            saved_alt_escape: None,
             bracketed_paste: false,
             focus_reporting: false,
             synchronized_update_since: None,

@@ -35,6 +35,7 @@ use super::paste::legacy_paste_submit_bytes;
 use super::show_toast;
 
 struct KeyboardModes {
+    legacy: terminal41::LegacyKeys,
     kitty: terminal41::KittyFlags,
     app_cursor_keys: bool,
     app_keypad: bool,
@@ -46,6 +47,7 @@ struct KeyboardModes {
 impl KeyboardModes {
     fn capture(terminal: &Terminal) -> Self {
         Self {
+            legacy: terminal.modes.legacy_keys,
             kitty: terminal.kitty_keyboard.current(),
             app_cursor_keys: view::app_cursor_keys(terminal.active()),
             app_keypad: view::app_keypad(terminal.active()),
@@ -432,7 +434,8 @@ fn legacy_encode_key(
     lock_keys: terminal41::KittyKeys,
     modes: &KeyboardModes,
 ) -> Option<Vec<u8>> {
-    let num_lock = lock_keys.contains(terminal41::KittyKeys::NUM_LOCK);
+    let legacy = modes.legacy;
+    let num_lock = legacy.num_lock && lock_keys.contains(terminal41::KittyKeys::NUM_LOCK);
     if let Some(bytes) = legacy_encode_keypad(
         key,
         location,
@@ -446,6 +449,35 @@ fn legacy_encode_key(
         return Some(bytes);
     }
 
+    if !modes.vt52
+        && modes.kitty.is_empty()
+        && location != KeyLocation::Numpad
+        && let Some(bytes) = input_encoding41::modify_other_key(
+            key,
+            modifiers,
+            legacy.modify_other_keys,
+            modifiers.control_key() && legacy_control_byte(key, physical).is_some(),
+            modes.c1,
+        )
+    {
+        return Some(bytes);
+    }
+    let mut modifiers = modifiers;
+    if !legacy.alt_escape.unwrap_or(legacy.meta_escape)
+        && matches!(
+            key,
+            Key::Character(_)
+                | Key::Named(
+                    NamedKey::Space
+                        | NamedKey::Enter
+                        | NamedKey::Tab
+                        | NamedKey::Backspace
+                        | NamedKey::Escape
+                )
+        )
+    {
+        modifiers.remove(ModifiersState::ALT);
+    }
     if modifiers.control_key() {
         let byte = legacy_control_byte(key, physical);
         if let Some(byte) = byte {
@@ -493,6 +525,12 @@ fn legacy_encode_key(
                 modes.c1,
                 modes.vt52,
             )?;
+            if *named == NamedKey::Backspace
+                && legacy.backspace_sends_bs
+                && let Some(last) = bytes.last_mut()
+            {
+                *last = if modifiers.control_key() { 127 } else { 8 };
+            }
             if modes.newline
                 && *named == NamedKey::Enter
                 && location != KeyLocation::Numpad
@@ -602,6 +640,7 @@ mod tests {
     use crate::window_host::test_support::attach_echo_pty;
 
     const LEGACY_MODES: KeyboardModes = KeyboardModes {
+        legacy: terminal41::LegacyKeys::DEFAULT,
         kitty: terminal41::KittyFlags::empty(),
         app_cursor_keys: false,
         app_keypad: false,
@@ -609,6 +648,42 @@ mod tests {
         newline: false,
         vt52: false,
     };
+    #[test]
+    fn legacy_keys_follow_terminal_requests() {
+        let mut term = TestTerm::new_80x24();
+        let encode = |term: &TestTerm, key, mods| {
+            legacy_encode_key(
+                &key,
+                None,
+                KeyLocation::Standard,
+                PhysicalKey::Code(KeyCode::KeyI),
+                mods,
+                terminal41::KittyKeys::empty(),
+                &KeyboardModes::capture(&term.inner),
+            )
+            .unwrap()
+        };
+        let i = Key::Character("i".into());
+        term.process(b"\x1b[>4;2m");
+        assert_eq!(
+            encode(&term, i.clone(), ModifiersState::CONTROL),
+            b"\x1b[27;5;105~"
+        );
+        term.process(b"\x1b[>4;1m");
+        assert_eq!(encode(&term, i.clone(), ModifiersState::CONTROL), b"\t");
+        term.process(b"\x1b[>4n\x1b[?67h\x1b[?1036l");
+        assert_eq!(
+            encode(
+                &term,
+                Key::Named(NamedKey::Backspace),
+                ModifiersState::empty()
+            ),
+            b"\x08"
+        );
+        assert_eq!(encode(&term, i.clone(), ModifiersState::ALT), b"i");
+        term.process(b"\x1b[?1039h");
+        assert_eq!(encode(&term, i, ModifiersState::ALT), b"\x1bi");
+    }
     #[test]
     fn forwarded_key_requests_a_snapshot_only_when_leaving_scrollback() {
         let tab = TabId(1);

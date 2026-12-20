@@ -14,6 +14,7 @@ pub use kitty::kitty_encode_input;
 pub use kitty::kitty_encode_press;
 pub use legacy::function_key_tilde_code;
 pub use legacy::legacy_encode_named;
+pub use legacy::modify_other_key;
 pub use shortcuts::ctrl_byte;
 pub use shortcuts::latin_shortcut_letter;
 use terminal41::C1Mode;

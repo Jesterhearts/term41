@@ -309,6 +309,9 @@ pub(crate) fn csi_parse<'a>(
             'K' => ParsedCsiAction::SelectiveEraseLine {
                 mode: first_group_param(&params, 0),
             },
+            'm' if params.len() == 1 && params.get(0) == Some(&[4][..]) => {
+                ParsedCsiAction::ModifyOtherKeys(None)
+            }
             'u' => ParsedCsiAction::KittyKeyboard {
                 intermediate: b'?',
                 params,
@@ -427,6 +430,16 @@ pub(crate) fn csi_parse<'a>(
                 intermediate: intermediates[0],
                 params,
             },
+            (b'>', 'm' | 'n') if params.get(0) == Some(&[4][..]) && params.len() <= 2 => {
+                use crate::ModifyOtherKeys;
+                let level = match (action, params.get(1)) {
+                    (_, None) | ('m', Some([0])) => ModifyOtherKeys::Off,
+                    ('m', Some([1])) => ModifyOtherKeys::ExceptLegacy,
+                    ('m', Some([2])) => ModifyOtherKeys::All,
+                    _ => return ParsedCsiAction::Unsupported,
+                };
+                ParsedCsiAction::ModifyOtherKeys(Some(level))
+            }
             (b'>', 'q') => ParsedCsiAction::ReportXtVersion,
             (b'>', 'c') if is_device_attributes_request(&params) => {
                 ParsedCsiAction::ReportSecondaryDeviceAttrs
@@ -1031,6 +1044,7 @@ pub(crate) fn csi_preparation(action: &ParsedCsiAction<'_>) -> CsiPreparation {
         ParsedCsiAction::Unsupported
         | ParsedCsiAction::SavePrivateModes { .. }
         | ParsedCsiAction::KittyKeyboard { .. }
+        | ParsedCsiAction::ModifyOtherKeys(_)
         | ParsedCsiAction::PrivateDeviceStatusReport { .. }
         | ParsedCsiAction::QueryPrivateMode { .. }
         | ParsedCsiAction::SelectActiveDisplay { .. }
@@ -1144,6 +1158,13 @@ pub(crate) fn csi_apply(
                 &mut screen.images,
                 mode,
             );
+        }
+        ParsedCsiAction::ModifyOtherKeys(Some(level)) => {
+            modes.legacy_keys.modify_other_keys = level
+        }
+        ParsedCsiAction::ModifyOtherKeys(None) => {
+            let level = modes.legacy_keys.modify_other_keys as u8;
+            conformance::write_csi(pending_output, modes.c1_mode, format_args!(">4;{level}m"));
         }
         ParsedCsiAction::KittyKeyboard {
             intermediate,
