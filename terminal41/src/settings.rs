@@ -25,6 +25,7 @@ use crate::screen::palette_sync::apply_palette_to_screens;
 pub struct RuntimeSettings<'a> {
     pub cursor_style: CursorStyle,
     pub emoji: EmojiCompatibilityMode,
+    pub s8c1t: config41::S8C1T,
     pub status_display: StatusDisplayKind,
     pub scrollback_lines: u32,
     pub permissions: &'a FeaturePermissions,
@@ -37,6 +38,7 @@ impl<'a> From<&'a config41::Config> for RuntimeSettings<'a> {
         Self {
             cursor_style: config.cursor_style,
             emoji: config.compatibility.emoji,
+            s8c1t: config.compatibility.s8c1t,
             status_display: match config.status_line {
                 config41::StatusLineMode::Off => StatusDisplayKind::None,
                 config41::StatusLineMode::Indicator => StatusDisplayKind::Indicator,
@@ -79,6 +81,10 @@ impl crate::Terminal {
                 &mut self.cursor_style,
                 settings.cursor_style,
             );
+        }
+        if self.modes.s8c1t != settings.s8c1t {
+            self.modes.s8c1t = settings.s8c1t;
+            self.modes.select_c1(crate::C1Mode::SevenBit);
         }
         if !self.emoji_mode_overridden {
             set_emoji_compatibility_mode(&mut self.emoji_compatibility_mode, settings.emoji);

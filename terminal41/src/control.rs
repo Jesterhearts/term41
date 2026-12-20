@@ -93,7 +93,7 @@ impl<'a> ControlState<'a> {
         }
     }
 
-    pub(crate) fn hard_reset(self) {
+    pub(crate) fn hard_reset(self) -> crate::C1Mode {
         self.shell_prompt_trust.reset_prompt();
         *self.colors.stack = Default::default();
         *self.activity = Default::default();
@@ -129,6 +129,7 @@ impl<'a> ControlState<'a> {
             .conformance_level(crate::ConformanceLevel::Level4)
             .c1_mode(crate::C1Mode::SevenBit)
             .call();
+        self.modes.c1_mode
     }
 }
 

@@ -7,6 +7,7 @@ use crate::PowerPreference;
 use crate::StatusLineMode;
 use crate::VSync;
 use crate::compatibility::EmojiCompatibilityMode;
+use crate::compatibility::S8C1T;
 use crate::keybindings::KeybindingConfig;
 use crate::security::PermissionPolicy;
 use crate::security::ProgramAllowlist;
@@ -60,6 +61,7 @@ tolerant_options! {
     power_preference_opt: PowerPreference => "power preference",
     vsync_opt: VSync => "vsync setting",
     emoji_compatibility_mode_opt: EmojiCompatibilityMode => "emoji compatibility mode",
+    s8c1t_opt: S8C1T => "S8C1T policy",
     bool_opt: bool => "boolean",
 }
 

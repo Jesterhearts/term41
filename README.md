@@ -481,6 +481,12 @@ XTGETTCAP also reports editing, cursor movement, styling, input modes and modifi
 Names `kf13` through `kf63` describe modified function keys. Boolean capabilities return the name
 alone. The `cols` and `lines` values are terminfo defaults. Use `CSI 18 t` for the current size.
 
+Set `compatibility.s8c1t` to `"on"` to accept raw C1 controls and send eight-bit replies, or `"off"`
+to keep seven-bit replies and ignore requests for eight-bit controls. The default `"auto"` starts in
+seven-bit mode and lets applications choose with S7C1T, S8C1T or DECSCL. Changing the policy takes
+effect on reload and survives a terminal reset. VT100 conformance always uses seven-bit controls.
+This setting does not change the text encoding.
+
 On the alternate screen, wheel events send arrow keys by default when mouse tracking is off.
 `CSI ? 1007 l` disables this behavior and `CSI ? 1007 h` restores it.
 

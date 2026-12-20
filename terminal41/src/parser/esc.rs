@@ -384,10 +384,10 @@ pub(crate) fn esc_apply(
             );
         }
         ParsedEscAction::UseSevenBitC1Controls => {
-            modes.c1_mode = C1Mode::SevenBit;
+            modes.select_c1(C1Mode::SevenBit);
         }
         ParsedEscAction::UseEightBitC1Controls => {
-            modes.c1_mode = C1Mode::EightBit;
+            modes.select_c1(C1Mode::EightBit);
         }
         ParsedEscAction::DesignateCharset { slot, charset } => {
             screen.charset.designate(slot, charset);

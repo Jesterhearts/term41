@@ -160,6 +160,7 @@ pub struct TerminalModes {
     pub conformance_level: ConformanceLevel,
     /// How terminal-generated C1 controls are transmitted to the host.
     pub c1_mode: C1Mode,
+    pub s8c1t: config41::S8C1T,
     /// VT52 compatibility mode. Enter with `CSI ? 2 l` (reset DECANM).
     /// CSI sequences are ignored in VT52 mode. Leave with `ESC <` or RIS.
     pub vt52_mode: bool,
@@ -194,6 +195,18 @@ impl LegacyKeys {
 }
 
 impl TerminalModes {
+    pub(crate) fn select_c1(
+        &mut self,
+        requested: C1Mode,
+    ) {
+        self.c1_mode = match self.s8c1t {
+            _ if !self.conformance_level.supports_c1_negotiation() => C1Mode::SevenBit,
+            config41::S8C1T::Auto => requested,
+            config41::S8C1T::Off => C1Mode::SevenBit,
+            config41::S8C1T::On => C1Mode::EightBit,
+        };
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             mouse_tracking: MouseTracking::Off,
@@ -225,6 +238,7 @@ impl TerminalModes {
             deccolm_saved_cols: None,
             conformance_level: ConformanceLevel::Level4,
             c1_mode: C1Mode::SevenBit,
+            s8c1t: config41::S8C1T::Auto,
             vt52_mode: false,
         }
     }

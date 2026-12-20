@@ -1435,7 +1435,7 @@ pub(crate) fn csi_apply(
             *cursor_style = default_cursor_style;
             if let ParsedCsiAction::SetConformanceLevel { level, c1_mode } = reset {
                 modes.conformance_level = level;
-                modes.c1_mode = c1_mode;
+                modes.select_c1(c1_mode);
                 modes.vt52_mode = false;
             }
             return PendingApplication::ResetTextEncoding;
@@ -1448,9 +1448,9 @@ pub(crate) fn csi_apply(
             );
         }
         ParsedCsiAction::ResetWithConfirmation { confirmation_param } => {
-            state.hard_reset();
+            let reset_mode = state.hard_reset();
             if let Some(value) = confirmation_param {
-                conformance::write_csi(pending_output, C1Mode::SevenBit, format_args!("{value}*q"));
+                conformance::write_csi(pending_output, reset_mode, format_args!("{value}*q"));
             }
             return PendingApplication::ResetTextEncoding;
         }

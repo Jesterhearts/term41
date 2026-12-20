@@ -34,6 +34,7 @@ pub use command_editor::CommandEditorConfig;
 pub use command_editor::SubcommandCompletionConfig;
 pub use compatibility::CompatibilityConfig;
 pub use compatibility::EmojiCompatibilityMode;
+pub use compatibility::S8C1T;
 pub use compatibility::ShellIntegrationConfig;
 pub use palette::ColorPalette;
 pub use palette::default_bg;
@@ -782,6 +783,24 @@ process_info = true
             .clipboard;
         assert_eq!(permissions.read, PermissionPolicy::Ask);
         assert_eq!(permissions.write, PermissionPolicy::Ask);
+    }
+
+    #[test]
+    fn compatibility_s8c1t_policy() {
+        assert_eq!(parse("").compatibility.s8c1t, S8C1T::Auto);
+        for (value, expected) in [
+            ("auto", S8C1T::Auto),
+            ("off", S8C1T::Off),
+            ("on", S8C1T::On),
+            ("invalid", S8C1T::Auto),
+        ] {
+            assert_eq!(
+                parse(&format!("[compatibility]\ns8c1t = \"{value}\""))
+                    .compatibility
+                    .s8c1t,
+                expected
+            );
+        }
     }
 
     #[test]

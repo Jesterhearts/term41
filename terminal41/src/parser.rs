@@ -648,6 +648,7 @@ pub(crate) fn apply_hard_reset_state(
     }
     viewport.rows = total_rows.saturating_sub(screen::status_line_rows(screen));
     *modes = TerminalModes {
+        s8c1t: modes.s8c1t,
         alternate_scroll: modes.alternate_scroll,
         legacy_keys: crate::LegacyKeys {
             backspace_sends_bs: false,
@@ -657,7 +658,7 @@ pub(crate) fn apply_hard_reset_state(
         ..TerminalModes::new()
     };
     modes.conformance_level = conformance_level;
-    modes.c1_mode = c1_mode;
+    modes.select_c1(c1_mode);
     *kitty_keyboard = KittyKeyboardState::new();
     *cursor_style = default_cursor_style;
     *saved_alt_cursor_style = None;
@@ -1003,6 +1004,28 @@ mod integration_tests {
 
         term.process(b"\x1b[64;2\"p\x84");
         assert_eq!(term.active.cursor.row, 1);
+    }
+
+    #[test]
+    fn s8c1t_policy_controls_input_and_replies_across_resets_and_reload() {
+        let mut term = TestTerm::new(20, 3, 100, 16, 8);
+        let mut config = config41::Config::default();
+        config.compatibility.s8c1t = config41::S8C1T::On;
+        term.apply_settings((&config).into());
+        term.process(b"\x1b F\x1bc\x1b[64;1\"p\x9b2;3H\x1b[6n");
+        assert_eq!(term.take_pending_output(), b"\x9b2;3R");
+        term.process(b"\x1b[61\"p\x1b[5n\x1b[64;1\"p\x1b[5n");
+        assert_eq!(term.take_pending_output(), b"\x1b[0n\x9b0n");
+        config.compatibility.s8c1t = config41::S8C1T::Off;
+        term.apply_settings((&config).into());
+        term.process(b"\x1bc\x1b[64;2\"p\x1b G\x9b2;3HX\x1b[6n");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;7R");
+        config.compatibility.s8c1t = config41::S8C1T::Auto;
+        term.apply_settings((&config).into());
+        term.process(b"\x1b G");
+        term.apply_settings((&config).into());
+        term.process(b"\x1b[5n");
+        assert_eq!(term.take_pending_output(), b"\x9b0n");
     }
 
     #[test]

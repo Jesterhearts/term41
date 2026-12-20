@@ -2,6 +2,19 @@ use serde::Deserialize;
 
 use crate::deserialize::emoji_compatibility_mode_opt;
 
+/// Policy for eight-bit C1 controls at VT200 and higher conformance levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum S8C1T {
+    /// Honor the application's control width selection.
+    #[default]
+    Auto,
+    /// Require seven-bit escape sequences.
+    Off,
+    /// Require eight-bit C1 controls in terminal replies.
+    On,
+}
+
 /// How term41 should handle legacy shell emoji editing compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -38,18 +51,22 @@ impl EmojiCompatibilityMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompatibilityConfig {
     pub emoji: EmojiCompatibilityMode,
+    pub s8c1t: S8C1T,
 }
 
 impl Default for CompatibilityConfig {
     fn default() -> Self {
         Self {
             emoji: EmojiCompatibilityMode::Auto,
+            s8c1t: S8C1T::Auto,
         }
     }
 }
 
 #[derive(Deserialize, Default)]
 pub(crate) struct CompatibilitySettings {
+    #[serde(default, deserialize_with = "crate::deserialize::s8c1t_opt")]
+    s8c1t: Option<S8C1T>,
     /// Legacy shell emoji editing compatibility: `auto`, `off`, or `on`.
     #[serde(deserialize_with = "emoji_compatibility_mode_opt")]
     #[serde(default)]
@@ -86,6 +103,7 @@ pub(crate) struct ShellIntegrationSettings {
 pub(crate) fn build_compatibility(raw: Option<CompatibilitySettings>) -> CompatibilityConfig {
     let settings = raw.unwrap_or_default();
     CompatibilityConfig {
+        s8c1t: settings.s8c1t.unwrap_or_default(),
         emoji: settings.emoji.unwrap_or_default(),
     }
 }
