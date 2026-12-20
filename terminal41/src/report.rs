@@ -1184,7 +1184,17 @@ mod integration_tests {
     fn xtgettcap_reports_flags_modes_and_modified_keys() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1bP+q5463;4245;6B555035;6B663235;6B663633;6B663634\x1b\\");
-        assert_eq!(term.take_pending_output(), b"\x1bP1+r5463\x1b\\\x1bP1+r4245=1B5B3F3230303468\x1b\\\x1bP1+r6B555035=1B5B313B3541\x1b\\\x1bP1+r6B663235=1B5B313B3550\x1b\\\x1bP1+r6B663633=1B5B313B3452\x1b\\");
+        assert_eq!(
+            term.take_pending_output(),
+            concat!(
+                "\x1bP1+r5463\x1b\\",
+                "\x1bP1+r4245=1B5B3F3230303468\x1b\\",
+                "\x1bP1+r6B555035=1B5B313B3541\x1b\\",
+                "\x1bP1+r6B663235=1B5B313B3550\x1b\\",
+                "\x1bP1+r6B663633=1B5B313B3452\x1b\\",
+            )
+            .as_bytes()
+        );
     }
 
     #[test]
@@ -1224,8 +1234,11 @@ mod integration_tests {
         );
         term.process(b"\x1bP+q4D73\x1b\\");
         assert_eq!(term.take_pending_output(), b"\x1bP0+r\x1b\\");
-        term.process(b"\x1b G\x90+q4D73;436F\x9c");
-        assert_eq!(term.take_pending_output(), b"\x901+r436F=323536\x9c");
+        term.process(b"\x1b G\x90+q524742;4D73;436F\x9c");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x901+r524742=38\x9c\x901+r436F=323536\x9c"
+        );
     }
 
     #[test]
