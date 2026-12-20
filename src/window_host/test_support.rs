@@ -88,6 +88,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             ..MouseRuntime::default()
         },
         metrics: WindowMetrics {
+            monitor_pixels: None,
             window_size: (640, 384),
             initial_size: None,
             initial_grid: Default::default(),

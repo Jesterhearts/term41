@@ -33,20 +33,24 @@ pub(super) fn requested_grid(
     rows: u16,
     cols: u16,
     monitor: Option<(u32, u32)>,
+    status_rows: u32,
 ) -> Option<(u32, u32)> {
     let cols = if cols == 0 {
         monitor?.0
     } else {
         u32::from(cols)
     };
+    // A zero height fills the monitor including the status line. Explicit
+    // heights specify the text area alone, as reported by CSI 18 t.
     let rows = if rows == 0 {
         monitor?.1
     } else {
-        u32::from(rows)
+        u32::from(rows) + status_rows
     };
     // Bound both texture dimensions and backing cell storage even when a
     // host accepts arbitrary PTY-driven resizes.
-    (cols <= 2048 && rows <= 1024 && cols * rows <= 524_288).then_some((cols, rows))
+    (rows > status_rows && cols <= 2048 && rows <= 1024 && cols * rows <= 524_288)
+        .then_some((cols, rows))
 }
 
 pub(super) fn valid_page_lines(lines: u16) -> Option<u32> {

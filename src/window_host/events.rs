@@ -535,7 +535,7 @@ impl WindowHost {
                 start_terminal,
             } => {
                 self.input.endpoints.insert(tab_id, *endpoint);
-                self.update_monitor_size();
+                self.update_monitor_size(true);
                 let input = self.finish_tab_focus(focus_request, Some(tab_id));
                 sync_tab_visibility(&self.input, tab_id);
                 if let Err(error) = start_terminal() {
@@ -692,7 +692,7 @@ impl WindowHost {
         tab_id: TabId,
         activated_at: Option<u64>,
     ) {
-        self.update_monitor_size();
+        self.update_monitor_size(true);
         if activated_at.is_some() && activated_at == self.tab_transfer_focus_generation() {
             activate_input_tab(self, Some(tab_id));
             self.finish_input_transfer(tab_id);
@@ -894,14 +894,21 @@ impl WindowHost {
         }
     }
 
-    pub(crate) fn update_monitor_size(&self) {
+    pub(crate) fn update_monitor_size(
+        &mut self,
+        new_endpoint: bool,
+    ) {
         let pixels = self
             .window
             .as_ref()
             .and_then(|window| window.current_monitor())
             .map(|monitor| monitor.size().into());
+        if !new_endpoint && (pixels.is_none() || self.metrics.monitor_pixels == pixels) {
+            return;
+        }
+        self.metrics.monitor_pixels = pixels.or(self.metrics.monitor_pixels);
         for endpoint in self.input.endpoints.values() {
-            endpoint.terminal.lock().protocol.monitor_pixels = pixels;
+            endpoint.terminal.lock().protocol.monitor_pixels = self.metrics.monitor_pixels;
         }
     }
 
@@ -1179,16 +1186,20 @@ impl WindowHost {
             }
 
             WindowEvent::Moved(_) => {
-                self.update_monitor_size();
+                // X11 can deliver Moved before updating current_monitor.
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
                 return;
             }
             WindowEvent::Resized(size) => {
-                self.update_monitor_size();
+                self.update_monitor_size(false);
                 self.handle_resize(size);
                 return;
             }
 
             WindowEvent::RedrawRequested => {
+                self.update_monitor_size(false);
                 #[cfg(feature = "hardware-accelerated")]
                 if let Some(ready) = self.render.frame_ready.take() {
                     // Permission to draw is not a change to the scene. Keep
@@ -1277,7 +1288,7 @@ impl WindowHost {
             }
 
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.update_monitor_size();
+                self.update_monitor_size(false);
                 update_hovered_tab_bar_button(&self.render, None);
                 RenderEvent::ScaleFactorChanged { scale_factor }
             }

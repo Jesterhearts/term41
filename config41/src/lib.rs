@@ -575,6 +575,8 @@ mod tests {
         let allowed = parse("[security.features]\nnotifications = true\nscreen_checksums = true\n")
             .feature_permissions;
         assert!(allowed.notifications && allowed.screen_checksums && !allowed.host_resize);
+        let resize = parse("[security.features]\nhost_resize = true\n").feature_permissions;
+        assert!(resize.host_resize && !resize.notifications && !resize.screen_checksums);
     }
 
     #[test]

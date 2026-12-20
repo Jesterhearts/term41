@@ -597,7 +597,8 @@ fn apply_main_csi(
             if protocol.feature_permissions.host_resize {
                 let monitor =
                     resize::monitor_cells(protocol.monitor_pixels, cell_width, cell_height);
-                if let Some(size) = resize::requested_grid(rows, cols, monitor) {
+                let status_rows = screen::configured_status_line_rows(screen);
+                if let Some(size) = resize::requested_grid(rows, cols, monitor, status_rows) {
                     effects.resize_request = Some(size);
                 }
             }

@@ -9,6 +9,25 @@ use crate::selection::start_rendered_selection;
 use crate::test_support::TestTerm;
 
 #[test]
+fn window_requests_include_status_rows_and_bound_allocations() {
+    let mut t = TestTerm::new_80x24();
+    t.allow_host_resize();
+    t.process(b"\x1b[8;0;80t");
+    assert!(t.take_pending_host_resize().is_none());
+    t.process(b"\x1b[8;256;2048t");
+    assert_eq!(t.take_pending_host_resize(), Some((2048, 256)));
+    t.process(b"\x1b[8;257;2048t\x1b[8;1025;512t\x1b[8;1;2049t");
+    assert!(t.take_pending_host_resize().is_none());
+    t.protocol.monitor_pixels = Some((t.cell_width() * 120, t.cell_height() * 50));
+    t.process(b"\x1b[2$~\x1b[8;24;80t");
+    assert_eq!(t.take_pending_host_resize(), Some((80, 25)));
+    t.process(b"\x1b[8;;100t");
+    assert_eq!(t.take_pending_host_resize(), Some((100, 50)));
+    t.process(b"\x1b[8;30;t");
+    assert_eq!(t.take_pending_host_resize(), Some((120, 31)));
+}
+
+#[test]
 fn window_operations_distinguish_monitor_and_current_grid() {
     let mut t = TestTerm::new(80, 24, 0, 16, 8);
     t.process(b"\x1b[19t\x1b[8;30;100t");

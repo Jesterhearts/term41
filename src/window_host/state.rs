@@ -825,6 +825,7 @@ impl TabDrag {
 }
 
 pub(crate) struct WindowMetrics {
+    pub(crate) monitor_pixels: Option<(u32, u32)>,
     pub(crate) window_size: (u32, u32),
     pub(crate) initial_size: Option<(u32, u32)>,
     pub(crate) initial_grid: config41::WindowDimensions,

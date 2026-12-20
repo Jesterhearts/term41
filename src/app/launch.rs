@@ -1376,6 +1376,7 @@ impl AppHost {
             keyboard: KeyboardRuntime::default(),
             mouse: MouseRuntime::default(),
             metrics: WindowMetrics {
+                monitor_pixels: None,
                 window_size: window.inner_size().into(),
                 initial_size,
                 initial_grid: config.dimensions,
@@ -1383,7 +1384,7 @@ impl AppHost {
             },
             modals: ModalRuntime::default(),
         };
-        host.update_monitor_size();
+        host.update_monitor_size(true);
         if let Some(start_terminal) = start_terminal {
             start_terminal().map_err(|error| LaunchReply::PossiblyStarted(error.to_string()))?;
         }
