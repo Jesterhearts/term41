@@ -178,9 +178,67 @@ pub(crate) struct Transfer {
     pub(crate) deadline: Instant,
     kind: ClipboardKind,
     reply: Reply,
-    encoded: usize,
-    parts: Vec<(String, Vec<u8>)>,
+    remaining: usize,
+    parts: Vec<Part>,
     aliases: Vec<(String, String)>,
+}
+
+struct Part {
+    name: String,
+    data: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+impl std::fmt::Debug for Part {
+    fn fmt(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+    ) -> std::fmt::Result {
+        f.debug_struct("Part")
+            .field("name", &self.name)
+            .field("bytes", &self.data.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Part {
+    fn append(
+        &mut self,
+        payload: &[u8],
+        remaining: &mut usize,
+    ) -> Result<(), &'static str> {
+        // The sender may split a quartet anywhere. Keep the final quartet
+        // until the end so padding can only occur at the end of a format.
+        self.tail.extend_from_slice(payload);
+        let complete = self.tail.len().saturating_sub(1) / 4 * 4;
+        if self.tail[..complete].contains(&b'=') {
+            return Err("EINVAL");
+        }
+        *remaining = remaining.checked_sub(complete / 4 * 3).ok_or("EFBIG")?;
+        STANDARD
+            .decode_vec(&self.tail[..complete], &mut self.data)
+            .map_err(|_| "EINVAL")?;
+        self.tail.drain(..complete);
+        Ok(())
+    }
+}
+
+#[test]
+fn split_quartets_charge_decoded_bytes_and_reject_early_padding() {
+    let part = || Part {
+        name: mime::TEXT.into(),
+        data: Vec::new(),
+        tail: Vec::new(),
+    };
+    let mut valid = part();
+    let mut remaining = 3;
+    valid.append(b"YW", &mut remaining).unwrap();
+    valid.append(b"JjZA==", &mut remaining).unwrap();
+    assert_eq!(remaining, 0);
+    assert_eq!(valid.data, b"abc");
+    assert_eq!(valid.tail, b"ZA==");
+    assert_eq!(valid.append(b"YQ==", &mut remaining), Err("EINVAL"));
+    assert_eq!(part().append(b"YWJjZA==", &mut remaining), Err("EFBIG"));
 }
 
 fn decode(value: &[u8]) -> Result<String, &'static str> {
@@ -213,36 +271,33 @@ impl Transfer {
             }
             return Ok(());
         }
-        self.encoded += packet.payload.len();
-        // Padding is per representation, not per packet.
-        if self.encoded > MAX_BYTES.div_ceil(3) * 4 + 4 * MAX_TYPES {
-            return Err("EFBIG");
-        }
-        if !self.parts.last().is_some_and(|(last, _)| *last == mime) {
+        if !self.parts.last().is_some_and(|part| part.name == mime) {
             if self.parts.len() + self.aliases.len() >= MAX_TYPES {
                 return Err("EFBIG");
             }
-            if self.parts.iter().any(|(other, _)| *other == mime) {
+            if self.parts.iter().any(|part| part.name == mime) {
                 return Err("EINVAL");
             }
-            self.parts.push((mime, Vec::new()));
+            self.parts.push(Part {
+                name: mime,
+                data: Vec::new(),
+                tail: Vec::new(),
+            });
         }
-        // A packet can end in the middle of a base64 quartet.
         self.parts
             .last_mut()
             .unwrap()
-            .1
-            .extend_from_slice(packet.payload);
-        Ok(())
+            .append(packet.payload, &mut self.remaining)
     }
 
     fn finish(&mut self) -> Result<Operation, &'static str> {
         let mut parts = Formats::new();
-        let mut remaining = MAX_BYTES;
-        for (mime, payload) in self.parts.drain(..) {
-            let bytes = STANDARD.decode(payload).map_err(|_| "EINVAL")?;
+        let mut remaining = self.remaining;
+        for mut part in self.parts.drain(..) {
+            let bytes = STANDARD.decode(part.tail).map_err(|_| "EINVAL")?;
             remaining = remaining.checked_sub(bytes.len()).ok_or("EFBIG")?;
-            parts.push((mime, bytes.into()));
+            part.data.extend(bytes);
+            parts.push((part.name, part.data.into()));
         }
         let originals = parts.len();
         for (target, alias) in self.aliases.drain(..) {
@@ -375,7 +430,7 @@ pub(super) fn apply(
             deadline: Instant::now() + PAYLOAD_IDLE_TIMEOUT,
             kind,
             reply,
-            encoded: 0,
+            remaining: MAX_BYTES,
             parts: Vec::new(),
             aliases: Vec::new(),
         });

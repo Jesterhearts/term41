@@ -87,6 +87,35 @@ pub(super) fn list(names: impl Iterator<Item = String>) -> Formats {
     vec![(".".into(), Arc::from(names.as_bytes()))]
 }
 
+fn read_selection(
+    names: Vec<String>,
+    parts: &Formats,
+    text: &str,
+) -> Response {
+    let mut result = Formats::new();
+    let mut remaining = MAX_BYTES;
+    for name in names {
+        let exact = parts.iter().find(|(n, _)| n == &name);
+        let available = exact.or_else(|| parts.iter().find(|(n, _)| is_text(n) && is_text(&name)));
+        let data = if let Some((_, data)) = available {
+            data.clone()
+        } else if parts.is_empty() && is_text(&name) {
+            if text.len() > remaining {
+                return Response::Failed;
+            }
+            Arc::from(text.as_bytes())
+        } else {
+            continue;
+        };
+        let Some(left) = remaining.checked_sub(data.len()) else {
+            return Response::Failed;
+        };
+        remaining = left;
+        result.push((name, data));
+    }
+    Response::Data(result)
+}
+
 impl Clipboard {
     /// Capture the available names and at most one plain text snapshot for
     /// a user paste. Leave other representations behind the read policy.
@@ -173,34 +202,11 @@ impl Clipboard {
                     }
                     Operation::List => Response::Data(list(parts.iter().map(|(n, _)| n.clone()))),
                     Operation::Read(names) => {
-                        let mut result = Formats::new();
-                        let mut remaining = MAX_BYTES;
-                        for name in names {
-                            let data = if parts.is_empty() && is_text(&name) {
-                                let text = match kind {
-                                    ClipboardKind::Clipboard => &selections.clipboard,
-                                    ClipboardKind::Primary => &selections.primary,
-                                };
-                                if text.len() > remaining {
-                                    break;
-                                }
-                                Arc::from(text.as_bytes())
-                            } else if let Some((_, data)) =
-                                parts.iter().find(|(n, _)| n == &name).or_else(|| {
-                                    parts.iter().find(|(n, _)| is_text(n) && is_text(&name))
-                                })
-                            {
-                                data.clone()
-                            } else {
-                                continue;
-                            };
-                            if data.len() > remaining {
-                                break;
-                            }
-                            remaining -= data.len();
-                            result.push((name, data));
-                        }
-                        Response::Data(result)
+                        let text = match kind {
+                            ClipboardKind::Clipboard => &selections.clipboard,
+                            ClipboardKind::Primary => &selections.primary,
+                        };
+                        read_selection(names, parts, text)
                     }
                 };
                 drop(selections);

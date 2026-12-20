@@ -174,6 +174,9 @@ fn wayland(
                 })
                 .collect();
             let mut options = copy::Options::new();
+            // The library otherwise offers the first text/* entry as plain
+            // text, even when it contains HTML or an unrelated document.
+            options.omit_additional_text_mime_types(true);
             if kind == ClipboardKind::Primary {
                 options.clipboard(copy::ClipboardType::Primary);
             }
@@ -186,13 +189,10 @@ fn wayland(
             let mut remaining = mime::MAX_BYTES;
             let mut parts = Formats::new();
             for name in names {
-                let requested = if offered.contains(name) {
-                    paste::MimeType::Specific(name)
-                } else if mime::is_text(name) {
-                    paste::MimeType::Text
-                } else {
+                let Some(selected) = select_format(&offered, name) else {
                     continue;
                 };
+                let requested = paste::MimeType::Specific(selected);
                 let pipe = match paste::get_contents(selection, seat, requested) {
                     Ok((pipe, _)) => pipe,
                     Err(paste::Error::NoMimeType | paste::Error::ClipboardEmpty) => continue,
@@ -213,6 +213,34 @@ fn wayland(
             Ok(parts)
         }
     })
+}
+
+#[cfg(all(target_os = "linux", feature = "wayland-data-control"))]
+fn select_format<'a>(
+    offered: &'a [String],
+    requested: &str,
+) -> Option<&'a str> {
+    let exact = offered.iter().find(|name| *name == requested);
+    exact
+        .or_else(|| {
+            if !mime::is_text(requested) {
+                return None;
+            }
+            offered
+                .iter()
+                .find(|name| mime::is_text(name) || *name == "UTF8_STRING")
+        })
+        .map(String::as_str)
+}
+
+#[cfg(all(test, target_os = "linux", feature = "wayland-data-control"))]
+#[test]
+fn rich_text_does_not_stand_in_for_plain_text() {
+    let mut names = vec!["text/html".into()];
+    assert_eq!(select_format(&names, mime::TEXT), None);
+    names.push(mime::UTF8.into());
+    assert_eq!(select_format(&names, mime::TEXT), Some(mime::UTF8));
+    assert_eq!(select_format(&names, "text/html"), Some("text/html"));
 }
 
 #[test]

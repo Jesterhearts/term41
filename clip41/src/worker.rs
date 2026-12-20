@@ -24,6 +24,9 @@ use super::WriteOutcome;
 use super::get_real;
 use super::set_real;
 use super::worker_process::ProcessClipboard;
+use crate::mime::Operation;
+use crate::mime::Response;
+
 const RECONNECT_INTERVAL: Duration = Duration::from_secs(5);
 
 thread_local! {
@@ -32,8 +35,6 @@ thread_local! {
 
 type Reply<T> = SyncSender<Result<T, arboard::Error>>;
 type TextCallback = Box<dyn FnOnce(Option<String>) + Send>;
-use crate::mime::Operation;
-use crate::mime::Response;
 type FormatCallback = Box<dyn FnOnce(Response) + Send>;
 pub(super) type ReadWake = Box<dyn FnOnce() + Send>;
 
@@ -238,6 +239,9 @@ impl WorkerBackend {
         if let Operation::Read(names) = &operation
             && names.len() == 1
             && crate::mime::is_text(&names[0])
+            && !(cfg!(all(target_os = "linux", feature = "wayland-data-control"))
+                && std::env::var_os("WAYLAND_DISPLAY").is_some()
+                && self.clipboard.is_some())
         {
             return match self.get_before(kind, false, deadline) {
                 Ok(text) if text.len() <= crate::mime::MAX_BYTES => {
