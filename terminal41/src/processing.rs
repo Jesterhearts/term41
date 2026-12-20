@@ -44,6 +44,23 @@ pub(crate) fn drain_host_reports(
 }
 
 impl Terminal {
+    // Both buffers travel across a screen switch. Their sum advances only
+    // when one actually scrolls.
+    pub(crate) fn scroll_generation(&self) -> u64 {
+        self.active
+            .scroll_generation
+            .wrapping_add(self.stash.scroll_generation)
+    }
+
+    pub(crate) fn pace_scroll_since(
+        &self,
+        before: u64,
+    ) -> bool {
+        self.modes.smooth_scroll
+            && self.modes.synchronized_update_since.is_none()
+            && self.scroll_generation() != before
+    }
+
     /// Update the session view's visibility. Use `false` when it may be visible
     /// or when the host cannot determine visibility. Returns whether a new
     /// report is pending so the host can wake the terminal thread.
@@ -392,7 +409,7 @@ impl TerminalProcessor {
         }
         let viewport_before = (terminal.viewport.cols, terminal.viewport.rows);
         let pointer_before = terminal.modes.pointer;
-        let scroll_before = terminal.active.scroll_generation;
+        let scroll_before = terminal.scroll_generation();
         // Committed host changes precede the commands in this PTY batch,
         // including commands that disable future reports. Keep their effects
         // separate so later PTY replies cannot bypass guarded clipboard
@@ -410,8 +427,14 @@ impl TerminalProcessor {
                 break;
             }
             if let Some((status_line, remaining)) = self.repeat.take() {
+                let terminal = access.terminal();
+                let limit = if terminal.modes.smooth_scroll && !status_line {
+                    terminal.viewport.cols.clamp(1, 256) as u16
+                } else {
+                    256
+                };
                 let count = budget.as_ref().map_or(remaining, |budget| {
-                    remaining.min(256).min(budget.remaining_repeats)
+                    remaining.min(limit).min(budget.remaining_repeats)
                 });
                 if count > 0 {
                     apply::apply_repeat_slice(access.terminal(), status_line, count, &mut effects);
@@ -421,6 +444,9 @@ impl TerminalProcessor {
                 }
                 if count < remaining {
                     self.repeat = Some((status_line, remaining - count));
+                }
+                if budget.is_some() && access.terminal().pace_scroll_since(scroll_before) {
+                    break;
                 }
                 continue;
             }
@@ -555,10 +581,7 @@ impl TerminalProcessor {
                     break;
                 }
                 let terminal = access.terminal();
-                if budget.is_some()
-                    && terminal.modes.smooth_scroll
-                    && terminal.active.scroll_generation != scroll_before
-                {
+                if budget.is_some() && terminal.pace_scroll_since(scroll_before) {
                     yielded = true;
                     break;
                 }

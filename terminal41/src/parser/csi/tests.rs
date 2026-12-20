@@ -61,7 +61,7 @@ fn checksum_reports_require_permission_and_use_the_requested_cells() {
 }
 
 #[test]
-fn keyboard_lock_echo_and_scroll_modes_reset() {
+fn soft_reset_unlocks_the_keyboard_and_preserves_echo_and_scroll() {
     let mut t = TestTerm::new_80x24();
     assert!(!t.inner.echo_keyboard_input(b"a"));
     t.process(b"\x1b[2h\x1b[12l\x1b[?4h\x1b[2$p\x1b[12$p\x1b[?4$p");
@@ -70,8 +70,21 @@ fn keyboard_lock_echo_and_scroll_modes_reset() {
     assert!(t.inner.echo_keyboard_input(b"hello"));
     assert!(!t.inner.echo_keyboard_input(b"\x1b[2J"));
     assert_eq!(t.row_text(0).trim_end(), "hello");
-    t.process(b"\x1b[!p\x1b[2$p\x1b[12$p\x1b[?4$p");
+    t.process(b"\x1b[2h\x1b[!p\x1b[2$p\x1b[12$p\x1b[?4$p");
+    assert_eq!(t.take_pending_output(), b"\x1b[2;2$y\x1b[12;2$y\x1b[?4;1$y");
+    t.process(b"\x1bc\x1b[2$p\x1b[12$p\x1b[?4$p");
     assert_eq!(t.take_pending_output(), b"\x1b[2;2$y\x1b[12;1$y\x1b[?4;2$y");
+}
+
+#[test]
+fn echo_does_not_consume_host_cursor_coordinates() {
+    let mut t = TestTerm::new_80x24();
+    t.process(b"\x1b[12l\x1b[?2l\x1bY");
+    assert!(!t.inner.echo_keyboard_input(b"hello"));
+    t.process(b"!");
+    assert!(!t.inner.echo_keyboard_input(b"\r"));
+    t.process(b"#");
+    assert_eq!(t.cursor(), (1, 3));
 }
 
 #[test]

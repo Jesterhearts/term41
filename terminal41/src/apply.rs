@@ -165,7 +165,10 @@ impl Terminal {
         &mut self,
         bytes: &[u8],
     ) -> bool {
-        if !self.modes.local_echo || bytes.is_empty() {
+        if !self.modes.local_echo
+            || bytes.is_empty()
+            || self.vt52_cursor_addr != crate::Vt52CursorAddr::Idle
+        {
             return false;
         }
         let mut access = TerminalAccess::Exclusive(self);

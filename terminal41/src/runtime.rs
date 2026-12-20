@@ -180,14 +180,19 @@ pub(crate) async fn run_terminal_task(
 
                 let (consumed, needs_encoding) = {
                     let mut terminal = terminal.lock();
-                    let before = terminal.active.scroll_generation;
+                    let before = terminal.scroll_generation();
                     let (consumed, effects) = processor.process(
                         TerminalAccess::Shared(&mut terminal),
                         &buf[offset..read.min(offset + PARSE_SLICE)],
                         Some(&mut budget),
                     );
-                    pace_scroll =
-                        terminal.modes.smooth_scroll && terminal.active.scroll_generation != before;
+                    // Catch up in large bursts instead of imposing a fixed
+                    // lines-per-second limit on the PTY.
+                    pace_scroll = terminal.pace_scroll_since(before)
+                        && read
+                            .saturating_sub(offset + consumed)
+                            .saturating_add(pty_reader.buffered_output_len())
+                            < PARSE_SLICE;
                     let needs_encoding = effects
                         .clipboard_replies
                         .iter()
@@ -646,6 +651,18 @@ mod tests {
                 .zip(reference.inner.active.grid.rows.iter())
                 .all(|(row, expected)| row.cells() == expected.cells())
         );
+    }
+
+    #[test]
+    fn buffer_switch_and_synchronized_output_do_not_pause_for_scroll_pacing() {
+        let mut term = TestTerm::new(10, 2, 0, 16, 8);
+        term.process(b"A\r\nB\r\nC\x1b[?4h");
+        let before = term.inner.scroll_generation();
+        term.process(b"\x1b[?1049h");
+        assert!(!term.inner.pace_scroll_since(before));
+        term.process(b"\x1b[?2026hA\r\nB\r\nC");
+        assert_ne!(before, term.inner.scroll_generation());
+        assert!(!term.inner.pace_scroll_since(before));
     }
 
     #[test]

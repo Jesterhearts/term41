@@ -1430,8 +1430,7 @@ pub(crate) fn csi_apply(
             screen.app_keypad = false;
             modes.insert_mode = false;
             modes.keyboard_locked = false;
-            modes.local_echo = false;
-            modes.smooth_scroll = false;
+            modes.checksum_flags = 0;
             modes.legacy_keys.modify_other_keys = crate::ModifyOtherKeys::Off;
             *cursor_style = default_cursor_style;
             if let ParsedCsiAction::SetConformanceLevel { level, c1_mode } = reset {

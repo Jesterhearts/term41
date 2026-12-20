@@ -524,7 +524,8 @@ in a tooltip. term41 does not use the name as a local path.
   an application sets or resets `?1039` explicitly.
 - ANSI keyboard lock (`CSI 2 h`) blocks typing into the session while keeping local shortcuts
   available. Resetting send/receive mode (`CSI 12 l`) echoes keyboard text, BS, Tab, CR and LF
-  locally. Use it only when the remote side does not echo.
+  locally. The default Backspace sends DEL, which is not echoed. Use local echo only when the remote
+  side does not echo.
 - OSC 22 selects a standard pointer name such as `text` or `pointer`. An empty name resets it. OSC 9
   and `OSC 777;notify;title;message` can request desktop notifications. iTerm2
   `OSC 1337;Copy=:base64` uses the clipboard write policy.
@@ -537,8 +538,8 @@ in a tooltip. term41 does not use the name as a local path.
 - closing a window with multiple live sessions requires confirmation
 
 On `?1049h` the alternate screen starts at the primary cursor position. Use `CSI H` to start at the
-top left. Smooth scroll mode (`?4`) paces live output at scroll boundaries, with one frame per batch
-of scrolled rows. It does not interpolate pixel positions.
+top left. Smooth scroll mode (`?4`) paces live output at scroll boundaries. It skips delays during
+synchronized updates and large output bursts. It does not interpolate pixel positions.
 
 `CSI 19 t` reports the monitor size in whole cells when available. `CSI 8 ; rows ; columns t`
 requests a window resize. A zero dimension uses the monitor capacity on that axis. Requests require
