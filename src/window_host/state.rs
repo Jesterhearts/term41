@@ -586,7 +586,7 @@ pub(crate) struct StartupState {
     pub(crate) next_redraw: Option<Instant>,
     pub(crate) release_tx: Option<mpsc::SyncSender<Vec<Tab>>>,
     pub(crate) script_output: Option<crate::renderer::script_status::SoftwareScriptOutput>,
-    #[cfg(feature = "hardware-accelerated")]
+    pub(crate) first_paint_pending: bool,
     pub(crate) start_time: Instant,
     #[cfg(feature = "hardware-accelerated")]
     pub(crate) app_started: Instant,

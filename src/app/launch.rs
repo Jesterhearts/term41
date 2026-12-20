@@ -1341,7 +1341,7 @@ impl AppHost {
                 next_redraw: None,
                 release_tx: Some(startup_release_tx),
                 script_output: None,
-                #[cfg(feature = "hardware-accelerated")]
+                first_paint_pending: true,
                 start_time,
                 #[cfg(feature = "hardware-accelerated")]
                 app_started: self.start_time,

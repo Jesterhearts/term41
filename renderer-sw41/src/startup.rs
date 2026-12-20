@@ -456,7 +456,6 @@ pub struct StartupPresenter {
     _context: Context<Arc<Window>>,
     surface: Surface<Arc<Window>, Arc<Window>>,
     painter: Painter,
-    first_frame: bool,
     ime_cursor_area: Option<(f32, f32, f32, f32)>,
 }
 
@@ -495,7 +494,6 @@ impl StartupPresenter {
             surface,
             painter: Painter::new(font_system, app_started, gutter_enabled),
             ime_cursor_area: None,
-            first_frame: true,
         })
     }
 
@@ -713,13 +711,6 @@ impl StartupPresenter {
             self.ime_cursor_area = Some(area);
         }
 
-        if self.first_frame {
-            self.first_frame = false;
-            info!(
-                "TTFP: {} ms",
-                self.painter.app_started.elapsed().as_millis()
-            );
-        }
         Ok(painted.next_redraw)
     }
 }

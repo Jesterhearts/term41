@@ -55,7 +55,7 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
             next_redraw: None,
             release_tx: None,
             script_output: None,
-            #[cfg(feature = "hardware-accelerated")]
+            first_paint_pending: true,
             start_time: std::time::Instant::now(),
             #[cfg(feature = "hardware-accelerated")]
             app_started: std::time::Instant::now(),
