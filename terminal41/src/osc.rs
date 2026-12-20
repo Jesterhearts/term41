@@ -37,6 +37,7 @@ mod color_query;
 mod directory;
 mod hyperlink;
 mod iterm;
+pub(crate) mod kitty_clipboard;
 mod kitty_color;
 pub(crate) mod kitty_transfer;
 pub(crate) mod shell_integration;
@@ -71,6 +72,7 @@ pub enum OscCommand {
     VscodeShellIntegration = 633,
     Iterm2 = 1337,
     KittyTransfer = 5113,
+    KittyClipboard = 5522,
     ProgramStatus = 7501,
 }
 
@@ -92,6 +94,7 @@ enum ParsedOscAction<'a> {
     },
     ItermQuery(ItermQuery),
     KittyTransfer(&'a [u8]),
+    KittyClipboard(&'a [u8]),
     Progress(ProgressReport),
     Pointer(cursor_icon::CursorIcon),
     Notify(String),
@@ -127,6 +130,7 @@ impl TryFrom<u16> for OscCommand {
             633 => Ok(Self::VscodeShellIntegration),
             1337 => Ok(Self::Iterm2),
             5113 => Ok(Self::KittyTransfer),
+            5522 => Ok(Self::KittyClipboard),
             7501 => Ok(Self::ProgramStatus),
             _ => Err(()),
         }
@@ -287,6 +291,7 @@ fn parse_osc_with_permissions<'a>(
                 .unwrap_or(ParsedOscAction::Unsupported)
         }
         OscCommand::KittyTransfer => ParsedOscAction::KittyTransfer(rest),
+        OscCommand::KittyClipboard => ParsedOscAction::KittyClipboard(rest),
         OscCommand::ConEmu => activity::parse_progress(rest)
             .map(ParsedOscAction::Progress)
             .unwrap_or(ParsedOscAction::Unsupported),
@@ -328,6 +333,9 @@ pub(super) fn cancel(
     if matches!(discarded, None | Some(5113)) {
         terminal.protocol.kitty_transfers = Default::default();
     }
+    if matches!(discarded, None | Some(5522)) {
+        terminal.protocol.kitty_clipboard = None;
+    }
     if discarded == Some(8) {
         apply_hyperlink(terminal, HyperlinkAction::Clear);
     }
@@ -365,6 +373,7 @@ fn apply_parsed_osc(
     let c1_mode = terminal.modes.c1_mode;
     match action {
         Unsupported => {}
+        KittyClipboard(data) => kitty_clipboard::apply(data, terminal, effects),
         KittyColor(data) => kitty_color::apply(data, terminal, terminator, &mut effects.host_bytes),
         ColorStack(action) => crate::dynamic_color::apply_stack(
             action,
@@ -692,6 +701,173 @@ mod tests {
 
     fn osc_terminal_with_clipboard() -> TestTerm {
         osc_terminal(4, 2, ALLOW_CLIPBOARD)
+    }
+
+    #[test]
+    fn kitty_clipboard_round_trip_preserves_ids_chunk_boundaries_and_selection() {
+        let stream = concat!(
+            "\x1b]5522;type=write:loc=primary:id=w\x1b\\",
+            "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;aGV\x1b\\",
+            "\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;sbG8=\x1b\\",
+            "\x1b]5522;type=wdata\x1b\\",
+            "\x1b]5522;type=read:id=r!:loc=primary;dGV4dC9wbGFpbg==\x1b\\",
+            "\x1b[5n"
+        )
+        .as_bytes();
+        for size in [1, stream.len()] {
+            let mut term = osc_terminal_with_clipboard();
+            for part in stream.chunks(size) {
+                term.process(part);
+            }
+            assert_eq!(
+                term.clipboard.get(ClipboardKind::Primary).as_deref(),
+                Some("hello")
+            );
+            assert_eq!(
+                term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+                Some("")
+            );
+            assert_eq!(
+                term.take_pending_output(),
+                concat!(
+                    "\x1b]5522;type=write:status=DONE:id=w\x1b\\",
+                    "\x1b]5522;type=read:status=OK:id=r\x1b\\",
+                    "\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==:id=r;aGVsbG8=\x1b\\",
+                    "\x1b]5522;type=read:status=DONE:id=r\x1b\\",
+                    "\x1b[0n"
+                )
+                .as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn kitty_clipboard_cancellation_and_invalid_data_preserve_previous_text() {
+        let mut term = osc_terminal_with_clipboard();
+        term.clipboard.set(ClipboardKind::Clipboard, "old");
+        for abort in [b"\x1bc".as_slice(), b"\x1b]5522;type=wdata\x18"] {
+            term.process(
+                b"\x1b]5522;type=write\x07\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;QQ==\x07",
+            );
+            term.process(abort);
+            term.process(b"\x1b]5522;type=wdata\x07");
+            assert!(term.take_pending_output().is_empty());
+        }
+        term.process(b"\x1b]5522;type=write\x07\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;Q Q==\x07\x1b]5522;type=wdata\x07");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b]5522;type=write:status=EINVAL\x1b\\"
+        );
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("old")
+        );
+    }
+
+    #[test]
+    fn kitty_clipboard_supports_mime_aliases_and_bounded_read_packets() {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        let mut term = osc_terminal_with_clipboard();
+        term.process(b"\x1b]5522;type=write\x07\x1b]5522;type=walias:mime=dGV4dC94;dGV4dC9wbGFpbg==\x07\x1b]5522;type=wdata:mime=dGV4dC94;QQ==\x07\x1b]5522;type=wdata\x07");
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b]5522;type=write:status=DONE\x1b\\"
+        );
+        let text = "a".repeat(4097);
+        term.clipboard.set(ClipboardKind::Clipboard, &text);
+        let types = STANDARD.encode("image/png text/plain");
+        term.process(format!("\x1b]5522;type=read;{types}\x07").as_bytes());
+        let first = STANDARD.encode(&text.as_bytes()[..4096]);
+        assert_eq!(
+            term.take_pending_output(),
+            format!(
+                "\x1b]5522;type=read:status=OK\x1b\\\x1b]5522;type=read:status=DATA:\
+                 mime=dGV4dC9wbGFpbg==;{first}\x1b\\\x1b]5522;type=read:status=DATA:\
+                 mime=dGV4dC9wbGFpbg==;YQ==\x1b\\\x1b]5522;type=read:status=DONE\x1b\\"
+            )
+            .as_bytes()
+        );
+    }
+
+    #[cfg(feature = "native-session")]
+    #[test]
+    fn kitty_write_waits_for_approval_and_replaces_an_unapproved_request() {
+        let mut term = osc_terminal(4, 2, ClipboardPermissions::default());
+        for (id, text) in [("old", "QQ=="), ("new", "Qg==")] {
+            term.process(
+                format!(
+                    "\x1b]5522;type=write:id={id}\x07\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;\
+                     {text}\x07\x1b]5522;type=wdata\x07\x1b[5n"
+                )
+                .as_bytes(),
+            );
+        }
+        assert!(term.take_pending_output().is_empty());
+        let new = term.effects.clipboard_requests.pop().unwrap();
+        let old = term.effects.clipboard_requests.pop().unwrap();
+        assert!(old.approve(None, |_| {}).is_err());
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("")
+        );
+        new.approve(None, |_| {}).unwrap();
+        term.process(b"");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b[0n\x1b]5522;type=write:status=DONE:id=new\x1b\\\x1b[0n"
+        );
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("B")
+        );
+    }
+
+    #[test]
+    fn kitty_clipboard_denials_preserve_reply_order() {
+        let mut term = osc_terminal(4, 2, ClipboardPermissions::default());
+        term.process(b"\x1b]5522;type=read;dGV4dC9wbGFpbg==\x07\x1b[5n");
+        assert!(term.take_pending_output().is_empty());
+        assert_eq!(term.effects.clipboard_requests.len(), 1);
+        term.effects.clipboard_requests.clear();
+        term.process(b"");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b]5522;type=read:status=EPERM\x1b\\\x1b[0n"
+        );
+        term.protocol.feature_permissions.clipboard.write = PermissionPolicy::Deny;
+        term.process(b"\x1b]5522;type=write\x07\x1b]5522;type=wdata\x07");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b]5522;type=write:status=EPERM\x1b\\"
+        );
+    }
+
+    #[test]
+    fn kitty_paste_events_replace_brackets_and_do_not_disclose_text() {
+        let mut term = osc_terminal_with_clipboard();
+        term.process(b"\x1b[?5522$p\x1b[?2004;5522h\x1b[?5522s\x1b[?5522l\x1b[?5522r\x1b[?5522$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?5522;2$y\x1b[?5522;1$y");
+        let event = crate::processing::apply_host_input(
+            &mut term.inner,
+            crate::processing::HostInput::PasteText {
+                text: "private",
+                mode: crate::processing::PasteMode::Terminal,
+            },
+        );
+        assert_eq!(
+            event.host_bytes,
+            concat!(
+                "\x1b]5522;type=read:status=OK\x1b\\",
+                "\x1b]5522;type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==\x1b\\",
+                "\x1b]5522;type=read:status=DONE\x1b\\"
+            )
+            .as_bytes()
+        );
     }
 
     #[test]

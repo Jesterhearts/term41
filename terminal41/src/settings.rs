@@ -214,6 +214,9 @@ pub fn set_feature_permissions(
         protocol.kitty_file_policy_generation =
             protocol.kitty_file_policy_generation.wrapping_add(1);
     }
+    if protocol.feature_permissions.clipboard != permissions.clipboard {
+        protocol.kitty_clipboard = None;
+    }
     protocol.feature_permissions = permissions;
 }
 

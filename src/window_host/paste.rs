@@ -42,7 +42,7 @@ pub(crate) enum LocalPasteDestination {
 }
 
 enum LocalPasteTarget {
-    Terminal(PasteTerminalState, C1Mode),
+    Terminal(PasteTerminalState, C1Mode, ClipboardKind),
     Editor(PasteTerminalState),
     Search,
 }
@@ -81,7 +81,14 @@ fn prepare_local_paste(
     let (target, c1) = match target {
         LocalPasteTarget::Search => return PreparedLocalPaste::Search(text),
         LocalPasteTarget::Editor(state) => return PreparedLocalPaste::Editor(state, text),
-        LocalPasteTarget::Terminal(state, c1) => (state, c1),
+        LocalPasteTarget::Terminal(state, c1, kind) if state.paste_events => {
+            return PreparedLocalPaste::Terminal(
+                state,
+                terminal41::io::clipboard::paste_event(c1, kind),
+                Some(c1),
+            );
+        }
+        LocalPasteTarget::Terminal(state, c1, _) => (state, c1),
     };
     if target.bracketed {
         let mut bytes = Vec::with_capacity(text.len() + 12);
@@ -107,6 +114,7 @@ fn prepare_local_paste(
 pub(crate) struct PasteTerminalState {
     alternate: bool,
     bracketed: bool,
+    paste_events: bool,
     phase: terminal41::ShellIntegrationPhase,
     prompt: Option<u64>,
     // Job control can redirect input before new prompt metadata arrives.
@@ -121,6 +129,7 @@ impl PasteTerminalState {
         Self {
             alternate: terminal.on_alt_screen(),
             bracketed: terminal.modes.bracketed_paste,
+            paste_events: terminal.modes.paste_events,
             phase: terminal.metadata.shell_integration_phase,
             prompt: terminal.shell_prompt_id(),
             foreground: endpoint.foreground.process_group(),
@@ -260,6 +269,7 @@ pub(crate) fn request_local_paste(
             LocalPasteTarget::Terminal(
                 PasteTerminalState::capture(&terminal, endpoint),
                 terminal.modes.c1_mode,
+                kind,
             ),
             PendingPasteInput::Terminal(TerminalPastePhase::Reading),
         ),
@@ -730,7 +740,7 @@ fn finish_terminal_paste(
 ) -> Result<(), &'static str> {
     let mut terminal = endpoint.terminal.lock();
     if !target.matches(&terminal, endpoint)
-        || target.bracketed.then_some(terminal.modes.c1_mode) != framing
+        || (target.bracketed || target.paste_events).then_some(terminal.modes.c1_mode) != framing
     {
         return Err(PASTE_TARGET_CHANGED);
     }
@@ -745,7 +755,7 @@ fn finish_terminal_paste(
     }
     endpoint
         .writer
-        .finish_deferred_paste_owned(bytes, target.bracketed)
+        .finish_deferred_paste_owned(bytes, target.bracketed && !target.paste_events)
         .map_err(|_| "Could not paste: terminal input is full or closed; queued input canceled")?;
     super::shell_editing::invalidate_shell_submission(&mut endpoint.shell_editing, &terminal);
     reset_viewport_and_invalidate(&mut terminal);
@@ -1087,6 +1097,30 @@ mod tests {
         assert_eq!(
             capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
             b"|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kitty_paste_sends_only_the_type_list_to_the_foreground_pty() {
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?2004;5522h");
+        term.clipboard = clip41::Clipboard::in_memory();
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        let timeout = Duration::from_secs(5);
+        begin_raw_paste_test(&mut host, tab, "private text");
+        dispatch_local_paste_reply(&mut host, &replies, timeout);
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, timeout),
+            concat!(
+                "\x1b]5522;type=read:status=OK\x1b\\",
+                "\x1b]5522;type=read:status=DATA:mime=Lg==;dGV4dC9wbGFpbg==\x1b\\",
+                "\x1b]5522;type=read:status=DONE\x1b\\|"
+            )
+            .as_bytes()
         );
     }
 

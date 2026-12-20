@@ -24,6 +24,15 @@ use utils41::Instant;
 use vte_mode41::C1Mode;
 
 use crate::conformance;
+use crate::osc::kitty_clipboard::Reply as KittyReply;
+
+/// Announce the available text representation without disclosing its contents.
+pub fn paste_event(
+    mode: C1Mode,
+    kind: ClipboardKind,
+) -> Vec<u8> {
+    crate::osc::kitty_clipboard::paste_event(mode, kind)
+}
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(1);
 const BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(10);
@@ -42,6 +51,7 @@ struct PendingClipboardRead {
 
 #[derive(Debug)]
 struct QueuedClipboardRead {
+    kitty: Option<KittyReply>,
     kind: ClipboardKind,
     selector: Vec<u8>,
     c1_mode: C1Mode,
@@ -70,13 +80,24 @@ enum QueuedClipboardRequest {
     Read(QueuedClipboardRead),
     Write(QueuedClipboardWrite),
     Approval(PendingClipboardApproval),
+    KittyWrite(QueuedClipboardWrite, KittyWriteReply),
+    Completion(mpsc::Receiver<WriteOutcome>, KittyWriteReply, Instant),
+    Canceled(Vec<u8>),
+}
+
+#[derive(Debug)]
+struct KittyWriteReply {
+    reply: KittyReply,
+    following: Vec<u8>,
 }
 
 #[derive(Debug)]
 struct PendingClipboardApproval {
     request: Weak<ClipboardRequest>,
     decision: mpsc::Receiver<QueuedClipboardRequest>,
-    // Only read approvals can hold up PTY replies.
+    read: bool,
+    kitty: Option<KittyReply>,
+    // OSC 52 writes are silent, while Kitty writes require a status.
     following_replies: Option<Vec<u8>>,
 }
 
@@ -91,6 +112,25 @@ pub(crate) struct ClipboardReads {
 }
 
 impl ClipboardReads {
+    pub(crate) fn cancel_kitty_write(&mut self) {
+        // A new transfer replaces any write still waiting for consent.
+        // Leave unrelated replies at the same position in PTY order.
+        for operation in &mut self.waiting {
+            let following = match operation {
+                QueuedClipboardRequest::Approval(pending)
+                    if !pending.read && pending.kitty.is_some() =>
+                {
+                    pending.following_replies.take().unwrap_or_default()
+                }
+                QueuedClipboardRequest::KittyWrite(_, pending) => {
+                    std::mem::take(&mut pending.following)
+                }
+                _ => continue,
+            };
+            *operation = QueuedClipboardRequest::Canceled(following);
+        }
+    }
+
     #[cfg(feature = "native-session")]
     pub(crate) fn set_task_wake(
         &mut self,
@@ -140,6 +180,11 @@ impl ClipboardReads {
             .as_ref()
             .map(|read| read.text.deadline())
             .or(self.retry_at)
+            .or_else(|| match self.waiting.front()? {
+                QueuedClipboardRequest::Completion(_, _, deadline) => Some(*deadline),
+                QueuedClipboardRequest::Canceled(_) => Some(Instant::now()),
+                _ => None,
+            })
     }
 
     pub(crate) fn defer_host_replies(
@@ -161,9 +206,7 @@ impl ClipboardReads {
             return false;
         }
 
-        // A write cannot delay ordinary replies unless an earlier read still
-        // needs to reply. Attach bytes to the last read, not the last
-        // operation.
+        // Attach bytes to the last operation that sends a reply.
         let following_replies = self
             .waiting
             .iter_mut()
@@ -171,6 +214,9 @@ impl ClipboardReads {
             .find_map(|entry| match entry {
                 QueuedClipboardRequest::Read(read) => Some(&mut read.following_replies),
                 QueuedClipboardRequest::Approval(approval) => approval.following_replies.as_mut(),
+                QueuedClipboardRequest::KittyWrite(_, pending)
+                | QueuedClipboardRequest::Completion(_, pending, _) => Some(&mut pending.following),
+                QueuedClipboardRequest::Canceled(bytes) => Some(bytes),
                 QueuedClipboardRequest::Write(_) => None,
             })
             .or_else(|| {
@@ -214,6 +260,10 @@ pub struct ClipboardReply {
 
 enum ClipboardReplyData {
     Bytes(Vec<u8>),
+    Kitty {
+        text: Arc<String>,
+        reply: KittyReply,
+    },
     Osc52 {
         text: Arc<String>,
         selector: Vec<u8>,
@@ -229,6 +279,7 @@ impl ClipboardReplyData {
         match self {
             Self::Bytes(bytes) if output.is_empty() => *output = bytes,
             Self::Bytes(bytes) => output.extend(bytes),
+            Self::Kitty { text, reply } => reply.read(output, text.as_bytes(), false),
             Self::Osc52 {
                 text,
                 selector,
@@ -279,7 +330,7 @@ impl ClipboardReply {
     }
 
     pub(crate) fn needs_encoding(&self) -> bool {
-        matches!(self.data, ClipboardReplyData::Osc52 { .. })
+        !matches!(self.data, ClipboardReplyData::Bytes(_))
     }
 
     pub(crate) fn is_guarded(&self) -> bool {
@@ -305,7 +356,7 @@ impl ClipboardReply {
     pub(crate) fn bytes(&self) -> &[u8] {
         match &self.data {
             ClipboardReplyData::Bytes(bytes) => bytes,
-            ClipboardReplyData::Osc52 { .. } => panic!("clipboard reply has not been encoded"),
+            _ => panic!("clipboard reply has not been encoded"),
         }
     }
 
@@ -328,6 +379,7 @@ pub(crate) fn begin_clipboard_read(
     output: &mut crate::TerminalEffects,
 ) -> bool {
     let request = QueuedClipboardRead {
+        kitty: None,
         kind,
         selector,
         c1_mode,
@@ -456,6 +508,119 @@ fn finish_queued_write(
     }
 }
 
+pub(crate) fn submit_kitty(
+    terminal: &mut crate::Terminal,
+    output: &mut crate::TerminalEffects,
+    request: ClipboardRequest,
+    reply: KittyReply,
+) {
+    let reads = &mut terminal.pending_clipboard_read;
+    let permissions = &terminal.protocol.feature_permissions.clipboard;
+    let policy = match request {
+        ClipboardRequest::Read { .. } => permissions.read,
+        ClipboardRequest::Write { .. } => permissions.write,
+    };
+    if policy == PermissionPolicy::Deny {
+        return reply.status(&mut output.host_bytes, "EPERM");
+    }
+    if reads.waiting.len() >= crate::effects::MAX_PERMISSION_REQUESTS {
+        return reply.status(&mut output.host_bytes, "EBUSY");
+    }
+    if policy == PermissionPolicy::Ask {
+        return queue_approval(reads, output, request, Some(reply));
+    }
+    let deadline = reads.operation_deadline();
+    let operation = match request {
+        ClipboardRequest::Read {
+            kind,
+            response_selector,
+            c1_mode,
+        } => QueuedClipboardRequest::Read(QueuedClipboardRead {
+            kitty: Some(reply),
+            kind,
+            selector: response_selector,
+            c1_mode,
+            origin: ClipboardReadOrigin::Automatic,
+            deadline,
+            following_replies: Vec::new(),
+        }),
+        ClipboardRequest::Write { kinds, text } => QueuedClipboardRequest::KittyWrite(
+            QueuedClipboardWrite {
+                write: ClipboardWrite {
+                    kinds,
+                    text,
+                    completed: None,
+                },
+                deadline,
+            },
+            KittyWriteReply {
+                reply,
+                following: Vec::new(),
+            },
+        ),
+    };
+    let busy = reads.is_busy();
+    reads.waiting.push_back(operation);
+    if !busy {
+        drain_clipboard_read(&mut terminal.clipboard, reads, permissions, output);
+    }
+}
+
+fn finish_kitty_write(
+    reads: &mut ClipboardReads,
+    pending: KittyWriteReply,
+    status: &str,
+    output: &mut crate::TerminalEffects,
+) {
+    let mut bytes = Vec::new();
+    pending.reply.status(&mut bytes, status);
+    output.append_host_bytes(bytes);
+    reads.release_host_replies(pending.following, output);
+}
+
+fn start_kitty_write(
+    clipboard: &mut Clipboard,
+    reads: &mut ClipboardReads,
+    mut request: QueuedClipboardWrite,
+    pending: KittyWriteReply,
+    policy: PermissionPolicy,
+    output: &mut crate::TerminalEffects,
+) {
+    let completed = request.write.completed.take();
+    if policy == PermissionPolicy::Deny || (policy == PermissionPolicy::Ask && completed.is_none())
+    {
+        return finish_kitty_write(reads, pending, "EPERM", output);
+    }
+    let wake = reads.wake_target();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    request.write.completed = Some(Box::new(move |result| {
+        let _ = sender.try_send(result);
+        wake.notify();
+        if let Some(done) = completed {
+            done(result);
+        }
+    }));
+    let deadline = request
+        .deadline
+        .unwrap_or_else(|| Instant::now() + REQUEST_TIMEOUT);
+    match clipboard.try_write_text_before(request.write, deadline) {
+        Ok(()) => reads.waiting.push_front(QueuedClipboardRequest::Completion(
+            receiver, pending, deadline,
+        )),
+        Err((error, write)) => {
+            if let Some(done) = write.completed {
+                done(WriteOutcome::Failed);
+            }
+            let status = if error == WriteAdmissionError::Busy {
+                "EBUSY"
+            } else {
+                "EIO"
+            };
+            finish_kitty_write(reads, pending, status, output);
+        }
+    }
+}
+
 pub(crate) fn drain_clipboard_read(
     clipboard: &mut Clipboard,
     reads: &mut ClipboardReads,
@@ -492,15 +657,25 @@ pub(crate) fn drain_clipboard_read(
             return;
         };
         if let QueuedClipboardRequest::Approval(approval) = request {
-            let policy = if approval.following_replies.is_some() {
+            let policy = if approval.read {
                 permissions.read
             } else {
                 permissions.write
             };
             request = match approval.decision.try_recv() {
                 Ok(QueuedClipboardRequest::Read(mut read)) => {
+                    read.kitty = approval.kitty;
                     read.following_replies = approval.following_replies.unwrap_or_default();
                     QueuedClipboardRequest::Read(read)
+                }
+                Ok(QueuedClipboardRequest::Write(write)) if approval.kitty.is_some() => {
+                    QueuedClipboardRequest::KittyWrite(
+                        write,
+                        KittyWriteReply {
+                            reply: approval.kitty.unwrap(),
+                            following: approval.following_replies.unwrap_or_default(),
+                        },
+                    )
                 }
                 Ok(operation) => operation,
                 Err(mpsc::TryRecvError::Empty) if policy != PermissionPolicy::Deny => {
@@ -510,6 +685,11 @@ pub(crate) fn drain_clipboard_read(
                     return;
                 }
                 Err(_) => {
+                    if let Some(reply) = approval.kitty {
+                        let mut bytes = Vec::new();
+                        reply.status(&mut bytes, "EPERM");
+                        output.append_host_bytes(bytes);
+                    }
                     if let Some(replies) = approval.following_replies {
                         reads.release_host_replies(replies, output);
                     }
@@ -518,6 +698,24 @@ pub(crate) fn drain_clipboard_read(
             };
         }
         match request {
+            QueuedClipboardRequest::Canceled(bytes) => reads.release_host_replies(bytes, output),
+            QueuedClipboardRequest::KittyWrite(write, pending) => {
+                start_kitty_write(clipboard, reads, write, pending, permissions.write, output);
+            }
+            QueuedClipboardRequest::Completion(receiver, pending, deadline) => {
+                let status = match receiver.try_recv() {
+                    Ok(WriteOutcome::System | WriteOutcome::LocalOnly) => "DONE",
+                    Ok(WriteOutcome::Failed) | Err(mpsc::TryRecvError::Disconnected) => "EIO",
+                    Err(mpsc::TryRecvError::Empty) if now >= deadline => "EIO",
+                    Err(mpsc::TryRecvError::Empty) => {
+                        reads.waiting.push_front(QueuedClipboardRequest::Completion(
+                            receiver, pending, deadline,
+                        ));
+                        return;
+                    }
+                };
+                finish_kitty_write(reads, pending, status, output);
+            }
             QueuedClipboardRequest::Read(request)
                 if permitted(&request)
                     && request.deadline.is_none_or(|deadline| now < deadline) =>
@@ -565,6 +763,20 @@ fn finish_clipboard_read(
         true
     });
     match text {
+        text if request.kitty.is_some() => {
+            let reply = request.kitty.unwrap();
+            let data = match text {
+                Some(text) => ClipboardReplyData::Kitty { text, reply },
+                None => {
+                    let mut bytes = Vec::new();
+                    reply.status(&mut bytes, "EBUSY");
+                    ClipboardReplyData::Bytes(bytes)
+                }
+            };
+            output
+                .clipboard_replies
+                .push(ClipboardReply { data, foreground });
+        }
         Some(text) if text.len() > INLINE_REPLY_TEXT_BYTES => {
             output.clipboard_replies.push(ClipboardReply {
                 data: ClipboardReplyData::Osc52 {
@@ -596,10 +808,21 @@ pub(crate) fn queue_clipboard_approval(
     output: &mut crate::TerminalEffects,
     request: ClipboardRequest,
 ) {
+    queue_approval(reads, output, request, None);
+}
+
+fn queue_approval(
+    reads: &mut ClipboardReads,
+    output: &mut crate::TerminalEffects,
+    request: ClipboardRequest,
+    kitty: Option<KittyReply>,
+) {
     // Repeated adjacent writes can share a prompt. A read always needs its own
     // reply, and any queued read or automatic write separates write approvals.
-    if matches!(request, ClipboardRequest::Write { .. })
+    if kitty.is_none()
+        && matches!(request, ClipboardRequest::Write { .. })
         && let Some(QueuedClipboardRequest::Approval(previous)) = reads.waiting.back()
+        && previous.kitty.is_none()
         && previous
             .request
             .upgrade()
@@ -609,10 +832,13 @@ pub(crate) fn queue_clipboard_approval(
     }
     let request = Arc::new(request);
     let (sender, decision) = mpsc::sync_channel(1);
+    let read = matches!(*request, ClipboardRequest::Read { .. });
     let pending = PendingClipboardApproval {
         request: Arc::downgrade(&request),
         decision,
-        following_replies: matches!(*request, ClipboardRequest::Read { .. }).then(Vec::new),
+        read,
+        following_replies: (read || kitty.is_some()).then(Vec::new),
+        kitty,
     };
     if !reads.enqueue(QueuedClipboardRequest::Approval(pending)) {
         output.bell = true;
@@ -692,6 +918,7 @@ impl ClipboardApproval {
                 let (foreground, group) =
                     foreground.ok_or("Clipboard read canceled: missing foreground process")?;
                 QueuedClipboardRequest::Read(QueuedClipboardRead {
+                    kitty: None,
                     kind,
                     selector: response_selector,
                     c1_mode,
@@ -846,6 +1073,7 @@ mod tests {
         selector: &[u8],
     ) -> QueuedClipboardRequest {
         QueuedClipboardRequest::Read(QueuedClipboardRead {
+            kitty: None,
             kind,
             selector: selector.to_vec(),
             c1_mode: C1Mode::SevenBit,

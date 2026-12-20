@@ -50,6 +50,7 @@ pub enum PrivateMode {
     ColorSchemeReporting = 2031,
     VisibilityReporting = 2033,
     InBandResize = 2048,
+    PasteEvents = 5522,
 }
 
 impl TryFrom<u16> for PrivateMode {
@@ -101,6 +102,7 @@ impl TryFrom<u16> for PrivateMode {
             2031 => Ok(Self::ColorSchemeReporting),
             2033 => Ok(Self::VisibilityReporting),
             2048 => Ok(Self::InBandResize),
+            5522 => Ok(Self::PasteEvents),
             _ => Err(()),
         }
     }

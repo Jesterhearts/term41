@@ -96,6 +96,7 @@ individual cell backgrounds transparent.
 | Kitty text sizing protocol                     | Supported   | OSC 66 on the main display: explicit widths, integer and fractional scales, and alignment.                                   |
 | Kitty graphics shared memory (`t=s`)           | Opt-in      | POSIX shared memory on Linux and macOS, named mappings on Windows.                                                           |
 | Kitty graphics temporary-file payloads (`t=t`) | Opt-in      | Requires a file in a temporary directory with `tty-graphics-protocol` in its name.                                           |
+| Kitty clipboard (OSC 5522)                     | Partial     | UTF-8 text, MIME queries, chunked transfers and paste events. Uses the OSC 52 permissions.                                   |
 | Kitty mouse pointer shapes                     | Unsupported | Reasonable if real applications use it; should stay scoped to terminal content.                                              |
 | Kitty color control (OSC 21)                   | Supported   | Ordered queries, updates, resets, named colors, alpha, visual bell, and seven background opacity rules.                      |
 | Kitty color stack (OSC 30001/30101)            | Supported   | Shares ten slots with xterm push, pop, and report (CSI # P/Q/R).                                                             |
@@ -409,6 +410,13 @@ the read is canceled. OSC 52 writes accept up to 1 MiB of base64 text, including
 accept up to 1 MiB of clipboard text before encoding. Larger writes are ignored. Larger reads return
 an empty reply and ring the bell. These limits also apply when you allow access without a prompt.
 
+OSC 5522 uses the same permissions and size limits. It accepts `text/plain` and
+`text/plain;charset=utf-8`, including plain text offered alongside other formats. It rejects writes
+without a supported representation. The text backend lists `text/plain` without reading clipboard
+contents. When `CSI ? 5522 h` is active, a terminal paste sends this MIME list instead of the text,
+even if bracketed paste is active. A subsequent read still needs permission. term41 does not issue
+paste passwords or remember credentials. Use `CSI ? 5522 l` to restore normal pasting.
+
 The terminal limits titles, directory reports, hyperlinks, and text sizing commands to 16 KiB. Most
 other OSC metadata has a 128 KiB limit. Bulk image data retains the 32 MiB parser ceiling. The
 terminal discards unfinished OSC and APC payloads after 30 seconds of inactivity. It still
@@ -467,6 +475,13 @@ and a four-digit hexadecimal checksum (the negative sum of decoded macro bytes m
 XTGETTCAP returns the recognized, permitted names from a batch in one reply, in request order. If
 none of the requested names resolve, it returns `DCS 0+r ST`. `RGB` reports 8 bits per color
 component and `Co` reports 256 indexed colors.
+
+XTGETTCAP also reports editing, cursor movement, styling, input modes and modified key sequences.
+Names `kf13` through `kf63` describe modified function keys. Boolean capabilities return the name
+alone. The `cols` and `lines` values are terminfo defaults. Use `CSI 18 t` for the current size.
+
+On the alternate screen, wheel events send arrow keys by default when mouse tracking is off.
+`CSI ? 1007 l` disables this behavior and `CSI ? 1007 h` restores it.
 
 ### Images and Media
 
@@ -819,7 +834,8 @@ Notes:
 - `security.features.macros` and `security.features.udks` can be `"all"` or omitted/default-denied.
 
 - `security.clipboard.read` and `security.clipboard.write` default to `"ask"`;
-  `"allow"`/`"all"`/`"*"` skips the prompt, while `"deny"`/`"no"`/`"none"` blocks OSC 52 access.
+  `"allow"`/`"all"`/`"*"` skips the prompt, while `"deny"`/`"no"`/`"none"` blocks OSC 52 and OSC
+  5522 access.
 
 - `security.kitty_graphics.files` defaults to `"ask"` for Kitty graphics `t=f` local-file payload
   reads. Ask mode shows the requested path in the trusted permission modal; deny mode rejects the

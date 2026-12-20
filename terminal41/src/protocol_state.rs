@@ -28,6 +28,7 @@ pub struct TerminalProtocolState {
     pub feature_permissions: FeaturePermissions,
     pub(crate) kitty_file_policy_generation: u64,
     pub(crate) kitty_transfers: crate::osc::kitty_transfer::Transfers,
+    pub(crate) kitty_clipboard: Option<crate::osc::kitty_clipboard::Transfer>,
     /// Host-configured resource limits for protocol-owned state.
     pub limits: TerminalLimits,
     /// VT420 macro definitions accumulated from DECDMAC / related controls.
@@ -105,6 +106,8 @@ pub struct TerminalModes {
     /// Mode 2004 - when enabled, pasted text is wrapped in
     /// `\x1b[200~ ... \x1b[201~` so apps can distinguish it from typed input.
     pub bracketed_paste: bool,
+    /// Mode 5522 sends a MIME list instead of pasted text.
+    pub paste_events: bool,
     /// Mode `?1004` - when enabled, focus changes are reported to the
     /// foreground app as `\x1b[I` (focus in) and `\x1b[O` (focus out).
     pub focus_reporting: bool,
@@ -204,6 +207,7 @@ impl TerminalModes {
             legacy_keys: LegacyKeys::DEFAULT,
             saved_alt_escape: None,
             bracketed_paste: false,
+            paste_events: false,
             focus_reporting: false,
             synchronized_update_since: None,
             grapheme_mode: false,

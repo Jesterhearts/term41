@@ -196,6 +196,7 @@ fn apply_private_mode(
             set_national_replacement_mode(modes, [screens.active, screens.stash], enable);
         }
         PrivateMode::BracketedPaste => modes.bracketed_paste = enable,
+        PrivateMode::PasteEvents => modes.paste_events = enable,
         PrivateMode::AlternateScroll => modes.alternate_scroll = enable,
         PrivateMode::Decbkm => modes.legacy_keys.backspace_sends_bs = enable,
         PrivateMode::NumLock => modes.legacy_keys.num_lock = enable,
@@ -375,6 +376,7 @@ fn is_private_mode_enabled(
         mode::PrivateMode::SgrPixelsMouse => modes.mouse_encoding == MouseEncoding::SgrPixels,
         mode::PrivateMode::SaveCursor => screen.cursor_save_mode,
         mode::PrivateMode::BracketedPaste => modes.bracketed_paste,
+        mode::PrivateMode::PasteEvents => modes.paste_events,
         mode::PrivateMode::SynchronizedUpdate => {
             crate::host::synchronized_update_active(modes.synchronized_update_since)
         }

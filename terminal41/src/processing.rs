@@ -184,6 +184,13 @@ pub fn apply_host_input(
             );
         }
         HostInput::PasteText { text, mode } => {
+            if terminal.modes.paste_events && matches!(mode, PasteMode::Terminal) {
+                effects.host_bytes = io::clipboard::paste_event(
+                    terminal.modes.c1_mode,
+                    clip41::ClipboardKind::Clipboard,
+                );
+                return effects;
+            }
             let bracketed_paste = match mode {
                 PasteMode::Terminal => terminal.modes.bracketed_paste,
                 PasteMode::Bracketed => true,
@@ -355,6 +362,13 @@ impl TerminalProcessor {
             .iter()
             .filter_map(|frame| frame.string_deadline)
             .chain(terminal.protocol.kitty_transfers.deadline())
+            .chain(
+                terminal
+                    .protocol
+                    .kitty_clipboard
+                    .as_ref()
+                    .map(|transfer| transfer.deadline),
+            )
             .min()
     }
 
@@ -374,6 +388,14 @@ impl TerminalProcessor {
             }
         }
         terminal.protocol.kitty_transfers.expire(now);
+        if terminal
+            .protocol
+            .kitty_clipboard
+            .as_ref()
+            .is_some_and(|transfer| transfer.deadline <= now)
+        {
+            terminal.protocol.kitty_clipboard = None;
+        }
     }
 
     /// Process a byte slice from the PTY and apply resulting actions.
@@ -692,6 +714,7 @@ impl TerminalProcessor {
         self.frames[0].parser.discard_string();
         self.frames[0].string_deadline = None;
         access.terminal().protocol.kitty_transfers = Default::default();
+        access.terminal().protocol.kitty_clipboard = None;
         if !self.frames[0].parser.finish_input() {
             return TerminalEffects::default();
         }
@@ -721,6 +744,24 @@ mod tests {
         let snapshot = crate::snapshot_at(&mut term.inner, end);
         assert!(!snapshot.synchronized_update_active);
         assert_eq!(snapshot.rows[0].cells[0], "A");
+    }
+
+    #[test]
+    fn idle_kitty_clipboard_transfer_cannot_be_completed_by_a_later_client() {
+        let mut term = TestTerm::new_80x24();
+        let mut processor = TerminalProcessor::new();
+        processor.process_bytes(
+            &mut term.inner,
+            b"\x1b]5522;type=write\x07\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;QQ==\x07",
+        );
+        let deadline = processor.payload_deadline(&term.inner).unwrap();
+        processor.expire_payloads(&mut term.inner, deadline);
+        assert!(processor.payload_deadline(&term.inner).is_none());
+        assert!(
+            processor
+                .process_bytes(&mut term.inner, b"\x1b]5522;type=wdata\x07")
+                .is_empty()
+        );
     }
 
     #[test]
