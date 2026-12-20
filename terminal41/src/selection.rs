@@ -615,7 +615,7 @@ mod integration_tests {
         term.process(b"\x1b]133;A\x07two");
         term.process(b"\x1b]133;A\x07three");
         term.process(b"\x1b[?1049h");
-        term.process(b"alpha\r\nbeta");
+        term.process(b"\x1b[Halpha\r\nbeta");
 
         term.inner.selection = start_rendered_selection(
             &term.inner.active,

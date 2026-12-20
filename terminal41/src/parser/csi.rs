@@ -1354,6 +1354,7 @@ pub(crate) fn csi_apply(
             private_modes::set_left_right_margin_mode(modes, [screen, stash], viewport, false);
             private_modes::set_national_replacement_mode(modes, [screen, stash], false);
             screen.saved_cursor = None;
+            screen.cursor_save_mode = false;
             screen.current_hyperlink = None;
             screen.cursor_visible = true;
             screen.last_char = None;

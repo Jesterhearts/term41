@@ -281,12 +281,9 @@ fn parse_osc_with_permissions<'a>(
             })
         }
         // Numeric subcommands belong to ConEmu, including progress (9;4).
-        OscCommand::ConEmu if !matches!(rest, [b'0'..=b'9', b';', ..]) =>
-        {
-            std::str::from_utf8(rest)
-                .map(|s| ParsedOscAction::Notify(bounded_metadata(s, 512)))
-                .unwrap_or(ParsedOscAction::Unsupported)
-        }
+        OscCommand::ConEmu if !matches!(rest, [b'0'..=b'9', b';', ..]) => std::str::from_utf8(rest)
+            .map(|s| ParsedOscAction::Notify(bounded_metadata(s, 512)))
+            .unwrap_or(ParsedOscAction::Unsupported),
         OscCommand::KittyTransfer => ParsedOscAction::KittyTransfer(rest),
         OscCommand::ConEmu => activity::parse_progress(rest)
             .map(ParsedOscAction::Progress)

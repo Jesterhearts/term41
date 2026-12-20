@@ -902,8 +902,8 @@ mod tests {
             let snapshot = snapshot_terminal(&mut term.inner);
             let captured = &snapshot.synchronized_scene.as_ref().unwrap().snapshot;
             assert!(captured.on_alt_screen, "{input:?}");
-            assert_eq!(&captured.rows[0].cells[..3], &[" ", " ", " "], "{input:?}");
-            assert_eq!(&snapshot.rows[0].cells[..3], &["n", "e", "w"], "{input:?}");
+            assert_eq!(&captured.rows[0].cells[3..6], &[" ", " ", " "], "{input:?}");
+            assert_eq!(&snapshot.rows[0].cells[3..6], &["n", "e", "w"], "{input:?}");
         }
     }
 

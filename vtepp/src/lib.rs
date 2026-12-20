@@ -1059,6 +1059,10 @@ impl Parser {
             0x40..=0x7E => Some(match kind {
                 HeaderKind::Csi => {
                     self.state = State::Ground;
+                    // Each separator starts another value, even if empty.
+                    if self.param_len as usize >= MAX_PARAMS {
+                        return None;
+                    }
                     self.csi_dispatch(char::from(byte))
                 }
                 HeaderKind::Dcs => self.dcs_hook(byte),
@@ -1408,13 +1412,21 @@ mod tests {
     }
 
     #[test]
-    fn full_csi_parameter_list_does_not_end_with_an_empty_group() {
-        let input = format!("\x1b[{};m", vec!["1"; MAX_PARAMS].join(":"));
+    fn csi_parameter_limit_includes_empty_trailing_values() {
+        let full = vec!["1"; MAX_PARAMS].join(":");
+        let input = format!("\x1b[{full}m");
         let mut parser = Parser::new();
         let Some(Action::CsiDispatch { params, .. }) = parser.parse(input.as_bytes()).next() else {
             panic!("expected CSI dispatch");
         };
         assert_eq!(params.iter().collect::<Vec<_>>(), [&[1; MAX_PARAMS][..]]);
+        for extra in [";", ":2", ";3"] {
+            let input = format!("\x1b[{full}{extra}mX");
+            assert!(matches!(
+                parser.parse(input.as_bytes()).next(),
+                Some(Action::PrintAscii(b"X"))
+            ));
+        }
     }
 
     /// Owned mirror of [`Action`] so tests can collect into a `Vec` without

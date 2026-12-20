@@ -50,7 +50,10 @@ pub(crate) fn requested_columns(
     else {
         return None;
     };
-    if modes.vt52_mode || intermediates.as_slice() != b"$" {
+    if modes.vt52_mode
+        || intermediates.as_slice() != b"$"
+        || params.iter().any(|group| group.len() > 1)
+    {
         return None;
     }
     match csi_parse(screen, modes, params, b"$", '|') {
@@ -600,6 +603,7 @@ pub(crate) fn apply_hard_reset_state(
         s.right_margin = viewport.cols.saturating_sub(1);
         s.offset = 0;
         s.saved_cursor = None;
+        s.cursor_save_mode = false;
         s.current_hyperlink = None;
         s.cursor_visible = true;
         s.last_char = None;

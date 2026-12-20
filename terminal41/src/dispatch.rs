@@ -504,6 +504,11 @@ fn classify_csi_action<'a>(
     intermediates: &Intermediates,
     action: char,
 ) -> CsiAction<'a> {
+    if !(intermediates.as_slice().is_empty() && action == 'm')
+        && params.iter().any(|group| group.len() > 1)
+    {
+        return CsiAction::Ignore;
+    }
     let special = match (intermediates.as_slice(), action) {
         (b"#", 'P' | 'Q' | 'R') => {
             use crate::dynamic_color::StackAction;

@@ -371,7 +371,7 @@ fn is_private_mode_enabled(
         mode::PrivateMode::AltEscape => modes.legacy_keys.alt_escape.unwrap_or(false),
         mode::PrivateMode::UrxvtMouse => modes.mouse_encoding == MouseEncoding::Urxvt,
         mode::PrivateMode::SgrPixelsMouse => modes.mouse_encoding == MouseEncoding::SgrPixels,
-        mode::PrivateMode::SaveCursor => screen.saved_cursor.is_some(),
+        mode::PrivateMode::SaveCursor => screen.cursor_save_mode,
         mode::PrivateMode::BracketedPaste => modes.bracketed_paste,
         mode::PrivateMode::SynchronizedUpdate => {
             crate::host::synchronized_update_active(modes.synchronized_update_since)

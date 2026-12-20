@@ -192,6 +192,8 @@ pub struct Screen {
     pub(crate) palette_rows_dirty: bool,
     /// Saved cursor slot for DECSC/DECRC and related private modes.
     pub(crate) saved_cursor: Option<SavedCursor>,
+    // DECRQM tracks the mode independently of the reusable DECSC slot.
+    pub(crate) cursor_save_mode: bool,
     /// Hyperlink id currently associated with new cell writes (set by OSC 8).
     /// Lives on the screen, not the terminal, so a link span open on the
     /// primary screen doesn't bleed into the alt screen and vice versa.
@@ -311,6 +313,7 @@ impl Screen {
             palette_generation: 0,
             palette_rows_dirty: false,
             saved_cursor: None,
+            cursor_save_mode: false,
             current_hyperlink: None,
             cursor_visible: true,
             last_char: None,
@@ -1000,6 +1003,7 @@ pub(super) fn set_private_mode(
             }
         }
         ScreenPrivateMode::SaveCursor => {
+            active.cursor_save_mode = enable;
             if enable {
                 save_cursor_slot(active);
             } else {
@@ -1008,6 +1012,12 @@ pub(super) fn set_private_mode(
         }
         ScreenPrivateMode::AltScreenSave => {
             if enable {
+                let position = (!*on_alt).then(|| {
+                    (
+                        cursor_report_row(active, viewport),
+                        crate::parser::visible_cursor_column(active, viewport),
+                    )
+                });
                 // Save into primary's DECSC slot before swapping, so the
                 // slot rides with primary into the stash and is there for
                 // the round trip.
@@ -1021,6 +1031,11 @@ pub(super) fn set_private_mode(
                 active.grid.default_bg_source = ColorSource::Default;
                 clear_visible(active, viewport);
                 reset_alt_entry_state(active, palette);
+                if let Some((row, col)) = position {
+                    active.cursor.row = row.min(viewport.rows.saturating_sub(1));
+                    active.cursor.col = col.min(viewport.cols.saturating_sub(1));
+                    ensure_cursor_row_exists(active, viewport);
+                }
             } else if *on_alt {
                 clear_visible(active, viewport);
                 switch_screen(false, active, stash, viewport, on_alt);
@@ -1683,14 +1698,14 @@ mod integration_tests {
 
         assert!(term.on_alt_screen);
         assert_eq!(term.active.cursor.row, 0);
-        assert_eq!(term.active.cursor.col, 0);
+        assert_eq!(term.active.cursor.col, 5);
         assert!(
             !visible_text(&term).contains("hello"),
             "alt screen should be blank, got {:?}",
             visible_text(&term)
         );
 
-        term.process(b"WORLD");
+        term.process(b"\x1b[HWORLD");
         assert!(visible_text(&term).contains("WORLD"));
 
         term.process(b"\x1b[?1049l");

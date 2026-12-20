@@ -165,6 +165,26 @@ fn action_preparation(
 #[must_use]
 pub(crate) fn apply(
     access: &mut TerminalAccess<'_, '_>,
+    action: Action<'_>,
+    effects: &mut TerminalEffects,
+) -> dispatch::PendingApplication {
+    // UTF-8 encoded C1 scalars are neither printable nor raw C1 commands.
+    // Filter both contiguous text and scalars split across reads.
+    let is_c1 = |ch: char| ('\u{80}'..='\u{9f}').contains(&ch);
+    match action {
+        Action::PrintText(text) if text.contains(is_c1) => {
+            for part in text.split(is_c1).filter(|part| !part.is_empty()) {
+                let _ = apply_action(access, Action::PrintText(part), effects);
+            }
+            dispatch::PendingApplication::None
+        }
+        Action::Print(ref text) if text.contains(is_c1) => dispatch::PendingApplication::None,
+        _ => apply_action(access, action, effects),
+    }
+}
+
+fn apply_action(
+    access: &mut TerminalAccess<'_, '_>,
     mut action: Action<'_>,
     effects: &mut TerminalEffects,
 ) -> dispatch::PendingApplication {

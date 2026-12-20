@@ -9,6 +9,31 @@ use crate::selection::start_rendered_selection;
 use crate::test_support::TestTerm;
 
 #[test]
+fn alternate_entry_preserves_position_and_restore_keeps_the_saved_slot() {
+    let mut term = TestTerm::new_80x24();
+    term.process(b"\x1b[3;5H\x1b[?1049h\x1b[6nB\x1b[!pC");
+    assert!(term.row_text(2).starts_with("    BC"));
+    term.process(b"\x1b[?1049l\x1b[?1048h\x1b[?1048$p\x1b[H\x1b[?1048l\x1b[?1048$p\x1b[H\x1b8");
+    assert_eq!(term.cursor(), (2, 4));
+    assert_eq!(
+        term.effects.host_bytes,
+        b"\x1b[3;5R\x1b[?1048;1$y\x1b[?1048;2$y"
+    );
+}
+
+#[test]
+fn invalid_parameters_and_encoded_c1_do_not_move_the_cursor() {
+    let input = b"A\x1b[1:2CB\xc2\x9b2;3H\x1b[4:3mX";
+    for size in [1, input.len()] {
+        let mut term = TestTerm::new_80x24();
+        for part in input.chunks(size) {
+            term.process(part);
+        }
+        assert_eq!(term.row_text(0).trim_end(), "AB2;3HX");
+    }
+}
+
+#[test]
 fn keyboard_modes_query_save_and_reset() {
     let mut t = TestTerm::new_80x24();
     t.process(b"\x1b[?1035s\x1b[?1035l\x1b[?1035$p\x1b[?1035r\x1b[?1035$p");
@@ -665,18 +690,19 @@ fn private_mode_1048_save_and_restore_operate_on_the_cursor_slot() {
 }
 
 #[test]
-fn private_mode_dispatch_uses_only_the_first_value_in_each_group() {
+fn malformed_private_modes_cannot_set_save_or_restore_a_prefix() {
     let mut t = TestTerm::new_80x24();
     t.process(b"\x1b[?2004:1004;9999:1004h\x1b[??1004h");
     t.process(b"\x1b[?2004$p\x1b[?1004$p");
-    assert_eq!(t.take_pending_output(), b"\x1b[?2004;1$y\x1b[?1004;2$y");
+    assert_eq!(t.take_pending_output(), b"\x1b[?2004;2$y\x1b[?1004;2$y");
 
-    t.process(b"\x1b[?2004:1004s\x1b[?2004l\x1b[?1004h");
+    t.process(b"\x1b[?2004h\x1b[?2004s\x1b[?2004l\x1b[?2004:1004s\x1b[?1004h");
     t.process(b"\x1b[?9999:2004r\x1b[?2004$p");
     t.process(b"\x1b[?2004:1004r\x1b[?2004$p\x1b[?1004$p");
+    t.process(b"\x1b[?2004r\x1b[?2004$p");
     assert_eq!(
         t.effects.host_bytes,
-        b"\x1b[?2004;2$y\x1b[?2004;1$y\x1b[?1004;1$y"
+        b"\x1b[?2004;2$y\x1b[?2004;2$y\x1b[?1004;1$y\x1b[?2004;1$y"
     );
 }
 
