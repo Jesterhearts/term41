@@ -383,6 +383,15 @@ impl WindowHost {
                     w.request_user_attention(Some(winit::window::UserAttentionType::Informational));
                 }
             }
+            #[cfg(feature = "hardware-accelerated")]
+            WindowMessage::RequestHardwareRedraw(ready) => {
+                // Arm on the event loop so a redraw already in dispatch
+                // cannot release a later frame.
+                self.render.frame_ready = Some(ready);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
             WindowMessage::RequestStartupRedraw => {
                 if self.startup.presenter.is_some()
                     && let Some(window) = &self.window
@@ -431,6 +440,8 @@ impl WindowHost {
             }
             #[cfg(feature = "hardware-accelerated")]
             WindowMessage::RestoreSoftwareRenderer(fonts) => {
+                // Device loss can interrupt a wait for the next GPU frame.
+                self.render.frame_ready = None;
                 self.startup.software_only = true;
                 if let Some(window) = self.window.clone() {
                     self.start_presenting(&window, *fonts, &config41::config());
@@ -1160,6 +1171,16 @@ impl WindowHost {
             }
 
             WindowEvent::RedrawRequested => {
+                #[cfg(feature = "hardware-accelerated")]
+                if let Some(ready) = self.render.frame_ready.take() {
+                    // Permission to draw is not a change to the scene. Keep
+                    // wallpaper-only frames eligible for replay.
+                    ready.store(true, std::sync::atomic::Ordering::Release);
+                    if let Some(thread) = self.render.thread_handle.thread_handle().get() {
+                        thread.unpark();
+                    }
+                    return;
+                }
                 if let Some(window) = self.window.clone() {
                     present_startup_frame(self, &window);
                 }

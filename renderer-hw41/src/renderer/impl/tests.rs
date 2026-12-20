@@ -57,6 +57,7 @@ fn wayland_frames() {
         .build()
         .expect("connect to a running Wayland compositor");
     initial_screen_uniform_matches_the_configured_surface(&event_loop);
+    frame_waits_are_local_to_each_window(&event_loop);
     #[cfg(feature = "oxideav")]
     wallpaper_replays_presented_chrome(&event_loop);
     resize_during_acquisition(&event_loop);
@@ -291,6 +292,25 @@ fn discarded_selection_matches_clean_pixels(event_loop: &winit::event_loop::Even
 }
 
 #[cfg(target_os = "linux")]
+fn frame_waits_are_local_to_each_window(event_loop: &winit::event_loop::EventLoop<()>) {
+    let size = PhysicalSize::new(80, 64);
+    let start = Instant::now();
+    let mut first = wayland_renderer(event_loop, size, start, PowerPreference::default());
+    let mut second = wayland_renderer(event_loop, size, start, PowerPreference::default());
+    assert_eq!(first.device, second.device);
+    assert_eq!(first.queue, second.queue);
+
+    let frame = ready_frame(&mut first);
+    assert!(first.present_if_ready(&frame.0));
+    assert!(!second.take_frame_wait());
+    let frame = ready_frame(&mut second);
+    assert!(second.present_if_ready(&frame.0));
+    assert!(second.take_frame_wait());
+    assert!(first.take_frame_wait());
+    assert!(!first.take_frame_wait());
+}
+
+#[cfg(target_os = "linux")]
 fn resize_during_acquisition(event_loop: &winit::event_loop::EventLoop<()>) {
     let mut renderer = wayland_renderer(
         event_loop,
@@ -307,10 +327,13 @@ fn resize_during_acquisition(event_loop: &winit::event_loop::EventLoop<()>) {
     let resized = ready_frame(&mut renderer);
     assert_eq!(resized.0.texture().width(), 96);
     assert!(!renderer.present_if_ready(&resized.0));
+    assert!(!renderer.take_frame_wait());
     assert_eq!(renderer.frame_retry_wait(), Some(Duration::ZERO));
     let next = ready_frame(&mut renderer);
     assert!(renderer.present_if_ready(&next.0));
+    assert!(renderer.take_frame_wait());
     assert!(!renderer.finish_acquisition(wgpu::CurrentSurfaceTexture::Timeout, &next.0));
+    assert!(!renderer.take_frame_wait());
     assert!(renderer.surface_occluded());
     assert!(renderer.frame_retry_wait().is_some());
     let resumed = renderer.acquire_frame().unwrap_or_else(|| {

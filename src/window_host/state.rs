@@ -62,6 +62,8 @@ pub(crate) enum WindowMessage {
     SetTitle(String),
     RequestUserAttention,
     RequestStartupRedraw,
+    #[cfg(feature = "hardware-accelerated")]
+    RequestHardwareRedraw(Arc<AtomicBool>),
     #[cfg(all(feature = "hardware-accelerated", target_os = "macos"))]
     PrepareStartupSurface {
         factory: renderer_hw41::SurfaceFactory,
@@ -701,6 +703,8 @@ pub(crate) struct RecentHistory {
 }
 
 pub(crate) struct RenderRuntime {
+    #[cfg(feature = "hardware-accelerated")]
+    pub(crate) frame_ready: Option<Arc<AtomicBool>>,
     pub(crate) input_state: Arc<Mutex<InputState>>,
     pub(crate) event_tx: mpsc::Sender<RenderEvent>,
     pub(crate) transfer_tx: mpsc::Sender<TabTransfer>,

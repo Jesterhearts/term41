@@ -73,6 +73,8 @@ pub(crate) fn headless_host() -> (WindowHost, std::sync::mpsc::Receiver<crate::a
         },
         command: CommandRuntime::new(Default::default()),
         render: RenderRuntime {
+            #[cfg(feature = "hardware-accelerated")]
+            frame_ready: None,
             input_state: Default::default(),
             event_tx: mpsc::channel().0,
             transfer_tx: mpsc::channel().0,

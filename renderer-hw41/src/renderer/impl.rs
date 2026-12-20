@@ -140,6 +140,8 @@ pub struct Renderer {
     queue: wgpu::Queue,
     acquisition: acquisition::Acquisition,
     surface: Arc<wgpu::Surface<'static>>,
+    window: Arc<Window>,
+    awaiting_redraw: bool,
     resize_pending: bool,
     targets: Option<[wgpu::TextureView; 2]>,
     composed: Option<ComposedFrame>,
@@ -236,7 +238,10 @@ pub struct PreparedRenderer {
 
 pub struct SurfaceFactory(wgpu::Instance);
 
-pub struct PreparedSurface(wgpu::Surface<'static>);
+pub struct PreparedSurface {
+    surface: wgpu::Surface<'static>,
+    window: Arc<Window>,
+}
 
 #[derive(Clone)]
 struct SharedGpu {
@@ -310,11 +315,12 @@ impl SurfaceFactory {
         window: Arc<Window>,
     ) -> Option<PreparedSurface> {
         tracing::debug_span!("create_surface").in_scope(|| {
-            self.0
-                .create_surface(window)
+            let surface = self
+                .0
+                .create_surface(window.clone())
                 .inspect_err(|err| error!("gpu: cannot create a drawing surface: {err}"))
-                .ok()
-                .map(PreparedSurface)
+                .ok()?;
+            Some(PreparedSurface { surface, window })
         })
     }
 }
@@ -546,7 +552,7 @@ impl Renderer {
     /// keep blink and animation phases consistent after the handoff.
     pub fn from_prepared(
         prepared: PreparedRenderer,
-        PreparedSurface(surface): PreparedSurface,
+        PreparedSurface { surface, window }: PreparedSurface,
         size: PhysicalSize<u32>,
         opacity: f32,
         gutter_enabled: bool,
@@ -704,6 +710,8 @@ impl Renderer {
             glyph_retries: 0,
             glyph_retry_snapshot: None,
             surface_occluded: false,
+            window,
+            awaiting_redraw: false,
             gutter_enabled,
             terminal_rows: SnapshotRows::default(),
             terminal_block_y_offset_rows: 0,
@@ -1008,6 +1016,12 @@ impl Renderer {
             .map(|at| at.saturating_duration_since(Instant::now()))
     }
 
+    /// Returns true once per presentation. The host must then request and
+    /// wait for a RedrawRequested event before drawing the next frame.
+    pub fn take_frame_wait(&mut self) -> bool {
+        std::mem::take(&mut self.awaiting_redraw)
+    }
+
     pub fn surface_occluded(&self) -> bool {
         self.surface_occluded
     }
@@ -1134,8 +1148,12 @@ impl Renderer {
         self.blitter.copy(&self.device, &mut encoder, source, &view);
         let submitted = self.queue.submit([encoder.finish()]).is_some();
         drop(view);
+        // Let winit pace the next redraw. A failed or deferred acquisition
+        // has no buffer to commit, so it must not arm a frame callback.
+        self.window.pre_present_notify();
         tracing::trace_span!(target: "term41_render", "present")
             .in_scope(|| self.queue.present(frame));
+        self.awaiting_redraw = true;
         self.surface_failed |= !submitted;
         !self.lost_device_or_surface()
     }

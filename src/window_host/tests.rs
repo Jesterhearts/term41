@@ -65,6 +65,51 @@ fn osc52_trace_omits_allowed_and_denied_clipboard_contents() {
     assert!(!trace.contains(encoded));
 }
 
+#[cfg(feature = "hardware-accelerated")]
+#[test]
+fn frame_permission_is_consumed_once_and_preserves_snapshot_wakes() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+
+    use winit::event::WindowEvent;
+
+    let (mut host, _) = headless_host();
+    let ready = Arc::new(AtomicBool::new(false));
+    host.handle_message(WindowMessage::RequestHardwareRedraw(ready.clone()))
+        .unwrap();
+    host.render.thread_handle.notify_snapshot();
+    assert!(!ready.load(Ordering::Acquire));
+    host.handle_window_event(WindowEvent::RedrawRequested, false);
+    assert!(ready.swap(false, Ordering::AcqRel));
+    assert_eq!(
+        host.render.thread_handle.take_request(),
+        term41::Redraw::Snapshot
+    );
+
+    host.handle_window_event(WindowEvent::RedrawRequested, false);
+    assert!(!ready.load(Ordering::Acquire));
+    assert_eq!(
+        host.render.thread_handle.take_request(),
+        term41::Redraw::Immediate
+    );
+}
+
+#[test]
+#[cfg(feature = "hardware-accelerated")]
+fn software_fallback_cancels_an_outstanding_hardware_redraw() {
+    let (mut host, _) = headless_host();
+    host.handle_message(WindowMessage::RequestHardwareRedraw(Default::default()))
+        .unwrap();
+    let fonts = font41::FontSystem::new(None, 16.0, 1);
+    // A headless host cannot create the replacement surface.
+    assert!(
+        host.handle_message(WindowMessage::RestoreSoftwareRenderer(Box::new(fonts)))
+            .is_err()
+    );
+    assert!(host.render.frame_ready.is_none());
+}
+
 #[test]
 fn becoming_visible_wakes_the_parked_renderer() {
     use std::sync::mpsc;

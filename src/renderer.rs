@@ -948,6 +948,7 @@ impl RenderHost {
         } else {
             renderer.set_background(path.as_deref(), self.config.background_opacity);
         }
+        let frame_ready = Arc::new(AtomicBool::new(false));
         self.renderer = Some(renderer);
         self.pasted_background_generation = generation;
 
@@ -968,6 +969,14 @@ impl RenderHost {
                     wait = Some(Duration::ZERO);
                 }
                 self.wait_for_work(wait);
+                if self
+                    .renderer
+                    .as_mut()
+                    .is_some_and(Renderer::take_frame_wait)
+                    && !self.wait_for_redraw(&frame_ready)
+                {
+                    break;
+                }
             }
             let start = Instant::now();
             first_frame = false;
@@ -1060,6 +1069,32 @@ impl RenderHost {
         }
 
         Ok(())
+    }
+
+    // A covered window can wait indefinitely. Keep handling session events,
+    // but leave redraw requests queued until winit releases the frame.
+    #[cfg(feature = "hardware-accelerated")]
+    fn wait_for_redraw(
+        &mut self,
+        ready: &Arc<AtomicBool>,
+    ) -> bool {
+        ready.store(false, Ordering::Relaxed);
+        self.proxy
+            .send_event(WindowMessage::RequestHardwareRedraw(ready.clone()));
+        loop {
+            if !self.session_tick() {
+                return false;
+            }
+            if ready.load(Ordering::Acquire)
+                || self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(Renderer::lost_device_or_surface)
+            {
+                return true;
+            }
+            self.wait_for_work(None);
+        }
     }
 
     /// Manage sessions and scripts while the window thread presents frames.
@@ -3374,6 +3409,61 @@ fn session_tick_skips_config_reload_after_event_channel_disconnects() {
     assert!(!renderer.session_tick());
     assert!(renderer.should_exit);
     assert!(renderer.config_reload.load(Ordering::Acquire));
+}
+
+#[cfg(all(test, feature = "hardware-accelerated"))]
+#[test]
+fn a_redraw_releases_the_waiting_renderer_without_consuming_input() {
+    let (mut window, messages) = crate::window_host::headless_host();
+    let (events, event_rx) = mpsc::channel();
+    let (transfers, transfer_rx) = mpsc::channel();
+    window.render.event_tx = events;
+    window.render.transfer_tx = transfers;
+    let proxy = window.render.event_proxy.clone();
+    let input = window.render.input_state.clone();
+    let wake = window.render.thread_handle.clone();
+    let (done, result) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        wake.set(std::thread::current()).unwrap();
+        let mut renderer = RenderHost::new(
+            event_rx,
+            transfer_rx,
+            Default::default(),
+            proxy,
+            FontSystem::new(None, 16.0, 1),
+            Config::default(),
+            input,
+            wake,
+            TabId(1),
+            None,
+        );
+        let ready = Arc::new(AtomicBool::new(false));
+        done.send(renderer.wait_for_redraw(&ready)).unwrap();
+    });
+    let timeout = Duration::from_secs(5);
+    let AppEvent::Window(_, request @ WindowMessage::RequestHardwareRedraw(_)) =
+        messages.recv_timeout(timeout).unwrap()
+    else {
+        panic!("expected a hardware redraw request");
+    };
+    window.handle_message(request).unwrap();
+    window.render.thread_handle.notify();
+    window.handle_window_event(winit::event::WindowEvent::RedrawRequested, false);
+    assert!(result.recv_timeout(timeout).unwrap());
+    worker.join().unwrap();
+    assert!(window.render.thread_handle.take_redraw());
+}
+
+#[cfg(all(test, feature = "hardware-accelerated", unix))]
+#[test]
+fn a_covered_window_can_exit_without_a_frame_callback() {
+    let (mut window, _messages) = crate::window_host::headless_host();
+    let mut renderer = connect_renderer(&mut window, TabId(1));
+    drop(window);
+    let ready = Arc::new(AtomicBool::new(false));
+    assert!(!renderer.wait_for_redraw(&ready));
+    assert!(renderer.should_exit);
+    assert!(!ready.load(Ordering::Acquire));
 }
 
 #[cfg(all(test, unix))]

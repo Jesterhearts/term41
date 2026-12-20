@@ -324,8 +324,10 @@ their own threads.
 
 The parser publishes rows, sticky prompts, and image placements together. A newer parser batch can
 run while the renderer paints the last complete snapshot. When an offscreen frame is waiting for a
-surface, further terminal updates can share one redraw. Input and window events can still request an
-immediate redraw.
+surface, further terminal updates can share one redraw. After presenting a frame, each GPU window
+waits for its own redraw event before drawing again. On Wayland, the compositor can delay this event
+for a covered window without holding up other windows that share the GPU queue. Session events and
+close requests still run while the window waits.
 
 On Linux with X11 or XWayland, measure startup and input latency with a release build. Finish any
 builds and tests before timing. The benchmark opens temporary windows with a separate configuration.

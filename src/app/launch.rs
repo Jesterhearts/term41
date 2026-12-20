@@ -1364,6 +1364,8 @@ impl AppHost {
             },
             command: CommandRuntime::new(self.history_writer.clone()),
             render: RenderRuntime {
+                #[cfg(feature = "hardware-accelerated")]
+                frame_ready: None,
                 input_state: input_state.clone(),
                 event_tx,
                 transfer_tx,
