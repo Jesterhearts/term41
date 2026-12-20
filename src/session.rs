@@ -512,6 +512,49 @@ pub(crate) fn pty_geometry(terminal: &Terminal) -> PtyGeometry {
     }
 }
 
+fn launch_command_line(command: &LaunchCommand) -> String {
+    use std::fmt::Write;
+
+    let mut line = String::new();
+    let args = match command {
+        LaunchCommand::Argv(args) => args.as_slice(),
+        #[cfg(windows)]
+        LaunchCommand::Cmd(text) => {
+            line.push_str("--cmd");
+            std::slice::from_ref(text)
+        }
+    };
+    for arg in args {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        if let Some(word) = arg.to_str()
+            && !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_-./:=+@,".contains(c))
+        {
+            line.push_str(word);
+        } else {
+            // Quote argument boundaries and escape terminal controls and
+            // invalid bytes.
+            write!(line, "{arg:?}").unwrap();
+        }
+    }
+    line
+}
+
+fn display_launch_command(
+    terminal: &mut Terminal,
+    mut line: String,
+) {
+    if line.is_empty() {
+        return;
+    }
+    line.push_str("\r\n");
+    let _ = terminal41::TerminalProcessor::new().process_bytes(terminal, line.as_bytes());
+}
+
 /// Spawn the PTY and its child, and prepare the terminal and its worker.
 pub(crate) fn spawn_session(
     request: SessionRequest,
@@ -581,6 +624,7 @@ pub(crate) fn spawn_session(
         state: Arc::new(Mutex::new(CompletionState::WaitingForEndpoint)),
     });
     let child_completion = completion.clone();
+    let launch_line = command.as_ref().map(launch_command_line);
     let (pty, writer, pty_reader) = tracing::debug_span!("spawn_pty").in_scope(|| {
         let term_features = terminal41::iterm_features::term_features(&config.feature_permissions);
         Pty::spawn_with_options(
@@ -612,6 +656,10 @@ pub(crate) fn spawn_session(
     terminal.set_shell_prompt_token(pty.shell_prompt_token());
     terminal.set_grapheme_fonts(fonts);
 
+    // Seed the first snapshot before the worker can consume any child output.
+    if let Some(line) = launch_line {
+        display_launch_command(&mut terminal, line);
+    }
     let (snapshot_publisher, snapshot_output) = terminal41::terminal_snapshot_buffer(&mut terminal);
     let snapshot_output = Arc::new(Mutex::new(snapshot_output));
     let terminal = Arc::new(Mutex::new(terminal));
@@ -754,6 +802,26 @@ pub(crate) fn spawn_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_command_precedes_the_first_prompt() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        let command = LaunchCommand::Argv(vec!["sh".into(), "-c".into(), "sleep 3".into()]);
+        display_launch_command(&mut term.inner, launch_command_line(&command));
+        assert_eq!(term.row_text(0).trim_end(), r#"sh -c "sleep 3""#);
+        assert_eq!(term.cursor(), (1, 0));
+        term.process(b"$ ");
+        assert_eq!(term.row_text(1).trim_end(), "$");
+    }
+
+    #[test]
+    fn launch_arguments_cannot_send_terminal_controls() {
+        let command = LaunchCommand::Argv(vec!["echo".into(), "".into(), "\x1b[2J\r\n".into()]);
+        let line = launch_command_line(&command);
+        assert!(line.starts_with("echo \"\" \""));
+        assert!(line.contains("[2J"));
+        assert!(!line.chars().any(char::is_control));
+    }
 
     #[test]
     fn explicit_command_completion_reports_an_unknown_exit_status() {

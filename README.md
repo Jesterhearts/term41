@@ -355,6 +355,10 @@ content. These timings stop at the application's presentation call, before displ
 `term41 [--] [COMMAND [ARG ...]]` starts a shell by default or launches a program with the specified
 arguments. Use `--` to stop term41 from interpreting the first argument as an option.
 
+When you specify a command, term41 displays it once before the first output or prompt. For example,
+`term41 sleep 3` displays `sleep 3` while the program waits. Arguments are visible in scrollback, so
+avoid passing secrets on the command line. Starting the default shell adds no command line.
+
 `term41 terminal:///tmp/my%20project` opens the default shell in `/tmp/my project`. Use an absolute
 local directory with an empty host or `localhost`. On Windows, use `terminal:///C:/Projects`.
 `terminal://` alone opens the shell in the usual working directory. A URI cannot specify a command,

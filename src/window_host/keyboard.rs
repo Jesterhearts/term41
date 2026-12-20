@@ -707,13 +707,17 @@ mod tests {
         )
         .unwrap();
         let snapshots = session.endpoint.snapshot_output.clone();
+        assert_eq!(
+            snapshots.lock().read().rows[0].cells.concat().trim_end(),
+            r#"/bin/sh -c "stty raw -echo && printf R && exec cat""#
+        );
         host.input.endpoints.insert(id, session.endpoint);
         host.input.active_tab = Some(id);
         (session.start_terminal)().unwrap();
         let wait_for_cell = |col: usize, expected: &str| {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                if wake.take_redraw() && snapshots.lock().read().rows[0].cells[col] == expected {
+                if wake.take_redraw() && snapshots.lock().read().rows[1].cells[col] == expected {
                     return;
                 }
                 let remaining = deadline.saturating_duration_since(Instant::now());
