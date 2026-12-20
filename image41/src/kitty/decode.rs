@@ -570,6 +570,21 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn temporary_media_rejects_windows_devices_streams_and_ambiguous_names() {
+        let root = std::env::temp_dir();
+        for name in [
+            "NUL.tty-graphics-protocol",
+            "com1.tty-graphics-protocol",
+            "image:tty-graphics-protocol",
+            "tty-graphics-protocol.",
+            "tty-graphics-protocol ",
+        ] {
+            assert!(temporary_media_path(b't', &root.join(name)).is_none());
+        }
+    }
+
     #[cfg(all(unix, feature = "file-media"))]
     #[test]
     fn refuses_nested_temporary_file_transfers_and_preserves_the_file() {

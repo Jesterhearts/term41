@@ -135,6 +135,7 @@ impl KittyFileRequest {
             );
         }
         match self.cmd.transmission {
+            b's' if cfg!(windows) => format!("Read shared memory\n{path}"),
             b's' => format!("Read and unlink shared memory\n{path}"),
             b't' => format!("Read and delete temporary image\n{path}"),
             _ => format!("Read image file\n{path}"),

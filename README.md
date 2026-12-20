@@ -845,14 +845,16 @@ Notes:
 - `security.kitty_graphics.temporary_media` defaults to `false`. Set it to `true` only for trusted
   programs. It extends the `files` policy to temporary images (`t=t`) and shared memory (`t=s`),
   including queries. Successful decoding removes the temporary file or POSIX shared memory name.
-  Windows closes its view of a named mapping. Keep `files = "ask"` to review each request.
+  Windows closes its view of a named mapping. If decoding fails, the sender must clean up the
+  source. Keep `files = "ask"` to review each request.
 
   Use a single shared memory name with no directory components. Windows needs an explicit byte
   length (`S`) for compressed or encoded mappings. Temporary files must contain
   `tty-graphics-protocol` in the filename and be directly in `/tmp` on Linux, the system temporary
-  directory on Windows, or either directory on macOS. Symlinks are rejected. On Unix, temporary
-  files must belong to the current user and have one link. Another process running as the same user
-  can replace a name between the final check and removal.
+  directory on Windows, or either directory on macOS. On Windows, use the same directory spelling
+  and case as `std::env::temp_dir()` in term41. Symlinks are rejected. On Unix, temporary files must
+  belong to the current user and have one link. Another process running as the same user can replace
+  a name between the final check and removal.
 
 - `[security.limits]` settings live-reload for new protocol actions. They control how much
   macro/UDK/DRCS/kitty graphics state term41 accepts or retains.
