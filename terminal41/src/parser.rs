@@ -211,6 +211,8 @@ pub(super) enum ParsedCsiAction<'a> {
         mode: u16,
     },
     ModifyOtherKeys(Option<crate::ModifyOtherKeys>),
+    ChecksumFlags(u16),
+    RectangleChecksum(BorrowedParams<'a>),
     KittyKeyboard {
         intermediate: u8,
         params: BorrowedParams<'a>,

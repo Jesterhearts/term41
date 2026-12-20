@@ -194,6 +194,7 @@ pub struct Screen {
     pub(crate) saved_cursor: Option<SavedCursor>,
     // DECRQM tracks the mode independently of the reusable DECSC slot.
     pub(crate) cursor_save_mode: bool,
+    pub(crate) scroll_generation: u64,
     /// Hyperlink id currently associated with new cell writes (set by OSC 8).
     /// Lives on the screen, not the terminal, so a link span open on the
     /// primary screen doesn't bleed into the alt screen and vice versa.
@@ -314,6 +315,7 @@ impl Screen {
             palette_rows_dirty: false,
             saved_cursor: None,
             cursor_save_mode: false,
+            scroll_generation: 0,
             current_hyperlink: None,
             cursor_visible: true,
             last_char: None,

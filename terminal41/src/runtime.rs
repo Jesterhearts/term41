@@ -102,6 +102,7 @@ pub(crate) async fn run_terminal_task(
     while !stop.load(Ordering::Acquire) {
         pty_reader.clear_pending();
         let mut hit_budget = false;
+        let mut pace_scroll = false;
         let mut drained = None;
         let mut batch_effects = TerminalEffects::default();
         let batch_started = now();
@@ -179,11 +180,14 @@ pub(crate) async fn run_terminal_task(
 
                 let (consumed, needs_encoding) = {
                     let mut terminal = terminal.lock();
+                    let before = terminal.active.scroll_generation;
                     let (consumed, effects) = processor.process(
                         TerminalAccess::Shared(&mut terminal),
                         &buf[offset..read.min(offset + PARSE_SLICE)],
                         Some(&mut budget),
                     );
+                    pace_scroll =
+                        terminal.modes.smooth_scroll && terminal.active.scroll_generation != before;
                     let needs_encoding = effects
                         .clipboard_replies
                         .iter()
@@ -196,7 +200,7 @@ pub(crate) async fn run_terminal_task(
                 offset += consumed;
                 // Encoding can take most of a batch on its own. Finish this
                 // batch before collecting any more clipboard text.
-                if needs_encoding || budget.exhausted() {
+                if needs_encoding || budget.exhausted() || pace_scroll {
                     hit_budget = true;
                     break;
                 }
@@ -243,7 +247,13 @@ pub(crate) async fn run_terminal_task(
         }
 
         if hit_budget || search_pending {
-            tokio::task::yield_now().await;
+            // Give the renderer a frame between scrolls without holding the
+            // terminal lock or delaying shutdown and output drain.
+            if pace_scroll && output_drained.is_none() && prefix.is_none() {
+                tokio::time::sleep(Duration::from_millis(16)).await;
+            } else {
+                tokio::task::yield_now().await;
+            }
             continue;
         }
 
@@ -636,6 +646,26 @@ mod tests {
                 .zip(reference.inner.active.grid.rows.iter())
                 .all(|(row, expected)| row.cells() == expected.cells())
         );
+    }
+
+    #[test]
+    fn smooth_scroll_yields_after_a_line_scroll_in_live_batches() {
+        let mut term = TestTerm::new(10, 2, 0, 16, 8);
+        let mut processor = TerminalProcessor::new();
+        let mut budget = BatchBudget {
+            deadline: Instant::now() + Duration::from_secs(5),
+            now: &Instant::now,
+            remaining_repeats: 4096,
+        };
+        let input = b"\x1b[?4hA\r\nB\r\nC";
+        let (used, _) = processor.process(
+            TerminalAccess::Exclusive(&mut term.inner),
+            input,
+            Some(&mut budget),
+        );
+        assert_eq!(&input[used..], b"C");
+        processor.process_bytes(&mut term.inner, &input[used..]);
+        assert_eq!(term.row_text(1).trim_end(), "C");
     }
 
     #[cfg(unix)]

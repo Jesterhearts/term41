@@ -179,7 +179,7 @@ fn deliver_press(
             return;
         }
     };
-    let snapshot_tab = return_to_live_view(tab_id, &mut target.terminal.lock());
+    let snapshot_tab = accepted_key(tab_id, &mut target.terminal.lock(), &bytes);
     let (encoding, release) = match terminal {
         Some(press) => (press.encoding, press.release.zip(reservation)),
         None => (ForwardedKeyEncoding::Sequence(bytes), None),
@@ -194,6 +194,15 @@ fn deliver_press(
         },
     );
     host.redraw_after_forwarded_key(snapshot_tab);
+}
+
+fn accepted_key(
+    tab: TabId,
+    terminal: &mut Terminal,
+    bytes: &[u8],
+) -> Option<TabId> {
+    let echoed = terminal.echo_keyboard_input(bytes);
+    return_to_live_view(tab, terminal).or(echoed.then_some(tab))
 }
 
 fn return_to_live_view(
@@ -339,8 +348,11 @@ pub(super) fn forward_recorded_repeat(
     let Some(target) = host.input.endpoints.get_mut(&forwarded.tab_id) else {
         return;
     };
-    if !target.terminal.lock().modes.decarm {
-        return;
+    {
+        let terminal = target.terminal.lock();
+        if !terminal.modes.decarm || terminal.modes.keyboard_locked {
+            return;
+        }
     }
     let bytes = match &forwarded.encoding {
         ForwardedKeyEncoding::Sequence(bytes) => Some(bytes.clone()),
@@ -410,7 +422,7 @@ pub(super) fn forward_recorded_repeat(
         show_pty_input_error(host, error);
         return;
     }
-    let snapshot_tab = return_to_live_view(forwarded.tab_id, &mut target.terminal.lock());
+    let snapshot_tab = accepted_key(forwarded.tab_id, &mut target.terminal.lock(), &bytes);
     host.redraw_after_forwarded_key(snapshot_tab);
 }
 
@@ -1410,6 +1422,25 @@ mod tests {
         assert_eq!(
             capture_pty_input(&mut endpoint.writer, &mut reader, timeout),
             b"|"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn keyboard_lock_stops_presses_until_reset() {
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[2h");
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        press_test_key(&mut host, Key::Character("a".into()), KeyCode::KeyA, false);
+        terminal41::TerminalProcessor::new()
+            .process_bytes(&mut host.input.endpoints[&tab].terminal.lock(), b"\x1b[2l");
+        press_test_key(&mut host, Key::Character("b".into()), KeyCode::KeyB, false);
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            b"b|"
         );
     }
 

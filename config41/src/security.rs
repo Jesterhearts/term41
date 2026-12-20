@@ -29,6 +29,8 @@ pub struct FeaturePermissions {
     pub host_resize: bool,
     /// Allow OSC 9 and 777 messages to reach the desktop.
     pub notifications: bool,
+    /// Rectangle checksums can reveal screen contents one cell at a time.
+    pub screen_checksums: bool,
 }
 
 /// Runtime resource limits for terminal-owned protocol state.
@@ -175,6 +177,8 @@ struct AllowFeaturesConfig {
     host_resize: bool,
     #[serde(default, deserialize_with = "crate::deserialize::bool_default")]
     notifications: bool,
+    #[serde(default, deserialize_with = "crate::deserialize::bool_default")]
+    screen_checksums: bool,
     #[serde(deserialize_with = "program_allowlist_opt")]
     #[serde(default)]
     macros: Option<ProgramAllowlist>,
@@ -259,6 +263,7 @@ pub(crate) fn build_security(raw: Option<SecuritySettings>) -> BuiltSecurity {
             kitty_graphics_files: kitty_graphics.files.unwrap_or_default(),
             host_resize: features.host_resize,
             notifications: features.notifications,
+            screen_checksums: features.screen_checksums,
         },
         limits: build_limits(limits),
         script_permissions: scripts.unwrap_or_default(),

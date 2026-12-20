@@ -56,6 +56,7 @@ pub(crate) fn scroll_up(
     count: u32,
     preserve_top_origin_scrollback: bool,
 ) {
+    screen.scroll_generation = screen.scroll_generation.wrapping_add(1);
     match region {
         ScrollRegion::Viewport => scroll_full_viewport_up(screen, viewport, count),
         ScrollRegion::Rows { top, bottom } => {
@@ -89,6 +90,7 @@ pub(crate) fn scroll_down(
     region: ScrollRegion,
     count: u32,
 ) {
+    screen.scroll_generation = screen.scroll_generation.wrapping_add(1);
     let (top, bottom) = match region {
         ScrollRegion::Viewport => (0, viewport.rows - 1),
         ScrollRegion::Rows { top, bottom } => (top, bottom),

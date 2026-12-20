@@ -88,6 +88,10 @@ pub enum Vt52CursorAddr {
 #[derive(Debug)]
 pub struct TerminalModes {
     pub pointer: cursor_icon::CursorIcon,
+    pub keyboard_locked: bool,
+    pub local_echo: bool,
+    pub smooth_scroll: bool,
+    pub(crate) checksum_flags: u16,
     pub legacy_keys: LegacyKeys,
     pub(crate) saved_alt_escape: Option<Option<bool>>,
     /// Currently-active mouse tracking mode requested by the app via DECSET.
@@ -190,6 +194,10 @@ impl TerminalModes {
             mouse_encoding: MouseEncoding::Default,
             alternate_scroll: false,
             pointer: cursor_icon::CursorIcon::Default,
+            keyboard_locked: false,
+            local_echo: false,
+            smooth_scroll: false,
+            checksum_flags: 0,
             legacy_keys: LegacyKeys::DEFAULT,
             saved_alt_escape: None,
             bracketed_paste: false,

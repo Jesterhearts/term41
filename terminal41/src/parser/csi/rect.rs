@@ -149,6 +149,70 @@ fn resolve_bounds(
     }
 }
 
+fn video_attributes(attrs: font41::attrs::CellAttrs) -> u16 {
+    use font41::attrs::CellAttrs as A;
+    (u16::from(attrs.contains(A::PROTECTED)) << 2)
+        | (u16::from(attrs.contains(A::HIDDEN)) << 3)
+        | (u16::from(attrs.intersects(A::UNDERLINE_MASK)) << 4)
+        | (u16::from(attrs.contains(A::REVERSE)) << 5)
+        | (u16::from(attrs.intersects(A::BLINK | A::RAPID_BLINK)) << 6)
+        | (u16::from(attrs.contains(A::BOLD)) << 7)
+}
+
+pub(super) fn checksum(
+    screen: &Screen,
+    viewport: &Viewport,
+    params: BorrowedParams<'_>,
+    flags: u16,
+) -> u16 {
+    use screen::row::CellSpace;
+    let mut values = params.iter().skip(1).map(|group| group[0]);
+    let page = values.next().unwrap_or(0);
+    let Some(view) = screen::page_viewport(screen, viewport, page) else {
+        return 0;
+    };
+    let bounds = resolve_bounds(read_bounds(&mut values), coordinate_bounds(screen, &view));
+    let mut sum = 0u16;
+    let mut first = true;
+    let full = flags & 16 != 0;
+    for y in bounds.top..=bounds.bottom {
+        let row = screen.grid.rows.get(view.top + y as usize);
+        for x in bounds.left..=bounds.right {
+            let x = x as usize;
+            let cell = row.filter(|r| x < r.cells.len());
+            let ch = cell.map_or(Some(' '), |r| r.cells[x].chars().next());
+            let attrs = cell.map(|r| r.attrs[x]).unwrap_or_default();
+            if ch == Some(' ') {
+                let printed = cell.is_some_and(|r| r.spaces[x] == CellSpace::Printed);
+                if !printed && flags & 12 == 0 {
+                    continue;
+                }
+                if !first && flags & 4 == 0 && attrs.is_empty() {
+                    continue;
+                }
+            }
+            let code = match ch {
+                None if full => continue,
+                Some(ch) if full => ch as u16,
+                Some('\x7f' | '\u{ff}') => 0,
+                Some(c @ (' '..='~' | '\u{80}'..='\u{9f}' | '\u{a1}'..='\u{fe}')) => c as u16 & 127,
+                _ => 27,
+            };
+            sum = sum.wrapping_add(code);
+            if flags & 2 == 0 {
+                sum = sum.wrapping_add(video_attributes(attrs));
+            }
+            first = false;
+        }
+        first = false;
+    }
+    if flags & 1 == 0 {
+        sum.wrapping_neg()
+    } else {
+        sum
+    }
+}
+
 pub(super) fn apply(
     screen: &mut Screen,
     viewport: &Viewport,

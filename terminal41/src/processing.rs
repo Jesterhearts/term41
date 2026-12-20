@@ -392,6 +392,7 @@ impl TerminalProcessor {
         }
         let viewport_before = (terminal.viewport.cols, terminal.viewport.rows);
         let pointer_before = terminal.modes.pointer;
+        let scroll_before = terminal.active.scroll_generation;
         // Committed host changes precede the commands in this PTY batch,
         // including commands that disable future reports. Keep their effects
         // separate so later PTY replies cannot bypass guarded clipboard
@@ -551,6 +552,14 @@ impl TerminalProcessor {
                     }
                 }
                 if !matches!(pending, dispatch::PendingApplication::None) {
+                    break;
+                }
+                let terminal = access.terminal();
+                if budget.is_some()
+                    && terminal.modes.smooth_scroll
+                    && terminal.active.scroll_generation != scroll_before
+                {
+                    yielded = true;
                     break;
                 }
             }

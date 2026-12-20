@@ -353,7 +353,11 @@ pub(crate) fn csi_parse<'a>(
             _ => rect::parse(action, params)
                 .map_or(ParsedCsiAction::Unsupported, ParsedCsiAction::Rectangle),
         },
+        b"#" if action == 'y' && params.len() <= 1 => {
+            ParsedCsiAction::ChecksumFlags(first_group_param(&params, 0))
+        }
         b"*" => match action {
+            'y' if params.len() <= 6 => ParsedCsiAction::RectangleChecksum(params),
             '|' => ParsedCsiAction::Resize(ResizeCsiAction::ScreenLines(first_group_param(
                 &params, 24,
             ))),
@@ -787,6 +791,8 @@ fn apply_main_csi(
             for m in mode_ids {
                 match m {
                     mode::AnsiMode::Irm => modes.insert_mode = enable,
+                    mode::AnsiMode::Kam => modes.keyboard_locked = enable,
+                    mode::AnsiMode::Srm => modes.local_echo = !enable,
                     mode::AnsiMode::Lnm => modes.newline_mode = enable,
                 }
             }
@@ -1051,6 +1057,8 @@ pub(crate) fn csi_preparation(action: &ParsedCsiAction<'_>) -> CsiPreparation {
         | ParsedCsiAction::ReportStatus { .. }
         | ParsedCsiAction::QueryAnsiMode { .. }
         | ParsedCsiAction::Rectangle(_)
+        | ParsedCsiAction::RectangleChecksum(_)
+        | ParsedCsiAction::ChecksumFlags(_)
         | ParsedCsiAction::SetAttrChangeExtent { .. }
         | ParsedCsiAction::SetCursorStyle { .. }
         | ParsedCsiAction::ScrollLeft { .. }
@@ -1238,6 +1246,22 @@ pub(crate) fn csi_apply(
             conformance::write_csi(pending_output, modes.c1_mode, format_args!("{ps};{pm}$y"));
         }
         ParsedCsiAction::Rectangle(action) => rect::apply(screen, viewport, action),
+        ParsedCsiAction::ChecksumFlags(flags) => {
+            if feature_permissions.screen_checksums {
+                modes.checksum_flags = flags;
+            }
+        }
+        ParsedCsiAction::RectangleChecksum(params) => {
+            if feature_permissions.screen_checksums {
+                let id = first_group_param(&params, 0);
+                let sum = rect::checksum(screen, viewport, params, modes.checksum_flags);
+                conformance::write_dcs(
+                    pending_output,
+                    modes.c1_mode,
+                    format_args!("{id}!~{sum:04X}"),
+                );
+            }
+        }
         ParsedCsiAction::Resize(action) => {
             if let Some(size) = resize::apply(
                 action,
@@ -1369,6 +1393,11 @@ pub(crate) fn csi_apply(
             screen.attr_change_extent = grid::AttrChangeExtent::Stream;
             screen.app_keypad = false;
             modes.insert_mode = false;
+            modes.keyboard_locked = false;
+            modes.local_echo = false;
+            modes.smooth_scroll = false;
+            modes.legacy_keys = crate::LegacyKeys::DEFAULT;
+            modes.saved_alt_escape = None;
             *cursor_style = default_cursor_style;
             if let ParsedCsiAction::SetConformanceLevel { level, c1_mode } = reset {
                 modes.conformance_level = level;

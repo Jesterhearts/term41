@@ -9,6 +9,7 @@ pub enum PrivateMode {
     Decckm = 1,
     Decanm = 2,
     Deccolm = 3,
+    Decsclm = 4,
     Decscnm = 5,
     Decom = 6,
     Decawm = 7,
@@ -59,6 +60,7 @@ impl TryFrom<u16> for PrivateMode {
             1 => Ok(Self::Decckm),
             2 => Ok(Self::Decanm),
             3 => Ok(Self::Deccolm),
+            4 => Ok(Self::Decsclm),
             5 => Ok(Self::Decscnm),
             6 => Ok(Self::Decom),
             7 => Ok(Self::Decawm),
@@ -107,7 +109,9 @@ impl TryFrom<u16> for PrivateMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum AnsiMode {
+    Kam = 2,
     Irm = 4,
+    Srm = 12,
     Lnm = 20,
 }
 
@@ -116,7 +120,9 @@ impl TryFrom<u16> for AnsiMode {
 
     fn try_from(value: u16) -> Result<Self, Self::Error> {
         match value {
+            2 => Ok(Self::Kam),
             4 => Ok(Self::Irm),
+            12 => Ok(Self::Srm),
             20 => Ok(Self::Lnm),
             _ => Err(()),
         }

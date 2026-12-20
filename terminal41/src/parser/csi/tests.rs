@@ -9,6 +9,34 @@ use crate::selection::start_rendered_selection;
 use crate::test_support::TestTerm;
 
 #[test]
+fn checksum_reports_require_permission_and_use_the_requested_cells() {
+    let mut t = TestTerm::new(10, 2, 0, 16, 8);
+    t.process(b"ABC\x1b[1#y\x1b[1;1;1;1;1;3*y");
+    assert!(t.effects.host_bytes.is_empty());
+    t.protocol.feature_permissions.screen_checksums = true;
+    t.process(b"\x1b[1;1;1;1;1;3*y\x1b[7;1*y\r\x1b[1mA\x1b[2;1;1;1;1;10*y");
+    t.process(b"\x1b[3#y\x1b[3;1;1;2;1;3*y");
+    assert_eq!(
+        t.effects.host_bytes,
+        b"\x1bP1!~FF3A\x1b\\\x1bP7!~FF3A\x1b\\\x1bP2!~FEBA\x1b\\\x1bP3!~0085\x1b\\"
+    );
+}
+
+#[test]
+fn keyboard_lock_echo_and_scroll_modes_reset() {
+    let mut t = TestTerm::new_80x24();
+    assert!(!t.inner.echo_keyboard_input(b"a"));
+    t.process(b"\x1b[2h\x1b[12l\x1b[?4h\x1b[2$p\x1b[12$p\x1b[?4$p");
+    assert_eq!(t.take_pending_output(), b"\x1b[2;1$y\x1b[12;2$y\x1b[?4;1$y");
+    t.process(b"\x1b[2l");
+    assert!(t.inner.echo_keyboard_input(b"hello"));
+    assert!(!t.inner.echo_keyboard_input(b"\x1b[2J"));
+    assert_eq!(t.row_text(0).trim_end(), "hello");
+    t.process(b"\x1b[!p\x1b[2$p\x1b[12$p\x1b[?4$p");
+    assert_eq!(t.take_pending_output(), b"\x1b[2;2$y\x1b[12;1$y\x1b[?4;2$y");
+}
+
+#[test]
 fn alternate_entry_preserves_position_and_restore_keeps_the_saved_slot() {
     let mut term = TestTerm::new_80x24();
     term.process(b"\x1b[3;5H\x1b[?1049h\x1b[6nB\x1b[!pC");

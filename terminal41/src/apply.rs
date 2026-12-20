@@ -158,6 +158,39 @@ fn action_preparation(
     (CsiPreparation::None, scrollback)
 }
 
+impl Terminal {
+    /// Echo accepted keyboard text in ANSI half duplex mode. Never interpret
+    /// a key sequence as application output or allow it to issue requests.
+    pub fn echo_keyboard_input(
+        &mut self,
+        bytes: &[u8],
+    ) -> bool {
+        if !self.modes.local_echo || bytes.is_empty() {
+            return false;
+        }
+        let mut access = TerminalAccess::Exclusive(self);
+        let mut effects = TerminalEffects::default();
+        match bytes {
+            b"\r" | b"\n" | b"\r\n" | b"\x08" | b"\t" => {
+                for &byte in bytes {
+                    let _ = apply(&mut access, Action::Execute(byte), &mut effects);
+                }
+            }
+            _ => {
+                let Ok(text) = std::str::from_utf8(bytes) else {
+                    return false;
+                };
+                if text.chars().any(char::is_control) {
+                    return false;
+                }
+                let _ = apply(&mut access, Action::PrintText(text), &mut effects);
+            }
+        }
+        self.settle_scrollback();
+        true
+    }
+}
+
 /// Apply a single parsed VTE action to the terminal state.
 ///
 /// Hook/Put/Unhook (DCS accumulation) are handled by the terminal thread

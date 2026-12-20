@@ -181,6 +181,7 @@ fn apply_private_mode(
         }
         PrivateMode::Decscnm => modes.screen_reverse = enable,
         PrivateMode::Decarm => modes.decarm = enable,
+        PrivateMode::Decsclm => modes.smooth_scroll = enable,
         PrivateMode::Att610Blink => state.cursor.current.blink = enable,
         PrivateMode::Decncsm => modes.decncsm = enable,
         PrivateMode::Declrmm => {
@@ -338,6 +339,7 @@ fn is_private_mode_enabled(
         mode::PrivateMode::Decanm => !modes.vt52_mode,
         mode::PrivateMode::Decscnm => modes.screen_reverse,
         mode::PrivateMode::Decarm => modes.decarm,
+        mode::PrivateMode::Decsclm => modes.smooth_scroll,
         mode::PrivateMode::Att610Blink => cursor_style.blink,
         mode::PrivateMode::Declrmm => modes.declrmm,
         mode::PrivateMode::Decnrcm => modes.decnrcm,
@@ -408,22 +410,13 @@ fn query_ansi_mode(
     modes: &TerminalModes,
     mode: mode::AnsiMode,
 ) -> u8 {
-    match mode {
-        mode::AnsiMode::Irm => {
-            if modes.insert_mode {
-                1
-            } else {
-                2
-            }
-        }
-        mode::AnsiMode::Lnm => {
-            if modes.newline_mode {
-                1
-            } else {
-                2
-            }
-        }
-    }
+    let enabled = match mode {
+        mode::AnsiMode::Kam => modes.keyboard_locked,
+        mode::AnsiMode::Irm => modes.insert_mode,
+        mode::AnsiMode::Srm => !modes.local_echo,
+        mode::AnsiMode::Lnm => modes.newline_mode,
+    };
+    if enabled { 1 } else { 2 }
 }
 
 pub(super) fn query_ansi_mode_by_id(

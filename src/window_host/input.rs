@@ -865,6 +865,9 @@ fn route_input(
         return None;
     }
     let endpoint = host.input.endpoints.get_mut(&tab_id)?;
+    if endpoint.terminal.lock().modes.keyboard_locked {
+        return None;
+    }
     if plain_control_character_key(key, modifiers, "c")
         && cancel_paste_for_interrupt(endpoint, (&mut host.keyboard, &mut host.mouse), tab_id)
     {
@@ -1039,7 +1042,11 @@ pub(super) fn handle_ime_commit_for_target(
         show_pty_input_error(host, error);
         return;
     }
-    reset_viewport_and_invalidate(&mut target.terminal.lock());
+    {
+        let mut terminal = target.terminal.lock();
+        terminal.echo_keyboard_input(&bytes);
+        reset_viewport_and_invalidate(&mut terminal);
+    }
     target.terminal_thread.notify();
     host.notify_interaction_changed();
 }
