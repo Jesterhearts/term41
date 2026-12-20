@@ -27,6 +27,8 @@ pub struct FeaturePermissions {
     pub kitty_graphics_files: PermissionPolicy,
     /// Let terminal output request a change to the window grid size.
     pub host_resize: bool,
+    /// Allow OSC 9 and 777 messages to reach the desktop.
+    pub notifications: bool,
 }
 
 /// Runtime resource limits for terminal-owned protocol state.
@@ -171,6 +173,8 @@ struct AllowFeaturesConfig {
     #[serde(deserialize_with = "crate::deserialize::bool_default")]
     #[serde(default)]
     host_resize: bool,
+    #[serde(default, deserialize_with = "crate::deserialize::bool_default")]
+    notifications: bool,
     #[serde(deserialize_with = "program_allowlist_opt")]
     #[serde(default)]
     macros: Option<ProgramAllowlist>,
@@ -254,6 +258,7 @@ pub(crate) fn build_security(raw: Option<SecuritySettings>) -> BuiltSecurity {
             },
             kitty_graphics_files: kitty_graphics.files.unwrap_or_default(),
             host_resize: features.host_resize,
+            notifications: features.notifications,
         },
         limits: build_limits(limits),
         script_permissions: scripts.unwrap_or_default(),

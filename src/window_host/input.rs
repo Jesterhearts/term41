@@ -124,6 +124,8 @@ pub(super) fn apply_window_effects(
         reply_error,
         input_context_changed,
         resize_request,
+        notification,
+        pointer_changed,
         bell,
         command_finished,
     } = effects;
@@ -134,6 +136,12 @@ pub(super) fn apply_window_effects(
     }
     if let Some(error) = reply_error {
         show_pty_reply_error(host, error);
+    }
+    if let Some(message) = notification {
+        super::notifications::terminal_message(message);
+    }
+    if pointer_changed && host.input.active_tab == Some(tab_id) {
+        super::mouse::update_pointer(host);
     }
     if let Some((cols, rows)) = resize_request
         && host.input.active_tab == Some(tab_id)

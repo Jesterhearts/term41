@@ -391,6 +391,7 @@ impl TerminalProcessor {
             self.expire_payloads(terminal, Instant::now());
         }
         let viewport_before = (terminal.viewport.cols, terminal.viewport.rows);
+        let pointer_before = terminal.modes.pointer;
         // Committed host changes precede the commands in this PTY batch,
         // including commands that disable future reports. Keep their effects
         // separate so later PTY replies cannot bypass guarded clipboard
@@ -616,6 +617,7 @@ impl TerminalProcessor {
             crate::screen::palette_sync::flush_palette_rows(terminal);
         }
         let resized = viewport_before != (terminal.viewport.cols, terminal.viewport.rows);
+        effects.pointer_changed |= pointer_before != terminal.modes.pointer;
         if resized {
             terminal.snapshot.invalidate_grid();
         }

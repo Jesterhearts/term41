@@ -58,6 +58,8 @@ pub enum OscCommand {
     BgColor = 11,
     CursorColor = 12,
     KittyColor = 21,
+    Pointer = 22,
+    Notify = 777,
     PushColors = 30001,
     PopColors = 30101,
     Clipboard = 52,
@@ -91,6 +93,8 @@ enum ParsedOscAction<'a> {
     ItermQuery(ItermQuery),
     KittyTransfer(&'a [u8]),
     Progress(ProgressReport),
+    Pointer(cursor_icon::CursorIcon),
+    Notify(String),
     Program(ProgramReport),
 }
 
@@ -110,6 +114,8 @@ impl TryFrom<u16> for OscCommand {
             11 => Ok(Self::BgColor),
             12 => Ok(Self::CursorColor),
             21 => Ok(Self::KittyColor),
+            22 => Ok(Self::Pointer),
+            777 => Ok(Self::Notify),
             30001 => Ok(Self::PushColors),
             30101 => Ok(Self::PopColors),
             52 => Ok(Self::Clipboard),
@@ -234,7 +240,53 @@ fn parse_osc_with_permissions<'a>(
         OscCommand::VscodeShellIntegration => shell_integration::parse_osc_633(rest)
             .map(ParsedOscAction::VscodeShellIntegration)
             .unwrap_or(ParsedOscAction::Unsupported),
+        OscCommand::Iterm2 if rest.starts_with(b"Copy=:") => {
+            let data = &rest[6..];
+            if data.is_empty() {
+                return ParsedOscAction::Unsupported;
+            }
+            clipboard::parse_write(
+                data,
+                vec![clip41::ClipboardKind::Clipboard],
+                clipboard_permissions,
+            )
+            .map(ParsedOscAction::Clipboard)
+            .unwrap_or(ParsedOscAction::Unsupported)
+        }
         OscCommand::Iterm2 => iterm::parse(rest),
+        OscCommand::Pointer if rest.is_empty() => {
+            ParsedOscAction::Pointer(cursor_icon::CursorIcon::Default)
+        }
+        OscCommand::Pointer => std::str::from_utf8(rest)
+            .ok()
+            .and_then(|name| name.parse().ok())
+            .map(ParsedOscAction::Pointer)
+            .unwrap_or(ParsedOscAction::Unsupported),
+        OscCommand::Notify => {
+            let Some((title, message)) = std::str::from_utf8(rest)
+                .ok()
+                .and_then(|s| s.strip_prefix("notify;"))
+                .and_then(|s| s.split_once(';'))
+            else {
+                return ParsedOscAction::Unsupported;
+            };
+            let title = bounded_metadata(title, 128);
+            let message = bounded_metadata(message, 512);
+            ParsedOscAction::Notify(if title.is_empty() {
+                message
+            } else if message.is_empty() {
+                title
+            } else {
+                format!("{title}: {message}")
+            })
+        }
+        // Numeric subcommands belong to ConEmu, including progress (9;4).
+        OscCommand::ConEmu if !matches!(rest, [b'0'..=b'9', b';', ..]) =>
+        {
+            std::str::from_utf8(rest)
+                .map(|s| ParsedOscAction::Notify(bounded_metadata(s, 512)))
+                .unwrap_or(ParsedOscAction::Unsupported)
+        }
         OscCommand::KittyTransfer => ParsedOscAction::KittyTransfer(rest),
         OscCommand::ConEmu => activity::parse_progress(rest)
             .map(ParsedOscAction::Progress)
@@ -395,6 +447,12 @@ fn apply_parsed_osc(
             effects,
         ),
         Progress(report) => terminal.activity.apply_progress(report),
+        Pointer(icon) => terminal.modes.pointer = icon,
+        Notify(message) => {
+            if permissions.notifications && !message.is_empty() {
+                effects.notification = Some(message);
+            }
+        }
         Program(ProgramReport::Query) => {
             crate::conformance::write_osc(&mut effects.host_bytes, c1_mode, format_args!("7501;?"));
         }
@@ -628,6 +686,27 @@ mod tests {
 
     fn osc_terminal_with_clipboard() -> TestTerm {
         osc_terminal(4, 2, ALLOW_CLIPBOARD)
+    }
+
+    #[test]
+    fn osc_host_requests_obey_permissions_and_keep_progress_separate() {
+        let mut term = osc_terminal_with_clipboard();
+        term.process(b"\x1b]1337;Copy=:aGk=\x07\x1b]1337;Copy=:?\x07");
+        assert_eq!(
+            term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+            Some("hi")
+        );
+        assert!(term.effects.host_bytes.is_empty());
+        term.process(b"\x1b]9;hello\x07");
+        assert!(term.effects.notification.is_none());
+        term.protocol.feature_permissions.notifications = true;
+        term.process(b"\x1b]9;hello\x07\x1b]9;4;1;50\x07");
+        assert_eq!(term.effects.notification.as_deref(), Some("hello"));
+        term.process(b"\x1b]777;notify;Build;Done\x07\x1b]22;pointer\x07");
+        assert_eq!(term.effects.notification.as_deref(), Some("Build: Done"));
+        assert_eq!(term.modes.pointer, cursor_icon::CursorIcon::Pointer);
+        term.process(b"\x1b]22;\x07");
+        assert_eq!(term.modes.pointer, cursor_icon::CursorIcon::Default);
     }
 
     fn dispatch_osc(

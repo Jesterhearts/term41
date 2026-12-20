@@ -33,6 +33,9 @@ pub struct TerminalEffects {
     pub text_area_changed: bool,
     /// Ring the bell for a BEL or a failed terminal operation.
     pub bell: bool,
+    /// Coalesce desktop messages so output cannot grow an unbounded queue.
+    pub notification: Option<String>,
+    pub pointer_changed: bool,
     /// Last exit status reported by a term41 shell hook in this batch.
     pub command_finished: Option<i32>,
     /// Host-driven OSC 52 clipboard requests that need app-level approval.
@@ -98,6 +101,8 @@ impl TerminalEffects {
             && self.resize_request.is_none()
             && !self.text_area_changed
             && !self.bell
+            && !self.pointer_changed
+            && self.notification.is_none()
             && self.command_finished.is_none()
             && self.clipboard_requests.is_empty()
             && self.kitty_file_requests.is_empty()
@@ -165,6 +170,10 @@ impl TerminalEffects {
             self.resize_request = other.resize_request;
         }
         self.bell |= other.bell;
+        self.pointer_changed |= other.pointer_changed;
+        if other.notification.is_some() {
+            self.notification = other.notification;
+        }
         self.command_finished = other.command_finished.or(self.command_finished);
         for request in other.clipboard_requests {
             self.offer_clipboard_approval(request);

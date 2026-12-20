@@ -50,7 +50,8 @@ pub(super) fn apply_private_modes(
             // cursor using the same slot as ?1048h and ?1048l.
             (PrivateModeOperation::Save, PrivateMode::SaveCursor) => true,
             (PrivateModeOperation::Restore, PrivateMode::SaveCursor) => false,
-            // Preserve the distinction between inherited Meta and explicit reset.
+            // Preserve the distinction between inherited Meta and explicit
+            // reset.
             (PrivateModeOperation::Save, PrivateMode::AltEscape) => {
                 state.modes.saved_alt_escape = Some(state.modes.legacy_keys.alt_escape);
                 continue;

@@ -670,6 +670,8 @@ keybindings = [
 ]
 
 [security.features]
+# Set notifications = true to let programs send desktop messages (OSC 9 and 777).
+# This includes programs running over SSH. Messages in one batch are coalesced.
 # Set host_resize = true to allow programs to request window grid sizes.
 # Only turn this on if you need it.
 # macros = "all"

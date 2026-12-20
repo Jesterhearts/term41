@@ -355,6 +355,8 @@ pub(crate) struct WindowEffects {
     pub(crate) input_context_changed: bool,
     pub(crate) resize_request: Option<(u32, u32)>,
     pub(crate) bell: bool,
+    pub(crate) notification: Option<String>,
+    pub(crate) pointer_changed: bool,
     pub(crate) command_finished: Option<i32>,
     pub(crate) reply_error: Option<io::Error>,
 }
@@ -394,6 +396,10 @@ impl PendingEffects {
         let pending = slot.get_or_insert_default();
         pending.input_context_changed |= effects.input_context_changed;
         pending.bell |= effects.bell;
+        pending.pointer_changed |= effects.pointer_changed;
+        if effects.notification.is_some() {
+            pending.notification = effects.notification;
+        }
         pending.resize_request = effects.resize_request.or(pending.resize_request);
         pending.command_finished = effects.command_finished.or(pending.command_finished);
         if let Err(error) = result {

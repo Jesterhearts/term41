@@ -4938,6 +4938,7 @@ dependencies = [
  "bon",
  "clip41",
  "config41",
+ "cursor-icon",
  "flate2",
  "font41",
  "futures-util",

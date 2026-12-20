@@ -2625,6 +2625,7 @@ fn set_input_tab(
     }
     host.input.active_tab = tab_id;
     if previous != tab_id {
+        super::mouse::update_pointer(host);
         if host.keyboard.ime_owner.is_some() {
             if matches!(host.keyboard.ime_owner, Some(ImeOwner::Tab { tab, .. }) if Some(tab) != tab_id)
             {

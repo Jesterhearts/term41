@@ -121,6 +121,16 @@ fn completion_message(
     })
 }
 
+pub(super) fn terminal_message(message: String) {
+    // Desktop services may interpret markup in notification bodies.
+    #[cfg(target_os = "linux")]
+    let message = message
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    send(message);
+}
+
 fn send(message: String) {
     if let Err(error) = NOTIFICATIONS.try_send(message) {
         log::debug!("Dropped command notification: {error}");

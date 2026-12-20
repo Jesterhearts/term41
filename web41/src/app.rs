@@ -146,6 +146,8 @@ impl App {
             input_context_changed: _,
             text_area_changed: _,
             resize_request: _,
+            notification: _,
+            pointer_changed: _,
             command_finished: _,
             iterm_downloads: _,
             dropped_iterm_downloads: _,

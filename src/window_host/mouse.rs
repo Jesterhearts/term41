@@ -95,8 +95,7 @@ pub(crate) fn handle_cursor_moved(
     host.mouse.position_known = true;
     if let Some(owner) = super::modal_input_owner(host) {
         host.mouse.last_motion_position = None;
-        #[cfg(not(target_os = "macos"))]
-        update_resize_cursor(host);
+        update_pointer(host);
         if owner == ModalInput::Permission {
             update_permission_hover(
                 host,
@@ -163,8 +162,7 @@ pub(crate) fn handle_cursor_moved(
         return;
     }
 
-    #[cfg(not(target_os = "macos"))]
-    update_resize_cursor(host);
+    update_pointer(host);
 
     if !active_mouse_tab_is_presented(host) {
         host.mouse.last_motion_position = None;
@@ -2088,15 +2086,29 @@ fn resize_direction_at(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn update_resize_cursor(host: &WindowHost) {
+pub(super) fn update_pointer(host: &WindowHost) {
     if let Some(window) = &host.window {
+        #[cfg(target_os = "macos")]
+        let direction: Option<winit::window::ResizeDirection> = None;
+        #[cfg(not(target_os = "macos"))]
         let direction = if super::window_is_expanded(window) {
             None
         } else {
             resize_direction_at(host.mouse.pos, host.metrics.window_size)
         };
-        window.set_cursor(direction.map_or(winit::window::CursorIcon::Default, Into::into));
+        let icon = if let Some(direction) = direction {
+            direction.into()
+        } else if super::modal_input_owner(host).is_none()
+            && matches!(pointer_hit_at(host), PointerHit::Other)
+            && tab_at_mouse(&host.mouse, &host.render, &host.metrics).is_none()
+            && let Some(tab) = host.input.active_tab
+            && let Some(target) = host.input.endpoints.get(&tab)
+        {
+            target.terminal.lock().modes.pointer
+        } else {
+            winit::window::CursorIcon::Default
+        };
+        window.set_cursor(icon);
     }
 }
 

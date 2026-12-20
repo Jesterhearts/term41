@@ -9,6 +9,7 @@ bitflags.workspace             = true
 bon                            = { version = "3.10.3", default-features = false, features = ["std"] }
 clip41.workspace               = true
 config41.workspace             = true
+cursor-icon                    = "1"
 flate2.workspace               = true
 font41.workspace               = true
 futures-util                   = { version = "0.3.34", default-features = false, features = ["std"], optional = true }

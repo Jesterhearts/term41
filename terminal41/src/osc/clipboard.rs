@@ -56,6 +56,14 @@ pub(super) fn parse(
         });
     }
 
+    parse_write(pd, kinds, permissions)
+}
+
+pub(super) fn parse_write(
+    pd: &[u8],
+    kinds: Vec<ClipboardKind>,
+    permissions: &ClipboardPermissions,
+) -> Option<ClipboardAction> {
     if permissions.write == PermissionPolicy::Deny {
         return None;
     }
