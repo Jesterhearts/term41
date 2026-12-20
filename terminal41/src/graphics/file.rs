@@ -1517,6 +1517,24 @@ pub(super) mod tests {
             term.process(query.as_bytes());
             assert_eq!(term.take_pending_output(), b"\x1b_Gi=7;OK\x1b\\");
             assert!(!path.exists());
+            for (action, red) in [('T', 1), ('f', 42)] {
+                std::fs::File::create_new(&path)
+                    .unwrap()
+                    .write_all(&[0, red, 2, 3, 255])
+                    .unwrap();
+                term.process(query.replace("a=q", &format!("a={action}")).as_bytes());
+                assert!(term.take_pending_output().ends_with(b";OK\x1b\\"));
+                assert!(!path.exists());
+            }
+            assert_eq!(
+                visible_images(&term)[0].image.frames[0].pixels,
+                [1, 2, 3, 255]
+            );
+            term.process(b"\x1b_Ga=a,i=7,c=2\x1b\\");
+            assert_eq!(
+                visible_images(&term)[0].image.frames[0].pixels,
+                [42, 2, 3, 255]
+            );
         }
     }
 
