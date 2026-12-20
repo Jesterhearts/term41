@@ -162,8 +162,9 @@ pub enum Action<'d> {
     Print(SmolStr),
     /// A raw byte from 0x80 through 0xFF, emitted in 8-bit text mode or as
     /// fallback for invalid or incomplete UTF-8. This can include bytes
-    /// 0x80 through 0x9F when C1 controls are disabled or when those bytes
-    /// were read as UTF-8 continuations before validation failed.
+    /// 0x80 through 0x9F in eight-bit text mode or when a UTF-8 sequence
+    /// fails validation with C1 controls enabled. In UTF-8 mode with C1
+    /// disabled these bytes instead produce a replacement character.
     /// Also carries DEL (0x7F) in ground state so the caller can resolve it
     /// against the active 94- or 96-character GL designation.
     Print8Bit(u8),

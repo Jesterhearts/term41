@@ -1006,6 +1006,7 @@ fn xtgettcap_value(
         "clear" => Some(b"\x1b[H\x1b[2J"),
         "E3" => Some(b"\x1b[3J"),
         "bel" | "fsl" => Some(b"\x07"),
+        "flash" => Some(b"\x1b[?5h$<100/>\x1b[?5l"),
         "tsl" => Some(b"\x1b]2;"),
         "dsl" => Some(b"\x1b]2;\x07"),
         "cr" => Some(b"\r"),
@@ -1174,6 +1175,16 @@ mod integration_tests {
         assert_eq!(
             term.take_pending_output(),
             b"\x1bP1+r544E=787465726D2D323536636F6C6F72;636F6C6F7273=323536;6B6631=1B4F50\x1b\\"
+        );
+    }
+
+    #[test]
+    fn xtgettcap_reports_visual_bell_without_advertising_a_printer() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1bP+q666C617368;6D633569\x1b\\");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1bP1+r666C617368=1B5B3F3568243C3130302F3E1B5B3F356C\x1b\\"
         );
     }
 
