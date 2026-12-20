@@ -102,8 +102,32 @@ pub fn decode_file_payload_with_limits(
         payload_limit.min(decoded_limit)
     };
     if matches!(cmd.transmission, b't' | b's') {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if delete {
+            #[cfg(any(target_os = "macos", windows))]
+            if cmd.transmission == b's' {
+                let name = temporary_media_path(b's', path)?;
+                let size = cmd.data_size as usize;
+                // Windows mappings are page-rounded. Only raw formats
+                // have an exact implicit size.
+                #[cfg(windows)]
+                let size = match (size, cmd.compression, cmd.format) {
+                    (0, 0, 24 | 32) => {
+                        rgba_bytes(cmd.width, cmd.height)? / 4 * (cmd.format as usize / 8)
+                    }
+                    _ => size,
+                };
+                let bytes = media_io41::snapshot(
+                    name.to_str()?,
+                    cmd.data_offset as usize,
+                    size,
+                    file_limit,
+                )?;
+                let image = decode_data(cmd, bytes, payload_limit, decoded_limit)?;
+                #[cfg(target_os = "macos")]
+                rustix::shm::unlink(&name).ok()?;
+                return Some(image);
+            }
             return consume_media(path, cmd, file_limit, payload_limit, decoded_limit);
         }
         return None;
@@ -207,8 +231,46 @@ fn read_file_payload(
     read_ranged_file(&mut File::open(path).ok()?, cmd, max_bytes)
 }
 
-pub const TEMPORARY_FILE_TRANSMISSION_SUPPORTED: bool =
-    cfg!(all(target_os = "linux", feature = "file-media"));
+pub const TEMPORARY_FILE_TRANSMISSION_SUPPORTED: bool = cfg!(all(
+    any(target_os = "linux", target_os = "macos", windows),
+    feature = "file-media"
+));
+
+fn temporary_file_path(input: &Path) -> Option<PathBuf> {
+    let name = input.file_name()?.to_str()?;
+    if !name.contains("tty-graphics-protocol") || name.contains('\0') {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        // Exclude alternate streams and DOS device names, including names
+        // with a suffix that Windows strips during device lookup.
+        let stem = name.split('.').next()?.trim_end().to_ascii_uppercase();
+        if name.contains(':')
+            || name.ends_with([' ', '.'])
+            || matches!(
+                stem.as_str(),
+                "NUL" | "CON" | "PRN" | "AUX" | "CONIN$" | "CONOUT$"
+            )
+            || stem.starts_with("COM")
+            || stem.starts_with("LPT")
+        {
+            return None;
+        }
+    }
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        let temp = std::env::temp_dir();
+        if temp.is_absolute() && input.parent()? == temp {
+            return Some(temp.join(name));
+        }
+    }
+    #[cfg(unix)]
+    if input.parent()? == Path::new("/tmp") {
+        return Some(Path::new("/tmp").join(name));
+    }
+    None
+}
 
 /// Resolve a single name without filesystem access. Never treat a POSIX
 /// shared memory name as an arbitrary host path.
@@ -217,24 +279,21 @@ pub fn temporary_media_path(
     input: &Path,
 ) -> Option<PathBuf> {
     let raw = input.to_str()?;
-    let (root, name) = match medium {
-        b't' => {
-            let name = raw.strip_prefix("/tmp/")?;
-            if !name.contains("tty-graphics-protocol") {
-                return None;
-            }
-            ("/tmp", name)
-        }
-        b's' => ("/dev/shm", raw.strip_prefix('/').unwrap_or(raw)),
+    let name = match medium {
+        b't' => return temporary_file_path(input),
+        b's' => raw.strip_prefix('/').unwrap_or(raw),
         _ => return None,
     };
-    if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
+    if matches!(name, "" | "." | "..") || name.contains(['/', '\\', '\0']) {
         return None;
     }
-    Some(Path::new(root).join(name))
+    #[cfg(target_os = "linux")]
+    return Some(Path::new("/dev/shm").join(name));
+    #[cfg(not(target_os = "linux"))]
+    Some(input.to_owned())
 }
 
-#[cfg(all(target_os = "linux", feature = "file-media"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), feature = "file-media"))]
 fn consume_media(
     path: &Path,
     cmd: &KittyCommand,
@@ -259,12 +318,13 @@ fn consume_media(
         return None;
     }
     let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW;
-    let dir = fs::open(
-        resolved.parent()?,
-        flags | OFlags::DIRECTORY | OFlags::PATH,
-        Mode::empty(),
-    )
-    .ok()?;
+    #[cfg(target_os = "linux")]
+    let directory = flags | OFlags::DIRECTORY | OFlags::PATH;
+    // /tmp is a system symlink on macOS. Pin the trusted root, then
+    // prohibit symlinks for the client-supplied leaf.
+    #[cfg(target_os = "macos")]
+    let directory = OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::RDONLY;
+    let dir = fs::open(resolved.parent()?, directory, Mode::empty()).ok()?;
     let file = open_regular_kitty_file(
         &dir,
         Path::new(name),
@@ -283,6 +343,22 @@ fn consume_media(
         return None;
     }
     fs::unlinkat(&dir, name, AtFlags::empty()).ok()?;
+    Some(image)
+}
+
+#[cfg(all(windows, feature = "file-media"))]
+fn consume_media(
+    path: &Path,
+    cmd: &KittyCommand,
+    file_limit: usize,
+    payload_limit: usize,
+    decoded_limit: usize,
+) -> Option<DecodedImage> {
+    let path = temporary_file_path(path)?;
+    let mut file = media_io41::open_temporary(&path)?;
+    let bytes = read_ranged_file(&mut file, cmd, file_limit)?;
+    let image = decode_data(cmd, bytes, payload_limit, decoded_limit)?;
+    media_io41::delete_on_close(file)?;
     Some(image)
 }
 
@@ -382,16 +458,16 @@ fn read_ranged_file(
     let requested_len = if cmd.data_size == 0 {
         data_len - start
     } else {
-        u64::from(cmd.data_size).min(data_len - start)
+        u64::from(cmd.data_size)
     };
-    if requested_len > max_bytes as u64 {
+    if requested_len > data_len - start || requested_len > max_bytes as u64 {
         return None;
     }
 
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut data = Vec::with_capacity(requested_len as usize);
     file.take(requested_len).read_to_end(&mut data).ok()?;
-    Some(data)
+    (data.len() == requested_len as usize).then_some(data)
 }
 
 fn decode_rgb(
@@ -443,6 +519,56 @@ pub(crate) fn rgba_bytes(
 mod tests {
     use super::*;
     use crate::kitty::parse_command;
+
+    #[test]
+    fn temporary_media_rejects_traversal_and_ordinary_file_names() {
+        for name in ["", "/", "..", "/../data", "/a/b", "a\\b", "test\0file"] {
+            assert!(temporary_media_path(b's', Path::new(name)).is_none());
+        }
+        for name in [
+            "/tmp/image",
+            "/tmp/../tty-graphics-protocol-data",
+            "tty-graphics-protocol-data",
+        ] {
+            assert!(temporary_media_path(b't', Path::new(name)).is_none());
+        }
+    }
+
+    #[cfg(all(
+        feature = "file-media",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    #[test]
+    fn temporary_image_is_removed_only_after_a_successful_decode() {
+        use std::io::Write;
+        #[cfg(target_os = "linux")]
+        let root = PathBuf::from("/tmp");
+        #[cfg(not(target_os = "linux"))]
+        let root = std::env::temp_dir();
+        let path = root.join(format!("tty-graphics-protocol-test-{}", std::process::id()));
+        File::create_new(&path)
+            .unwrap()
+            .write_all(&[0, 12, 34, 56, 255])
+            .unwrap();
+        let cmd = parse_command(b"t=t,f=32,s=1,v=1,O=1,S=4");
+        assert!(decode_file_payload_from_path(&cmd, &path, false, 4).is_none());
+        assert!(decode_file_payload_from_path(&cmd, &path, true, 3).is_none());
+        let oversized = parse_command(b"t=t,f=32,s=1,v=1,O=1,S=5");
+        assert!(decode_file_payload_from_path(&oversized, &path, true, 8).is_none());
+        #[cfg(unix)]
+        {
+            let link = path.with_extension("link");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(decode_file_payload_from_path(&cmd, &link, true, 4).is_none());
+            std::fs::remove_file(&link).unwrap();
+            std::fs::hard_link(&path, &link).unwrap();
+            assert!(decode_file_payload_from_path(&cmd, &link, true, 4).is_none());
+            std::fs::remove_file(link).unwrap();
+        }
+        let image = decode_file_payload_from_path(&cmd, &path, true, 4).unwrap();
+        assert_eq!(image.frames[0].pixels, [12, 34, 56, 255]);
+        assert!(!path.exists());
+    }
 
     #[cfg(all(unix, feature = "file-media"))]
     #[test]

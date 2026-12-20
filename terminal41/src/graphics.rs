@@ -341,7 +341,9 @@ fn unsupported_transmission(
     temporary_media: bool,
 ) -> Option<&'static str> {
     if matches!(cmd.transmission, b's' | b't')
-        && !(temporary_media && cfg!(all(target_os = "linux", feature = "native-session")))
+        && !(temporary_media
+            && cfg!(feature = "native-session")
+            && image41::kitty::TEMPORARY_FILE_TRANSMISSION_SUPPORTED)
     {
         Some("ENOTSUP")
     } else {

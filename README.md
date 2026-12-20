@@ -94,8 +94,8 @@ individual cell backgrounds transparent.
 | Kitty graphics Unicode placeholders            | Supported   | `U=1` virtual placements render from `U+10EEEE` placeholder cells with row/column/image-id combining marks.                  |
 | Kitty graphics animation actions               | Supported   | Frame upload/editing, composition, deletion, client-driven selection, and timed playback with loading mode and loop limits.  |
 | Kitty text sizing protocol                     | Supported   | OSC 66 on the main display: explicit widths, integer and fractional scales, and alignment.                                   |
-| Kitty graphics shared memory (`t=s`)           | Opt-in      | Linux POSIX shared memory under `/dev/shm`.                                                                                  |
-| Kitty graphics temporary-file payloads (`t=t`) | Opt-in      | Linux files directly under `/tmp` with `tty-graphics-protocol` in the name.                                                  |
+| Kitty graphics shared memory (`t=s`)           | Opt-in      | POSIX shared memory on Linux and macOS, named mappings on Windows.                                                           |
+| Kitty graphics temporary-file payloads (`t=t`) | Opt-in      | Requires a file in a temporary directory with `tty-graphics-protocol` in its name.                                           |
 | Kitty mouse pointer shapes                     | Unsupported | Reasonable if real applications use it; should stay scoped to terminal content.                                              |
 | Kitty color control (OSC 21)                   | Supported   | Ordered queries, updates, resets, named colors, alpha, visual bell, and seven background opacity rules.                      |
 | Kitty color stack (OSC 30001/30101)            | Supported   | Shares ten slots with xterm push, pop, and report (CSI # P/Q/R).                                                             |
@@ -825,13 +825,17 @@ Notes:
   reads. Ask mode shows the requested path in the trusted permission modal; deny mode rejects the
   image request.
 
-- `security.kitty_graphics.temporary_media` defaults to `false`. On Linux, `true` allows Kitty
-  requests to read and remove temporary images (`t=t`) and POSIX shared memory (`t=s`) under the
-  same `files` policy. This includes queries. Only enable it for trusted programs. Use a single
-  shared memory name or a file directly in `/tmp` with `tty-graphics-protocol` in its name. The
-  object must be a regular file owned by the current user with one link. term41 checks the file
-  identity before unlinking it, but another process running as the same user can replace the name
-  between the check and removal. Keep `files = "ask"` to review each request.
+- `security.kitty_graphics.temporary_media` defaults to `false`. Set it to `true` only for trusted
+  programs. It extends the `files` policy to temporary images (`t=t`) and shared memory (`t=s`),
+  including queries. Successful decoding removes the temporary file or POSIX shared memory name.
+  Windows closes its view of a named mapping. Keep `files = "ask"` to review each request.
+
+  Use a single shared memory name with no directory components. Windows needs an explicit byte
+  length (`S`) for compressed or encoded mappings. Temporary files must contain
+  `tty-graphics-protocol` in the filename and be directly in `/tmp` on Linux, the system temporary
+  directory on Windows, or either directory on macOS. Symlinks are rejected. On Unix, temporary
+  files must belong to the current user and have one link. Another process running as the same user
+  can replace a name between the final check and removal.
 
 - `[security.limits]` settings live-reload for new protocol actions. They control how much
   macro/UDK/DRCS/kitty graphics state term41 accepts or retains.

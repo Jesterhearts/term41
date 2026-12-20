@@ -17,6 +17,7 @@ members = [
   "hooks41",
   "image41",
   "input-encoding41",
+  "media-io41",
   "osc41",
   "pty-pipe41",
   "renderer-hw41",

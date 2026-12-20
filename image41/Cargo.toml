@@ -26,12 +26,15 @@ zune-jpeg             = "0.5.15"
 [dev-dependencies]
 png.workspace = true
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+media-io41 = { path = "../media-io41", version = "0.3.1", optional = true }
+
 [target."cfg(unix)".dependencies]
-rustix = { workspace = true, features = ["fs", "process"], optional = true }
+rustix = { workspace = true, features = ["fs", "process", "shm"], optional = true }
 
 [features]
 default    = ["file-media", "oxideav"]
-file-media = ["dep:arrayvec", "dep:atomic_refcell", "dep:log", "dep:rustix"]
+file-media = ["dep:arrayvec", "dep:atomic_refcell", "dep:log", "dep:media-io41", "dep:rustix"]
 oxideav    = ["dep:log", "dep:oxideav-core", "dep:oxideav-image", "dep:oxideav-meta", "dep:oxideav-mov", "dep:oxideav-mp4"]
 
 [lints]
