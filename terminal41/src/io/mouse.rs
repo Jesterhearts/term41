@@ -5,9 +5,7 @@ use crate::conformance;
 
 /// DEC mouse-tracking mode currently requested by the foreground app.
 ///
-/// Layered in the order the spec describes - each higher variant is a
-/// superset of the one above, though we model them as distinct states so the
-/// reporter can filter motion appropriately.
+/// DEC locator reports and xterm tracking are mutually exclusive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseTracking {
     /// No mouse events are forwarded.
@@ -20,6 +18,8 @@ pub enum MouseTracking {
     ButtonEvent,
     /// Mode 1003. Press, release, and all motion regardless of buttons.
     AnyEvent,
+    /// DECELR. The locator selects its own events and coordinate units.
+    Locator { pixels: bool, one_shot: bool },
 }
 
 /// On-the-wire encoding for mouse events. The app selects these with
@@ -93,14 +93,17 @@ pub struct MouseModifiers {
 }
 
 pub(crate) fn set_tracking_mode(
-    tracking: &mut MouseTracking,
+    modes: &mut crate::TerminalModes,
     target: MouseTracking,
     enable: bool,
 ) {
     if enable {
-        *tracking = target;
-    } else if *tracking == target {
-        *tracking = MouseTracking::Off;
+        if matches!(modes.mouse_tracking, MouseTracking::Locator { .. }) {
+            crate::locator::disable(modes);
+        }
+        modes.mouse_tracking = target;
+    } else if modes.mouse_tracking == target {
+        modes.mouse_tracking = MouseTracking::Off;
     }
 }
 
@@ -125,7 +128,7 @@ pub fn should_report(
     button: MouseButton,
 ) -> bool {
     match tracking {
-        MouseTracking::Off => false,
+        MouseTracking::Off | MouseTracking::Locator { .. } => false,
         MouseTracking::X10 => matches!(kind, MouseEventKind::Press),
         MouseTracking::Normal => matches!(kind, MouseEventKind::Press | MouseEventKind::Release),
         MouseTracking::ButtonEvent => match kind {

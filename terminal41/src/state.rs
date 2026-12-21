@@ -644,6 +644,7 @@ impl Terminal {
         if self.viewport.cols != cols
             || self.viewport.rows + screen::status_line_rows(&self.active) != rows
         {
+            self.modes.clear_locator_position();
             self.shell_prompt_trust.clear_right_prompt();
             self.snapshot.invalidate_grid();
         }

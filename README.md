@@ -485,6 +485,17 @@ status queries report unavailable user-defined keys as locked and unavailable ma
 empty. `CSI ? 62 n` reports free space in 16-byte units. `CSI ? 63 ; Pid n` returns the request ID
 and a four-digit hexadecimal checksum (the negative sum of decoded macro bytes modulo 65536).
 
+`CSI ? 55 n` reports the DEC locator as ready (`CSI ? 50 n`). Enable it with `CSI 1 ' z` for
+character cells or `CSI 1 ; 1 ' z` for pixels. Use `2` as the first parameter for a single report or
+`0` to disable reporting. DEC locator and xterm mouse tracking replace each other.
+
+`CSI ' |` requests the last position received while tracking. If tracking is disabled or no position
+is available, the locator returns `CSI 0 & w`. `CSI 1 ; 3 ' {` selects presses and releases of the
+left, middle and right buttons. `CSI top ; left ; bottom ; right ' w` requests one report when the
+pointer is outside the rectangle. Omitted edges use the current position. With no position
+available, omit all edges to report the next entry. Reports use one-based rows, columns and page
+numbers.
+
 XTGETTCAP sends a separate reply for each recognized, permitted name in request order. If none of
 the requested names resolve, it returns `DCS 0+r ST`. `RGB` reports 8 bits per color component and
 `Co` reports 256 indexed colors.

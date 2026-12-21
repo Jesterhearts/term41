@@ -142,6 +142,7 @@ impl crate::Terminal {
     ) {
         let cell_size = (width.max(1), height.max(1));
         if (self.cell_width, self.cell_height) != cell_size {
+            self.modes.clear_locator_position();
             // A font change can move images without changing the grid size.
             self.snapshot.invalidate_grid();
             let reading_position = screen::reading_position(&self.active, &self.viewport);

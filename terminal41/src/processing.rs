@@ -146,6 +146,8 @@ pub enum HostInput<'a> {
     },
     /// Mouse event occurred inside the terminal grid.
     Mouse(HostMouse),
+    /// Pointer left the terminal window.
+    PointerLeft,
     /// Paste the provided text.
     PasteText {
         /// Text to paste.
@@ -164,12 +166,33 @@ pub fn apply_host_input(
     let mut effects = HostInputEffects::default();
 
     match input {
-        HostInput::FocusChanged { focused } => host::report_focus_change(
-            &mut effects.host_bytes,
-            terminal.modes.c1_mode,
-            terminal.modes.focus_reporting,
-            focused,
-        ),
+        HostInput::PointerLeft => {
+            crate::locator::leave(&mut terminal.modes, &mut effects.host_bytes)
+        }
+        HostInput::FocusChanged { focused } => {
+            if !focused {
+                crate::locator::leave(&mut terminal.modes, &mut effects.host_bytes);
+            }
+            host::report_focus_change(
+                &mut effects.host_bytes,
+                terminal.modes.c1_mode,
+                terminal.modes.focus_reporting,
+                focused,
+            );
+        }
+        HostInput::Mouse(mouse)
+            if matches!(
+                terminal.modes.mouse_tracking,
+                crate::MouseTracking::Locator { .. }
+            ) =>
+        {
+            crate::locator::mouse(
+                &mut terminal.modes,
+                mouse,
+                crate::report::current_page_number(&terminal.active),
+                &mut effects.host_bytes,
+            );
+        }
         HostInput::Mouse(mouse) => {
             host::mouse_report(
                 &mut effects.host_bytes,

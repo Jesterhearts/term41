@@ -212,6 +212,7 @@ pub(super) enum ParsedCsiAction<'a> {
     },
     ModifyOtherKeys(Option<crate::ModifyOtherKeys>),
     ChecksumFlags(u16),
+    Locator(crate::locator::Command<'a>),
     RectangleChecksum(BorrowedParams<'a>),
     KittyKeyboard {
         intermediate: u8,
@@ -1169,7 +1170,7 @@ mod integration_tests {
         term.process(b"\x1b[?15n\x1b[?25n\x1b[?26n\x1b[?55n\x1b[?56n\x1b[?75n\x1b[?85n");
         assert_eq!(
             term.take_pending_output(),
-            b"\x1b[?13n\x1b[?21n\x1b[?27;0;0;0n\x1b[?53n\x1b[?57;0n\x1b[?70n\x1b[?83n"
+            b"\x1b[?13n\x1b[?21n\x1b[?27;0;0;0n\x1b[?50n\x1b[?57;0n\x1b[?70n\x1b[?83n"
         );
         term.process(b"\x1b G\x9b?62n\x9b?63;42n");
         assert_eq!(term.take_pending_output(), b"\x9b0*{\x9042!~0000\x9c");

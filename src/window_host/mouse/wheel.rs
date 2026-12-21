@@ -213,7 +213,12 @@ fn scroll_terminal(
     };
     let bytes = {
         let mut terminal = target.terminal.lock();
-        let tracking = host::mouse_tracking_enabled(terminal.modes.mouse_tracking);
+        // DEC locator buttons do not include the scroll wheel.
+        let tracking = host::mouse_tracking_enabled(terminal.modes.mouse_tracking)
+            && !matches!(
+                terminal.modes.mouse_tracking,
+                terminal41::MouseTracking::Locator { .. }
+            );
         let alternate_scroll =
             !tracking && terminal.modes.alternate_scroll && terminal.on_alt_screen();
         let pos = if mods.shift {

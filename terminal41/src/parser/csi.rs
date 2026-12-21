@@ -431,7 +431,8 @@ pub(crate) fn csi_parse<'a>(
             '~' => ParsedCsiAction::DeleteColumns {
                 count: first_group_param(&params, 1),
             },
-            _ => ParsedCsiAction::Unsupported,
+            _ => crate::locator::parse(action, params)
+                .map_or(ParsedCsiAction::Unsupported, ParsedCsiAction::Locator),
         },
         b"!" if action == 'p' => ParsedCsiAction::SoftReset,
         b"&" if action == 'u' => ParsedCsiAction::ReportUserPreferredSupplementalSet,
@@ -1087,6 +1088,7 @@ pub(crate) fn csi_preparation(action: &ParsedCsiAction<'_>) -> CsiPreparation {
         | ParsedCsiAction::SavePrivateModes { .. }
         | ParsedCsiAction::KittyKeyboard { .. }
         | ParsedCsiAction::ModifyOtherKeys(_)
+        | ParsedCsiAction::Locator(_)
         | ParsedCsiAction::PrivateDeviceStatusReport { .. }
         | ParsedCsiAction::QueryPrivateMode { .. }
         | ParsedCsiAction::SelectActiveDisplay { .. }
@@ -1161,6 +1163,12 @@ pub(crate) fn csi_apply(
 
     match action {
         ParsedCsiAction::Unsupported => (),
+        ParsedCsiAction::Locator(command) => crate::locator::apply(
+            modes,
+            command,
+            crate::report::current_page_number(screen),
+            pending_output,
+        ),
         ParsedCsiAction::Main(action) => apply_main_csi(state, action, effects),
         ParsedCsiAction::SetPrivateModes { enable, modes } => {
             apply_private_modes(state, modes, PrivateModeOperation::Set(enable), effects);
@@ -1432,6 +1440,7 @@ pub(crate) fn csi_apply(
             modes.insert_mode = false;
             modes.keyboard_locked = false;
             modes.checksum_flags = 0;
+            crate::locator::reset(modes);
             modes.legacy_keys.modify_other_keys = crate::ModifyOtherKeys::Off;
             *cursor_style = default_cursor_style;
             if let ParsedCsiAction::SetConformanceLevel { level, c1_mode } = reset {

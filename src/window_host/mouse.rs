@@ -209,7 +209,7 @@ pub(crate) fn handle_cursor_moved(
         .into_iter()
         .find_map(|(button, held)| {
             let press = host.mouse.reported_presses.get(&button)?;
-            (held && Some(press.tab) == host.input.active_tab && !press.delivery.discarded())
+            (held && Some(press.tab) == host.input.active_tab && !press.delivery.input.discarded())
                 .then_some((button, press.delivery.clone()))
         });
         let button = press
@@ -912,9 +912,9 @@ fn report_mouse_press_to_app(
     let Some(pos) = pos else {
         return MouseHandling::Unhandled;
     };
-    // SGR reports can contain two ten-digit pixel coordinates. Reserve
-    // room for that encoding even if the application changes modes.
-    const MAX_MOUSE_REPORT_BYTES: usize = 28;
+    // A release can also cross a DEC locator filter. Reserve space for
+    // both reports, including ten-digit pixel coordinates and page numbers.
+    const MAX_MOUSE_REPORT_BYTES: usize = 88;
     let release = match target.writer.reserve_write(MAX_MOUSE_REPORT_BYTES) {
         Ok(release) => release,
         Err(error) => {
@@ -950,9 +950,9 @@ fn send_reported_mouse_button(
     button: TermMouseButton,
     kind: MouseEventKind,
     pos: MouseReportPosition,
-    delivery: Option<&pty_pipe41::InputDelivery>,
+    delivery: Option<&super::MouseDelivery>,
     reservation: Option<pty_pipe41::WriteReservation>,
-) -> Option<pty_pipe41::InputDelivery> {
+) -> Option<super::MouseDelivery> {
     let mods = mouse_modifiers(&host.keyboard);
     let target = host.input.endpoints.get_mut(&tab)?;
     let input = HostInput::Mouse(HostMouse {
@@ -964,7 +964,7 @@ fn send_reported_mouse_button(
         pixel_y: pos.pixel_y,
         mods,
     });
-    let bytes = {
+    let (bytes, locator) = {
         let mut terminal = target.terminal.lock();
         // The parser can switch screens between hit testing and encoding.
         if kind != MouseEventKind::Release
@@ -975,21 +975,35 @@ fn send_reported_mouse_button(
         {
             return None;
         }
-        apply_host_input(&mut terminal, input).host_bytes
+        // A silent locator press must never generate an xterm drag or
+        // release if the application switches protocols while held.
+        let locator = matches!(
+            terminal.modes.mouse_tracking,
+            terminal41::MouseTracking::Locator { .. }
+        );
+        if delivery.is_some_and(|press| press.locator != locator) {
+            return None;
+        }
+        (apply_host_input(&mut terminal, input).host_bytes, locator)
     };
     if bytes.is_empty() {
         host.notify_interaction_changed();
-        return None;
+        // DECSLE can select releases without presses. Keep routing this
+        // button to its original tab even when the press wrote no bytes.
+        return (locator && kind == MouseEventKind::Press).then_some(super::MouseDelivery {
+            locator,
+            input: Default::default(),
+        });
     }
     let sent = if let Some(delivery) = delivery {
         let result = if let Some(reservation) = reservation {
             target
                 .writer
-                .write_reserved_followup(delivery, reservation, &bytes)
+                .write_reserved_followup(&delivery.input, reservation, &bytes)
         } else {
-            target.writer.write_followup(delivery, &bytes, true)
+            target.writer.write_followup(&delivery.input, &bytes, true)
         };
-        result.map(|_| delivery.clone())
+        result.map(|_| delivery.input.clone())
     } else {
         super::shell_editing::write_shell_handoff(target, |writer| writer.write_tracked(&bytes))
     };
@@ -1002,7 +1016,10 @@ fn send_reported_mouse_button(
     };
     target.terminal_thread.notify();
     host.notify_interaction_changed();
-    Some(sent)
+    Some(super::MouseDelivery {
+        locator,
+        input: sent,
+    })
 }
 
 struct SelectionClick {
@@ -1835,7 +1852,11 @@ pub(crate) fn mouse_motion_position_key(
     pos: MouseReportPosition,
 ) -> (u32, u32) {
     let pixel_reporting = active_input_target(&mut host.input).is_some_and(|target| {
-        target.terminal.lock().modes.mouse_encoding == terminal41::MouseEncoding::SgrPixels
+        let terminal = target.terminal.lock();
+        match terminal.modes.mouse_tracking {
+            terminal41::MouseTracking::Locator { pixels, .. } => pixels,
+            _ => terminal.modes.mouse_encoding == terminal41::MouseEncoding::SgrPixels,
+        }
     });
     if pixel_reporting {
         (pos.pixel_x, pos.pixel_y)
@@ -3410,6 +3431,42 @@ mod tests {
         assert_eq!(
             read_pty_until(&mut reader, b"|", timeout),
             b"\x1b[A\x1b[B\x1b[B\x1b[<64;1;1M\x1bOB|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_locator_forwards_release_only_events() {
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(10, 3, 100, 16, 8);
+        term.process(b"\x1b[?1049h\x1b[1'z\x1b[3'{");
+        let (endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
+        install_active_tab(&mut host, tab, endpoint, 0);
+        set_mouse_grid(&host, 1, Some(tab));
+        let tab_bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (80, tab_bar + 48);
+        host.mouse.pos = (12.0, f64::from(tab_bar + 24));
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        assert!(host.mouse.reported_presses.contains_key(&MouseButton::Left));
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        terminal41::TerminalProcessor::new().process_bytes(
+            &mut host.input.endpoints[&tab].terminal.lock(),
+            b"\x1b[?1000;1006h",
+        );
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        host.input
+            .endpoints
+            .get_mut(&tab)
+            .unwrap()
+            .writer
+            .write(b"|")
+            .unwrap();
+        assert_eq!(
+            read_pty_until(&mut reader, b"|", Duration::from_secs(5)),
+            b"\x1b[A\x1b[3;0;2;2;1&w|"
         );
     }
 

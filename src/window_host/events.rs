@@ -1308,6 +1308,21 @@ impl WindowHost {
 
             WindowEvent::CursorLeft { .. } => {
                 self.mouse.position_known = false;
+                self.mouse.last_motion_position = None;
+                if let Some(tab) = self.input.active_tab
+                    && let Some(target) = self.input.endpoints.get_mut(&tab)
+                {
+                    let effects = terminal41::apply_host_input(
+                        &mut target.terminal.lock(),
+                        terminal41::HostInput::PointerLeft,
+                    );
+                    if !effects.is_empty() {
+                        target.terminal_thread.notify();
+                        if let Err(error) = target.writer.write_owned_reply(effects.host_bytes) {
+                            show_pty_reply_error(self, error);
+                        }
+                    }
+                }
                 self.mouse.wheel.reset();
                 self.cancel_overlay_mouse_press();
                 update_hovered_tab_bar_button(&self.render, None);

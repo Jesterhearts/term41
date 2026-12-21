@@ -32,6 +32,7 @@ mod image;
 pub mod io;
 pub mod iterm_features;
 mod lifecycle_ops;
+mod locator;
 mod metadata;
 mod mode;
 mod osc;

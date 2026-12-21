@@ -242,20 +242,12 @@ fn apply_private_mode(
             dec_color.erase_to_screen = enable;
             sync_erase_defaults(screens, dec_color);
         }
-        PrivateMode::X10Mouse => {
-            set_tracking_mode(&mut modes.mouse_tracking, MouseTracking::X10, enable)
+        PrivateMode::X10Mouse => set_tracking_mode(modes, MouseTracking::X10, enable),
+        PrivateMode::NormalMouse => set_tracking_mode(modes, MouseTracking::Normal, enable),
+        PrivateMode::ButtonEventMouse => {
+            set_tracking_mode(modes, MouseTracking::ButtonEvent, enable)
         }
-        PrivateMode::NormalMouse => {
-            set_tracking_mode(&mut modes.mouse_tracking, MouseTracking::Normal, enable)
-        }
-        PrivateMode::ButtonEventMouse => set_tracking_mode(
-            &mut modes.mouse_tracking,
-            MouseTracking::ButtonEvent,
-            enable,
-        ),
-        PrivateMode::AnyEventMouse => {
-            set_tracking_mode(&mut modes.mouse_tracking, MouseTracking::AnyEvent, enable)
-        }
+        PrivateMode::AnyEventMouse => set_tracking_mode(modes, MouseTracking::AnyEvent, enable),
         PrivateMode::Utf8Mouse => {
             set_encoding_mode(&mut modes.mouse_encoding, MouseEncoding::Utf8, enable)
         }

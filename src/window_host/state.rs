@@ -803,8 +803,14 @@ pub(crate) struct MouseRuntime {
 pub(crate) struct ReportedMousePress {
     pub(crate) tab: TabId,
     pub(crate) last_position: MouseReportPosition,
-    pub(crate) delivery: pty_pipe41::InputDelivery,
+    pub(crate) delivery: MouseDelivery,
     pub(crate) release: pty_pipe41::WriteReservation,
+}
+
+#[derive(Clone)]
+pub(crate) struct MouseDelivery {
+    pub(crate) locator: bool,
+    pub(crate) input: pty_pipe41::InputDelivery,
 }
 
 #[derive(Clone, Copy)]

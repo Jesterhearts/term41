@@ -101,6 +101,7 @@ pub struct TerminalModes {
     pub(crate) saved_alt_escape: Option<Option<bool>>,
     /// Currently-active mouse tracking mode requested by the app via DECSET.
     pub mouse_tracking: MouseTracking,
+    pub(crate) locator: crate::locator::Locator,
     /// Wire encoding used for mouse events.
     pub mouse_encoding: MouseEncoding,
     pub alternate_scroll: bool,
@@ -211,6 +212,7 @@ impl TerminalModes {
     pub(crate) fn new() -> Self {
         Self {
             mouse_tracking: MouseTracking::Off,
+            locator: Default::default(),
             mouse_encoding: MouseEncoding::Default,
             alternate_scroll: true,
             pointer: cursor_icon::CursorIcon::Default,

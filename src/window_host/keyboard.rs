@@ -268,7 +268,7 @@ pub(super) fn discard_unforwarded_input(
     }
     mouse
         .reported_presses
-        .retain(|_, press| press.tab != tab_id || !press.delivery.discarded());
+        .retain(|_, press| press.tab != tab_id || !press.delivery.input.discarded());
 }
 
 pub(super) fn show_pty_input_error(

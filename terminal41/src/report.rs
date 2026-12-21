@@ -315,7 +315,7 @@ fn append_sgr_color(
     }
 }
 
-fn current_page_number(screen: &Screen) -> u32 {
+pub(crate) fn current_page_number(screen: &Screen) -> u32 {
     screen
         .page_memory
         .as_ref()
@@ -844,7 +844,7 @@ pub(crate) fn write_device_status(
         25 if protocol.can_program_keys() && !protocol.udks.locked() => "20",
         25 => "21",
         26 => "27;0;0;0", // Unknown keyboard language, ready, default type.
-        55 => "53",       // No DEC locator.
+        55 => "50",       // DEC locator ready.
         56 => "57;0",
         62 => {
             let blocks = if protocol.can_use_macros() {
