@@ -426,10 +426,14 @@ pasting. If clipboard reads are denied, user pastes keep their normal behavior.
 
 The terminal limits titles, directory reports, hyperlinks, and text sizing commands to 16 KiB. Most
 other OSC metadata has a 128 KiB limit. Bulk image data retains the 32 MiB parser ceiling. The
-terminal discards unfinished OSC and APC payloads after 30 seconds of inactivity. It still
+terminal discards unfinished OSC, APC and DCS payloads after 30 seconds of inactivity. It still
 recognizes the end of the sequence so the remaining payload cannot appear as ordinary text. Kitty
 file transfers also expire after 30 seconds without progress. All unfinished Kitty downloads in a
 tab share `inline_graphics_payload_bytes` (32 MiB by default) for decoded file data.
+
+Only a complete string terminator commits a DCS operation. CAN, SUB or an interrupting escape
+sequence discards the pending command without a reply. Canceling a known OSC command leaves
+unrelated multipart transfers intact.
 
 <details>
 <summary><strong>Feature Set</strong></summary>

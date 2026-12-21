@@ -220,6 +220,12 @@ struct ParserFrame {
 }
 
 impl ParserFrame {
+    fn discard_payload(&mut self) {
+        self.parser.discard_string();
+        self.dcs.discard_payload();
+        self.string_deadline = None;
+    }
+
     fn new(mode: vte_mode41::TextMode) -> Self {
         Self {
             parser: vtepp::Parser::with_command_limit(mode, command_limit),
@@ -391,8 +397,7 @@ impl TerminalProcessor {
                 .string_deadline
                 .is_some_and(|deadline| deadline <= now)
             {
-                frame.parser.discard_string();
-                frame.string_deadline = None;
+                frame.discard_payload();
             }
         }
         terminal.protocol.kitty_transfers.expire(now);
@@ -629,7 +634,7 @@ impl TerminalProcessor {
             }
             let consumed = parser.tell();
             *offset += consumed;
-            if !frame.parser.receiving_string() {
+            if !frame.parser.receiving_string() && !frame.dcs.receiving_payload() {
                 frame.string_deadline = None;
             } else if consumed != 0 {
                 frame.string_deadline = Some(Instant::now() + PAYLOAD_IDLE_TIMEOUT);
@@ -727,8 +732,9 @@ impl TerminalProcessor {
         mut access: TerminalAccess<'_, '_>,
     ) -> TerminalEffects {
         debug_assert!(!self.has_pending_work());
-        self.frames[0].parser.discard_string();
-        self.frames[0].string_deadline = None;
+        self.frames[0].discard_payload();
+        access.terminal().images.kitty_chunked.clear();
+        access.terminal().images.iterm_chunked.cancel();
         access.terminal().protocol.kitty_transfers = Default::default();
         access.terminal().protocol.kitty_clipboard = None;
         access.terminal().protocol.paste_grant = None;
@@ -786,6 +792,8 @@ mod tests {
         for (start, tail) in [
             (b"\x1b]2;title".as_slice(), b"hidden\x07X".as_slice()),
             (b"\x1b_Ga=t;", b"hidden\x1b\\X"),
+            (b"\x1bP$q", b"m\x1b\\X"),
+            (b"\x1bP+q524742\x1b", b"\\X"),
         ] {
             let mut term = TestTerm::new_80x24();
             let mut processor = TerminalProcessor::new();
@@ -802,6 +810,46 @@ mod tests {
             assert!(term.metadata.current_title.is_none());
             assert_eq!(term.row_text(0).trim_end(), "X");
         }
+    }
+
+    #[test]
+    fn expired_dcs_cannot_replace_a_key_or_consume_the_next_query() {
+        let mut term = TestTerm::new_80x24();
+        term.protocol.feature_permissions.udks = ProgramAllowlist::AllowAll;
+        let mut processor = TerminalProcessor::new();
+        processor.process_bytes(&mut term.inner, b"\x1bP0;1|17/41\x1b\\\x1bP0;1|17/42");
+        let deadline = processor.payload_deadline(&term.inner).unwrap();
+        let (_, next) = processor.tick(&mut term.inner, deadline);
+        assert!(next.is_none());
+        let effects = processor.process_bytes(&mut term.inner, b"43\x1b\\\x1bP$qm\x1b\\");
+        assert_eq!(term.user_defined_key(17), Some(b"A".to_vec()));
+        assert_eq!(effects.host_bytes, b"\x1bP1$r0m\x1b\\");
+    }
+
+    #[test]
+    fn eof_discards_unfinished_images_downloads_and_queries() {
+        let mut term = TestTerm::new_80x24();
+        let mut processor = TerminalProcessor::new();
+        processor.process_bytes(
+            &mut term.inner,
+            b"\x1b_Ga=t,f=32,s=1,v=1,i=7,m=1;/wAA\x1b\\",
+        );
+        processor.process_bytes(
+            &mut term.inner,
+            b"\x1b]1337;MultipartFile=\x07\x1b]1337;FilePart=YQ==\x07\x1bP$qm",
+        );
+        assert!(
+            processor
+                .finish_input(&mut term.inner)
+                .host_bytes
+                .is_empty()
+        );
+        assert!(processor.payload_deadline(&term.inner).is_none());
+        let tail = processor.process_bytes(&mut term.inner, b"\x1b\\\x1b]1337;FileEnd\x07");
+        assert!(tail.host_bytes.is_empty());
+        assert!(tail.iterm_downloads.is_empty());
+        processor.process_bytes(&mut term.inner, b"\x1b_Gm=0;/w==\x1b\\");
+        assert!(term.kitty_images().get(7).is_none());
     }
 
     #[test]

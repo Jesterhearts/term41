@@ -26,6 +26,16 @@ pub(crate) struct HookState {
 }
 
 impl HookAccumulator {
+    pub(crate) fn receiving_payload(&self) -> bool {
+        self.hooks.last().is_some_and(|hook| !hook.truncated)
+    }
+
+    pub(crate) fn discard_payload(&mut self) {
+        // The parser still consumes the tail up to ST. With no hook,
+        // neither that tail nor its terminator can dispatch an operation.
+        self.hooks.clear();
+    }
+
     pub(crate) fn set_limits(
         &mut self,
         limits: TerminalLimits,
