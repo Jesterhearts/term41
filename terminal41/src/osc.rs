@@ -324,9 +324,10 @@ use osc41::split_key_value;
 pub(super) fn cancel(
     terminal: &mut Terminal,
     discarded: Option<u16>,
+    interrupted: bool,
 ) {
-    // An explicit cancellation or unknown prefix could have dropped a file
-    // part. Never offer a partial download.
+    // An unknown prefix could have dropped a file part. Never offer a
+    // partial download, but preserve transfers unrelated to a known command.
     if matches!(discarded, None | Some(1337)) {
         terminal.images.iterm_chunked.cancel();
     }
@@ -336,7 +337,9 @@ pub(super) fn cancel(
     if matches!(discarded, None | Some(5522)) {
         terminal.protocol.kitty_clipboard = None;
     }
-    if discarded == Some(8) {
+    // A discarded link may have been a closing marker. An explicit abort
+    // leaves the last successfully selected link in effect.
+    if discarded == Some(8) && !interrupted {
         apply_hyperlink(terminal, HyperlinkAction::Clear);
     }
 }
@@ -821,6 +824,34 @@ mod tests {
         );
         term.process(b"\x1b]5522;type=read;dGV4dC9wbGFpbg==\x07");
         assert!(term.take_pending_output().len() > 1024 * 1024);
+    }
+
+    #[test]
+    fn interrupted_hyperlink_keeps_the_previous_target() {
+        let mut term = osc_terminal_with_clipboard();
+        term.process(b"\x1b]8;;https://example.com\x07\x1b]8;;https://other.example\x18A");
+        assert_eq!(term.hyperlink_at(0, 0), Some("https://example.com"));
+    }
+
+    #[test]
+    fn canceled_titles_do_not_abort_kitty_clipboard_writes() {
+        for abort in [b"\x18".as_slice(), b"\x1a", b"\x1b[0m"] {
+            let mut term = osc_terminal_with_clipboard();
+            term.process(
+                b"\x1b]5522;type=write\x07\x1b]5522;type=wdata:mime=dGV4dC9wbGFpbg==;QQ==\x07",
+            );
+            term.process(b"\x1b]2;incomplete");
+            term.process(abort);
+            term.process(b"\x1b]5522;type=wdata\x07");
+            assert_eq!(
+                term.take_pending_output(),
+                b"\x1b]5522;type=write:status=DONE\x1b\\"
+            );
+            assert_eq!(
+                term.clipboard.get(ClipboardKind::Clipboard).as_deref(),
+                Some("A")
+            );
+        }
     }
 
     #[test]

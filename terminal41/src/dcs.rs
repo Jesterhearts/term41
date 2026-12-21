@@ -341,6 +341,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn interrupted_queries_and_definitions_leave_no_effects() {
+        use config41::ProgramAllowlist;
+
+        use crate::test_support::TestTerm;
+
+        for abort in [b"\x18".as_slice(), b"\x1a", b"\x1b[0m"] {
+            let mut term = TestTerm::new_80x24();
+            term.protocol.feature_permissions.udks = ProgramAllowlist::AllowAll;
+            term.protocol.feature_permissions.macros = ProgramAllowlist::AllowAll;
+            term.process(b"\x1bP0;1|17/41\x1b\\\x1bP1;0;0!zA\x1b\\");
+            for request in [
+                b"\x1bP$qm".as_slice(),
+                b"\x1bP+q524742",
+                b"\x1bP0;0|17/42",
+                b"\x1bP1;0;0!zB",
+                b"\x1bP1!uA",
+            ] {
+                for byte in request.iter().chain(abort) {
+                    term.process(std::slice::from_ref(byte));
+                }
+            }
+            term.process(b"\x1b[?63n\x1b[&u\x1b[6n");
+            assert_eq!(term.user_defined_key(17), Some(b"A".to_vec()));
+            assert_eq!(
+                term.take_pending_output(),
+                b"\x1bP0!~FFBF\x1b\\\x1bP0!u%5\x1b\\\x1b[1;1R"
+            );
+        }
+    }
+
+    #[test]
     fn preferred_supplemental_set_assignment_and_soft_reset_apply_to_both_screens() {
         use crate::test_support::TestTerm;
 

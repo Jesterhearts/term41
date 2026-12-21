@@ -1352,6 +1352,17 @@ mod tests {
     }
 
     #[test]
+    fn sixel_waits_for_a_complete_terminator_and_discards_interrupted_images() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1bP7q!2~\x18\x1bP7q!2~\x1a\x1bP7q!2~\x1b[6n");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;1R");
+        term.process(b"\x1bP7q!2~\x1b");
+        assert!(visible_images(&term).is_empty());
+        term.process(b"\\");
+        assert_eq!(visible_images(&term).len(), 1);
+    }
+
+    #[test]
     fn sixel_checks_wire_bytes_and_decoded_size_independently() {
         let mut term = TestTerm::new_80x24();
         settings::set_terminal_limits(

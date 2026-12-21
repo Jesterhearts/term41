@@ -401,6 +401,7 @@ pub struct Parser {
     dcs_charset_restore: bool,
     string_overflow: bool,
     discarded_osc_command: Option<u16>,
+    osc_interrupted: bool,
 }
 
 impl Default for Parser {
@@ -439,6 +440,7 @@ impl Parser {
             dcs_charset_restore: false,
             string_overflow: false,
             discarded_osc_command: None,
+            osc_interrupted: false,
         }
     }
 
@@ -471,11 +473,7 @@ impl Parser {
         if self.receiving_string() {
             // Keep only the command number so the consumer can cancel the
             // affected transfer without dropping unrelated multipart data.
-            let prefix = &self.string_buf[..self.string_buf.len().min(STRING_PREFIX_LEN)];
-            self.discarded_osc_command = prefix
-                .iter()
-                .position(|&b| b == b';')
-                .and_then(|end| std::str::from_utf8(&prefix[..end]).ok()?.parse().ok());
+            self.discarded_osc_command = osc_command(&self.string_buf);
             self.string_buf = Vec::new();
             self.string_overflow = true;
         }
@@ -709,8 +707,9 @@ impl Parser {
             State::DcsPassthrough => Some(RawAction::CancelDcs),
             State::OscString => {
                 let data = std::mem::take(&mut self.string_buf);
-                if !overflow {
-                    self.discarded_osc_command = None;
+                self.osc_interrupted = !overflow && terminator.is_none();
+                if self.osc_interrupted {
+                    self.discarded_osc_command = osc_command(&data);
                 }
                 if let Some(terminator) = terminator.filter(|_| !overflow) {
                     Some(RawAction::OscDispatch(data, terminator))
@@ -1314,11 +1313,23 @@ impl<'a> Iterator for ParseIter<'a> {
     }
 }
 
+fn osc_command(data: &[u8]) -> Option<u16> {
+    let prefix = &data[..data.len().min(STRING_PREFIX_LEN)];
+    let end = prefix.iter().position(|&b| b == b';')?;
+    std::str::from_utf8(&prefix[..end]).ok()?.parse().ok()
+}
+
 impl<'a> ParseIter<'a> {
-    /// Immediately after `CancelOsc`, return the command number if the
-    /// payload was discarded for size or inactivity and its number was known.
+    /// Immediately after `CancelOsc`, return the command number if its
+    /// delimiter arrived before cancellation, overflow or timeout.
     pub fn discarded_osc_command(&self) -> Option<u16> {
         self.parser.discarded_osc_command
+    }
+
+    /// True after `CancelOsc` for a control that interrupted a buffered
+    /// command. A prior size or inactivity discard takes precedence.
+    pub fn osc_interrupted(&self) -> bool {
+        self.parser.osc_interrupted
     }
 
     /// Restore UTF-8 when the host applies a terminal reset.

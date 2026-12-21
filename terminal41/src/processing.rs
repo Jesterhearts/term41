@@ -573,7 +573,11 @@ impl TerminalProcessor {
                             Action::CsiDispatch { .. } | Action::EscDispatch { .. }
                         );
                         if matches!(action, Action::CancelOsc) {
-                            crate::osc::cancel(access.terminal(), parser.discarded_osc_command());
+                            crate::osc::cancel(
+                                access.terminal(),
+                                parser.discarded_osc_command(),
+                                parser.osc_interrupted(),
+                            );
                         } else {
                             pending = apply::apply(&mut access, action, &mut effects);
                         }
