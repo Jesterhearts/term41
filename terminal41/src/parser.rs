@@ -624,6 +624,7 @@ pub(crate) fn apply_hard_reset_state(
         s.upss = charset::UserPreferredSupplementalSet::DecSupplemental;
         s.autowrap = true;
         s.reverse_wrap = false;
+        s.extended_reverse_wrap = false;
         s.app_cursor_keys = false;
         s.attr_change_extent = grid::AttrChangeExtent::Stream;
         s.app_keypad = false;
@@ -724,7 +725,8 @@ fn move_backward(
 ) {
     let mut count = u32::from(count.max(1));
     let visible = visible_cursor_column(screen, viewport);
-    let reverse = screen.autowrap && screen.reverse_wrap;
+    let reverse = screen.autowrap && (screen.reverse_wrap || screen.extended_reverse_wrap);
+    let mut first_wrap = None;
     // In reverse-wrap mode the first step consumes a pending wrap.
     if reverse && screen.cursor.col > visible {
         count -= 1;
@@ -736,13 +738,30 @@ fn move_backward(
         let steps = count.min(screen.cursor.col - left);
         screen.cursor.col -= steps;
         count -= steps;
-        if count == 0 || !reverse || screen.cursor.row <= screen.scroll_top {
+        if count == 0 || !reverse {
             break;
         }
-        let previous = screen.cursor.row - 1;
-        let index = screen::visible_row_index(screen, viewport, previous);
-        if !screen.grid.rows.get(index).is_some_and(|row| row.wrapped) {
+        let previous = if screen.extended_reverse_wrap && screen.cursor.row == screen.scroll_top {
+            // Row widths can vary. Measure one full circuit before skipping
+            // repeats.
+            if let Some(start) = first_wrap {
+                count = 1 + (count - 1) % (start - count);
+            } else {
+                first_wrap = Some(count);
+            }
+            screen.scroll_bottom
+        } else if screen.cursor.row == 0 {
             break;
+        } else {
+            screen.cursor.row - 1
+        };
+        if !screen.extended_reverse_wrap {
+            let index = screen::visible_row_index(screen, viewport, previous);
+            if previous < screen.scroll_top
+                || !screen.grid.rows.get(index).is_some_and(|row| row.wrapped)
+            {
+                break;
+            }
         }
         screen.cursor.row = previous;
         screen.cursor.col = screen

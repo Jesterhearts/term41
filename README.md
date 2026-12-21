@@ -472,7 +472,9 @@ term41 draws at full opacity to preserve the configured colors.
 - VT420 macros and DEC user-defined keys with allowlist-based gating
 
 With autowrap enabled, `CSI ? 45 h` lets Backspace and cursor backward (`CSI Ps D`) cross soft line
-breaks. They stop at a hard break or the top margin. `CSI ? 45 l` restores the default.
+breaks. They stop at a hard break or the top margin. `CSI ? 1045 h` also crosses hard breaks and
+wraps from the top margin to the bottom margin. It takes precedence over mode 45. Reset each mode
+independently with `CSI ? 1045 l` or `CSI ? 45 l`. Both start disabled.
 
 DA1 reports the terminal's capabilities under the current permissions and resource limits. DEC
 status queries report unavailable user-defined keys as locked and unavailable macro storage as

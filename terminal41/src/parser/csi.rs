@@ -1425,6 +1425,7 @@ pub(crate) fn csi_apply(
             stash.upss = screen.upss;
             screen.autowrap = true;
             screen.reverse_wrap = false;
+            screen.extended_reverse_wrap = false;
             screen.app_cursor_keys = false;
             screen.attr_change_extent = grid::AttrChangeExtent::Stream;
             screen.app_keypad = false;

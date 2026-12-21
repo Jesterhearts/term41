@@ -1108,6 +1108,49 @@ fn reverse_wrap_crosses_soft_breaks_for_bs_and_cub() {
 }
 
 #[test]
+fn extended_reverse_wrap_crosses_hard_breaks_and_cycles_between_margins() {
+    for motion in [b"\x08".as_slice(), b"\x1b[D"] {
+        let mut term = setup_term();
+        term.process(b"\x1b[?1045hA\r\n");
+        term.process(motion);
+        term.process(b"X\x1b[6n");
+        assert_eq!(term.row_text(0), "A        X");
+        assert_eq!(term.take_pending_output(), b"\x1b[1;10R");
+        term.process(b"\x1b[?69h\x1b[3;8s\x1b[2;4r\x1b[2;3H");
+        term.process(motion);
+        term.process(b"\x1b[6n\x1b[65535D\x1b[6n");
+        assert_eq!(term.take_pending_output(), b"\x1b[4;8R\x1b[2;5R");
+    }
+}
+
+#[test]
+fn extended_reverse_wrap_respects_pending_wrap_row_width_and_autowrap() {
+    let mut term = setup_term();
+    term.process(b"\x1b[?1045h\x1b#6abcde\x08X\x1b[2;1H\x08\x1b[6n");
+    assert_eq!(term.take_pending_output(), b"\x1b[1;5R");
+    assert!(term.row_text(0).contains('X'));
+    term.process(b"\x1b[?7l\x1b[2;1H\x08\x1b[6n");
+    assert_eq!(term.take_pending_output(), b"\x1b[2;1R");
+}
+
+#[test]
+fn extended_reverse_wrap_is_independent_of_soft_reverse_wrap() {
+    let mut term = setup_term();
+    term.process(b"\x1b[?1045$p\x1b[?45;1045h\x1b[?1045s\x1b[?1045l\x1b[2;1H\x08\x1b[6n");
+    term.process(b"\x1b[?1045r\x1b[?1045$p\x08\x1b[6n\x1b[?45$p");
+    assert_eq!(
+        term.take_pending_output(),
+        b"\x1b[?1045;2$y\x1b[2;1R\x1b[?1045;1$y\x1b[1;10R\x1b[?45;1$y"
+    );
+    for reset in [b"\x1b[!p".as_slice(), b"\x1bc"] {
+        term.process(b"\x1b[?1045h");
+        term.process(reset);
+        term.process(b"\x1b[?1045$p");
+        assert_eq!(term.take_pending_output(), b"\x1b[?1045;2$y");
+    }
+}
+
+#[test]
 fn reverse_wrap_stops_at_hard_breaks_and_scroll_top() {
     let mut term = setup_term();
     term.process(b"\x1b[?45hA\r\n012345678901234567890\x1b[65535D\x1b[6n");
