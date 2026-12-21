@@ -1,0 +1,233 @@
+//! Local adapter for scripts/vt_diff.mjs. Read one generated JSON case per
+//! line.
+use std::io;
+use std::io::BufRead;
+
+use font41::attrs::CellAttrs;
+use input_encoding41::KittyInput;
+use input_encoding41::KittyKeyEventType;
+use input_encoding41::kitty_encode_input;
+use input_encoding41::legacy_encode_named;
+use serde_json::Value;
+use serde_json::json;
+use terminal41::ColorSource;
+use terminal41::HostInput;
+use terminal41::HostMouse;
+use terminal41::KittyKeys;
+use terminal41::MouseButton;
+use terminal41::MouseEventKind;
+use terminal41::MouseModifiers;
+use terminal41::Row;
+use terminal41::apply_host_input;
+use terminal41::test_support::TestTerm;
+use terminal41::view;
+use winit::keyboard::Key;
+use winit::keyboard::KeyCode;
+use winit::keyboard::KeyLocation;
+use winit::keyboard::ModifiersState;
+use winit::keyboard::NamedKey;
+
+fn key_bytes(
+    term: &TestTerm,
+    name: &str,
+    bits: u64,
+) -> Vec<u8> {
+    let (named, code) = match name {
+        "ARROW_UP" => (NamedKey::ArrowUp, KeyCode::ArrowUp),
+        "HOME" => (NamedKey::Home, KeyCode::Home),
+        "F1" => (NamedKey::F1, KeyCode::F1),
+        "F6" => (NamedKey::F6, KeyCode::F6),
+        "DELETE" => (NamedKey::Delete, KeyCode::Delete),
+        _ => panic!("unknown probe key {name}"),
+    };
+    let mut modifiers = ModifiersState::empty();
+    modifiers.set(ModifiersState::SHIFT, bits & 1 != 0);
+    modifiers.set(ModifiersState::CONTROL, bits & 2 != 0);
+    modifiers.set(ModifiersState::ALT, bits & 4 != 0);
+    let key = Key::Named(named);
+    let input = KittyInput {
+        key: &key,
+        key_without_modifiers: &key,
+        text: None,
+        location: KeyLocation::Standard,
+        physical: code.into(),
+        modifiers,
+        lock_keys: KittyKeys::empty(),
+        event_type: KittyKeyEventType::Press,
+    };
+    let c1 = term.modes.c1_mode;
+    let flags = term.kitty_keyboard.current();
+    if !flags.is_empty()
+        && let Some(bytes) = kitty_encode_input(input, flags, c1)
+    {
+        return bytes;
+    }
+    legacy_encode_named(named, modifiers, term.app_cursor_keys(), c1, false)
+        .expect("probe uses a supported named key")
+}
+
+fn mouse_bytes(
+    term: &mut TestTerm,
+    name: &str,
+    bits: u64,
+    position: &Value,
+) -> Vec<u8> {
+    let kind = match name {
+        "PRESS" => MouseEventKind::Press,
+        "RELEASE" => MouseEventKind::Release,
+        "MOTION" => MouseEventKind::Motion,
+        _ => panic!("unknown probe mouse action {name}"),
+    };
+    let pixel_x = dimension(&position[0]);
+    let pixel_y = dimension(&position[1]);
+    let event = HostMouse {
+        kind,
+        button: MouseButton::Left,
+        col: pixel_x / 6,
+        row: pixel_y / 13,
+        pixel_x,
+        pixel_y,
+        mods: MouseModifiers {
+            shift: bits & 1 != 0,
+            ctrl: bits & 2 != 0,
+            alt: bits & 4 != 0,
+        },
+    };
+    apply_host_input(term, HostInput::Mouse(event)).host_bytes
+}
+
+fn flag_names(attrs: CellAttrs) -> Vec<&'static str> {
+    [
+        (CellAttrs::BOLD, "bold"),
+        (CellAttrs::DIM, "faint"),
+        (CellAttrs::ITALIC, "italic"),
+        (CellAttrs::REVERSE, "inverse"),
+        (CellAttrs::HIDDEN, "invisible"),
+        (CellAttrs::BLINK, "blink"),
+        (CellAttrs::STRIKETHROUGH, "strikethrough"),
+        (CellAttrs::OVERLINE, "overline"),
+        (CellAttrs::PROTECTED, "protected"),
+    ]
+    .into_iter()
+    .filter_map(|(flag, name)| attrs.contains(flag).then_some(name))
+    .collect()
+}
+
+fn cells(row: &Row) -> Vec<Value> {
+    let mut cells = Vec::with_capacity(row.cells().len());
+    for (i, text) in row.cells().iter().enumerate() {
+        let attrs = row.attributes()[i];
+        let underline = (1..=5)
+            .find(|&n| attrs.contains(CellAttrs::underline_from_sgr(n)))
+            .unwrap_or(0);
+        let fg = row.foregrounds()[i];
+        let bg = row.backgrounds()[i];
+        cells.push(json!({
+            "text": text.as_str(), "flags": flag_names(attrs), "underline": underline,
+            "fg": (row.fg_sources()[i] != ColorSource::Default).then_some([fg.red,fg.green,fg.blue]),
+            "bg": (row.bg_sources()[i] != ColorSource::Default).then_some([bg.red,bg.green,bg.blue]),
+            "ul": row.underline_colors()[i].map(|c| [c.red,c.green,c.blue]),
+            "link": row.hyperlinks()[i].is_some(),
+        }));
+    }
+    cells
+}
+
+fn dimension(value: &Value) -> u32 {
+    u32::try_from(value.as_u64().expect("integer dimension")).expect("dimension fits u32")
+}
+
+fn probe(case: &Value) -> Value {
+    let mut cols = dimension(&case["cols"]);
+    let mut rows = dimension(&case["rows"]);
+    let mut term = TestTerm::new(cols, rows, 100, 13, 6);
+    if let Some(storage) = case.get("storage") {
+        term.protocol.limits.kitty_graphics_storage_bytes = dimension(storage) as usize;
+    }
+    let mut events = Vec::new();
+    for step in case["steps"].as_array().expect("steps") {
+        if let Some(text) = step.as_str() {
+            let chunk = if case["split"] == true {
+                1
+            } else {
+                text.len().max(1)
+            };
+            for bytes in text.as_bytes().chunks(chunk) {
+                term.process(bytes);
+            }
+        } else if let Some(size) = step.get("resize") {
+            cols = dimension(&size[0]);
+            rows = dimension(&size[1]);
+            term.resize(cols, rows);
+        } else {
+            let bits = step["mods"].as_u64().expect("modifiers");
+            events.push(if let Some(key) = step["key"].as_str() {
+                key_bytes(&term, key, bits)
+            } else {
+                mouse_bytes(
+                    &mut term,
+                    step["mouse"].as_str().expect("mouse action"),
+                    bits,
+                    &step["position"],
+                )
+            });
+        }
+    }
+    let mut result = json!({"reply": term.take_pending_output(), "events": events});
+    if case["grid"] == true {
+        result["cursor"] = json!([term.cursor_col().min(cols - 1), term.cursor_row()]);
+        result["alt"] = json!(term.on_alt_screen());
+        result["screen"] = json!(
+            (0..rows)
+                .map(|i| cells(&term.visible_row(i)))
+                .collect::<Vec<_>>()
+        );
+        term.set_viewport_offset(u32::MAX);
+        let mut history = Vec::new();
+        while view::viewport_offset(term.active()) > 0 {
+            history.push(cells(&term.visible_row(0)));
+            assert_eq!(term.scroll_viewport_down(1), 1, "history traversal stalled");
+        }
+        result["history"] = json!(history);
+    }
+    if case["group"] == "osc" {
+        result["title"] = json!(term.metadata.current_title.as_deref().unwrap_or(""));
+        if case["name"].as_str().unwrap().starts_with("pointer") {
+            result["pointer"] = json!(term.modes.pointer.to_string());
+        }
+        if case["name"].as_str().unwrap().starts_with("prompt") {
+            result["atPrompt"] = json!(matches!(
+                term.metadata.shell_integration_phase,
+                terminal41::ShellIntegrationPhase::Prompt
+                    | terminal41::ShellIntegrationPhase::Command
+            ));
+        }
+    }
+    if case["group"] == "graphics" {
+        let placements = view::visible_images(
+            term.active(),
+            term.viewport(),
+            13,
+            6,
+            term.kitty_images(),
+            term.palette(),
+            std::time::Instant::now(),
+        )
+        .count();
+        let pixels = term
+            .kitty_images()
+            .presentation(1, std::time::Instant::now())
+            .map(|frame| &frame.image.frames[0].pixels);
+        result["cursor"] = json!([term.cursor_col().min(cols - 1), term.cursor_row()]);
+        result["graphics"] = json!({"pixels":pixels,"placements":placements});
+    }
+    result
+}
+
+fn main() -> io::Result<()> {
+    for line in io::stdin().lock().lines() {
+        let case = serde_json::from_str(&line?)?;
+        println!("{}", probe(&case));
+    }
+    Ok(())
+}
