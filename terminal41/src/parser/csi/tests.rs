@@ -1124,6 +1124,16 @@ fn extended_reverse_wrap_crosses_hard_breaks_and_cycles_between_margins() {
 }
 
 #[test]
+fn extended_reverse_wrap_counts_mixed_width_rows_and_stops_above_the_region() {
+    let mut term = setup_term();
+    // The region has 25 cells: 10 on each outer row and 5 on the middle row.
+    term.process(b"\x1b[2;4r\x1b[3;1H\x1b#6\x1b[?45;1045h\x1b[2;1H\x1b[65535D\x1b[6n");
+    assert_eq!(term.take_pending_output(), b"\x1b[4;1R");
+    term.process(b"\x1b[1;1H\x08\x1b[6n");
+    assert_eq!(term.take_pending_output(), b"\x1b[1;1R");
+}
+
+#[test]
 fn extended_reverse_wrap_respects_pending_wrap_row_width_and_autowrap() {
     let mut term = setup_term();
     term.process(b"\x1b[?1045h\x1b#6abcde\x08X\x1b[2;1H\x08\x1b[6n");
