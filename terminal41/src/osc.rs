@@ -472,7 +472,13 @@ fn apply_parsed_osc(
             }
         }
         Program(ProgramReport::Query) => {
-            crate::conformance::write_osc(&mut effects.host_bytes, c1_mode, format_args!("7501;?"));
+            crate::conformance::write_osc(
+                &mut effects.host_bytes,
+                c1_mode,
+                format_args!(
+                    "7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth"
+                ),
+            );
         }
         Program(report) => terminal.activity.apply_program(report),
     }
@@ -515,7 +521,7 @@ mod tests {
 
         let mut terminal = TestTerm::new_80x24();
         terminal.process(b"\x1b]7501;?\x07");
-        assert_eq!(terminal.take_pending_output(), b"\x1b]7501;?\x1b\\");
+        assert_eq!(terminal.take_pending_output(), b"\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\");
 
         terminal.process(b"\x1b]9;4;1;15\x07");
         terminal.process(b"\x1b]7501;state=working:id=build:app=cargo:progress=25\x07");
