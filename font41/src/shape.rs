@@ -285,6 +285,24 @@ fn add_synthetic_glyphs(
                 y_offset: 0.0,
             });
             has_glyph[col] = true;
+        } else if cell.len() == 4
+            && let Some(slot) = cell.chars().next().and_then(crate::glyph::Slot::new)
+            && let Some(glyph) = drcs.and_then(|ctx| ctx.glyphs.registration(slot))
+        {
+            let blank = cells
+                .get(col + 1)
+                .is_some_and(|next| next.is_empty() || next == " ");
+            result.push(ShapedGlyph {
+                glyph_id: slot.id(),
+                font_index: drcs::FONT_INDEX,
+                col: col as u16,
+                cells_wide: if blank { glyph.width() } else { 1 },
+                x_scale: 1.0,
+                x_offset: 0.0,
+                x_advance: 0.0,
+                y_offset: 0.0,
+            });
+            has_glyph[col] = true;
         } else if let Some(glyph_id) = drcs::decode_cell(cell) {
             // An undefined downloaded slot has no glyph, but still occupies a
             // cell and must not fall through to Unicode font fallback.

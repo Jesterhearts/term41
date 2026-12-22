@@ -138,6 +138,7 @@ impl std::fmt::Debug for OscAction {
 
 #[derive(Debug)]
 pub(super) enum ApcAction {
+    Glyph(Vec<u8>),
     KittyGraphics(Vec<u8>),
     Cancel,
 }
@@ -200,6 +201,9 @@ where
         ))),
         Action::OscDispatch(data, terminator) => {
             TerminalAction::Osc(classify_osc_action(std::mem::take(data), *terminator))
+        }
+        Action::ApcDispatch(data) if data.starts_with(b"25a1;") => {
+            TerminalAction::Apc(ApcAction::Glyph(std::mem::take(data)))
         }
         Action::ApcDispatch(data) => {
             TerminalAction::Apc(ApcAction::KittyGraphics(std::mem::take(data)))

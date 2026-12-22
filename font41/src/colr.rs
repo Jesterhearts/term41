@@ -804,7 +804,7 @@ fn foreground_changes_only_the_foreground_palette_index() {
     }
 }
 
-fn apply_alpha(
+pub(crate) fn apply_alpha(
     mut rgba: [u8; 4],
     multiplier: f32,
 ) -> [u8; 4] {
@@ -814,9 +814,9 @@ fn apply_alpha(
 }
 
 #[derive(Clone, Copy)]
-struct ColrStop {
-    position: f32,
-    rgba: [u8; 4],
+pub(crate) struct ColrStop {
+    pub(crate) position: f32,
+    pub(crate) rgba: [u8; 4],
 }
 
 trait GradientStops {
@@ -922,7 +922,7 @@ fn extend_spread(extend: Extend) -> Spread {
     }
 }
 
-fn sample_color_line(
+pub(crate) fn sample_color_line(
     stops: &[ColrStop],
     offset: f32,
     extend: Extend,
@@ -1055,7 +1055,7 @@ fn linear_to_srgb(value: f32) -> u8 {
     (encoded * 255.0).round() as u8
 }
 
-fn premul_rgba_to_argb(rgba: [u8; 4]) -> u32 {
+pub(crate) fn premul_rgba_to_argb(rgba: [u8; 4]) -> u32 {
     let a = rgba[3] as u32;
     let r = (rgba[0] as u32 * a + 127) / 255;
     let g = (rgba[1] as u32 * a + 127) / 255;
@@ -1063,7 +1063,7 @@ fn premul_rgba_to_argb(rgba: [u8; 4]) -> u32 {
     (a << 24) | (r << 16) | (g << 8) | b
 }
 
-fn src_over(
+pub(crate) fn src_over(
     src: u32,
     dst: u32,
 ) -> u32 {

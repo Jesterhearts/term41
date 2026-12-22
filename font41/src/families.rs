@@ -325,7 +325,7 @@ pub(crate) fn cluster_has_private_use(cell: &str) -> bool {
     cell.chars().any(is_private_use_codepoint)
 }
 
-fn is_private_use_codepoint(ch: char) -> bool {
+pub(crate) fn is_private_use_codepoint(ch: char) -> bool {
     let cp = ch as u32;
     matches!(cp, 0xE000..=0xF8FF | 0xF0000..=0xFFFFD | 0x100000..=0x10FFFD)
 }

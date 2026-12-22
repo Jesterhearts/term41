@@ -64,6 +64,11 @@ pub fn command_limit(
     // Leave space for shell metadata fields of up to 64 KiB plus framing.
     const METADATA_LIMIT: usize = 128 * 1024;
     if kind == vtepp::StringKind::Apc {
+        // Allow a 32 KiB glyph in base64, placement fields and some room
+        // to report oversized payloads before discarding the whole APC.
+        if prefix.starts_with(b"25a1;r;") {
+            return 64 * 1024;
+        }
         // A graphics payload needs a separator after its control fields.
         return if prefix.starts_with(b"G") && prefix.contains(&b';') {
             vtepp::MAX_OSC_LEN

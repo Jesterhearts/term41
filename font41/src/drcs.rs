@@ -59,9 +59,38 @@ type Buffer = HashMap<Key, Arc<GlyphDef>>;
 #[derive(Debug, Clone, Default)]
 pub struct GlyphTable {
     buffers: Vec<Option<Arc<Buffer>>>,
+    // DEC uses 256 sets of 128 slots. The upper half of the renderer's
+    // u16 id space is available for APC glyphs.
+    glossary: HashMap<crate::glyph::Slot, Arc<crate::glyph::Glyph>>,
 }
 
 impl GlyphTable {
+    pub fn registration(
+        &self,
+        slot: crate::glyph::Slot,
+    ) -> Option<&crate::glyph::Glyph> {
+        self.glossary.get(&slot).map(Arc::as_ref)
+    }
+
+    pub fn register(
+        &mut self,
+        slot: crate::glyph::Slot,
+        glyph: crate::glyph::Glyph,
+    ) {
+        self.glossary.insert(slot, Arc::new(glyph));
+    }
+
+    pub fn clear_registration(
+        &mut self,
+        slot: Option<crate::glyph::Slot>,
+    ) {
+        if let Some(slot) = slot {
+            self.glossary.remove(&slot);
+        } else {
+            self.glossary.clear();
+        }
+    }
+
     fn buffer(
         &self,
         index: usize,
@@ -90,11 +119,12 @@ impl GlyphTable {
             .iter()
             .flatten()
             .map(|buffer| buffer.len())
-            .sum()
+            .sum::<usize>()
+            + self.glossary.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.buffers.iter().all(Option::is_none)
+        self.glossary.is_empty() && self.buffers.iter().all(Option::is_none)
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &Key> {
@@ -180,7 +210,9 @@ pub fn fills_cell(
     context: Context<'_>,
     glyph_id: u16,
 ) -> bool {
-    resolve_glyph(context.glyphs, context.geometry, glyph_id).is_some_and(|glyph| glyph.full_cell)
+    crate::glyph::Slot::from_id(glyph_id).is_some()
+        || resolve_glyph(context.glyphs, context.geometry, glyph_id)
+            .is_some_and(|glyph| glyph.full_cell)
 }
 
 /// Encode the private-use scalar that identifies a slot within a DRCS cell.

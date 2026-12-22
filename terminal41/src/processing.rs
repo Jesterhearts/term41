@@ -595,7 +595,7 @@ impl TerminalProcessor {
                             ),
                             _ => false,
                         };
-                        if matches!(&action, Action::ApcDispatch(_))
+                        if matches!(&action, Action::ApcDispatch(data) if data.starts_with(b"G"))
                             || matches!(&action, Action::OscDispatch(data, _) if data
                                 .strip_prefix(b"1337;")
                                 .is_some_and(crate::graphics::is_iterm_image_cmd))
@@ -612,7 +612,9 @@ impl TerminalProcessor {
                                 parser.discarded_osc_command(),
                                 parser.osc_interrupted(),
                             );
-                        } else {
+                        } else if !matches!(action, Action::CancelApc)
+                            || parser.discarded_apc_identifier() == Some(b'G')
+                        {
                             pending = apply::apply(&mut access, action, &mut effects);
                         }
                         if can_resize && !effects.text_area_changed {

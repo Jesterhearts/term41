@@ -23,6 +23,7 @@ mod drcs;
 mod dynamic_color;
 mod effects;
 mod feature;
+mod glyph;
 mod graphics;
 mod hex;
 /// Host-bound reports and event encoders.

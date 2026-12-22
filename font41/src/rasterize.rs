@@ -62,6 +62,19 @@ pub(crate) fn rasterize_glyph(
         );
     }
     if font_index == drcs::FONT_INDEX {
+        if let Some(slot) = crate::glyph::Slot::from_id(glyph_index) {
+            return drcs
+                .and_then(|ctx| ctx.glyphs.registration(slot))
+                .and_then(|glyph| {
+                    glyph.rasterize_with_foreground(
+                        scaled_dimension(font_system.cell_width.checked_mul(cells_wide)?, layout_x),
+                        scaled_dimension(font_system.cell_height, layout_y),
+                        (font_system.ascent.floor() * layout_y).round(),
+                        foreground,
+                    )
+                })
+                .unwrap_or_else(empty_glyph);
+        }
         debug!("rasterizing DRCS glyph {glyph_index} for cell span {cells_wide}");
         return drcs::rasterize(
             glyph_index,

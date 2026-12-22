@@ -1251,6 +1251,41 @@ mod tests {
 
     #[test]
     #[ignore = "requires a graphics adapter"]
+    fn registered_color_glyphs_pin_a_slot_per_foreground() {
+        let (device, queue) = graphics_device();
+        let mut atlas = GlyphAtlas::new(&device);
+        let mut fonts = FontSystem::embedded(16., 1);
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(terminal41::test_support::FOREGROUND_SQUARE);
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        atlas.begin_frame(snap.drcs_generation);
+        let ctx = font41::DrcsContext {
+            geometry: font41::DrcsGeometryClass::Col80Line24,
+            glyphs: &snap.drcs_glyphs,
+        };
+        let row = fonts.shape_row_with_drcs(
+            &["\u{100000}".into()],
+            &[font41::attrs::CellAttrs::empty()],
+            Some(ctx),
+        );
+        for rgb in [[255, 0, 0], [0, 0, 255], [255, 0, 0]] {
+            let request = GlyphRasterRequest {
+                drcs: Some(ctx),
+                ..GlyphRasterRequest::unscaled(&row[0], rgb)
+            };
+            let slot = atlas
+                .ensure_cached(&device, &queue, &fonts, request)
+                .unwrap();
+            assert!(slot.is_color && !slot.is_empty());
+        }
+        assert_eq!(atlas.frame_pins.len(), 2);
+        queue.submit([]);
+        atlas.end_frame();
+    }
+
+    #[test]
+    #[ignore = "requires a graphics adapter"]
     fn a_terminal_snapshot_refreshes_a_glyph_already_on_screen() {
         use terminal41::test_support::TestTerm;
 

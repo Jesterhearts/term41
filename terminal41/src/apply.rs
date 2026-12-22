@@ -154,6 +154,7 @@ fn action_preparation(
         }
         // Image decoding can release the lock. Placement captures the reading
         // position.
+        TerminalAction::Apc(dispatch::ApcAction::Glyph(_)) => ScrollbackPreparation::Preserve,
         TerminalAction::Osc(OscAction::ItermGraphics(_)) | TerminalAction::Apc(_) => {
             ScrollbackPreparation::Graphics
         }
@@ -551,6 +552,14 @@ fn apply_classified(
         }
         dispatch::TerminalAction::Osc(action) => {
             dispatch::apply_osc_action(action, access, effects);
+            dispatch::PendingApplication::None
+        }
+        dispatch::TerminalAction::Apc(dispatch::ApcAction::Glyph(data)) => {
+            let before = terminal.protocol.drcs.render_generation();
+            crate::glyph::handle(&data[5..], terminal, &mut effects.host_bytes);
+            if terminal.protocol.drcs.render_generation() == before {
+                dirty_scope = SnapshotDirtyScope::None;
+            }
             dispatch::PendingApplication::None
         }
         dispatch::TerminalAction::Apc(dispatch::ApcAction::KittyGraphics(data)) => {

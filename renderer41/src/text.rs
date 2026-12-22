@@ -129,7 +129,9 @@ impl CollectedGlyph {
     }
 
     pub fn raster_scale(&self) -> [f32; 2] {
-        if self.font_index == font41::DRCS_FONT_INDEX {
+        if self.font_index == font41::DRCS_FONT_INDEX
+            && font41::glyph::Slot::from_id(self.glyph_id).is_none()
+        {
             return [1.0; 2];
         }
         let (_, scale_x, _) = self.layout.horizontal_layout();
@@ -471,7 +473,11 @@ pub fn collect_row_glyphs(
             let wants_bold = cell_attrs.contains(CellAttrs::BOLD) && bold_enabled;
             let wants_italic = cell_attrs.contains(CellAttrs::ITALIC);
             let synth_bold = wants_bold && font_system.needs_synthetic_bold(sg.font_index);
-            let synth_italic = wants_italic && !font_system.font_is_italic(sg.font_index);
+            // Shearing a registered outline would paint outside its span.
+            let registered = sg.font_index == font41::DRCS_FONT_INDEX
+                && font41::glyph::Slot::from_id(sg.glyph_id).is_some();
+            let synth_italic =
+                wants_italic && !registered && !font_system.font_is_italic(sg.font_index);
 
             let [alpha, red, green, blue] = foregrounds[usize::from(col)].to_be_bytes();
 
@@ -495,11 +501,25 @@ pub fn collect_row_glyphs(
         };
 
     let line_layout = GlyphLayout::line(snap_row.line_attr);
-    for sg in shaped {
+    for mut sg in shaped {
         if u32::from(sg.col) < visible_cols
             && !terminal41::is_kitty_unicode_placeholder_cell(&cells[sg.col as usize])
         {
             let col = sg.col;
+            // Shaping sees spaces in place of hidden and explicitly sized
+            // text. Those cells are still occupied.
+            if sg.font_index == font41::DRCS_FONT_INDEX && sg.cells_wide == 2 {
+                let next = usize::from(col) + 1;
+                if next >= visible_cols as usize
+                    || snap_row
+                        .sized_text
+                        .iter()
+                        .any(|slice| slice.columns().contains(&next))
+                    || !matches!(snap_row.cells[next].as_str(), "" | " ")
+                {
+                    sg.cells_wide = 1;
+                }
+            }
             collect(font_system, sg, col, 0.0, line_layout);
         }
     }
@@ -536,7 +556,17 @@ pub fn collect_row_glyphs(
             horizontal_fit,
             ..GlyphLayout::new(slice.size, slice.row_offset, Some(slice.width))
         };
-        for sg in shaped {
+        for mut sg in shaped {
+            if sg.font_index == font41::DRCS_FONT_INDEX
+                && font41::glyph::Slot::from_id(sg.glyph_id).is_some()
+            {
+                // OSC 66 owns the span. Its scale is applied by the layout.
+                sg.cells_wide = if single_grapheme {
+                    (slice.width / usize::from(slice.size.columns_per_cell())).clamp(1, 7) as u8
+                } else {
+                    1
+                };
+            }
             let x = f32::from(sg.col) * font_system.cell_width as f32;
             collect(font_system, sg, slice.col as u16, x, layout);
         }
@@ -785,6 +815,50 @@ mod tests {
         assert_eq!(
             glyph_y(16.0, 16.0, layouts[1], 3.0, 0.0..12.0),
             Some((16.0..23.0, 5.0..12.0))
+        );
+    }
+
+    #[test]
+    fn scaled_registration_is_rasterized_at_the_requested_size() {
+        let mut fonts = FontSystem::embedded(16., 1);
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b_25a1;r;cp=100000;AAEAAAAAAAAAAAADAAAxIREhA+j8GAPo\x1b\\");
+        term.process("\x1b]66;w=3:s=2;\u{100000}\x07".as_bytes());
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        let glyphs = collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 0, 80, None, false, false);
+        let glyph = glyphs
+            .iter()
+            .find(|g| g.font_index == font41::DRCS_FONT_INDEX)
+            .unwrap();
+        let ctx = font41::DrcsContext {
+            glyphs: &snap.drcs_glyphs,
+            geometry: drcs_geometry_class(snap).unwrap(),
+        };
+        let raster = glyph.raster_request(Some(ctx)).rasterize(&fonts);
+        assert_eq!(raster.width, 6 * fonts.cell_width);
+        assert_eq!(raster.height, 2 * fonts.cell_height);
+    }
+
+    #[test]
+    fn registered_glyphs_respect_explicit_spans_and_occupied_cells() {
+        let mut fonts = FontSystem::embedded(16., 1);
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(b"\x1b_25a1;r;cp=100000;width=2;AAEAAAAAAAAAAAADAAAxIREhA+j8GAPo\x1b\\");
+        term.process("\x1b[3m\u{100000}\x1b]66;w=3;\u{100000}\x07\u{100000} ".as_bytes());
+        let (_, mut output) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let snap = output.read();
+        let mut glyphs =
+            collect_row_glyphs(&mut fonts, snap, &snap.rows[0], 0, 80, None, false, false);
+        glyphs.retain(|g| g.font_index == font41::DRCS_FONT_INDEX);
+        glyphs.sort_by_key(|g| g.col);
+        assert!(glyphs.iter().all(|g| !g.synth_italic));
+        assert_eq!(
+            glyphs
+                .iter()
+                .map(|g| (g.col, g.cells_wide))
+                .collect::<Vec<_>>(),
+            [(0, 1), (1, 3), (4, 2)]
         );
     }
 

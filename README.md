@@ -175,7 +175,7 @@ the same session.
 | Arbitrary region styling extensions            | Unplanned   | Retroactive host styling makes spoofing and text ownership harder to reason about.                |
 | Rich non-text clipboard data                   | Partial     | Wayland data control and the in-memory clipboard support arbitrary MIME formats.                  |
 | Hierarchical context signalling                | Unsupported | `OSC 3008` context markers emitted by systemd tools.                                              |
-| Glyph Protocol                                 | Unsupported | Interesting fit for session-local PUA glyphs once adoption stabilizes.                            |
+| Glyph Protocol                                 | Partial     | APC `25a1`: negotiate, query, register and clear `glyf`, `colrv0` and `colrv1` glyphs.            |
 
 [Visibility reports](https://rockorager.dev/misc/visibility-reports/) use `CSI ? 999 ; 2 n` for a
 hidden tab and `CSI ? 999 ; 1 n` for a potentially visible tab. Background tabs are hidden. The
@@ -721,6 +721,35 @@ the families listed in `fonts`, and the embedded Fairfax HD font for these chara
 searches for an installed Nerd Font only if it could not load one from `fonts`. If none of these
 sources provides a glyph, Term41 shows a box instead of searching unrelated system fonts.
 
+The [Glyph Protocol](https://github.com/raphamorim/rio/blob/main/specs/glyph-protocol.md) lets
+applications register simple, unhinted TrueType outlines for U+100000 through U+1003FF. Each session
+has its own glossary. Replacing or clearing a glyph affects existing text, including scrollback.
+Copy and search use the original characters. A full reset clears the glossary. Queries accept a
+single codepoint and can return `unknown` when font coverage is unavailable. The embedded Fairfax HD
+font covers some of these codepoints. A registered glyph takes precedence. Term41 accepts `upm`,
+`aw` and `lh` from 1 to 65535 and `ymin` from -32768 to 32767.
+
+`colrv0` draws ordered layers from the first CPAL palette. `colrv1` supports solid colors, linear,
+radial and sweep gradients, affine transforms, clip boxes, glyph references and source-over
+compositing. Both formats can use the cell foreground. `colrv1` can omit CPAL when all colors use
+the foreground. Term41 rejects variable paints and other composite modes. It does not support `vg`.
+
+When no extent is declared, Term41 uses the base clip box or the base outline. If both are empty, it
+uses the combined bounds of the transformed layers. A fill without a clip covers the render span.
+
+Term41 limits each registration to 32 KiB after base64 decoding and 5,461 points across up to 1,024
+outlines. It discards registration APCs larger than 64 KiB. The session budget charges 256 bytes per
+glyph plus 12 bytes per point, with additional charges for extra outlines, layers, clips and
+gradient stops. Failed registrations leave previous glyphs in place. Set `glyph_storage_bytes` to
+zero to reject registrations. Rendering skips spans larger than 1024 pixels on either axis,
+coordinates outside +/-8192 pixels, and paths whose control polygons exceed 131072 pixels in
+Manhattan length or 512 edges in one pixel row.
+
+Color glyphs can draw up to 256 layers with 65,536 total points including repeated clips. Each
+gradient can have up to 64 stops, with 1,024 stops per registration. Term41 rejects cycles, paint
+graphs deeper than 32 nodes and graphs requiring more than 1,024 paint visits. It skips color
+rasters when the pixel count times the number of fills and clips exceeds 4,194,304.
+
 `font_supersampling` controls how many samples per axis are used for outline glyphs and COLR or SVG
 color glyphs, including vector emoji. Bitmap emoji use the images embedded in the font and average
 source pixels when scaled down.
@@ -794,6 +823,7 @@ keybindings = [
 # drcs_payload_bytes = 65536
 # xtgettcap_payload_bytes = 4096
 # drcs_storage_bytes = 262144
+# glyph_storage_bytes = 8388608
 # kitty_graphics_payload_bytes = 33554432
 # kitty_graphics_storage_bytes = 134217728
 # inline_graphics_payload_bytes = 33554432

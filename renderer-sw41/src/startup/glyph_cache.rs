@@ -115,6 +115,36 @@ mod tests {
     }
 
     #[test]
+    fn registered_color_glyphs_cache_each_foreground() {
+        let mut term = terminal41::test_support::TestTerm::new_80x24();
+        term.process(terminal41::test_support::FOREGROUND_SQUARE);
+        let glyphs = term.drcs_render_glyphs();
+        let ctx = font41::DrcsContext {
+            geometry: font41::DrcsGeometryClass::Col80Line24,
+            glyphs: &glyphs,
+        };
+        let mut fonts = FontSystem::embedded(16., 1);
+        let row =
+            fonts.shape_row_with_drcs(&["\u{100000}".into()], &[CellAttrs::empty()], Some(ctx));
+        let mut cache = GlyphCache::new();
+        let mut lookup = |rgb| {
+            cache.get_or_rasterize(
+                &fonts,
+                GlyphRasterRequest {
+                    drcs: Some(ctx),
+                    ..GlyphRasterRequest::unscaled(&row[0], rgb)
+                },
+            )
+        };
+        let red = lookup([255, 0, 0]);
+        let blue = lookup([0, 0, 255]);
+        assert!(red.is_color && blue.is_color);
+        assert_eq!(&red.bitmap[..4], &[255, 0, 0, 255]);
+        assert_eq!(&blue.bitmap[..4], &[0, 0, 255, 255]);
+        assert!(Arc::ptr_eq(&red, &lookup([255, 0, 0])));
+    }
+
+    #[test]
     fn target_resolution_axes_have_distinct_software_cache_entries() {
         let mut fonts = FontSystem::embedded(16.0, 2);
         let glyph = fonts

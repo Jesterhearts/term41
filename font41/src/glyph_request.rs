@@ -71,7 +71,14 @@ impl<'a> GlyphRasterRequest<'a> {
             cells_wide: self.cells_wide,
             synthetic_bold: self.synthetic_bold,
             drcs_geometry: self.drcs_context().map(|context| context.geometry),
-            foreground: fonts.colr_foreground(self.font_index, self.foreground),
+            foreground: if let Some(context) = self.drcs_context() {
+                crate::glyph::Slot::from_id(self.glyph_id)
+                    .and_then(|slot| context.glyphs.registration(slot))
+                    .filter(|glyph| glyph.uses_foreground())
+                    .map(|_| self.foreground)
+            } else {
+                fonts.colr_foreground(self.font_index, self.foreground)
+            },
             x_scale_bits: self.x_scale.to_bits(),
             raster_scale_bits: self.raster_scale.map(f32::to_bits),
         }

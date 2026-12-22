@@ -57,6 +57,8 @@ pub struct TerminalLimits {
     /// DRCS budget: decoded pixels plus 128 bytes per glyph variant and
     /// 256 bytes per occupied font buffer. Excludes older snapshots.
     pub drcs_storage_bytes: usize,
+    /// Session glyph outlines, including a fixed charge per registration.
+    pub glyph_storage_bytes: usize,
     /// Maximum base64 payload bytes accepted for one kitty graphics command.
     pub kitty_graphics_payload_bytes: usize,
     /// Maximum decoded kitty image bytes retained for reusable images.
@@ -80,6 +82,7 @@ impl Default for TerminalLimits {
             drcs_payload_bytes: MAX_DRCS_PAYLOAD_BYTES,
             xtgettcap_payload_bytes: 4096,
             drcs_storage_bytes: MAX_DRCS_TOTAL_STORAGE_BYTES,
+            glyph_storage_bytes: 8 * 1024 * 1024,
             kitty_graphics_payload_bytes: 32 * 1024 * 1024,
             kitty_graphics_storage_bytes: 128 * 1024 * 1024,
             inline_graphics_payload_bytes: 32 * 1024 * 1024,
@@ -233,6 +236,9 @@ struct LimitSettings {
     drcs_storage_bytes: Option<usize>,
     #[serde(deserialize_with = "usize_opt")]
     #[serde(default)]
+    glyph_storage_bytes: Option<usize>,
+    #[serde(deserialize_with = "usize_opt")]
+    #[serde(default)]
     kitty_graphics_payload_bytes: Option<usize>,
     #[serde(deserialize_with = "usize_opt")]
     #[serde(default)]
@@ -300,6 +306,9 @@ fn build_limits(raw: Option<LimitSettings>) -> TerminalLimits {
         drcs_storage_bytes: settings
             .drcs_storage_bytes
             .unwrap_or(defaults.drcs_storage_bytes),
+        glyph_storage_bytes: settings
+            .glyph_storage_bytes
+            .unwrap_or(defaults.glyph_storage_bytes),
         kitty_graphics_payload_bytes: settings
             .kitty_graphics_payload_bytes
             .unwrap_or(defaults.kitty_graphics_payload_bytes),

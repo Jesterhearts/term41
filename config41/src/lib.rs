@@ -715,6 +715,7 @@ decudk_payload_bytes = 4096
 drcs_payload_bytes = 131072
 xtgettcap_payload_bytes = 2048
 drcs_storage_bytes = 524288
+glyph_storage_bytes = 32768
 kitty_graphics_payload_bytes = 65536
 kitty_graphics_storage_bytes = 1048576
 inline_graphics_payload_bytes = 32768
@@ -728,6 +729,7 @@ inline_graphics_decoded_bytes = 65536
         assert_eq!(cfg.limits.drcs_payload_bytes, 131072);
         assert_eq!(cfg.limits.xtgettcap_payload_bytes, 2048);
         assert_eq!(cfg.limits.drcs_storage_bytes, 524288);
+        assert_eq!(cfg.limits.glyph_storage_bytes, 32768);
         assert_eq!(cfg.limits.kitty_graphics_payload_bytes, 65536);
         assert_eq!(cfg.limits.kitty_graphics_storage_bytes, 1048576);
         assert_eq!(cfg.limits.inline_graphics_payload_bytes, 32768);

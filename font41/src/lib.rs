@@ -24,6 +24,7 @@ mod color_tables;
 mod colr;
 mod drcs;
 mod families;
+pub mod glyph;
 mod glyph_request;
 mod legacy;
 pub fn is_cell_graphic(font_index: usize) -> bool {
@@ -128,6 +129,14 @@ impl std::fmt::Debug for GraphemeWidths {
 }
 
 impl GraphemeWidths {
+    /// Check resident fonts without starting a font load on the PTY thread.
+    pub fn covers(
+        &self,
+        ch: char,
+    ) -> Option<bool> {
+        self.fonts.fonts.covers(&self.fonts.final_font, ch)
+    }
+
     /// Whether this resolver can still be used with the given rendering
     /// context.
     pub fn matches(

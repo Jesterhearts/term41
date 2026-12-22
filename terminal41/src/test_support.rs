@@ -66,6 +66,15 @@ pub fn empty_snapshot(
     }
 }
 
+/// Register a COLR v1 square at U+100000. PaintGlyph clips a foreground
+/// PaintSolid to the square, so changing the foreground changes the raster.
+pub const FOREGROUND_SQUARE: &[u8] = concat!(
+    "\x1b_25a1;r;cp=100000;fmt=colrv1;size=stretch;reply=0;",
+    "AAEAGAABAAAAAAAAAAAAAwAAMSERIQPo/BgD6AA3AAEAAAAAAAAAAAAAAAAAAAAi",
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAoKAAAGAAAC//9AAAAA\x1b\\"
+)
+.as_bytes();
+
 /// Shared test harness that drives the production byte-processing pipeline.
 /// Reuse the same fixture across PTY reads to preserve the processor state
 /// for split escape sequences and partial UTF-8.

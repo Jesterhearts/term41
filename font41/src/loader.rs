@@ -174,6 +174,39 @@ impl Default for FontSetId {
 }
 
 impl FontSet {
+    pub(crate) fn covers(
+        &self,
+        embedded: &LoadedFont,
+        ch: char,
+    ) -> Option<bool> {
+        let covers = |face: &LoadedFont| {
+            loaded_font_ref(face).is_ok_and(|font| crate::charmap::charmap_lookup(&font, ch) != 0)
+        };
+        if covers(embedded) {
+            return Some(true);
+        }
+        let private = crate::families::is_private_use_codepoint(ch);
+        let mut known = private || self.system.faces.is_empty();
+        if !private && let Some(coverage) = self.system.coverage.get() {
+            if coverage.contains(ch as u32) {
+                return Some(true);
+            }
+            known = true;
+        }
+        for face in self
+            .faces
+            .iter()
+            .filter(|face| !face.is_bold && !face.is_italic)
+        {
+            match face.loaded.get() {
+                Some(Some(font)) if covers(font) => return Some(true),
+                None => known = false,
+                _ => {}
+            }
+        }
+        known.then_some(false)
+    }
+
     pub(crate) fn final_font_index(&self) -> usize {
         self.faces.len()
     }

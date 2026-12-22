@@ -401,6 +401,7 @@ pub struct Parser {
     dcs_charset_restore: bool,
     string_overflow: bool,
     discarded_osc_command: Option<u16>,
+    discarded_apc_identifier: Option<u8>,
     osc_interrupted: bool,
 }
 
@@ -440,6 +441,7 @@ impl Parser {
             dcs_charset_restore: false,
             string_overflow: false,
             discarded_osc_command: None,
+            discarded_apc_identifier: None,
             osc_interrupted: false,
         }
     }
@@ -471,9 +473,10 @@ impl Parser {
     /// The usual cancellation action follows at the end of the string.
     pub fn discard_string(&mut self) {
         if self.receiving_string() {
-            // Keep only the command number so the consumer can cancel the
+            // Keep only the command identifier so the consumer can cancel the
             // affected transfer without dropping unrelated multipart data.
             self.discarded_osc_command = osc_command(&self.string_buf);
+            self.discarded_apc_identifier = self.string_buf.first().copied();
             self.string_buf = Vec::new();
             self.string_overflow = true;
         }
@@ -722,6 +725,9 @@ impl Parser {
                 if terminator.is_some() && !overflow {
                     Some(RawAction::ApcDispatch(data))
                 } else {
+                    if !overflow {
+                        self.discarded_apc_identifier = data.first().copied();
+                    }
                     Some(RawAction::CancelApc)
                 }
             }
@@ -1320,6 +1326,11 @@ fn osc_command(data: &[u8]) -> Option<u16> {
 }
 
 impl<'a> ParseIter<'a> {
+    /// First byte of the last canceled APC, if received before discard.
+    pub fn discarded_apc_identifier(&self) -> Option<u8> {
+        self.parser.discarded_apc_identifier
+    }
+
     /// Immediately after `CancelOsc`, return the command number if its
     /// delimiter arrived before cancellation, overflow or timeout.
     pub fn discarded_osc_command(&self) -> Option<u16> {

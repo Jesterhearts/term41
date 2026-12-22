@@ -46,6 +46,7 @@ pub struct DrcsStore {
     buffers: Vec<Option<Buffer>>,
     next_serial: u64,
     total_storage_bytes: usize,
+    glossary_bytes: usize,
     render_glyphs: DrcsGlyphMap,
     render_generation: u64,
 }
@@ -56,6 +57,7 @@ impl Default for DrcsStore {
             buffers: vec![None; NUMBERED_BUFFER_COUNT],
             next_serial: 1,
             total_storage_bytes: 0,
+            glossary_bytes: 0,
             render_glyphs: Default::default(),
             render_generation: 0,
         }
@@ -66,6 +68,7 @@ impl DrcsStore {
     pub fn clear(&mut self) {
         self.buffers.fill(None);
         self.total_storage_bytes = 0;
+        self.glossary_bytes = 0;
         self.render_glyphs = Default::default();
         self.render_generation = 0;
     }
@@ -76,6 +79,44 @@ impl DrcsStore {
 
     pub fn render_glyphs(&self) -> DrcsGlyphMap {
         self.render_glyphs.clone()
+    }
+
+    pub(crate) fn register(
+        &mut self,
+        slot: font41::glyph::Slot,
+        glyph: font41::glyph::Glyph,
+        limit: usize,
+    ) -> Result<(), &'static str> {
+        let previous = self.render_glyphs.registration(slot);
+        let used = self.glossary_bytes - previous.map_or(0, font41::glyph::Glyph::storage_bytes)
+            + glyph.storage_bytes();
+        if used > limit {
+            return Err("no_space");
+        }
+        if previous != Some(&glyph) {
+            Arc::make_mut(&mut self.render_glyphs).register(slot, glyph);
+            self.glossary_bytes = used;
+            self.render_generation = NEXT_GLYPH_GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_registration(
+        &mut self,
+        slot: Option<font41::glyph::Slot>,
+    ) {
+        let removed = match slot {
+            Some(slot) => self
+                .render_glyphs
+                .registration(slot)
+                .map_or(0, font41::glyph::Glyph::storage_bytes),
+            None => self.glossary_bytes,
+        };
+        if removed != 0 {
+            Arc::make_mut(&mut self.render_glyphs).clear_registration(slot);
+            self.glossary_bytes -= removed;
+            self.render_generation = NEXT_GLYPH_GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn designation_for_buffer(
