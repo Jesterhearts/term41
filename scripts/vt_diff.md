@@ -14,6 +14,21 @@ names. It regenerates the cases, runs term41 twice and checks both runs against 
 The output path must be new. A changed case, adapter error, chunking difference or changed baseline
 result exits with an error. A difference between engines can be intentional.
 
+## Verify pixel coordinates and terminfo
+
+Run `python3 scripts/vt_interop.py new.json` on a trusted transcript produced by the runner. This
+requires Python with curses and the `xterm-256color` terminfo entry. The script passes term41's
+decoded XTGETTCAP programs to ncurses `tparm`. It compares cursor and editing commands with the
+installed xterm entry, checks selected extended capabilities against wire bytes, and compares the
+`xm` expansion with actual SGR mouse reports. It does not evaluate string arguments or response
+patterns.
+
+Mode 1016 uses one-based pixels in term41. This follows `EmitMousePosition` in
+[xterm](https://github.com/ThomasDickey/xterm-snapshots/blob/master/button.c).
+[Kitty](https://github.com/kovidgoyal/kitty/blob/master/kitty/mouse.c) rounds the pixel position
+without adding one. The pinned Ghostty adapter also sends zero at the origin. The script checks the
+xterm convention, including the first and last pixels in the probes.
+
 ## Run both engines
 
 The following Linux setup uses Zig 0.17.0 and a C compiler. It builds native libghostty-vt for
