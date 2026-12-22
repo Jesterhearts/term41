@@ -248,7 +248,7 @@ fn windows_scope_lookup_failures_fall_back_to_independent_launch() {
 
 pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
     #[cfg(unix)]
-    let Some(scope) = display_scope(|name| std::env::var_os(name)) else {
+    let Some(scope) = unix_forwarding_scope(launch, |name| std::env::var_os(name)) else {
         return Ok(Election::Independent);
     };
     #[cfg(windows)]
@@ -276,6 +276,19 @@ pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
         return Ok(Election::Independent);
     };
     elect_in(&dir, launch)
+}
+
+#[cfg(unix)]
+fn unix_forwarding_scope(
+    launch: &Launch,
+    get: impl Fn(&str) -> Option<OsString>,
+) -> Option<String> {
+    // Supervisors such as timeout need the process they started to own the
+    // command window. It must also avoid hosting unrelated launches.
+    if launch.command.is_some() {
+        return None;
+    }
+    display_scope(get)
 }
 
 #[cfg(unix)]
@@ -866,6 +879,16 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_shell_launches_share_a_unix_window_host() {
+        let get = |name: &str| (name == "DISPLAY").then(|| OsString::from(":1"));
+        let mut request = launch(1);
+        assert!(unix_forwarding_scope(&request, get).is_none());
+        request.command = None;
+        assert!(unix_forwarding_scope(&request, get).is_some());
     }
 
     pub(super) fn launch(id: usize) -> Launch {

@@ -364,6 +364,10 @@ When you specify a command, term41 displays it once before the first output or p
 `term41 sleep 3` displays `sleep 3` while the program waits. Arguments are visible in scrollback, so
 avoid passing secrets on the command line. Starting the default shell adds no command line.
 
+On Unix, each explicit command runs in a dedicated term41 process. For example,
+`timeout 12 term41 -- python3 script.py` closes the command window after 12 seconds even if another
+term41 instance is running. Default shell launches can still share a process.
+
 `term41 terminal:///tmp/my%20project` opens the default shell in `/tmp/my project`. Use an absolute
 local directory with an empty host or `localhost`. On Windows, use `terminal:///C:/Projects`.
 `terminal://` alone opens the shell in the usual working directory. A URI cannot specify a command,
