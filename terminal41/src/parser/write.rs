@@ -193,6 +193,7 @@ pub(super) fn repeat_status_cell(
     count: u16,
     insert_mode: bool,
     grapheme_mode: bool,
+    emoji: EmojiPolicy,
 ) {
     repeat_char(
         screen,
@@ -201,7 +202,7 @@ pub(super) fn repeat_status_cell(
         count,
         insert_mode,
         grapheme_mode,
-        EmojiPolicy::Combine,
+        status_emoji_policy(emoji),
     );
 }
 
@@ -224,7 +225,10 @@ fn repeat_char(
     if cell.text.len() > MAX_CELL_TEXT_BYTES {
         return;
     }
-    let width = if grapheme_mode {
+    let width = if grapheme_mode
+        || (legacy_emoji_compatibility == EmojiPolicy::Legacy
+            && cell.text.chars().any(is_zero_width_emoji_control))
+    {
         cell.width
     } else {
         if legacy_emoji_compatibility != EmojiPolicy::Combine
@@ -320,11 +324,20 @@ pub(crate) fn put_printable_with_scrollback_policy_and_emoji_compat(
     );
 }
 
+fn status_emoji_policy(emoji: EmojiPolicy) -> EmojiPolicy {
+    // Shell command editing only applies to the main display.
+    match emoji {
+        EmojiPolicy::Shell => EmojiPolicy::Combine,
+        other => other,
+    }
+}
+
 pub(crate) fn put_status_printable(
     screen: &mut Screen,
     viewport: &Viewport,
     s: SmolStr,
     insert_mode: bool,
+    emoji: EmojiPolicy,
 ) {
     put_printable_impl(
         screen,
@@ -332,7 +345,7 @@ pub(crate) fn put_status_printable(
         WriteTarget::Status,
         s,
         insert_mode,
-        EmojiPolicy::Combine,
+        status_emoji_policy(emoji),
     );
 }
 
@@ -390,6 +403,7 @@ pub(crate) fn put_status_text_run(
     viewport: &Viewport,
     run: &str,
     insert_mode: bool,
+    emoji: EmojiPolicy,
 ) {
     put_text_run_impl(
         screen,
@@ -397,7 +411,7 @@ pub(crate) fn put_status_text_run(
         WriteTarget::Status,
         run,
         insert_mode,
-        EmojiPolicy::Combine,
+        status_emoji_policy(emoji),
     );
 }
 
@@ -743,6 +757,14 @@ fn put_char_impl(
     if legacy_emoji_compatibility != EmojiPolicy::Combine && is_legacy_emoji_zero_width_control(&s)
     {
         screen.charset.single_shift = None;
+        // Preserve selectors and joiners for copying, without widening the
+        // preceding cell or joining the next pictograph to it.
+        if legacy_emoji_compatibility == EmojiPolicy::Legacy
+            && let Some((text, width)) = try_extend_prev_cell(screen, viewport, target, &s, false)
+        {
+            set_target_last_char_after_in_place_extension(screen, viewport, target, text, width);
+            return true;
+        }
         return false;
     }
 

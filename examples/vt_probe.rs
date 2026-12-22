@@ -141,6 +141,22 @@ fn probe(case: &Value) -> Value {
     let mut cols = dimension(&case["cols"]);
     let mut rows = dimension(&case["rows"]);
     let mut term = TestTerm::new(cols, rows, 100, 13, 6);
+    if let Some(settings) = case.get("compatibility") {
+        let mut config = config41::Config::default();
+        if let Some(value) = settings.get("emoji") {
+            config.compatibility.emoji =
+                serde_json::from_value(value.clone()).expect("emoji policy");
+        }
+        if let Some(value) = settings.get("sgr_pixel_origin") {
+            config.compatibility.sgr_pixel_origin =
+                serde_json::from_value(value.clone()).expect("pixel origin");
+        }
+        if let Some(value) = settings.get("kitty_cursor_movement") {
+            config.compatibility.kitty_cursor_movement =
+                serde_json::from_value(value.clone()).expect("cursor policy");
+        }
+        term.apply_settings((&config).into());
+    }
     if let Some(storage) = case.get("storage") {
         term.protocol.limits.kitty_graphics_storage_bytes = dimension(storage) as usize;
     }

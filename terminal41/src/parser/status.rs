@@ -67,6 +67,7 @@ pub(crate) fn apply_status_line_csi(
     palette: &mut ColorPalette,
     insert_mode: bool,
     grapheme_mode: bool,
+    emoji: crate::apply::EmojiPolicy,
     action: StatusLineCsiAction<'_>,
 ) {
     let Some(status) = status_line_mut(screen) else {
@@ -137,7 +138,7 @@ pub(crate) fn apply_status_line_csi(
             status_erase_chars(status, count as usize);
         }
         StatusLineCsiAction::RepeatLastChar { count } => {
-            repeat_status_cell(screen, viewport, count, insert_mode, grapheme_mode);
+            repeat_status_cell(screen, viewport, count, insert_mode, grapheme_mode, emoji);
         }
     }
 }

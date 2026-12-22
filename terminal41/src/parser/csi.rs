@@ -1206,6 +1206,7 @@ pub(crate) fn csi_apply(
                 palette,
                 modes.insert_mode,
                 modes.grapheme_mode,
+                state.legacy_emoji_compatibility,
                 action,
             );
         }

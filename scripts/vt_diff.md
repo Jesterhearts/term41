@@ -23,11 +23,12 @@ the installed xterm entry, checks selected extended capabilities against wire by
 the `xm` expansion with actual SGR mouse reports. It does not evaluate string arguments or response
 patterns.
 
-Mode 1016 uses one-based pixels in term41. This follows `EmitMousePosition` in
+Mode 1016 uses one-based pixels by default in term41. This follows `EmitMousePosition` in
 [xterm](https://github.com/ThomasDickey/xterm-snapshots/blob/master/button.c).
 [Kitty](https://github.com/kovidgoyal/kitty/blob/master/kitty/mouse.c) rounds the pixel position
 without adding one. The pinned Ghostty adapter also sends zero at the origin. The script checks the
-xterm convention, including the first and last pixels in the probes.
+xterm convention, including the first and last pixels in the probes. The desktop setting
+`compatibility.sgr_pixel_origin = "zero-based"` selects the other convention.
 
 ## Run both engines
 
@@ -72,6 +73,11 @@ fresh. Strings are UTF-8 writes, repeated in a second run one byte at a time. Ob
 resizes or synthetic input. Modifiers use Shift = 1, Control = 2 and Alt = 4. The mouse sequence
 uses the left button and a drag at the same position. Each Ghostty event uses a fresh encoder. There
 is no desktop shortcut handling or event coalescing.
+
+To test a different policy, send a probe object directly to `cargo run --example vt_probe` as one
+line of JSON. Add a `compatibility` object with `emoji`, `sgr_pixel_origin` or
+`kitty_cursor_movement` using the same values as the desktop settings. The replay runner uses the
+defaults so results stay comparable across machines.
 
 - `reply` and `events` contain bytes. For XTGETTCAP, compare the decoded `value`: `true` is a flag,
   `false` means a negative reply, `null` means silence and a string preserves the decoded bytes one

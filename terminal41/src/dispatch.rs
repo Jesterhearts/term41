@@ -254,8 +254,20 @@ pub(super) fn apply_basic_action(
             BasicAction::PrintAscii(run) => {
                 put_status_ascii_run(active, viewport, run, insert_mode)
             }
-            BasicAction::PrintText(run) => put_status_text_run(active, viewport, run, insert_mode),
-            BasicAction::Print(text) => put_status_printable(active, viewport, text, insert_mode),
+            BasicAction::PrintText(run) => put_status_text_run(
+                active,
+                viewport,
+                run,
+                insert_mode,
+                legacy_emoji_compatibility,
+            ),
+            BasicAction::Print(text) => put_status_printable(
+                active,
+                viewport,
+                text,
+                insert_mode,
+                legacy_emoji_compatibility,
+            ),
             BasicAction::Print8Bit(byte) => {
                 put_status_8bit_byte(active, viewport, byte, insert_mode)
             }
