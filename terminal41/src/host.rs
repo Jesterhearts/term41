@@ -58,7 +58,6 @@ pub fn mouse_report(
     c1_mode: C1Mode,
     mouse_tracking: MouseTracking,
     mouse_encoding: MouseEncoding,
-    origin: config41::SgrPixelOrigin,
     kind: MouseEventKind,
     button: MouseButton,
     col: u32,
@@ -67,6 +66,41 @@ pub fn mouse_report(
     pixel_y: u32,
     mods: MouseModifiers,
 ) -> bool {
+    mouse_report_with_origin(
+        host_bytes,
+        c1_mode,
+        mouse_tracking,
+        mouse_encoding,
+        config41::SgrPixelOrigin::OneBased,
+        crate::HostMouse {
+            kind,
+            button,
+            col,
+            row,
+            pixel_x,
+            pixel_y,
+            mods,
+        },
+    )
+}
+
+pub fn mouse_report_with_origin(
+    host_bytes: &mut Vec<u8>,
+    c1_mode: C1Mode,
+    mouse_tracking: MouseTracking,
+    mouse_encoding: MouseEncoding,
+    origin: config41::SgrPixelOrigin,
+    mouse: crate::HostMouse,
+) -> bool {
+    let crate::HostMouse {
+        kind,
+        button,
+        col,
+        row,
+        pixel_x,
+        pixel_y,
+        mods,
+    } = mouse;
     if !should_report(mouse_tracking, kind, button) {
         return false;
     }

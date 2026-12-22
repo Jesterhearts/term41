@@ -185,7 +185,7 @@ fn push_legacy_coord(
     out: &mut Vec<u8>,
     value: u32,
 ) {
-    out.push((value + 32).min(255) as u8);
+    out.push(value.saturating_add(32).min(255) as u8);
 }
 
 /// Append one coordinate as a UTF-8 code point. Values above U+10FFFF fall
@@ -194,7 +194,7 @@ fn push_utf8_coord(
     out: &mut Vec<u8>,
     value: u32,
 ) {
-    match char::from_u32(value + 32) {
+    match char::from_u32(value.saturating_add(32)) {
         Some(c) => {
             let mut buf = [0u8; 4];
             out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
@@ -204,13 +204,14 @@ fn push_utf8_coord(
 }
 
 /// Encode a mouse event using the active protocol and push it into `out`.
+/// Coordinates already include the protocol's origin offset.
 pub fn encode_mouse_event(
     c1_mode: C1Mode,
     encoding: MouseEncoding,
     kind: MouseEventKind,
     button: MouseButton,
-    col_1based: u32,
-    row_1based: u32,
+    x: u32,
+    y: u32,
     mods: MouseModifiers,
     out: &mut Vec<u8>,
 ) {
@@ -222,31 +223,27 @@ pub fn encode_mouse_event(
         MouseEncoding::Sgr | MouseEncoding::SgrPixels => {
             let release = matches!(kind, MouseEventKind::Release);
             conformance::push_csi_prefix(out, c1_mode);
-            let _ = write!(out, "<{cb};{col_1based};{row_1based}");
+            let _ = write!(out, "<{cb};{x};{y}");
             out.push(if release { b'm' } else { b'M' });
         }
         MouseEncoding::Urxvt => {
             // URXVT adds 32 to Cb just like legacy - the `32` is the xterm
             // legacy bias, not the motion bit, so we apply it here.
-            conformance::write_csi(
-                out,
-                c1_mode,
-                format_args!("{};{};{}M", cb + 32, col_1based, row_1based),
-            );
+            conformance::write_csi(out, c1_mode, format_args!("{};{};{}M", cb + 32, x, y));
         }
         MouseEncoding::Default => {
             conformance::push_csi_prefix(out, c1_mode);
             out.push(b'M');
             out.push((cb + 32).min(255) as u8);
-            push_legacy_coord(out, col_1based);
-            push_legacy_coord(out, row_1based);
+            push_legacy_coord(out, x);
+            push_legacy_coord(out, y);
         }
         MouseEncoding::Utf8 => {
             conformance::push_csi_prefix(out, c1_mode);
             out.push(b'M');
             push_utf8_coord(out, cb as u32);
-            push_utf8_coord(out, col_1based);
-            push_utf8_coord(out, row_1based);
+            push_utf8_coord(out, x);
+            push_utf8_coord(out, y);
         }
     }
 }

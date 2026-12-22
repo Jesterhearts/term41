@@ -194,19 +194,13 @@ pub fn apply_host_input(
             );
         }
         HostInput::Mouse(mouse) => {
-            host::mouse_report(
+            host::mouse_report_with_origin(
                 &mut effects.host_bytes,
                 terminal.modes.c1_mode,
                 terminal.modes.mouse_tracking,
                 terminal.modes.mouse_encoding,
                 terminal.sgr_pixel_origin,
-                mouse.kind,
-                mouse.button,
-                mouse.col,
-                mouse.row,
-                mouse.pixel_x,
-                mouse.pixel_y,
-                mouse.mods,
+                mouse,
             );
         }
         HostInput::PasteText { text, mode } => {
