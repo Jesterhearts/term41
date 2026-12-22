@@ -239,7 +239,9 @@ fn finish(
         return None;
     };
     let title = super::bounded_metadata(title, 512);
-    let body = super::bounded_metadata(body, 8192);
+    // The assembled body is already size limited. Preserve word boundaries
+    // when flattening line breaks and tabs in base64 payloads.
+    let body = crate::single_line_display_text(body, Some(' '));
     if title.trim().is_empty() && body.trim().is_empty() {
         return None;
     }
@@ -286,6 +288,17 @@ mod tests {
                 DesktopNotification::Close("job".into()),
             ]
         );
+    }
+
+    #[test]
+    fn encoded_body_keeps_words_separate() {
+        let mut t = TestTerm::new_80x24();
+        t.protocol.feature_permissions.notifications = true;
+        let encoded = STANDARD.encode("first\nsecond\tthird");
+        t.process(format!("\x1b]99;p=body:e=1;{encoded}\x07").as_bytes());
+        let batch = std::mem::take(&mut t.effects.kitty_notifications);
+        assert!(matches!(batch.into_messages().next(),
+            Some(DesktopNotification::Show { body, .. }) if body == "first second third"));
     }
 
     #[test]

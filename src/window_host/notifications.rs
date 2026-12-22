@@ -207,13 +207,26 @@ fn escape_body(message: String) -> String {
     message
 }
 
+fn matches_occasion(
+    input: &InputRuntime,
+    tab: TabId,
+    occasion: terminal41::Occasion,
+) -> bool {
+    use terminal41::Occasion;
+    let hidden = input.active_tab != Some(tab) || input.window_hidden;
+    match occasion {
+        Occasion::Always => true,
+        Occasion::Unfocused => hidden || !input.window_focused,
+        Occasion::Invisible => hidden,
+    }
+}
+
 pub(super) fn kitty_message(
     host: &WindowHost,
     tab: TabId,
     message: terminal41::DesktopNotification,
 ) {
     use terminal41::DesktopNotification;
-    use terminal41::Occasion;
     let request = match message {
         #[cfg(target_os = "linux")]
         DesktopNotification::Close(id) => Request::Close((tab, id)),
@@ -226,11 +239,7 @@ pub(super) fn kitty_message(
             urgency,
             occasion,
         } => {
-            let focused = host.input.active_tab == Some(tab) && host.input.window_focused;
-            let hidden = host.input.active_tab != Some(tab) || host.input.window_hidden;
-            if (occasion != Occasion::Always && focused)
-                || (occasion == Occasion::Invisible && !hidden)
-            {
+            if !matches_occasion(&host.input, tab, occasion) {
                 return;
             }
             let title = if title.is_empty() {
@@ -376,6 +385,27 @@ mod tests {
             }
             assert!(ids.is_empty());
         });
+    }
+
+    #[test]
+    fn hidden_tabs_are_unfocused_even_before_the_focus_event() {
+        use terminal41::Occasion;
+        let tab = TabId(1);
+        let (mut host, _events, _pty, _reader) = super::super::test_support::echo_editor_pty(tab);
+        let input = &mut host.input;
+        input.active_tab = Some(tab);
+        input.window_hidden = false;
+        input.window_focused = true;
+        assert!(matches_occasion(input, tab, Occasion::Always));
+        assert!(!matches_occasion(input, tab, Occasion::Unfocused));
+        assert!(matches_occasion(input, TabId(2), Occasion::Invisible));
+        input.window_hidden = true;
+        assert!(matches_occasion(input, tab, Occasion::Invisible));
+        assert!(matches_occasion(input, tab, Occasion::Unfocused));
+        input.window_hidden = false;
+        input.window_focused = false;
+        assert!(matches_occasion(input, tab, Occasion::Unfocused));
+        assert!(!matches_occasion(input, tab, Occasion::Invisible));
     }
 
     #[test]

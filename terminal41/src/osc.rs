@@ -2206,6 +2206,23 @@ mod tests {
     // ---- OSC 1337 - iTerm2 non-image commands ----
 
     #[test]
+    fn iterm_marks_ignore_other_displays_and_survive_command_archival() {
+        use crate::view::ScrollTarget;
+        let mut term = TestTerm::new(20, 4, 100, 16, 8);
+        term.process(b"\x1b[?1049hA\x1b]1337;SetMark\x07");
+        assert!(!term.visible_row(0).bookmark);
+        term.process(b"\x1b[?1049l\x1b[2$~\x1b[1$}\x1b]1337;SetMark\x07\x1b[0$}");
+        assert!(!term.active.grid.rows.iter().any(|row| row.bookmark));
+        term.process(b"\x1bc\x1b]133;A\x07$ \x1b]133;B\x07run\x1b]133;C\x07\r\n\x1b]1337;SetMark\x07result\x1b]133;D;0\x07");
+        term.process(b"\r\n\x1b]133;A\x07$ next\r\n1\r\n2\r\n3\r\n4");
+        assert!(!term.active.archive.blocks().is_empty());
+        term.resize(10, 4);
+        term.inner.scroll_to(ScrollTarget::PreviousMark);
+        let snapshot = crate::snapshot::snapshot_terminal(&mut term.inner);
+        assert!(snapshot.rows[0].cells.concat().starts_with("result"));
+    }
+
+    #[test]
     fn iterm_marks_follow_rows_through_reflow_and_eviction() {
         use crate::view::ScrollTarget;
         let mut term = TestTerm::new(10, 3, 20, 16, 8);
