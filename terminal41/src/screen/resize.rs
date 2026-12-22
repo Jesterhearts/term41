@@ -25,9 +25,9 @@ use crate::parser::current_row_display_cols;
 
 /// Resize a single screen to new dimensions.
 ///
-/// Reflows scrolling grids on width changes and moves the cursor with the
-/// text. Page-memory rows keep their addressed positions and clip at the new
-/// width. The cursor stays in the viewport and the scroll region is reset.
+/// Reflows history and wrapped screens on width changes. Page-memory rows
+/// and live rows with autowrap disabled keep their positions and clip at the
+/// new width. The cursor stays in the viewport and the scroll region is reset.
 pub(crate) fn resize_screen(
     screen: &mut Screen,
     old_cols: u32,
@@ -148,11 +148,23 @@ fn resize_scrolling_grid(
         )
         .max()
         .unwrap_or(0);
-    trim_unused_tail(grid, last_used_row);
+    // Removing blank rows from a fixed screen would pull history into
+    // the application grid and shift its cursor during a width change.
+    if screen.autowrap || !width_changed {
+        trim_unused_tail(grid, last_used_row);
+    }
 
     let popped_before = grid.total_popped;
     let popped = if width_changed {
-        let popped = reflow_grid_with_images(grid, images, new_cols, max_rows, &mut positions);
+        let fixed_start = (!screen.autowrap).then_some(visible_start);
+        let popped = reflow_grid_with_images(
+            grid,
+            images,
+            new_cols,
+            max_rows,
+            &mut positions,
+            fixed_start,
+        );
         if let (Some(metadata), Some(tracked)) = (metadata, tracked_metadata) {
             restore_command_meta_positions(metadata, tracked, &positions, grid, popped_before);
         }
@@ -165,7 +177,7 @@ fn resize_scrolling_grid(
     };
 
     let visible_start = grid.rows.len().saturating_sub(new_rows as usize);
-    let restore_cursor = |cursor: &mut Cursor, index: usize| {
+    let restore_cursor = |cursor: &mut Cursor, index: usize, autowrap: bool| {
         let position = positions[index];
         cursor.row = position
             .row
@@ -177,12 +189,16 @@ fn resize_scrolling_grid(
             let row = grid.rows.get(cursor_row);
             let cols = row.map_or(new_cols, |row| row.line_attr.display_cols(new_cols));
             // Pending wrap belongs to the original row.
-            cursor.col = insertion_column(position.col as u32, cols, row.filter(|_| !moved));
+            cursor.col = insertion_column(
+                position.col as u32,
+                cols,
+                row.filter(|_| !moved && autowrap),
+            );
         }
     };
-    restore_cursor(&mut screen.cursor, cursor_index);
+    restore_cursor(&mut screen.cursor, cursor_index, screen.autowrap);
     if let (Some(saved), Some(index)) = (&mut screen.saved_cursor, saved_cursor_index) {
-        restore_cursor(&mut saved.cursor, index);
+        restore_cursor(&mut saved.cursor, index, saved.autowrap);
     }
     reading_index.map(|index| positions[index].row.saturating_sub(popped))
 }
@@ -200,7 +216,7 @@ pub(super) fn reflow_archived_grid(
     let mut positions = Vec::new();
     let reading_index = reading_row.map(|row| track_position(&mut positions, row, 0));
     let finished_index = finished.map(|point| track_position(&mut positions, point.row, point.col));
-    let popped = reflow_grid_with_images(grid, images, new_cols, max_rows, &mut positions);
+    let popped = reflow_grid_with_images(grid, images, new_cols, max_rows, &mut positions, None);
     *finished = finished_index.and_then(|index| {
         let point = positions[index];
         let row = point.row.checked_sub(popped)?;
@@ -222,12 +238,46 @@ fn track_position(
     index
 }
 
+fn resize_without_autowrap(
+    grid: &mut Grid,
+    visible_start: usize,
+    new_cols: u32,
+    max_rows: usize,
+    positions: &mut [ReflowPosition],
+) {
+    // Keep the application grid out of history reflow. A text block
+    // crossing the boundary cannot survive two different width policies.
+    grid::sized::erase_split_at(grid, visible_start);
+    let mut live = grid.rows.split_off(visible_start).into();
+    let mut history_positions: Vec<_> = positions
+        .iter()
+        .copied()
+        .filter(|p| p.row < visible_start)
+        .collect();
+    let before = grid.total_popped;
+    grid::reflow_rows(grid, new_cols, &mut history_positions, max_rows);
+    let new_start = grid.rows.len() + (grid.total_popped - before);
+    std::mem::swap(&mut live, &mut grid.rows);
+    super::page_memory::resize_fixed_rows(grid, new_cols);
+    std::mem::swap(&mut live, &mut grid.rows);
+    grid.rows.append(&mut live);
+    let mut history = history_positions.into_iter();
+    for position in positions {
+        if position.row < visible_start {
+            *position = history.next().expect("one mapping per history position");
+        } else {
+            position.row = new_start + (position.row - visible_start);
+        }
+    }
+}
+
 fn reflow_grid_with_images(
     grid: &mut Grid,
     images: &mut BTreeMap<u64, PlacedImage>,
     new_cols: u32,
     max_rows: usize,
     positions: &mut Vec<ReflowPosition>,
+    fixed_start: Option<usize>,
 ) -> usize {
     let image_start = positions.len();
     let image_ids: Vec<_> = images
@@ -240,7 +290,11 @@ fn reflow_grid_with_images(
         .collect();
 
     let popped_before = grid.total_popped;
-    grid::reflow_rows(grid, new_cols, positions, max_rows);
+    if let Some(start) = fixed_start {
+        resize_without_autowrap(grid, start, new_cols, max_rows, positions);
+    } else {
+        grid::reflow_rows(grid, new_cols, positions, max_rows);
+    }
     trim_to_row_budget(grid, max_rows);
     let popped = grid.total_popped - popped_before;
 
@@ -294,6 +348,33 @@ mod tests {
     use crate::screen::row::LineAttr;
     use crate::test_support::TestTerm;
     use crate::test_support::place_test_image;
+
+    #[test]
+    fn no_wrap_clips_live_rows_but_reflows_history() {
+        let mut term = TestTerm::new(8, 3, 20, 16, 8);
+        term.process(b"history!\r\n\x1b[?7labcdefghijklmno\r\nxyz\r\n\x1b[1;8H\x1b7\x1b[2;4H");
+        term.resize(4, 3);
+        assert_eq!(term.row_text(0), "abcd");
+        assert_eq!(term.row_text(1), "xyz ");
+        assert_eq!(term.active.grid.rows.len(), 5);
+        assert_eq!(term.active.grid.rows[1].cells.concat(), "ory!");
+        term.process(b"\x1b8XY");
+        assert_eq!(term.row_text(0), "abcY");
+        term.resize(8, 3);
+        assert_eq!(term.row_text(0), "abcY    ");
+        assert_eq!(term.row_text(1), "xyz     ");
+    }
+
+    #[test]
+    fn no_wrap_resize_clears_a_split_wide_glyph() {
+        let mut term = TestTerm::new(8, 3, 20, 16, 8);
+        term.process("\x1b[?7labc\u{754c}d\r\nxyz".as_bytes());
+        term.resize(4, 3);
+        assert_eq!(term.row_text(0), "abc ");
+        assert_eq!(term.row_text(1), "xyz ");
+        term.process(b"XY");
+        assert_eq!(term.row_text(1), "xyzY");
+    }
 
     #[test]
     fn height_resize_keeps_the_visible_column_of_pending_side_margin_wrap() {

@@ -270,48 +270,7 @@ pub(super) fn resize_page_grid(
     // Page starts and cursor rows address fixed slots. Reflowing or trimming
     // the grid as scrollback would shift those slots and could discard pages.
     if new_cols != old_cols {
-        let grid = &mut screen.grid;
-        grid::sized::erase_outside_size(grid, new_cols as usize, u32::MAX);
-        for row in grid.rows.iter_mut() {
-            let cols = row.line_attr.display_cols(row.len());
-            let new_display_cols = row.line_attr.display_cols(new_cols);
-            if new_cols < old_cols && row.has_wide_cells {
-                // The cuts can split different glyphs on DEC wide rows.
-                // A one-column row can retain a clipped anchor for growth.
-                for cut in [new_display_cols, new_cols] {
-                    if cut > 1 {
-                        row.erase_wide_at_cut(
-                            cut as usize,
-                            grid.default_fg,
-                            grid.default_fg_source,
-                            grid.default_bg,
-                            grid.default_bg_source,
-                        );
-                    }
-                }
-            }
-            if row.wrapped {
-                row.wrap_end = Some(
-                    row.wrap_end
-                        .unwrap_or(cols as usize)
-                        .min(cols.min(new_display_cols) as usize),
-                );
-            }
-            row.resize_styled(
-                new_cols,
-                grid.default_fg,
-                grid.default_fg_source,
-                grid.default_bg,
-                grid.default_bg_source,
-            );
-            if cols == 1
-                && new_display_cols > 1
-                && row.wrap_end == Some(1)
-                && row.grapheme_span_at(0).is_some_and(|span| span.end == 2)
-            {
-                row.wrap_end = Some(2);
-            }
-        }
+        resize_fixed_rows(&mut screen.grid, new_cols);
     }
     let view_changed = logical_view(screen) != old_view;
     let resize_cursor = |mut cursor: grid::Cursor| {
@@ -332,6 +291,53 @@ pub(super) fn resize_page_grid(
     });
     screen.cursor = cursor;
     screen.offset = 0;
+}
+
+pub(super) fn resize_fixed_rows(
+    grid: &mut grid::Grid,
+    new_cols: u32,
+) {
+    grid::sized::erase_outside_size(grid, new_cols as usize, u32::MAX);
+    for row in grid.rows.iter_mut() {
+        let cols = row.line_attr.display_cols(row.len());
+        let new_display_cols = row.line_attr.display_cols(new_cols);
+        if new_cols < row.len() && row.has_wide_cells {
+            // The cuts can split different glyphs on DEC wide rows.
+            // A one-column row can retain a clipped anchor for growth.
+            for cut in [new_display_cols, new_cols] {
+                if cut > 1 {
+                    row.erase_wide_at_cut(
+                        cut as usize,
+                        grid.default_fg,
+                        grid.default_fg_source,
+                        grid.default_bg,
+                        grid.default_bg_source,
+                    );
+                }
+            }
+        }
+        if row.wrapped {
+            row.wrap_end = Some(
+                row.wrap_end
+                    .unwrap_or(cols as usize)
+                    .min(cols.min(new_display_cols) as usize),
+            );
+        }
+        row.resize_styled(
+            new_cols,
+            grid.default_fg,
+            grid.default_fg_source,
+            grid.default_bg,
+            grid.default_bg_source,
+        );
+        if cols == 1
+            && new_display_cols > 1
+            && row.wrap_end == Some(1)
+            && row.grapheme_span_at(0).is_some_and(|span| span.end == 2)
+        {
+            row.wrap_end = Some(2);
+        }
+    }
 }
 
 #[cfg(test)]
