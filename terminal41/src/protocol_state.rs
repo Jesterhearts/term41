@@ -93,6 +93,7 @@ pub enum Vt52CursorAddr {
 #[derive(Debug)]
 pub struct TerminalModes {
     pub pointer: cursor_icon::CursorIcon,
+    pub(crate) pointer_stacks: [Vec<cursor_icon::CursorIcon>; 2],
     pub keyboard_locked: bool,
     pub local_echo: bool,
     pub smooth_scroll: bool,
@@ -216,6 +217,7 @@ impl TerminalModes {
             mouse_encoding: MouseEncoding::Default,
             alternate_scroll: true,
             pointer: cursor_icon::CursorIcon::Default,
+            pointer_stacks: Default::default(),
             keyboard_locked: false,
             local_echo: false,
             smooth_scroll: false,

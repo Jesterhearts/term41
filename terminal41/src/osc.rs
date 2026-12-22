@@ -40,6 +40,7 @@ mod iterm;
 pub(crate) mod kitty_clipboard;
 mod kitty_color;
 pub(crate) mod kitty_transfer;
+pub(crate) mod pointer;
 pub(crate) mod shell_integration;
 pub(crate) use shell_integration::ShellPromptTrust;
 
@@ -98,7 +99,7 @@ enum ParsedOscAction<'a> {
     KittyTransfer(&'a [u8]),
     KittyClipboard(&'a [u8]),
     Progress(ProgressReport),
-    Pointer(cursor_icon::CursorIcon),
+    Pointer(&'a str),
     Notify(String),
     Program(ProgramReport),
 }
@@ -261,12 +262,8 @@ fn parse_osc_with_permissions<'a>(
             .unwrap_or(ParsedOscAction::Unsupported)
         }
         OscCommand::Iterm2 => iterm::parse(rest),
-        OscCommand::Pointer if rest.is_empty() => {
-            ParsedOscAction::Pointer(cursor_icon::CursorIcon::Default)
-        }
         OscCommand::Pointer => std::str::from_utf8(rest)
             .ok()
-            .and_then(|name| name.parse().ok())
             .map(ParsedOscAction::Pointer)
             .unwrap_or(ParsedOscAction::Unsupported),
         OscCommand::Notify => {
@@ -425,7 +422,7 @@ fn apply_parsed_osc(
                 ShellIntegrationAction::PromptStart
                     | ShellIntegrationAction::CommandFinished { .. }
             ) {
-                terminal.modes.pointer = cursor_icon::CursorIcon::Default;
+                pointer::reset_main(&mut terminal.modes);
             }
             if matches!(action, ShellIntegrationAction::PromptStart)
                 && !terminal.shell_prompt_trust.uses_hook_prompt_starts
@@ -468,7 +465,12 @@ fn apply_parsed_osc(
             effects,
         ),
         Progress(report) => terminal.activity.apply_progress(report),
-        Pointer(icon) => terminal.modes.pointer = icon,
+        Pointer(request) => pointer::apply(
+            request,
+            &mut terminal.modes,
+            terminal.on_alt_screen,
+            &mut effects.host_bytes,
+        ),
         Notify(message) => {
             if permissions.notifications && !message.trim().is_empty() {
                 effects.notification = Some(message);

@@ -84,22 +84,22 @@ individual cell backgrounds transparent.
 
 ### Kitty Protocols
 
-| Area                                           | Status      | Notes                                                                                                                        |
-| ---------------------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Kitty file transfer (OSC 5113)                 | Partial     | Regular file downloads, including zlib, use the iTerm2 approval and save dialog. No uploads, links, or directory creation.   |
-| Kitty keyboard protocol                        | Supported   | Per-screen mode stacks, alternate keys, press/repeat/release events, associated text, IME commits, and 7-bit/8-bit controls. |
-| Kitty graphics direct payloads                 | Supported   | RGB, RGBA, PNG, zlib compression, chunking, transmit, transmit-and-display, and placement.                                   |
-| Kitty graphics file payloads (`t=f`)           | Supported   | File media with byte range support, subject to the file access policy.                                                       |
-| Kitty graphics placement model                 | Supported   | Image IDs, image numbers, placement IDs, relative placements, cell offsets, z-index, and expanded delete selectors.          |
-| Kitty graphics Unicode placeholders            | Supported   | `U=1` virtual placements render from `U+10EEEE` placeholder cells with row/column/image-id combining marks.                  |
-| Kitty graphics animation actions               | Supported   | Frame upload/editing, composition, deletion, client-driven selection, and timed playback with loading mode and loop limits.  |
-| Kitty text sizing protocol                     | Supported   | OSC 66 on the main display: explicit widths, integer and fractional scales, and alignment.                                   |
-| Kitty graphics shared memory (`t=s`)           | Opt-in      | POSIX shared memory on Linux and macOS, named mappings on Windows.                                                           |
-| Kitty graphics temporary-file payloads (`t=t`) | Opt-in      | Requires a file in a temporary directory with `tty-graphics-protocol` in its name.                                           |
-| Kitty clipboard (OSC 5522)                     | Partial     | MIME queries, multiple formats, chunked transfers and paste events. Uses the OSC 52 permissions.                             |
-| Kitty mouse pointer shapes                     | Unsupported | Reasonable if real applications use it; should stay scoped to terminal content.                                              |
-| Kitty color control (OSC 21)                   | Supported   | Ordered queries, updates, resets, named colors, alpha, visual bell, and seven background opacity rules.                      |
-| Kitty color stack (OSC 30001/30101)            | Supported   | Shares ten slots with xterm push, pop, and report (CSI # P/Q/R).                                                             |
+| Area                                           | Status    | Notes                                                                                                                        |
+| ---------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Kitty file transfer (OSC 5113)                 | Partial   | Regular file downloads, including zlib, use the iTerm2 approval and save dialog. No uploads, links, or directory creation.   |
+| Kitty keyboard protocol                        | Supported | Per-screen mode stacks, alternate keys, press/repeat/release events, associated text, IME commits, and 7-bit/8-bit controls. |
+| Kitty graphics direct payloads                 | Supported | RGB, RGBA, PNG, zlib compression, chunking, transmit, transmit-and-display, and placement.                                   |
+| Kitty graphics file payloads (`t=f`)           | Supported | File media with byte range support, subject to the file access policy.                                                       |
+| Kitty graphics placement model                 | Supported | Image IDs, image numbers, placement IDs, relative placements, cell offsets, z-index, and expanded delete selectors.          |
+| Kitty graphics Unicode placeholders            | Supported | `U=1` virtual placements render from `U+10EEEE` placeholder cells with row/column/image-id combining marks.                  |
+| Kitty graphics animation actions               | Supported | Frame upload/editing, composition, deletion, client-driven selection, and timed playback with loading mode and loop limits.  |
+| Kitty text sizing protocol                     | Supported | OSC 66 on the main display: explicit widths, integer and fractional scales, and alignment.                                   |
+| Kitty graphics shared memory (`t=s`)           | Opt-in    | POSIX shared memory on Linux and macOS, named mappings on Windows.                                                           |
+| Kitty graphics temporary-file payloads (`t=t`) | Opt-in    | Requires a file in a temporary directory with `tty-graphics-protocol` in its name.                                           |
+| Kitty clipboard (OSC 5522)                     | Partial   | MIME queries, multiple formats, chunked transfers and paste events. Uses the OSC 52 permissions.                             |
+| Kitty mouse pointer shapes                     | Supported | OSC 22 supports assignment, push, pop and queries. Each screen holds up to 16 shapes.                                        |
+| Kitty color control (OSC 21)                   | Supported | Ordered queries, updates, resets, named colors, alpha, visual bell, and seven background opacity rules.                      |
+| Kitty color stack (OSC 30001/30101)            | Supported | Shares ten slots with xterm push, pop, and report (CSI # P/Q/R).                                                             |
 
 OSC 21 accepts up to 64 KiB and processes the first 1024 fields in order. For example,
 `printf '\e]21;transparent_background_color1=#ff0000@0.5\e\\'` makes red cell backgrounds half

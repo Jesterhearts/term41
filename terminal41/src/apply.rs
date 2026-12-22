@@ -270,7 +270,7 @@ fn apply_action(
                 terminal.metadata.current_prompt_row = None;
             }
             MarkerObservation::AuthenticatedPromptStart => {
-                terminal.modes.pointer = cursor_icon::CursorIcon::Default;
+                crate::osc::pointer::reset_main(&mut terminal.modes);
                 terminal.modes.keyboard_locked = false;
                 terminal.kitty_keyboard.clear_main_stack();
                 terminal.activity.clear_transient_activity();
@@ -580,6 +580,7 @@ fn apply_classified(
         terminal.images.screen_epoch = terminal.images.screen_epoch.wrapping_add(1);
     }
     if terminal.on_alt_screen != was_on_alt_screen {
+        crate::osc::pointer::select(&mut terminal.modes, terminal.on_alt_screen);
         terminal.clear_selection();
         terminal.shell_prompt_trust.reset_prompt_for_screen_switch();
     }
