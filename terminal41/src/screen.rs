@@ -993,18 +993,29 @@ pub(super) fn set_private_mode(
         }
         ScreenPrivateMode::Keypad => active.app_keypad = enable,
         ScreenPrivateMode::CursorVisible => active.cursor_visible = enable,
-        ScreenPrivateMode::AltScreen => switch_screen(enable, active, stash, viewport, on_alt),
-        ScreenPrivateMode::AltScreenClear => {
+        ScreenPrivateMode::AltScreen | ScreenPrivateMode::AltScreenClear => {
+            let clear = mode == ScreenPrivateMode::AltScreenClear;
+            if enable == *on_alt && !(enable && clear) {
+                return;
+            }
+            // Unlike 1049 these switches share the live position in both
+            // directions. Each screen still owns its saved cursor slot.
+            let row = cursor_report_row(active, viewport);
+            let col = crate::parser::visible_cursor_column(active, viewport);
             // xterm clears the alt buffer when leaving via 1047l so stale
             // content isn't re-shown the next time it's entered.
-            if !enable && *on_alt {
+            if clear && !enable {
                 clear_visible(active, viewport);
             }
             switch_screen(enable, active, stash, viewport, on_alt);
-            if enable && *on_alt {
+            if clear && enable {
                 clear_visible(active, viewport);
                 reset_alt_entry_state(active, palette);
             }
+            active.cursor.row = row.min(viewport.rows.saturating_sub(1));
+            ensure_cursor_row_exists(active, viewport);
+            let cols = crate::parser::current_row_display_cols(active, viewport);
+            active.cursor.col = col.min(cols.saturating_sub(1));
         }
         ScreenPrivateMode::SaveCursor => {
             active.cursor_save_mode = enable;
@@ -2666,8 +2677,9 @@ mod integration_tests {
         term.process(b"\x1b[1;1H");
         term.process(b"\x1b[?47l");
 
-        assert_eq!(term.active.cursor.row, 1);
-        assert_eq!(term.active.cursor.col, 2);
+        assert_eq!(term.active.cursor.row, 0);
+        assert_eq!(term.active.cursor.col, 0);
+        assert!(term.active.saved_cursor.is_none());
     }
 
     #[test]
@@ -2761,6 +2773,23 @@ mod integration_tests {
 
             term.process(b"\x1b[2K");
             assert_eq!(term.visible_row(0).bg, [Srgb::new(0x34, 0x56, 0x78); 4]);
+        }
+    }
+
+    #[test]
+    fn legacy_screen_switches_share_position_without_overwriting_saved_cursor() {
+        for mode in [47, 1047] {
+            let mut term = TestTerm::new(8, 3, 20, 16, 8);
+            term.process(b"one\r\ntwo\r\nthree\r\nfour\r\nfive\x1b[?1048h");
+            term.process(format!("\x1b[?{mode}hXY\x1b[?{mode}h\x1b[?{mode}lZ").as_bytes());
+            assert_eq!(term.row_text(2), "five  Z ");
+            term.process(b"\x1b[?1048l!\x1b[?47h");
+            assert_eq!(
+                term.row_text(2),
+                if mode == 47 { "    XY  " } else { "        " }
+            );
+            term.process(b"\x1b[?47l");
+            assert_eq!(term.row_text(2), "five! Z ");
         }
     }
 
