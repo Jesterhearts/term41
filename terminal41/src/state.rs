@@ -153,7 +153,9 @@ pub struct Terminal {
     pub default_status_display: StatusDisplayKind,
     /// User-selected legacy emoji compatibility mode.
     pub emoji_compatibility_mode: EmojiCompatibilityMode,
+    /// Vertical motion for Kitty graphics that move the cursor.
     pub kitty_cursor_movement: config41::KittyCursorMovement,
+    /// Pixel coordinate convention for SGR mouse reports.
     pub sgr_pixel_origin: config41::SgrPixelOrigin,
     pub(crate) emoji_mode_overridden: bool,
     /// Security-sensitive optional protocol state and feature storage.

@@ -445,6 +445,21 @@ mod tests {
     use crate::test_support::TestTerm;
 
     #[test]
+    fn one_row_image_at_the_bottom_scrolls_only_under_the_spec_policy() {
+        let mut term = TestTerm::new(10, 3, 20, 16, 8);
+        term.process(b"top\r\nmiddle\r\n\x1b_Ga=T,i=1,f=32,s=1,v=1,r=1,c=1,q=2;/wAA/w==\x1b\\");
+        assert_eq!(term.cursor(), (2, 1));
+        assert!(term.row_text(0).starts_with("top"));
+
+        let mut config = config41::Config::default();
+        config.compatibility.kitty_cursor_movement = config41::KittyCursorMovement::Spec;
+        term.apply_settings((&config).into());
+        term.process(b"\x1b_Ga=p,i=1,r=1,c=1,q=2\x1b\\");
+        assert_eq!(term.cursor(), (2, 2));
+        assert!(term.row_text(0).starts_with("middle"));
+    }
+
+    #[test]
     fn kitty_placement_moves_right_and_down_unless_cursor_is_preserved() {
         let mut term = TestTerm::new_80x24();
         term.kitty_cursor_movement = config41::KittyCursorMovement::Spec;

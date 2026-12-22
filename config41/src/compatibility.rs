@@ -15,14 +15,18 @@ pub enum S8C1T {
     On,
 }
 
+/// Vertical cursor movement after a Kitty placement without `C=1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum KittyCursorMovement {
+    /// Stay on the last row occupied by the image.
     #[default]
     Kitty,
+    /// Move down by the entire height of the placement.
     Spec,
 }
 
+/// Coordinates sent for the top left pixel in SGR mouse mode 1016.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum SgrPixelOrigin {

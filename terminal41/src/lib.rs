@@ -941,12 +941,18 @@ mod emoji_compatibility_tests {
     #[test]
     fn legacy_status_line_repeats_the_printed_span() {
         let mut term = TestTerm::new_80x24();
-        term.emoji_compatibility_mode = EmojiCompatibilityMode::Legacy;
+        let mut config = config41::Config::default();
+        config.compatibility.emoji = EmojiCompatibilityMode::Legacy;
+        term.apply_settings((&config).into());
         term.process("\x1b[2$~\x1b[1$}\u{2764}\u{FE0F}\x1b[b\u{1F1FA}\x1b[b".as_bytes());
         let status = term.active.status_line.as_ref().unwrap();
         assert_eq!(status.cursor.col, 6);
         assert_eq!(status.row.cells[1], "\u{2764}\u{FE0F}");
         assert_eq!(status.row.cells[4], "\u{1F1FA}");
+        assert_eq!(
+            term.cycle_emoji_compatibility_mode(),
+            EmojiCompatibilityMode::Auto
+        );
     }
 
     #[test]

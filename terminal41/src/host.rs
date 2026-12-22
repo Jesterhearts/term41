@@ -292,7 +292,9 @@ mod tests {
     #[test]
     fn zero_based_pixel_origin_does_not_change_cell_reports() {
         let mut term = TestTerm::new_80x24();
-        term.sgr_pixel_origin = config41::SgrPixelOrigin::ZeroBased;
+        let mut config = config41::Config::default();
+        config.compatibility.sgr_pixel_origin = config41::SgrPixelOrigin::ZeroBased;
+        term.apply_settings((&config).into());
         term.process(b"\x1bc\x1b[?1000;1016h");
         let press = || {
             HostInput::Mouse(HostMouse {

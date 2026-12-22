@@ -526,7 +526,9 @@ The `[compatibility]` section also accepts these settings:
   emoji joiners and presentation selectors without changing cell widths. `"on"` keeps the shell
   editing convention of one cell per flag half. `"auto"` (default) uses that convention during shell
   command editing, and `"off"` keeps normal handling. Explicit grapheme mode (`CSI ? 2027 h`) takes
-  precedence.
+  precedence. `Alt+Shift+L` overrides the setting for the session. From `"legacy"` it switches to
+  `"auto"` and continues the usual `"auto"`, `"off"`, `"on"` cycle. Start a new session to use the
+  configured value again.
 
 On the alternate screen, wheel events send arrow keys by default when mouse tracking is off.
 `CSI ? 1007 l` disables this behavior and `CSI ? 1007 h` restores it.
