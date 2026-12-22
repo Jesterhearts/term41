@@ -449,6 +449,7 @@ fn shrink_piece(
     );
     piece.line_attr = line.line_attr;
     piece.prompt_start = std::mem::take(&mut line.prompt_start);
+    piece.bookmark = std::mem::take(&mut line.bookmark);
     piece.authenticated_prompt = line.authenticated_prompt.take();
     piece.exit_status = line.exit_status.take();
     piece.command_start_col = line.command_start_col.take();
@@ -592,6 +593,9 @@ fn move_markers_in_copied_range(
     dst_start: usize,
     consumed: bool,
 ) {
+    if src_start == 0 && (src_end > 0 || consumed) {
+        dst.bookmark |= std::mem::take(&mut src.bookmark);
+    }
     if src_start == 0 && (src_end > 0 || consumed) && src.prompt_start {
         dst.prompt_start = true;
         dst.authenticated_prompt = src.authenticated_prompt.take();

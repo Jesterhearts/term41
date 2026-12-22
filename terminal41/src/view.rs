@@ -13,8 +13,10 @@ use crate::screen;
 use crate::screen::row::CellSpace;
 use crate::selection;
 
-/// A command-block boundary relative to the current viewport.
+/// A command boundary or bookmark relative to the current viewport.
 pub enum ScrollTarget {
+    PreviousMark,
+    NextMark,
     PreviousPrompt,
     NextPrompt,
     PreviousCommand,
@@ -80,7 +82,26 @@ impl crate::Terminal {
         target: ScrollTarget,
     ) {
         let top = lifecycle_ops::document_viewport_top(&self.active, &self.viewport);
-        let row = {
+        let row = if matches!(target, ScrollTarget::PreviousMark | ScrollTarget::NextMark) {
+            let screen = &self.active;
+            let mut marks = screen::completed_document_blocks(screen)
+                .map(|(base, block)| (base, &block.grid.rows))
+                .chain(std::iter::once((
+                    screen::active_block_document_base(screen),
+                    &screen.grid.rows,
+                )))
+                .flat_map(|(base, rows)| {
+                    rows.iter()
+                        .enumerate()
+                        .filter(|(_, row)| row.bookmark)
+                        .map(move |(i, _)| base + i as u64)
+                });
+            if matches!(target, ScrollTarget::NextMark) {
+                marks.find(|&row| row > top)
+            } else {
+                marks.take_while(|&row| row < top).last()
+            }
+        } else {
             let mut rows = prompt::navigation_prompt_rows(&self.active, |exit| match target {
                 ScrollTarget::PreviousFailedCommand => exit.is_some_and(|code| code != 0),
                 ScrollTarget::PreviousSuccessfulCommand => exit == Some(0),

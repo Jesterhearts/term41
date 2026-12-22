@@ -82,6 +82,7 @@ pub enum OscCommand {
 #[derive(Debug, PartialEq)]
 enum ParsedOscAction<'a> {
     Unsupported,
+    SetMark,
     SetTitle(TitleTarget, Option<&'a str>),
     SetDirectory(DirectoryAction),
     SetHyperlink(HyperlinkAction<'a>),
@@ -376,6 +377,14 @@ fn apply_parsed_osc(
     let c1_mode = terminal.modes.c1_mode;
     match action {
         Unsupported => {}
+        SetMark => {
+            if !terminal.on_alt_screen && !crate::screen::status_line_selected(&terminal.active) {
+                let screen = &mut terminal.active;
+                crate::screen::ensure_cursor_row_exists(screen, &terminal.viewport);
+                let index = crate::screen::active_row_index(screen, &terminal.viewport);
+                screen.grid.rows[index].bookmark = true;
+            }
+        }
         KittyClipboard(data) => kitty_clipboard::apply(data, terminal, effects),
         KittyColor(data) => kitty_color::apply(data, terminal, terminator, &mut effects.host_bytes),
         ColorStack(action) => crate::dynamic_color::apply_stack(
@@ -2184,10 +2193,25 @@ mod tests {
     // ---- OSC 1337 - iTerm2 non-image commands ----
 
     #[test]
-    fn osc_1337_non_image_accepted_silently() {
-        let mut term = osc_terminal_with_clipboard();
-        dispatch_osc(&mut term, b"1337;SetMark");
+    fn iterm_marks_follow_rows_through_reflow_and_eviction() {
+        use crate::view::ScrollTarget;
+        let mut term = TestTerm::new(10, 3, 20, 16, 8);
+        term.process(
+            b"\x1b]1337;SetMark\x07first1234\r\n\x1b]1337;SetMark\x07two\r\n3\r\n4\r\n5\r\n6",
+        );
         assert!(term.effects.host_bytes.is_empty());
+        term.resize(6, 3);
+        term.inner.scroll_to(ScrollTarget::PreviousMark);
+        assert!(term.row_text(0).starts_with("two"));
+        term.inner.scroll_to(ScrollTarget::PreviousMark);
+        assert!(term.row_text(0).starts_with("first"));
+        assert!(!term.visible_row(0).prompt_start);
+        term.inner.scroll_to(ScrollTarget::NextMark);
+        assert!(term.row_text(0).starts_with("two"));
+        term.inner.set_viewport_offset(0);
+        term.process(&b"\r\nx".repeat(30));
+        term.inner.scroll_to(ScrollTarget::PreviousMark);
+        assert_eq!(term.active.offset, 0);
     }
 
     #[test]

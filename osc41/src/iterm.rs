@@ -7,6 +7,7 @@ use super::directory;
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action<'a> {
     Unsupported,
+    SetMark,
     SetDirectory(directory::DirectoryAction),
     SetUserVar {
         name: &'a str,
@@ -27,6 +28,9 @@ pub enum ItermQuery {
 /// Parse OSC 1337 metadata and queries after `1337;`. Image commands are
 /// unsupported here.
 pub fn parse(rest: &[u8]) -> Action<'_> {
+    if rest == b"SetMark" {
+        return Action::SetMark;
+    }
     if rest == b"ReportCellSize" {
         return Action::ItermQuery(ItermQuery::ReportCellSize);
     }

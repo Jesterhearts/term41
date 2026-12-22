@@ -140,7 +140,7 @@ impl ContentIndex {
                 local,
                 RowState {
                     pty_cells: cells,
-                    visible_cells: cells || row_has_visible_style(row),
+                    visible_cells: cells || row.bookmark || row_has_visible_style(row),
                     ..Default::default()
                 }
                 .with_marks(row),

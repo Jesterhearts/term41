@@ -138,6 +138,8 @@ pub(crate) fn run_local_action(
         Action::ScrollPageDown => scroll_page(host, tab_id, false),
         Action::ScrollPrevPrompt => scroll_to(host, tab_id, ScrollTarget::PreviousPrompt),
         Action::ScrollNextPrompt => scroll_to(host, tab_id, ScrollTarget::NextPrompt),
+        Action::ScrollPrevMark => scroll_to(host, tab_id, ScrollTarget::PreviousMark),
+        Action::ScrollNextMark => scroll_to(host, tab_id, ScrollTarget::NextMark),
         Action::JumpToPreviousFailed => {
             scroll_to(host, tab_id, ScrollTarget::PreviousFailedCommand)
         }

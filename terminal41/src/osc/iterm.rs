@@ -14,6 +14,7 @@ pub(super) fn parse(rest: &[u8]) -> ParsedOscAction<'_> {
     use osc41::iterm::Action;
     match osc41::iterm::parse(rest) {
         Action::Unsupported => ParsedOscAction::Unsupported,
+        Action::SetMark => ParsedOscAction::SetMark,
         Action::SetDirectory(dir) => ParsedOscAction::SetDirectory(dir),
         Action::SetUserVar { name, value } => ParsedOscAction::SetUserVar { name, value },
         Action::ItermQuery(query) => ParsedOscAction::ItermQuery(query),

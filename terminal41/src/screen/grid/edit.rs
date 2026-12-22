@@ -33,6 +33,7 @@ fn clear_display_rows(
     for row in rows {
         clear_row_cells(grid, row);
         grid.rows[row].clear_shell_marks();
+        grid.rows[row].bookmark = false;
         grid.rows[row].reset_line_layout();
     }
 }

@@ -688,6 +688,7 @@ fn row_has_visible_content(row: &Row) -> bool {
     row_has_pty_cells(row)
         || row.exit_status.is_some()
         || row.prompt_start
+        || row.bookmark
         || row.output_start
         || row_has_visible_style(row)
 }

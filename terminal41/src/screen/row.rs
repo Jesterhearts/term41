@@ -123,6 +123,8 @@ pub struct Row {
     /// Only set on the head of a logical line (the non-continuation row), so
     /// reflow naturally keeps the mark with its prompt.
     pub prompt_start: bool,
+    /// OSC 1337 SetMark is independent of command boundaries.
+    pub(crate) bookmark: bool,
     /// Authentication at command start belongs to this prompt even after
     /// archival.
     pub(crate) authenticated_prompt: Option<AuthenticatedPrompt>,
@@ -306,6 +308,7 @@ impl Row {
             links: vec![None; n],
             wrapped: false,
             prompt_start: false,
+            bookmark: false,
             authenticated_prompt: None,
             command_start_col: None,
             output_start: false,
@@ -565,6 +568,7 @@ impl Row {
         bg_source: ColorSource,
     ) {
         self.clear_cells_styled(fg, fg_source, bg, bg_source);
+        self.bookmark = false;
         self.clear_shell_marks();
     }
 
@@ -605,6 +609,7 @@ impl Row {
         self.has_wide_cells = false;
         self.clipped_wide = false;
         self.sized_text.clear();
+        self.bookmark = false;
         self.clear_shell_marks();
         self.reset_line_layout();
     }
@@ -900,6 +905,7 @@ impl Row {
             links: self.links[left..right_excl].to_vec(),
             wrapped: false,
             prompt_start: false,
+            bookmark: false,
             authenticated_prompt: None,
             command_start_col: None,
             output_start: false,

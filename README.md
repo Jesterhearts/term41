@@ -114,6 +114,10 @@ depth ten drops the oldest entry. A hard reset clears the stack. `CSI # R` repli
 
 ### iTerm2 / OSC 1337
 
+`OSC 1337;SetMark ST` bookmarks the current main-screen row. Use "Scroll to previous mark" and
+"Scroll to next mark" in the command palette, or bind `ScrollPrevMark` and `ScrollNextMark`. Marks
+follow rows through reflow and disappear when those rows leave scrollback.
+
 | Area                                                 | Status    | Notes                                                                                                     |
 | ---------------------------------------------------- | --------- | --------------------------------------------------------------------------------------------------------- |
 | OSC 1337 inline images                               | Supported | Includes multipart image payloads.                                                                        |

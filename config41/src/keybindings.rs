@@ -40,6 +40,10 @@ pub enum Action {
     /// Scroll the viewport to the next OSC 133 prompt (below the current
     /// viewport top).
     ScrollNextPrompt,
+    /// Jump to an iTerm2 bookmark above the viewport.
+    ScrollPrevMark,
+    /// Jump to an iTerm2 bookmark below the top of the viewport.
+    ScrollNextMark,
     /// Jump to the previous completed shell-integration command whose exit
     /// status was non-zero. Unbound by default.
     JumpToPreviousFailed,
@@ -108,6 +112,8 @@ impl Action {
                 | Self::ScrollPageDown
                 | Self::ScrollPrevPrompt
                 | Self::ScrollNextPrompt
+                | Self::ScrollPrevMark
+                | Self::ScrollNextMark
                 | Self::JumpToPreviousFailed
                 | Self::JumpToPreviousCommand
                 | Self::JumpToPreviousSuccessful
@@ -135,6 +141,8 @@ impl Action {
             Action::OpenSearch => "Open search",
             Action::ScrollPrevPrompt => "Scroll to previous prompt",
             Action::ScrollNextPrompt => "Scroll to next prompt",
+            Action::ScrollPrevMark => "Scroll to previous mark",
+            Action::ScrollNextMark => "Scroll to next mark",
             Action::JumpToPreviousFailed => "Jump to previous failed",
             Action::JumpToPreviousCommand => "Jump to previous command",
             Action::JumpToPreviousSuccessful => "Jump to previous successful",
