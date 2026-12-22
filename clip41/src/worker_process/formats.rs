@@ -2,6 +2,117 @@
 
 use super::*;
 
+const PNG: &str = "image/png";
+const HTML: &str = "text/html";
+
+// Format discovery can run before read approval. Never fetch clipboard
+// contents just to determine which formats are available.
+fn native_names(kind: ClipboardKind) -> Formats {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("DISPLAY").is_some() {
+        let selection = if kind == ClipboardKind::Primary {
+            "primary"
+        } else {
+            "clipboard"
+        };
+        if let crate::RawClipboardRead::Bytes(bytes) =
+            crate::bounded_clipboard_output(Command::new("xclip").args([
+                "-selection",
+                selection,
+                "-t",
+                "TARGETS",
+                "-o",
+            ]))
+            && let Ok(targets) = std::str::from_utf8(&bytes)
+        {
+            return x11_names(targets);
+        }
+    }
+    let _ = kind;
+    mime::list(std::iter::once(mime::TEXT.into()))
+}
+
+#[cfg(target_os = "linux")]
+fn x11_names(targets: &str) -> Formats {
+    let mut names = Vec::new();
+    for target in targets.split_ascii_whitespace() {
+        let name = match target {
+            "UTF8_STRING" | "STRING" | "TEXT" | mime::TEXT | mime::UTF8 => mime::TEXT,
+            HTML | PNG => target,
+            _ => continue,
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    mime::list(names.into_iter().map(String::from))
+}
+
+fn encode_png(
+    image: arboard::ImageData<'_>,
+    budget: usize,
+) -> Result<Vec<u8>, Error> {
+    let width = u32::try_from(image.width).map_err(|_| Error::ConversionFailure)?;
+    let height = u32::try_from(image.height).map_err(|_| Error::ConversionFailure)?;
+    if image.bytes.len() > crate::MAX_CLIPBOARD_IMAGE_BYTES {
+        return Err(image_too_large());
+    }
+    let mut data = Vec::new();
+    let mut encoder = png::Encoder::new(&mut data, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder
+        .write_header()
+        .map_err(|_| Error::ConversionFailure)?;
+    writer
+        .write_image_data(&image.bytes)
+        .map_err(|_| Error::ConversionFailure)?;
+    writer.finish().map_err(|_| Error::ConversionFailure)?;
+    if data.len() > budget {
+        return Err(Error::ConversionFailure);
+    }
+    Ok(data)
+}
+
+fn decode_png(bytes: &[u8]) -> Result<arboard::ImageData<'static>, Error> {
+    let (width, height, rgba) = utils41::decode_png_rgba(bytes, crate::MAX_CLIPBOARD_IMAGE_BYTES)
+        .ok_or(Error::ConversionFailure)?;
+    Ok(arboard::ImageData {
+        width: width as usize,
+        height: height as usize,
+        bytes: rgba.into(),
+    })
+}
+
+fn native_get(
+    cb: &mut ArboardClipboard,
+    kind: ClipboardKind,
+) -> arboard::Get<'_> {
+    #[cfg(target_os = "linux")]
+    if kind == ClipboardKind::Primary {
+        use arboard::GetExtLinux;
+        return cb.get().clipboard(arboard::LinuxClipboardKind::Primary);
+    }
+    let _ = kind;
+    cb.get()
+}
+
+fn native_set(
+    cb: &mut ArboardClipboard,
+    kind: ClipboardKind,
+) -> Result<arboard::Set<'_>, Error> {
+    if kind == ClipboardKind::Primary {
+        #[cfg(target_os = "linux")]
+        {
+            use arboard::SetExtLinux;
+            return Ok(cb.set().clipboard(arboard::LinuxClipboardKind::Primary));
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(Error::ClipboardNotSupported);
+    }
+    Ok(cb.set())
+}
+
 impl ProcessClipboard {
     pub(crate) fn formats(
         &mut self,
@@ -96,26 +207,30 @@ pub(crate) fn native_formats(
         return result;
     }
     match op {
-        Operation::List => Ok(mime::list(std::iter::once(mime::TEXT.into()))),
+        Operation::List => Ok(native_names(kind)),
         Operation::Read(names) => {
             let mut remaining = mime::MAX_BYTES;
             let mut parts = Formats::new();
             for name in names {
                 let result = if mime::is_text(&name) {
-                    get_real(cb, kind)
-                } else if name == "text/html" && kind == ClipboardKind::Clipboard {
-                    cb.get().html()
+                    get_real(cb, kind).map(String::into_bytes)
+                } else if name == HTML {
+                    native_get(cb, kind).html().map(String::into_bytes)
+                } else if name == PNG {
+                    native_get(cb, kind)
+                        .image()
+                        .and_then(|image| encode_png(image, remaining))
                 } else {
                     continue;
                 };
-                let text = match result {
+                let bytes = match result {
                     Err(Error::ContentNotAvailable | Error::ClipboardNotSupported) => continue,
                     result => result?,
                 };
                 remaining = remaining
-                    .checked_sub(text.len())
+                    .checked_sub(bytes.len())
                     .ok_or(Error::ConversionFailure)?;
-                parts.push((name, text.into_bytes().into()));
+                parts.push((name, bytes.into()));
             }
             Ok(parts)
         }
@@ -130,10 +245,12 @@ pub(crate) fn native_formats(
                     .transpose()
             };
             let text = find(mime::is_text)?;
-            if kind == ClipboardKind::Clipboard
-                && let Some(html) = find(|n| n == "text/html")?
-            {
-                cb.set().html(html, text)?;
+            // Arboard can offer HTML with plain text, or an image, but
+            // separate writes would silently replace each other.
+            if let Some(html) = find(|n| n == HTML)? {
+                native_set(cb, kind)?.html(html, text)?;
+            } else if let Some((_, data)) = parts.iter().find(|(name, _)| name == PNG) {
+                native_set(cb, kind)?.image(decode_png(data)?)?;
             } else if let Some(text) = text {
                 set_real(cb, kind, text)?;
             } else {
@@ -142,6 +259,29 @@ pub(crate) fn native_formats(
             Ok(vec![])
         }
     }
+}
+
+#[test]
+fn native_png_preserves_transparency_and_enforces_the_transfer_budget() {
+    let pixels = [1, 2, 3, 4, 5, 6, 7, 255];
+    let image = arboard::ImageData {
+        width: 2,
+        height: 1,
+        bytes: pixels.as_slice().into(),
+    };
+    let data = encode_png(image.clone(), mime::MAX_BYTES).unwrap();
+    let decoded = decode_png(&data).unwrap();
+    assert_eq!((decoded.width, decoded.height), (2, 1));
+    assert_eq!(decoded.bytes.as_ref(), pixels);
+    assert!(encode_png(image, data.len() - 1).is_err());
+    assert!(decode_png(b"invalid").is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn x11_lists_only_readable_targets() {
+    let names = x11_names("TARGETS\nUTF8_STRING\ntext/plain\ntext/html\nimage/png\nDELETE");
+    assert_eq!(names[0].1.as_ref(), b"text/plain text/html image/png");
 }
 
 #[cfg(all(target_os = "linux", feature = "wayland-data-control"))]

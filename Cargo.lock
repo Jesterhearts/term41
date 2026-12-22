@@ -605,6 +605,7 @@ version = "0.3.1"
 dependencies = [
  "arboard",
  "log",
+ "png",
  "rustix 1.1.6",
  "utils41",
  "windows-sys 0.101.0",

@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 arboard           = { version = "3.7.0", default-features = false, features = ["image-data"], optional = true }
 log.workspace     = true
+png               = { workspace = true, optional = true }
 utils41.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -17,7 +18,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Securit
 
 [features]
 default              = ["system-clipboard"]
-system-clipboard     = ["dep:arboard", "dep:rustix", "dep:windows-sys"]
+system-clipboard     = ["dep:arboard", "dep:png", "dep:rustix", "dep:windows-sys", "utils41/png"]
 wayland-data-control = ["arboard?/wayland-data-control", "dep:wl-clipboard-rs", "system-clipboard"]
 
 [lints]

@@ -416,9 +416,11 @@ an empty reply and ring the bell. These limits also apply when you allow access 
 
 OSC 5522 uses the same permissions. It accepts up to 64 MiB of decoded data across 32 formats
 (including aliases). Wayland data control and the in-memory clipboard support arbitrary MIME
-formats. Other system backends offer plain text and can also transfer HTML on the regular clipboard
-where supported. They list only plain text and use the supported representations from a mixed write.
-A write with no supported format fails. Listing formats does not prompt for access.
+formats. Other system backends transfer plain text, HTML and PNG where supported. On Linux the
+fallback backend uses `xclip` to list supported X11 targets without reading clipboard contents.
+Without target discovery it lists only plain text, but accepts explicit format requests. A mixed
+write on these backends prefers HTML with optional plain text, then PNG, then plain text. A write
+with no supported format fails. Listing formats does not prompt for access.
 
 When `CSI ? 5522 h` is active, a terminal paste sends a MIME list instead of the text, even if
 bracketed paste is active. When the desktop can verify the foreground process group and capture
