@@ -16,7 +16,7 @@ use renderer41::paint::resolve_painted_cell;
 use renderer41::paint::text_cursor;
 use renderer41::paint::visible_row_cols;
 use renderer41::text::drcs_geometry_class;
-use renderer41::text::raster_glyph_x;
+use renderer41::text::raster_terminal_glyph_x;
 use renderer41::text::raster_terminal_glyph_y;
 use renderer41::text::terminal_ink_rows;
 use terminal41::RowSnapshot;
@@ -138,7 +138,6 @@ pub(super) fn paint_backgrounds(
         let index = row.screen_row;
         let coverage = deep_image_coverage.for_row(top, bottom);
         for col in 0..visible_cols {
-            let cell_x = layout.gutter_px + col as f32 * cell_w;
             let painted = resolve_painted_cell(snap, row, index, col, block_cursor, has_wallpaper);
             if col == 0
                 && gutter_w > 0.0
@@ -162,7 +161,7 @@ pub(super) fn paint_backgrounds(
                 col,
                 &painted,
                 has_wallpaper,
-                (cell_x, cell_w, width as f32),
+                (layout.gutter_px, cell_w, width as f32),
             ) {
                 span.paint_rects((top, bottom), 255, has_wallpaper, coverage, |rect, fill| {
                     fill_rect_rgba(
@@ -242,10 +241,11 @@ pub(super) fn paint_content(
             if raster.width == 0 || raster.height == 0 {
                 continue;
             }
-            let Some(x) = raster_glyph_x(
-                glyph.col as f32 * cell_w + layout.gutter_px,
+            let Some(x) = raster_terminal_glyph_x(
+                glyph,
+                layout.gutter_px,
+                cell_w,
                 layout.cell_w,
-                glyph.layout,
                 raster.bearing_x as f32 / raster_scale[0] + glyph.x_offset,
                 0.0..raster.width as f32,
                 raster_scale[0],

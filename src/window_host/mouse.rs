@@ -1316,7 +1316,14 @@ pub(super) fn captured_selection_cell(
     {
         return None;
     }
-    let col = (x.max(0.0) as u32).saturating_sub(gutter) / cell_w.max(1);
+    let (left, pitch_x) = renderer41::layout::terminal_columns(
+        cell_w,
+        gutter,
+        snapshot.viewport_cols,
+        snapshot.on_alt_screen,
+    );
+    let col = crate::font_grid_pixel((x as u32).saturating_sub(left), pitch_x, cell_w.max(1))
+        / cell_w.max(1);
     let row = (((y.max(0.0) as u32).saturating_sub(tab_bar) as f32 + 0.5) / pitch) as u32;
     let col = col.min(snapshot.viewport_cols.saturating_sub(1));
     let display_row = row.min(snapshot.viewport_rows.saturating_sub(1));
@@ -1677,12 +1684,18 @@ fn terminal_mouse_position(
     window_height: u32,
     (x, y): (f64, f64),
 ) -> MouseReportPosition {
+    let (left, pitch_x) = renderer41::layout::terminal_columns(
+        cell_w,
+        gutter_w,
+        terminal.viewport().cols,
+        terminal.on_alt_screen(),
+    );
     mouse_report_position_from_pixels(
         x.max(0.0) as u32,
         y.max(0.0) as u32,
         cell_w,
         cell_h,
-        gutter_w,
+        (left, pitch_x),
         terminal.viewport().cols.max(1),
         terminal.viewport().rows.max(1),
         0,
@@ -1745,8 +1758,13 @@ fn mouse_report_position_on_live_scene(
     let available_h = window_height.saturating_sub(tab_bar);
     let pitch = terminal_cell_pitch(terminal, cell_h, window_height);
     let viewport = terminal.viewport();
-    if !(f64::from(gutter_w)
-        ..f64::from(gutter_w.saturating_add(cell_w.saturating_mul(viewport.cols))))
+    let (left, pitch_x) = renderer41::layout::terminal_columns(
+        cell_w,
+        gutter_w,
+        viewport.cols,
+        terminal.on_alt_screen(),
+    );
+    if !(f64::from(left)..f64::from(gutter_w.saturating_add(cell_w.saturating_mul(viewport.cols))))
         .contains(&x)
         || !(f64::from(tab_bar)
             ..f64::from(tab_bar)
@@ -1760,7 +1778,7 @@ fn mouse_report_position_on_live_scene(
         y as u32,
         cell_w,
         cell_h,
-        gutter_w,
+        (left, pitch_x),
         viewport.cols,
         viewport.rows,
         0,
@@ -2155,11 +2173,26 @@ fn pointer_hit_at(host: &WindowHost) -> PointerHit {
         PointerHit::Status
     } else if (0.0..f64::from(gutter_width.min(host.metrics.window_size.0))).contains(&pos.0)
         && (0.0..f64::from(host.metrics.window_size.1)).contains(&pos.1)
+        && !displayed_alt_screen(host)
     {
         PointerHit::Gutter
     } else {
         PointerHit::Other
     }
+}
+
+fn displayed_alt_screen(host: &WindowHost) -> bool {
+    let Some(target) = host
+        .input
+        .active_tab
+        .and_then(|tab| host.input.endpoints.get(&tab))
+    else {
+        return false;
+    };
+    if let Some(scene) = target.route.presented.lock().as_ref() {
+        return scene.snapshot.on_alt_screen;
+    }
+    target.terminal.lock().on_alt_screen()
 }
 
 pub(super) fn status_line_at_pointer(
@@ -3374,6 +3407,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn alternate_screen_uses_the_gutter_for_mouse_reports() {
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(8, 3, 100, 16, 8);
+        term.process(b"\x1b[?1049h");
+        let (_, captured) = terminal41::terminal_snapshot_buffer(&mut term.inner);
+        let (endpoint, _pty, _reader) = ready_echo_pty(tab, term.inner);
+        install_active_tab(&mut host, tab, endpoint, 12);
+        host.metrics.window_size = (76, 72);
+        host.mouse.pos = (0.0, 30.0);
+        assert!(matches!(pointer_hit_at(&host), PointerHit::Other));
+        for (x, col, pixel) in [(0, 0, 0), (8, 0, 7), (9, 1, 8), (75, 7, 63)] {
+            let hit = app_mouse_report_position_at(&mut host, f64::from(x), 30.0).unwrap();
+            assert_eq!((hit.col, hit.pixel_x), (col, pixel));
+        }
+        assert!(app_mouse_report_position_at(&mut host, 76.0, 30.0).is_none());
+        let mut processor = terminal41::TerminalProcessor::new();
+        processor.process_bytes(
+            &mut host.input.endpoints[&tab].terminal.lock(),
+            b"\x1b[?1049l",
+        );
+        assert!(matches!(pointer_hit_at(&host), PointerHit::Gutter));
+        assert!(app_mouse_report_position_at(&mut host, 0.0, 30.0).is_none());
+        // A selection can still refer to the frame from before the switch.
+        host.mouse.pos = (9.0, 30.0);
+        assert_eq!(
+            captured_selection_cell(&host, captured.output_buffer()),
+            Some((1, 0, 0))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn pty_alternate_scroll_respects_screen_tracking_and_local_overrides() {
         let (mut host, _) = headless_host();
         let tab = TabId(1);
@@ -3404,6 +3470,7 @@ mod tests {
         host.keyboard.modifiers = ModifiersState::SHIFT;
         handle_mouse_wheel(&mut host, 0.0, 1.0, false);
         host.keyboard.modifiers = ModifiersState::empty();
+        // The former gutter now belongs to column one.
         host.mouse.pos = (4.0, f64::from(tab_bar + 8));
         handle_mouse_wheel(&mut host, 0.0, 1.0, false);
         host.mouse.pos = (12.0, 2.0);
@@ -3430,7 +3497,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             read_pty_until(&mut reader, b"|", timeout),
-            b"\x1b[A\x1b[B\x1b[B\x1b[<64;1;1M\x1bOB|"
+            b"\x1b[A\x1b[B\x1b[B\x1b[A\x1b[<64;2;1M\x1bOB|"
         );
     }
 

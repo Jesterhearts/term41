@@ -334,6 +334,29 @@ pub fn glyph_x(
     raster_glyph_x(cell_left, cell_w, layout, offset, texture, 1.0)
 }
 
+/// Use the same pixel boundaries as the background for adjacent cell graphics.
+pub fn raster_terminal_glyph_x(
+    glyph: &CollectedGlyph,
+    gutter: f32,
+    pitch: f32,
+    cell_w: f32,
+    offset: f32,
+    texture: Range<f32>,
+    raster_scale: f32,
+) -> Option<(Range<f32>, Range<f32>)> {
+    let col = f32::from(glyph.col);
+    let mut left = gutter + col * pitch;
+    if glyph.layout.columns.is_none() {
+        left = pixel_edge(left) as f32;
+        if glyph.fills_cell {
+            let end = col + f32::from(glyph.cells_wide);
+            let right = pixel_edge(gutter + end * pitch) as f32;
+            return (right > left).then_some((left..right, texture));
+        }
+    }
+    raster_glyph_x(left, cell_w, glyph.layout, offset, texture, raster_scale)
+}
+
 pub fn raster_glyph_x(
     cell_left: f32,
     cell_w: f32,

@@ -260,7 +260,7 @@ fn mouse_report_position_from_pixels(
     raw_y: u32,
     cell_w: u32,
     cell_h: u32,
-    gutter_w: u32,
+    (gutter_w, pitch_x): (u32, f32),
     cols: u32,
     rows: u32,
     terminal_row_offset: u32,
@@ -271,8 +271,7 @@ fn mouse_report_position_from_pixels(
     let cols = cols.max(1);
     let rows = rows.max(1);
     let tab_bar = renderer41::layout::tab_bar_height(cell_h);
-    let pixel_x = raw_x
-        .saturating_sub(gutter_w)
+    let pixel_x = font_grid_pixel(raw_x.saturating_sub(gutter_w), pitch_x, cell_w)
         .min(cols.saturating_mul(cell_w).saturating_sub(1));
     let pixel_y = font_grid_pixel(raw_y.saturating_sub(tab_bar), pitch_y, cell_h)
         .saturating_add(terminal_row_offset.saturating_mul(cell_h))
@@ -760,7 +759,8 @@ mod tests {
     #[test]
     fn extra_pixels_preserve_columns_and_adjust_rows() {
         // After the gutter and tab bar, 43 x 65 pixels hold 4 x 3 cells.
-        let hit = |x, y| mouse_report_position_from_pixels(x, y, 10, 20, 8, 4, 3, 0, 65.0 / 3.0);
+        let hit =
+            |x, y| mouse_report_position_from_pixels(x, y, 10, 20, (8, 10.0), 4, 3, 0, 65.0 / 3.0);
         assert_eq!((hit(17, 51).col, hit(17, 51).row), (0, 0));
         assert_eq!((hit(18, 52).col, hit(18, 52).row), (1, 1));
         assert_eq!((hit(50, 94).col, hit(50, 94).row), (3, 2));
@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn mouse_position_adds_visible_terminal_row_offset() {
         assert_eq!(
-            mouse_report_position_from_pixels(28, 30, 10, 20, 8, 80, 24, 0, 20.0),
+            mouse_report_position_from_pixels(28, 30, 10, 20, (8, 10.0), 80, 24, 0, 20.0),
             MouseReportPosition {
                 col: 2,
                 row: 0,
@@ -778,7 +778,7 @@ mod tests {
             }
         );
         assert_eq!(
-            mouse_report_position_from_pixels(28, 30, 10, 20, 8, 80, 24, 3, 20.0),
+            mouse_report_position_from_pixels(28, 30, 10, 20, (8, 10.0), 80, 24, 3, 20.0),
             MouseReportPosition {
                 col: 2,
                 row: 3,

@@ -219,18 +219,21 @@ pub fn raw_blink_attrs(attrs: &[CellAttrs]) -> CellAttrs {
     blink_attrs
 }
 
-/// Fill the right margin when there is not enough room for another column.
-pub fn cell_background_width(
-    left: f32,
-    cell_width: f32,
-    surface_width: f32,
-) -> f32 {
-    let remaining = surface_width - left;
-    if remaining < 2.0 * cell_width {
-        remaining.max(0.0)
+/// Compute shared edges from the same column index so translucent cells
+/// never blend twice at a pixel center. Only the last cell fills the margin.
+fn background_edges(
+    col: u32,
+    (gutter, pitch, surface): (f32, f32, f32),
+) -> (f32, f32, f32) {
+    let x = |index: u32| gutter + index as f32 * pitch;
+    let left = x(col);
+    let edge = x(col + 1);
+    let right = if x(col + 2).round() > surface {
+        surface.max(left)
     } else {
-        cell_width
-    }
+        edge
+    };
+    (left, edge.min(right), right)
 }
 
 pub struct CellBackgroundSpan {
@@ -281,10 +284,9 @@ pub fn cell_background_spans(
     col: u32,
     painted: &PaintedCell,
     has_background_image: bool,
-    (left, cell_width, surface_width): (f32, f32, f32),
+    columns: (f32, f32, f32),
 ) -> impl Iterator<Item = CellBackgroundSpan> + use<> {
-    let right = left + cell_background_width(left, cell_width, surface_width);
-    let cursor_right = right.min(left + cell_width);
+    let (left, cursor_right, right) = background_edges(col, columns);
     let (cell_right, margin) = if painted.fill_is_block_cursor && cursor_right < right {
         let underlying = resolve_painted_cell(snap, snap_row, row, col, None, has_background_image);
         (
@@ -791,6 +793,21 @@ mod tests {
         row.cells[0] = SmolStr::new_inline("x");
         row.attrs[0] = CellAttrs::BOLD;
         row
+    }
+
+    #[test]
+    fn fractional_pitch_keeps_the_penultimate_background_inside_its_cell() {
+        for cols in [7, 120, 200, 240] {
+            let width = (cols * 8 + 12) as f32;
+            let columns = (0.0, width / cols as f32, width);
+            for col in 1..cols {
+                assert_eq!(
+                    background_edges(col - 1, columns).2,
+                    background_edges(col, columns).0
+                );
+            }
+            assert_eq!(background_edges(cols - 1, columns).2, width);
+        }
     }
 
     #[test]

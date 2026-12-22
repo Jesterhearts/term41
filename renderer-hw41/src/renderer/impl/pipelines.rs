@@ -896,15 +896,9 @@ mod tests {
                 let mut cutouts = Vec::new();
                 for col in 0..3 {
                     let painted = resolve_painted_cell(snap, row, 0, col, None, true);
-                    for span in cell_background_spans(
-                        snap,
-                        row,
-                        0,
-                        col,
-                        &painted,
-                        true,
-                        (col as f32 * 2.0, 2.0, 7.0),
-                    ) {
+                    for span in
+                        cell_background_spans(snap, row, 0, col, &painted, true, (0.0, 2.0, 7.0))
+                    {
                         let color = renderer41::paint::background_paint(span.color, opacity, true);
                         push_rect(
                             span.left,

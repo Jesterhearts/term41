@@ -199,6 +199,8 @@ pub(super) fn build_render_geometry(
     }
     let mut geometry = RenderGeometry::default();
     let chrome_layout = FrameLayout {
+        // Dialog fit checks and open menus use the window's input geometry.
+        gutter_px: renderer.gutter_width_px(font_system.cell_width) as f32,
         cell_w: font_system.cell_width as f32,
         cell_h: font_system.cell_height as f32,
         ..*layout
@@ -359,14 +361,14 @@ pub(super) fn build_render_geometry(
         );
     }
 
-    if layout.gutter_px > 0.0
+    if chrome_layout.gutter_px > 0.0
         && let Some(popup) = chrome.gutter_popup
     {
         render_gutter_popup(
             renderer,
             font_system,
             popup,
-            layout.gutter_px,
+            chrome_layout.gutter_px,
             chrome_layout.cell_w,
             chrome_layout.cell_h,
             layout.tab_bar_h,

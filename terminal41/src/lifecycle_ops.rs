@@ -632,7 +632,7 @@ fn physical_image_reaches_viewport(
             .resized_rect(
                 (source.image.width, source.image.height),
                 (image.cell_y_offset, image.display_height),
-                row_pitch,
+                (cell_width as f32, row_pitch),
             )
             .map(|(x, y, width, height, crop)| (x, y, width, height - crop)),
         (Some(crate::ImageCellFit::Kitty { .. }), _) => image.kitty_rect(cell_width, row_pitch),

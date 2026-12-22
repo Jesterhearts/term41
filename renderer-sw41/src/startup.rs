@@ -765,8 +765,8 @@ fn paint_frame(
     } = chrome;
     let cell_w = font_system.cell_width as i32;
     let cell_h = font_system.cell_height as i32;
-    let gutter_w = if gutter_enabled {
-        compute_gutter_width(font_system.cell_width) as i32
+    let gutter = if gutter_enabled {
+        compute_gutter_width(font_system.cell_width)
     } else {
         0
     };
@@ -778,13 +778,8 @@ fn paint_frame(
         gutter_popup,
         command_editor,
     );
-    let mut layout = FrameLayout::for_snapshot(
-        font_system,
-        gutter_w as u32,
-        !tabs.is_empty(),
-        size.height,
-        snap,
-    );
+    let mut layout =
+        FrameLayout::for_snapshot(font_system, gutter, !tabs.is_empty(), size.height, snap);
     layout.block_y_offset = frame.block_y_offset_rows as f32 * layout.cell_h;
     let images = order_image_layers(&mut frame.visible_images, &layout);
 
@@ -859,7 +854,7 @@ fn paint_frame(
         frame.rapid_blink_off,
     );
 
-    if gutter_w > 0 {
+    if layout.gutter_px > 0.0 {
         paint_gutter_markers(buffer, width, height, &frame.snap, &layout);
     }
     rows::paint_cursor_overlay(buffer, &row_paint, cursor.as_ref());
@@ -891,6 +886,8 @@ fn paint_frame(
     });
 
     let chrome_layout = FrameLayout {
+        // Dialog fit checks and open menus use the window's input geometry.
+        gutter_px: gutter as f32,
         cell_w: cell_w as f32,
         cell_h: cell_h as f32,
         ..layout
@@ -952,7 +949,7 @@ fn paint_frame(
     {
         overlay_painter.paint(tooltip, &layout);
     }
-    if gutter_w > 0
+    if gutter > 0
         && let Some(popup) = chrome.gutter_popup
     {
         paint_gutter_popup(
@@ -963,7 +960,7 @@ fn paint_frame(
             width,
             height,
             popup,
-            gutter_w,
+            gutter as i32,
             cell_w,
             cell_h,
             tab_bar_h,
@@ -2593,6 +2590,48 @@ mod tests {
         {
             assert_eq!(scanline, &[expected; WIDTH], "scanline {y}");
         }
+    }
+
+    #[test]
+    fn alternate_screen_reverse_video_starts_at_the_window_edge() {
+        let mut fonts = FontSystem::embedded(16.0, 1);
+        fonts.cell_width = 8;
+        fonts.cell_height = 16;
+        let mut snap = test_snapshot(8, 2, &[0, 1]);
+        snap.on_alt_screen = true;
+        snap.cursor = None;
+        snap.palette.bg = Srgb::new(0, 0, 0);
+        let row = Arc::make_mut(&mut snap.rows[0]);
+        row.attrs[0] = CellAttrs::REVERSE;
+        row.fg[0] = Srgb::new(255, 0, 0);
+        row.fg_source[0] = terminal41::ColorSource::Direct;
+        let blocks = Arc::make_mut(&mut snap.rows[1]);
+        blocks.cells.fill("\u{2588}".into());
+        blocks.fg.fill(Srgb::new(0, 255, 0));
+        blocks.fg_source.fill(terminal41::ColorSource::Direct);
+
+        // Eight columns share the 12 gutter pixels, giving a pitch of 9.5.
+        let mut pixels = vec![0; 76 * 32];
+        paint_frame(
+            &mut pixels,
+            winit::dpi::PhysicalSize::new(76, 32),
+            &mut fonts,
+            &mut GlyphCache::new(),
+            &mut TerminalFrameCache::default(),
+            build_startup_frame(snap, Vec::new(), 0, Duration::ZERO),
+            TerminalFrameMode::Live,
+            Instant::now(),
+            true,
+            None,
+            None,
+            &Overlays::default().resolve(),
+            StartupChrome::default(),
+        );
+        for line in pixels[..76 * 16].as_chunks::<76>().0 {
+            assert_eq!(line[..9], [0xff0000; 9]);
+            assert_eq!(line[9..], [0; 67]);
+        }
+        assert!(pixels[76 * 16..].iter().all(|&pixel| pixel == 0x00ff00));
     }
 
     #[test]

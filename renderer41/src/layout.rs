@@ -37,6 +37,22 @@ pub fn compute_gutter_width(cell_width: u32) -> u32 {
     (cell_width / 3).max(12)
 }
 
+/// Share the primary screen's gutter across alternate screen columns so
+/// switching screens does not resize the PTY or reflow the primary screen.
+pub fn terminal_columns(
+    cell_width: u32,
+    gutter: u32,
+    cols: u32,
+    on_alt_screen: bool,
+) -> (u32, f32) {
+    let width = cell_width.max(1) as f32;
+    if on_alt_screen {
+        (0, width + gutter as f32 / cols.max(1) as f32)
+    } else {
+        (gutter, width)
+    }
+}
+
 pub fn tab_bar_height(cell_height: u32) -> u32 {
     cell_height.saturating_add(cell_height.div_ceil(2))
 }
@@ -249,7 +265,7 @@ impl FrameLayout {
                 fit.resized_rect(
                     (source_w, source_h),
                     (image.cell_y_offset, image.display_height),
-                    self.cell_h,
+                    (self.cell_w, self.cell_h),
                 )
                 .unwrap_or(unfitted)
             }
@@ -298,7 +314,14 @@ impl FrameLayout {
         window_height: u32,
         snap: &TermSnapshot,
     ) -> Self {
+        let (gutter, pitch) = terminal_columns(
+            fonts.cell_width,
+            gutter,
+            snap.viewport_cols,
+            snap.on_alt_screen,
+        );
         let mut layout = Self::new(fonts, gutter, tab_bar_visible, window_height);
+        layout.cell_w = pitch;
         layout.cell_h =
             Self::snapshot_row_pitch(fonts.cell_height, tab_bar_visible, window_height, snap);
         layout.sticky_prompt_at_top = has_sticky_prompt_at_top(snap);
@@ -869,6 +892,30 @@ mod image_tests {
             assert_eq!(
                 layout(8.0, pitch).image_rect(&image(&term)),
                 rect,
+                "{dimensions}"
+            );
+        }
+    }
+
+    #[test]
+    fn fractional_columns_refit_iterm_cell_widths_but_keep_pixel_widths() {
+        for (dimensions, expected) in [
+            (
+                "width=6;height=3;preserveAspectRatio=0",
+                (0.0, 0.0, 57.0, 48.0),
+            ),
+            ("width=6;height=3", (4.5, 0.0, 48.0, 48.0)),
+            (
+                "width=6;height=32px;preserveAspectRatio=0",
+                (0.0, 0.0, 57.0, 32.0),
+            ),
+            ("width=48px;height=3", (0.0, 0.0, 48.0, 48.0)),
+        ] {
+            let mut term = TestTerm::new(8, 4, 0, 16, 8);
+            place(&mut term, dimensions);
+            assert_eq!(
+                layout(9.5, 16.0).image_rect(&image(&term)),
+                expected,
                 "{dimensions}"
             );
         }

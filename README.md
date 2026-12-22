@@ -779,6 +779,7 @@ cursor_shape = "block"
 cursor_blink = true
 bell = "off"
 
+# Alternate screens share the gutter space across the existing columns.
 gutter = true
 status_line = "indicator" # "off" or "indicator"
 

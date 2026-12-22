@@ -356,17 +356,20 @@ impl ItermPlacementGeometry {
     ) -> Option<ItermCellFit> {
         use image41::iterm::Dimension;
 
+        let relative_width = matches!(self.width, Dimension::Cells(_) | Dimension::Percent(_));
         let rows = match self.height {
             Dimension::Cells(rows) => Some(rows),
-            Dimension::Auto
-                if self.preserve_aspect
-                    && matches!(self.width, Dimension::Cells(_) | Dimension::Percent(_)) =>
-            {
-                None
-            }
+            _ if relative_width => None,
             _ => return None,
         };
         Some(ItermCellFit {
+            relative_width,
+            nominal_cell_width: cell_width,
+            fixed_height: if rows.is_none() {
+                Self::bound(self.height, cell_height, self.viewport_size.1)?
+            } else {
+                None
+            },
             width: Self::bound(self.width, cell_width, self.viewport_size.0)?,
             available_width: self.available_width.to_pixels(cell_width, 0)?,
             rows,
@@ -1200,6 +1203,9 @@ impl ImageCellFit {
 
 #[derive(Debug, Clone, Copy)]
 pub struct ItermCellFit {
+    pub relative_width: bool,
+    pub nominal_cell_width: u32,
+    pub fixed_height: Option<u32>,
     pub width: Option<u32>,
     pub available_width: u32,
     pub rows: Option<u32>,
@@ -1210,20 +1216,32 @@ pub struct ItermCellFit {
 }
 
 impl ItermCellFit {
-    /// Returns the fitted pixel rectangle and top crop when the row pitch
-    /// changes the iTerm layout.
+    /// Returns the fitted pixel rectangle and top crop when the displayed
+    /// cell pitches change the iTerm layout.
     pub fn resized_rect(
         self,
         (source_width, source_height): (u32, u32),
         (y_offset, display_height): (u32, u32),
-        row_pitch: f32,
+        (column_pitch, row_pitch): (f32, f32),
     ) -> Option<(f32, f32, f32, f32, f32)> {
         let nominal_pitch = self.nominal_cell_height as f32;
-        if !(row_pitch < nominal_pitch || (self.rows.is_some() && row_pitch > nominal_pitch)) {
+        let width_scale = if self.relative_width {
+            column_pitch / self.nominal_cell_width.max(1) as f32
+        } else {
+            1.0
+        };
+        let refit_rows = self.fixed_height.is_none()
+            && (self.rows.is_some() || self.preserve_aspect)
+            && (row_pitch < nominal_pitch || (self.rows.is_some() && row_pitch > nominal_pitch));
+        if width_scale == 1.0 && !refit_rows {
             return None;
         }
 
-        let box_h = self.rows.map(|rows| rows as f32 * row_pitch);
+        let box_h = self
+            .rows
+            .map(|rows| rows as f32 * row_pitch)
+            .or(self.fixed_height.map(|h| h as f32))
+            .or_else(|| (!self.preserve_aspect).then_some(display_height as f32));
         let source_width = source_width.max(1) as f32;
         let aspect = source_width / source_height.max(1) as f32;
         let natural_w = box_h
@@ -1231,8 +1249,8 @@ impl ItermCellFit {
             .map_or(source_width, |height| height * aspect);
         let box_w = self
             .width
-            .map_or(natural_w, |width| width as f32)
-            .min(self.available_width as f32);
+            .map_or(natural_w, |width| width as f32 * width_scale)
+            .min(self.available_width as f32 * width_scale);
         let crop_fraction = self
             .crop
             .map_or(0.0, |(clipped, full)| clipped as f32 / full as f32);

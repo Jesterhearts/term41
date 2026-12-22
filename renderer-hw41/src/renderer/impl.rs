@@ -1369,7 +1369,7 @@ impl Renderer {
                 surface_width: self.surface_config.width,
             },
             geometry: consent_geometry,
-            gutter: layout.gutter_px,
+            gutter: self.gutter_width_px(font_system.cell_width) as f32,
             dialog_text_complete,
         });
         self.present_pending()

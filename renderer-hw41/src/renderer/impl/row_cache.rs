@@ -20,7 +20,7 @@ use renderer41::paint::blink_animation_enabled;
 use renderer41::paint::cell_background_spans;
 use renderer41::paint::raw_blink_attrs;
 use renderer41::row_cache::RowChanges;
-use renderer41::text::raster_glyph_x;
+use renderer41::text::raster_terminal_glyph_x;
 use renderer41::text::raster_terminal_glyph_y;
 use renderer41::text::terminal_ink_rows;
 use terminal41::RowSnapshot;
@@ -484,7 +484,11 @@ fn append_row_geometry(
             col,
             &painted,
             has_wallpaper,
-            (x, effective_cell_w, renderer.surface_config.width as f32),
+            (
+                layout.gutter_px,
+                effective_cell_w,
+                renderer.surface_config.width as f32,
+            ),
         ) {
             span.paint_rects(
                 (y, nominal_bottom),
@@ -745,10 +749,11 @@ fn append_row_glyphs(
         let sy = slot.y();
         let sw = slot.width();
         let sh = slot.height();
-        let Some((glyph_x, atlas_x)) = raster_glyph_x(
-            glyph.col as f32 * effective_cell_w + layout.gutter_px,
+        let Some((glyph_x, atlas_x)) = raster_terminal_glyph_x(
+            &glyph,
+            layout.gutter_px,
+            effective_cell_w,
             layout.cell_w,
-            glyph.layout,
             slot.bearing_x as f32 / raster_scale[0] + glyph.x_offset,
             sx as f32..(sx + sw) as f32,
             raster_scale[0],
