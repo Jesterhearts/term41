@@ -270,7 +270,7 @@ pub(super) fn resize_page_grid(
     // Page starts and cursor rows address fixed slots. Reflowing or trimming
     // the grid as scrollback would shift those slots and could discard pages.
     if new_cols != old_cols {
-        resize_fixed_rows(&mut screen.grid, new_cols);
+        resize_fixed_rows(&mut screen.grid, 0, new_cols);
     }
     let view_changed = logical_view(screen) != old_view;
     let resize_cursor = |mut cursor: grid::Cursor| {
@@ -295,10 +295,11 @@ pub(super) fn resize_page_grid(
 
 pub(super) fn resize_fixed_rows(
     grid: &mut grid::Grid,
+    first_row: usize,
     new_cols: u32,
 ) {
-    grid::sized::erase_outside_size(grid, new_cols as usize, u32::MAX);
-    for row in grid.rows.iter_mut() {
+    grid::sized::erase_outside_size(grid, first_row, new_cols as usize, u32::MAX);
+    for row in grid.rows.iter_mut().skip(first_row) {
         let cols = row.line_attr.display_cols(row.len());
         let new_display_cols = row.line_attr.display_cols(new_cols);
         if new_cols < row.len() && row.has_wide_cells {

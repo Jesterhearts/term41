@@ -582,8 +582,12 @@ in a tooltip. term41 does not use the name as a local path.
 - copy/paste, primary selection, hyperlink opening, and image paste as wallpaper
 - closing a window with multiple live sessions requires confirmation
 
-On `?1049h` the alternate screen starts at the primary cursor position. Use `CSI H` to start at the
-top left. Smooth scroll mode (`?4`) paces live output at scroll boundaries. It skips delays during
+Modes `?47` and `?1047` carry the visible cursor position across screen switches in both directions.
+Mode `?1049` starts at the primary cursor position and restores the saved position on return. Use
+`CSI H` to start at the top left. With autowrap disabled, narrowing the window clips live rows while
+scrollback still reflows.
+
+Smooth scroll mode (`?4`) paces live output at scroll boundaries. It skips delays during
 synchronized updates and large output bursts. It does not interpolate pixel positions.
 
 `CSI 19 t` reports the monitor size in whole cells when available. `CSI 8 ; rows ; columns t`

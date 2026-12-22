@@ -38,7 +38,7 @@ pub(crate) fn resize_screen(
 ) {
     screen.grapheme_continuation = false;
     resize_status_line(screen, new_cols);
-    grid::sized::erase_outside_size(&mut screen.grid, usize::MAX, new_rows);
+    grid::sized::erase_outside_size(&mut screen.grid, 0, usize::MAX, new_rows);
     screen.archive.erase_unfit_sized_text(new_rows);
 
     let old_viewport = Viewport {
@@ -248,7 +248,9 @@ fn resize_without_autowrap(
     // Keep the application grid out of history reflow. A text block
     // crossing the boundary cannot survive two different width policies.
     grid::sized::erase_split_at(grid, visible_start);
-    let mut live = grid.rows.split_off(visible_start).into();
+    // Erasing sized text records selection edits using full grid indices.
+    super::page_memory::resize_fixed_rows(grid, visible_start, new_cols);
+    let mut live = grid.rows.split_off(visible_start);
     let mut history_positions: Vec<_> = positions
         .iter()
         .copied()
@@ -257,9 +259,6 @@ fn resize_without_autowrap(
     let before = grid.total_popped;
     grid::reflow_rows(grid, new_cols, &mut history_positions, max_rows);
     let new_start = grid.rows.len() + (grid.total_popped - before);
-    std::mem::swap(&mut live, &mut grid.rows);
-    super::page_memory::resize_fixed_rows(grid, new_cols);
-    std::mem::swap(&mut live, &mut grid.rows);
     grid.rows.append(&mut live);
     let mut history = history_positions.into_iter();
     for position in positions {
@@ -363,6 +362,44 @@ mod tests {
         term.resize(8, 3);
         assert_eq!(term.row_text(0), "abcY    ");
         assert_eq!(term.row_text(1), "xyz     ");
+    }
+
+    #[test]
+    fn clipping_sized_text_does_not_mark_selected_history_as_edited() {
+        use crate::selection::Selection;
+        use crate::selection::SelectionMode;
+        use crate::selection::SelectionPoint;
+
+        let mut term = TestTerm::new(8, 3, 20, 16, 8);
+        term.process(b"keep\r\nlive\r\nxyz\r\n\x1b[?7l\x1b[1;4H\x1b]66;w=4;X\x07");
+        let grid = &mut term.active.grid;
+        assert!(!grid.rows[1].sized_text.is_empty());
+        let anchor = SelectionPoint { row: 0, col: 0 };
+        grid.watch_selection(
+            Some(Selection {
+                anchor,
+                head: SelectionPoint { row: 0, col: 3 },
+                mode: SelectionMode::Char,
+                rendered: false,
+                origin: anchor,
+            }),
+            0,
+        );
+        super::resize_without_autowrap(grid, 1, 4, 23, &mut []);
+        assert!(grid.rows[1].sized_text.is_empty());
+        assert!(!grid.selection_text_changed());
+    }
+
+    #[test]
+    fn no_wrap_history_trim_keeps_live_image_and_cursor_aligned() {
+        let mut term = TestTerm::new(8, 3, 1, 16, 8);
+        term.process(b"history!\r\n\x1b[?7labcdefgh\r\nxyz\r\n");
+        let id = place_test_image(&mut term, 2, 2, 1);
+        term.resize(4, 3);
+        assert_eq!(term.active.grid.rows[0].cells.concat(), "ory!");
+        assert_eq!(term.cursor(), (2, 0));
+        let image = &term.active.images[&id];
+        assert_eq!((image.row, image.col), (2, 2));
     }
 
     #[test]

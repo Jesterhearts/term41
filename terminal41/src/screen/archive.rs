@@ -280,7 +280,7 @@ impl CommandArchive {
                 .watched_selection
                 .as_ref()
                 .is_some_and(|selection| selects_unfit_text(block, base, selection, new_rows));
-            grid::sized::erase_outside_size(&mut block.grid, usize::MAX, new_rows);
+            grid::sized::erase_outside_size(&mut block.grid, 0, usize::MAX, new_rows);
             base += command_block_rendered_rows_len(block) as u64 + 1;
         }
     }

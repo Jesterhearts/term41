@@ -67,10 +67,11 @@ pub(crate) fn erase_split_at(
 
 pub(crate) fn erase_outside_size(
     grid: &mut Grid,
+    first_row: usize,
     cols: usize,
     rows: u32,
 ) {
-    for row in 0..grid.rows.len() {
+    for row in first_row..grid.rows.len() {
         while let Some(slice) = grid.rows[row]
             .sized_text
             .iter()
