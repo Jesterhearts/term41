@@ -147,7 +147,7 @@ the same session.
 
 | Area                                           | Status      | Notes                                                                                             |
 | ---------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------- |
-| OSC 0 / OSC 2 titles                           | Supported   | Common xterm-compatible title updates.                                                            |
+| OSC 0 / OSC 1 / OSC 2 titles                   | Supported   | OSC 1 stores the icon name, OSC 2 sets the window title, and OSC 0 sets both.                     |
 | OSC 4 / OSC 10 / OSC 11 / OSC 12 colors        | Supported   | Indexed, default, and cursor color queries, updates, and xterm-compatible resets.                 |
 | OSC 7 current directory                        | Supported   | Stored as untrusted metadata.                                                                     |
 | OSC 8 hyperlinks                               | Supported   | Hyperlinks attach to terminal cells.                                                              |

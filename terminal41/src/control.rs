@@ -103,6 +103,10 @@ impl<'a> ControlState<'a> {
         self.protocol.paste_grant = None;
         self.kitty_chunked.clear();
         *self.screen_epoch = self.screen_epoch.wrapping_add(1);
+        self.metadata.current_title = None;
+        self.metadata.title_stack.clear();
+        self.metadata.icon_title = None;
+        self.metadata.icon_title_stack.clear();
         crate::parser::apply_hard_reset_state()
             .screen(self.screens.active)
             .stash(self.screens.stash)
@@ -113,8 +117,6 @@ impl<'a> ControlState<'a> {
             .default_cursor_style(self.cursor.default)
             .cursor_style(self.cursor.current)
             .saved_alt_cursor_style(self.cursor.saved_alt)
-            .current_title(&mut self.metadata.current_title)
-            .title_stack(&mut self.metadata.title_stack)
             .saved_modes(self.saved_modes)
             .current_prompt_row(&mut self.metadata.current_prompt_row)
             .shell_integration_phase(&mut self.metadata.shell_integration_phase)

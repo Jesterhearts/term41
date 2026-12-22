@@ -197,6 +197,25 @@ impl CommandMetas {
     }
 }
 
+/// OSC 0/1/2 and the second parameter of CSI 22/23 t use the same targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TitleTarget {
+    Both,
+    Icon,
+    Window,
+}
+
+impl TitleTarget {
+    pub(crate) fn parse(value: u16) -> Option<Self> {
+        match value {
+            0 => Some(Self::Both),
+            1 => Some(Self::Icon),
+            2 => Some(Self::Window),
+            _ => None,
+        }
+    }
+}
+
 /// Shell/app metadata derived from OSC and window-title sequences.
 #[derive(Debug, Default)]
 pub struct TerminalMetadata {
@@ -208,7 +227,10 @@ pub struct TerminalMetadata {
     pub user_vars: HashMap<String, String>,
     /// Title last reported by the foreground app via OSC 0 / OSC 2.
     pub current_title: Option<String>,
-    /// xterm title stack. CSI 22;0 t pushes, CSI 23;0 t pops.
+    /// Icon name reported via OSC 0 or OSC 1.
+    pub icon_title: Option<String>,
+    pub(crate) icon_title_stack: Vec<Option<String>>,
+    /// Window title stack for CSI 22/23 t.
     pub title_stack: Vec<Option<String>>,
     /// Absolute row index of the most recent OSC 133 `A` (prompt-start) mark.
     pub current_prompt_row: Option<u64>,

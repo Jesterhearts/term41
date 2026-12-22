@@ -42,6 +42,8 @@ mod kitty_color;
 pub(crate) mod kitty_transfer;
 pub(crate) mod shell_integration;
 pub(crate) use shell_integration::ShellPromptTrust;
+
+use crate::metadata::TitleTarget;
 mod title;
 
 // -- OSC command numbers ------------------------------------------------------
@@ -79,7 +81,7 @@ pub enum OscCommand {
 #[derive(Debug, PartialEq)]
 enum ParsedOscAction<'a> {
     Unsupported,
-    SetTitle(Option<&'a str>),
+    SetTitle(TitleTarget, Option<&'a str>),
     SetDirectory(DirectoryAction),
     SetHyperlink(HyperlinkAction<'a>),
     ColorControl(ColorControlAction),
@@ -215,8 +217,9 @@ fn parse_osc_with_permissions<'a>(
             })
         }
         OscCommand::SetIconAndTitle | OscCommand::SetIcon | OscCommand::SetTitle => {
-            osc41::parse_title(rest)
-                .map(ParsedOscAction::SetTitle)
+            TitleTarget::parse(cmd as u16)
+                .zip(osc41::parse_title(rest))
+                .map(|(target, title)| ParsedOscAction::SetTitle(target, title))
                 .unwrap_or(ParsedOscAction::Unsupported)
         }
         OscCommand::SetDirectory => directory::parse_file_uri(rest)
@@ -383,7 +386,7 @@ fn apply_parsed_osc(
             crate::control::ControlState::new(terminal),
             effects,
         ),
-        SetTitle(title) => title::apply(title, &mut metadata.current_title),
+        SetTitle(target, title) => title::apply(target, title, metadata),
         SetDirectory(action)
         | VscodeShellIntegration(VscodeShellIntegrationAction::SetDirectory(action)) => {
             directory::apply(
@@ -1107,7 +1110,7 @@ mod tests {
     fn osc_parse_maps_title_semantically() {
         assert!(matches!(
             parse_osc(b"2;term41"),
-            ParsedOscAction::SetTitle(Some("term41"))
+            ParsedOscAction::SetTitle(TitleTarget::Window, Some("term41"))
         ));
     }
 
@@ -1115,7 +1118,7 @@ mod tests {
     fn osc_parse_maps_icon_title_semantically() {
         assert!(matches!(
             parse_osc(b"1;term41"),
-            ParsedOscAction::SetTitle(Some("term41"))
+            ParsedOscAction::SetTitle(TitleTarget::Icon, Some("term41"))
         ));
     }
 
@@ -1609,13 +1612,11 @@ mod tests {
     }
 
     #[test]
-    fn osc_1_sets_shared_title() {
+    fn osc_1_sets_only_the_icon_title() {
         let mut term = osc_terminal_with_clipboard();
         dispatch_osc(&mut term, b"1;icon-name-only");
-        assert_eq!(
-            term.metadata.current_title.as_deref(),
-            Some("icon-name-only")
-        );
+        assert_eq!(term.metadata.icon_title.as_deref(), Some("icon-name-only"));
+        assert!(term.metadata.current_title.is_none());
     }
 
     // ---- OSC 4 / OSC 10 / OSC 11 color controls ----
@@ -2617,6 +2618,26 @@ mod process_tests {
         assert!(term.active.current_hyperlink.is_some());
         term.process(b"\x1b]8;;\x1b\\");
         assert!(term.active.current_hyperlink.is_none());
+    }
+
+    #[test]
+    fn icon_and_window_titles_have_independent_stacks() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b]0;both\x07\x1b[22t\x1b]1;icon\x07");
+        assert_eq!(term.metadata.current_title.as_deref(), Some("both"));
+        term.process(b"\x1b]2;window\x07\x1b[22;1t\x1b]1;\x07");
+        assert_eq!(term.metadata.icon_title, None);
+        term.process(b"\x1b[23;1t\x1b[23;3t");
+        assert_eq!(term.metadata.icon_title.as_deref(), Some("icon"));
+        assert_eq!(term.metadata.current_title.as_deref(), Some("window"));
+        term.process(b"\x1b[23;2t");
+        assert_eq!(term.metadata.current_title.as_deref(), Some("both"));
+        assert_eq!(term.metadata.icon_title.as_deref(), Some("icon"));
+        term.process(b"\x1b[23;0t");
+        assert_eq!(term.metadata.icon_title.as_deref(), Some("both"));
+        term.process(b"\x1b[22t\x1bc\x1b[23t");
+        assert_eq!(term.metadata.current_title, None);
+        assert_eq!(term.metadata.icon_title, None);
     }
 
     #[test]

@@ -12,6 +12,7 @@ use crate::conformance;
 use crate::cursor::DecCusr;
 use crate::dispatch::PendingApplication;
 use crate::io::keyboard::handle_kitty_keyboard_groups;
+use crate::metadata::TitleTarget;
 use crate::mode;
 use crate::parser::BorrowedParams;
 use crate::parser::CursorMove;
@@ -190,11 +191,17 @@ fn parse_main_plain_csi<'a>(
                     }
                     WinManipulationAction::RequestGrid
                     | WinManipulationAction::ReportScreenSize => ParsedCsiAction::Unsupported,
-                    WinManipulationAction::TitlePush => {
-                        ParsedCsiAction::Main(MainCsiAction::PushTitle)
-                    }
-                    WinManipulationAction::TitlePop => {
-                        ParsedCsiAction::Main(MainCsiAction::PopTitle)
+                    WinManipulationAction::TitlePush | WinManipulationAction::TitlePop => {
+                        let Some(target) = TitleTarget::parse(nth_group_param(&params, 1, 0))
+                            .filter(|_| params.len() <= 2)
+                        else {
+                            return ParsedCsiAction::Unsupported;
+                        };
+                        ParsedCsiAction::Main(if matches!(ps, WinManipulationAction::TitlePush) {
+                            MainCsiAction::PushTitle(target)
+                        } else {
+                            MainCsiAction::PopTitle(target)
+                        })
                     }
                     WinManipulationAction::ReportPixels => {
                         ParsedCsiAction::Main(MainCsiAction::ReportPixelSize)
@@ -534,6 +541,8 @@ fn apply_main_csi(
     let crate::metadata::TerminalMetadata {
         title_stack,
         current_title,
+        icon_title,
+        icon_title_stack,
         ..
     } = metadata;
     let crate::TerminalEffects {
@@ -571,13 +580,24 @@ fn apply_main_csi(
                 }
             }
         }
-        MainCsiAction::PushTitle if title_stack.len() < 16 => {
-            title_stack.push(current_title.clone());
+        MainCsiAction::PushTitle(target) => {
+            if target != TitleTarget::Icon && title_stack.len() < 16 {
+                title_stack.push(current_title.clone());
+            }
+            if target != TitleTarget::Window && icon_title_stack.len() < 16 {
+                icon_title_stack.push(icon_title.clone());
+            }
         }
-        MainCsiAction::PushTitle => {}
-        MainCsiAction::PopTitle => {
-            if let Some(title) = title_stack.pop() {
+        MainCsiAction::PopTitle(target) => {
+            if target != TitleTarget::Icon
+                && let Some(title) = title_stack.pop()
+            {
                 *current_title = title;
+            }
+            if target != TitleTarget::Window
+                && let Some(title) = icon_title_stack.pop()
+            {
+                *icon_title = title;
             }
         }
         MainCsiAction::ReportPixelSize => {
@@ -1046,8 +1066,8 @@ pub(crate) fn csi_preparation(action: &ParsedCsiAction<'_>) -> CsiPreparation {
             | MainCsiAction::EraseChars { .. } => CancelWrap,
             MainCsiAction::ReportPrimaryDeviceAttrs
             | MainCsiAction::DeviceStatusReport { .. }
-            | MainCsiAction::PushTitle
-            | MainCsiAction::PopTitle
+            | MainCsiAction::PushTitle(_)
+            | MainCsiAction::PopTitle(_)
             | MainCsiAction::ReportPixelSize
             | MainCsiAction::ReportCellSize
             | MainCsiAction::ReportTextSize

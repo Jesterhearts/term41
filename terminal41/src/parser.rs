@@ -300,8 +300,8 @@ pub(super) enum MainCsiAction<'a> {
     DeviceStatusReport {
         selector: u16,
     },
-    PushTitle,
-    PopTitle,
+    PushTitle(crate::metadata::TitleTarget),
+    PopTitle(crate::metadata::TitleTarget),
     ReportPixelSize,
     ReportCellSize,
     ReportTextSize,
@@ -571,8 +571,6 @@ pub(crate) fn apply_hard_reset_state(
     default_cursor_style: CursorStyle,
     cursor_style: &mut CursorStyle,
     saved_alt_cursor_style: &mut Option<CursorStyle>,
-    current_title: &mut Option<String>,
-    title_stack: &mut Vec<Option<String>>,
     saved_modes: &mut std::collections::HashMap<mode::PrivateMode, bool>,
     current_prompt_row: &mut Option<u64>,
     shell_integration_phase: &mut ShellIntegrationPhase,
@@ -664,8 +662,6 @@ pub(crate) fn apply_hard_reset_state(
     *kitty_keyboard = KittyKeyboardState::new();
     *cursor_style = default_cursor_style;
     *saved_alt_cursor_style = None;
-    *current_title = None;
-    title_stack.clear();
     saved_modes.clear();
     *current_prompt_row = None;
     *shell_integration_phase = ShellIntegrationPhase::None;
