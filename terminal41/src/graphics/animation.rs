@@ -97,7 +97,8 @@ pub(super) fn finish_frame(
     pending_output: &mut Vec<u8>,
 ) {
     let Some(image) = decoded else {
-        send_kitty_response(cmd, id, false, "EINVAL", c1_mode, pending_output);
+        let error = super::kitty_decode_error(cmd, access.terminal().protocol.limits);
+        send_kitty_response(cmd, id, false, error, c1_mode, pending_output);
         return;
     };
     let terminal = access.terminal();

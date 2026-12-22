@@ -620,7 +620,7 @@ pub(crate) fn apply_decoded_kitty_file_request(
                 &cmd,
                 response_image_id(&cmd),
                 false,
-                "EINVAL",
+                super::kitty_decode_error(&cmd, limits),
                 request.c1_mode,
                 pending_output,
             );
@@ -1643,7 +1643,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn kitty_file_payload_obeys_payload_byte_limit_after_approval() {
+    fn kitty_file_reports_insufficient_pixel_storage_after_approval() {
         let path = write_temp_payload("limit.rgba", &[1, 2, 3, 4]);
         let mut term = TestTerm::new_80x24();
         settings::set_terminal_limits(
@@ -1659,7 +1659,7 @@ pub(super) mod tests {
         let effects = term.inner.apply_kitty_file_request(request);
         term.effects.extend(effects);
 
-        assert_eq!(term.take_pending_output(), b"\x1b_Gi=7;EINVAL\x1b\\");
+        assert_eq!(term.take_pending_output(), b"\x1b_Gi=7;ENOMEM\x1b\\");
 
         let _ = std::fs::remove_file(path);
     }

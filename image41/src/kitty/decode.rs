@@ -506,7 +506,8 @@ fn decode_rgba(
     Some(DecodedImage::single_frame(width, height, data))
 }
 
-pub(crate) fn rgba_bytes(
+/// Bytes needed for decoded RGBA pixels, or `None` on size overflow.
+pub fn rgba_bytes(
     width: u32,
     height: u32,
 ) -> Option<usize> {

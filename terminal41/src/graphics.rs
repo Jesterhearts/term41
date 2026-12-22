@@ -405,6 +405,23 @@ fn store_kitty_image(
     result
 }
 
+fn kitty_decode_error(
+    cmd: &image41::kitty::KittyCommand,
+    limits: TerminalLimits,
+) -> &'static str {
+    // Only raw formats take their dimensions from the command. PNG
+    // dimensions come from the file and cannot be inferred here.
+    if matches!(cmd.format, 24 | 32)
+        && matches!(cmd.compression, 0 | b'z')
+        && image41::kitty::rgba_bytes(cmd.width, cmd.height)
+            .is_some_and(|bytes| bytes > kitty_decode_limit(cmd, limits))
+    {
+        "ENOMEM"
+    } else {
+        "EINVAL"
+    }
+}
+
 fn kitty_decode_limit(
     cmd: &image41::kitty::KittyCommand,
     limits: TerminalLimits,
@@ -696,7 +713,14 @@ fn handle_kitty_query(
     }
     match decoded {
         Some(_) => send_kitty_response(cmd, id, true, "", c1_mode, pending_output),
-        None => send_kitty_response(cmd, id, false, "EINVAL", c1_mode, pending_output),
+        None => send_kitty_response(
+            cmd,
+            id,
+            false,
+            kitty_decode_error(cmd, limits),
+            c1_mode,
+            pending_output,
+        ),
     }
 }
 
@@ -785,7 +809,7 @@ fn finish_kitty_transmission(
             state.stash,
             HashSet::new(),
         ),
-        None => Err("EINVAL"),
+        None => Err(kitty_decode_error(cmd, state.limits)),
     };
     match result {
         Ok(()) => send_kitty_response(cmd, id, true, "", c1_mode, pending_output),
@@ -937,6 +961,28 @@ mod tests {
                 [0, 255, 0, 255]
             );
         }
+    }
+
+    #[test]
+    fn kitty_distinguishes_pixel_budget_from_invalid_data_and_missing_images() {
+        let mut term = TestTerm::new_80x24();
+        for limit in [0, 3] {
+            term.protocol.limits.kitty_graphics_storage_bytes = limit;
+            term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7;/wAA/w==\x1b\\");
+            term.process(b"\x1b_Ga=q,f=24,s=1,v=1,i=7;/wAA\x1b\\");
+            term.process(b"\x1b_Ga=p,i=7\x1b\\");
+            assert_eq!(
+                term.take_pending_output(),
+                b"\x1b_Gi=7;ENOMEM\x1b\\\x1b_Gi=7;ENOMEM\x1b\\\x1b_Gi=7;ENOENT\x1b\\"
+            );
+        }
+        term.protocol.limits.kitty_graphics_storage_bytes = 4;
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7;/wAA\x1b\\");
+        term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7;/wAA/w==\x1b\\");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b_Gi=7;EINVAL\x1b\\\x1b_Gi=7;OK\x1b\\"
+        );
     }
 
     #[test]
