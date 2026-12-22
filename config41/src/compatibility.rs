@@ -15,6 +15,22 @@ pub enum S8C1T {
     On,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KittyCursorMovement {
+    #[default]
+    Kitty,
+    Spec,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SgrPixelOrigin {
+    #[default]
+    OneBased,
+    ZeroBased,
+}
+
 /// How term41 should handle legacy shell emoji editing compatibility.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -26,6 +42,8 @@ pub enum EmojiCompatibilityMode {
     Off,
     /// Always use legacy scalar emoji handling.
     On,
+    /// Count each regional indicator as two cells, even outside shell editing.
+    Legacy,
 }
 
 impl EmojiCompatibilityMode {
@@ -34,7 +52,7 @@ impl EmojiCompatibilityMode {
         match self {
             Self::Auto => Self::Off,
             Self::Off => Self::On,
-            Self::On => Self::Auto,
+            Self::On | Self::Legacy => Self::Auto,
         }
     }
 
@@ -44,12 +62,15 @@ impl EmojiCompatibilityMode {
             Self::Auto => "auto",
             Self::Off => "off",
             Self::On => "on",
+            Self::Legacy => "legacy",
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompatibilityConfig {
+    pub kitty_cursor_movement: KittyCursorMovement,
+    pub sgr_pixel_origin: SgrPixelOrigin,
     pub emoji: EmojiCompatibilityMode,
     pub s8c1t: S8C1T,
 }
@@ -57,6 +78,8 @@ pub struct CompatibilityConfig {
 impl Default for CompatibilityConfig {
     fn default() -> Self {
         Self {
+            kitty_cursor_movement: KittyCursorMovement::default(),
+            sgr_pixel_origin: SgrPixelOrigin::default(),
             emoji: EmojiCompatibilityMode::Auto,
             s8c1t: S8C1T::Auto,
         }
@@ -65,9 +88,14 @@ impl Default for CompatibilityConfig {
 
 #[derive(Deserialize, Default)]
 pub(crate) struct CompatibilitySettings {
+    #[serde(default, deserialize_with = "crate::deserialize::kitty_cursor_opt")]
+    kitty_cursor_movement: Option<KittyCursorMovement>,
+    #[serde(default, deserialize_with = "crate::deserialize::pixel_origin_opt")]
+    sgr_pixel_origin: Option<SgrPixelOrigin>,
     #[serde(default, deserialize_with = "crate::deserialize::s8c1t_opt")]
     s8c1t: Option<S8C1T>,
-    /// Legacy shell emoji editing compatibility: `auto`, `off`, or `on`.
+    /// Legacy shell emoji editing compatibility: `auto`, `off`, `on`, or
+    /// `legacy`.
     #[serde(deserialize_with = "emoji_compatibility_mode_opt")]
     #[serde(default)]
     emoji: Option<EmojiCompatibilityMode>,
@@ -103,6 +131,8 @@ pub(crate) struct ShellIntegrationSettings {
 pub(crate) fn build_compatibility(raw: Option<CompatibilitySettings>) -> CompatibilityConfig {
     let settings = raw.unwrap_or_default();
     CompatibilityConfig {
+        kitty_cursor_movement: settings.kitty_cursor_movement.unwrap_or_default(),
+        sgr_pixel_origin: settings.sgr_pixel_origin.unwrap_or_default(),
         s8c1t: settings.s8c1t.unwrap_or_default(),
         emoji: settings.emoji.unwrap_or_default(),
     }

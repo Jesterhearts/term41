@@ -66,6 +66,7 @@ struct KittyFilePolicy {
 }
 
 struct KittyTransmissionState<'a> {
+    cursor_movement: config41::KittyCursorMovement,
     store: &'a mut image41::kitty::KittyImageStore,
     screen: &'a mut Screen,
     stash: &'a mut Screen,
@@ -80,6 +81,7 @@ impl<'a> KittyTransmissionState<'a> {
         let cell_size = CellDimensions::from_terminal(terminal);
         Self {
             store: &mut terminal.images.kitty_images,
+            cursor_movement: terminal.kitty_cursor_movement,
             screen: &mut terminal.active,
             stash: &mut terminal.stash,
             viewport: &terminal.viewport,
@@ -520,7 +522,14 @@ fn transmit_kitty_placement(
     // Replacing the stored image removes its old placements and creates a new
     // generation.
     store_kitty_image(store, cmd, id, image, limits, screen, stash, protected)?;
-    commit_kitty_placement(prepared, store, screen, viewport, next_image_id);
+    commit_kitty_placement(
+        prepared,
+        store,
+        screen,
+        viewport,
+        next_image_id,
+        state.cursor_movement,
+    );
     Ok(())
 }
 
@@ -861,7 +870,14 @@ fn handle_kitty_place(
             )
         });
         prepared.map(|placement| {
-            commit_kitty_placement(placement, store, screen, viewport, next_image_id)
+            commit_kitty_placement(
+                placement,
+                store,
+                screen,
+                viewport,
+                next_image_id,
+                state.cursor_movement,
+            )
         })
     } else {
         Err("ENOENT")

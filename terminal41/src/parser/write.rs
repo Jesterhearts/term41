@@ -16,6 +16,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::Row;
 use crate::Screen;
 use crate::Viewport;
+use crate::apply::EmojiPolicy;
 use crate::charset;
 use crate::color::ColorSource;
 use crate::parser::ascii_cell;
@@ -152,7 +153,14 @@ pub(crate) fn put_char(
     let target = WriteTarget::Main {
         preserve_top_origin_scrollback: true,
     };
-    put_char_impl(screen, viewport, target, s, insert_mode, false);
+    put_char_impl(
+        screen,
+        viewport,
+        target,
+        s,
+        insert_mode,
+        EmojiPolicy::Combine,
+    );
 }
 
 #[inline(always)]
@@ -163,7 +171,7 @@ pub(super) fn repeat_main_cell(
     insert_mode: bool,
     preserve_top_origin_scrollback: bool,
     grapheme_mode: bool,
-    legacy_emoji_compatibility: bool,
+    legacy_emoji_compatibility: EmojiPolicy,
 ) {
     let target = WriteTarget::Main {
         preserve_top_origin_scrollback,
@@ -193,7 +201,7 @@ pub(super) fn repeat_status_cell(
         count,
         insert_mode,
         grapheme_mode,
-        false,
+        EmojiPolicy::Combine,
     );
 }
 
@@ -204,7 +212,7 @@ fn repeat_char(
     count: u16,
     insert_mode: bool,
     grapheme_mode: bool,
-    legacy_emoji_compatibility: bool,
+    legacy_emoji_compatibility: EmojiPolicy,
 ) {
     let Some(cell) = target_last_char(screen, target).cloned() else {
         return;
@@ -219,12 +227,14 @@ fn repeat_char(
     let width = if grapheme_mode {
         cell.width
     } else {
-        if legacy_emoji_compatibility && is_legacy_emoji_zero_width_control(&cell.text) {
+        if legacy_emoji_compatibility != EmojiPolicy::Combine
+            && is_legacy_emoji_zero_width_control(&cell.text)
+        {
             return;
         }
         charset::graphic_width_override(&cell.text)
             .filter(|&width| width == cell.width)
-            .or_else(|| legacy_emoji_scalar_width_override(&cell.text))
+            .or_else(|| legacy_emoji_scalar_width_override(&cell.text, legacy_emoji_compatibility))
             .unwrap_or_else(|| font41::drcs_cell_text(&cell.text).width())
     };
     for _ in 0..count {
@@ -296,7 +306,7 @@ pub(crate) fn put_printable_with_scrollback_policy_and_emoji_compat(
     s: SmolStr,
     insert_mode: bool,
     preserve_top_origin_scrollback: bool,
-    legacy_emoji_compatibility: bool,
+    legacy_emoji_compatibility: EmojiPolicy,
 ) {
     put_printable_impl(
         screen,
@@ -316,7 +326,14 @@ pub(crate) fn put_status_printable(
     s: SmolStr,
     insert_mode: bool,
 ) {
-    put_printable_impl(screen, viewport, WriteTarget::Status, s, insert_mode, false);
+    put_printable_impl(
+        screen,
+        viewport,
+        WriteTarget::Status,
+        s,
+        insert_mode,
+        EmojiPolicy::Combine,
+    );
 }
 
 #[inline(always)]
@@ -354,7 +371,7 @@ pub(crate) fn put_text_run_with_scrollback_policy_and_emoji_compat(
     run: &str,
     insert_mode: bool,
     preserve_top_origin_scrollback: bool,
-    legacy_emoji_compatibility: bool,
+    legacy_emoji_compatibility: EmojiPolicy,
 ) {
     put_text_run_impl(
         screen,
@@ -380,7 +397,7 @@ pub(crate) fn put_status_text_run(
         WriteTarget::Status,
         run,
         insert_mode,
-        false,
+        EmojiPolicy::Combine,
     );
 }
 
@@ -645,7 +662,14 @@ fn put_ascii_run_impl(
         let b = run[0];
         let ch = charset::translate_ascii_byte(b, charset, screen.nrc_mode, screen.upss)
             .unwrap_or_else(|| ascii_cell(b));
-        put_charset_char(screen, viewport, target, ch, insert_mode, false);
+        put_charset_char(
+            screen,
+            viewport,
+            target,
+            ch,
+            insert_mode,
+            EmojiPolicy::Combine,
+        );
         &run[1..]
     } else {
         run
@@ -659,7 +683,14 @@ fn put_ascii_run_impl(
         for &b in run {
             let ch = charset::translate_ascii_byte(b, charset, screen.nrc_mode, screen.upss)
                 .unwrap_or_else(|| ascii_cell(b));
-            put_charset_char(screen, viewport, target, ch, insert_mode, false);
+            put_charset_char(
+                screen,
+                viewport,
+                target,
+                ch,
+                insert_mode,
+                EmojiPolicy::Combine,
+            );
         }
         return;
     }
@@ -674,7 +705,7 @@ fn put_charset_char(
     target: WriteTarget,
     text: SmolStr,
     insert_mode: bool,
-    legacy_emoji_compatibility: bool,
+    legacy_emoji_compatibility: EmojiPolicy,
 ) -> bool {
     if let Some(width) = charset::graphic_width_override(&text) {
         put_char_to_target(screen, viewport, target, text, insert_mode, Some(width))
@@ -697,7 +728,7 @@ fn put_char_impl(
     target: WriteTarget,
     s: SmolStr,
     insert_mode: bool,
-    legacy_emoji_compatibility: bool,
+    legacy_emoji_compatibility: EmojiPolicy,
 ) -> bool {
     let cursor_col = target_cursor_col(screen, target);
     if let Some((text, width)) = extend_sized_predecessor(screen, viewport, target, &s, insert_mode)
@@ -709,12 +740,13 @@ fn put_char_impl(
         }
         return true;
     }
-    if legacy_emoji_compatibility && is_legacy_emoji_zero_width_control(&s) {
+    if legacy_emoji_compatibility != EmojiPolicy::Combine && is_legacy_emoji_zero_width_control(&s)
+    {
         screen.charset.single_shift = None;
         return false;
     }
 
-    if !legacy_emoji_compatibility {
+    if legacy_emoji_compatibility == EmojiPolicy::Combine {
         let extension = if s == "\u{FE0F}" {
             Some(GraphemeExtension::EmojiPresentation)
         } else if is_single_regional_indicator(&s) {
@@ -732,8 +764,13 @@ fn put_char_impl(
     }
 
     if should_try_extend_prev_cell(&s)
-        && let Some((combined, width)) =
-            try_extend_prev_cell(screen, viewport, target, &s, legacy_emoji_compatibility)
+        && let Some((combined, width)) = try_extend_prev_cell(
+            screen,
+            viewport,
+            target,
+            &s,
+            legacy_emoji_compatibility != EmojiPolicy::Combine,
+        )
     {
         trace!("Combining with previous cell to form {:?}", combined);
         set_target_last_char_after_in_place_extension(screen, viewport, target, combined, width);
@@ -743,7 +780,7 @@ fn put_char_impl(
     trace!("Not combining with previous cell");
     screen.charset.single_shift = None;
 
-    let width_override = legacy_emoji_scalar_width_override(&s);
+    let width_override = legacy_emoji_scalar_width_override(&s, legacy_emoji_compatibility);
     put_char_to_target(screen, viewport, target, s, insert_mode, width_override)
 }
 
@@ -754,7 +791,7 @@ fn put_printable_impl(
     target: WriteTarget,
     s: SmolStr,
     insert_mode: bool,
-    legacy_emoji_compatibility: bool,
+    legacy_emoji_compatibility: EmojiPolicy,
 ) {
     let mut chars = s.chars();
     if let Some(ch) = chars.next()
@@ -810,8 +847,14 @@ fn put_8bit_byte_impl(
             let ch = char::from(byte);
             SmolStr::new_inline(ch.encode_utf8(&mut [0u8; 4]))
         });
-    screen.grapheme_continuation =
-        put_charset_char(screen, viewport, target, ch, insert_mode, false);
+    screen.grapheme_continuation = put_charset_char(
+        screen,
+        viewport,
+        target,
+        ch,
+        insert_mode,
+        EmojiPolicy::Combine,
+    );
 }
 
 #[inline(always)]
@@ -821,7 +864,7 @@ fn put_text_run_impl(
     target: WriteTarget,
     run: &str,
     insert_mode: bool,
-    legacy_emoji_compatibility: bool,
+    legacy_emoji_compatibility: EmojiPolicy,
 ) {
     if run.is_empty() {
         return;
@@ -1701,8 +1744,13 @@ fn is_legacy_emoji_zero_width_control(s: &str) -> bool {
     chars.next().is_none() && is_zero_width_emoji_control(ch)
 }
 
-fn legacy_emoji_scalar_width_override(s: &str) -> Option<usize> {
-    is_single_emoji_modifier(s).then_some(2)
+fn legacy_emoji_scalar_width_override(
+    s: &str,
+    policy: EmojiPolicy,
+) -> Option<usize> {
+    (is_single_emoji_modifier(s)
+        || (policy == EmojiPolicy::Legacy && is_single_regional_indicator(s)))
+    .then_some(2)
 }
 
 fn is_single_emoji_modifier(s: &str) -> bool {

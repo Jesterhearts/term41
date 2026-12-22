@@ -221,7 +221,7 @@ pub(super) fn apply_basic_action(
     newline_mode: bool,
     bell_pending: &mut bool,
     preserve_top_origin_scrollback: bool,
-    legacy_emoji_compatibility: bool,
+    legacy_emoji_compatibility: crate::apply::EmojiPolicy,
     grapheme_mode: bool,
     grapheme_widths: Option<&mut font41::GraphemeWidths>,
 ) {

@@ -153,6 +153,8 @@ pub struct Terminal {
     pub default_status_display: StatusDisplayKind,
     /// User-selected legacy emoji compatibility mode.
     pub emoji_compatibility_mode: EmojiCompatibilityMode,
+    pub kitty_cursor_movement: config41::KittyCursorMovement,
+    pub sgr_pixel_origin: config41::SgrPixelOrigin,
     pub(crate) emoji_mode_overridden: bool,
     /// Security-sensitive optional protocol state and feature storage.
     pub protocol: TerminalProtocolState,
@@ -324,6 +326,8 @@ impl Terminal {
             vt52_cursor_addr: Vt52CursorAddr::Idle,
             default_status_display,
             emoji_compatibility_mode: EmojiCompatibilityMode::Auto,
+            kitty_cursor_movement: Default::default(),
+            sgr_pixel_origin: Default::default(),
             emoji_mode_overridden: false,
             protocol: TerminalProtocolState {
                 feature_permissions,

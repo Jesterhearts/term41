@@ -510,6 +510,17 @@ seven-bit mode and lets applications choose with S7C1T, S8C1T or DECSCL. Changin
 effect on reload and survives a terminal reset. VT100 conformance always uses seven-bit controls.
 This setting does not change the text encoding.
 
+The `[compatibility]` section also accepts these settings:
+
+- `kitty_cursor_movement = "kitty"` (default) leaves the cursor beside the last row of a Kitty
+  image. `"spec"` moves it one row farther down. `C=1` preserves the cursor in both modes.
+- `sgr_pixel_origin = "one-based"` (default) reports the top left pixel as `(1,1)` in mode 1016. Use
+  `"zero-based"` for `(0,0)`. Cell coordinates and DEC locator reports are unchanged.
+- `emoji = "legacy"` counts flag halves and skin tone modifiers as two cells each and ignores emoji
+  joiners and presentation selectors. `"on"` keeps the shell editing convention of one cell per flag
+  half. `"auto"` (default) uses that convention during shell command editing, and `"off"` keeps
+  normal handling. Explicit grapheme mode (`CSI ? 2027 h`) takes precedence.
+
 On the alternate screen, wheel events send arrow keys by default when mouse tracking is off.
 `CSI ? 1007 l` disables this behavior and `CSI ? 1007 h` restores it.
 

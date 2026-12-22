@@ -199,6 +199,7 @@ pub fn apply_host_input(
                 terminal.modes.c1_mode,
                 terminal.modes.mouse_tracking,
                 terminal.modes.mouse_encoding,
+                terminal.sgr_pixel_origin,
                 mouse.kind,
                 mouse.button,
                 mouse.col,

@@ -34,7 +34,9 @@ pub use command_editor::CommandEditorConfig;
 pub use command_editor::SubcommandCompletionConfig;
 pub use compatibility::CompatibilityConfig;
 pub use compatibility::EmojiCompatibilityMode;
+pub use compatibility::KittyCursorMovement;
 pub use compatibility::S8C1T;
+pub use compatibility::SgrPixelOrigin;
 pub use compatibility::ShellIntegrationConfig;
 pub use palette::ColorPalette;
 pub use palette::default_bg;
@@ -783,6 +785,21 @@ process_info = true
             .clipboard;
         assert_eq!(permissions.read, PermissionPolicy::Ask);
         assert_eq!(permissions.write, PermissionPolicy::Ask);
+    }
+
+    #[test]
+    fn compatibility_policies() {
+        let defaults = parse("").compatibility;
+        assert_eq!(defaults.kitty_cursor_movement, KittyCursorMovement::Kitty);
+        assert_eq!(defaults.sgr_pixel_origin, SgrPixelOrigin::OneBased);
+        let settings = parse(
+            "[compatibility]\nkitty_cursor_movement='spec'\nsgr_pixel_origin='zero-based'\nemoji='\
+             legacy'",
+        )
+        .compatibility;
+        assert_eq!(settings.kitty_cursor_movement, KittyCursorMovement::Spec);
+        assert_eq!(settings.sgr_pixel_origin, SgrPixelOrigin::ZeroBased);
+        assert_eq!(settings.emoji, EmojiCompatibilityMode::Legacy);
     }
 
     #[test]

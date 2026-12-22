@@ -58,6 +58,7 @@ pub fn mouse_report(
     c1_mode: C1Mode,
     mouse_tracking: MouseTracking,
     mouse_encoding: MouseEncoding,
+    origin: config41::SgrPixelOrigin,
     kind: MouseEventKind,
     button: MouseButton,
     col: u32,
@@ -70,8 +71,11 @@ pub fn mouse_report(
         return false;
     }
     let (x, y) = match mouse_encoding {
-        MouseEncoding::SgrPixels => (pixel_x, pixel_y),
-        _ => (col, row),
+        MouseEncoding::SgrPixels if origin == config41::SgrPixelOrigin::ZeroBased => {
+            (pixel_x, pixel_y)
+        }
+        MouseEncoding::SgrPixels => (pixel_x.saturating_add(1), pixel_y.saturating_add(1)),
+        _ => (col.saturating_add(1), row.saturating_add(1)),
     };
     let mods = if mouse_tracking == MouseTracking::X10 {
         MouseModifiers::default()
@@ -83,8 +87,8 @@ pub fn mouse_report(
         mouse_encoding,
         kind,
         button,
-        x + 1,
-        y + 1,
+        x,
+        y,
         mods,
         host_bytes,
     );
@@ -249,6 +253,33 @@ mod tests {
         );
         assert!(emitted);
         assert_eq!(term.take_pending_output(), b"\x9b<0;5;10M");
+    }
+
+    #[test]
+    fn zero_based_pixel_origin_does_not_change_cell_reports() {
+        let mut term = TestTerm::new_80x24();
+        term.sgr_pixel_origin = config41::SgrPixelOrigin::ZeroBased;
+        term.process(b"\x1bc\x1b[?1000;1016h");
+        let press = || {
+            HostInput::Mouse(HostMouse {
+                kind: MouseEventKind::Press,
+                button: MouseButton::Left,
+                col: 0,
+                row: 0,
+                pixel_x: 0,
+                pixel_y: 0,
+                mods: MouseModifiers::default(),
+            })
+        };
+        assert_eq!(
+            apply_host_input(&mut term.inner, press()).host_bytes,
+            b"\x1b[<0;0;0M"
+        );
+        term.process(b"\x1b[?1006h");
+        assert_eq!(
+            apply_host_input(&mut term.inner, press()).host_bytes,
+            b"\x1b[<0;1;1M"
+        );
     }
 
     #[test]

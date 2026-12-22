@@ -746,7 +746,7 @@ pub(super) mod tests {
         let path = write_temp_payload("successful-transmission", &pixels);
         for file in [None, Some(path.as_path())] {
             for (action, visible_count, cursor_reply) in
-                [('t', 0, &b"\x1b[2;5R"[..]), ('T', 1, &b"\x1b[3;6R"[..])]
+                [('t', 0, &b"\x1b[2;5R"[..]), ('T', 1, &b"\x1b[2;6R"[..])]
             {
                 let mut term = TestTerm::new_80x24();
                 term.process(b"\x1b[2;5H");

@@ -97,13 +97,23 @@ pub(crate) fn define_udk(
     }
 }
 
-pub(crate) fn legacy_emoji_compatibility_active(terminal: &Terminal) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EmojiPolicy {
+    Combine,
+    Shell,
+    Legacy,
+}
+
+pub(crate) fn emoji_policy(terminal: &Terminal) -> EmojiPolicy {
     match terminal.emoji_compatibility_mode {
-        EmojiCompatibilityMode::Off => false,
-        EmojiCompatibilityMode::On => true,
-        EmojiCompatibilityMode::Auto => {
-            terminal.metadata.shell_integration_phase == ShellIntegrationPhase::Command
+        EmojiCompatibilityMode::Legacy => EmojiPolicy::Legacy,
+        EmojiCompatibilityMode::On => EmojiPolicy::Shell,
+        EmojiCompatibilityMode::Auto
+            if terminal.metadata.shell_integration_phase == ShellIntegrationPhase::Command =>
+        {
+            EmojiPolicy::Shell
         }
+        _ => EmojiPolicy::Combine,
     }
 }
 
@@ -460,7 +470,7 @@ fn apply_classified(
         dispatch::TerminalAction::Ignore => dispatch::PendingApplication::None,
         dispatch::TerminalAction::Basic(action) => {
             let preserve_top_origin_scrollback = !terminal.on_alt_screen;
-            let legacy_emoji_compatibility = legacy_emoji_compatibility_active(terminal);
+            let legacy_emoji_compatibility = emoji_policy(terminal);
             dispatch::apply_basic_action(
                 action,
                 &mut terminal.active,

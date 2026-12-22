@@ -422,7 +422,7 @@ mod tests {
         term.process(b"\x1b_Ga=d,d=y,y=2\x1b\\");
         assert_eq!(
             (cursor_after_image, visible_images(&term).len()),
-            ((2, 1), 0)
+            ((1, 1), 0)
         );
     }
 
@@ -586,7 +586,7 @@ mod tests {
             let mut term = TestTerm::new(5, 4, 50, 16, 8);
             term.process(position);
             term.process(b"\x1b_Ga=T,f=32,s=1,v=1,i=7,r=2;/wAA/w==\x1b\\");
-            assert_eq!(term.cursor(), (2, 4));
+            assert_eq!(term.cursor(), (1, 4));
             term.process(b"\x1b[1;1Habcde\x1b_Ga=d,d=c\x1b\\");
             assert!(visible_images(&term).is_empty());
         }

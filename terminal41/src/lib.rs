@@ -936,6 +936,26 @@ mod emoji_compatibility_tests {
     }
 
     #[test]
+    fn legacy_scalar_widths_yield_to_negotiated_graphemes() {
+        for (emoji, column) in [
+            ("\u{1f1fa}\u{1f1f8}", 7),
+            ("\u{1f469}\u{200d}\u{1f4bb}", 7),
+            ("\u{1f44d}\u{1f3fd}", 7),
+            ("\u{2764}\u{fe0f}", 4),
+        ] {
+            let mut term = TestTerm::new_80x24();
+            term.emoji_compatibility_mode = EmojiCompatibilityMode::Legacy;
+            for byte in format!("a{emoji}z\x1b[6n\r\n\x1b[?2027ha{emoji}z\x1b[6n").bytes() {
+                term.process(&[byte]);
+            }
+            assert_eq!(
+                term.take_pending_output(),
+                format!("\x1b[1;{column}R\x1b[2;5R").as_bytes()
+            );
+        }
+    }
+
+    #[test]
     fn legacy_emoji_compatibility_keeps_regional_indicators_separate() {
         let mut term = TestTerm::new_80x24();
         term.emoji_compatibility_mode = EmojiCompatibilityMode::On;

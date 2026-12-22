@@ -204,6 +204,7 @@ pub(super) fn commit_kitty_placement(
     screen: &mut Screen,
     viewport: &Viewport,
     next_image_id: &mut u64,
+    cursor_movement: config41::KittyCursorMovement,
 ) {
     let PreparedKittyPlacement {
         mut placement,
@@ -252,7 +253,13 @@ pub(super) fn commit_kitty_placement(
         && screen::active_row_index(screen, viewport) == row
         && crate::parser::visible_cursor_column(screen, viewport) == col
     {
-        crate::image::advance_cursor_after_inline_image(screen, viewport, rows);
+        // Kitty counts the starting row. Its written protocol counts only rows
+        // crossed.
+        let down = match cursor_movement {
+            config41::KittyCursorMovement::Kitty => rows.saturating_sub(1),
+            config41::KittyCursorMovement::Spec => rows,
+        };
+        crate::image::advance_cursor_after_inline_image(screen, viewport, down);
         let right = crate::parser::current_row_display_cols(screen, viewport) - 1;
         screen.cursor.col = col.saturating_add(cols).min(right);
     }
@@ -440,6 +447,7 @@ mod tests {
     #[test]
     fn kitty_placement_moves_right_and_down_unless_cursor_is_preserved() {
         let mut term = TestTerm::new_80x24();
+        term.kitty_cursor_movement = config41::KittyCursorMovement::Spec;
         term.process(b"\x1b_Ga=t,i=1,f=32,s=1,v=1;/wAA/w==\x1b\\");
         term.take_pending_output();
         for (columns, cursor_policy, reply) in [
@@ -535,10 +543,10 @@ mod tests {
                 submit_kitty_transmission(&mut term, "a=T,i=47,f=32,s=8,v=17", &pixels, file);
             assert_eq!(response, b"\x1b_Gi=47;OK\x1b\\");
             term.process(b"\x1b[6n");
-            assert_eq!(term.take_pending_output(), b"\x1b[3;7R");
+            assert_eq!(term.take_pending_output(), b"\x1b[2;7R");
 
             term.process(b"\x1b[5;10H\x1b_Ga=p,i=47\x1b\\\x1b[6n");
-            assert_eq!(term.take_pending_output(), b"\x1b_Gi=47;OK\x1b\\\x1b[6;12R");
+            assert_eq!(term.take_pending_output(), b"\x1b_Gi=47;OK\x1b\\\x1b[5;12R");
             let images = visible_images(&term);
             assert_eq!(images.len(), 2);
             assert_eq!((images[0].screen_row, images[0].screen_col), (1, 4));

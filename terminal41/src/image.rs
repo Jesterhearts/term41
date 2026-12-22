@@ -1983,7 +1983,8 @@ mod tests {
 
         let mut term = TestTerm::new(4, 4, 100, 16, 8);
         term.process(b"\x1b[3;1HABCDE\x1b[2;3r\x1b[3;1H");
-        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
+        // A two-row placement moves down one row under Kitty's cursor policy.
+        term.process(b"\x1b_Ga=T,f=32,s=1,v=1,c=1,r=2,q=2;/wAA/w==\x1b\\");
         assert_eq!(term.cursor(), (2, 1));
         term.process(b"\x1b[3;1HXYZ");
 

@@ -43,6 +43,8 @@ macro_rules! tolerant_options {
 }
 
 tolerant_options! {
+    kitty_cursor_opt: crate::KittyCursorMovement => "Kitty cursor movement",
+    pixel_origin_opt: crate::SgrPixelOrigin => "SGR pixel origin",
     dimensions_opt: crate::WindowDimensions => "dimensions",
     fullscreen_opt: bool => "fullscreen",
     log_level_opt: log::LevelFilter => "log_level",

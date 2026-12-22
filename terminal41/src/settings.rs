@@ -23,6 +23,8 @@ use crate::screen::palette_sync::apply_palette_to_screens;
 /// Configuration values owned by the terminal engine. Applying these together
 /// keeps both screens, runtime colors, and published snapshots consistent.
 pub struct RuntimeSettings<'a> {
+    pub kitty_cursor_movement: config41::KittyCursorMovement,
+    pub sgr_pixel_origin: config41::SgrPixelOrigin,
     pub cursor_style: CursorStyle,
     pub emoji: EmojiCompatibilityMode,
     pub s8c1t: config41::S8C1T,
@@ -36,6 +38,8 @@ pub struct RuntimeSettings<'a> {
 impl<'a> From<&'a config41::Config> for RuntimeSettings<'a> {
     fn from(config: &'a config41::Config) -> Self {
         Self {
+            kitty_cursor_movement: config.compatibility.kitty_cursor_movement,
+            sgr_pixel_origin: config.compatibility.sgr_pixel_origin,
             cursor_style: config.cursor_style,
             emoji: config.compatibility.emoji,
             s8c1t: config.compatibility.s8c1t,
@@ -82,6 +86,8 @@ impl crate::Terminal {
                 settings.cursor_style,
             );
         }
+        self.kitty_cursor_movement = settings.kitty_cursor_movement;
+        self.sgr_pixel_origin = settings.sgr_pixel_origin;
         if self.modes.s8c1t != settings.s8c1t {
             self.modes.s8c1t = settings.s8c1t;
             self.modes.select_c1(crate::C1Mode::SevenBit);
