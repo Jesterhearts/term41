@@ -364,9 +364,11 @@ When you specify a command, term41 displays it once before the first output or p
 `term41 sleep 3` displays `sleep 3` while the program waits. Arguments are visible in scrollback, so
 avoid passing secrets on the command line. Starting the default shell adds no command line.
 
-On Unix, each explicit command runs in a dedicated term41 process. For example,
-`timeout 12 term41 -- python3 script.py` closes the command window after 12 seconds even if another
-term41 instance is running. Default shell launches can still share a process.
+Each explicit command runs in a dedicated term41 process, with or without `--`. Default shell
+launches can still share a process. You can move tabs only between windows in the same process.
+
+On Unix, `timeout 12 term41 -- python3 script.py` closes the command window after 12 seconds even if
+another term41 instance is running. Programs that ignore the terminal hangup can keep running.
 
 `term41 terminal:///tmp/my%20project` opens the default shell in `/tmp/my project`. Use an absolute
 local directory with an empty host or `localhost`. On Windows, use `terminal:///C:/Projects`.
@@ -375,21 +377,20 @@ query, fragment, or extra arguments. Use `--` before a command whose name starts
 
 On Windows, direct launches with a bare program name (such as `tool.exe`) search only `PATH`. The
 current directory is not searched implicitly. To run an executable from the directory you invoked
-term41 from, use an explicit relative path: `term41 .\tool.exe`. This also works when the launch is
-forwarded to an existing term41 instance.
+term41 from, use an explicit relative path: `term41 .\tool.exe`.
 
-On Windows, `term41 --cmd COMMAND_STRING` runs one command string using the system `cmd.exe` with
-`/D /S /C`. Supply the whole string as one nonempty CLI argument, preserving the quotes cmd should
-see. For example, from PowerShell 7.3 or later in its default argument-passing mode:
+On Windows, `term41 --cmd COMMAND_STRING` also uses a dedicated term41 process. It runs the command
+string using the system `cmd.exe` with `/D /S /C`. Supply the whole string as one nonempty CLI
+argument, preserving the quotes cmd should see. For example, from PowerShell 7.3 or later in its
+default argument-passing mode:
 
 ```powershell
 term41 --cmd 'type "source file.txt" > "copied file.txt"'
 ```
 
-`--cmd` always opens its initial window in a dedicated term41 process instead of forwarding to an
-existing instance. It intentionally enables cmd shell syntax; pass only command strings you trust.
-Ordinary arguments are not converted into a shell command string, and `.bat` and `.cmd` files cannot
-be launched directly. Use `--cmd` with an explicit command string to run a batch file.
+`--cmd` enables cmd shell syntax; pass only command strings you trust. Ordinary arguments are not
+converted into a shell command string, and `.bat` and `.cmd` files cannot be launched directly. Use
+`--cmd` with an explicit command string to run a batch file.
 
 ## Security Model
 

@@ -247,18 +247,28 @@ fn windows_scope_lookup_failures_fall_back_to_independent_launch() {
 }
 
 pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
-    #[cfg(unix)]
-    let Some(scope) = unix_forwarding_scope(launch, |name| std::env::var_os(name)) else {
+    elect_with(launch, instance_dir)
+}
+
+fn elect_with(
+    launch: &Launch,
+    directory: impl FnOnce() -> Option<PathBuf>,
+) -> io::Result<Election> {
+    // Supervisors such as timeout need the process they started to own the
+    // command window. It must also avoid hosting unrelated launches.
+    if launch.command.is_some() {
+        return Ok(Election::Independent);
+    }
+    let Some(dir) = directory() else {
         return Ok(Election::Independent);
     };
-    #[cfg(windows)]
-    let Some(scope) =
-        windows_forwarding_scope(windows::can_forward_launch, windows::broker_dir_name)
-    else {
-        return Ok(Election::Independent);
-    };
-    #[cfg(unix)]
-    let dir = dirs::runtime_dir().map_or_else(
+    elect_in(&dir, launch)
+}
+
+#[cfg(unix)]
+fn instance_dir() -> Option<PathBuf> {
+    let scope = display_scope(|name| std::env::var_os(name))?;
+    Some(dirs::runtime_dir().map_or_else(
         || {
             Path::new("/tmp").join(format!(
                 "term41-{}-instance-{scope}",
@@ -266,29 +276,19 @@ pub(crate) fn elect(launch: &Launch) -> io::Result<Election> {
             ))
         },
         |root| root.join(format!("term41-instance-{scope}")),
-    );
-    #[cfg(windows)]
-    let Some(dir) = dirs::runtime_dir()
-        .or_else(dirs::cache_dir)
-        .map(|root| root.join(scope))
-    else {
-        warn!("Starting without launch forwarding: no term41 runtime directory");
-        return Ok(Election::Independent);
-    };
-    elect_in(&dir, launch)
+    ))
 }
 
-#[cfg(unix)]
-fn unix_forwarding_scope(
-    launch: &Launch,
-    get: impl Fn(&str) -> Option<OsString>,
-) -> Option<String> {
-    // Supervisors such as timeout need the process they started to own the
-    // command window. It must also avoid hosting unrelated launches.
-    if launch.command.is_some() {
-        return None;
+#[cfg(windows)]
+fn instance_dir() -> Option<PathBuf> {
+    let scope = windows_forwarding_scope(windows::can_forward_launch, windows::broker_dir_name)?;
+    let dir = dirs::runtime_dir()
+        .or_else(dirs::cache_dir)
+        .map(|root| root.join(scope));
+    if dir.is_none() {
+        warn!("Starting without launch forwarding: no term41 runtime directory");
     }
-    display_scope(get)
+    dir
 }
 
 #[cfg(unix)]
@@ -881,14 +881,16 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
-    fn only_shell_launches_share_a_unix_window_host() {
-        let get = |name: &str| (name == "DISPLAY").then(|| OsString::from(":1"));
+    fn only_default_shells_participate_in_host_election() {
+        let dir = TestDir::new();
         let mut request = launch(1);
-        assert!(unix_forwarding_scope(&request, get).is_none());
+        let command = elect_with(&request, || panic!("unexpected broker lookup")).unwrap();
+        assert!(matches!(command, Election::Independent));
+
         request.command = None;
-        assert!(unix_forwarding_scope(&request, get).is_some());
+        let shell = elect_with(&request, || Some(dir.0.clone())).unwrap();
+        assert!(matches!(shell, Election::Master(_)));
     }
 
     pub(super) fn launch(id: usize) -> Launch {
