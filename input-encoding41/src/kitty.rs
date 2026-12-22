@@ -265,6 +265,9 @@ impl KittyKeyIdentity {
                 return format_legacy_function_key(1, mod_bits, event, action, c1_mode);
             }
             KittyKeyForm::Tilde(code) => {
+                // Tilde keys use the compact default press form in kitty
+                // and Ghostty. Repeats and releases still need an event.
+                let event = event.filter(|kind| *kind != KittyKeyEventType::Press);
                 return format_legacy_tilde_key(code, mod_bits, event, c1_mode);
             }
         };
@@ -468,7 +471,9 @@ fn kitty_named_identity(
         _ => None,
     };
     if let Some(form) = legacy_form {
-        return (all_as_escape || report_events || (disambiguate && mod_bits != 0))
+        // Legacy cursor keys and F1-F4 can use SS3 instead of CSI.
+        let needs_csi = matches!(form, KittyKeyForm::Letter(_) | KittyKeyForm::Tilde(13));
+        return (all_as_escape || report_events || (disambiguate && (mod_bits != 0 || needs_csi)))
             .then_some((KittyKeyIdentity(form), false));
     }
 
@@ -1049,6 +1054,41 @@ mod tests {
         )
         .expect("repeat encoded");
         assert_eq!(bytes, b"\x1b[97;5:2u");
+    }
+
+    #[test]
+    fn disambiguation_uses_csi_and_tilde_presses_omit_the_default_event() {
+        let flags = KittyFlags::DISAMBIGUATE_ESCAPE_CODES;
+        for (named, physical, expected) in [
+            (NamedKey::F1, KeyCode::F1, b"\x1b[P".as_slice()),
+            (NamedKey::F2, KeyCode::F2, b"\x1b[Q"),
+            (NamedKey::F3, KeyCode::F3, b"\x1b[13~"),
+            (NamedKey::F4, KeyCode::F4, b"\x1b[S"),
+        ] {
+            assert_eq!(
+                encode_named_press(named, physical, ModifiersState::empty(), flags).as_deref(),
+                Some(expected)
+            );
+        }
+        let key = Key::Named(NamedKey::Delete);
+        for (event, expected) in [
+            (KittyKeyEventType::Press, b"\x1b[3;5~".as_slice()),
+            (KittyKeyEventType::Repeat, b"\x1b[3;5:2~"),
+            (KittyKeyEventType::Release, b"\x1b[3;5:3~"),
+        ] {
+            assert_eq!(
+                encode(
+                    &key,
+                    &key,
+                    PhysicalKey::Code(KeyCode::Delete),
+                    ModifiersState::CONTROL,
+                    flags | KittyFlags::REPORT_EVENT_TYPES,
+                    event
+                )
+                .as_deref(),
+                Some(expected)
+            );
+        }
     }
 
     #[test]
