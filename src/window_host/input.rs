@@ -125,6 +125,7 @@ pub(super) fn apply_window_effects(
         input_context_changed,
         resize_request,
         notification,
+        kitty_notifications,
         pointer_changed,
         bell,
         command_finished,
@@ -139,6 +140,9 @@ pub(super) fn apply_window_effects(
     }
     if let Some(message) = notification {
         super::notifications::terminal_message(message);
+    }
+    for message in kitty_notifications.into_messages() {
+        super::notifications::kitty_message(host, tab_id, message);
     }
     if pointer_changed && host.input.active_tab == Some(tab_id) {
         super::mouse::update_pointer(host);

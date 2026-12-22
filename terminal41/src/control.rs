@@ -99,6 +99,7 @@ impl<'a> ControlState<'a> {
         *self.activity = Default::default();
         self.iterm_chunked.cancel();
         self.protocol.kitty_transfers = Default::default();
+        self.protocol.notifications.clear();
         self.protocol.kitty_clipboard = None;
         self.protocol.paste_grant = None;
         self.kitty_chunked.clear();

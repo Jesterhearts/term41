@@ -7,10 +7,26 @@ use super::InputRuntime;
 use super::TabId;
 use super::WindowHost;
 
+#[cfg(target_os = "linux")]
+type Key = (TabId, String);
+
+struct Banner {
+    title: String,
+    body: String,
+    #[cfg(target_os = "linux")]
+    urgency: u8,
+}
+
+enum Request {
+    Show(#[cfg(target_os = "linux")] Option<Key>, Banner),
+    #[cfg(target_os = "linux")]
+    Close(Key),
+}
+
 // Desktop services can block. Bound the backlog if the service stops
 // responding.
-static NOTIFICATIONS: LazyLock<mpsc::Sender<String>> = LazyLock::new(|| {
-    let (sender, receiver) = mpsc::channel::<String>(8);
+static NOTIFICATIONS: LazyLock<mpsc::Sender<Request>> = LazyLock::new(|| {
+    let (sender, receiver) = mpsc::channel::<Request>(8);
     match runtime41::io_runtime() {
         Ok(runtime) => {
             runtime.spawn(deliver_notifications(receiver));
@@ -21,13 +37,14 @@ static NOTIFICATIONS: LazyLock<mpsc::Sender<String>> = LazyLock::new(|| {
 });
 
 #[cfg(not(target_os = "linux"))]
-async fn deliver_notifications(mut receiver: mpsc::Receiver<String>) {
-    while let Some(message) = receiver.recv().await {
+async fn deliver_notifications(mut receiver: mpsc::Receiver<Request>) {
+    while let Some(request) = receiver.recv().await {
+        let Request::Show(message) = request;
         let _ = tokio::task::spawn_blocking(move || {
             if let Err(error) = notify_rust::Notification::new()
                 .appname("term41")
-                .summary("term41")
-                .body(&message)
+                .summary(&message.title)
+                .body(&message.body)
                 .show()
             {
                 log::warn!("Could not show command notification: {error}");
@@ -38,12 +55,13 @@ async fn deliver_notifications(mut receiver: mpsc::Receiver<String>) {
 }
 
 #[cfg(target_os = "linux")]
-async fn deliver_notifications(mut receiver: mpsc::Receiver<String>) {
+async fn deliver_notifications(mut receiver: mpsc::Receiver<Request>) {
     // GNOME removes an application's notifications when the original D-Bus
     // sender disconnects. Keep one connection for the life of the worker.
     let mut connection = None;
+    let mut ids = std::collections::VecDeque::new();
     while let Some(message) = receiver.recv().await {
-        if let Err(error) = show_notification(&mut connection, &message).await {
+        if let Err(error) = show_notification(&mut connection, &mut ids, message).await {
             log::warn!("Could not show command notification: {error}");
         }
     }
@@ -52,28 +70,82 @@ async fn deliver_notifications(mut receiver: mpsc::Receiver<String>) {
 #[cfg(target_os = "linux")]
 async fn show_notification(
     connection: &mut Option<zbus::Connection>,
-    message: &str,
+    ids: &mut std::collections::VecDeque<(Key, String, u32)>,
+    message: Request,
 ) -> zbus::Result<()> {
+    const SERVICE: &str = "org.freedesktop.Notifications";
+    const PATH: &str = "/org/freedesktop/Notifications";
     let bus = match connection {
         Some(bus) if !bus.is_closed() => bus,
-        _ => connection.insert(zbus::Connection::session().await?),
+        _ => {
+            ids.clear();
+            connection.insert(zbus::Connection::session().await?)
+        }
     };
-    let hints = std::collections::HashMap::from([(
-        "desktop-entry",
-        zbus::Variant::from(super::DESKTOP_APP_ID),
-    )]);
+    // A desktop service can restart and reuse numeric IDs. Only refer to
+    // an existing banner on the bus owner that originally created it.
+    let (key, banner) = match message {
+        Request::Close(key) => {
+            if let Some(index) = ids.iter().position(|(k, _, _)| *k == key)
+                && let Some((_, owner, id)) = ids.remove(index)
+            {
+                bus.call_method(
+                    Some(owner.as_str()),
+                    PATH,
+                    Some(SERVICE),
+                    "CloseNotification",
+                    &(id,),
+                )
+                .await?;
+            }
+            return Ok(());
+        }
+        Request::Show(key, banner) => (key, banner),
+    };
+    let previous = key
+        .as_ref()
+        .and_then(|key| ids.iter().position(|(k, _, _)| k == key))
+        .and_then(|index| ids.remove(index));
+    let hints = std::collections::HashMap::from([
+        ("desktop-entry", zbus::Variant::from(super::DESKTOP_APP_ID)),
+        ("urgency", zbus::Variant::from(banner.urgency)),
+    ]);
     let actions: &[&str] = &[];
-    // A zero replacement ID requests a fresh banner. Use the desktop's timeout.
-    bus.call_method(
-        Some("org.freedesktop.Notifications"),
-        "/org/freedesktop/Notifications",
-        Some("org.freedesktop.Notifications"),
-        "Notify",
-        &(
-            "term41", 0u32, "term41", "term41", message, actions, hints, -1i32,
-        ),
-    )
-    .await?;
+    let notify = async |destination: &str, replace: u32| {
+        bus.call_method(
+            Some(destination),
+            PATH,
+            Some(SERVICE),
+            "Notify",
+            &(
+                "term41",
+                replace,
+                "term41",
+                &banner.title,
+                &banner.body,
+                actions,
+                &hints,
+                -1i32,
+            ),
+        )
+        .await
+    };
+    let reply = match previous {
+        Some((_, owner, id)) => match notify(&owner, id).await {
+            Ok(reply) => reply,
+            Err(_) => notify(SERVICE, 0).await?,
+        },
+        None => notify(SERVICE, 0).await?,
+    };
+    if let Some(key) = key
+        && let Some(sender) = reply.header().sender()
+    {
+        let id: u32 = reply.body().deserialize()?;
+        if ids.len() == 128 {
+            ids.pop_front();
+        }
+        ids.push_back((key, sender.to_string(), id));
+    }
     Ok(())
 }
 
@@ -122,17 +194,82 @@ fn completion_message(
 }
 
 pub(super) fn terminal_message(message: String) {
+    send(escape_body(message));
+}
+
+fn escape_body(message: String) -> String {
     // Desktop services may interpret markup in notification bodies.
     #[cfg(target_os = "linux")]
     let message = message
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
-    send(message);
+    message
+}
+
+pub(super) fn kitty_message(
+    host: &WindowHost,
+    tab: TabId,
+    message: terminal41::DesktopNotification,
+) {
+    use terminal41::DesktopNotification;
+    use terminal41::Occasion;
+    let request = match message {
+        #[cfg(target_os = "linux")]
+        DesktopNotification::Close(id) => Request::Close((tab, id)),
+        #[cfg(not(target_os = "linux"))]
+        DesktopNotification::Close(_) => return,
+        DesktopNotification::Show {
+            id,
+            title,
+            body,
+            urgency,
+            occasion,
+        } => {
+            let focused = host.input.active_tab == Some(tab) && host.input.window_focused;
+            let hidden = host.input.active_tab != Some(tab) || host.input.window_hidden;
+            if (occasion != Occasion::Always && focused)
+                || (occasion == Occasion::Invisible && !hidden)
+            {
+                return;
+            }
+            let title = if title.is_empty() {
+                "term41".to_owned()
+            } else {
+                format!("term41: {title}")
+            };
+            #[cfg(not(target_os = "linux"))]
+            let _ = (id, urgency);
+            Request::Show(
+                #[cfg(target_os = "linux")]
+                (!id.is_empty()).then_some((tab, id)),
+                Banner {
+                    title,
+                    body: escape_body(body),
+                    #[cfg(target_os = "linux")]
+                    urgency,
+                },
+            )
+        }
+    };
+    enqueue(request);
 }
 
 fn send(message: String) {
-    if let Err(error) = NOTIFICATIONS.try_send(message) {
+    enqueue(Request::Show(
+        #[cfg(target_os = "linux")]
+        None,
+        Banner {
+            title: "term41".into(),
+            body: message,
+            #[cfg(target_os = "linux")]
+            urgency: 1,
+        },
+    ));
+}
+
+fn enqueue(request: Request) {
+    if let Err(error) = NOTIFICATIONS.try_send(request) {
         log::debug!("Dropped command notification: {error}");
     }
 }
@@ -208,6 +345,38 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::super::test_support::read_pty_until;
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run with python3 scripts/test_notifications.py"]
+    fn named_notifications_are_scoped_to_the_tab() {
+        assert!(std::env::var_os("TERM41_MOCK_NOTIFICATIONS").is_some());
+        runtime41::io_runtime().unwrap().block_on(async {
+            let mut bus = None;
+            let mut ids = std::collections::VecDeque::new();
+            let key = |tab| (TabId(tab), "build".to_owned());
+            for tab in [1, 2, 1] {
+                let request = Request::Show(
+                    Some(key(tab)),
+                    Banner {
+                        title: "term41: Build".into(),
+                        body: escape_body("A < B & C".into()),
+                        urgency: 2,
+                    },
+                );
+                show_notification(&mut bus, &mut ids, request)
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(ids.len(), 2);
+            for tab in [1, 1, 2] {
+                show_notification(&mut bus, &mut ids, Request::Close(key(tab)))
+                    .await
+                    .unwrap();
+            }
+            assert!(ids.is_empty());
+        });
+    }
 
     #[test]
     fn inactive_tabs_only_notify_in_an_unfocused_window() {

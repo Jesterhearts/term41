@@ -35,6 +35,7 @@ pub struct TerminalEffects {
     pub bell: bool,
     /// Coalesce desktop messages so output cannot grow an unbounded queue.
     pub notification: Option<String>,
+    pub kitty_notifications: crate::NotificationBatch,
     pub pointer_changed: bool,
     /// Last exit status reported by a term41 shell hook in this batch.
     pub command_finished: Option<i32>,
@@ -103,6 +104,7 @@ impl TerminalEffects {
             && !self.bell
             && !self.pointer_changed
             && self.notification.is_none()
+            && self.kitty_notifications.is_empty()
             && self.command_finished.is_none()
             && self.clipboard_requests.is_empty()
             && self.kitty_file_requests.is_empty()
@@ -171,6 +173,7 @@ impl TerminalEffects {
         }
         self.bell |= other.bell;
         self.pointer_changed |= other.pointer_changed;
+        self.kitty_notifications.extend(other.kitty_notifications);
         if other.notification.is_some() {
             self.notification = other.notification;
         }

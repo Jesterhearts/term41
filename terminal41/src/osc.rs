@@ -40,6 +40,7 @@ mod iterm;
 pub(crate) mod kitty_clipboard;
 mod kitty_color;
 pub(crate) mod kitty_transfer;
+pub(crate) mod notification;
 pub(crate) mod pointer;
 pub(crate) mod shell_integration;
 pub(crate) use shell_integration::ShellPromptTrust;
@@ -63,6 +64,7 @@ pub enum OscCommand {
     CursorColor = 12,
     KittyColor = 21,
     Pointer = 22,
+    KittyNotification = 99,
     Notify = 777,
     PushColors = 30001,
     PopColors = 30101,
@@ -102,6 +104,7 @@ enum ParsedOscAction<'a> {
     Progress(ProgressReport),
     Pointer(&'a str),
     Notify(String),
+    KittyNotification(&'a [u8]),
     Program(ProgramReport),
 }
 
@@ -122,6 +125,7 @@ impl TryFrom<u16> for OscCommand {
             12 => Ok(Self::CursorColor),
             21 => Ok(Self::KittyColor),
             22 => Ok(Self::Pointer),
+            99 => Ok(Self::KittyNotification),
             777 => Ok(Self::Notify),
             30001 => Ok(Self::PushColors),
             30101 => Ok(Self::PopColors),
@@ -207,6 +211,7 @@ fn parse_osc_with_permissions<'a>(
 
     match cmd {
         OscCommand::KittyColor => ParsedOscAction::KittyColor(rest),
+        OscCommand::KittyNotification => ParsedOscAction::KittyNotification(rest),
         OscCommand::PushColors | OscCommand::PopColors => {
             use crate::dynamic_color::StackAction;
             if !rest.is_empty() {
@@ -338,6 +343,9 @@ pub(super) fn cancel(
     if matches!(discarded, None | Some(5522)) {
         terminal.protocol.kitty_clipboard = None;
     }
+    if matches!(discarded, None | Some(99)) {
+        terminal.protocol.notifications.clear();
+    }
     // A discarded link may have been a closing marker. An explicit abort
     // leaves the last successfully selected link in effect.
     if discarded == Some(8) && !interrupted {
@@ -377,6 +385,11 @@ fn apply_parsed_osc(
     let c1_mode = terminal.modes.c1_mode;
     match action {
         Unsupported => {}
+        KittyNotification(data) => {
+            if permissions.notifications {
+                notification::apply(data, &mut terminal.protocol.notifications, c1_mode, effects);
+            }
+        }
         SetMark => {
             if !terminal.on_alt_screen && !crate::screen::status_line_selected(&terminal.active) {
                 let screen = &mut terminal.active;

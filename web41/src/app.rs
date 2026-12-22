@@ -147,6 +147,7 @@ impl App {
             text_area_changed: _,
             resize_request: _,
             notification: _,
+            kitty_notifications: _,
             pointer_changed: _,
             command_finished: _,
             iterm_downloads: _,

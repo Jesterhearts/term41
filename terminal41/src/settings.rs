@@ -231,6 +231,9 @@ pub fn set_feature_permissions(
         protocol.kitty_clipboard = None;
         protocol.paste_grant = None;
     }
+    if !permissions.notifications {
+        protocol.notifications.clear();
+    }
     protocol.feature_permissions = permissions;
 }
 

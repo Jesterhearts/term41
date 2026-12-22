@@ -170,7 +170,7 @@ the same session.
 | Policy-filtered capability reporting           | Supported   | XTGETTCAP reports implemented special-key, color, styling, and coarse terminal-name capabilities. |
 | Light/dark mode reports                        | Supported   | `CSI ? 996 n` queries the preference; mode `?2031` subscribes to configured palette changes.      |
 | Progress and program status                    | Supported   | `OSC 9;4` progress and `OSC 7501` program status appear in each tab header.                       |
-| Host-triggered desktop notifications           | Unplanned   | Local attention and desktop integration should stay user-controlled.                              |
+| Host-triggered desktop notifications           | Opt-in      | OSC 9, 99 and 777 require `security.features.notifications = true`.                               |
 | Host-driven tabs/windows/panes/session routing | Unplanned   | Local UI and input routing are not controlled by escape sequences.                                |
 | Arbitrary region styling extensions            | Unplanned   | Retroactive host styling makes spoofing and text ownership harder to reason about.                |
 | Rich non-text clipboard data                   | Partial     | Wayland data control and the in-memory clipboard support arbitrary MIME formats.                  |
@@ -589,9 +589,15 @@ in a tooltip. term41 does not use the name as a local path.
   available. Resetting send/receive mode (`CSI 12 l`) echoes keyboard text, BS, Tab, CR and LF
   locally. The default Backspace sends DEL, which is not echoed. Use local echo only when the remote
   side does not echo.
-- OSC 22 selects a standard pointer name such as `text` or `pointer`. An empty name resets it. OSC 9
-  and `OSC 777;notify;title;message` can request desktop notifications. iTerm2
-  `OSC 1337;Copy=:base64` uses the clipboard write policy.
+- OSC 22 selects a pointer such as `text` or `pointer`. An empty name resets it. Use `>wait` to
+  push, `<` to pop, and `?__current__` to query the current shape.
+- OSC 9, Kitty OSC 99 and `OSC 777;notify;title;message` can request desktop notifications when
+  enabled. OSC 99 supports plain or base64 text, multipart titles and bodies, focus conditions and
+  capability queries. Linux also supports urgency and per-tab replacement and closing by ID. The
+  worker tracks the last 128 named banners. Icons, buttons and interaction reports are unsupported.
+  Each terminal buffers up to eight unfinished messages with up to 8 KiB per field. Unfinished
+  messages expire after 30 seconds of inactivity. Titles are limited to 512 bytes for display.
+- iTerm2 `OSC 1337;Copy=:base64` uses the clipboard write policy.
 - xterm mouse tracking modes and encodings
 - scrollback search highlights and navigates the first 8,192 matches in document order. A `+` after
   the count means more matches exist. Narrow the query to reach them.
@@ -759,8 +765,8 @@ keybindings = [
 [security.features]
 # Set screen_checksums = true only for trusted programs. DECRQCRA can read
 # screen contents one cell at a time. It is disabled by default.
-# Set notifications = true to let programs send desktop messages (OSC 9 and 777).
-# This includes programs running over SSH. Messages in one batch are coalesced.
+# Set notifications = true to let programs send desktop messages (OSC 9, 99 and 777).
+# This includes programs running over SSH. A full queue can drop messages.
 # Set host_resize = true to allow programs to request window grid sizes.
 # Only turn this on if you need it.
 # macros = "all"

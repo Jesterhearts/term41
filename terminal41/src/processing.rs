@@ -390,6 +390,13 @@ impl TerminalProcessor {
             .chain(
                 terminal
                     .protocol
+                    .notifications
+                    .values()
+                    .map(|(deadline, _)| *deadline),
+            )
+            .chain(
+                terminal
+                    .protocol
                     .paste_grant
                     .as_ref()
                     .map(|grant| grant.deadline),
@@ -419,6 +426,10 @@ impl TerminalProcessor {
             }
         }
         terminal.protocol.kitty_transfers.expire(now);
+        terminal
+            .protocol
+            .notifications
+            .retain(|_, (deadline, _)| *deadline > now);
         terminal
             .protocol
             .paste_grant
@@ -754,6 +765,7 @@ impl TerminalProcessor {
         access.terminal().images.kitty_chunked.clear();
         access.terminal().images.iterm_chunked.cancel();
         access.terminal().protocol.kitty_transfers = Default::default();
+        access.terminal().protocol.notifications.clear();
         access.terminal().protocol.kitty_clipboard = None;
         access.terminal().protocol.paste_grant = None;
         if !self.frames[0].parser.finish_input() {
@@ -785,6 +797,23 @@ mod tests {
         let snapshot = crate::snapshot_at(&mut term.inner, end);
         assert!(!snapshot.synchronized_update_active);
         assert_eq!(snapshot.rows[0].cells[0], "A");
+    }
+
+    #[test]
+    fn unfinished_notifications_expire_before_another_client_can_complete_them() {
+        let mut term = TestTerm::new_80x24();
+        term.protocol.feature_permissions.notifications = true;
+        let mut processor = TerminalProcessor::new();
+        processor.process_bytes(&mut term.inner, b"\x1b]99;i=1:d=0;old\x07");
+        let deadline = processor.payload_deadline(&term.inner).unwrap();
+        processor.expire_payloads(&mut term.inner, deadline);
+        assert!(processor.payload_deadline(&term.inner).is_none());
+        assert!(
+            processor
+                .process_bytes(&mut term.inner, b"\x1b]99;i=1;\x07")
+                .kitty_notifications
+                .is_empty()
+        );
     }
 
     #[test]

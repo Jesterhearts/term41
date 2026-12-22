@@ -356,6 +356,7 @@ pub(crate) struct WindowEffects {
     pub(crate) resize_request: Option<(u32, u32)>,
     pub(crate) bell: bool,
     pub(crate) notification: Option<String>,
+    pub(crate) kitty_notifications: terminal41::NotificationBatch,
     pub(crate) pointer_changed: bool,
     pub(crate) command_finished: Option<i32>,
     pub(crate) reply_error: Option<io::Error>,
@@ -397,6 +398,9 @@ impl PendingEffects {
         pending.input_context_changed |= effects.input_context_changed;
         pending.bell |= effects.bell;
         pending.pointer_changed |= effects.pointer_changed;
+        pending
+            .kitty_notifications
+            .extend(effects.kitty_notifications);
         if effects.notification.is_some() {
             pending.notification = effects.notification;
         }
