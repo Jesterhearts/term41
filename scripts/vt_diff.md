@@ -17,10 +17,10 @@ result exits with an error. A difference between engines can be intentional.
 ## Verify pixel coordinates and terminfo
 
 Run `python3 scripts/vt_interop.py new.json` on a trusted transcript produced by the runner. This
-requires Python with curses and the `xterm-256color` terminfo entry. The script passes term41's
-decoded XTGETTCAP programs to ncurses `tparm`. It compares cursor and editing commands with the
-installed xterm entry, checks selected extended capabilities against wire bytes, and compares the
-`xm` expansion with actual SGR mouse reports. It does not evaluate string arguments or response
+requires Python 3.10 or later with curses and the `xterm-256color` terminfo entry. The script passes
+term41's decoded XTGETTCAP programs to ncurses `tparm`. It compares cursor and editing commands with
+the installed xterm entry, checks selected extended capabilities against wire bytes, and compares
+the `xm` expansion with actual SGR mouse reports. It does not evaluate string arguments or response
 patterns.
 
 Mode 1016 uses one-based pixels in term41. This follows `EmitMousePosition` in

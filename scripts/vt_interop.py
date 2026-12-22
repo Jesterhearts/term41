@@ -3,6 +3,7 @@
 import argparse
 import curses
 import json
+import re
 from pathlib import Path
 
 
@@ -16,7 +17,10 @@ def check_pixels(records):
     for record in records:
         probe = record["probe"]
         if probe["group"] != "mouse" or not any(
-            isinstance(step, str) and "1016h" in step for step in probe["steps"]
+            "1016" in modes.split(";")
+            for step in probe["steps"]
+            if isinstance(step, str)
+            for modes in re.findall(r"\x1b\[\?([0-9;]+)h", step)
         ):
             continue
         steps = [step for step in probe["steps"] if isinstance(step, dict)]
@@ -44,7 +48,10 @@ def check_capabilities(records):
     curses.setupterm("xterm-256color")
 
     def expand(name, *args):
-        return curses.tparm(caps[name].encode("latin1"), *args)
+        program = caps.get(name)
+        if not isinstance(program, str):
+            raise TypeError(f"{name}: expected a terminfo program, got {program!r}")
+        return curses.tparm(program.encode("latin1"), *args)
 
     # These capabilities have the same wire format in xterm-256color.
     for name in [
