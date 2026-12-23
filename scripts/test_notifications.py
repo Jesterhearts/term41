@@ -24,7 +24,20 @@ class Notifications(dbus.service.Object):
         assert title == "term41: Build" and body == "A &lt; B &amp; C"
         assert hints["urgency"] == 2
         self.calls.append(("notify", int(replace)))
+        if actions:
+            assert list(actions) == ["default", "Open", "1", "Details"]
+            assert icon == "dialog-information"
+            self.ActionInvoked(len(self.calls), "1")
+            self.NotificationClosed(len(self.calls), 2)
         return replace or len(self.calls)
+
+    @dbus.service.signal(SERVICE, signature="us")
+    def ActionInvoked(self, number, action):
+        pass
+
+    @dbus.service.signal(SERVICE, signature="uu")
+    def NotificationClosed(self, number, reason):
+        pass
 
     @dbus.service.method(SERVICE, in_signature="u", out_signature="")
     def CloseNotification(self, number):
@@ -64,6 +77,7 @@ def run_test():
         ("notify", 1),
         ("close", 1),
         ("close", 2),
+        ("notify", 0),
     ], server.calls
 
 

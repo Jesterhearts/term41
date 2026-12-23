@@ -518,7 +518,14 @@ mod tests {
     #[test]
     #[ignore = "run with python3 scripts/test_notifications.py"]
     fn named_notifications_are_scoped_to_the_tab() {
+        use futures_util::StreamExt;
+
+        use super::super::test_support::capture_pty_input;
+        use super::super::test_support::echo_editor_pty;
         assert!(std::env::var_os("TERM41_MOCK_NOTIFICATIONS").is_some());
+        let tab = TabId(1);
+        let (mut host, _events, _pty, mut reader) = echo_editor_pty(tab);
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
         runtime41::io_runtime().unwrap().block_on(async {
             let mut bus = None;
             let mut ids = std::collections::VecDeque::new();
@@ -545,7 +552,45 @@ mod tests {
                     .unwrap();
             }
             assert!(ids.is_empty());
+            let request = Request::Show(
+                Some(key(1)),
+                Banner {
+                    title: "term41: Build".into(),
+                    body: escape_body("A < B & C".into()),
+                    urgency: 2,
+                    options: terminal41::NotificationOptions {
+                        report: true,
+                        close_report: true,
+                        icon_name: Some("dialog-information".into()),
+                        buttons: vec!["Details".into()],
+                        mode: Some(terminal41::C1Mode::SevenBit),
+                        ..Default::default()
+                    },
+                    recipient: Some(Recipient {
+                        writer: endpoint.writer.reply_writer(),
+                        foreground: endpoint.foreground.clone(),
+                        group: endpoint.foreground.process_group().unwrap(),
+                    }),
+                },
+            );
+            show_notification(&mut bus, &mut ids, request)
+                .await
+                .unwrap();
+            let mut bus = bus.unwrap();
+            for _ in 0..2 {
+                let signal = tokio::time::timeout(Duration::from_secs(5), bus.signals.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                handle_signal(&mut ids, signal);
+            }
+            assert!(ids.is_empty());
         });
+        assert_eq!(
+            capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5)),
+            b"\x1b]99;i=build;1\x1b\\\x1b]99;i=build:p=close;\x1b\\|"
+        );
     }
 
     #[test]
