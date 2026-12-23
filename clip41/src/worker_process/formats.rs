@@ -320,6 +320,35 @@ fn native_png_preserves_transparency_and_enforces_the_transfer_budget() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "requires an isolated Xvfb display with TERM41_TEST_X11 set"]
+fn mixed_x11_selection_round_trip() {
+    assert!(std::env::var_os("TERM41_TEST_X11").is_some());
+    assert!(std::env::var_os("WAYLAND_DISPLAY").is_none());
+    let mut cb = ArboardClipboard::new().unwrap();
+    let kind = ClipboardKind::Clipboard;
+    let parts: Formats = vec![
+        (mime::TEXT.into(), b"text".as_slice().into()),
+        (HTML.into(), b"<b>text</b>".as_slice().into()),
+        ("application/test".into(), [0, 255].as_slice().into()),
+    ];
+    native_formats(&mut cb, kind, Operation::Write(parts.clone())).unwrap();
+    let names = native_formats(&mut cb, kind, Operation::List).unwrap();
+    let offered = std::str::from_utf8(&names[0].1).unwrap();
+    for (name, _) in &parts {
+        assert!(
+            offered.split_ascii_whitespace().any(|s| s == name),
+            "{offered}"
+        );
+    }
+    let requested = parts.iter().map(|(name, _)| name.clone()).collect();
+    assert_eq!(
+        native_formats(&mut cb, kind, Operation::Read(requested)).unwrap(),
+        parts
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn x11_lists_only_readable_targets() {
     let names = x11_names(
         "TARGETS\nUTF8_STRING\ntext/plain\ntext/html\nimage/png\nDELETE\napplication/json",
