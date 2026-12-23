@@ -236,6 +236,8 @@ pub(super) fn apply(
         }
         let support = if cfg!(target_os = "linux") {
             "p=title,body,close,buttons,icon:o=always,unfocused,invisible:u=0,1,2:a=report:c=1"
+        } else if cfg!(windows) {
+            "p=title,body,close,icon:o=always,unfocused,invisible:u=0,1,2"
         } else {
             "p=title,body:o=always,unfocused,invisible"
         };

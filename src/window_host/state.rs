@@ -141,7 +141,6 @@ pub(crate) enum WindowMessage {
 
 /// Worker replies addressed to a session follow it across window moves.
 pub(crate) enum TabMessage {
-    #[cfg(target_os = "linux")]
     NotificationReply {
         group: u32,
         bytes: Vec<u8>,

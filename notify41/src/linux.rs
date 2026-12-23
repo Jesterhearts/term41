@@ -1,0 +1,208 @@
+use futures_util::StreamExt;
+
+use super::Banner;
+use super::Event;
+use super::Result;
+
+#[derive(PartialEq, Eq)]
+pub struct Id {
+    generation: u64,
+    owner: String,
+    number: u32,
+}
+
+#[derive(Default)]
+pub struct Service {
+    bus: Option<Bus>,
+    generation: u64,
+}
+
+struct Bus {
+    connection: zbus::Connection,
+    signals: zbus::MessageStream,
+}
+
+impl Service {
+    pub async fn next_event(&mut self) -> Option<Event> {
+        let Some(bus) = &mut self.bus else {
+            return std::future::pending().await;
+        };
+        while let Some(Ok(signal)) = bus.signals.next().await {
+            if let Some(event) = parse_signal(signal, self.generation) {
+                return Some(event);
+            }
+        }
+        self.bus = None;
+        None
+    }
+
+    pub async fn close(
+        &mut self,
+        id: Id,
+    ) -> Result<()> {
+        if let Some(bus) = &self.bus
+            && id.generation == self.generation
+        {
+            bus.connection
+                .call_method(
+                    Some(id.owner.as_str()),
+                    PATH,
+                    Some(SERVICE),
+                    "CloseNotification",
+                    &(id.number,),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn show(
+        &mut self,
+        mut previous: Option<Id>,
+        banner: Banner,
+    ) -> Result<Id> {
+        let connection = &mut self.bus;
+        // Even unique sender names can recur after a bus restart.
+        let bus = match connection {
+            Some(bus) if !bus.connection.is_closed() => &bus.connection,
+            _ => {
+                previous = None;
+                self.generation += 1;
+                let conn = zbus::Connection::session().await?;
+                let rule = zbus::MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender(SERVICE)
+                    .interface(SERVICE)
+                    .path(PATH)
+                    .build()?;
+                // A burst can contain both an action and a close for every
+                // tracked banner before the outstanding method call returns.
+                let signals = zbus::MessageStream::for_match_rule(
+                    rule,
+                    &conn,
+                    std::num::NonZeroUsize::new(512),
+                )
+                .await?;
+                &connection
+                    .insert(Bus {
+                        connection: conn,
+                        signals,
+                    })
+                    .connection
+            }
+        };
+
+        let mut hints = std::collections::HashMap::from([
+            (
+                "desktop-entry",
+                zbus::Variant::from("com.jesterhearts.term41"),
+            ),
+            ("urgency", zbus::Variant::from(banner.urgency)),
+        ]);
+        if let Some(icon) = banner.icon {
+            let width = icon.width as i32;
+            let data = (
+                width,
+                icon.height as i32,
+                width * 4,
+                true,
+                8i32,
+                4i32,
+                icon.rgba,
+            );
+            hints.insert("image-data", zbus::Variant::from(data));
+        }
+        let body = banner
+            .body
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        let mut actions = Vec::<String>::new();
+        if banner.report {
+            actions.extend(["default".into(), "Open".into()]);
+            for (index, label) in banner.buttons.iter().enumerate() {
+                actions.extend([(index + 1).to_string(), label.clone()]);
+            }
+        }
+        let notify = async |destination: &str, replace: u32| {
+            bus.call_method(
+                Some(destination),
+                PATH,
+                Some(SERVICE),
+                "Notify",
+                &(
+                    "term41",
+                    replace,
+                    banner.icon_name.as_deref().unwrap_or("term41"),
+                    &banner.title,
+                    &body,
+                    &actions,
+                    &hints,
+                    banner.timeout_ms.unwrap_or(-1),
+                ),
+            )
+            .await
+        };
+        let reply = match previous.filter(|id| id.generation == self.generation) {
+            Some(Id {
+                owner, number: id, ..
+            }) => match notify(&owner, id).await {
+                Ok(reply) => reply,
+                Err(_) => notify(SERVICE, 0).await?,
+            },
+            None => notify(SERVICE, 0).await?,
+        };
+
+        let owner = reply
+            .header()
+            .sender()
+            .ok_or("notification reply has no owner")?
+            .to_string();
+        Ok(Id {
+            owner,
+            generation: self.generation,
+            number: reply.body().deserialize()?,
+        })
+    }
+}
+
+const SERVICE: &str = "org.freedesktop.Notifications";
+const PATH: &str = "/org/freedesktop/Notifications";
+
+fn parse_signal(
+    signal: zbus::Message,
+    generation: u64,
+) -> Option<Event> {
+    let header = signal.header();
+    let owner = header.sender()?;
+    let (id, button) = match header.member().map(|s| s.as_str()) {
+        Some("ActionInvoked") => {
+            let Ok((id, action)) = signal.body().deserialize::<(u32, String)>() else {
+                return None;
+            };
+            if action == "default" {
+                (id, Some(0))
+            } else if let Ok(n) = action.parse::<std::num::NonZeroUsize>() {
+                (id, Some(n.get()))
+            } else {
+                return None;
+            }
+        }
+        Some("NotificationClosed") => {
+            let Ok((id, _)) = signal.body().deserialize::<(u32, u32)>() else {
+                return None;
+            };
+            (id, None)
+        }
+        _ => return None,
+    };
+
+    Some(Event {
+        id: Id {
+            generation,
+            owner: owner.to_string(),
+            number: id,
+        },
+        button,
+    })
+}

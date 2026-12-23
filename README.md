@@ -638,13 +638,16 @@ in a tooltip. term41 does not use the name as a local path.
   push, `<` to pop, and `?__current__` to query the current shape.
 - OSC 9, Kitty OSC 99 and `OSC 777;notify;title;message` can request desktop notifications when
   enabled. OSC 99 supports plain or base64 text, multipart titles and bodies, focus conditions and
-  capability queries. Linux also supports urgency, per-tab replacement and closing by ID, theme
-  icons or PNG and JPEG data, and up to eight buttons with `a=report`. The desktop service decides
-  which controls to show. Activation and close reports (`c=1`) require a matching foreground process
-  group. The worker tracks up to 128 banners. Each terminal buffers up to eight unfinished messages
-  with up to 8 KiB per text field and 256 KiB of image data per icon (1 MiB decoded). The first
-  valid theme icon name takes precedence over image data. Unfinished messages expire after 30
-  seconds of inactivity. Titles are limited to 512 bytes for display.
+  capability queries. Linux, Windows and the macOS app bundle support per-tab replacement, closing
+  by ID and embedded PNG or JPEG icons. Windows maps low urgency to silent delivery and high urgency
+  to high priority. macOS 12 and later can deliver low urgency alerts passively. A standalone macOS
+  binary uses basic notifications. Linux additionally supports theme icons and up to eight buttons
+  with `a=report`. The desktop service decides which controls to show. Activation and close reports
+  (`c=1`) require a matching foreground process group. The worker tracks up to 128 banners. Each
+  terminal buffers up to eight unfinished messages with up to 8 KiB per text field and 256 KiB of
+  image data per icon (1 MiB decoded). The first valid theme icon name takes precedence over image
+  data. Unfinished messages expire after 30 seconds of inactivity. Titles are limited to 512 bytes
+  for display.
 - iTerm2 `OSC 1337;Copy=:base64` uses the clipboard write policy.
 - With xterm mouse tracking modes 1000, 1002, or 1003, `CSI > 1 s` lets apps receive Shift-modified
   mouse events. `CSI > 0 s` restores local selection and scrolling with Shift. Set

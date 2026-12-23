@@ -19,6 +19,7 @@ members = [
   "image41",
   "input-encoding41",
   "media-io41",
+  "notify41",
   "osc41",
   "pty-pipe41",
   "renderer-hw41",
@@ -139,6 +140,7 @@ image41                        = { workspace = true, features = ["file-media"] }
 infer.workspace                = true
 input-encoding41.workspace     = true
 log.workspace                  = true
+notify41                       = { path = "notify41", version = "0.3.1" }
 nucleo-matcher.workspace       = true
 open                           = "5.4.5"
 osc41.workspace                = true
@@ -175,15 +177,10 @@ rusqlite.workspace = true
 embed-resource = "3.0.12"
 ico            = "0.6.0"
 
-[target.'cfg(not(target_os = "linux"))'.dependencies]
-notify-rust = "4.19.0"
-
 [target.'cfg(target_os = "linux")'.dependencies]
-futures-util   = { version = "0.3.34", default-features = false, features = ["std"] }
 wayland-client = { version = "0.31.15", features = ["system"] }
 x11rb          = { version = "0.14.0", features = ["xkb"] }
 xkbcommon-dl   = "0.4.2"
-zbus           = { version = "6.6.0", default-features = false, features = ["default-rt"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2            = { version = "0.6.5", default-features = false, features = ["std"] }

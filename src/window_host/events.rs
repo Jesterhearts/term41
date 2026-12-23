@@ -250,7 +250,6 @@ impl WindowHost {
         message: TabMessage,
     ) {
         match message {
-            #[cfg(target_os = "linux")]
             TabMessage::NotificationReply { group, bytes } => {
                 let Some(endpoint) = self.input.endpoints.get(&id) else {
                     return;
