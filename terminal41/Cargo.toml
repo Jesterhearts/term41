@@ -24,6 +24,7 @@ pty-pipe41                     = { workspace = true, optional = true }
 serde.workspace                = true
 sized-text41.workspace         = true
 smol_str.workspace             = true
+tar                            = { version = "0.4.47", default-features = false }
 tokio                          = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"], optional = true }
 tracing.workspace              = true
 triple_buffer.workspace        = true

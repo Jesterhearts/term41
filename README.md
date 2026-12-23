@@ -90,7 +90,7 @@ runs local examples and supports mouse selection and copying.
 
 | Area                                           | Status    | Notes                                                                                                                        |
 | ---------------------------------------------- | --------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Kitty file transfer (OSC 5113)                 | Partial   | Regular file downloads, including zlib, use the iTerm2 approval and save dialog. No uploads, links, or directory creation.   |
+| Kitty file transfer (OSC 5113)                 | Partial   | Regular files and directory archives use the iTerm2 approval and save dialog. No uploads or automatic extraction.            |
 | Kitty keyboard protocol                        | Supported | Per-screen mode stacks, alternate keys, press/repeat/release events, associated text, IME commits, and 7-bit/8-bit controls. |
 | Kitty graphics direct payloads                 | Supported | RGB, RGBA, PNG, zlib compression, chunking, transmit, transmit-and-display, and placement.                                   |
 | Kitty graphics file payloads (`t=f`)           | Supported | File media with byte range support, subject to the file access policy.                                                       |
@@ -115,6 +115,13 @@ also honors and reports alpha on indexed colors, text, selections, cursors, and 
 The color stack preserves runtime overrides so inherited colors follow theme reloads. A push at
 depth ten drops the oldest entry. A hard reset clears the stack. `CSI # R` replies with
 `CSI ? index;depth # Q`, using xterm's private prefix and kitty's zero-based index.
+
+For a directory download, send the root directory first and finish the session to receive a single
+`.tar` file. Include the parent directories. The archive supports up to 128 entries under one root,
+with paths of up to 100 bytes. Hard links can reference regular files in the archive. Relative
+symbolic links can reference a regular file in the same directory by file ID. External targets,
+absolute links and incomplete transfers are rejected. The download limit includes archive padding.
+The archive uses private permissions and discards remote ownership and timestamps.
 
 ### iTerm2 / OSC 1337
 

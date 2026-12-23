@@ -13,6 +13,8 @@ use crate::MAX_PERMISSION_REQUESTS;
 use crate::TerminalEffects;
 use crate::processing::PAYLOAD_IDLE_TIMEOUT;
 
+mod archive;
+
 #[derive(Debug, Default)]
 pub(crate) struct Transfers {
     sessions: HashMap<String, Session>,
@@ -23,10 +25,22 @@ struct Session {
     quiet: u8,
     deadline: Instant,
     files: HashMap<String, Incoming>,
+    archive: bool,
+    failed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Regular,
+    Directory,
+    HardLink,
+    Symlink,
 }
 
 #[derive(Debug)]
 struct Incoming {
+    kind: Kind,
+    complete: bool,
     deadline: Instant,
     name: String,
     expected: Option<usize>,
@@ -79,9 +93,14 @@ impl Incoming {
         limit: usize,
         deadline: Instant,
     ) -> Result<Self, &'static str> {
-        if !matches!(fields.get("ft"), None | Some(&"regular"))
-            || !matches!(fields.get("tt"), None | Some(&"simple" | &"rsync"))
-        {
+        let kind = match fields.get("ft").copied().unwrap_or("regular") {
+            "regular" => Kind::Regular,
+            "directory" => Kind::Directory,
+            "link" => Kind::HardLink,
+            "symlink" => Kind::Symlink,
+            _ => return Err("ENOTSUP"),
+        };
+        if !matches!(fields.get("tt"), None | Some(&"simple" | &"rsync")) {
             return Err("ENOTSUP");
         }
         let inflater = match fields.get("zip") {
@@ -102,6 +121,8 @@ impl Incoming {
             return Err("EINVAL");
         }
         Ok(Self {
+            kind,
+            complete: kind == Kind::Directory,
             deadline,
             name,
             expected,
@@ -163,8 +184,13 @@ impl Transfers {
         self.sessions
             .values()
             .flat_map(|session| {
-                std::iter::once(session.deadline)
-                    .chain(session.files.values().map(|file| file.deadline))
+                std::iter::once(session.deadline).chain(
+                    session
+                        .files
+                        .values()
+                        .filter(|file| !file.complete)
+                        .map(|file| file.deadline),
+                )
             })
             .min()
     }
@@ -174,7 +200,11 @@ impl Transfers {
         now: Instant,
     ) {
         self.sessions.retain(|_, session| {
-            session.files.retain(|_, file| file.deadline > now);
+            let count = session.files.len();
+            session
+                .files
+                .retain(|_, file| file.complete || file.deadline > now);
+            session.failed |= session.files.len() != count;
             session.deadline > now
         });
     }
@@ -221,21 +251,29 @@ impl Transfers {
                             quiet,
                             deadline,
                             files: HashMap::new(),
+                            archive: false,
+                            failed: false,
                         },
                     );
                     Ok(("OK", None))
                 }
             }
             "finish" | "cancel" => {
-                self.sessions.remove(id);
+                let session = self.sessions.remove(id).unwrap();
                 if action == "finish" {
-                    return;
+                    if !session.archive {
+                        return;
+                    }
+                    match archive::offer(session, limit, effects) {
+                        Ok(()) => return,
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    Ok(("CANCELED", None))
                 }
-                Ok(("CANCELED", None))
             }
             "file" | "data" | "end_data" if !fid.is_empty() => {
-                // At most four files are live. Derive the budget from their
-                // buffers so every removal immediately returns its space.
+                // Include completed archive entries in the shared budget.
                 let mut available = limit;
                 let mut count = 0;
                 for (session_id, session) in &self.sessions {
@@ -243,28 +281,48 @@ impl Transfers {
                         if session_id != id || file_id != fid {
                             available = available.saturating_sub(file.bytes.capacity());
                         }
-                        count += 1;
+                        if !session.archive {
+                            count += 1;
+                        }
                     }
                 }
                 let session = self.sessions.get_mut(id).unwrap();
                 if action == "file" {
                     if session.files.remove(fid).is_some() {
                         Err("EINVAL")
-                    } else if count >= MAX_PERMISSION_REQUESTS {
+                    } else if session.files.len() >= 128
+                        || (!session.archive
+                            && count >= MAX_PERMISSION_REQUESTS
+                            && fields.get("ft") != Some(&"directory"))
+                    {
                         Err("EBUSY")
                     } else {
-                        Incoming::new(&fields, limit, deadline).map(|file| {
+                        Incoming::new(&fields, limit, deadline).and_then(|file| {
+                            let directory = file.kind == Kind::Directory;
+                            if matches!(file.kind, Kind::HardLink | Kind::Symlink)
+                                && !session.archive
+                            {
+                                return Err("ENOTSUP");
+                            }
+                            session.archive |= directory;
                             session.deadline = deadline;
                             session.files.insert(fid.to_owned(), file);
-                            ("STARTED", None)
+                            Ok((if directory { "OK" } else { "STARTED" }, None))
                         })
                     }
                 } else if let Some(file) = session.files.get_mut(fid) {
                     let last = action == "end_data";
                     let data = fields.get("d").copied().unwrap_or_default();
-                    if let Err(error) = file.append(data, limit, available, last) {
+                    if file.complete {
+                        Err("EINVAL")
+                    } else if let Err(error) = file.append(data, limit, available, last) {
                         session.files.remove(fid);
                         Err(error)
+                    } else if last && session.archive {
+                        session.deadline = deadline;
+                        file.complete = true;
+                        file.inflater = None;
+                        Ok(("OK", Some(file.bytes.len())))
                     } else if last {
                         session.deadline = deadline;
                         let file = session.files.remove(fid).unwrap();
@@ -296,6 +354,11 @@ impl Transfers {
                 Err("EINVAL")
             }
         };
+        if result.is_err()
+            && let Some(session) = self.sessions.get_mut(id)
+        {
+            session.failed = true;
+        }
         if quiet == 2 || (quiet == 1 && result.is_ok()) {
             return;
         }
@@ -344,6 +407,72 @@ mod tests {
         command: &str,
     ) {
         term.process(format!("\x1b]5113;id=test;ac={command}\x1b\\").as_bytes());
+    }
+
+    #[test]
+    fn directory_is_one_archive_and_links_stay_inside_it() {
+        use std::io::Read;
+        let mut term = TestTerm::new_80x24();
+        for request in [
+            "send;q=1",
+            "file;fid=root;ft=directory;n=L3RtcC9k",
+            "file;fid=a;n=L3RtcC9kL2E=",
+            "file;fid=b;ft=symlink;n=L3RtcC9kL2I=",
+            "file;fid=c;ft=link;n=L3RtcC9kL2M=",
+            "end_data;fid=b;d=ZmlkOmE=",
+            "end_data;fid=c;d=YQ==",
+            "end_data;fid=a;d=YWJj",
+        ] {
+            send(&mut term, request);
+        }
+        assert!(term.effects.iterm_downloads.is_empty());
+        send(&mut term, "finish");
+        assert!(term.take_pending_output().is_empty());
+        let download = term.effects.iterm_downloads.pop().unwrap();
+        assert_eq!(download.suggested_name.as_deref(), Some("d.tar"));
+        let mut archive = tar::Archive::new(download.bytes.as_slice());
+        let mut entries = archive.entries().unwrap().map(Result::unwrap);
+        assert!(entries.next().unwrap().header().entry_type().is_dir());
+        let mut data = String::new();
+        entries.next().unwrap().read_to_string(&mut data).unwrap();
+        assert_eq!(data, "abc");
+        for name in ["a", "d/a"] {
+            assert_eq!(
+                entries
+                    .next()
+                    .unwrap()
+                    .link_name()
+                    .unwrap()
+                    .unwrap()
+                    .as_ref(),
+                std::path::Path::new(name)
+            );
+        }
+        assert!(entries.next().is_none());
+    }
+
+    #[test]
+    fn directory_rejects_traversal_missing_data_and_external_links() {
+        for (name, kind, data) in [
+            ("d/../x", "regular", Some("YQ==")),
+            ("d/x", "regular", None),
+            ("d/x", "symlink", Some("cGF0aDovYQ==")),
+        ] {
+            use base64::Engine;
+            let mut t = TestTerm::new_80x24();
+            send(&mut t, "send;q=1");
+            send(&mut t, "file;fid=r;ft=directory;n=ZA==");
+            send(
+                &mut t,
+                &format!("file;fid=x;ft={kind};n={}", super::STANDARD.encode(name)),
+            );
+            if let Some(data) = data {
+                send(&mut t, &format!("end_data;fid=x;d={data}"));
+            }
+            send(&mut t, "finish");
+            assert!(!t.take_pending_output().is_empty());
+            assert!(t.effects.iterm_downloads.is_empty());
+        }
     }
 
     #[test]
