@@ -73,6 +73,8 @@ impl EmojiCompatibilityMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompatibilityConfig {
+    pub default_pointer: cursor_icon::CursorIcon,
+    pub grabbed_pointer: cursor_icon::CursorIcon,
     pub kitty_cursor_movement: KittyCursorMovement,
     pub sgr_pixel_origin: SgrPixelOrigin,
     pub emoji: EmojiCompatibilityMode,
@@ -82,6 +84,8 @@ pub struct CompatibilityConfig {
 impl Default for CompatibilityConfig {
     fn default() -> Self {
         Self {
+            default_pointer: Default::default(),
+            grabbed_pointer: Default::default(),
             kitty_cursor_movement: KittyCursorMovement::default(),
             sgr_pixel_origin: SgrPixelOrigin::default(),
             emoji: EmojiCompatibilityMode::Auto,
@@ -92,6 +96,10 @@ impl Default for CompatibilityConfig {
 
 #[derive(Deserialize, Default)]
 pub(crate) struct CompatibilitySettings {
+    #[serde(default, deserialize_with = "crate::deserialize::smolstr_opt")]
+    default_pointer: Option<smol_str::SmolStr>,
+    #[serde(default, deserialize_with = "crate::deserialize::smolstr_opt")]
+    grabbed_pointer: Option<smol_str::SmolStr>,
     #[serde(default, deserialize_with = "crate::deserialize::kitty_cursor_opt")]
     kitty_cursor_movement: Option<KittyCursorMovement>,
     #[serde(default, deserialize_with = "crate::deserialize::pixel_origin_opt")]
@@ -134,7 +142,17 @@ pub(crate) struct ShellIntegrationSettings {
 
 pub(crate) fn build_compatibility(raw: Option<CompatibilitySettings>) -> CompatibilityConfig {
     let settings = raw.unwrap_or_default();
+    let pointer = |name: Option<smol_str::SmolStr>| {
+        name.and_then(|name| {
+            name.parse()
+                .map_err(|_| warn!("Unknown pointer shape: {name}"))
+                .ok()
+        })
+        .unwrap_or_default()
+    };
     CompatibilityConfig {
+        default_pointer: pointer(settings.default_pointer),
+        grabbed_pointer: pointer(settings.grabbed_pointer),
         kitty_cursor_movement: settings.kitty_cursor_movement.unwrap_or_default(),
         sgr_pixel_origin: settings.sgr_pixel_origin.unwrap_or_default(),
         s8c1t: settings.s8c1t.unwrap_or_default(),

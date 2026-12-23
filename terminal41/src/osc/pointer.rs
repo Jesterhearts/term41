@@ -11,7 +11,11 @@ pub(crate) fn select(
     modes.pointer = modes.pointer_stacks[usize::from(alternate)]
         .last()
         .copied()
-        .unwrap_or_default();
+        .unwrap_or(if modes.mouse_tracking == crate::MouseTracking::Off {
+            modes.default_pointer
+        } else {
+            modes.grabbed_pointer
+        });
 }
 
 pub(crate) fn reset_main(modes: &mut TerminalModes) {
@@ -37,7 +41,8 @@ pub(super) fn apply(
             }
             reply.push_str(match name {
                 "__current__" => stack.last().map_or("0", CursorIcon::name),
-                "__default__" | "__grabbed__" => CursorIcon::Default.name(),
+                "__default__" => modes.default_pointer.name(),
+                "__grabbed__" => modes.grabbed_pointer.name(),
                 _ if name.parse::<CursorIcon>().is_ok() => "1",
                 _ => "0",
             });
@@ -68,7 +73,25 @@ pub(super) fn apply(
 
 #[cfg(test)]
 mod tests {
+    use super::CursorIcon;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn configured_pointers_follow_tracking_and_survive_reset() {
+        let mut t = TestTerm::new_80x24();
+        let mut config = config41::Config::default();
+        config.compatibility.default_pointer = CursorIcon::Text;
+        config.compatibility.grabbed_pointer = CursorIcon::Crosshair;
+        t.apply_settings((&config).into());
+        assert_eq!(t.modes.pointer, CursorIcon::Text);
+        t.process(b"\x1b[?1000h");
+        assert_eq!(t.modes.pointer, CursorIcon::Crosshair);
+        t.process(b"\x1b]22;wait\x07\x1b[?1000l");
+        assert_eq!(t.modes.pointer, CursorIcon::Wait);
+        t.process(b"\x1bc\x1b]22;?__default__,__grabbed__\x07");
+        assert_eq!(t.modes.pointer, CursorIcon::Text);
+        assert_eq!(t.take_pending_output(), b"\x1b]22;text,crosshair\x1b\\");
+    }
 
     #[test]
     fn pointer_stacks_follow_screens_and_reset() {

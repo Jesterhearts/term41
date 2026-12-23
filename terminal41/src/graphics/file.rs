@@ -1659,7 +1659,10 @@ pub(super) mod tests {
         let effects = term.inner.apply_kitty_file_request(request);
         term.effects.extend(effects);
 
-        assert_eq!(term.take_pending_output(), b"\x1b_Gi=7;ENOMEM\x1b\\");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b_Gi=7;ENOMEM: out of memory\x1b\\"
+        );
 
         let _ = std::fs::remove_file(path);
     }

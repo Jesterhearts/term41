@@ -544,6 +544,9 @@ This setting does not change the text encoding.
 
 The `[compatibility]` section also accepts these settings:
 
+- `default_pointer = "text"` selects a text cursor when the application has not set an OSC 22 shape.
+  `grabbed_pointer = "crosshair"` applies while mouse tracking is active. Both accept OSC 22 shape
+  names and default to `"default"`.
 - `kitty_cursor_movement = "kitty"` (default) leaves the cursor beside the last row of a Kitty
   image. `"spec"` moves it one row farther down. `C=1` preserves the cursor in both modes.
 - `sgr_pixel_origin = "one-based"` (default) reports the top left pixel as `(1,1)` in mode 1016. Use

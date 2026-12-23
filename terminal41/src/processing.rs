@@ -723,6 +723,7 @@ impl TerminalProcessor {
             crate::screen::palette_sync::flush_palette_rows(terminal);
         }
         let resized = viewport_before != (terminal.viewport.cols, terminal.viewport.rows);
+        crate::osc::pointer::select(&mut terminal.modes, terminal.on_alt_screen);
         effects.pointer_changed |= pointer_before != terminal.modes.pointer;
         if resized {
             terminal.snapshot.invalidate_grid();

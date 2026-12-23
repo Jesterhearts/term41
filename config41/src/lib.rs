@@ -802,6 +802,11 @@ process_info = true
 
     #[test]
     fn compatibility_policies() {
+        let pointers =
+            parse("[compatibility]\ndefault_pointer='text'\ngrabbed_pointer='crosshair'")
+                .compatibility;
+        assert_eq!(pointers.default_pointer, cursor_icon::CursorIcon::Text);
+        assert_eq!(pointers.grabbed_pointer, cursor_icon::CursorIcon::Crosshair);
         let defaults = parse("").compatibility;
         assert_eq!(defaults.kitty_cursor_movement, KittyCursorMovement::Kitty);
         assert_eq!(defaults.sgr_pixel_origin, SgrPixelOrigin::OneBased);

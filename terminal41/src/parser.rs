@@ -649,6 +649,9 @@ pub(crate) fn apply_hard_reset_state(
     }
     viewport.rows = total_rows.saturating_sub(screen::status_line_rows(screen));
     *modes = TerminalModes {
+        default_pointer: modes.default_pointer,
+        grabbed_pointer: modes.grabbed_pointer,
+        pointer: modes.default_pointer,
         s8c1t: modes.s8c1t,
         allow_shift_escape: modes.allow_shift_escape,
         alternate_scroll: modes.alternate_scroll,

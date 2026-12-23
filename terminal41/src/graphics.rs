@@ -418,7 +418,7 @@ fn kitty_decode_error(
         && image41::kitty::rgba_bytes(cmd.width, cmd.height)
             .is_some_and(|bytes| bytes > kitty_decode_limit(cmd, limits))
     {
-        "ENOMEM"
+        "ENOMEM: out of memory"
     } else {
         "EINVAL"
     }
@@ -989,7 +989,7 @@ mod tests {
             term.process(b"\x1b_Ga=p,i=7\x1b\\");
             assert_eq!(
                 term.take_pending_output(),
-                b"\x1b_Gi=7;ENOMEM\x1b\\\x1b_Gi=7;ENOMEM\x1b\\\x1b_Gi=7;ENOENT\x1b\\"
+                b"\x1b_Gi=7;ENOMEM: out of memory\x1b\\\x1b_Gi=7;ENOMEM: out of memory\x1b\\\x1b_Gi=7;ENOENT\x1b\\"
             );
         }
         term.protocol.limits.kitty_graphics_storage_bytes = 4;

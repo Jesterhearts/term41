@@ -25,6 +25,8 @@ use crate::screen::palette_sync::apply_palette_to_screens;
 pub struct RuntimeSettings<'a> {
     pub kitty_cursor_movement: config41::KittyCursorMovement,
     pub sgr_pixel_origin: config41::SgrPixelOrigin,
+    pub default_pointer: cursor_icon::CursorIcon,
+    pub grabbed_pointer: cursor_icon::CursorIcon,
     pub allow_shift_escape: bool,
     pub cursor_style: CursorStyle,
     pub emoji: EmojiCompatibilityMode,
@@ -41,6 +43,8 @@ impl<'a> From<&'a config41::Config> for RuntimeSettings<'a> {
         Self {
             kitty_cursor_movement: config.compatibility.kitty_cursor_movement,
             sgr_pixel_origin: config.compatibility.sgr_pixel_origin,
+            default_pointer: config.compatibility.default_pointer,
+            grabbed_pointer: config.compatibility.grabbed_pointer,
             allow_shift_escape: config.allow_shift_escape,
             cursor_style: config.cursor_style,
             emoji: config.compatibility.emoji,
@@ -90,6 +94,9 @@ impl crate::Terminal {
         }
         self.kitty_cursor_movement = settings.kitty_cursor_movement;
         self.sgr_pixel_origin = settings.sgr_pixel_origin;
+        self.modes.default_pointer = settings.default_pointer;
+        self.modes.grabbed_pointer = settings.grabbed_pointer;
+        crate::osc::pointer::select(&mut self.modes, self.on_alt_screen);
         self.modes.allow_shift_escape = settings.allow_shift_escape;
         if !settings.allow_shift_escape {
             self.modes.shift_escape = false;

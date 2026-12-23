@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 commands41.workspace = true
+cursor-icon          = "1"
 dirs                 = { workspace = true, optional = true }
 indexmap             = { version = "2.14.2", features = ["serde"], optional = true }
 log                  = { workspace = true, features = ["serde"] }
