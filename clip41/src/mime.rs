@@ -17,7 +17,32 @@ pub type Formats = Vec<(String, Arc<[u8]>)>;
 
 pub struct PasteFormats {
     pub names: Arc<[u8]>,
-    pub text: Option<Arc<[u8]>>,
+    pub parts: Formats,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteScope {
+    Text,
+    All,
+}
+
+#[test]
+fn only_explicit_rich_pastes_capture_binary_data() {
+    let mut clipboard = Clipboard::in_memory();
+    let kind = ClipboardKind::Clipboard;
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let parts: Formats = vec![
+        (TEXT.into(), b"hello".as_slice().into()),
+        ("application/test".into(), [0, 255].as_slice().into()),
+    ];
+    assert!(clipboard.submit_formats(kind, Operation::Write(parts.clone()), deadline, |_| {}));
+    for (scope, count) in [(PasteScope::Text, 1), (PasteScope::All, 2)] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(clipboard.paste_formats(kind, scope, deadline, move |data| tx.send(data).unwrap()));
+        let snapshot = rx.try_recv().unwrap().unwrap();
+        assert_eq!(snapshot.parts, parts[..count]);
+        assert_eq!(&*snapshot.names, b"text/plain application/test");
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -117,11 +142,11 @@ pub(super) fn read_selection(
 }
 
 impl Clipboard {
-    /// Capture the available names and at most one plain text snapshot for
-    /// a user paste. Leave other representations behind the read policy.
+    /// Capture the available names and the representations allowed by the host.
     pub fn paste_formats(
         &mut self,
         kind: ClipboardKind,
+        scope: PasteScope,
         deadline: Instant,
         complete: impl FnOnce(Option<PasteFormats>) + Send + 'static,
     ) -> bool {
@@ -131,7 +156,7 @@ impl Clipboard {
         match self.backend.as_ref() {
             #[cfg(feature = "system-clipboard")]
             Backend::Real(worker) => {
-                super::worker::paste_formats(worker, kind, deadline, Box::new(complete))
+                super::worker::paste_formats(worker, kind, scope, deadline, Box::new(complete))
             }
             Backend::InMemory(selections) => {
                 let mut selections = selections.lock().unwrap();
@@ -140,7 +165,10 @@ impl Clipboard {
                     let text = selections.slot(kind);
                     PasteFormats {
                         names: TEXT.as_bytes().into(),
-                        text: (text.len() <= MAX_BYTES).then(|| Arc::from(text.as_bytes())),
+                        parts: (text.len() <= MAX_BYTES)
+                            .then(|| (TEXT.into(), Arc::from(text.as_bytes())))
+                            .into_iter()
+                            .collect(),
                     }
                 } else {
                     PasteFormats {
@@ -151,10 +179,11 @@ impl Clipboard {
                             .join(" ")
                             .into_bytes()
                             .into(),
-                        text: parts
+                        parts: parts
                             .iter()
-                            .find(|(name, _)| is_text(name))
-                            .map(|(_, data)| data.clone()),
+                            .filter(|(name, _)| scope == PasteScope::All || is_text(name))
+                            .cloned()
+                            .collect(),
                     }
                 };
                 drop(selections);

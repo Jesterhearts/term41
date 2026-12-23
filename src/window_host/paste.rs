@@ -286,8 +286,10 @@ pub(crate) fn request_local_paste(
     let started = if let LocalPasteTarget::Terminal(state, c1, selection) = target
         && state.paste_events
     {
+        let scope = terminal.paste_scope();
         terminal.clipboard.paste_formats(
             selection,
+            scope,
             requested_at + LOCAL_PASTE_TIMEOUT,
             move |formats| {
                 let paste = match formats {

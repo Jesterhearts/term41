@@ -5,6 +5,20 @@ use super::*;
 const PNG: &str = "image/png";
 const HTML: &str = "text/html";
 
+// Only MIME names can cross the protocol boundary. Native targets such as
+// DELETE can cause side effects even when requested as a read.
+fn transferable(name: &str) -> bool {
+    mime::valid_name(name)
+        && name.split_once('/').is_some_and(|(kind, subtype)| {
+            !kind.is_empty()
+                && kind.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+                && !subtype.is_empty()
+        })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod extended;
+
 // Format discovery can run before read approval. Never fetch clipboard
 // contents just to determine which formats are available.
 fn native_names(kind: ClipboardKind) -> Formats {
@@ -38,7 +52,7 @@ fn x11_names(targets: &str) -> Formats {
     for target in targets.split_ascii_whitespace() {
         let name = match target {
             "UTF8_STRING" | "STRING" | "TEXT" | mime::TEXT | mime::UTF8 => mime::TEXT,
-            HTML | PNG => target,
+            _ if transferable(target) => target,
             _ => continue,
         };
         if !names.contains(&name) {
@@ -206,6 +220,12 @@ pub(crate) fn native_formats(
     {
         return result;
     }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    if kind == ClipboardKind::Clipboard
+        && let Some(result) = extended::transfer(&op)
+    {
+        return result;
+    }
     match op {
         Operation::List => Ok(native_names(kind)),
         Operation::Read(names) => {
@@ -220,6 +240,27 @@ pub(crate) fn native_formats(
                     native_get(cb, kind)
                         .image()
                         .and_then(|image| encode_png(image, remaining))
+                } else if transferable(&name) {
+                    #[cfg(target_os = "linux")]
+                    if let crate::RawClipboardRead::Bytes(bytes) =
+                        crate::bounded_clipboard_output(Command::new("xclip").args([
+                            "-selection",
+                            if kind == ClipboardKind::Primary {
+                                "primary"
+                            } else {
+                                "clipboard"
+                            },
+                            "-t",
+                            &name,
+                            "-o",
+                        ]))
+                    {
+                        Ok(bytes)
+                    } else {
+                        continue;
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    continue;
                 } else {
                     continue;
                 };
@@ -280,8 +321,13 @@ fn native_png_preserves_transparency_and_enforces_the_transfer_budget() {
 #[cfg(target_os = "linux")]
 #[test]
 fn x11_lists_only_readable_targets() {
-    let names = x11_names("TARGETS\nUTF8_STRING\ntext/plain\ntext/html\nimage/png\nDELETE");
-    assert_eq!(names[0].1.as_ref(), b"text/plain text/html image/png");
+    let names = x11_names(
+        "TARGETS\nUTF8_STRING\ntext/plain\ntext/html\nimage/png\nDELETE\napplication/json",
+    );
+    assert_eq!(
+        names[0].1.as_ref(),
+        b"text/plain text/html image/png application/json"
+    );
 }
 
 #[cfg(all(target_os = "linux", feature = "wayland-data-control"))]

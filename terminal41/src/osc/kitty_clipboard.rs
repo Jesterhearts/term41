@@ -118,7 +118,7 @@ pub(crate) struct PasteGrant {
     #[cfg(feature = "native-session")]
     password: String,
     #[cfg(feature = "native-session")]
-    text: std::sync::Arc<[u8]>,
+    parts: mime::Formats,
     #[cfg(feature = "native-session")]
     foreground: (pty_pipe41::PtyForeground, u32),
 }
@@ -135,7 +135,7 @@ impl std::fmt::Debug for PasteGrant {
 #[cfg(feature = "native-session")]
 impl Terminal {
     /// Announce a user paste. A fresh random nonce authorizes one read of
-    /// the captured text only, even if the system clipboard changes.
+    /// the captured formats, even if the system clipboard changes.
     pub fn kitty_paste_event(
         &mut self,
         kind: ClipboardKind,
@@ -147,8 +147,8 @@ impl Terminal {
         if !self.paste_events_enabled() {
             return Vec::new();
         }
-        if let (Some(text), Some(foreground), Some(nonce)) = (formats.text, recipient, nonce)
-            && text.len() <= MAX_BYTES
+        if let (Some(foreground), Some(nonce)) = (recipient, nonce)
+            && Operation::Write(formats.parts.clone()).valid()
             && foreground.0.process_group() == Some(foreground.1)
         {
             // The protocol password is itself a UTF-8 string.
@@ -156,7 +156,7 @@ impl Terminal {
             self.protocol.paste_grant = Some(PasteGrant {
                 kind,
                 foreground,
-                text,
+                parts: formats.parts,
                 password,
                 deadline: Instant::now() + std::time::Duration::from_secs(10),
             });
@@ -461,7 +461,8 @@ pub(super) fn apply(
     };
     #[cfg(feature = "native-session")]
     if let Operation::Read(names) = &operation
-        && names.iter().all(|name| mime::is_text(name))
+        && (term.paste_scope() == mime::PasteScope::All
+            || names.iter().all(|name| mime::is_text(name)))
         && packet
             .name
             .is_some_and(|name| decode(name).is_ok_and(|name| !name.is_empty()))
@@ -475,7 +476,24 @@ pub(super) fn apply(
             term.protocol.paste_grant = None;
             return reply.status(out, "EPERM");
         }
-        if term.pending_clipboard_read.is_full() || grant.text.len() * names.len() > MAX_BYTES {
+        let mut parts = mime::Formats::new();
+        let mut remaining = MAX_BYTES;
+        for name in names {
+            let part = grant.parts.iter().find(|(n, _)| n == name).or_else(|| {
+                grant
+                    .parts
+                    .iter()
+                    .find(|(n, _)| mime::is_text(n) && mime::is_text(name))
+            });
+            if let Some((_, data)) = part {
+                let Some(left) = remaining.checked_sub(data.len()) else {
+                    return reply.status(out, "EBUSY");
+                };
+                remaining = left;
+                parts.push((name.clone(), data.clone()));
+            }
+        }
+        if term.pending_clipboard_read.is_full() {
             return reply.status(out, "EBUSY");
         }
         let grant = term
@@ -483,17 +501,7 @@ pub(super) fn apply(
             .paste_grant
             .take()
             .expect("matched paste grant");
-        return clipboard::submit_paste(
-            term,
-            effects,
-            kind,
-            reply,
-            grant.foreground,
-            names
-                .iter()
-                .map(|name| (name.clone(), grant.text.clone()))
-                .collect(),
-        );
+        return clipboard::submit_paste(term, effects, kind, reply, grant.foreground, parts);
     }
     clipboard::submit_kitty(term, effects, kind, operation, reply);
 }

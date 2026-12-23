@@ -30,6 +30,14 @@ use crate::conformance;
 use crate::osc::kitty_clipboard::Reply as KittyReply;
 
 impl crate::Terminal {
+    pub fn paste_scope(&self) -> clip41::mime::PasteScope {
+        if self.protocol.feature_permissions.clipboard.read == PermissionPolicy::Allow {
+            clip41::mime::PasteScope::All
+        } else {
+            clip41::mime::PasteScope::Text
+        }
+    }
+
     /// If programs cannot request clipboard data, keep ordinary user pastes.
     pub fn paste_events_enabled(&self) -> bool {
         self.modes.paste_events

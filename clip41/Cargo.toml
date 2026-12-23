@@ -9,6 +9,9 @@ log.workspace     = true
 png               = { workspace = true, optional = true }
 utils41.workspace = true
 
+[target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
+clipboard-rs = { version = "0.3.6", default-features = false, optional = true }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix          = { workspace = true, features = ["event", "fs", "process"], optional = true }
 wl-clipboard-rs = { version = "0.9.5", optional = true }
@@ -18,7 +21,7 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Securit
 
 [features]
 default              = ["system-clipboard"]
-system-clipboard     = ["dep:arboard", "dep:png", "dep:rustix", "dep:windows-sys", "utils41/png"]
+system-clipboard     = ["dep:arboard", "dep:clipboard-rs", "dep:png", "dep:rustix", "dep:windows-sys", "utils41/png"]
 wayland-data-control = ["arboard?/wayland-data-control", "dep:wl-clipboard-rs", "system-clipboard"]
 
 [lints]

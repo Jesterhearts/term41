@@ -182,7 +182,7 @@ the same session.
 | Host-triggered desktop notifications           | Opt-in      | OSC 9, 99 and 777 require `security.features.notifications = true`.                               |
 | Host-driven tabs/windows/panes/session routing | Unplanned   | Local UI and input routing are not controlled by escape sequences.                                |
 | Arbitrary region styling extensions            | Unplanned   | Retroactive host styling makes spoofing and text ownership harder to reason about.                |
-| Rich non-text clipboard data                   | Partial     | Arbitrary MIME types with Wayland data control or in memory. HTML and PNG where available.        |
+| Rich non-text clipboard data                   | Partial     | Multiple MIME types, subject to native clipboard limits.                                          |
 | Hierarchical context signalling                | Unsupported | `OSC 3008` context markers emitted by systemd tools.                                              |
 | Glyph Protocol                                 | Partial     | APC `25a1`: negotiate, query, register and clear `glyf`, `colrv0` and `colrv1` glyphs.            |
 
@@ -431,19 +431,20 @@ an empty reply and ring the bell. These limits also apply when you allow access 
 
 OSC 5522 uses the same permissions. It accepts up to 64 MiB of decoded data across 32 formats
 (including aliases). Wayland data control and the in-memory clipboard support arbitrary MIME
-formats. Other system backends transfer plain text, HTML and PNG where supported. On Linux the
-fallback backend uses `xclip` to list supported X11 targets without reading clipboard contents.
-Without target discovery it lists only plain text, but accepts explicit format requests. A mixed
-write on these backends prefers HTML with optional plain text, then PNG, then plain text. A write
-with no supported format fails. Listing formats does not prompt for access.
+formats. The system clipboard on Linux, macOS and Windows also supports mixed writes and discovery
+of MIME targets. Native applications may use platform-specific names that term41 cannot map. On X11
+each representation in a mixed or custom write is limited to 240 KiB. The primary selection uses
+`xclip` for additional X11 read targets and retains the text, HTML or PNG write fallback. Listing
+formats does not prompt for access.
 
 When `CSI ? 5522 h` is active, a terminal paste sends a MIME list instead of the text, even if
 bracketed paste is active. When the desktop can verify the foreground process group and capture
-plain text, it includes a one-time password in the `OK` packet. For ten seconds, the recipient can
-use the password and a nonempty `name` to request that text from the same selection without a second
-prompt. This grants access only to the captured text. Other formats and later reads follow the
-normal read policy. term41 does not store reusable passwords. Use `CSI ? 5522 l` to restore normal
-pasting. If clipboard reads are denied, user pastes keep their normal behavior.
+data, it includes a one-time password in the `OK` packet. For ten seconds, the recipient can use the
+password and a nonempty `name` to request the captured data from the same selection. The default
+policy captures only plain text. Explicitly allowing reads also captures rich text and binary
+formats. Later reads follow the normal read policy. term41 does not store reusable passwords. Use
+`CSI ? 5522 l` to restore normal pasting. If clipboard reads are denied, user pastes keep their
+normal behavior.
 
 The terminal limits titles, directory reports, hyperlinks, and text sizing commands to 16 KiB. Most
 other OSC metadata has a 128 KiB limit. Bulk image data retains the 32 MiB parser ceiling. The
