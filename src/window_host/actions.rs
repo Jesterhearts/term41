@@ -114,6 +114,7 @@ pub(crate) fn run_local_action(
             .event_proxy
             .send_lifecycle_event(WindowLifecycleEvent::PickTabDestination(tab_id)),
         Action::ClearAllHistory => open_clear_all_history_confirmation(host),
+        Action::ApplyHistoryLimits => super::interaction::review_limits(host),
         Action::ClearDirectoryHistory => open_clear_directory_history_confirmation(host, tab_id),
         Action::ClearHistoryEntries => open_history_deletion(host),
         Action::CloseActiveTab => super::events::request_close_tab(host, tab_id),

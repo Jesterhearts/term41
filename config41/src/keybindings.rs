@@ -69,6 +69,8 @@ pub enum Action {
     CloseWindow,
     /// Review and close all windows in this process.
     QuitApplication,
+    /// Review explicit history limits from an unconfirmed save.
+    ApplyHistoryLimits,
     /// Switch to the next tab (wraps around).
     NextTab,
     /// Switch to the previous tab (wraps around).
@@ -155,6 +157,7 @@ impl Action {
             Action::CloseActiveTab => "Close active tab",
             Action::CloseWindow => "Close window",
             Action::QuitApplication => "Quit application",
+            Action::ApplyHistoryLimits => "Apply history limits",
             Action::NextTab => "Next tab",
             Action::PrevTab => "Previous tab",
             Action::PasteAsBackground => "Paste as background",

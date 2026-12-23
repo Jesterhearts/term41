@@ -77,6 +77,13 @@ pub(super) fn install_config(
     reload: ConfigReload,
 ) -> InstalledConfig {
     let mut current = current.lock();
+    if let Some(limit) = current
+        .as_ref()
+        .and_then(|config| config.approved_limits.per_directory)
+    {
+        // Manual approval can change the baseline between watcher events.
+        *confirmed_history_limit = limit;
+    }
     let has_configured_history_limit = replacement.configured_persistent_history_limit.is_some();
     let valid_history_limit = replacement.valid_persistent_history_limit();
     let mut replacement = replacement.resolve(current.as_ref());
@@ -133,6 +140,16 @@ pub(super) fn install_config(
         }
         *confirmed_history_limit = limit;
     }
+    if reload == ConfigReload::Confirmed {
+        replacement.pending_limits = Default::default();
+    } else {
+        let editor = &replacement.command_editor;
+        let limits = &mut replacement.pending_limits;
+        limits.commands = limits.commands.filter(|&n| n < editor.max_history);
+        limits.per_directory = limits
+            .per_directory
+            .filter(|&n| n < editor.max_persistent_history_per_dir);
+    }
     replacement.reload = reload;
     *current = Some(replacement);
     InstalledConfig { deferred, change }
@@ -188,6 +205,11 @@ fn resolve_startup_config(
                 path.display()
             );
         }
+    }
+    config.pending_limits.scrollback = None;
+    config.pending_limits.commands = None;
+    if confirmed {
+        config.pending_limits.per_directory = None;
     }
     (config, change, retry)
 }
@@ -258,6 +280,58 @@ mod tests {
         let config = current.as_ref().unwrap();
         assert_eq!(config.reload, save_confidence(rename));
         assert_eq!(config.scrollback_lines, 5);
+    }
+
+    #[test]
+    fn manual_review_applies_only_explicit_limits_once() {
+        use crate::runtime::approve_limits;
+        let current = Mutex::new(Some(Config::default()));
+        let mut baseline = 200;
+        let parsed = parse_loaded_config(
+            Path::new("config.toml"),
+            "scrollback_lines = 10\n[command_editor]\nmax_history = \
+             4\nmax_persistent_history_per_dir = 2",
+        )
+        .unwrap();
+        install_config(&current, &mut baseline, parsed, ConfigReload::Unconfirmed);
+        let mut guard = current.lock();
+        let cfg = guard.as_mut().unwrap();
+        let limits = cfg.pending_limits;
+        assert_eq!(
+            limits,
+            crate::HistoryLimits {
+                scrollback: Some(10),
+                commands: Some(4),
+                per_directory: Some(2)
+            }
+        );
+        assert!(
+            approve_limits(
+                cfg,
+                crate::HistoryLimits {
+                    scrollback: Some(1),
+                    ..limits
+                }
+            )
+            .is_none()
+        );
+        assert_ne!(cfg.scrollback_lines, 10);
+        assert_eq!(
+            approve_limits(cfg, limits).unwrap().persistent_history_trim,
+            Some(2)
+        );
+        assert_eq!(cfg.scrollback_lines, 10);
+        assert_eq!(cfg.command_editor.max_history, 4);
+        assert_eq!(cfg.command_editor.max_persistent_history_per_dir, 2);
+        assert!(approve_limits(cfg, limits).is_none());
+        drop(guard);
+        let parsed = parse_loaded_config(
+            Path::new("config.toml"),
+            "[command_editor]\nmax_persistent_history_per_dir = 5",
+        )
+        .unwrap();
+        let installed = install_config(&current, &mut baseline, parsed, ConfigReload::Confirmed);
+        assert_eq!(installed.change.persistent_history_trim, None);
     }
 
     #[test]

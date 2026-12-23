@@ -330,6 +330,7 @@ pub(crate) struct ToastView {
 pub(crate) use renderer41::HistoryConfirmationModal as HistoryConfirmationView;
 
 pub(crate) enum Confirmation {
+    Limits(config41::HistoryLimits),
     CloseWindow(Vec<TabId>),
     History(HistoryConfirmation),
 }

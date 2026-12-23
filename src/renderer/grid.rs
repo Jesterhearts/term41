@@ -117,11 +117,12 @@ fn apply_terminal_settings(
     config: &Config,
 ) {
     let settings = RuntimeSettings::from(config);
-    match config.reload {
-        ConfigReload::Confirmed => terminal.apply_settings(settings),
-        ConfigReload::Debounced | ConfigReload::Unconfirmed => {
-            terminal.apply_settings_preserving_scrollback(settings);
-        }
+    if config.reload == ConfigReload::Confirmed
+        || config.approved_limits.scrollback == Some(config.scrollback_lines)
+    {
+        terminal.apply_settings(settings);
+    } else {
+        terminal.apply_settings_preserving_scrollback(settings);
     }
 }
 

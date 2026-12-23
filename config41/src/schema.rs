@@ -305,13 +305,34 @@ fn parse_settings(
         .as_ref()
         .and_then(|editor| editor.max_persistent_history_per_dir.value())
         .is_some();
+    #[cfg(feature = "file-config")]
+    let has_commands = file
+        .command_editor
+        .as_ref()
+        .and_then(|editor| editor.max_history.value())
+        .is_some();
     let command_editor = build_command_editor(file.command_editor);
     #[cfg(feature = "file-config")]
     let configured_persistent_history_limit =
         has_persistent_history_limit.then_some(command_editor.max_persistent_history_per_dir);
     let new_tab_text = file.new_tab_text.unwrap_or('⮒'.to_smolstr());
 
+    let scrollback_lines = bounded_integer(
+        file.scrollback_lines.value(),
+        "scrollback_lines",
+        DEFAULT_SCROLLBACK,
+        0,
+        1_000_000,
+    );
     let config = Config {
+        #[cfg(feature = "file-config")]
+        approved_limits: crate::HistoryLimits::default(),
+        #[cfg(feature = "file-config")]
+        pending_limits: crate::HistoryLimits {
+            scrollback: file.scrollback_lines.value().map(|_| scrollback_lines),
+            commands: has_commands.then_some(command_editor.max_history),
+            per_directory: configured_persistent_history_limit,
+        },
         #[cfg(feature = "file-config")]
         reload: crate::ConfigReload::default(),
         log_level: file.log_level.unwrap_or(log::LevelFilter::Warn),
@@ -320,13 +341,7 @@ fn parse_settings(
         opacity: bounded_setting(file.opacity, "opacity", 1.0, 0.0, 1.0),
         fonts: file.fonts,
         font_size: bounded_setting(file.font_size, "font_size", 24.0, 1.0, 256.0),
-        scrollback_lines: bounded_integer(
-            file.scrollback_lines.value(),
-            "scrollback_lines",
-            DEFAULT_SCROLLBACK,
-            0,
-            1_000_000,
-        ),
+        scrollback_lines,
         status_line: file.status_line.unwrap_or_default(),
         cursor_style,
         keybindings,

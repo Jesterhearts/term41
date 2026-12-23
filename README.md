@@ -748,6 +748,11 @@ file permissions make a read lease unavailable. On Linux, a later save can apply
 term41 can acquire a read lease. When there is no `config.toml` at launch, the built-in retention
 limit applies.
 
+To apply unconfirmed limits manually, choose `Apply history limits` (`ApplyHistoryLimits`) in the
+command palette. Review the values from the last successfully loaded file. Enter discards older
+history and Escape cancels. Approval applies to this process and can trim the shared history
+database. On macOS you may need to repeat this after restarting.
+
 Relative `background_image` and `command_editor.completion_files` paths are resolved from the first
 launcher's working directory. Use absolute or home-relative paths to make them work from desktop
 shortcuts as well.

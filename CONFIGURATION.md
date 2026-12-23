@@ -251,9 +251,14 @@ a limit.
 term41 checks that a save has finished before it reduces scrollback in existing tabs or trims saved
 commands. If it cannot confirm the save, a lower scrollback limit may only affect new tabs.
 
-On Windows, you may need to close all windows and start term41 again after saving. On macOS, when
-`config.toml` exists at startup, term41 keeps all saved commands even after a restart. This can also
-happen on Linux if term41 cannot prevent other programs from writing to the file while it reads it.
+To apply pending limits, choose `Apply history limits` in the command palette. Check the displayed
+values before pressing Enter. This can delete older saved commands from every directory. Escape
+cancels. Approval lasts for this process.
+
+Without manual approval on Windows, you may need to close all windows and start term41 again after
+saving. On macOS, when `config.toml` exists at startup, term41 keeps all saved commands even after a
+restart. This can also happen on Linux if term41 cannot prevent other programs from writing to the
+file while it reads it.
 
 ## Permissions for programs and scripts
 

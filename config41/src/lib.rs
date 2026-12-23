@@ -46,6 +46,8 @@ pub use runtime::ConfigChange;
 #[cfg(feature = "file-config")]
 pub use runtime::ConfigReload;
 #[cfg(feature = "file-config")]
+pub use runtime::apply_history_limits;
+#[cfg(feature = "file-config")]
 pub use runtime::config;
 #[cfg(feature = "file-config")]
 pub use runtime::data_dir_path;
@@ -302,8 +304,22 @@ impl TryFrom<String> for WindowDimensions {
     }
 }
 
+/// Explicit limits from the last successfully parsed file. Missing and
+/// invalid values never authorize deletion through the manual action.
+#[cfg(feature = "file-config")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryLimits {
+    pub scrollback: Option<u32>,
+    pub commands: Option<usize>,
+    pub per_directory: Option<usize>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
+    #[cfg(feature = "file-config")]
+    pub pending_limits: HistoryLimits,
+    #[cfg(feature = "file-config")]
+    pub approved_limits: HistoryLimits,
     #[cfg(feature = "file-config")]
     pub reload: ConfigReload,
     pub log_level: log::LevelFilter,
@@ -351,6 +367,10 @@ impl Default for Config {
         Self {
             #[cfg(feature = "file-config")]
             reload: ConfigReload::default(),
+            #[cfg(feature = "file-config")]
+            pending_limits: HistoryLimits::default(),
+            #[cfg(feature = "file-config")]
+            approved_limits: HistoryLimits::default(),
             log_level: log::LevelFilter::Warn,
             fullscreen: false,
             dimensions: WindowDimensions::default(),

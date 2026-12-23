@@ -47,6 +47,36 @@ use watch_event::classify_watch_event;
 use watch_event::record_config_publication;
 
 static CONFIG: Mutex<Option<Config>> = Mutex::new(None);
+
+/// Apply only the values shown in the confirmation. Reject stale or
+/// repeated approvals. The caller must publish the returned change.
+pub fn apply_history_limits(reviewed: crate::HistoryLimits) -> Option<ConfigChange> {
+    approve_limits(CONFIG.lock().as_mut()?, reviewed)
+}
+
+fn approve_limits(
+    config: &mut Config,
+    reviewed: crate::HistoryLimits,
+) -> Option<ConfigChange> {
+    if reviewed == crate::HistoryLimits::default() || config.pending_limits != reviewed {
+        return None;
+    }
+    if let Some(lines) = reviewed.scrollback {
+        config.scrollback_lines = lines;
+    }
+    if let Some(count) = reviewed.commands {
+        config.command_editor.max_history = count;
+    }
+    if let Some(count) = reviewed.per_directory {
+        config.command_editor.max_persistent_history_per_dir = count;
+    }
+    config.pending_limits = Default::default();
+    config.approved_limits = reviewed;
+    Some(ConfigChange {
+        persistent_history_trim: reviewed.per_directory,
+        log_level: None,
+    })
+}
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// Resolve `~` and `$VAR` / `${VAR}` references in a config-supplied

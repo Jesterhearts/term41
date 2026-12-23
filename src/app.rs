@@ -259,6 +259,13 @@ impl WindowProxy {
     pub(crate) fn history_changed(&self) {
         self.proxy.send(AppEvent::HistoryChanged);
     }
+
+    pub(crate) fn config_changed(
+        &self,
+        change: config41::ConfigChange,
+    ) {
+        self.proxy.send(AppEvent::ConfigChanged(change));
+    }
 }
 
 impl WindowEventSender {

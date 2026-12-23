@@ -53,7 +53,10 @@ pub(crate) fn open_close_window_confirmation(
     tabs: Vec<TabId>,
 ) {
     if host.modals.permission_modal.is_some()
-        || matches!(host.modals.confirmation, Some(Confirmation::History(_)))
+        || matches!(
+            host.modals.confirmation,
+            Some(Confirmation::History(_) | Confirmation::Limits(_))
+        )
     {
         host.modals.pending_close_confirmation = Some(tabs);
         return;
@@ -75,6 +78,36 @@ pub(crate) fn open_close_window_confirmation(
     );
 }
 
+pub(super) fn review_limits(host: &mut WindowHost) {
+    let limits = config41::config().pending_limits;
+    let mut fields = Vec::new();
+    if let Some(lines) = limits.scrollback {
+        fields.push(format!("{lines} scrollback lines per tab"));
+    }
+    if let Some(count) = limits.commands {
+        fields.push(format!("{count} recent commands"));
+    }
+    if let Some(count) = limits.per_directory {
+        fields.push(format!("{count} saved commands per directory"));
+    }
+    if fields.is_empty() {
+        show_toast(host, "No pending history limits");
+        return;
+    }
+    host.cancel_pending_tab_input("Queued input canceled for history review");
+    host.modals.confirmation = Some(Confirmation::Limits(limits));
+    update_history_confirmation_view(
+        host,
+        Some(HistoryConfirmationView::new(
+            "Discard older history in all windows?".into(),
+            format!(
+                "Keep {}. Enter applies these limits. Escape cancels.",
+                fields.join(", ")
+            ),
+        )),
+    );
+}
+
 pub(crate) fn confirm_dialog(host: &mut WindowHost) {
     let visible = {
         let state = host.render.input_state.lock();
@@ -90,6 +123,15 @@ pub(crate) fn confirm_dialog(host: &mut WindowHost) {
     };
     update_history_confirmation_view(host, None);
     match confirmation {
+        Confirmation::Limits(limits) => {
+            if let Some(change) = config41::apply_history_limits(limits) {
+                host.render.event_proxy.config_changed(change);
+            } else {
+                show_toast(host, "History limits changed. Review them again.");
+            }
+            show_pending_close_confirmation(host);
+            super::show_next_permission(host);
+        }
         Confirmation::CloseWindow(tabs) => {
             send(&mut host.render, RenderEvent::CloseWindowConfirmed(tabs))
         }
