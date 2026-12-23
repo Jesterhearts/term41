@@ -116,6 +116,7 @@ pub use crate::metadata::TerminalMetadata;
 pub use crate::metadata::single_line_display_text;
 pub use crate::osc::notification::DesktopNotification;
 pub use crate::osc::notification::NotificationBatch;
+pub use crate::osc::notification::NotificationOptions;
 pub use crate::osc::notification::Occasion;
 pub use crate::osc::shell_integration::ShellHistoryFile;
 pub(crate) use crate::parser::MainCsiAction;

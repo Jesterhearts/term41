@@ -1,4 +1,4 @@
-//! OSC 99 text notifications. The host owns focus and desktop notification IDs.
+//! OSC 99 notifications. The host owns focus and desktop notification IDs.
 
 use std::collections::HashMap;
 use std::collections::VecDeque;
@@ -27,8 +27,47 @@ pub enum Occasion {
 pub(crate) struct Draft {
     title: Vec<u8>,
     body: Vec<u8>,
+    buttons: Vec<u8>,
+    options: NotificationOptions,
     urgency: Option<u8>,
     occasion: Occasion,
+}
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct NotificationOptions {
+    pub buttons: Vec<String>,
+    pub icon: Vec<u8>,
+    pub icon_name: Option<String>,
+    pub report: bool,
+    pub close_report: bool,
+    pub timeout_ms: Option<i32>,
+    pub mode: Option<C1Mode>,
+}
+
+impl NotificationOptions {
+    pub fn response(
+        &self,
+        id: &str,
+        button: Option<usize>,
+    ) -> Option<Vec<u8>> {
+        let id = if id.is_empty() { "0" } else { id };
+        if !valid_id(id) {
+            return None;
+        }
+        let mut reply = Vec::new();
+        let mode = self.mode?;
+        match button {
+            None if self.close_report => {
+                write_osc(&mut reply, mode, format_args!("99;i={id}:p=close;"))
+            }
+            Some(0) if self.report => write_osc(&mut reply, mode, format_args!("99;i={id};")),
+            Some(n) if self.report && n <= self.buttons.len() => {
+                write_osc(&mut reply, mode, format_args!("99;i={id};{n}"))
+            }
+            _ => return None,
+        }
+        Some(reply)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -39,6 +78,7 @@ pub enum DesktopNotification {
         body: String,
         urgency: u8,
         occasion: Occasion,
+        options: NotificationOptions,
     },
     Close(String),
 }
@@ -82,6 +122,17 @@ struct Header<'a> {
     encoded: bool,
     urgency: Option<u8>,
     occasion: Option<Occasion>,
+    report: Option<bool>,
+    close_report: Option<bool>,
+    timeout_ms: Option<i32>,
+    icon_name: Option<String>,
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-+.".contains(&b))
 }
 
 fn parse_header(fields: &[u8]) -> Option<Header<'_>> {
@@ -92,11 +143,35 @@ fn parse_header(fields: &[u8]) -> Option<Header<'_>> {
     let mut encoded = false;
     let mut urgency = None;
     let mut occasion = None;
+    let mut report = None;
+    let mut close_report = None;
+    let mut timeout_ms = None;
+    let mut icon_name = None;
     for field in fields.split(':').filter(|s| !s.is_empty()) {
         let (key, value) = field.split_once('=')?;
         match key {
             "i" => id = value,
             "p" => part = value,
+            "a" => {
+                for action in value.split(',') {
+                    match action {
+                        "report" => report = Some(true),
+                        "-report" => report = Some(false),
+                        _ => {}
+                    }
+                }
+            }
+            "c" => close_report = Some(value == "1"),
+            "w" => timeout_ms = value.parse::<i32>().ok().filter(|v| *v >= 0),
+            "n" if value.len() <= 172 && icon_name.is_none() => {
+                // Never let a remote application supply a file path or URI.
+                icon_name = STANDARD
+                    .decode(value)
+                    .or_else(|_| STANDARD_NO_PAD.decode(value))
+                    .ok()
+                    .and_then(|v| String::from_utf8(v).ok())
+                    .filter(|s| valid_id(s) && s.starts_with(|c: char| c.is_ascii_alphanumeric()));
+            }
             "d" if matches!(value, "0" | "1") => done = value == "1",
             "e" if matches!(value, "0" | "1") => encoded = value == "1",
             "u" if matches!(value, "0" | "1" | "2") => urgency = Some(value.as_bytes()[0] - b'0'),
@@ -113,11 +188,7 @@ fn parse_header(fields: &[u8]) -> Option<Header<'_>> {
         }
     }
     // Only this restricted alphabet may be echoed to the PTY.
-    if id.len() > 128
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_-+.".contains(&b))
-    {
+    if !valid_id(id) {
         return None;
     }
     Some(Header {
@@ -127,6 +198,10 @@ fn parse_header(fields: &[u8]) -> Option<Header<'_>> {
         encoded,
         urgency,
         occasion,
+        report,
+        close_report,
+        timeout_ms,
+        icon_name,
     })
 }
 
@@ -146,6 +221,10 @@ pub(super) fn apply(
         encoded,
         urgency,
         occasion,
+        report,
+        close_report,
+        timeout_ms,
+        icon_name,
     }) = parse_header(&data[..split])
     else {
         return;
@@ -156,7 +235,7 @@ pub(super) fn apply(
             return;
         }
         let support = if cfg!(target_os = "linux") {
-            "p=title,body,close:o=always,unfocused,invisible:u=0,1,2"
+            "p=title,body,close,buttons,icon:o=always,unfocused,invisible:u=0,1,2:a=report:c=1"
         } else {
             "p=title,body:o=always,unfocused,invisible"
         };
@@ -203,14 +282,25 @@ pub(super) fn apply(
     let field = match part {
         "title" => &mut draft.title,
         "body" => &mut draft.body,
+        "buttons" => &mut draft.buttons,
+        "icon" => &mut draft.options.icon,
         _ => return,
     };
-    if field.len() + bytes.len() > 8192 {
+    let limit = if part == "icon" { 256 * 1024 } else { 8192 };
+    if field.len() + bytes.len() > limit {
         return;
     }
     field.extend_from_slice(bytes);
     draft.urgency = urgency.or(draft.urgency);
     draft.occasion = occasion.unwrap_or(draft.occasion);
+    let options = &mut draft.options;
+    options.mode = Some(mode);
+    options.report = report.unwrap_or(options.report);
+    options.close_report = close_report.unwrap_or(options.close_report);
+    options.timeout_ms = timeout_ms.or(options.timeout_ms);
+    if icon_name.is_some() {
+        options.icon_name = icon_name;
+    }
     if !done {
         if pending.len() < LIMIT {
             pending.insert(
@@ -245,7 +335,18 @@ fn finish(
     if title.trim().is_empty() && body.trim().is_empty() {
         return None;
     }
+    let mut options = draft.options;
+    if !draft.buttons.is_empty() {
+        for label in std::str::from_utf8(&draft.buttons).ok()?.split('\u{2028}') {
+            let label = super::bounded_metadata(label, 128);
+            if label.trim().is_empty() || options.buttons.len() == 8 {
+                return None;
+            }
+            options.buttons.push(label);
+        }
+    }
     Some(DesktopNotification::Show {
+        options,
         id: id.into(),
         title,
         body,
@@ -279,6 +380,10 @@ mod tests {
             batch.into_messages().collect::<Vec<_>>(),
             [
                 DesktopNotification::Show {
+                    options: NotificationOptions {
+                        mode: Some(C1Mode::SevenBit),
+                        ..Default::default()
+                    },
                     id: "job".into(),
                     title: "Build".into(),
                     body: "Done".into(),
@@ -288,6 +393,30 @@ mod tests {
                 DesktopNotification::Close("job".into()),
             ]
         );
+    }
+
+    #[test]
+    fn reports_use_original_button_numbers_and_validated_ids() {
+        let mut t = TestTerm::new_80x24();
+        t.protocol.feature_permissions.notifications = true;
+        t.process(b"\x1b]99;i=x:d=0:a=report:c=1:n=L3RtcA==;Build\x07");
+        t.process("\x1b]99;i=x:p=buttons;Yes\u{2028}No\x07".as_bytes());
+        let batch = std::mem::take(&mut t.effects.kitty_notifications);
+        let Some(DesktopNotification::Show { options, .. }) = batch.into_messages().next() else {
+            panic!()
+        };
+        assert_eq!(options.buttons, ["Yes", "No"]);
+        assert_eq!(options.icon_name, None);
+        assert_eq!(
+            options.response("x", Some(2)).unwrap(),
+            b"\x1b]99;i=x;2\x1b\\"
+        );
+        assert_eq!(
+            options.response("", None).unwrap(),
+            b"\x1b]99;i=0:p=close;\x1b\\"
+        );
+        assert!(options.response("x", Some(3)).is_none());
+        assert!(options.response("\x1b", None).is_none());
     }
 
     #[test]

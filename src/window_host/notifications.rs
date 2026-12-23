@@ -10,11 +10,37 @@ use super::WindowHost;
 #[cfg(target_os = "linux")]
 type Key = (TabId, String);
 
+#[cfg(target_os = "linux")]
+struct Recipient {
+    writer: pty_pipe41::PtyReplyWriter,
+    foreground: pty_pipe41::PtyForeground,
+    group: u32,
+}
+
+#[cfg(target_os = "linux")]
+struct Active {
+    key: Key,
+    owner: String,
+    id: u32,
+    recipient: Option<Recipient>,
+    options: terminal41::NotificationOptions,
+}
+
+#[cfg(target_os = "linux")]
+struct Bus {
+    connection: zbus::Connection,
+    signals: zbus::MessageStream,
+}
+
 struct Banner {
     title: String,
     body: String,
     #[cfg(target_os = "linux")]
     urgency: u8,
+    #[cfg(target_os = "linux")]
+    options: terminal41::NotificationOptions,
+    #[cfg(target_os = "linux")]
+    recipient: Option<Recipient>,
 }
 
 enum Request {
@@ -58,9 +84,27 @@ async fn deliver_notifications(mut receiver: mpsc::Receiver<Request>) {
 async fn deliver_notifications(mut receiver: mpsc::Receiver<Request>) {
     // GNOME removes an application's notifications when the original D-Bus
     // sender disconnects. Keep one connection for the life of the worker.
-    let mut connection = None;
+    use futures_util::StreamExt;
+    let mut connection: Option<Bus> = None;
     let mut ids = std::collections::VecDeque::new();
-    while let Some(message) = receiver.recv().await {
+    loop {
+        let message = if let Some(bus) = &mut connection {
+            tokio::select! {
+                message = receiver.recv() => message,
+                signal = bus.signals.next() => {
+                    if let Some(Ok(signal)) = signal {
+                        handle_signal(&mut ids, signal);
+                    } else {
+                        ids.clear();
+                        connection = None;
+                    }
+                    continue;
+                }
+            }
+        } else {
+            receiver.recv().await
+        };
+        let Some(message) = message else { break };
         if let Err(error) = show_notification(&mut connection, &mut ids, message).await {
             log::warn!("Could not show command notification: {error}");
         }
@@ -68,26 +112,89 @@ async fn deliver_notifications(mut receiver: mpsc::Receiver<Request>) {
 }
 
 #[cfg(target_os = "linux")]
+fn handle_signal(
+    ids: &mut std::collections::VecDeque<Active>,
+    signal: zbus::Message,
+) {
+    let header = signal.header();
+    let Some(owner) = header.sender() else { return };
+    let (id, button) = match header.member().map(|s| s.as_str()) {
+        Some("ActionInvoked") => {
+            let Ok((id, action)) = signal.body().deserialize::<(u32, String)>() else {
+                return;
+            };
+            if action == "default" {
+                (id, Some(0))
+            } else if let Ok(n) = action.parse::<std::num::NonZeroUsize>() {
+                (id, Some(n.get()))
+            } else {
+                return;
+            }
+        }
+        Some("NotificationClosed") => {
+            let Ok((id, _)) = signal.body().deserialize::<(u32, u32)>() else {
+                return;
+            };
+            (id, None)
+        }
+        _ => return,
+    };
+    let Some(index) = ids
+        .iter()
+        .position(|item| item.id == id && item.owner == owner.as_str())
+    else {
+        return;
+    };
+    let item = &mut ids[index];
+    if let Some(target) = &item.recipient
+        && let Some(reply) = item.options.response(&item.key.1, button)
+    {
+        item.options.report = false;
+        if let Err(error) = target
+            .writer
+            .write(reply, Some((target.foreground.clone(), target.group)))
+        {
+            log::debug!("Could not deliver notification report: {error}");
+        }
+    }
+    if button.is_none() {
+        ids.remove(index);
+    }
+}
+
+#[cfg(target_os = "linux")]
 async fn show_notification(
-    connection: &mut Option<zbus::Connection>,
-    ids: &mut std::collections::VecDeque<(Key, String, u32)>,
+    connection: &mut Option<Bus>,
+    ids: &mut std::collections::VecDeque<Active>,
     message: Request,
 ) -> zbus::Result<()> {
     const SERVICE: &str = "org.freedesktop.Notifications";
     const PATH: &str = "/org/freedesktop/Notifications";
     let bus = match connection {
-        Some(bus) if !bus.is_closed() => bus,
+        Some(bus) if !bus.connection.is_closed() => &bus.connection,
         _ => {
             ids.clear();
-            connection.insert(zbus::Connection::session().await?)
+            let conn = zbus::Connection::session().await?;
+            let rule = zbus::MatchRule::builder()
+                .msg_type(zbus::message::Type::Signal)
+                .interface(SERVICE)
+                .path(PATH)
+                .build()?;
+            let signals = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
+            &connection
+                .insert(Bus {
+                    connection: conn,
+                    signals,
+                })
+                .connection
         }
     };
     // A desktop service can restart and reuse numeric IDs. Only refer to
     // an existing banner on the bus owner that originally created it.
     let (key, banner) = match message {
         Request::Close(key) => {
-            if let Some(index) = ids.iter().position(|(k, _, _)| *k == key)
-                && let Some((_, owner, id)) = ids.remove(index)
+            if let Some(index) = ids.iter().position(|item| item.key == key)
+                && let Some(Active { owner, id, .. }) = ids.remove(index)
             {
                 bus.call_method(
                     Some(owner.as_str()),
@@ -104,13 +211,39 @@ async fn show_notification(
     };
     let previous = key
         .as_ref()
-        .and_then(|key| ids.iter().position(|(k, _, _)| k == key))
+        .filter(|key| !key.1.is_empty())
+        .and_then(|key| ids.iter().position(|item| &item.key == key))
         .and_then(|index| ids.remove(index));
-    let hints = std::collections::HashMap::from([
+    let mut hints = std::collections::HashMap::from([
         ("desktop-entry", zbus::Variant::from(super::DESKTOP_APP_ID)),
         ("urgency", zbus::Variant::from(banner.urgency)),
     ]);
-    let actions: &[&str] = &[];
+    let mut options = banner.options;
+    let icon = std::mem::take(&mut options.icon);
+    if options.icon_name.is_none()
+        && icon.starts_with(b"\x89PNG\r\n\x1a\n")
+        && let Some(image) = image41::decode_image_bounded(&icon, 1024 * 1024)
+        && let Some(frame) = image.frames.first()
+    {
+        let w = image.width as i32;
+        let data = (
+            w,
+            image.height as i32,
+            w * 4,
+            true,
+            8i32,
+            4i32,
+            frame.pixels.clone(),
+        );
+        hints.insert("image-data", zbus::Variant::from(data));
+    }
+    let mut actions = Vec::<String>::new();
+    if options.report {
+        actions.extend(["default".into(), "Open".into()]);
+        for (index, label) in options.buttons.iter().enumerate() {
+            actions.extend([(index + 1).to_string(), label.clone()]);
+        }
+    }
     let notify = async |destination: &str, replace: u32| {
         bus.call_method(
             Some(destination),
@@ -120,18 +253,18 @@ async fn show_notification(
             &(
                 "term41",
                 replace,
-                "term41",
+                options.icon_name.as_deref().unwrap_or("term41"),
                 &banner.title,
                 &banner.body,
-                actions,
+                &actions,
                 &hints,
-                -1i32,
+                options.timeout_ms.unwrap_or(-1),
             ),
         )
         .await
     };
     let reply = match previous {
-        Some((_, owner, id)) => match notify(&owner, id).await {
+        Some(Active { owner, id, .. }) => match notify(&owner, id).await {
             Ok(reply) => reply,
             Err(_) => notify(SERVICE, 0).await?,
         },
@@ -144,7 +277,13 @@ async fn show_notification(
         if ids.len() == 128 {
             ids.pop_front();
         }
-        ids.push_back((key, sender.to_string(), id));
+        ids.push_back(Active {
+            key,
+            owner: sender.to_string(),
+            id,
+            recipient: banner.recipient,
+            options,
+        });
     }
     Ok(())
 }
@@ -238,6 +377,7 @@ pub(super) fn kitty_message(
             body,
             urgency,
             occasion,
+            options,
         } => {
             if !matches_occasion(&host.input, tab, occasion) {
                 return;
@@ -248,15 +388,30 @@ pub(super) fn kitty_message(
                 format!("term41: {title}")
             };
             #[cfg(not(target_os = "linux"))]
-            let _ = (id, urgency);
+            let _ = (id, urgency, options);
+            #[cfg(target_os = "linux")]
+            let recipient = host.input.endpoints.get(&tab).and_then(|endpoint| {
+                if !options.report && !options.close_report {
+                    return None;
+                }
+                Some(Recipient {
+                    writer: endpoint.writer.reply_writer(),
+                    foreground: endpoint.foreground.clone(),
+                    group: endpoint.foreground.process_group()?,
+                })
+            });
             Request::Show(
                 #[cfg(target_os = "linux")]
-                (!id.is_empty()).then_some((tab, id)),
+                (!id.is_empty() || recipient.is_some()).then_some((tab, id)),
                 Banner {
                     title,
                     body: escape_body(body),
                     #[cfg(target_os = "linux")]
                     urgency,
+                    #[cfg(target_os = "linux")]
+                    options,
+                    #[cfg(target_os = "linux")]
+                    recipient,
                 },
             )
         }
@@ -273,6 +428,10 @@ fn send(message: String) {
             body: message,
             #[cfg(target_os = "linux")]
             urgency: 1,
+            #[cfg(target_os = "linux")]
+            options: Default::default(),
+            #[cfg(target_os = "linux")]
+            recipient: None,
         },
     ));
 }
@@ -371,6 +530,8 @@ mod tests {
                         title: "term41: Build".into(),
                         body: escape_body("A < B & C".into()),
                         urgency: 2,
+                        options: Default::default(),
+                        recipient: None,
                     },
                 );
                 show_notification(&mut bus, &mut ids, request)
