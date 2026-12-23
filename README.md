@@ -126,6 +126,9 @@ follow rows through reflow and disappear when those rows leave scrollback.
 | ---------------------------------------------------- | --------- | --------------------------------------------------------------------------------------------------------- |
 | OSC 1337 inline images                               | Supported | Includes multipart image payloads.                                                                        |
 | OSC 1337 `SetMark`                                   | Supported | Bookmarks a main-screen row independently of shell prompts.                                               |
+| OSC 1337 `CursorShape`                               | Supported | Block, bar and underline preserve the current blink setting.                                              |
+| OSC 1337 `Notification`                              | Partial   | Title, subtitle and message use the notification policy. Local attachments are ignored.                   |
+| OSC 1337 `SetColors`                                 | Partial   | RGB and sRGB hex values for foreground, background, cursor, selection and the 16 ANSI colors.             |
 | OSC 1337 `Copy`                                      | Supported | Copies base64-encoded text under the OSC 52 clipboard write policy.                                       |
 | OSC 1337 `ReportCellSize`                            | Supported | Used by image-aware tools to size output.                                                                 |
 | OSC 1337 `Capabilities` / `TERM_FEATURES`            | Supported | iTerm2 Terminal Feature Reporting with policy-filtered clipboard-write advertisement.                     |
