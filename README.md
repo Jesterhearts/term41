@@ -40,47 +40,51 @@ Yes, it is my primary shell. I use it for quite a large portion of the day every
 
 ## Overview
 
-What I wanted out of this terminal was pretty straightforward:
+The desktop app in this checkout supports:
 
-- Fast startup times
-- High throughput
-- Low latency
-- Unicode shaping and fallback fonts
-- modern image protocols (`sixel`, Kitty, OSC 1337)
-- DEC/VT-style terminal emulation, including page geometry, rectangular ops, status lines, macros,
-  and user-defined keys
-- shell integration, tabs, scrollback search, hyperlinks, and background images
+- GPU and software rendering, Unicode shaping, fallback fonts, and color emoji
+- Tabs that you can move between windows in the same process, scrollback search, bookmarks,
+  hyperlinks, and output recording
+- Shell integration with prompt navigation, command status, and completion notifications
+- An optional command editor with history, completions, and Vim bindings
+- Sixel, Kitty graphics, and iTerm2 inline images, plus image and video wallpapers
+- DEC/VT screen controls, status lines, downloadable fonts, and opt-in macros and user-defined keys
+- A command palette, live configuration reloads, and Lua scripts for titles and status lines
 
-In [0.3.1](CHANGELOG.md), you can get notified when a command finishes in an unfocused window and
-change the log level from the command palette. Apps can also use Kitty color controls to make
-individual cell backgrounds transparent.
+See the [changelog](CHANGELOG.md) for features in each release. The separate [browser demo](web41/)
+runs local examples and supports mouse selection and copying.
 
 <details>
 <summary><strong>Protocol and Spec Compatibility</strong></summary>
 
 ### DEC / VT Compatibility
 
-| Area                                       | Status      | Notes                                                                                                                   |
-| ------------------------------------------ | ----------- | ----------------------------------------------------------------------------------------------------------------------- |
-| VT100/VT220-style screen control           | Supported   | Primary/alternate screen, cursor movement, erase/edit operations, scroll regions, tab stops, SGR, DA/DSR-style reports. |
-| VT420 conformance and 7-bit/8-bit controls | Supported   | `DECSCL`, `S7C1T`, `S8C1T`, and VT100/VT200/VT400 switching behavior.                                                   |
-| DEC status lines                           | Supported   | Host-writable status-line routing with visually distinct terminal rendering.                                            |
-| DEC character-set engine                   | Supported   | NRC sets, DEC Technical, DEC Supplemental, 94/96 designation, GL/GR invocation, UTF-8 and raw 8-bit modes.              |
-| DRCS downloadable soft fonts               | Supported   | `DECDLD` with bounded storage and render-path support.                                                                  |
-| VT420 page, tab, and geometry controls     | Supported   | `DECSNLS`, `DECSLPP`, `DECSCPP`, page navigation/reporting, tab-stop reports, and host resize requests.                 |
-| VT420 rectangular-area controls            | Supported   | `DECERA`, `DECFRA`, `DECCRA`, `DECSERA`, `DECSACE`, `DECCARA`, and `DECRARA`.                                           |
-| VT420 reset, test, and state reports       | Supported   | `DECTST`, `DECSR`/`DECSRC`, `DECRPM`, `DECRQSS`, `DECRQPSR`/`DECCIR`, `DECRQTSR`/`DECRSTS`, and `DECRSPS`.              |
-| DEC user-defined keys                      | Supported   | Implemented behind the `[security.features] udks` allowlist.                                                            |
-| DEC downloaded macros                      | Supported   | `DECDMAC`/`DECINVM`, bounded and disabled unless explicitly allowed.                                                    |
-| VT52 cursor/erase/identify subset          | Supported   | VT52 compatibility is focused on common cursor, erase, and identify behavior.                                           |
-| Answerback / auto-answerback               | Unplanned   | Legacy terminal-originated string surface with low modern value.                                                        |
-| DEC keyboard reshape/report families       | Unplanned   | `DECBKM`, `DECKBUM`, `DECEKBD`, and related host-controlled keyboard behavior.                                          |
-| Printer and media-copy controls            | Unplanned   | Printer controller, autoprint, print-screen/page/line, and printer-session controls.                                    |
-| Host-routed session / multi-port behavior  | Unplanned   | Covered better by local tabs/windows and multiplexers.                                                                  |
-| VT52 printer controls                      | Unplanned   | Same external-I/O risk as DEC printer controls.                                                                         |
-| VT500 bidi/Hebrew features                 | Unplanned   | Requires large text-layout and input work for little current app demand.                                                |
-| VT500 desktop/session/setup surfaces       | Unplanned   | Host-manageable local UI/setup surfaces do not fit the trust model.                                                     |
-| DEC smooth scrolling (`?4`, `DECSCLM`)     | Unsupported | The terminal ignores set/reset and reports the mode as unrecognized.                                                    |
+| Area                                       | Status    | Notes                                                                                                                   |
+| ------------------------------------------ | --------- | ----------------------------------------------------------------------------------------------------------------------- |
+| VT100/VT220-style screen control           | Supported | Primary/alternate screen, cursor movement, erase/edit operations, scroll regions, tab stops, SGR, DA/DSR-style reports. |
+| VT420 conformance and 7-bit/8-bit controls | Supported | `DECSCL`, `S7C1T`, `S8C1T`, and VT100/VT200/VT400 switching behavior.                                                   |
+| DEC status lines                           | Supported | Host-writable status-line routing with visually distinct terminal rendering.                                            |
+| DEC character-set engine                   | Supported | NRC sets, DEC Technical, DEC Supplemental, 94/96 designation, GL/GR invocation, UTF-8 and raw 8-bit modes.              |
+| DRCS downloadable soft fonts               | Supported | `DECDLD` with bounded storage and render-path support.                                                                  |
+| VT420 pages and tab stops                  | Supported | Page navigation, page reports, and tab-stop reports.                                                                    |
+| Host resize requests                       | Opt-in    | `DECSNLS`, `DECSLPP`, `DECSCPP`, and `CSI 8 ; rows ; columns t` require `security.features.host_resize`.                |
+| VT420 rectangular-area controls            | Supported | `DECERA`, `DECFRA`, `DECCRA`, `DECSERA`, `DECSACE`, `DECCARA`, and `DECRARA`.                                           |
+| VT420 reset, test, and state reports       | Supported | `DECTST`, `DECSR`/`DECSRC`, `DECRPM`, `DECRQSS`, `DECRQPSR`/`DECCIR`, `DECRQTSR`/`DECRSTS`, and `DECRSPS`.              |
+| Rectangular checksums (`DECRQCRA`)         | Opt-in    | `security.features.screen_checksums` lets programs query screen contents down to a single cell.                         |
+| DEC user-defined keys                      | Opt-in    | `security.features.udks` also controls local function keys and Shift and Ctrl reports.                                  |
+| DEC downloaded macros                      | Opt-in    | `security.features.macros` enables `DECDMAC` and `DECINVM` within storage and nesting limits.                           |
+| DEC Backspace mode (`?67`, `DECBKM`)       | Supported | In legacy keyboard mode, set to send BS and reset to send DEL (the default).                                            |
+| ANSI keyboard lock and local echo          | Supported | `CSI 2 h` locks session input. `CSI 12 l` enables local echo.                                                           |
+| DEC locator                                | Supported | Cell or pixel coordinates, position requests, button events, and one-shot rectangle filters.                            |
+| DEC smooth scrolling (`?4`, `DECSCLM`)     | Supported | Paces live output one line at a time. Skips delays during synchronized updates and large bursts.                        |
+| VT52 cursor/erase/identify subset          | Supported | VT52 compatibility is focused on common cursor, erase, and identify behavior.                                           |
+| Answerback / auto-answerback               | Unplanned | Legacy terminal-originated string surface with low modern value.                                                        |
+| DEC keyboard type and usage controls       | Unplanned | `DECKBUM` and `DECEKBD`.                                                                                                |
+| Printer and media-copy controls            | Unplanned | Printer controller, autoprint, print-screen/page/line, and printer-session controls.                                    |
+| Host-routed session / multi-port behavior  | Unplanned | Covered better by local tabs/windows and multiplexers.                                                                  |
+| VT52 printer controls                      | Unplanned | Same external-I/O risk as DEC printer controls.                                                                         |
+| VT500 bidi/Hebrew features                 | Unplanned | Requires large text-layout and input work for little current app demand.                                                |
+| VT500 desktop/session/setup surfaces       | Unplanned | Host-manageable local UI/setup surfaces do not fit the trust model.                                                     |
 
 ### Kitty Protocols
 
@@ -121,6 +125,8 @@ follow rows through reflow and disappear when those rows leave scrollback.
 | Area                                                 | Status    | Notes                                                                                                     |
 | ---------------------------------------------------- | --------- | --------------------------------------------------------------------------------------------------------- |
 | OSC 1337 inline images                               | Supported | Includes multipart image payloads.                                                                        |
+| OSC 1337 `SetMark`                                   | Supported | Bookmarks a main-screen row independently of shell prompts.                                               |
+| OSC 1337 `Copy`                                      | Supported | Copies base64-encoded text under the OSC 52 clipboard write policy.                                       |
 | OSC 1337 `ReportCellSize`                            | Supported | Used by image-aware tools to size output.                                                                 |
 | OSC 1337 `Capabilities` / `TERM_FEATURES`            | Supported | iTerm2 Terminal Feature Reporting with policy-filtered clipboard-write advertisement.                     |
 | iTerm2 downloads                                     | Supported | Each file needs approval and a destination chosen in the system save dialog.                              |
@@ -160,7 +166,10 @@ the same session.
 | Focus reporting                                | Supported   | Standard focus in/out reporting.                                                                  |
 | Visibility reports                             | Supported   | `CSI ? 998 n` queries tab visibility; mode `?2033` subscribes to changes.                         |
 | xterm mouse protocols                          | Supported   | Legacy, UTF-8, SGR, URXVT, and SGR-Pixels (`?1016`) encodings.                                    |
-| Window and cell size reports                   | Supported   | Includes common size-query responses.                                                             |
+| Shift-modified mouse events (`XTSHIFTESCAPE`)  | Supported   | `CSI > 1 s` requests Shift clicks, drags, and wheel events when `allow_shift_escape` permits it.  |
+| xterm `modifyOtherKeys`                        | Supported   | Levels 0, 1, and 2 in legacy keyboard mode. Kitty encoding takes priority.                        |
+| Reverse wrap (`?45`, `?1045`)                  | Supported   | With autowrap on, `?45` crosses soft breaks. `?1045` also crosses hard breaks.                    |
+| Window and cell size reports                   | Supported   | `CSI 18 t` reports the grid. `CSI 19 t` reports monitor capacity in cells when available.         |
 | XTVERSION-style reports                        | Supported   | Coarse terminal version reporting.                                                                |
 | Synchronized output (`DECSET 2026`)            | Supported   | Buffered painting during synchronized update windows.                                             |
 | Grapheme mode (`DECSET 2027`)                  | Supported   | Apps can opt into Unicode grapheme clustering and font-based widths for ambiguous characters.     |
@@ -173,7 +182,7 @@ the same session.
 | Host-triggered desktop notifications           | Opt-in      | OSC 9, 99 and 777 require `security.features.notifications = true`.                               |
 | Host-driven tabs/windows/panes/session routing | Unplanned   | Local UI and input routing are not controlled by escape sequences.                                |
 | Arbitrary region styling extensions            | Unplanned   | Retroactive host styling makes spoofing and text ownership harder to reason about.                |
-| Rich non-text clipboard data                   | Partial     | Wayland data control and the in-memory clipboard support arbitrary MIME formats.                  |
+| Rich non-text clipboard data                   | Partial     | Arbitrary MIME types with Wayland data control or in memory. HTML and PNG where available.        |
 | Hierarchical context signalling                | Unsupported | `OSC 3008` context markers emitted by systemd tools.                                              |
 | Glyph Protocol                                 | Partial     | APC `25a1`: negotiate, query, register and clear `glyf`, `colrv0` and `colrv1` glyphs.            |
 
@@ -272,12 +281,13 @@ existing launchers.
 
 ### Cargo Features
 
-| Feature                | Default | Description                                                                                     |
-| ---------------------- | ------- | ----------------------------------------------------------------------------------------------- |
-| `oxideav`              | on      | Enables GIF/video decode for inline images and animated backgrounds. Uses pure Rust codecs.     |
-| `hardware-accelerated` | on      | Uses the GPU renderer. When disabled, rendering stays in software.                              |
-| `vulkan`               | on      | Enables the Vulkan backend for hardware-accelerated rendering.                                  |
-| `wayland-data-control` | on      | Enables `zwlr_data_control_manager_v1` clipboard access on Wayland compositors that support it. |
+| Feature                    | Default | Description                                                                                     |
+| -------------------------- | ------- | ----------------------------------------------------------------------------------------------- |
+| `oxideav`                  | on      | Enables GIF/video decode for inline images and animated backgrounds. Uses pure Rust codecs.     |
+| `hardware-accelerated`     | on      | Uses the GPU renderer. When disabled, rendering stays in software.                              |
+| `vulkan`                   | on      | Enables the Vulkan backend for hardware-accelerated rendering.                                  |
+| `wayland-data-control`     | on      | Enables `zwlr_data_control_manager_v1` clipboard access on Wayland compositors that support it. |
+| `windows-desktop-launcher` | off     | Builds `term41-desktop.exe` to launch term41 without a console window on Windows.               |
 
 To use software rendering and disable the other default features:
 
@@ -481,7 +491,7 @@ term41 draws at full opacity to preserve the configured colors.
 - primary and alternate screens
 - scroll regions, hardware tab stops, DECSCUSR cursor styles
 - DA1/DA2, DSR, DECRQSS, window-size queries
-- OSC 0/2 titles, OSC 7 cwd tracking, OSC 8 hyperlinks, OSC 52 clipboard
+- OSC 0/1/2 titles and icon names, OSC 7 directory tracking, OSC 8 hyperlinks, OSC 52/5522 clipboard
 - DEC character-set engine including NRC sets, GL/GR invocation, UTF-8 and 8-bit text modes
 - VT420 page/geometry controls, rectangular-area controls, and DEC status lines
 - VT420 macros and DEC user-defined keys with allowlist-based gating
@@ -605,10 +615,14 @@ in a tooltip. term41 does not use the name as a local path.
   Each terminal buffers up to eight unfinished messages with up to 8 KiB per field. Unfinished
   messages expire after 30 seconds of inactivity. Titles are limited to 512 bytes for display.
 - iTerm2 `OSC 1337;Copy=:base64` uses the clipboard write policy.
-- xterm mouse tracking modes and encodings
+- With xterm mouse tracking modes 1000, 1002, or 1003, `CSI > 1 s` lets apps receive Shift-modified
+  mouse events. `CSI > 0 s` restores local selection and scrolling with Shift. Set
+  `allow_shift_escape = false` to keep Shift local.
 - scrollback search highlights and navigates the first 8,192 matches in document order. A `+` after
   the count means more matches exist. Narrow the query to reach them.
 - OSC 133 / OSC 633 shell integration with prompt navigation and gutter status markers
+- Optional shell hooks for Bash, Zsh, Fish, PowerShell, and Nushell. The command editor uses the
+  Bash, Zsh, Fish, or PowerShell hooks for history, completions, and editing at the prompt.
 - Desktop notifications when a command finishes while its window is unfocused
 - copy/paste, primary selection, hyperlink opening, and image paste as wallpaper
 - closing a window with multiple live sessions requires confirmation
@@ -853,7 +867,8 @@ keybindings = [
 [shell_integration]
 # Off by default. When enabled, term41 sets up prompt and command markers
 # (OSC 133) and working directory updates (OSC 7) in new default-shell sessions.
-# Supports Bash, Zsh, Fish, PowerShell, and Nushell 0.116 or later.
+# Supports Bash, Zsh, Fish, PowerShell, and Nushell. The Nushell hook requires
+# the osc133 and osc7 settings under $env.config.shell_integration.
 # Shell startup files load as usual.
 # hooks = false
 # Notify when a command finishes while this window is unfocused.
