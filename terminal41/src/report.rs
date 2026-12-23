@@ -975,6 +975,9 @@ fn xtgettcap_value(
         "pairs" => Some(b"32767"),
         "cols" => Some(b"80"),
         "lines" => Some(b"24"),
+        "Cs" => Some(b"\x1b]12;%p1%s\x07"),
+        "Cr" => Some(b"\x1b]112\x07"),
+        "is2" | "rs2" => Some(b"\x1b[!p\x1b[?3;4l\x1b[4l\x1b>"),
         "Sync" => Some(b"\x1b[?2026%?%p1%{1}%=%th%el%;"),
         "BE" => Some(b"\x1b[?2004h"),
         "BD" => Some(b"\x1b[?2004l"),
@@ -1167,6 +1170,16 @@ mod integration_tests {
         assert_eq!(
             term.take_pending_output(),
             b"\x1bP1+r544E=787465726D2D323536636F6C6F72\x1b\\\x1bP1+r636F6C6F7273=323536\x1b\\\x1bP1+r6B6631=1B4F50\x1b\\"
+        );
+    }
+
+    #[test]
+    fn xtgettcap_cursor_color_programs() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1bP+q4373;4372\x1b\\");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1bP1+r4373=1B5D31323B257031257307\x1b\\\x1bP1+r4372=1B5D31313207\x1b\\"
         );
     }
 

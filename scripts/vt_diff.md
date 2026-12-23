@@ -30,6 +30,15 @@ without adding one. The pinned Ghostty adapter also sends zero at the origin. Th
 xterm convention, including the first and last pixels in the probes. The desktop setting
 `compatibility.sgr_pixel_origin = "zero-based"` selects the other convention.
 
+## Check additional capability names
+
+Compile Kitty's `terminfo/kitty.terminfo` with `tic -x -o DB kitty.terminfo`. Copy iTerm2's
+`Resources/terminfo/78/xterm-256color` into `DB/x/xterm-256color`. Run
+`python3 scripts/vt_capabilities.py new.json DB`. This combines positive Ghostty probes with both
+compiled entries and queries the local terminal twice per name. It checks framing, string programs
+and reply patterns. Missing names include unsupported hardware and modes. An entry describes what
+applications may request, not what a live peer actually implements.
+
 ## Run both engines
 
 The following Linux setup uses Zig 0.17.0 and a C compiler. It builds native libghostty-vt for
