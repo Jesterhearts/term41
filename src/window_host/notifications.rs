@@ -22,7 +22,7 @@ struct Active {
     key: Key,
     owner: String,
     id: u32,
-    recipient: Option<Recipient>,
+    recipient: Option<Box<Recipient>>,
     options: terminal41::NotificationOptions,
 }
 
@@ -40,7 +40,7 @@ struct Banner {
     #[cfg(target_os = "linux")]
     options: terminal41::NotificationOptions,
     #[cfg(target_os = "linux")]
-    recipient: Option<Recipient>,
+    recipient: Option<Box<Recipient>>,
 }
 
 enum Request {
@@ -178,10 +178,15 @@ async fn show_notification(
             let conn = zbus::Connection::session().await?;
             let rule = zbus::MatchRule::builder()
                 .msg_type(zbus::message::Type::Signal)
+                .sender(SERVICE)
                 .interface(SERVICE)
                 .path(PATH)
                 .build()?;
-            let signals = zbus::MessageStream::for_match_rule(rule, &conn, None).await?;
+            // A burst can contain both an action and a close for every
+            // tracked banner before the outstanding method call returns.
+            let signals =
+                zbus::MessageStream::for_match_rule(rule, &conn, std::num::NonZeroUsize::new(512))
+                    .await?;
             &connection
                 .insert(Bus {
                     connection: conn,
@@ -222,7 +227,7 @@ async fn show_notification(
     let mut options = banner.options;
     let icon = std::mem::take(&mut options.icon);
     if options.icon_name.is_none()
-        && icon.starts_with(b"\x89PNG\r\n\x1a\n")
+        && (icon.starts_with(b"\x89PNG\r\n\x1a\n") || icon.starts_with(b"\xff\xd8\xff"))
         && let Some(image) = image41::decode_image_bounded(&icon, 1024 * 1024)
         && let Some(frame) = image.frames.first()
     {
@@ -239,7 +244,7 @@ async fn show_notification(
         hints.insert("image-data", zbus::Variant::from(data));
     }
     let mut actions = Vec::<String>::new();
-    if options.report {
+    if options.report && banner.recipient.is_some() {
         actions.extend(["default".into(), "Open".into()]);
         for (index, label) in options.buttons.iter().enumerate() {
             actions.extend([(index + 1).to_string(), label.clone()]);
@@ -395,10 +400,10 @@ pub(super) fn kitty_message(
                 if !options.report && !options.close_report {
                     return None;
                 }
-                Some(Recipient {
+                Some(Box::new(Recipient {
                     proxy: host.render.event_proxy.clone(),
                     group: endpoint.foreground.process_group()?,
-                })
+                }))
             });
             Request::Show(
                 #[cfg(target_os = "linux")]
@@ -572,10 +577,10 @@ mod tests {
                         mode: Some(terminal41::C1Mode::SevenBit),
                         ..Default::default()
                     },
-                    recipient: Some(Recipient {
+                    recipient: Some(Box::new(Recipient {
                         proxy: host.render.event_proxy.clone(),
                         group: endpoint.foreground.process_group().unwrap(),
-                    }),
+                    })),
                 },
             );
             show_notification(&mut bus, &mut ids, request)

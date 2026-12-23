@@ -396,6 +396,24 @@ mod tests {
     }
 
     #[test]
+    fn multipart_icon_and_action_metadata_survive_until_delivery() {
+        let mut t = TestTerm::new_80x24();
+        t.protocol.feature_permissions.notifications = true;
+        t.process(b"\x1b]99;i=x:d=0:p=icon:e=1;aA==\x07");
+        t.process(b"\x1b]99;i=x:d=0:p=icon:e=1;aQ==\x07");
+        t.process(b"\x1b]99;i=x:d=0:a=report:w=1200:n=ZGlhbG9nLWluZm9ybWF0aW9u;Title\x07");
+        t.process(b"\x1b]99;i=x:a=-report:p=body;Body\x07");
+        let batch = std::mem::take(&mut t.effects.kitty_notifications);
+        let Some(DesktopNotification::Show { options, .. }) = batch.into_messages().next() else {
+            panic!()
+        };
+        assert_eq!(options.icon, b"hi");
+        assert_eq!(options.icon_name.as_deref(), Some("dialog-information"));
+        assert_eq!(options.timeout_ms, Some(1200));
+        assert!(options.response("x", Some(0)).is_none());
+    }
+
+    #[test]
     fn reports_use_original_button_numbers_and_validated_ids() {
         let mut t = TestTerm::new_80x24();
         t.protocol.feature_permissions.notifications = true;
