@@ -254,12 +254,7 @@ impl WorkerBackend {
         if names.is_empty() {
             return None;
         }
-        let requested = std::str::from_utf8(&names)
-            .ok()?
-            .split_ascii_whitespace()
-            .filter(|name| scope == PasteScope::All || crate::mime::is_text(name))
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
+        let requested = snapshot_names(std::str::from_utf8(&names).ok()?, scope);
         let mut snapshot = Vec::new();
         if !requested.is_empty()
             && let Response::Data(parts) = self.formats(
@@ -875,6 +870,37 @@ fn check_blocking_request() -> Result<(), String> {
         return Err("cannot wait for a clipboard request on the clipboard worker".to_owned());
     }
     Ok(())
+}
+
+fn snapshot_names(
+    names: &str,
+    scope: PasteScope,
+) -> Vec<String> {
+    let mut requested = Vec::new();
+    let mut text = false;
+    for name in names.split_ascii_whitespace() {
+        if crate::mime::is_text(name) {
+            // A paste grant can serve either text alias from one snapshot.
+            if text {
+                continue;
+            }
+            text = true;
+        } else if scope == PasteScope::Text {
+            continue;
+        }
+        requested.push(name.to_owned());
+    }
+    requested
+}
+
+#[test]
+fn snapshots_read_text_once_even_with_wayland_aliases() {
+    let names = "text/plain;charset=utf-8 text/html text/plain application/test";
+    assert_eq!(snapshot_names(names, PasteScope::Text), [crate::mime::UTF8]);
+    assert_eq!(
+        snapshot_names(names, PasteScope::All),
+        [crate::mime::UTF8, "text/html", "application/test"]
+    );
 }
 
 pub(super) fn paste_formats(

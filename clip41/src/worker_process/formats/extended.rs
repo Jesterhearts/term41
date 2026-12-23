@@ -73,13 +73,10 @@ pub(super) fn offered() -> Vec<String> {
     })
 }
 
-pub(super) fn read(name: &str) -> Result<Vec<u8>, Error> {
-    CONTEXT.with(|ctx| {
-        ctx.as_ref()
-            .ok_or(Error::ClipboardNotSupported)?
-            .get_buffer(name)
-            .map_err(super::platform_error)
-    })
+pub(super) fn read(name: &str) -> Option<Vec<u8>> {
+    // The owner can decline an advertised target or change between list
+    // and read. Other representations and the worker are still usable.
+    CONTEXT.with(|ctx| ctx.as_ref()?.get_buffer(name).ok())
 }
 
 pub(super) fn transfer(op: &Operation) -> Option<Result<Formats, Error>> {
@@ -118,7 +115,8 @@ pub(super) fn transfer(op: &Operation) -> Option<Result<Formats, Error>> {
                 // This X11 provider sends each property in one request.
                 #[cfg(target_os = "linux")]
                 if parts.iter().any(|(_, bytes)| bytes.len() > 240 * 1024) {
-                    return Some(Err(Error::ClipboardNotSupported));
+                    // Arboard supports incremental X11 image transfers.
+                    return None;
                 }
                 Some(representations(parts).and_then(|contents| {
                     cb.set(contents).map_err(super::platform_error)?;

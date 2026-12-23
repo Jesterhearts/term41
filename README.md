@@ -443,9 +443,11 @@ OSC 5522 uses the same permissions. It accepts up to 64 MiB of decoded data acro
 (including aliases). Wayland data control and the in-memory clipboard support arbitrary MIME
 formats. The system clipboard on Linux, macOS and Windows also supports mixed writes and discovery
 of MIME targets. Native applications may use platform-specific names that term41 cannot map. On X11
-each representation in a mixed or custom write is limited to 240 KiB. The primary selection uses
-`xclip` for additional X11 read targets and retains the text, HTML or PNG write fallback. Listing
-formats does not prompt for access.
+mixed writes with custom data or images support up to 240 KiB per representation. Larger writes fall
+back to HTML with optional text, then PNG, then plain text. A custom-only write above that limit
+fails. On Windows, mixed images use the registered PNG format; applications that require DIB should
+receive a PNG-only write. The primary selection uses `xclip` for additional X11 read targets and
+retains the text, HTML or PNG write fallback. Listing formats does not prompt for access.
 
 When `CSI ? 5522 h` is active, a terminal paste sends a MIME list instead of the text, even if
 bracketed paste is active. When the desktop can verify the foreground process group and capture

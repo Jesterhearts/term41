@@ -256,7 +256,9 @@ pub(crate) fn native_formats(
                         if !offered.contains(&name) {
                             continue;
                         }
-                        let bytes = extended::read(&name)?;
+                        let Some(bytes) = extended::read(&name) else {
+                            continue;
+                        };
                         remaining = remaining
                             .checked_sub(bytes.len())
                             .ok_or(Error::ConversionFailure)?;
@@ -363,6 +365,13 @@ fn mixed_x11_selection_round_trip() {
         native_formats(&mut cb, kind, Operation::Read(requested)).unwrap(),
         parts
     );
+    assert!(extended::read("application/unavailable").is_none());
+    let large = vec![
+        (mime::TEXT.into(), b"fallback".as_slice().into()),
+        ("application/test".into(), vec![0; 241 * 1024].into()),
+    ];
+    native_formats(&mut cb, kind, Operation::Write(large)).unwrap();
+    assert_eq!(get_real(&mut cb, kind).unwrap(), "fallback");
 }
 
 #[cfg(target_os = "linux")]
