@@ -777,7 +777,7 @@ pub(super) mod tests {
                 let mut term = TestTerm::new_80x24();
                 let options = format!("a={action},i=47,f=32,s=1,v=1,c=1,r=1,p=7");
                 let response = submit_kitty_transmission(&mut term, &options, &short_pixels, file);
-                assert_eq!(response, b"\x1b_Gi=47,p=7;EINVAL\x1b\\");
+                assert_eq!(response, b"\x1b_Gi=47,p=7;EINVAL: invalid data\x1b\\");
                 assert!(term.kitty_images().get(47).is_none());
                 assert!(visible_images(&term).is_empty());
                 term.process(b"\x1b[6n");

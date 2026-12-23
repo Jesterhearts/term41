@@ -420,7 +420,7 @@ fn kitty_decode_error(
     {
         "ENOMEM: out of memory"
     } else {
-        "EINVAL"
+        "EINVAL: invalid data"
     }
 }
 
@@ -847,7 +847,7 @@ fn handle_kitty_place(
             cmd,
             response_image_id(cmd),
             false,
-            "ENOENT",
+            "ENOENT: image not found",
             c1_mode,
             pending_output,
         );
@@ -880,7 +880,7 @@ fn handle_kitty_place(
             )
         })
     } else {
-        Err("ENOENT")
+        Err("ENOENT: image not found")
     };
     match result {
         Ok(()) => send_kitty_response(cmd, id, true, "", c1_mode, pending_output),
@@ -989,7 +989,7 @@ mod tests {
             term.process(b"\x1b_Ga=p,i=7\x1b\\");
             assert_eq!(
                 term.take_pending_output(),
-                b"\x1b_Gi=7;ENOMEM: out of memory\x1b\\\x1b_Gi=7;ENOMEM: out of memory\x1b\\\x1b_Gi=7;ENOENT\x1b\\"
+                b"\x1b_Gi=7;ENOMEM: out of memory\x1b\\\x1b_Gi=7;ENOMEM: out of memory\x1b\\\x1b_Gi=7;ENOENT: image not found\x1b\\"
             );
         }
         term.protocol.limits.kitty_graphics_storage_bytes = 4;
@@ -997,7 +997,7 @@ mod tests {
         term.process(b"\x1b_Ga=t,f=32,s=1,v=1,i=7;/wAA/w==\x1b\\");
         assert_eq!(
             term.take_pending_output(),
-            b"\x1b_Gi=7;EINVAL\x1b\\\x1b_Gi=7;OK\x1b\\"
+            b"\x1b_Gi=7;EINVAL: invalid data\x1b\\\x1b_Gi=7;OK\x1b\\"
         );
     }
 
@@ -1233,7 +1233,7 @@ mod tests {
 
         assert_eq!(
             term.take_pending_output(),
-            b"\x1b_Gi=0,I=13;ENOTSUP\x1b\\\x1b_Gi=0,I=13;ENOENT\x1b\\"
+            b"\x1b_Gi=0,I=13;ENOTSUP\x1b\\\x1b_Gi=0,I=13;ENOENT: image not found\x1b\\"
         );
     }
 
@@ -1920,7 +1920,10 @@ mod tests {
         );
 
         term.process(b"\x1b_Ga=p,i=8,P=7,H=2\x1b\\");
-        assert_eq!(term.take_pending_output(), b"\x1b_Gi=8;ENOENT\x1b\\");
+        assert_eq!(
+            term.take_pending_output(),
+            b"\x1b_Gi=8;ENOENT: image not found\x1b\\"
+        );
     }
 
     #[test]
