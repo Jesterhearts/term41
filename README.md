@@ -270,6 +270,15 @@ the same directory, and continue using `term41.exe` from shells and scripts for 
 and exit status. For a local build instead of an install, use
 `cargo build --release --features windows-desktop-launcher`.
 
+For a Windows Start menu shortcut and a per-user `terminal://` handler, run
+`.\scripts\install_desktop_assets.ps1` in PowerShell. Use `-Launcher PATH` to select
+`term41-desktop.exe` or `-Uninstall` to remove the registration and shortcut.
+
+On macOS, run `sh scripts/install_macos.sh` with Xcode command line tools installed. It builds a
+local app in `~/Applications`, copies the installed `term41` binary and registers `terminal://`.
+Pass an executable path to select a build. Run the script again after upgrades or use `--uninstall`
+to remove the app.
+
 On Linux, install the desktop launcher and icon assets for the current user with:
 
 ```sh
