@@ -65,7 +65,36 @@ fn representations(parts: &Formats) -> Result<Vec<ClipboardContent>, Error> {
     Ok(contents)
 }
 
+pub(super) fn offered() -> Vec<String> {
+    CONTEXT.with(|ctx| {
+        ctx.as_ref()
+            .and_then(|cb| cb.available_formats().ok())
+            .unwrap_or_default()
+    })
+}
+
+pub(super) fn read(name: &str) -> Result<Vec<u8>, Error> {
+    CONTEXT.with(|ctx| {
+        ctx.as_ref()
+            .ok_or(Error::ClipboardNotSupported)?
+            .get_buffer(name)
+            .map_err(super::platform_error)
+    })
+}
+
 pub(super) fn transfer(op: &Operation) -> Option<Result<Formats, Error>> {
+    // Keep text, HTML and image reads on the same backend even for mixed
+    // requests. Some native string getters return empty text on failure.
+    match op {
+        Operation::Read(_) => return None,
+        Operation::Write(parts)
+            if parts.iter().all(|(n, _)| mime::is_text(n) || n == HTML)
+                || (parts.len() == 1 && parts[0].0 == PNG) =>
+        {
+            return None;
+        }
+        _ => {}
+    }
     CONTEXT.with(|context| {
         let cb = context.as_ref()?;
         match op {
@@ -86,11 +115,6 @@ pub(super) fn transfer(op: &Operation) -> Option<Result<Formats, Error>> {
                 Some(Ok(mime::list(available.into_iter().map(String::from))))
             }
             Operation::Write(parts) => {
-                if parts.len() == 1
-                    && (mime::is_text(&parts[0].0) || matches!(parts[0].0.as_str(), HTML | PNG))
-                {
-                    return None;
-                }
                 // This X11 provider sends each property in one request.
                 #[cfg(target_os = "linux")]
                 if parts.iter().any(|(_, bytes)| bytes.len() > 240 * 1024) {
@@ -101,36 +125,7 @@ pub(super) fn transfer(op: &Operation) -> Option<Result<Formats, Error>> {
                     Ok(Vec::new())
                 }))
             }
-            Operation::Read(names) => {
-                if names
-                    .iter()
-                    .all(|n| mime::is_text(n) || matches!(n.as_str(), HTML | PNG))
-                {
-                    return None;
-                }
-                let offered = cb.available_formats().ok()?;
-                let mut remaining = mime::MAX_BYTES;
-                let mut parts = Vec::new();
-                for name in names {
-                    let result = if mime::is_text(name) {
-                        cb.get_text().map(String::into_bytes)
-                    } else if name == HTML {
-                        cb.get_html().map(String::into_bytes)
-                    } else if transferable(name) && offered.iter().any(|s| s == native_name(name)) {
-                        cb.get_buffer(native_name(name))
-                    } else {
-                        continue;
-                    };
-                    if let Ok(data) = result {
-                        let Some(left) = remaining.checked_sub(data.len()) else {
-                            return Some(Err(Error::ConversionFailure));
-                        };
-                        remaining = left;
-                        parts.push((name.clone(), data.into()));
-                    }
-                }
-                Some(Ok(parts))
-            }
+            Operation::Read(_) => None,
         }
     })
 }

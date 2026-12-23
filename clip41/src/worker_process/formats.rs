@@ -231,6 +231,16 @@ pub(crate) fn native_formats(
         Operation::Read(names) => {
             let mut remaining = mime::MAX_BYTES;
             let mut parts = Formats::new();
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+            let offered = if kind == ClipboardKind::Clipboard
+                && names
+                    .iter()
+                    .any(|n| !mime::is_text(n) && !matches!(n.as_str(), HTML | PNG))
+            {
+                extended::offered()
+            } else {
+                Vec::new()
+            };
             for name in names {
                 let result = if mime::is_text(&name) {
                     get_real(cb, kind).map(String::into_bytes)
@@ -241,15 +251,23 @@ pub(crate) fn native_formats(
                         .image()
                         .and_then(|image| encode_png(image, remaining))
                 } else if transferable(&name) {
+                    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+                    if kind == ClipboardKind::Clipboard {
+                        if !offered.contains(&name) {
+                            continue;
+                        }
+                        let bytes = extended::read(&name)?;
+                        remaining = remaining
+                            .checked_sub(bytes.len())
+                            .ok_or(Error::ConversionFailure)?;
+                        parts.push((name, bytes.into()));
+                        continue;
+                    }
                     #[cfg(target_os = "linux")]
                     if let crate::RawClipboardRead::Bytes(bytes) =
                         crate::bounded_clipboard_output(Command::new("xclip").args([
                             "-selection",
-                            if kind == ClipboardKind::Primary {
-                                "primary"
-                            } else {
-                                "clipboard"
-                            },
+                            "primary",
                             "-t",
                             &name,
                             "-o",
