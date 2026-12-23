@@ -410,6 +410,90 @@ mod tests {
     }
 
     #[test]
+    fn archive_budget_includes_member_padding_and_end_blocks() {
+        // Two headers, one padded data block and two tar end blocks.
+        for limit in [2559, 2560] {
+            let mut t = TestTerm::new_80x24();
+            t.protocol.limits.inline_graphics_payload_bytes = limit;
+            for command in [
+                "send;q=1",
+                "file;fid=r;ft=directory;n=ZA==",
+                "file;fid=x;n=ZC94",
+                "end_data;fid=x;d=YQ==",
+                "finish",
+            ] {
+                send(&mut t, command);
+            }
+            assert_eq!(t.take_pending_output().is_empty(), limit == 2560);
+            assert_eq!(
+                t.effects.iterm_downloads.first().map(|d| d.bytes.len()),
+                (limit == 2560).then_some(2560)
+            );
+        }
+    }
+
+    fn directory(
+        t: &mut TestTerm,
+        id: usize,
+        name: &str,
+    ) {
+        use base64::Engine;
+        send(
+            t,
+            &format!(
+                "file;fid={id};ft=directory;n={}",
+                super::STANDARD.encode(name)
+            ),
+        );
+    }
+
+    #[test]
+    fn archive_member_and_path_limits_include_the_root() {
+        for count in [128, 129] {
+            let mut t = TestTerm::new_80x24();
+            send(&mut t, "send;q=1");
+            directory(&mut t, 0, "/tmp/d/");
+            for index in 1..count {
+                directory(&mut t, index, &format!("/tmp/d/{index}"));
+            }
+            send(&mut t, "finish");
+            assert_eq!(t.effects.iterm_downloads.len(), usize::from(count == 128));
+        }
+        for length in [100, 101] {
+            let mut t = TestTerm::new_80x24();
+            send(&mut t, "send;q=1");
+            directory(&mut t, 0, "/tmp/d");
+            directory(&mut t, 1, "/tmp/d/a/");
+            directory(&mut t, 2, &format!("/tmp/d/a/{}", "x".repeat(length - 4)));
+            send(&mut t, "finish");
+            assert_eq!(t.effects.iterm_downloads.len(), usize::from(length == 100));
+        }
+        let mut t = TestTerm::new_80x24();
+        send(&mut t, "send;q=1");
+        directory(&mut t, 0, "d");
+        directory(&mut t, 1, "d/");
+        send(&mut t, "finish");
+        assert!(t.effects.iterm_downloads.is_empty());
+        assert!(!t.take_pending_output().is_empty());
+    }
+
+    #[test]
+    fn completed_archive_members_hold_budget_until_cancel() {
+        let mut t = TestTerm::new_80x24();
+        t.protocol.limits.inline_graphics_payload_bytes = 8;
+        send(&mut t, "send;q=2");
+        directory(&mut t, 0, "d");
+        send(&mut t, "file;fid=x;n=ZC94");
+        send(&mut t, "end_data;fid=x;d=YWJjZGVm");
+        let other = b"\x1b]5113;id=other;ac=send;q=2\x07\x1b]5113;id=other;ac=file;fid=2;n=Yg==\x07\x1b]5113;id=other;ac=end_data;fid=2;d=YWJj\x07";
+        t.process(other);
+        assert!(t.effects.iterm_downloads.is_empty());
+        send(&mut t, "cancel");
+        t.process(other);
+        assert_eq!(t.effects.iterm_downloads[0].bytes, b"abc");
+    }
+
+    #[test]
     fn directory_is_one_archive_and_links_stay_inside_it() {
         use std::io::Read;
         let mut term = TestTerm::new_80x24();

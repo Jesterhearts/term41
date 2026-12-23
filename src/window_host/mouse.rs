@@ -966,7 +966,7 @@ fn send_reported_mouse_button(
         pixel_y: pos.pixel_y,
         mods,
     });
-    let (bytes, locator) = {
+    let (bytes, locator, pointer_changed) = {
         let mut terminal = target.terminal.lock();
         // The parser can switch screens between hit testing and encoding.
         if kind != MouseEventKind::Release
@@ -986,8 +986,15 @@ fn send_reported_mouse_button(
         if delivery.is_some_and(|press| press.locator != locator) {
             return None;
         }
-        (apply_host_input(&mut terminal, input).host_bytes, locator)
+        let before = terminal.modes.pointer;
+        let bytes = apply_host_input(&mut terminal, input).host_bytes;
+        (bytes, locator, before != terminal.modes.pointer)
     };
+    // A one-shot locator can finish without another mouse motion. Refresh
+    // after dropping the terminal lock, even if writing the report fails.
+    if pointer_changed && host.input.active_tab == Some(tab) {
+        update_pointer(host);
+    }
     if bytes.is_empty() {
         host.notify_interaction_changed();
         // DECSLE can select releases without presses. Keep routing this
@@ -997,6 +1004,7 @@ fn send_reported_mouse_button(
             input: Default::default(),
         });
     }
+    let target = host.input.endpoints.get_mut(&tab)?;
     let sent = if let Some(delivery) = delivery {
         let result = if let Some(reservation) = reservation {
             target
@@ -2131,27 +2139,29 @@ fn resize_direction_at(
 }
 
 pub(super) fn update_pointer(host: &WindowHost) {
+    #[cfg(target_os = "macos")]
+    let direction: Option<winit::window::ResizeDirection> = None;
+    #[cfg(not(target_os = "macos"))]
+    let direction = host
+        .window
+        .as_ref()
+        .filter(|window| !super::window_is_expanded(window))
+        .and_then(|_| resize_direction_at(host.mouse.pos, host.metrics.window_size));
+    let icon = if let Some(direction) = direction {
+        direction.into()
+    } else if super::modal_input_owner(host).is_none()
+        && matches!(pointer_hit_at(host), PointerHit::Other)
+        && !is_in_tab_bar(&host.mouse, &host.render)
+        && let Some(tab) = host.input.active_tab
+        && let Some(target) = host.input.endpoints.get(&tab)
+    {
+        target.terminal.lock().modes.pointer
+    } else {
+        winit::window::CursorIcon::Default
+    };
+    #[cfg(test)]
+    host.mouse.last_cursor.set(Some(icon));
     if let Some(window) = &host.window {
-        #[cfg(target_os = "macos")]
-        let direction: Option<winit::window::ResizeDirection> = None;
-        #[cfg(not(target_os = "macos"))]
-        let direction = if super::window_is_expanded(window) {
-            None
-        } else {
-            resize_direction_at(host.mouse.pos, host.metrics.window_size)
-        };
-        let icon = if let Some(direction) = direction {
-            direction.into()
-        } else if super::modal_input_owner(host).is_none()
-            && matches!(pointer_hit_at(host), PointerHit::Other)
-            && !is_in_tab_bar(&host.mouse, &host.render)
-            && let Some(tab) = host.input.active_tab
-            && let Some(target) = host.input.endpoints.get(&tab)
-        {
-            target.terminal.lock().modes.pointer
-        } else {
-            winit::window::CursorIcon::Default
-        };
         window.set_cursor(icon);
     }
 }
@@ -3530,6 +3540,30 @@ mod tests {
             read_pty_until(&mut reader, b"|", timeout),
             b"\x1b[A\x1b[B\x1b[B\x1b[A\x1b[<64;2;1M\x1bOB|"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn one_shot_locator_refreshes_the_window_cursor_without_motion() {
+        use winit::window::CursorIcon;
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new(10, 3, 100, 16, 8);
+        let mut config = config41::Config::default();
+        config.compatibility.default_pointer = CursorIcon::Text;
+        config.compatibility.grabbed_pointer = CursorIcon::Crosshair;
+        term.apply_settings((&config).into());
+        term.process(b"\x1b[?1049h\x1b[2'z\x1b[1'{");
+        let (endpoint, _pty, _reader) = ready_echo_pty(tab, term.inner);
+        install_active_tab(&mut host, tab, endpoint, 0);
+        set_mouse_grid(&host, 1, Some(tab));
+        let tab_bar = renderer41::layout::tab_bar_height(16);
+        host.metrics.window_size = (80, tab_bar + 48);
+        host.mouse.pos = (12.0, f64::from(tab_bar + 24));
+        update_pointer(&host);
+        assert_eq!(host.mouse.last_cursor.get(), Some(CursorIcon::Crosshair));
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        assert_eq!(host.mouse.last_cursor.get(), Some(CursorIcon::Text));
     }
 
     #[cfg(unix)]

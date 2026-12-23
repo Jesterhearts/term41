@@ -787,6 +787,8 @@ pub(crate) enum ForwardedKeyEncoding {
 
 #[derive(Default)]
 pub(crate) struct MouseRuntime {
+    #[cfg(test)]
+    pub(crate) last_cursor: std::cell::Cell<Option<winit::window::CursorIcon>>,
     pub(crate) pos: (f64, f64),
     pub(crate) position_known: bool,
     pub(crate) mouse_buttons: MouseButtonState,
