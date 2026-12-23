@@ -508,24 +508,44 @@ mod tests {
         );
     }
 
+    fn configuration_examples() -> impl Iterator<Item = &'static str> {
+        include_str!("../../CONFIGURATION.md")
+            .split("```toml\n")
+            .skip(1)
+            .map(|block| block.split_once("```").expect("closed TOML example").0)
+    }
+
     #[test]
-    fn readme_example_applies_the_keybindings_at_the_root() {
+    fn configuration_examples_use_known_settings() {
+        for example in configuration_examples() {
+            assert_eq!(ignored_keys(example), Vec::<String>::new(), "{example}");
+        }
+    }
+
+    #[test]
+    fn documented_security_limits_match_defaults() {
+        let example = configuration_examples()
+            .find(|example| example.contains("[security.limits]"))
+            .expect("security limits example");
+        assert_eq!(parse(example).limits, TerminalLimits::default());
+    }
+
+    #[test]
+    fn configuration_example_applies_the_keybindings_at_the_root() {
         use winit::keyboard::Key;
         use winit::keyboard::ModifiersState;
-        use winit::keyboard::NamedKey;
 
-        let readme = include_str!("../../README.md");
-        let example = readme
-            .split("```toml\n# ~/.config/term41/config.toml")
-            .nth(1)
-            .unwrap();
-        let config = parse(example.split("```").next().unwrap());
+        let example = configuration_examples()
+            .find(|example| example.contains("keybindings ="))
+            .expect("keybindings example");
+        let config = parse(example);
         let ctrl_shift = ModifiersState::CONTROL | ModifiersState::SHIFT;
         assert_eq!(
-            config
-                .keybindings
-                .lookup(&Key::Named(NamedKey::PageUp), ModifiersState::SHIFT),
-            Some(keybindings::Action::ScrollPageUp)
+            config.keybindings.lookup(
+                &Key::Character("f".into()),
+                ModifiersState::CONTROL | ModifiersState::ALT,
+            ),
+            Some(keybindings::Action::JumpToPreviousFailed)
         );
         assert_eq!(
             config

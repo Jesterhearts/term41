@@ -717,6 +717,8 @@ start retries the deletion.
 <details>
 <summary><strong>Configuration</strong></summary>
 
+See [Configure term41](CONFIGURATION.md) for setup instructions, examples and troubleshooting.
+
 | Platform | Configuration file                                                                                       |
 | -------- | -------------------------------------------------------------------------------------------------------- |
 | Linux    | `$XDG_CONFIG_HOME/term41/config.toml`, or `~/.config/term41/config.toml` if `XDG_CONFIG_HOME` is not set |
@@ -751,8 +753,8 @@ shortcuts as well.
 A completion catalog keeps its last valid entries if it cannot be read or parsed. To remove those
 entries, remove the file from `completion_files` or replace its contents with `[]`.
 
-Some individual settings accept invalid values by using their field defaults. Run with `warning`
-level logging to see parsing issues.
+Some individual settings accept invalid values by using their field defaults. Run with `warn` level
+logging to see parsing issues.
 
 Private-use characters have no standard meaning. Term41 uses downloaded glyphs, Nerd Font symbols,
 the families listed in `fonts`, and the embedded Fairfax HD font for these characters. Term41
@@ -792,154 +794,7 @@ rasters when the pixel count times the number of fills and clips exceeds 4,194,3
 color glyphs, including vector emoji. Bitmap emoji use the images embedded in the font and average
 source pixels when scaled down.
 
-Example:
-
-```toml
-# ~/.config/term41/config.toml
-
-log_level = "warn"
-# These settings apply to new windows only.
-fullscreen = false # Set to true to start maximized. Click Restore to return to the configured size.
-dimensions = "80x24" # Columns x rows, each from 1 to 512. Try "120x40" for a larger window.
-
-opacity = 1.0
-fonts = "JetBrains Mono, monospace"
-font_size = 24.0
-font_supersampling = 4
-scrollback_lines = 10000
-
-cursor_shape = "block"
-cursor_blink = true
-bell = "off"
-
-# Alternate screens share the gutter space across the existing columns.
-gutter = true
-
-# With mouse tracking mode 1000, 1002 or 1003, applications can request
-# Shift-click, Shift-drag and Shift-wheel events with XTSHIFTESCAPE (CSI > 1 s).
-# Shift stays local until requested. CSI > 0 s or a soft or full terminal
-# reset clears the request. Set false to keep Shift for selection and scrolling.
-allow_shift_escape = true
-
-status_line = "indicator" # "off" or "indicator"
-
-vsync = "auto"
-# power_preference = "low-power"
-
-# background_image = "/path/to/wallpaper.png"
-# background_opacity = 0.3
-
-keybindings = [
-  { keys = "Shift+PageUp", action = "ScrollPageUp" },
-  { keys = "Shift+PageDown", action = "ScrollPageDown" },
-  { keys = "Ctrl+Shift+C", action = "Copy" },
-  { keys = "Ctrl+Shift+V", action = "Paste" },
-  { keys = "Ctrl+Shift+D", action = "ToggleCommandEditor" },
-  { keys = "Ctrl+Shift+P", action = "OpenCommandPalette" },
-  { keys = "Alt+Shift+L", action = "CycleEmojiCompatibility" },
-]
-
-[security.features]
-# Set screen_checksums = true only for trusted programs. DECRQCRA can read
-# screen contents one cell at a time. It is disabled by default.
-# Set notifications = true to let programs send desktop messages (OSC 9, 99 and 777).
-# This includes programs running over SSH. A full queue can drop messages.
-# Set host_resize = true to allow programs to request window grid sizes.
-# Only turn this on if you need it.
-# macros = "all"
-# udks = "all"
-
-[security.clipboard]
-# read/write accept "ask", "all", "*", "allow", "deny", "no", or "none".
-# read = "ask"
-# write = "ask"
-
-[security.kitty_graphics]
-# files accepts "ask", "all", "*", "allow", "deny", "no", or "none".
-# It also controls temporary media when enabled below.
-# files = "ask"
-# temporary_media = false
-
-[security.limits]
-# Byte counts and nesting limits for terminal-owned protocol state.
-# macro_storage_bytes = 6144
-# macro_invocation_depth = 32
-# udk_storage_bytes = 256
-# decudk_payload_bytes = 2048
-# drcs_payload_bytes = 65536
-# xtgettcap_payload_bytes = 4096
-# drcs_storage_bytes = 262144
-# glyph_storage_bytes = 8388608
-# kitty_graphics_payload_bytes = 33554432
-# kitty_graphics_storage_bytes = 134217728
-# inline_graphics_payload_bytes = 33554432
-# inline_graphics_decoded_bytes = 134217728
-
-[security.scripts.status]
-# Scripts live in ~/.config/term41/scripts/<name>.lua.
-# All permissions default to false.
-# filesystem = true
-# shell = false
-# process_info = false
-# resource_usage = false
-
-[shell_integration]
-# Off by default. When enabled, term41 sets up prompt and command markers
-# (OSC 133) and working directory updates (OSC 7) in new default-shell sessions.
-# Supports Bash, Zsh, Fish, PowerShell, and Nushell. The Nushell hook requires
-# the osc133 and osc7 settings under $env.config.shell_integration.
-# Shell startup files load as usual.
-# hooks = false
-# Notify when a command finishes while this window is unfocused.
-# notify_on_finish = true
-
-[command_editor]
-# Edit directly at the shell prompt using term41's editing keys and completions.
-# Off by default. Enabling this installs token-based prompt hooks for Bash,
-# Zsh, Fish, and PowerShell in new default-shell sessions. Other prompt markers
-# can still drive shell integration but cannot enable the command editor.
-# The token helps identify the configured shell's prompt. It is readable by
-# other processes running as the same user and does not isolate those processes.
-# The shell must use its normal insertion/Emacs bindings for arrows and Delete.
-# enabled = true
-# Vim bindings are handled by term41; keep the shell's own Vi mode disabled.
-# vim_mode = false
-# completions = ["cargo", "git", "rg"]
-# JSON files with command-specific subcommand and argument completions.
-# Example files live in resources/completions.
-# completion_files = ["~/.config/term41/completions/cargo.json"]
-# Extra binary directories to scan for command-name completion. By default,
-# these are merged with term41's platform/user tool directory list.
-# binary_dirs = ["~/project/bin"]
-# Set merge_extra_dirs = false to replace the default binary_dirs list instead.
-# merge_extra_dirs = true
-# Opt in to read-only shell history discovery through shellhist41.
-# deep_history_integration = false
-# Maximum entries loaded into the command editor history list.
-# max_history = 200
-# Maximum persisted command-editor entries retained per working directory.
-# Recall can fill remaining slots from global history, including older
-# commands from the current directory.
-# max_persistent_history_per_dir = 200
-
-[colors.status_line]
-# By default, the foreground follows the application's foreground. The background
-# blends 75% of the application's background with 25% of the status foreground.
-# Set either color to keep it fixed.
-# foreground = "#d8dee9"
-# background = "#3b4252"
-
-# Either form is accepted:
-# [colors]
-# cursor = "#88c0d0"
-#
-# [colors.cursor]
-# cursor = "#88c0d0"
-# text = "#2e3440"
-
-```
-
-Notes:
+### Shortcuts and window behavior
 
 - `keybindings` replaces the default binding set rather than merging with it.
 
@@ -964,6 +819,8 @@ Notes:
   command palette, or choose `Move Tab to Window` from the palette to pick a destination with the
   arrow keys and Enter, or by clicking a window. Moving a tab keeps its running session and closes
   the source window if it was the last tab.
+
+### Status line and permissions
 
 - `status_line = "indicator"` enables the emulator-owned DEC indicator line by default; when UDKs
   are enabled, it also shows UDK status and programmed key badges such as `[F6]`.
@@ -1004,6 +861,8 @@ Notes:
   default sandbox has only basic string/table/math/utf8 support plus `require("terminal")`. The Lua
   instruction limit applies to interpreted Lua code. The terminal stops a script worker if it does
   not respond within three seconds, including when a native call blocks.
+
+### Shell integration and command editing
 
 - `[shell_integration] notify_on_finish = true` sends a desktop notification when a command finishes
   while its window is unfocused. Switching tabs in the same window does not count. Notifications

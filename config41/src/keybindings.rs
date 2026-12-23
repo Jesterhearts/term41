@@ -198,8 +198,7 @@ pub struct Keybindings {
 }
 
 impl Keybindings {
-    /// The shortcuts the terminal ships with - kept in sync with the README
-    /// and the previously-hardcoded match arms in `App::keyboard_input`.
+    /// The default shortcuts listed in CONFIGURATION.md.
     pub fn defaults() -> Self {
         use KeySpec::Char;
         use KeySpec::Named;
