@@ -91,6 +91,10 @@ pub(crate) fn run_local_action(
             return false;
         }
         Action::NewTab => open_tab_in_current_directory(host),
+        Action::QuitApplication => host
+            .render
+            .event_proxy
+            .send_lifecycle_event(WindowLifecycleEvent::QuitApplication),
         Action::NextTab => select_adjacent_tab(host, tab_id, true),
         Action::PrevTab => select_adjacent_tab(host, tab_id, false),
         Action::OpenCommandPalette => open_command_palette(host),

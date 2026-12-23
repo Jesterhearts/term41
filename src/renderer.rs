@@ -169,17 +169,11 @@ pub(crate) enum RenderEvent {
         keep: TabId,
         closing: Vec<TabId>,
     },
-    #[cfg(any(target_os = "macos", test))]
     ReviewQuitWindow,
-    #[cfg(any(target_os = "macos", test))]
     ReturnUnpresentedTab(TabId),
-    #[cfg(any(target_os = "macos", test))]
     QuitRecordingsApproved,
-    #[cfg(any(target_os = "macos", test))]
     QuitRecordingsCanceled,
-    #[cfg(any(target_os = "macos", test))]
     CancelQuitWindow,
-    #[cfg(any(target_os = "macos", test))]
     CommitQuitWindow,
     CloseWindowConfirmed(Vec<TabId>),
     CloseWindowConfirmationCanceled,
@@ -1551,17 +1545,11 @@ impl RenderHost {
             RenderEvent::CloseOtherTabsAfterRecordings { keep, closing } => {
                 self.close_other_tabs_after_recordings(*keep, closing);
             }
-            #[cfg(any(target_os = "macos", test))]
             RenderEvent::ReviewQuitWindow => self.request_quit_review(),
-            #[cfg(any(target_os = "macos", test))]
             RenderEvent::ReturnUnpresentedTab(id) => self.return_unpresented_tab(*id),
-            #[cfg(any(target_os = "macos", test))]
             RenderEvent::QuitRecordingsApproved => self.approve_quit_recordings(),
-            #[cfg(any(target_os = "macos", test))]
             RenderEvent::QuitRecordingsCanceled => self.cancel_quit_window(),
-            #[cfg(any(target_os = "macos", test))]
             RenderEvent::CancelQuitWindow => self.reset_quit_window(),
-            #[cfg(any(target_os = "macos", test))]
             RenderEvent::CommitQuitWindow => self.commit_quit_window(),
             RenderEvent::CloseWindowConfirmed(tabs) => self.confirm_window_close(tabs),
             RenderEvent::CloseWindowConfirmationCanceled => {
@@ -2575,7 +2563,6 @@ impl RenderHost {
             .is_some_and(|slot| slot.strong_count() != 0)
     }
 
-    #[cfg(any(target_os = "macos", test))]
     fn return_unpresented_tab(
         &mut self,
         id: TabId,

@@ -814,6 +814,10 @@ source pixels when scaled down.
   unless another launch is already waiting to open a window. The keybinding action is `OpenWindow`;
   `OpenNewWindow` still works in existing configs.
 
+- Choose `Quit application` in the command palette to close all windows in the current process. You
+  can cancel during review before term41 closes the windows. The keybinding action is
+  `QuitApplication`. Windows running in separate processes stay open.
+
 - Drag a tab along its tab bar to reorder it, or drop it on another term41 window's tab bar to move
   it there. The receiving tab bar opens a gap where the tab will land. Elsewhere, a thumbnail
   follows the pointer while you drag the tab out into a new window. On Wayland, the compositor must

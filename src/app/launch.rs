@@ -941,9 +941,7 @@ impl AppHost {
         id: LaunchId,
         launch: Launch,
     ) {
-        #[cfg(target_os = "macos")]
         self.advance_quit();
-        #[cfg(target_os = "macos")]
         if self.quit.committed() {
             self.reply_to_window_request(&WindowRequester::Broker(id), LaunchReply::Retry);
             return;
@@ -991,7 +989,6 @@ impl AppHost {
         start_time: Instant,
         prepared: Result<Box<PreparedWindow>, LaunchReply>,
     ) {
-        #[cfg(target_os = "macos")]
         self.advance_quit();
         let requester = match preparation {
             WindowPreparation::Broker(id) if self.preparing_launches.remove(&id).is_some() => {
@@ -1070,7 +1067,6 @@ impl AppHost {
         address: WindowAddress,
         spawned: Result<Box<SpawnedSession>, LaunchReply>,
     ) {
-        #[cfg(target_os = "macos")]
         self.advance_quit();
         let Some(PendingWindow {
             phase: WindowLaunchPhase::StartingSession(setup),
@@ -1143,7 +1139,6 @@ impl AppHost {
         });
     }
 
-    #[cfg(any(target_os = "macos", test))]
     pub(super) fn cancel_pending_windows_for_quit(&mut self) {
         self.initial_launch = None;
         self.preparing_local_windows.clear();
@@ -1790,7 +1785,6 @@ impl AppHost {
         requester: WindowProxy,
         prepare: impl FnOnce(&dyn Fn() -> bool) -> io::Result<PreparedWindow> + Send + 'static,
     ) {
-        #[cfg(target_os = "macos")]
         if self.quit.committed() {
             return;
         }

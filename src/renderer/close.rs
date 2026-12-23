@@ -3,7 +3,6 @@ use std::sync::atomic::Ordering;
 use super::RenderHost;
 use super::tab_ui::other_tab_ids;
 use super::tab_ui::window_close_needs_confirmation;
-#[cfg(any(target_os = "macos", test))]
 use crate::app::WindowLifecycleEvent;
 use crate::window_host::TabId;
 use crate::window_host::TabRecordingClose;
@@ -12,13 +11,10 @@ use crate::window_host::WindowMessage;
 #[derive(Default)]
 pub(super) struct WindowClose {
     waiting_for_recordings: bool,
-    #[cfg(any(feature = "hardware-accelerated", target_os = "macos", test))]
     waiting_for_confirmation: bool,
-    #[cfg(any(target_os = "macos", test))]
     quit: Option<QuitReview>,
 }
 
-#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QuitReview {
     Waiting,
@@ -35,13 +31,7 @@ impl WindowClose {
     }
 
     pub(super) fn quit_pending(&self) -> bool {
-        cfg_if::cfg_if! {
-            if #[cfg(any(target_os = "macos", test))] {
-                self.quit.is_some()
-            } else {
-                false
-            }
-        }
+        self.quit.is_some()
     }
 
     #[cfg(feature = "hardware-accelerated")]
@@ -119,7 +109,6 @@ impl RenderHost {
         confirmed: Option<&[TabId]>,
     ) {
         if self.close.recordings_pending() {
-            #[cfg(any(feature = "hardware-accelerated", target_os = "macos", test))]
             if confirmed.is_some() {
                 self.close.waiting_for_confirmation = false;
             }
@@ -145,10 +134,7 @@ impl RenderHost {
             .map(|tab| tab.id)
             .collect();
         let needs_confirmation = window_close_needs_confirmation(&live_tabs, confirmed);
-        #[cfg(any(feature = "hardware-accelerated", target_os = "macos", test))]
-        {
-            self.close.waiting_for_confirmation = needs_confirmation;
-        }
+        self.close.waiting_for_confirmation = needs_confirmation;
         if needs_confirmation {
             self.proxy
                 .send_event(WindowMessage::ShowCloseWindowConfirmation(live_tabs));
@@ -160,7 +146,6 @@ impl RenderHost {
         &mut self,
         tabs: &[TabId],
     ) {
-        #[cfg(any(target_os = "macos", test))]
         match self.close.quit {
             Some(QuitReview::Sessions) => {
                 self.review_quit_sessions(Some(tabs));
@@ -173,16 +158,11 @@ impl RenderHost {
     }
 
     pub(super) fn cancel_window_close_confirmation(&mut self) {
-        #[cfg(any(feature = "hardware-accelerated", target_os = "macos", test))]
-        {
-            self.close.waiting_for_confirmation = false;
-        }
-        #[cfg(any(target_os = "macos", test))]
+        self.close.waiting_for_confirmation = false;
         self.cancel_quit_window();
     }
 
     pub(super) fn cancel_window_close(&mut self) {
-        #[cfg(any(target_os = "macos", test))]
         self.cancel_quit_window();
         self.close.waiting_for_recordings = false;
         self.sync_active_input_tab();
@@ -202,7 +182,6 @@ impl RenderHost {
         }
         if has_later_tabs {
             self.sync_after_tabs_removed(0);
-            #[cfg(any(target_os = "macos", test))]
             self.continue_quit_window();
         } else {
             self.should_exit = true;
@@ -217,7 +196,6 @@ impl RenderHost {
         if let Some(idx) = self.tabs.iter().position(|tab| tab.id == id) {
             self.close_tab(idx);
         }
-        #[cfg(any(target_os = "macos", test))]
         self.continue_quit_window();
     }
 
@@ -243,12 +221,10 @@ impl RenderHost {
             self.active_tab_id = keep;
         }
         self.sync_after_tabs_removed(0);
-        #[cfg(any(target_os = "macos", test))]
         self.continue_quit_window();
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 impl RenderHost {
     pub(super) fn request_quit_review(&mut self) {
         self.close.quit = Some(QuitReview::Waiting);

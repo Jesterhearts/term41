@@ -126,9 +126,7 @@ pub(crate) enum WindowMessage {
         gutter: bool,
     },
     ShowCloseWindowConfirmation(Vec<TabId>),
-    #[cfg(any(target_os = "macos", test))]
     ReviewQuitRecordings(Vec<TabId>),
-    #[cfg(any(target_os = "macos", test))]
     FinalizeQuitRecordings(Vec<TabId>),
     FinalizeRecordingsBeforeClose {
         tabs: Vec<TabId>,
@@ -402,7 +400,6 @@ pub(crate) enum RecordingPopupState {
     },
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(crate) enum QuitRecordingReview {
     Reviewing,
     Approved {
@@ -857,7 +854,6 @@ pub(crate) struct ModalRuntime {
     pub(crate) recording_close_tabs: Option<TabRecordingClose>,
     pub(super) recording_close_recorders: Vec<(TabId, RecorderControl)>,
     pub(super) recording_close_failures: Vec<String>,
-    #[cfg(any(target_os = "macos", test))]
     pub(crate) quit_recording_review: Option<QuitRecordingReview>,
     pub(crate) queued_permission_requests: VecDeque<(TabId, PermissionRequest)>,
     pub(crate) toast_deadline: Option<Instant>,
@@ -875,7 +871,6 @@ impl ModalRuntime {
     }
 
     pub(super) fn blocks_recording_start(&self) -> bool {
-        #[cfg(any(target_os = "macos", test))]
         if self.quit_recording_review.is_some() {
             return true;
         }
@@ -884,7 +879,6 @@ impl ModalRuntime {
             || self.pending_close_confirmation.is_some()
     }
 
-    #[cfg(any(target_os = "macos", test))]
     pub(crate) fn reset_quit_recording_review(&mut self) {
         if self.quit_recording_review.take().is_some() {
             self.recording_close_failures.clear();

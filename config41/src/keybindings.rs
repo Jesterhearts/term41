@@ -67,6 +67,8 @@ pub enum Action {
     CloseActiveTab,
     /// Close the current window and all its tabs.
     CloseWindow,
+    /// Review and close all windows in this process.
+    QuitApplication,
     /// Switch to the next tab (wraps around).
     NextTab,
     /// Switch to the previous tab (wraps around).
@@ -152,6 +154,7 @@ impl Action {
             Action::NewTab => "New tab",
             Action::CloseActiveTab => "Close active tab",
             Action::CloseWindow => "Close window",
+            Action::QuitApplication => "Quit application",
             Action::NextTab => "Next tab",
             Action::PrevTab => "Previous tab",
             Action::PasteAsBackground => "Paste as background",

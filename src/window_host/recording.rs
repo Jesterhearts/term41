@@ -14,7 +14,6 @@ use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
 use super::notify_interaction_changed;
-#[cfg(any(target_os = "macos", test))]
 use super::state::QuitRecordingReview;
 use super::state::RecordingStart;
 use super::state::TabRecordingClose;
@@ -131,7 +130,6 @@ pub(crate) fn finish_recording_start(
     {
         show_pending_close_failure(host, failure.clone());
     }
-    #[cfg(any(target_os = "macos", test))]
     if let Some(QuitRecordingReview::Approved { recorders, .. }) =
         &host.modals.quit_recording_review
         && recorders.iter().any(|(tab, _)| *tab == id)
@@ -194,7 +192,6 @@ pub(crate) fn settle_close_recording(
     {
         show_pending_close_failure(host, recording_result_message(result));
     }
-    #[cfg(any(target_os = "macos", test))]
     if let Some(QuitRecordingReview::Approved { recorders, .. }) =
         &host.modals.quit_recording_review
         && !matches!(result.end, RecordingEnd::Complete)
@@ -213,12 +210,10 @@ fn show_pending_close_failure(
     failure: String,
 ) {
     host.modals.recording_close_failures.push(failure);
-    let confirm = "Enter: close anyway";
-    #[cfg(any(target_os = "macos", test))]
     let confirm = if host.modals.quit_recording_review.is_some() {
         "Enter: approve Quit"
     } else {
-        confirm
+        "Enter: close anyway"
     };
     let lines = vec![
         recording_failure_title(host.modals.recording_close_failures.len(), false),
@@ -349,7 +344,6 @@ fn close_recorders(
         .collect()
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(super) fn review_quit_recordings(
     host: &mut WindowHost,
     tabs: Vec<TabId>,
@@ -367,7 +361,6 @@ pub(super) fn review_quit_recordings(
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn approve_quit_recordings(
     host: &mut WindowHost,
     recorders: Vec<(TabId, RecorderControl)>,
@@ -382,7 +375,6 @@ fn approve_quit_recordings(
     super::permissions::show_next_permission(host);
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub(super) fn finalize_quit_recordings(
     host: &mut WindowHost,
     tabs: Vec<TabId>,
@@ -403,7 +395,6 @@ pub(super) fn finalize_quit_recordings(
 pub(crate) fn confirm_recording_close(host: &mut WindowHost) {
     if let Some(RecordingPopupState::PendingClose { tabs }) = &host.modals.recording_popup {
         let recorders = std::mem::take(&mut host.modals.recording_close_recorders);
-        #[cfg(any(target_os = "macos", test))]
         if matches!(
             host.modals.quit_recording_review,
             Some(QuitRecordingReview::Reviewing)
@@ -505,7 +496,6 @@ pub(crate) fn cancel_recording_close(host: &mut WindowHost) {
     }
     // The renderer reaffirms the active tab when it cancels the close.
     let event = RenderEvent::CancelWindowClose;
-    #[cfg(any(target_os = "macos", test))]
     let event = if matches!(
         host.modals.quit_recording_review,
         Some(QuitRecordingReview::Reviewing)

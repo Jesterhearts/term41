@@ -2,12 +2,9 @@ use std::time::Duration;
 use std::time::Instant;
 
 use tracing::warn;
-#[cfg(any(target_os = "macos", test))]
 pub(super) use windows::Quit;
-#[cfg(any(target_os = "macos", test))]
 pub(super) use windows::QuitStep;
 
-#[cfg(any(target_os = "macos", test))]
 mod windows {
     use std::collections::VecDeque;
 
@@ -119,7 +116,6 @@ mod windows {
             Some(canceled)
         }
 
-        #[cfg(target_os = "macos")]
         pub(in crate::app) fn committed(&self) -> bool {
             matches!(self, Self::Closing { .. } | Self::Finishing)
         }

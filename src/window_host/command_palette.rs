@@ -313,6 +313,14 @@ mod tests {
     }
 
     #[test]
+    fn quit_is_available_from_the_palette() {
+        assert_eq!(
+            command_palette_items("quit application")[0].action,
+            Action::QuitApplication
+        );
+    }
+
+    #[test]
     fn window_move_commands_match_their_exact_labels() {
         for action in [Action::MoveTabToWindow, Action::MoveTabToNewWindow] {
             let items = command_palette_items(&action.palette_label().to_ascii_lowercase());

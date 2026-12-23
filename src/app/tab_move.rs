@@ -42,7 +42,6 @@ pub(super) struct MovePreparation {
 pub(super) enum MovePresentation {
     NotWaiting,
     Waiting,
-    #[cfg(any(target_os = "macos", test))]
     Returning,
 }
 
@@ -113,7 +112,6 @@ impl AppHost {
         id: TabId,
         destination: MoveDestination,
     ) {
-        #[cfg(any(target_os = "macos", test))]
         if !matches!(self.quit, super::quit::Quit::Idle) {
             return;
         }
@@ -179,7 +177,6 @@ impl AppHost {
             return;
         };
         pending.restore = Some(restore);
-        #[cfg(any(target_os = "macos", test))]
         if !matches!(self.quit, super::quit::Quit::Idle) {
             self.restore_tab(id, pending, Arc::new(TabAttachment::new(tab)));
             return;
@@ -603,7 +600,6 @@ impl AppHost {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
     pub(super) fn return_unpresented_moves_for_quit(&mut self) {
         let preparing: Vec<_> = self
             .pending_moves
@@ -634,7 +630,6 @@ impl AppHost {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
     pub(super) fn finish_tab_return(
         &mut self,
         target: WindowAddress,

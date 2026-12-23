@@ -120,6 +120,7 @@ pub(crate) enum AppEvent {
 /// Events addressed to the application that affect a window's lifecycle or tab
 /// ownership.
 pub(crate) enum WindowLifecycleEvent {
+    QuitApplication,
     LaunchPresented,
     OpenWindow(session::SessionLaunch),
     MoveTab(TabId, TabDestination),
@@ -130,12 +131,9 @@ pub(crate) enum WindowLifecycleEvent {
         id: TabId,
         activated_at: Option<u64>,
     },
-    #[cfg(any(target_os = "macos", test))]
     TabReturned(TabId),
     RenderStopped(Result<(), &'static str>),
-    #[cfg(any(target_os = "macos", test))]
     QuitWindowCanceled,
-    #[cfg(any(target_os = "macos", test))]
     QuitWindowApproved,
 }
 
@@ -333,7 +331,6 @@ struct AppHost {
     next_window_generation: u64,
     last_focused: Option<WindowId>,
     focus_serial: u64,
-    #[cfg(any(target_os = "macos", test))]
     quit: quit::Quit,
     recording_warnings: VecDeque<String>,
     shutdown_cleanup: quit::ShutdownCleanup,
@@ -443,7 +440,6 @@ impl AppHost {
             next_window_generation: 0,
             last_focused: None,
             focus_serial: 0,
-            #[cfg(any(target_os = "macos", test))]
             quit: quit::Quit::default(),
             recording_warnings: VecDeque::new(),
             shutdown_cleanup: quit::ShutdownCleanup::default(),
@@ -481,7 +477,6 @@ impl AppHost {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
     fn advance_quit(&mut self) {
         use quit::QuitStep;
 
@@ -516,7 +511,6 @@ impl AppHost {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
     fn send_quit_step(
         &mut self,
         address: WindowAddress,
@@ -532,7 +526,6 @@ impl AppHost {
         crate::window_host::send(&mut host.render, event);
     }
 
-    #[cfg(any(target_os = "macos", test))]
     fn cancel_quit(
         &mut self,
         address: WindowAddress,
@@ -631,9 +624,8 @@ impl AppHost {
         use WindowLifecycleEvent::*;
 
         match (event, self.live_window_mut(address)) {
-            #[cfg(any(target_os = "macos", test))]
+            (QuitApplication, Some(_)) => self.quit.request(),
             (QuitWindowApproved, _) => self.quit.approve(address),
-            #[cfg(any(target_os = "macos", test))]
             (QuitWindowCanceled, _) => {
                 if self.cancel_quit(address) {
                     #[cfg(target_os = "macos")]
@@ -657,7 +649,6 @@ impl AppHost {
             (TabAttached { id, activated_at }, Some(_)) => {
                 self.finish_tab_attach(address, id, activated_at);
             }
-            #[cfg(any(target_os = "macos", test))]
             (TabReturned(id), Some(_)) => self.finish_tab_return(address, id),
             (PickTabDestination(tab), Some(_)) => self.pick_tab_destination(address, tab),
             (_, None) => {}
@@ -929,7 +920,6 @@ impl ApplicationHandler<AppEvent> for AppHost {
         if let Some(keyboard) = &mut self.wayland_lock_keys {
             keyboard.finish_batch();
         }
-        #[cfg(target_os = "macos")]
         self.advance_quit();
         let now = Instant::now();
         #[cfg(target_os = "linux")]
