@@ -164,6 +164,7 @@ pub fn apply_host_input(
     input: HostInput<'_>,
 ) -> HostInputEffects {
     let mut effects = HostInputEffects::default();
+    let tracking = terminal.modes.mouse_tracking;
 
     match input {
         HostInput::PointerLeft => {
@@ -223,6 +224,10 @@ pub fn apply_host_input(
         }
     }
 
+    // A single-shot DEC locator can stop tracking in response to host input.
+    if tracking != terminal.modes.mouse_tracking {
+        crate::osc::pointer::select(&mut terminal.modes, terminal.on_alt_screen);
+    }
     effects
 }
 

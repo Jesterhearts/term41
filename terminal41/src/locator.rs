@@ -320,7 +320,9 @@ mod tests {
     #[test]
     fn locator_pixel_reports_use_the_negotiated_control_width_once() {
         let mut term = TestTerm::new_80x24();
+        term.modes.grabbed_pointer = cursor_icon::CursorIcon::Crosshair;
         term.process(b"\x1b G\x9b?55n\x9b2;1'z\x9b1'{");
+        assert_eq!(term.modes.pointer, cursor_icon::CursorIcon::Crosshair);
         assert_eq!(term.take_pending_output(), b"\x9b?50n");
         let input = HostInput::Mouse(HostMouse {
             kind: MouseEventKind::Press,
@@ -337,6 +339,7 @@ mod tests {
         );
         assert!(apply_host_input(&mut term.inner, input).is_empty());
         assert_eq!(term.modes.mouse_tracking, MouseTracking::Off);
+        assert_eq!(term.modes.pointer, cursor_icon::CursorIcon::Default);
     }
 
     #[test]
