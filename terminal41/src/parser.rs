@@ -211,6 +211,7 @@ pub(super) enum ParsedCsiAction<'a> {
         mode: u16,
     },
     ModifyOtherKeys(Option<crate::ModifyOtherKeys>),
+    ShiftEscape(bool),
     ChecksumFlags(u16),
     Locator(crate::locator::Command<'a>),
     RectangleChecksum(BorrowedParams<'a>),
@@ -649,6 +650,7 @@ pub(crate) fn apply_hard_reset_state(
     viewport.rows = total_rows.saturating_sub(screen::status_line_rows(screen));
     *modes = TerminalModes {
         s8c1t: modes.s8c1t,
+        allow_shift_escape: modes.allow_shift_escape,
         alternate_scroll: modes.alternate_scroll,
         legacy_keys: crate::LegacyKeys {
             backspace_sends_bs: false,

@@ -463,6 +463,11 @@ pub(crate) fn csi_parse<'a>(
                 };
                 ParsedCsiAction::ModifyOtherKeys(Some(level))
             }
+            (b'>', 's') => match (params.len(), params.get(0)) {
+                (0, None) | (1, Some([0])) => ParsedCsiAction::ShiftEscape(false),
+                (1, Some([1])) => ParsedCsiAction::ShiftEscape(true),
+                _ => ParsedCsiAction::Unsupported,
+            },
             (b'>', 'q') => ParsedCsiAction::ReportXtVersion,
             (b'>', 'c') if is_device_attributes_request(&params) => {
                 ParsedCsiAction::ReportSecondaryDeviceAttrs
@@ -1108,6 +1113,7 @@ pub(crate) fn csi_preparation(action: &ParsedCsiAction<'_>) -> CsiPreparation {
         | ParsedCsiAction::SavePrivateModes { .. }
         | ParsedCsiAction::KittyKeyboard { .. }
         | ParsedCsiAction::ModifyOtherKeys(_)
+        | ParsedCsiAction::ShiftEscape(_)
         | ParsedCsiAction::Locator(_)
         | ParsedCsiAction::PrivateDeviceStatusReport { .. }
         | ParsedCsiAction::QueryPrivateMode { .. }
@@ -1231,6 +1237,9 @@ pub(crate) fn csi_apply(
                 &mut screen.images,
                 mode,
             );
+        }
+        ParsedCsiAction::ShiftEscape(enable) => {
+            modes.shift_escape = modes.allow_shift_escape && enable;
         }
         ParsedCsiAction::ModifyOtherKeys(Some(level)) => {
             modes.legacy_keys.modify_other_keys = level
@@ -1463,6 +1472,7 @@ pub(crate) fn csi_apply(
             modes.checksum_flags = 0;
             crate::locator::reset(modes);
             modes.legacy_keys.modify_other_keys = crate::ModifyOtherKeys::Off;
+            modes.shift_escape = false;
             *cursor_style = default_cursor_style;
             if let ParsedCsiAction::SetConformanceLevel { level, c1_mode } = reset {
                 modes.conformance_level = level;

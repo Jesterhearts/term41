@@ -221,7 +221,7 @@ fn scroll_terminal(
             );
         let alternate_scroll =
             !tracking && terminal.modes.alternate_scroll && terminal.on_alt_screen();
-        let pos = if mods.shift {
+        let pos = if mods.shift && !terminal.modes.reports_shift_mouse() {
             None
         } else {
             let scene = mouse_report_scene(target, &terminal);

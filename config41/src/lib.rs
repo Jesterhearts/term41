@@ -319,6 +319,9 @@ pub struct Config {
     pub keybindings: keybindings::Keybindings,
     pub bell: BellMode,
     pub gutter: bool,
+    /// Allow applications to request Shift-modified mouse events with
+    /// XTSHIFTESCAPE.
+    pub allow_shift_escape: bool,
     pub power_preference: PowerPreference,
     pub vsync: VSync,
     /// Override the monitor's DPI scale factor. `None` = automatic (use the
@@ -360,6 +363,7 @@ impl Default for Config {
             keybindings: keybindings::Keybindings::defaults(),
             bell: BellMode::default(),
             gutter: true,
+            allow_shift_escape: true,
             power_preference: PowerPreference::default(),
             vsync: VSync::Auto,
             dpi_scale: None,
@@ -546,6 +550,13 @@ mod tests {
     #[test]
     fn gutter_defaults_to_enabled_when_absent() {
         assert!(parse("").gutter);
+    }
+
+    #[test]
+    fn shift_escape_defaults_to_allowed_and_accepts_a_boolean() {
+        assert!(parse("").allow_shift_escape);
+        assert!(parse("allow_shift_escape = true").allow_shift_escape);
+        assert!(!parse("allow_shift_escape = false").allow_shift_escape);
     }
 
     #[test]

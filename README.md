@@ -781,6 +781,13 @@ bell = "off"
 
 # Alternate screens share the gutter space across the existing columns.
 gutter = true
+
+# With mouse tracking mode 1000, 1002 or 1003, applications can request
+# Shift-click, Shift-drag and Shift-wheel events with XTSHIFTESCAPE (CSI > 1 s).
+# Shift stays local until requested. CSI > 0 s or a soft or full terminal
+# reset clears the request. Set false to keep Shift for selection and scrolling.
+allow_shift_escape = true
+
 status_line = "indicator" # "off" or "indicator"
 
 vsync = "auto"

@@ -23,6 +23,7 @@ use crate::compatibility::build_compatibility;
 use crate::compatibility::build_shell_integration;
 use crate::deserialize::HistoryLimit;
 use crate::deserialize::KeybindingEntries;
+use crate::deserialize::allow_shift_escape_opt;
 use crate::deserialize::bell_mode_opt;
 use crate::deserialize::cursor_blink_opt;
 use crate::deserialize::cursor_shape_opt;
@@ -95,6 +96,8 @@ pub(crate) struct ConfigFile {
     #[serde(deserialize_with = "gutter_opt")]
     #[serde(default)]
     gutter: Option<bool>,
+    #[serde(default, deserialize_with = "allow_shift_escape_opt")]
+    allow_shift_escape: Option<bool>,
     /// Preferred power mode for the GPU. See wgpu::PowerPreference docs for
     /// details.
     #[serde(deserialize_with = "power_preference_opt")]
@@ -329,6 +332,7 @@ fn parse_settings(
         keybindings,
         bell: file.bell.unwrap_or_default(),
         gutter: file.gutter.unwrap_or(true),
+        allow_shift_escape: file.allow_shift_escape.unwrap_or(true),
         power_preference: file.power_preference.unwrap_or_default(),
         vsync: file.vsync.unwrap_or(VSync::Auto),
         dpi_scale: file

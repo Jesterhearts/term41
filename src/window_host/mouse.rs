@@ -880,9 +880,6 @@ fn report_mouse_press_to_app(
     button: MouseButton,
     term_button: TermMouseButton,
 ) -> MouseHandling {
-    if effective_mouse_modifiers(&host.keyboard).shift_key() {
-        return MouseHandling::Unhandled;
-    }
     let Some(tab) = host.input.active_tab else {
         return MouseHandling::Unhandled;
     };
@@ -892,6 +889,11 @@ fn report_mouse_press_to_app(
     };
     let pos = {
         let terminal = target.terminal.lock();
+        if effective_mouse_modifiers(&host.keyboard).shift_key()
+            && !terminal.modes.reports_shift_mouse()
+        {
+            return MouseHandling::Unhandled;
+        }
         let tracking = host::mouse_tracking_enabled(terminal.modes.mouse_tracking);
         if mouse_report_scene(target, &terminal).blocks_local_input(tracking) {
             // A click intended for the application must not turn into a local
@@ -1632,7 +1634,12 @@ pub(crate) fn forward_mouse_to_app(
 ) -> bool {
     let is_shift = effective_mouse_modifiers(keyboard).shift_key();
     active_input_target(input).is_some_and(|target| {
-        !is_shift && host::mouse_tracking_enabled(target.terminal.lock().modes.mouse_tracking)
+        let terminal = target.terminal.lock();
+        if is_shift {
+            terminal.modes.reports_shift_mouse()
+        } else {
+            host::mouse_tracking_enabled(terminal.modes.mouse_tracking)
+        }
     })
 }
 
@@ -2644,6 +2651,30 @@ mod tests {
         assert_eq!(
             capture_pty_input(writer, &mut reader, timeout),
             b"\x1b[<0;2;2m|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shift_escape_reports_click_drag_release_and_wheel_to_the_pty() {
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1049;1002;1006h\x1b[>1s");
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        set_mouse_grid(&host, 1, None);
+        host.metrics.window_size = (640, 408);
+        host.keyboard.modifiers = ModifiersState::SHIFT;
+        handle_cursor_moved(&mut host, 12.0, 40.0, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_cursor_moved(&mut host, 28.0, 40.0, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        handle_mouse_wheel(&mut host, 0.0, 1.0, false);
+
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            b"\x1b[<4;2;2M\x1b[<36;4;2M\x1b[<4;4;2m\x1b[<68;4;2M|"
         );
     }
 

@@ -103,6 +103,8 @@ pub struct TerminalModes {
     pub(crate) saved_alt_escape: Option<Option<bool>>,
     /// Currently-active mouse tracking mode requested by the app via DECSET.
     pub mouse_tracking: MouseTracking,
+    pub(crate) allow_shift_escape: bool,
+    pub(crate) shift_escape: bool,
     pub(crate) locator: crate::locator::Locator,
     /// Wire encoding used for mouse events.
     pub mouse_encoding: MouseEncoding,
@@ -199,6 +201,16 @@ impl LegacyKeys {
 }
 
 impl TerminalModes {
+    /// Only tracking modes that encode modifiers can report Shift to the
+    /// application.
+    pub fn reports_shift_mouse(&self) -> bool {
+        self.shift_escape
+            && matches!(
+                self.mouse_tracking,
+                MouseTracking::Normal | MouseTracking::ButtonEvent | MouseTracking::AnyEvent
+            )
+    }
+
     pub(crate) fn select_c1(
         &mut self,
         requested: C1Mode,
@@ -214,6 +226,8 @@ impl TerminalModes {
     pub(crate) fn new() -> Self {
         Self {
             mouse_tracking: MouseTracking::Off,
+            allow_shift_escape: true,
+            shift_escape: false,
             locator: Default::default(),
             mouse_encoding: MouseEncoding::Default,
             alternate_scroll: true,

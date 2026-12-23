@@ -142,6 +142,48 @@ mod tests {
     use crate::test_support::TestTerm;
 
     #[test]
+    fn shift_escape_requires_modifier_tracking_and_accepts_only_zero_or_one() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[>1s");
+        assert!(!term.modes.reports_shift_mouse());
+        term.process(b"\x1b[?9h");
+        assert!(!term.modes.reports_shift_mouse());
+        term.process(b"\x1b[?1000h");
+        assert!(term.modes.reports_shift_mouse());
+        term.process(b"\x1b[>2s\x1b[>3s\x1b[>0;1s\x1b[>0:1s");
+        assert!(term.modes.reports_shift_mouse());
+        term.process(b"\x1b[>0s");
+        assert!(!term.modes.reports_shift_mouse());
+        term.process(b"\x1b[>1s\x1b[>s");
+        assert!(!term.modes.reports_shift_mouse());
+        for reset in [b"\x1b[!p".as_slice(), b"\x1bc"] {
+            term.process(b"\x1b[>1s");
+            assert!(term.modes.reports_shift_mouse());
+            term.process(reset);
+            term.process(b"\x1b[?1003h");
+            assert!(!term.modes.reports_shift_mouse());
+        }
+    }
+
+    #[test]
+    fn disabling_shift_escape_revokes_capture_and_survives_reset() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"\x1b[?1000h\x1b[>1s");
+        let config = config41::Config {
+            allow_shift_escape: false,
+            ..Default::default()
+        };
+        term.apply_settings((&config).into());
+        assert!(!term.modes.reports_shift_mouse());
+        term.process(b"\x1bc\x1b[?1000h\x1b[>1s");
+        assert!(!term.modes.reports_shift_mouse());
+        term.apply_settings((&config41::Config::default()).into());
+        assert!(!term.modes.reports_shift_mouse());
+        term.process(b"\x1b[>1s");
+        assert!(term.modes.reports_shift_mouse());
+    }
+
+    #[test]
     fn decset_1006_switches_to_sgr_encoding() {
         let mut term = TestTerm::new(80, 24, 100, 16, 8);
         term.process(b"\x1b[?1006h");
