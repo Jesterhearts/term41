@@ -250,6 +250,28 @@ impl WindowHost {
         message: TabMessage,
     ) {
         match message {
+            #[cfg(target_os = "linux")]
+            TabMessage::NotificationReply { group, bytes } => {
+                let Some(endpoint) = self.input.endpoints.get(&id) else {
+                    return;
+                };
+                if !endpoint
+                    .terminal
+                    .lock()
+                    .protocol
+                    .feature_permissions
+                    .notifications
+                {
+                    return;
+                }
+                if let Err(error) = endpoint
+                    .writer
+                    .reply_writer()
+                    .write(bytes, Some((endpoint.foreground.clone(), group)))
+                {
+                    log::debug!("Could not deliver notification report: {error}");
+                }
+            }
             TabMessage::LaunchCommandFinished(code) => {
                 super::notifications::command_finished(self, id, code.map(i64::from));
             }

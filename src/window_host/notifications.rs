@@ -12,8 +12,8 @@ type Key = (TabId, String);
 
 #[cfg(target_os = "linux")]
 struct Recipient {
-    writer: pty_pipe41::PtyReplyWriter,
-    foreground: pty_pipe41::PtyForeground,
+    // A desktop banner can outlive its tab. Never retain the PTY here.
+    proxy: crate::app::WindowProxy,
     group: u32,
 }
 
@@ -150,12 +150,13 @@ fn handle_signal(
         && let Some(reply) = item.options.response(&item.key.1, button)
     {
         item.options.report = false;
-        if let Err(error) = target
-            .writer
-            .write(reply, Some((target.foreground.clone(), target.group)))
-        {
-            log::debug!("Could not deliver notification report: {error}");
-        }
+        target.proxy.send_tab_event(
+            item.key.0,
+            super::TabMessage::NotificationReply {
+                group: target.group,
+                bytes: reply,
+            },
+        );
     }
     if button.is_none() {
         ids.remove(index);
@@ -395,8 +396,7 @@ pub(super) fn kitty_message(
                     return None;
                 }
                 Some(Recipient {
-                    writer: endpoint.writer.reply_writer(),
-                    foreground: endpoint.foreground.clone(),
+                    proxy: host.render.event_proxy.clone(),
                     group: endpoint.foreground.process_group()?,
                 })
             });
@@ -524,8 +524,14 @@ mod tests {
         use super::super::test_support::echo_editor_pty;
         assert!(std::env::var_os("TERM41_MOCK_NOTIFICATIONS").is_some());
         let tab = TabId(1);
-        let (mut host, _events, _pty, mut reader) = echo_editor_pty(tab);
+        let (mut host, events, _pty, mut reader) = echo_editor_pty(tab);
         let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+        endpoint
+            .terminal
+            .lock()
+            .protocol
+            .feature_permissions
+            .notifications = true;
         runtime41::io_runtime().unwrap().block_on(async {
             let mut bus = None;
             let mut ids = std::collections::VecDeque::new();
@@ -567,8 +573,7 @@ mod tests {
                         ..Default::default()
                     },
                     recipient: Some(Recipient {
-                        writer: endpoint.writer.reply_writer(),
-                        foreground: endpoint.foreground.clone(),
+                        proxy: host.render.event_proxy.clone(),
                         group: endpoint.foreground.process_group().unwrap(),
                     }),
                 },
@@ -587,6 +592,16 @@ mod tests {
             }
             assert!(ids.is_empty());
         });
+        for _ in 0..2 {
+            let crate::app::AppEvent::Tab(id, message) =
+                events.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected tab reply")
+            };
+            assert_eq!(id, tab);
+            host.handle_tab_message(id, message);
+        }
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
         assert_eq!(
             capture_pty_input(&mut endpoint.writer, &mut reader, Duration::from_secs(5)),
             b"\x1b]99;i=build;1\x1b\\\x1b]99;i=build:p=close;\x1b\\|"
