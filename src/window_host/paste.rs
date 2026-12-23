@@ -1148,6 +1148,54 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn authorized_paste_keeps_the_original_binary_representation() {
+        let (mut host, replies) = headless_host();
+        let tab = TabId(1);
+        let timeout = Duration::from_secs(5);
+        let mut term = TestTerm::new_80x24();
+        term.protocol.feature_permissions.clipboard.read = config41::PermissionPolicy::Allow;
+        term.process(b"\x1b[?5522h");
+        term.clipboard = clip41::Clipboard::in_memory();
+        let kind = ClipboardKind::Clipboard;
+        let parts = vec![("application/test".into(), [0, 255].as_slice().into())];
+        assert!(term.clipboard.submit_formats(
+            kind,
+            clip41::mime::Operation::Write(parts),
+            Instant::now() + timeout,
+            |_| {}
+        ));
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+        request_local_paste(&mut host, tab, kind, LocalPasteDestination::Terminal);
+        dispatch_local_paste_reply(&mut host, &replies, timeout);
+        let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
+        let event = capture_pty_input(&mut endpoint.writer, &mut reader, timeout);
+        let password = std::str::from_utf8(&event)
+            .unwrap()
+            .split_once(":pw=")
+            .unwrap()
+            .1
+            .split_once('\x1b')
+            .unwrap()
+            .0;
+        let query =
+            format!("\x1b]5522;type=read:name=YQ==:pw={password};YXBwbGljYXRpb24vdGVzdA==\x07");
+        let mut terminal = endpoint.terminal.lock();
+        terminal.clipboard.set(kind, "later");
+        let mut effects =
+            terminal41::TerminalProcessor::new().process_bytes(&mut terminal, query.as_bytes());
+        drop(terminal);
+        effects
+            .clipboard_replies
+            .pop()
+            .unwrap()
+            .enqueue_reply(&endpoint.writer.reply_writer())
+            .unwrap();
+        let response = capture_pty_input(&mut endpoint.writer, &mut reader, timeout);
+        assert_eq!(response, b"\x1b]5522;type=read:status=OK\x1b\\\x1b]5522;type=read:status=DATA:mime=YXBwbGljYXRpb24vdGVzdA==;AP8=\x1b\\\x1b]5522;type=read:status=DONE\x1b\\|");
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn kitty_paste_password_reads_only_the_original_text_once() {
         let (mut host, replies) = headless_host();
         let tab = TabId(1);
