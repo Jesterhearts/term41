@@ -13,6 +13,7 @@ members = [
   "config41",
   "demos41",
   "font41",
+  "foreground41",
   "history41",
   "hooks41",
   "image41",

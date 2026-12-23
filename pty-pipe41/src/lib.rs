@@ -173,15 +173,7 @@ impl PtyForeground {
     /// Local working directory reported by the OS for the foreground group
     /// leader, when the platform and process permit reading it.
     pub fn working_directory(&self) -> Option<std::path::PathBuf> {
-        #[cfg(target_os = "linux")]
-        {
-            let group = self.process_group()?;
-            std::fs::read_link(format!("/proc/{group}/cwd")).ok()
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None
-        }
+        foreground41::working_directory(self.process_group()?).ok()
     }
 }
 
