@@ -399,10 +399,13 @@ On Windows, direct launches with a bare program name (such as `tool.exe`) search
 current directory is not searched implicitly. To run an executable from the directory you invoked
 term41 from, use an explicit relative path: `term41 .\tool.exe`.
 
-On Windows, `term41 --cmd COMMAND_STRING` also uses a dedicated term41 process. It runs the command
-string using the system `cmd.exe` with `/D /S /C`. Supply the whole string as one nonempty CLI
-argument, preserving the quotes cmd should see. For example, from PowerShell 7.3 or later in its
-default argument-passing mode:
+`term41 --cmd COMMAND_STRING` runs one nonempty shell command in a dedicated term41 process. On
+Linux and macOS, it uses `/bin/sh -c`. For example, `term41 --cmd 'pwd && ls'`. Only use trusted
+command strings. Use `term41 -- PROGRAM ARG ...` for literal arguments.
+
+On Windows, it runs the command string using the system `cmd.exe` with `/D /S /C`. Supply the whole
+string as one nonempty CLI argument, preserving the quotes cmd should see. For example, from
+PowerShell 7.3 or later in its default argument-passing mode:
 
 ```powershell
 term41 --cmd 'type "source file.txt" > "copied file.txt"'

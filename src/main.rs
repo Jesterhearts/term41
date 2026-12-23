@@ -354,14 +354,17 @@ fn parse_launch_command(args: Vec<OsString>) -> Result<LaunchTarget, &'static st
     }
     let mut args = args.into_iter().peekable();
     match args.peek().and_then(|arg| arg.to_str()) {
-        #[cfg(windows)]
         Some("--cmd") => {
             args.next();
             let command = args
                 .next()
                 .filter(|command| !command.is_empty() && args.next().is_none())
                 .ok_or("--cmd requires exactly one nonempty COMMAND_STRING operand")?;
-            return Ok(LaunchTarget::Command(LaunchCommand::Cmd(command)));
+            #[cfg(windows)]
+            let launch = LaunchCommand::Cmd(command);
+            #[cfg(unix)]
+            let launch = LaunchCommand::Argv(vec!["/bin/sh".into(), "-c".into(), command]);
+            return Ok(LaunchTarget::Command(launch));
         }
         Some("--") => {
             args.next();
@@ -466,16 +469,18 @@ fn ordinary_cli_does_not_infer_cmd_mode() {
     assert_eq!(parsed, argv.map(OsString::from));
 }
 
-#[cfg(windows)]
 #[test]
 fn cmd_cli_preserves_exactly_one_quoted_command_string() {
     let command = r#"".\copy file.cmd" "source file.txt""#;
-    let LaunchTarget::Command(LaunchCommand::Cmd(parsed)) =
-        parse_launch_command(["--cmd", command].map(OsString::from).into()).unwrap()
-    else {
-        panic!("expected a cmd command string");
-    };
-    assert_eq!(parsed, command);
+    let launch = parse_launch_command(["--cmd", command].map(OsString::from).into()).unwrap();
+    #[cfg(windows)]
+    assert!(
+        matches!(launch, LaunchTarget::Command(LaunchCommand::Cmd(parsed)) if parsed == command)
+    );
+    #[cfg(unix)]
+    assert!(
+        matches!(launch, LaunchTarget::Command(LaunchCommand::Argv(argv)) if argv == ["/bin/sh", "-c", command].map(OsString::from))
+    );
     for args in [
         &["--cmd"][..],
         &["--cmd", ""],
@@ -508,6 +513,11 @@ fn main() -> ExitCode {
             #[cfg(windows)]
             println!(
                 "  --cmd COMMAND_STRING  Run one command string in system cmd.exe in a dedicated \
+                 process"
+            );
+            #[cfg(unix)]
+            println!(
+                "  --cmd COMMAND_STRING  Run one command string with /bin/sh -c in a dedicated \
                  process"
             );
             return ExitCode::SUCCESS;
