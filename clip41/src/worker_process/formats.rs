@@ -19,6 +19,61 @@ fn transferable(name: &str) -> bool {
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod extended;
 
+#[cfg(any(target_os = "macos", windows))]
+pub(crate) fn encoded_image() -> Result<Vec<u8>, Error> {
+    original_image(&extended::offered(), extended::read).ok_or(Error::ContentNotAvailable)
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn original_image(
+    offered: &[String],
+    read: impl Fn(&str) -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    // A static preview often accompanies a GIF. Prefer the original even
+    // when the owner lists its preview first.
+    for alias in [
+        "image/gif",
+        "com.compuserve.gif",
+        "GIF",
+        "image/png",
+        "public.png",
+        "PNG",
+    ] {
+        if let Some(name) = offered.iter().find(|name| name.eq_ignore_ascii_case(alias))
+            && let Some(bytes) = read(name)
+            && bytes.len() <= crate::MAX_CLIPBOARD_IMAGE_BYTES
+            && (bytes.starts_with(b"GIF89a")
+                || bytes.starts_with(b"GIF87a")
+                || bytes.starts_with(b"\x89PNG\r\n\x1a\n"))
+        {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+#[test]
+fn native_images_prefer_animation_and_skip_unavailable_targets() {
+    for (gif, png) in [("GIF", "PNG"), ("com.compuserve.gif", "public.png")] {
+        let offered = [png.into(), gif.into()];
+        let preview = b"\x89PNG\r\n\x1a\n";
+        let original = b"GIF89a";
+        assert_eq!(
+            original_image(&offered, |name| Some(if name == gif {
+                original.to_vec()
+            } else {
+                preview.to_vec()
+            }))
+            .unwrap(),
+            original
+        );
+        assert_eq!(
+            original_image(&offered, |name| (name == png).then(|| preview.to_vec())).unwrap(),
+            preview
+        );
+    }
+}
+
 // Format discovery can run before read approval. Never fetch clipboard
 // contents just to determine which formats are available.
 fn native_names(kind: ClipboardKind) -> Formats {

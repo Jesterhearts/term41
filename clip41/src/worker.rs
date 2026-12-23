@@ -50,6 +50,8 @@ enum Request {
     SetSelections(ClipboardWrite, Instant),
     SetPrimarySelection(String, Instant),
     GetImage(Reply<ClipboardImage>, Instant),
+    #[cfg(any(target_os = "macos", windows))]
+    GetEncodedImage(Reply<Vec<u8>>, Instant),
     #[cfg(target_os = "linux")]
     BeginRawImage(SyncSender<RawImageRead>, Instant),
 }
@@ -601,6 +603,26 @@ fn run(
                 backend.set_primary_before(&text, deadline);
                 next = finish_request(&idle, after_write);
             }
+            #[cfg(any(target_os = "macos", windows))]
+            Request::GetEncodedImage(reply, deadline) => {
+                backend.reconnect(deadline);
+                let result =
+                    check_read_deadline(deadline).and_then(|_| match &mut backend.clipboard {
+                        Some(PlatformClipboard::Process(process)) => {
+                            process.encoded_image(deadline)
+                        }
+                        Some(PlatformClipboard::Direct(_)) => {
+                            super::worker_process::encoded_image()
+                        }
+                        None => Err(arboard::Error::ContentNotAvailable),
+                    });
+                if result.is_ok() {
+                    backend.record_system_image();
+                }
+                backend.release_failed_worker();
+                next = finish_request(&idle, after_write);
+                let _ = reply.send(result);
+            }
             Request::GetImage(reply, deadline) => {
                 let result = backend.get_image(deadline);
                 next = finish_request(&idle, after_write);
@@ -1043,6 +1065,15 @@ pub(super) fn get_image(worker: &ClipboardWorker) -> Result<ClipboardImage, Stri
     let deadline = Instant::now() + REQUEST_TIMEOUT;
     send(worker, Request::GetImage(reply_tx, deadline))?;
     receive(reply_rx, deadline.saturating_duration_since(Instant::now()))
+}
+
+#[cfg(any(target_os = "macos", windows))]
+pub(super) fn get_raw_image(worker: &ClipboardWorker) -> Option<Vec<u8>> {
+    check_blocking_request().ok()?;
+    let (tx, rx) = mpsc::sync_channel(1);
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    send(worker, Request::GetEncodedImage(tx, deadline)).ok()?;
+    receive(rx, deadline.saturating_duration_since(Instant::now())).ok()
 }
 
 #[cfg(target_os = "linux")]

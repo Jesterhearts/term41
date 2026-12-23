@@ -51,6 +51,10 @@ const WRITE_TEXT: u8 = 2;
 const READ_IMAGE: u8 = 3;
 const SHUTDOWN: u8 = 4;
 const FORMATS: u8 = 5;
+#[cfg(any(target_os = "macos", windows))]
+const READ_ENCODED_IMAGE: u8 = 6;
+#[cfg(any(target_os = "macos", windows))]
+pub(super) use formats::encoded_image;
 const OK: u8 = 0;
 const UNAVAILABLE: u8 = 1;
 const BACKEND_FAILED: u8 = 2;
@@ -278,6 +282,16 @@ impl ProcessClipboard {
         self.exchange_before(request, deadline).map(|_| ())
     }
 
+    #[cfg(any(target_os = "macos", windows))]
+    pub(crate) fn encoded_image(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Vec<u8>, Error> {
+        let mut frame = self.exchange_before(vec![READ_ENCODED_IMAGE], deadline)?;
+        frame.remove(0);
+        Ok(frame)
+    }
+
     pub(crate) fn get_image(
         &mut self,
         deadline: Instant,
@@ -401,7 +415,7 @@ pub fn run_platform_worker(args: &[OsString]) -> Option<ExitCode> {
     {
         let memory_job = windows::limit_worker_memory(NATIVE_WORKER_MEMORY_LIMIT);
         Some(run_worker(ArboardClipboard::new, |clipboard, request| {
-            if request == [READ_IMAGE]
+            if (request == [READ_IMAGE] || request == [READ_ENCODED_IMAGE])
                 && let Err(error) = &memory_job
             {
                 return Err(platform_error(format!(
@@ -531,6 +545,8 @@ fn run_request(
             let text = std::str::from_utf8(text).map_err(platform_error)?;
             set_real(clipboard, decode_selection(*selection), text)?;
         }
+        #[cfg(any(target_os = "macos", windows))]
+        [READ_ENCODED_IMAGE] => response.extend(encoded_image()?),
         [READ_IMAGE] => {
             let image = clipboard.get_image()?;
             if image.bytes.len() > crate::MAX_CLIPBOARD_IMAGE_BYTES {

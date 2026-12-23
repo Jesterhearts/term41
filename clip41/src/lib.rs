@@ -541,7 +541,7 @@ impl Clipboard {
 /// fall back to [`Clipboard::get_image`].
 #[cfg(feature = "system-clipboard")]
 pub fn get_raw_image_bytes() -> Option<Vec<u8>> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     {
         let clipboard = Clipboard::new();
         let Backend::Real(worker) = clipboard.backend.as_ref() else {
@@ -549,7 +549,7 @@ pub fn get_raw_image_bytes() -> Option<Vec<u8>> {
         };
         worker::get_raw_image(worker)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     None
 }
 

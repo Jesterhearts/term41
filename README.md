@@ -665,8 +665,10 @@ the queue is full. When you send an interrupt, term41 cancels pending pastes and
 reply batches already in the writer queue. If a batch has started writing, term41 finishes it to
 avoid splitting an escape sequence. A blocked PTY can still delay the interrupt.
 
-Pasting a wallpaper updates the current window and the saved wallpaper used by new windows. Clearing
-the saved wallpaper restores the configured background in all open windows.
+On Linux, macOS and Windows, wallpaper paste prefers an original GIF over a PNG preview. If the
+source app supplies only decoded pixels, the pasted wallpaper is static. Pasting a wallpaper updates
+the current window and the saved wallpaper used by new windows. Clearing the saved wallpaper
+restores the configured background in all open windows.
 
 For a configured video wallpaper, term41 saves a preview of the first frame in the user cache. On
 later launches, it shows that frame while the video starts. If the file changes or the preview is
