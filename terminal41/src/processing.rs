@@ -56,9 +56,11 @@ impl Terminal {
         &self,
         before: u64,
     ) -> bool {
-        self.modes.smooth_scroll
-            && self.modes.synchronized_update_since.is_none()
-            && self.scroll_generation() != before
+        self.smooth_scroll_pacing() && self.scroll_generation() != before
+    }
+
+    fn smooth_scroll_pacing(&self) -> bool {
+        self.modes.smooth_scroll && self.modes.synchronized_update_since.is_none()
     }
 
     /// Update the session view's visibility. Use `false` when it may be visible
@@ -363,6 +365,35 @@ impl TerminalAccess<'_, '_> {
     }
 }
 
+fn apply_paced_ascii(
+    access: &mut TerminalAccess<'_, '_>,
+    mut run: &[u8],
+    effects: &mut TerminalEffects,
+    budget: &BatchBudget<'_>,
+    scroll_before: u64,
+) -> usize {
+    while !run.is_empty() {
+        let terminal = access.terminal();
+        let len = if terminal.vt52_cursor_addr == crate::Vt52CursorAddr::Idle {
+            crate::parser::write::paced_ascii_chunk_len(
+                &terminal.active,
+                &terminal.viewport,
+                run.len(),
+            )
+        } else {
+            // Let the cursor address finish before using the new position.
+            1
+        };
+        let (chunk, rest) = run.split_at(len);
+        let _ = apply::apply(access, vtepp::Action::PrintAscii(chunk), effects);
+        run = rest;
+        if access.terminal().pace_scroll_since(scroll_before) || budget.deadline_reached() {
+            break;
+        }
+    }
+    run.len()
+}
+
 pub(super) fn prepare_synchronized_update(terminal: &mut Terminal) {
     if host::synchronized_update_active(terminal.modes.synchronized_update_since) {
         return;
@@ -595,6 +626,7 @@ impl TerminalProcessor {
             let mut pending_columns = None;
             let mut requested_different_width = false;
             let mut check_deadline = false;
+            let mut unapplied_ascii = 0;
 
             loop {
                 // Limit how many slow actions can run past the batch deadline
@@ -673,6 +705,22 @@ impl TerminalProcessor {
                                 parser.discarded_osc_command(),
                                 parser.osc_interrupted(),
                             );
+                        } else if pace_scroll
+                            && let Action::PrintAscii(run) = &action
+                            && access.terminal().smooth_scroll_pacing()
+                            && let Some(budget) = budget.as_deref()
+                        {
+                            unapplied_ascii = apply_paced_ascii(
+                                &mut access,
+                                run,
+                                &mut effects,
+                                budget,
+                                scroll_before,
+                            );
+                            if unapplied_ascii != 0 {
+                                yielded = true;
+                                break;
+                            }
                         } else if !matches!(action, Action::CancelApc)
                             || parser.discarded_apc_identifier() == Some(b'G')
                         {
@@ -724,7 +772,9 @@ impl TerminalProcessor {
             if let Some(cols) = pending_columns {
                 apply::apply_columns(&mut access, cols, requested_different_width, &mut effects);
             }
-            let consumed = parser.tell();
+            // PrintAscii comes directly from ground-state input. A tail we
+            // did not apply can be parsed again without restoring parser state.
+            let consumed = parser.tell() - unapplied_ascii;
             *offset += consumed;
             let pending_string = frame.parser.pending_string();
             if pending_string.is_none() && !frame.dcs.receiving_payload() {
@@ -1265,6 +1315,27 @@ mod tests {
         assert_eq!(term.active.palette_generation, generation);
         term.process(b"\x1bP2$p1;2;30;20;10\x1b\\");
         assert_ne!(term.active.palette_generation, generation);
+    }
+
+    #[test]
+    fn cursor_position_report_keeps_snapshot_rows_and_search_results() {
+        let mut term = TestTerm::new_80x24();
+        term.process(b"needle");
+        term.update_search(crate::view::SearchAction::Open);
+        term.update_search(crate::view::SearchAction::Append("needle"));
+        term.refresh_search_matches(None);
+        assert!(!term.search.scan_pending());
+        let before = snapshot_terminal(&mut term.inner);
+
+        term.process(b"\x1b[6n");
+
+        assert_eq!(term.effects.host_bytes, b"\x1b[1;7R");
+        assert!(!term.search.scan_pending());
+        let after = snapshot_terminal(&mut term.inner);
+        assert_eq!(before.rows.len(), after.rows.len());
+        for (old, new) in before.rows.iter().zip(&after.rows) {
+            assert!(std::sync::Arc::ptr_eq(old, new));
+        }
     }
 
     #[test]

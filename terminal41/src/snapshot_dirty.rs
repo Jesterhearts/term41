@@ -147,6 +147,36 @@ pub(crate) fn input_context_state(terminal: &Terminal) -> InputContextState {
     }
 }
 
+fn csi_preserves_rows(action: &CsiAction<'_>) -> bool {
+    matches!(
+        action,
+        CsiAction::Special(
+            dispatch::SpecialCsi::ReportTerminalState | dispatch::SpecialCsi::ReportColorTable(_)
+        ) | CsiAction::ColorStack(crate::dynamic_color::StackAction::Report)
+            | CsiAction::Parsed(
+                ParsedCsiAction::PrivateDeviceStatusReport { .. }
+                    | ParsedCsiAction::ReportStatus { .. }
+                    | ParsedCsiAction::QueryPrivateMode { .. }
+                    | ParsedCsiAction::QueryAnsiMode { .. }
+                    | ParsedCsiAction::RectangleChecksum(_)
+                    | ParsedCsiAction::ReportUserPreferredSupplementalSet
+                    | ParsedCsiAction::ReportXtVersion
+                    | ParsedCsiAction::ReportSecondaryDeviceAttrs
+                    | ParsedCsiAction::ReportTertiaryDeviceAttrs
+                    | ParsedCsiAction::Main(
+                        MainCsiAction::ReportPrimaryDeviceAttrs
+                            | MainCsiAction::DeviceStatusReport { .. }
+                            | MainCsiAction::ReportPixelSize
+                            | MainCsiAction::ReportCellSize
+                            | MainCsiAction::ReportTextSize
+                            | MainCsiAction::ReportScreenSize
+                            // SGR changes the style of future writes only.
+                            | MainCsiAction::SetGraphicsRendition { .. }
+                    )
+            )
+    )
+}
+
 pub(crate) fn snapshot_dirty_scope(
     terminal: &Terminal,
     action: &dispatch::TerminalAction<'_>,
@@ -167,11 +197,9 @@ pub(crate) fn snapshot_dirty_scope(
                 }
             }
         },
-        // SGR changes the style used for future writes, leaving existing cells
-        // intact.
-        dispatch::TerminalAction::Csi(CsiAction::Parsed(ParsedCsiAction::Main(
-            MainCsiAction::SetGraphicsRendition { .. },
-        ))) => SnapshotDirtyScope::None,
+        dispatch::TerminalAction::Csi(action) if csi_preserves_rows(action) => {
+            SnapshotDirtyScope::None
+        }
         dispatch::TerminalAction::Csi(_)
         | dispatch::TerminalAction::Esc(_)
         | dispatch::TerminalAction::Osc(_)
@@ -227,9 +255,7 @@ pub(crate) fn search_dirty_scope(
         {
             SearchDirtyScope::None
         }
-        TerminalAction::Csi(CsiAction::Parsed(ParsedCsiAction::Main(
-            MainCsiAction::SetGraphicsRendition { .. },
-        ))) => SearchDirtyScope::None,
+        TerminalAction::Csi(action) if csi_preserves_rows(action) => SearchDirtyScope::None,
         TerminalAction::Basic(_)
         | TerminalAction::Esc(dispatch::EscAction::Parsed(
             ParsedEscAction::Index | ParsedEscAction::NextLine,

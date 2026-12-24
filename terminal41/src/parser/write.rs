@@ -1037,6 +1037,43 @@ fn put_ascii_run_fast(
     }
 }
 
+pub(crate) fn paced_ascii_chunk_len(
+    screen: &Screen,
+    viewport: &Viewport,
+    len: usize,
+) -> usize {
+    if screen::status_line_selected(screen) || screen.cursor.row > screen.scroll_bottom {
+        return len;
+    }
+    let viewport = screen::screen_viewport(screen, viewport);
+    let row = screen::active_row_index(screen, &viewport);
+    if screen
+        .grid
+        .rows
+        .get(row)
+        .is_some_and(|row| !row.sized_text.is_empty())
+    {
+        // Reserved cells in lower slices can force an early wrap.
+        return 1;
+    }
+    if !screen.autowrap {
+        return len;
+    }
+    if screen.charset.single_shift.is_some()
+        || charset::gl_charset_requires_translation(&screen.charset, screen.nrc_mode)
+        || (screen.grapheme_continuation
+            && screen
+                .last_char
+                .as_ref()
+                .is_some_and(|last| !last.text.is_ascii()))
+    {
+        return 1;
+    }
+    let remaining = main_print_cols(screen, &viewport).saturating_sub(screen.cursor.col);
+    // At a pending wrap, write just the byte that triggers the scroll.
+    len.min(remaining.max(1) as usize)
+}
+
 /// A full row written immediately after a bottom-edge wrap can replace the
 /// evicted row in one pass. Selection tracking needs the intermediate blank.
 fn write_recycled_ascii_row(
@@ -1075,6 +1112,7 @@ fn write_recycled_ascii_row(
     grid.rows.push_back(row);
     screen.images.trim_front(1);
     screen.images.clear_written_cells(bottom, 0, width);
+    screen.scroll_generation = screen.scroll_generation.wrapping_add(1);
     true
 }
 

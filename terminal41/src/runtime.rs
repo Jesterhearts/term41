@@ -706,6 +706,50 @@ mod tests {
         assert_eq!(term.row_text(1).trim_end(), "C");
     }
 
+    #[test]
+    fn smooth_scroll_yields_at_each_wrap_in_a_continuous_ascii_run() {
+        let mut term = TestTerm::new(4, 2, 0, 16, 8);
+        let mut processor = TerminalProcessor::new();
+        let mut budget = BatchBudget {
+            deadline: Instant::now() + Duration::from_secs(5),
+            now: &Instant::now,
+            remaining_repeats: 4096,
+            pace_scroll: true,
+        };
+        let mode = b"\x1b[?4h";
+        let input = b"\x1b[?4habcdefghijklmnopqrst";
+        let (first, _) = processor.process(
+            TerminalAccess::Exclusive(&mut term.inner),
+            input,
+            Some(&mut budget),
+        );
+        assert_eq!(first, mode.len() + 9);
+        assert_eq!(term.row_text(0), "efgh");
+        assert_eq!(term.row_text(1), "i   ");
+        assert_eq!(term.scroll_generation(), 1);
+
+        let (second, _) = processor.process(
+            TerminalAccess::Exclusive(&mut term.inner),
+            &input[first..],
+            Some(&mut budget),
+        );
+        assert_eq!(second, 4);
+        assert_eq!(term.row_text(0), "ijkl");
+        assert_eq!(term.row_text(1), "m   ");
+        assert_eq!(term.scroll_generation(), 2);
+
+        budget.pace_scroll = false;
+        let (rest, _) = processor.process(
+            TerminalAccess::Exclusive(&mut term.inner),
+            &input[first + second..],
+            Some(&mut budget),
+        );
+        assert_eq!(first + second + rest, input.len());
+        assert_eq!(term.row_text(0), "mnop");
+        assert_eq!(term.row_text(1), "qrst");
+        assert_eq!(term.scroll_generation(), 3);
+    }
+
     #[cfg(unix)]
     #[test]
     fn live_smooth_scroll_paces_with_an_output_completion_callback() {
