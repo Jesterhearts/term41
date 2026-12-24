@@ -172,9 +172,9 @@ pub fn parse_command(payload: &[u8]) -> KittyCommand {
     }
 
     // A successful temporary transfer removes its source, so do not infer
-    // its medium, range, or pixel layout from malformed fields.
+    // its medium, range, compression, or pixel layout from malformed fields.
     if matches!(cmd.transmission, b't' | b's') {
-        const KEYS: [&[u8; 1]; 6] = [b"t", b"S", b"O", b"f", b"s", b"v"];
+        const KEYS: [&[u8; 1]; 7] = [b"t", b"S", b"O", b"f", b"s", b"v", b"o"];
         let mut seen = [false; KEYS.len()];
         for field in control.split(|&byte| byte == b',') {
             let mut parts = field.splitn(2, |&b| b == b'=');
@@ -183,10 +183,10 @@ pub fn parse_command(payload: &[u8]) -> KittyCommand {
                 continue;
             };
             let value = parts.next().unwrap_or_default();
-            let valid_value = if key == b"t" {
-                value.len() == 1
-            } else {
-                parse_decimal_u32(value).is_some()
+            let valid_value = match key {
+                b"t" => value.len() == 1,
+                b"o" => value == b"z",
+                _ => parse_decimal_u32(value).is_some(),
             };
             if key.len() != 1 || seen[index] || !valid_value {
                 cmd.action = 0;
@@ -493,6 +493,9 @@ mod tests {
         assert!(!parse_command(b"t=t,s=1,v=1").is_malformed());
         assert!(!parse_command(b"t=s,f=100").is_malformed());
         assert!(!parse_command(b"f=32bad,s=1,v=1").is_malformed());
+        assert!(parse_command(b"t=s,o=zjunk").is_malformed());
+        assert!(parse_command(b"t=s,o=z,o=z").is_malformed());
+        assert!(!parse_command(b"t=s,o=z").is_malformed());
     }
 
     #[test]

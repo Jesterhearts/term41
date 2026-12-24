@@ -632,6 +632,41 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[cfg(all(
+        feature = "file-media",
+        any(target_os = "linux", target_os = "macos", windows)
+    ))]
+    #[test]
+    fn malformed_compression_preserves_a_decodable_temporary_file() {
+        use std::io::Write;
+
+        #[cfg(target_os = "linux")]
+        let root = PathBuf::from("/tmp");
+        #[cfg(not(target_os = "linux"))]
+        let root = std::env::temp_dir();
+        let path = root.join(format!(
+            "tty-graphics-protocol-compressed-{}",
+            std::process::id()
+        ));
+        let pixels = [12, 34, 56, 255];
+        let compressed = compress(&pixels);
+        File::create_new(&path)
+            .unwrap()
+            .write_all(&compressed)
+            .unwrap();
+        let limit = compressed.len();
+        for field in ["o=zjunk", "o=z,o=z", "o=z,o", " o=z", "o=", "o=x"] {
+            let cmd = parse_command(format!("t=t,f=32,s=1,v=1,{field}").as_bytes());
+            assert!(cmd.is_malformed(), "{field}");
+            assert!(decode_file_payload_from_path(&cmd, &path, true, limit).is_none());
+            assert_eq!(std::fs::read(&path).unwrap(), compressed, "{field}");
+        }
+        let cmd = parse_command(b"t=t,f=32,s=1,v=1,o=z");
+        let image = decode_file_payload_from_path(&cmd, &path, true, limit).unwrap();
+        assert_eq!(image.frames[0].pixels, pixels);
+        assert!(!path.exists());
+    }
+
     #[cfg(all(target_os = "macos", feature = "file-media"))]
     #[test]
     fn posix_shared_memory_is_removed_only_after_a_successful_decode() {

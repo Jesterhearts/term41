@@ -1,6 +1,27 @@
 //! Take a bounded snapshot of a client-owned mapping. Never construct a Rust
 //! slice over memory that the client can change or invalidate.
 
+struct MappingRange {
+    offset: u64,
+    skip: usize,
+    extent: usize,
+}
+
+fn aligned_range(
+    start: usize,
+    len: usize,
+    alignment: usize,
+) -> Option<MappingRange> {
+    let end = start.checked_add(len)?;
+    let skip = start.checked_rem(alignment)?;
+    let offset = start - skip;
+    Some(MappingRange {
+        offset: offset as u64,
+        skip,
+        extent: end - offset,
+    })
+}
+
 /// Copy a range from an existing POSIX object. Zero size reads to the end.
 #[cfg(target_os = "macos")]
 pub fn snapshot(
@@ -37,30 +58,31 @@ pub fn snapshot_with_cleanup(
     if len == 0 || len > available || len > limit {
         return None;
     }
+    let range = aligned_range(start, len, rustix::param::page_size())?;
     let mut bytes = vec![0; len];
-    let extent = start.checked_add(len)?;
     // SAFETY: The OS chooses a fresh address for a nonempty read-only
-    // mapping. The kernel copies into our owned buffer before we unmap.
-    // No pointer to the mapped region escapes this block.
+    // mapping at a page-aligned offset. `skip + len` equals `extent`,
+    // so the kernel copies within the view into our owned `len`-byte buffer.
+    // We unmap the same view without creating a reference to its contents.
     let copied_all = unsafe {
         let base = mmap(
             std::ptr::null_mut(),
-            extent,
+            range.extent,
             ProtFlags::READ,
             MapFlags::SHARED,
             &fd,
-            0,
+            range.offset,
         )
         .ok()?;
         let mut copied = 0;
         let result = mach_vm_read_overwrite(
             mach_task_self(),
-            base.wrapping_byte_add(start) as u64,
+            base.wrapping_byte_add(range.skip) as u64,
             len as u64,
             bytes.as_mut_ptr() as u64,
             &mut copied,
         );
-        munmap(base, extent).ok()?;
+        munmap(base, range.extent).ok()?;
         result == 0 && copied == len as u64
     };
     copied_all.then_some((bytes, SharedMemoryCleanup { name, fd }))
@@ -161,18 +183,24 @@ pub fn snapshot(
     if len == 0 || len > limit || name.contains('\0') {
         return None;
     }
-    let extent = start.checked_add(len)?;
+    let range = aligned_range(start, len, allocation_granularity())?;
     let mut bytes = vec![0; len];
     let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
-    // SAFETY: The name is NUL-terminated. Map only the requested extent,
-    // then ask the kernel to copy into a buffer of exactly `len` bytes.
-    // The view keeps the mapping alive independently of the open handle.
+    // SAFETY: The name is NUL-terminated. The offset is allocation-aligned,
+    // and `skip + len` equals `extent`. The view pins the mapping after the
+    // handle closes. We copy using the kernel and unmap the original view.
     unsafe {
         let handle = OpenFileMappingW(FILE_MAP_READ, 0, name.as_ptr());
         if handle.is_null() {
             return None;
         }
-        let view = MapViewOfFile(handle, FILE_MAP_READ, 0, 0, extent);
+        let view = MapViewOfFile(
+            handle,
+            FILE_MAP_READ,
+            (range.offset >> 32) as u32,
+            range.offset as u32,
+            range.extent,
+        );
         CloseHandle(handle);
         if view.Value.is_null() {
             return None;
@@ -180,13 +208,28 @@ pub fn snapshot(
         let mut copied = 0;
         let ok = ReadProcessMemory(
             GetCurrentProcess(),
-            view.Value.wrapping_byte_add(start),
+            view.Value.wrapping_byte_add(range.skip),
             bytes.as_mut_ptr().cast(),
             len,
             &mut copied,
         );
         UnmapViewOfFile(view);
         (ok != 0 && copied == len).then_some(bytes)
+    }
+}
+
+#[cfg(windows)]
+fn allocation_granularity() -> usize {
+    use std::mem::MaybeUninit;
+
+    use windows_sys::Win32::System::SystemInformation::GetSystemInfo;
+    use windows_sys::Win32::System::SystemInformation::SYSTEM_INFO;
+
+    let mut info = MaybeUninit::<SYSTEM_INFO>::uninit();
+    // SAFETY: GetSystemInfo writes a SYSTEM_INFO to the supplied buffer.
+    unsafe {
+        GetSystemInfo(info.as_mut_ptr());
+        info.assume_init().dwAllocationGranularity as usize
     }
 }
 
@@ -232,17 +275,30 @@ pub fn delete_on_close(file: std::fs::File) -> Option<()> {
     (ok != 0).then_some(())
 }
 
+#[test]
+fn aligned_range_excludes_prefix_and_checks_the_requested_end() {
+    let range = aligned_range((8 << 20) + 123, 4, 64 << 10).unwrap();
+    assert_eq!(range.offset, 8 << 20);
+    assert_eq!(range.skip, 123);
+    assert_eq!(range.extent, 127);
+    assert!(aligned_range(usize::MAX - 1, 4, 64 << 10).is_none());
+}
+
+#[cfg(all(test, any(target_os = "macos", windows)))]
+const LARGE_MAPPING_SIZE: u32 = 8 << 20;
+
 #[cfg(target_os = "macos")]
 #[test]
 fn snapshot_respects_posix_range_and_keeps_the_name_until_cleanup() {
     let name = format!("/term41-{}", std::process::id());
     create_posix_test_object(&name);
-    let (range, cleanup) = snapshot_with_cleanup(&name, 2, 4, 4).unwrap();
-    assert!(snapshot(&name, 2, 5, 4).is_none());
-    assert_eq!(snapshot(&name, 2, 4, 4), Some(vec![0; 4]));
+    let start = LARGE_MAPPING_SIZE as usize - 4;
+    let (range, cleanup) = snapshot_with_cleanup(&name, start, 0, 4).unwrap();
+    assert!(snapshot(&name, start, 5, 5).is_none());
+    assert_eq!(snapshot(&name, start, 4, 4), Some(vec![0; 4]));
     cleanup.unlink().unwrap();
     assert_eq!(range, vec![0; 4]);
-    assert_eq!(snapshot(&name, 2, 4, 4), None);
+    assert_eq!(snapshot(&name, start, 4, 4), None);
 }
 
 #[cfg(target_os = "macos")]
@@ -270,7 +326,7 @@ fn create_posix_test_object(name: &str) {
         shm::Mode::RUSR | shm::Mode::WUSR,
     )
     .unwrap();
-    rustix::fs::ftruncate(&fd, 16384).unwrap();
+    rustix::fs::ftruncate(&fd, LARGE_MAPPING_SIZE.into()).unwrap();
 }
 
 #[cfg(windows)]
@@ -290,16 +346,19 @@ fn snapshot_releases_its_windows_mapping() {
             std::ptr::null(),
             PAGE_READWRITE,
             0,
-            4096,
+            LARGE_MAPPING_SIZE,
             wide.as_ptr(),
         )
     };
     assert!(!handle.is_null());
-    let range = snapshot(&name, 2, 4, 4);
-    let oversized = snapshot(&name, 2, 5, 4);
+    let start = LARGE_MAPPING_SIZE as usize - 4;
+    let range = snapshot(&name, start, 4, 4);
+    let over_limit = snapshot(&name, start, 5, 4);
+    let past_end = snapshot(&name, start, 5, 5);
     // SAFETY: This is the sole handle returned by CreateFileMappingW.
     unsafe { CloseHandle(handle) };
     assert_eq!(range, Some(vec![0; 4]));
-    assert_eq!(oversized, None);
-    assert_eq!(snapshot(&name, 2, 4, 4), None);
+    assert_eq!(over_limit, None);
+    assert_eq!(past_end, None);
+    assert_eq!(snapshot(&name, start, 4, 4), None);
 }

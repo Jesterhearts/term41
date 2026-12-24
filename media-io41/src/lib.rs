@@ -1,6 +1,6 @@
 //! Native operations needed to snapshot client-owned graphics buffers.
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", windows, test))]
 mod mapped;
 #[cfg(target_os = "macos")]
 pub use mapped::SharedMemoryCleanup;
