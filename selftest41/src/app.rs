@@ -13,13 +13,15 @@ pub struct App {
     demos: Vec<Demo>,
     selected: usize,
     capabilities: CapabilityReport,
-    pub(crate) capability_scroll: u16,
+    capability_scroll: u16,
+    capability_scroll_limit: u16,
     status: String,
     should_quit: bool,
 }
 
 pub enum AppCommand {
     None,
+    Redraw,
     Quit,
     RunSelected,
     Reprobe,
@@ -36,6 +38,7 @@ impl App {
             selected: 0,
             capabilities,
             capability_scroll: 0,
+            capability_scroll_limit: 0,
             status: String::from("Enter run | PgUp/PgDn capabilities | r reprobe | q quit"),
             should_quit: false,
         }
@@ -70,6 +73,15 @@ impl App {
         &self.status
     }
 
+    pub fn update_capability_scroll_limit(
+        &mut self,
+        limit: u16,
+    ) -> u16 {
+        self.capability_scroll_limit = limit;
+        self.capability_scroll = self.capability_scroll.min(limit);
+        self.capability_scroll
+    }
+
     pub fn should_quit(&self) -> bool {
         self.should_quit
     }
@@ -78,7 +90,8 @@ impl App {
         &mut self,
         event: Event,
     ) -> AppCommand {
-        match event {
+        let previous = (self.selected, self.capability_scroll);
+        let command = match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => match key.code {
                 KeyCode::Char('q') | KeyCode::Esc => {
                     self.should_quit = true;
@@ -105,7 +118,7 @@ impl App {
                     AppCommand::None
                 }
                 KeyCode::PageDown => {
-                    self.capability_scroll = self.capability_scroll.saturating_add(4);
+                    self.scroll_capabilities_down(4);
                     AppCommand::None
                 }
                 KeyCode::Enter | KeyCode::Char(' ') => AppCommand::RunSelected,
@@ -113,7 +126,14 @@ impl App {
                 _ => AppCommand::None,
             },
             Event::Mouse(mouse) => self.handle_mouse(mouse.kind, mouse.column, mouse.row),
+            Event::Resize(_, _) => AppCommand::Redraw,
             _ => AppCommand::None,
+        };
+        match command {
+            AppCommand::None if previous != (self.selected, self.capability_scroll) => {
+                AppCommand::Redraw
+            }
+            _ => command,
         }
     }
 
@@ -142,7 +162,7 @@ impl App {
                 if ui::point_in_rect(column, row, targets.menu) {
                     self.select_next();
                 } else if ui::point_in_rect(column, row, targets.controls) {
-                    self.capability_scroll = self.capability_scroll.saturating_add(1);
+                    self.scroll_capabilities_down(1);
                 }
                 AppCommand::None
             }
@@ -156,6 +176,16 @@ impl App {
             }
             _ => AppCommand::None,
         }
+    }
+
+    fn scroll_capabilities_down(
+        &mut self,
+        lines: u16,
+    ) {
+        self.capability_scroll = self
+            .capability_scroll
+            .saturating_add(lines)
+            .min(self.capability_scroll_limit);
     }
 
     fn select_next(&mut self) {
@@ -178,6 +208,27 @@ mod tests {
     use ratatui::backend::TestBackend;
 
     use super::*;
+
+    #[test]
+    fn only_menu_changes_request_a_redraw() {
+        let mut app = App::new(
+            crate::demo::catalog(),
+            crate::capabilities::fallback_report(),
+        );
+        app.update_capability_scroll_limit(3);
+        let mut press = |code| app.handle_event(Event::Key(KeyEvent::from(code)));
+
+        assert!(matches!(press(KeyCode::Home), AppCommand::None));
+        assert!(matches!(press(KeyCode::PageUp), AppCommand::None));
+        assert!(matches!(press(KeyCode::PageDown), AppCommand::Redraw));
+        assert!(matches!(press(KeyCode::PageDown), AppCommand::None));
+        assert!(matches!(press(KeyCode::Down), AppCommand::Redraw));
+        assert!(matches!(press(KeyCode::Char('x')), AppCommand::None));
+        assert!(matches!(
+            app.handle_event(Event::Resize(100, 30)),
+            AppCommand::Redraw
+        ));
+    }
 
     #[test]
     fn terminal_capabilities_fit_at_eighty_columns() {

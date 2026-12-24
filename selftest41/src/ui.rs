@@ -126,13 +126,8 @@ pub fn draw(
     let max_scroll = controls
         .line_count(regions.controls.width)
         .saturating_sub(usize::from(regions.controls.height));
-    app.capability_scroll = app
-        .capability_scroll
-        .min(u16::try_from(max_scroll).unwrap_or(u16::MAX));
-    frame.render_widget(
-        controls.scroll((app.capability_scroll, 0)),
-        regions.controls,
-    );
+    let scroll = app.update_capability_scroll_limit(u16::try_from(max_scroll).unwrap_or(u16::MAX));
+    frame.render_widget(controls.scroll((scroll, 0)), regions.controls);
 
     let mut status = app.status().to_owned();
     let remaining = usize::from(regions.status.width).saturating_sub(status.width() + 4);

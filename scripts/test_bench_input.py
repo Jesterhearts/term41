@@ -35,6 +35,31 @@ class BenchmarkFreshnessTests(unittest.TestCase):
         self.assertEqual(bench_input.fresh_presentations(b"", during), ({1: 0.2}, 1))
 
 
+class BenchmarkFloodTests(unittest.TestCase):
+    def test_readiness_requires_progress_after_the_first_nonempty_count(self):
+        warmup = bench_input.FLOOD_WARMUP_BYTES
+        proc = mock.Mock(poll=lambda: None)
+        progress = Path("events.bytes")
+        with (
+            mock.patch.object(
+                bench_input,
+                "flood_progress",
+                side_effect=[0, warmup, warmup, warmup + 1],
+            ) as read,
+            mock.patch.object(bench_input.time, "sleep"),
+        ):
+            bench_input.wait_for_flood(proc, progress)
+        self.assertEqual(read.call_args_list, [mock.call(progress)] * 4)
+
+    def test_readiness_times_out_when_output_stops(self):
+        with tempfile.TemporaryDirectory() as home:
+            progress = Path(home) / "events.bytes"
+            progress.write_bytes(bench_input.FLOOD_WARMUP_BYTES.to_bytes(8, "little"))
+            proc = mock.Mock(poll=lambda: None)
+            with self.assertRaisesRegex(TimeoutError, "sustained progress"):
+                bench_input.wait_for_flood(proc, progress, timeout=0.03)
+
+
 class NativeInputTests(unittest.TestCase):
     def test_mac_keys_only_target_the_live_benchmark(self):
         quartz = mock.Mock(kCGEventFlagMaskControl=1)
@@ -182,8 +207,9 @@ class BenchmarkShutdownTests(unittest.TestCase):
         args = SimpleNamespace(binary=self.binary, visual=False)
         with (
             mock.patch.object(bench_input.display, "Display") as display,
+            mock.patch.object(bench_input, "wait_for_window"),
             mock.patch.object(
-                bench_input, "receive", side_effect=TimeoutError("ready")
+                bench_input, "wait_for_flood", side_effect=TimeoutError("ready")
             ),
             self.assertRaisesRegex(TimeoutError, "ready"),
         ):

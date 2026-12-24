@@ -2,6 +2,8 @@
 set -eu
 
 work=$(mktemp -d)
+inherited_profile="$work/inherited-profile"
+sentinel="$inherited_profile/data/startup_background_.png"
 pid=
 terminal=
 cleanup() {
@@ -13,10 +15,20 @@ cleanup() {
         kill "$pid" 2>/dev/null || true
         wait "$pid" 2>/dev/null || true
     fi
+    if [ "$(cat "$sentinel" 2>/dev/null)" != 'legacy background' ]; then
+        echo 'Term41 changed the inherited profile startup background' >&2
+        rm -rf -- "$work"
+        exit 1
+    fi
     rm -rf -- "$work"
 }
 trap cleanup EXIT
 
+mkdir -p "$inherited_profile/data"
+printf 'legacy background' > "$sentinel"
+# Use a fixture instead of the caller's profile to catch isolation regressions.
+export TERM41_PROFILE_DIR="$inherited_profile"
+unset TERM41_PROFILE_DIR
 export XDG_RUNTIME_DIR="$work" XDG_STATE_HOME="$work/state"
 export WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK

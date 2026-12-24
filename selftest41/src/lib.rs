@@ -29,21 +29,27 @@ pub fn run(disposable: bool) -> io::Result<()> {
     let capabilities = session.probe_capabilities()?;
     let mut app = App::new(catalog(), capabilities);
 
+    let mut redraw = true;
     while !app.should_quit() {
-        session
-            .terminal_mut()
-            .draw(|frame| ui::draw(frame, &mut app))?;
+        if std::mem::take(&mut redraw) {
+            session
+                .terminal_mut()
+                .draw(|frame| ui::draw(frame, &mut app))?;
+        }
         let Some(event) = session.poll_event(Duration::from_millis(100))? else {
             continue;
         };
         match app.handle_event(event) {
             AppCommand::None | AppCommand::Quit => {}
+            AppCommand::Redraw => redraw = true,
             AppCommand::RunSelected => {
                 session.run_demo(app.selected_demo(), app.capabilities(), disposable)?;
+                redraw = true;
             }
             AppCommand::Reprobe => {
                 let capabilities = session.probe_capabilities()?;
                 app.set_capabilities(capabilities);
+                redraw = true;
             }
         }
     }

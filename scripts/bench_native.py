@@ -55,7 +55,12 @@ def sender(proc):
             windows.append(handle)
         return True
 
-    user.EnumWindows(visit, 0)
+    deadline = time.monotonic() + 5
+    while not windows:
+        user.EnumWindows(visit, 0)
+        if windows or proc.poll() is not None or time.monotonic() >= deadline:
+            break
+        time.sleep(0.01)
     if len(windows) != 1:
         raise RuntimeError(f"Expected one visible benchmark window for PID {proc.pid}")
     window = windows[0]
@@ -88,13 +93,12 @@ def windows_flood(path):
                 progress.seek(0)
                 progress.write(total.to_bytes(8, "little"))
 
-    writer = threading.Thread(target=write, daemon=True)
-    writer.start()
-    try:
-        with open(path, "w", buffering=1) as events:
-            print("ready", time.perf_counter_ns(), file=events)
+    with open(path, "w", buffering=1) as events:
+        writer = threading.Thread(target=write, daemon=True)
+        writer.start()
+        try:
             while msvcrt.getwch() != "q":
                 print("key", time.perf_counter_ns(), file=events)
-    finally:
-        stopped.set()
-        writer.join(timeout=1)
+        finally:
+            stopped.set()
+            writer.join(timeout=1)

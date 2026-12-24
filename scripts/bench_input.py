@@ -24,8 +24,9 @@ from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
 X11 = sys.platform.startswith("linux")
+FLOOD_WARMUP_BYTES = 256 * 1024
 if X11:
-    from Xlib import X, display, protocol
+    from Xlib import X, display, error, protocol
 elif __package__:
     from . import bench_native
 else:
@@ -59,7 +60,6 @@ def flood(path, visual):
                     total += os.write(1, block)
                     os.pwrite(progress.fileno(), total.to_bytes(8, "little"), 0)
         try:
-            report("ready")
             while (key := os.read(0, 1)) and key != b"q":
                 report("key")
         finally:
@@ -156,10 +156,28 @@ def find_window(server, pid):
     )
     atom = server.intern_atom("_NET_WM_PID")
     for window in windows:
-        owner = window.get_full_property(atom, X.AnyPropertyType)
-        if owner and owner.value[0] == pid:
-            return window
-    raise RuntimeError(f"No X11 window for PID {pid}")
+        try:
+            owner = window.get_full_property(atom, X.AnyPropertyType)
+            if (
+                owner
+                and owner.value[0] == pid
+                and window.get_attributes().map_state == X.IsViewable
+            ):
+                return window
+        except error.BadWindow:
+            # A client can close between listing windows and checking ownership.
+            continue
+
+
+def wait_for_window(server, proc):
+    deadline = time.monotonic() + 5
+    while (window := find_window(server, proc.pid)) is None:
+        if proc.poll() is not None:
+            raise RuntimeError("Benchmark process exited before opening its X11 window")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"No visible X11 window for PID {proc.pid}")
+        time.sleep(0.01)
+    return window
 
 
 def send(server, window, symbol, control=False):
@@ -203,6 +221,29 @@ def receive(events, expected):
     return int(timestamp)
 
 
+def flood_progress(path):
+    try:
+        count = path.read_bytes()
+    except FileNotFoundError:
+        return 0
+    return int.from_bytes(count, "little") if len(count) == 8 else 0
+
+
+def wait_for_flood(proc, progress, timeout=5):
+    deadline = time.monotonic() + timeout
+    previous = 0
+    while proc.poll() is None:
+        written = flood_progress(progress)
+        # Require multiple observations and enough data to fill the PTY.
+        if previous > 0 and written > previous and written >= FLOOD_WARMUP_BYTES:
+            return
+        previous = max(previous, written)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("PTY output did not reach sustained progress")
+        time.sleep(0.01)
+    raise RuntimeError("Benchmark process exited before the PTY flood was ready")
+
+
 def presented_frames(raw):
     plain = re.sub(rb"\x1b\[[\d;]*m", b"", raw)
     return [
@@ -236,7 +277,7 @@ def measure_freshness(window, progress, log):
     height = min(160, geometry.height // 3)
     if width < 100 or height < 40:
         raise RuntimeError("Benchmark window is too small to sample")
-    initial = int.from_bytes(progress.read_bytes(), "little")
+    initial = flood_progress(progress)
     offset = log.tell()
     start = time.monotonic()
     previous = None
@@ -259,7 +300,7 @@ def measure_freshness(window, progress, log):
     end_offset = log.tell()
     elapsed = end - start
     longest_gap = max(longest_gap, end - last_change)
-    written = int.from_bytes(progress.read_bytes(), "little") - initial
+    written = flood_progress(progress) - initial
     if written <= 0:
         raise RuntimeError("PTY output stopped during measurement")
     # pread leaves the shared file position alone while term41 logs more frames.
@@ -299,16 +340,15 @@ def measure(args, home):
         ) as proc,
     ):
         try:
-            time.sleep(2.5)
-            receive(events, "ready")
             if X11:
-                window = find_window(server, proc.pid)
+                window = wait_for_window(server, proc)
 
                 def submit(symbol, control=False):
                     send(server, window, symbol, control)
             else:
                 submit = bench_native.sender(proc)
             progress = Path(events.name + ".bytes")
+            wait_for_flood(proc, progress)
             if args.visual:
                 measure_freshness(window, progress, log)
                 submit("q")
@@ -318,7 +358,7 @@ def measure(args, home):
                 trials.append(("interrupt", "c"))
             for kind, symbol in trials:
                 values = []
-                initial = int.from_bytes(progress.read_bytes(), "little")
+                initial = flood_progress(progress)
                 began = time.monotonic()
                 for _ in range(args.samples):
                     time.sleep(0.037)
@@ -327,7 +367,7 @@ def measure(args, home):
                     values.append((receive(events, kind) - start) / 1e6)
                 p95 = sorted(values)[(95 * len(values) - 1) // 100]
                 late = sum(v >= 1000 / args.hz for v in values)
-                written = int.from_bytes(progress.read_bytes(), "little") - initial
+                written = flood_progress(progress) - initial
                 if written <= 0:
                     raise RuntimeError("PTY output stopped during measurement")
                 rate = written / (time.monotonic() - began) / 1024**2
