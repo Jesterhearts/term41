@@ -96,8 +96,8 @@ pub fn start_document_selection(
     col: u32,
     mode: SelectionMode,
 ) -> Option<Selection> {
-    let hit = rendered_selection_point(screen, rendered_row, col)?;
-    Some(start_at_hit(hit, mode, true))
+    let (point, row) = rendered_selection_point(screen, rendered_row, col)?;
+    Some(start_at_hit((point, row.text()), mode, true))
 }
 
 #[must_use]
@@ -129,9 +129,13 @@ pub fn extend_document_selection(
     if !selection.rendered {
         return None;
     }
-    let hit = rendered_selection_point(screen, rendered_row, col)?;
+    let (point, head_row) = rendered_selection_point(screen, rendered_row, col)?;
     let origin_row = rendered_row_ref(screen, selection.origin.row)?;
-    Some(extend_to_hit(selection, origin_row, hit))
+    Some(extend_to_hit(
+        selection,
+        origin_row.text(),
+        (point, head_row.text()),
+    ))
 }
 
 pub fn is_rendered_cell_selected(

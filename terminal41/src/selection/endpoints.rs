@@ -1,24 +1,24 @@
 use super::model::Selection;
 use super::model::SelectionMode;
 use super::model::SelectionPoint;
-use super::word::expand_to_line;
-use super::word::expand_to_word;
-use crate::Row;
+use super::word::line_columns;
+use super::word::word_columns;
+use crate::screen::row::RowText;
 
 fn expanded_columns(
     mode: SelectionMode,
     point: SelectionPoint,
-    row: &Row,
+    row: RowText<'_>,
 ) -> (u32, u32) {
     match mode {
         SelectionMode::Char | SelectionMode::Exact => (point.col, point.col),
-        SelectionMode::Word => expand_to_word(row, point.col),
-        SelectionMode::Line => expand_to_line(row),
+        SelectionMode::Word => word_columns(row, point.col),
+        SelectionMode::Line => line_columns(row),
     }
 }
 
 pub(super) fn start_at_hit(
-    (origin, row): (SelectionPoint, &Row),
+    (origin, row): (SelectionPoint, RowText<'_>),
     mode: SelectionMode,
     rendered: bool,
 ) -> Selection {
@@ -37,8 +37,8 @@ pub(super) fn start_at_hit(
 
 pub(super) fn extend_to_hit(
     selection: &Selection,
-    origin_row: &Row,
-    (point, head_row): (SelectionPoint, &Row),
+    origin_row: RowText<'_>,
+    (point, head_row): (SelectionPoint, RowText<'_>),
 ) -> Selection {
     let origin = selection.origin;
     let mode = selection.mode;

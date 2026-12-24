@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::Selection;
@@ -7,11 +6,12 @@ use super::SelectionPoint;
 use super::endpoints::extend_to_hit;
 use super::endpoints::start_at_hit;
 use super::rendered::rendered_row_ref;
-use super::text::append_selected_row;
+use super::text::append_selected_text;
 use crate::Row;
 use crate::RowSnapshot;
 use crate::TermSnapshot;
 use crate::screen::row::CellSpace;
+use crate::screen::row::RowText;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedRow {
@@ -34,19 +34,18 @@ impl CapturedRow {
         }
     }
 
-    fn text_row(
-        &self,
-        snapshot: &RowSnapshot,
-    ) -> Row {
+    fn text_row<'a>(
+        &'a self,
+        snapshot: &'a RowSnapshot,
+    ) -> RowText<'a> {
         let width = self.spaces.len().min(snapshot.cells.len());
-        Row {
-            cells: snapshot.cells[..width].to_vec(),
-            spaces: self.spaces[..width].to_vec(),
+        RowText {
+            cells: &snapshot.cells[..width],
+            spaces: &self.spaces[..width],
             line_attr: snapshot.line_attr,
-            sized_text: snapshot.sized_text.clone(),
+            sized_text: &snapshot.sized_text,
             wrapped: self.wrapped,
             wrap_end: self.wrap_end,
-            ..Row::default()
         }
     }
 
@@ -64,8 +63,35 @@ impl CapturedRow {
     }
 }
 
+struct DocumentRows(Vec<(u64, usize)>);
+
+impl DocumentRows {
+    fn new(snapshot: &TermSnapshot) -> Self {
+        let mut entries: Vec<_> = snapshot
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(position, row)| Some((document_id(row)?, position)))
+            .collect();
+        entries.sort_unstable();
+        Self(entries)
+    }
+
+    fn at_or_after(
+        &self,
+        document_row: u64,
+    ) -> &[(u64, usize)] {
+        &self.0[self.0.partition_point(|&(id, _)| id < document_row)..]
+    }
+}
+
+fn document_id(row: &RowSnapshot) -> Option<u64> {
+    row.selection_row.as_ref().map(|row| row.row)
+}
+
 pub struct CapturedSelection {
     snapshot: Arc<TermSnapshot>,
+    document_rows: Arc<DocumentRows>,
     selection: Selection,
     text: Option<String>,
 }
@@ -77,9 +103,10 @@ impl CapturedSelection {
         col: u32,
         mode: SelectionMode,
     ) -> Option<Self> {
-        let (point, row) = hit(&snapshot, row, col)?;
-        let selection = start_at_hit((point, &row), mode, !snapshot.on_alt_screen);
-        Self::new(snapshot, selection)
+        let hit = hit(&snapshot, row, col)?;
+        let selection = start_at_hit(hit, mode, !snapshot.on_alt_screen);
+        let document_rows = Arc::new(DocumentRows::new(&snapshot));
+        Self::new(snapshot, document_rows, selection)
     }
 
     pub fn from_live(
@@ -95,7 +122,8 @@ impl CapturedSelection {
         if selection.rendered == snapshot.on_alt_screen || selection.is_empty() {
             return None;
         }
-        let selected = Self::new(snapshot, selection)?;
+        let document_rows = Arc::new(DocumentRows::new(&snapshot));
+        let selected = Self::new(snapshot, document_rows, selection)?;
         let live = super::selection_text(terminal.selection(), terminal.active())?;
         (selected.text() == Some(live.as_str())).then_some(selected)
     }
@@ -115,10 +143,29 @@ impl CapturedSelection {
         } else {
             self.selection.clone()
         };
-        let (point, row) = hit(&snapshot, row, col)?;
-        let origin = document_row(&snapshot, selection.origin.row)?;
-        let selection = extend_to_hit(&selection, &origin, (point, &row));
-        Self::new(snapshot, selection)
+        let hit = hit(&snapshot, row, col)?;
+        // Reuse the index across highlight and status updates. Only the
+        // document ID at each vector position determines the index.
+        let document_rows = if Arc::ptr_eq(&self.snapshot, &snapshot)
+            || self
+                .snapshot
+                .rows
+                .iter()
+                .zip(&snapshot.rows)
+                .all(|(old, new)| document_id(old) == document_id(new))
+        {
+            self.document_rows.clone()
+        } else {
+            Arc::new(DocumentRows::new(&snapshot))
+        };
+        let &(id, position) = document_rows.at_or_after(selection.origin.row).first()?;
+        if id != selection.origin.row {
+            return None;
+        }
+        let row = &snapshot.rows[position];
+        let origin = row.selection_row.as_ref()?.text_row(row);
+        let selection = extend_to_hit(&selection, origin, hit);
+        Self::new(snapshot, document_rows, selection)
     }
 
     /// Extend a retained document drag to a displayed hit after autoscroll
@@ -144,10 +191,10 @@ impl CapturedSelection {
         {
             return None;
         }
-        let (point, row) = hit(snapshot, screen_row, col)?;
+        let hit = hit(snapshot, screen_row, col)?;
         let screen = terminal.active();
         let origin = rendered_row_ref(screen, selection.origin.row)?;
-        let extended = extend_to_hit(selection, origin, (point, &row));
+        let extended = extend_to_hit(selection, origin.text(), hit);
         let (first, last) = extended.ordered();
         for row in &snapshot.rows {
             let Some(metadata) = &row.selection_row else {
@@ -170,28 +217,33 @@ impl CapturedSelection {
 
     fn new(
         snapshot: Arc<TermSnapshot>,
+        document_rows: Arc<DocumentRows>,
         selection: Selection,
     ) -> Option<Self> {
         let text = if selection.is_empty() {
             None
         } else {
-            let rows: BTreeMap<_, _> = snapshot
-                .rows
-                .iter()
-                .filter_map(|row| Some((row.selection_row.as_ref()?.row, row.as_ref())))
-                .collect();
             let (first, last) = selection.ordered();
             let mut text = String::new();
             let mut next = first.row;
-            for (&index, row) in rows.range(first.row..=last.row) {
+            let mut rows = document_rows.at_or_after(first.row).iter().peekable();
+            while let Some(&(index, position)) = rows.next() {
+                if index > last.row {
+                    break;
+                }
+                // The last displayed copy of a document row supplies its text.
+                if rows.peek().is_some_and(|&&(id, _)| id == index) {
+                    continue;
+                }
                 if index != next {
                     return None;
                 }
+                let row = &snapshot.rows[position];
                 if row.block_separator {
                     text.push('\n');
                 } else {
                     let row = row.selection_row.as_ref()?.text_row(row);
-                    append_selected_row(&mut text, &row, selection.mode, index, first, last);
+                    append_selected_text(&mut text, row, selection.mode, index, first, last);
                 }
                 next += 1;
             }
@@ -202,6 +254,7 @@ impl CapturedSelection {
         };
         Some(Self {
             snapshot,
+            document_rows,
             selection,
             text,
         })
@@ -308,7 +361,7 @@ impl CapturedSelection {
 fn document_row(
     snapshot: &TermSnapshot,
     index: u64,
-) -> Option<Row> {
+) -> Option<RowText<'_>> {
     snapshot.rows.iter().find_map(|row| {
         let metadata = row.selection_row.as_ref()?;
         (metadata.row == index).then(|| metadata.text_row(row))
@@ -319,7 +372,7 @@ fn hit(
     snapshot: &TermSnapshot,
     screen_row: u32,
     col: u32,
-) -> Option<(SelectionPoint, Row)> {
+) -> Option<(SelectionPoint, RowText<'_>)> {
     let source = snapshot
         .rows
         .iter()
@@ -337,7 +390,7 @@ fn hit(
             document_row(snapshot, index)?,
         ));
     }
-    (col < row.line_attr.display_cols(row.len()))
+    (col < row.line_attr.display_cols(row.cells.len() as u32))
         .then_some((SelectionPoint { row: index, col }, row))
 }
 
@@ -347,6 +400,27 @@ mod tests {
     use crate::selection::selection_text;
     use crate::snapshot::snapshot_terminal;
     use crate::test_support::TestTerm;
+
+    #[test]
+    fn captured_drag_reuses_row_positions_and_reindexes_changed_scenes() {
+        let mut term = TestTerm::new(8, 3, 100, 16, 8);
+        term.process(b"one\r\ntwo\r\nthree");
+        let snapshot = Arc::new(snapshot_terminal(&mut term.inner));
+        let drag = CapturedSelection::start(snapshot.clone(), 0, 0, SelectionMode::Char).unwrap();
+        let mut scene = (*snapshot).clone();
+        Arc::make_mut(&mut scene.rows[0]).selected[0] = true;
+        let extended = drag.extend(Arc::new(scene.clone()), 0, 1, false).unwrap();
+        assert_eq!(extended.text(), Some("on"));
+        assert!(Arc::ptr_eq(&drag.document_rows, &extended.document_rows));
+
+        scene.rows.swap(1, 2);
+        let extended = drag.extend(Arc::new(scene.clone()), 2, 4, false).unwrap();
+        assert_eq!(extended.text(), Some("one\ntwo\nthree"));
+        assert!(!Arc::ptr_eq(&drag.document_rows, &extended.document_rows));
+
+        Arc::make_mut(&mut scene.rows[2]).selection_row = None;
+        assert!(drag.extend(Arc::new(scene), 2, 4, false).is_none());
+    }
 
     #[test]
     fn captured_drag_round_trips_to_live_selection_on_both_screens() {

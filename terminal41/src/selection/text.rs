@@ -7,6 +7,7 @@ use super::model::SelectionPoint;
 use super::rendered::rendered_row_ref;
 use crate::Row;
 use crate::Screen;
+use crate::screen::row::RowText;
 
 /// Extract selected text from the screen.
 pub fn selection_text(
@@ -74,6 +75,17 @@ fn rendered_selection_text(
 pub(crate) fn append_selected_row(
     out: &mut String,
     row: &Row,
+    mode: SelectionMode,
+    abs_row: u64,
+    start: SelectionPoint,
+    end: SelectionPoint,
+) {
+    append_selected_text(out, row.text(), mode, abs_row, start, end);
+}
+
+pub(super) fn append_selected_text(
+    out: &mut String,
+    row: RowText<'_>,
     mode: SelectionMode,
     abs_row: u64,
     start: SelectionPoint,

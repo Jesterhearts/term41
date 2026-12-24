@@ -192,6 +192,19 @@ impl GridRows {
         index.commands != 0 && index.boundaries == 0
     }
 
+    pub(crate) fn previous_prompt(
+        &self,
+        local: usize,
+    ) -> Option<usize> {
+        let index = self.index_content();
+        index
+            .marked
+            .range(..index.origin + local)
+            .rev()
+            .map(|absolute| absolute - index.origin)
+            .find(|&local| self.rows[local].prompt_start)
+    }
+
     /// The edit must only change shell marks. Cell data and line attributes
     /// keep their cached classification. Use indexed mutation for other edits.
     pub(crate) fn edit_shell_marks(
@@ -398,6 +411,25 @@ mod tests {
                     .iter()
                     .any(|r| r.output_start || r.exit_status.is_some())
         );
+    }
+
+    #[test]
+    fn previous_prompt_skips_other_marks_and_tracks_recycled_rows() {
+        let mut rows = GridRows::blank(vec![Row::default(); 6].into());
+        rows.edit_shell_marks(1, |row| row.prompt_start = true);
+        rows.edit_shell_marks(3, |row| row.output_start = true);
+        rows.edit_shell_marks(4, |row| row.prompt_start = true);
+        assert_eq!(rows.previous_prompt(1), None);
+        assert_eq!(rows.previous_prompt(4), Some(1));
+        assert_eq!(rows.previous_prompt(5), Some(4));
+
+        rows.pop_front().unwrap();
+        assert_eq!(rows.previous_prompt(3), Some(0));
+        rows[0].prompt_start = false;
+        assert_eq!(rows.previous_prompt(3), None);
+        assert_eq!(rows.previous_prompt(4), Some(3));
+        rows.clear_shell_marks();
+        assert_eq!(rows.previous_prompt(4), None);
     }
 
     #[test]

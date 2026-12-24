@@ -37,8 +37,8 @@ pub fn start_selection(
     screen_row: u32,
     mode: SelectionMode,
 ) -> Option<Selection> {
-    let hit = selection_hit(screen, viewport, screen_row, col)?;
-    Some(start_at_hit(hit, mode, false))
+    let (point, row) = selection_hit(screen, viewport, screen_row, col)?;
+    Some(start_at_hit((point, row.text()), mode, false))
 }
 
 #[must_use]
@@ -50,10 +50,14 @@ pub fn extend_selection(
     col: u32,
     screen_row: u32,
 ) -> Option<Selection> {
-    let hit = selection_hit(screen, viewport, screen_row, col)?;
+    let (point, head_row) = selection_hit(screen, viewport, screen_row, col)?;
     let origin_local = absolute_row_to_local(screen, selection.origin.row)?;
     let origin_row = &screen.grid.rows[origin_local];
-    Some(extend_to_hit(selection, origin_row, hit))
+    Some(extend_to_hit(
+        selection,
+        origin_row.text(),
+        (point, head_row.text()),
+    ))
 }
 
 #[must_use]

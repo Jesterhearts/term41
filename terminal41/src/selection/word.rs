@@ -1,6 +1,7 @@
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::Row;
+use crate::screen::row::RowText;
 
 /// Expand a cell to the word boundary containing it.
 ///
@@ -11,11 +12,18 @@ pub fn expand_to_word(
     row: &Row,
     col: u32,
 ) -> (u32, u32) {
+    word_columns(row.text(), col)
+}
+
+pub(super) fn word_columns(
+    row: RowText<'_>,
+    col: u32,
+) -> (u32, u32) {
     let col = col as usize;
     if col >= row.cells.len() {
         return (col as u32, col as u32);
     }
-    if let Some(slice) = row.sized_text_at(col) {
+    if let Some(slice) = crate::TextSlice::at(row.sized_text, col) {
         return (slice.col as u32, (slice.columns().end - 1) as u32);
     }
     let col = row.grapheme_start(col);
@@ -24,7 +32,7 @@ pub fn expand_to_word(
     // map bidirectionally to column indices.
     let mut text = String::new();
     let mut cell_byte_starts: Vec<usize> = Vec::with_capacity(row.cells.len() + 1);
-    for cell in &row.cells {
+    for cell in row.cells {
         cell_byte_starts.push(text.len());
         text.push_str(font41::drcs_cell_text(cell));
     }
@@ -57,11 +65,11 @@ fn byte_to_col(
 /// column range; the caller pairs this with the row to produce start/end
 /// selection points.
 pub fn expand_to_line(row: &Row) -> (u32, u32) {
-    if row.cells.is_empty() {
-        (0, 0)
-    } else {
-        (0, row.cells.len() as u32 - 1)
-    }
+    line_columns(row.text())
+}
+
+pub(super) fn line_columns(row: RowText<'_>) -> (u32, u32) {
+    (0, (row.cells.len() as u32).saturating_sub(1))
 }
 
 #[cfg(test)]

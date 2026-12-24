@@ -174,6 +174,103 @@ impl Clone for PlaceholderCache {
     }
 }
 
+/// The text and layout of either a live or a presented row.
+#[derive(Clone, Copy)]
+pub(crate) struct RowText<'a> {
+    pub(crate) cells: &'a [SmolStr],
+    pub(crate) spaces: &'a [CellSpace],
+    pub(crate) line_attr: LineAttr,
+    pub(crate) sized_text: &'a [TextSlice],
+    pub(crate) wrapped: bool,
+    pub(crate) wrap_end: Option<usize>,
+}
+
+impl RowText<'_> {
+    pub(crate) fn text_hit(
+        &self,
+        physical_col: u32,
+    ) -> (u8, u32) {
+        let col = physical_col / u32::from(self.line_attr.text_layout().0.columns_per_cell());
+        TextSlice::at(self.sized_text, col as usize).map_or_else(
+            || (0, self.grapheme_start(col as usize) as u32),
+            |slice| (slice.row_offset, slice.col as u32),
+        )
+    }
+
+    pub(crate) fn grapheme_start(
+        &self,
+        col: usize,
+    ) -> usize {
+        if col > 0 && is_wide_anchor_at(self.cells, col - 1) {
+            col - 1
+        } else {
+            col
+        }
+    }
+
+    fn printed_text_end(
+        &self,
+        columns: std::ops::Range<usize>,
+    ) -> usize {
+        let text_end = columns
+            .clone()
+            .rev()
+            .find(|&col| self.spaces[col] == CellSpace::Printed || self.cells[col] != " ")
+            .map_or(columns.start, |col| col + 1);
+        self.sized_text
+            .iter()
+            .filter(|slice| slice.row_offset == 0 && slice.intersects(&columns))
+            .map(|slice| slice.columns().end.min(columns.end))
+            .fold(text_end, usize::max)
+    }
+
+    pub(crate) fn wrapped_text_limit(&self) -> usize {
+        if self.wrapped {
+            self.wrap_end
+                .unwrap_or(self.cells.len())
+                .min(self.cells.len())
+        } else {
+            self.cells.len()
+        }
+    }
+
+    pub(crate) fn append_text(
+        &self,
+        output: &mut String,
+        mut columns: std::ops::Range<usize>,
+        trim: bool,
+    ) {
+        let len = self.cells.len() as u32;
+        let cols = self.line_attr.display_cols(len).min(len) as usize;
+        columns.end = columns.end.min(cols);
+        if columns.start >= columns.end {
+            return;
+        }
+        let end = if trim {
+            self.printed_text_end(columns.clone())
+        } else {
+            columns.end
+        };
+        for cell in &self.cells[columns.start..end] {
+            output.push_str(font41::drcs_cell_text(cell));
+        }
+    }
+}
+
+fn is_wide_anchor_at(
+    cells: &[SmolStr],
+    col: usize,
+) -> bool {
+    let Some(anchor) = cells.get(col) else {
+        return false;
+    };
+    let Some(right) = cells.get(col + 1) else {
+        return false;
+    };
+    let anchor = anchor.as_str();
+    !anchor.is_empty() && anchor != " " && right.is_empty()
+}
+
 impl Row {
     /// Invalidate before editing the text, foreground, or underline color.
     #[inline]
@@ -220,18 +317,14 @@ impl Row {
         &self,
         physical_col: u32,
     ) -> (u8, u32) {
-        let col = physical_col / u32::from(self.line_attr.text_layout().0.columns_per_cell());
-        self.sized_text_at(col as usize).map_or_else(
-            || (0, self.grapheme_start(col as usize) as u32),
-            |slice| (slice.row_offset, slice.col as u32),
-        )
+        self.text().text_hit(physical_col)
     }
 
     pub(crate) fn grapheme_start(
         &self,
         col: usize,
     ) -> usize {
-        self.grapheme_span_at(col).map_or(col, |span| span.start)
+        self.text().grapheme_start(col)
     }
 
     /// Cell clusters and parallel attributes always have the same length.
@@ -415,46 +508,30 @@ impl Row {
         &self,
         columns: std::ops::Range<usize>,
     ) -> usize {
-        let text_end = columns
-            .clone()
-            .rev()
-            .find(|&col| self.spaces[col] == CellSpace::Printed || self.cells[col] != " ")
-            .map_or(columns.start, |col| col + 1);
-        self.sized_text
-            .iter()
-            .filter(|slice| slice.row_offset == 0 && slice.intersects(&columns))
-            .map(|slice| slice.columns().end.min(columns.end))
-            .fold(text_end, usize::max)
+        self.text().printed_text_end(columns)
     }
 
     pub(crate) fn wrapped_text_limit(&self) -> usize {
-        if self.wrapped {
-            self.wrap_end
-                .unwrap_or(self.cells.len())
-                .min(self.cells.len())
-        } else {
-            self.cells.len()
-        }
+        self.text().wrapped_text_limit()
     }
 
     pub(crate) fn append_text(
         &self,
         output: &mut String,
-        mut columns: std::ops::Range<usize>,
+        columns: std::ops::Range<usize>,
         trim: bool,
     ) {
-        let cols = self.line_attr.display_cols(self.len()).min(self.len()) as usize;
-        columns.end = columns.end.min(cols);
-        if columns.start >= columns.end {
-            return;
-        }
-        let end = if trim {
-            self.printed_text_end(columns.clone())
-        } else {
-            columns.end
-        };
-        for cell in &self.cells[columns.start..end] {
-            output.push_str(font41::drcs_cell_text(cell));
+        self.text().append_text(output, columns, trim);
+    }
+
+    pub(crate) fn text(&self) -> RowText<'_> {
+        RowText {
+            cells: &self.cells,
+            spaces: &self.spaces,
+            line_attr: self.line_attr,
+            sized_text: &self.sized_text,
+            wrapped: self.wrapped,
+            wrap_end: self.wrap_end,
         }
     }
 
@@ -794,14 +871,7 @@ impl Row {
         &self,
         col: usize,
     ) -> bool {
-        let Some(anchor) = self.cells.get(col) else {
-            return false;
-        };
-        let Some(right) = self.cells.get(col + 1) else {
-            return false;
-        };
-        let anchor = anchor.as_str();
-        !anchor.is_empty() && anchor != " " && right.is_empty()
+        is_wide_anchor_at(&self.cells, col)
     }
 
     pub(crate) fn copy_within<R>(

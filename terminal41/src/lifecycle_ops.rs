@@ -259,12 +259,7 @@ pub(crate) fn sticky_prompt_above_view<'a>(
     if active_top >= screen::active_block_rendered_rows_len_for_viewport(screen, viewport) {
         return None;
     }
-    let prompt_local = screen
-        .grid
-        .rows
-        .iter()
-        .take(active_top)
-        .rposition(|row| row.prompt_start)?;
+    let prompt_local = screen.grid.rows.previous_prompt(active_top)?;
     Some(StickyPrompt {
         row: &screen.grid.rows[prompt_local],
         rendered_row: screen::active_block_document_base(screen) + prompt_local as u64,
