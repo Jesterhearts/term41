@@ -105,10 +105,9 @@ async fn show_notification(
 ) -> notify41::Result<()> {
     let (key, banner) = match message {
         Request::Close(key) => {
-            if let Some(index) = ids.iter().position(|item| item.key == key)
-                && let Some(active) = ids.remove(index)
-            {
-                service.close(active.id).await?;
+            if let Some(index) = ids.iter().position(|item| item.key == key) {
+                service.close(ids[index].id.clone()).await?;
+                ids.remove(index);
             }
             return Ok(());
         }
@@ -406,6 +405,11 @@ mod tests {
                     result.unwrap();
                 }
             }
+            assert_eq!(ids.len(), 2);
+            let error = show_notification(&mut bus, &mut ids, Request::Close(key(1)))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("mock close rejected"), "{error}");
             assert_eq!(ids.len(), 2);
             for tab in [1, 1, 2] {
                 show_notification(&mut bus, &mut ids, Request::Close(key(tab)))

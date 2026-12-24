@@ -46,7 +46,13 @@ class Notifications(dbus.service.Object):
 
     @dbus.service.method(SERVICE, in_signature="u", out_signature="")
     def CloseNotification(self, number):
-        self.calls.append(("close", int(number)))
+        call = ("close", int(number))
+        self.calls.append(call)
+        if number == 1 and self.calls.count(call) == 1:
+            raise dbus.exceptions.DBusException(
+                "mock close rejected",
+                name="org.freedesktop.DBus.Error.Failed",
+            )
 
 
 def run_test():
@@ -81,6 +87,7 @@ def run_test():
         ("notify", 0),
         ("notify", 1),
         ("notify", 1),
+        ("close", 1),
         ("close", 1),
         ("close", 2),
         ("notify", 0),
