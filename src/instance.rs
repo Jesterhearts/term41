@@ -35,6 +35,8 @@ use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream as Client;
 use tokio::sync::Notify;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::Semaphore;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
@@ -48,6 +50,7 @@ const LAUNCH_TIMEOUT: Duration = Duration::from_secs(55);
 const TOKEN_BYTES: usize = 16;
 const MAX_CONNECTIONS: usize = 128;
 const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
+const REQUEST_FRAME_BUDGET: usize = 64 * 1024 * 1024;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +68,17 @@ struct WireLaunch<Shell> {
     #[serde(flatten)]
     shell: Shell,
     command: Option<Vec<OsString>>,
+}
+
+struct RequestFrame {
+    bytes: Vec<u8>,
+    _reservation: OwnedSemaphorePermit,
+}
+
+impl RequestFrame {
+    fn decode(self) -> serde_json::Result<WireLaunch<ShellLaunch>> {
+        serde_json::from_slice(&self.bytes)
+    }
 }
 
 impl ShellLaunch {
@@ -556,6 +570,7 @@ async fn serve(
     let shutdown = admission.lock().shutdown.clone();
     let closed = shutdown.notified();
     tokio::pin!(closed);
+    let request_budget = Arc::new(Semaphore::new(REQUEST_FRAME_BUDGET));
     let mut workers: Vec<ClientWorker> = Vec::new();
     while !admission.lock().closed {
         let connection = tokio::select! {
@@ -571,6 +586,7 @@ async fn serve(
                 }
                 let admission = admission.clone();
                 let notify = notify.clone();
+                let request_budget = request_budget.clone();
                 let unverified = Arc::new(Mutex::new(true));
                 let proof = unverified.clone();
                 let task = tokio::spawn(async move {
@@ -579,6 +595,7 @@ async fn serve(
                         &client_token,
                         &server_token,
                         &proof,
+                        &request_budget,
                         &admission,
                         &*notify,
                     )
@@ -633,6 +650,7 @@ async fn serve_launch(
     client_token: &[u8; TOKEN_BYTES],
     server_token: &[u8; TOKEN_BYTES],
     unverified: &Mutex<bool>,
+    request_budget: &Arc<Semaphore>,
     admission: &Mutex<Admission>,
     notify: &impl Fn(LaunchId, ShellLaunch) -> bool,
 ) -> io::Result<()> {
@@ -642,17 +660,8 @@ async fn serve_launch(
         return Ok(());
     }
     timeout(HANDSHAKE_TIMEOUT, stream.write_all(server_token)).await??;
-    let bytes = timeout(HANDSHAKE_TIMEOUT, async {
-        let size = stream.read_u32().await? as usize;
-        if size > MAX_REQUEST_BYTES {
-            return Err(io::Error::other("term41 message too large"));
-        }
-        let mut bytes = vec![0; size];
-        stream.read_exact(&mut bytes).await?;
-        Ok(bytes)
-    })
-    .await??;
-    let mut reply = launch_request(bytes, admission, notify).await?;
+    let request = timeout(HANDSHAKE_TIMEOUT, read_request(&mut stream, request_budget)).await??;
+    let mut reply = launch_request(request, admission, notify).await?;
     if let LaunchReply::Failed(message) | LaunchReply::PossiblyStarted(message) = &mut reply {
         // JSON can use six bytes for a single control byte.
         let limit = (MAX_REPLY_BYTES - 128) / 6;
@@ -665,8 +674,29 @@ async fn serve_launch(
     timeout(HANDSHAKE_TIMEOUT, stream.write_all(&frame)).await?
 }
 
+async fn read_request(
+    stream: &mut Client,
+    budget: &Arc<Semaphore>,
+) -> io::Result<RequestFrame> {
+    let size = stream.read_u32().await?;
+    if size as usize > MAX_REQUEST_BYTES {
+        return Err(io::Error::other("term41 message too large"));
+    }
+    let reservation = budget
+        .clone()
+        .acquire_many_owned(size)
+        .await
+        .map_err(io::Error::other)?;
+    let mut frame = RequestFrame {
+        bytes: vec![0; size as usize],
+        _reservation: reservation,
+    };
+    stream.read_exact(&mut frame.bytes).await?;
+    Ok(frame)
+}
+
 async fn launch_request(
-    bytes: Vec<u8>,
+    request: RequestFrame,
     admission: &Mutex<Admission>,
     notify: &impl Fn(LaunchId, ShellLaunch) -> bool,
 ) -> io::Result<LaunchReply> {
@@ -681,9 +711,9 @@ async fn launch_request(
             state.shutdown.clone().notified_owned(),
         )
     };
-    let mut decoding = tokio::task::spawn_blocking(move || {
-        serde_json::from_slice::<WireLaunch<ShellLaunch>>(&bytes)
-    });
+    // A running blocking task cannot be aborted. Keep its reservation with the
+    // frame.
+    let mut decoding = tokio::task::spawn_blocking(move || request.decode());
     let launch = tokio::select! {
         biased;
         _ = shutdown => {
@@ -1318,6 +1348,61 @@ mod tests {
     }
 
     #[test]
+    fn stalled_request_releases_its_reservation_on_timeout_or_cancellation() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            const SIZE: u32 = 8;
+            let budget = Arc::new(Semaphore::new(SIZE as usize));
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let addr = listener.local_addr().unwrap();
+            for cancel in [false, true] {
+                let mut client = Client::connect(addr).await.unwrap();
+                let (mut stream, _) = listener.accept().await.unwrap();
+                client.write_u32(SIZE).await.unwrap();
+                {
+                    let read = read_request(&mut stream, &budget);
+                    tokio::pin!(read);
+                    timeout(HANDSHAKE_TIMEOUT, async {
+                        tokio::select! {
+                            _ = &mut read => panic!("the client only sent the size"),
+                            _ = async {
+                                while budget.available_permits() != 0 {
+                                    tokio::task::yield_now().await;
+                                }
+                            } => {}
+                        }
+                    })
+                    .await
+                    .expect("the stalled request never reserved its bytes");
+
+                    let mut next_client = Client::connect(addr).await.unwrap();
+                    let (mut next_stream, _) = listener.accept().await.unwrap();
+                    next_client.write_u32(SIZE).await.unwrap();
+                    next_client.write_all(&[0; SIZE as usize]).await.unwrap();
+                    assert!(
+                        timeout(
+                            Duration::from_millis(25),
+                            read_request(&mut next_stream, &budget)
+                        )
+                        .await
+                        .is_err(),
+                        "a second frame exceeded the budget"
+                    );
+                    if !cancel {
+                        assert!(timeout(Duration::from_millis(25), read).await.is_err());
+                    }
+                }
+                assert_eq!(budget.available_permits(), SIZE as usize);
+            }
+        });
+    }
+
+    #[test]
     fn delayed_launch_decoding_is_bounded_by_deadline_and_shutdown() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -1333,6 +1418,8 @@ mod tests {
                 let _ = blocked.recv();
             });
             waiting.await.unwrap();
+            let bytes = serde_json::to_vec(&launch(1).wire_request()).unwrap();
+            let budget = Arc::new(Semaphore::new(2 * bytes.len()));
             for shutdown in [false, true] {
                 let admission = Admission {
                     launch_timeout: if shutdown {
@@ -1346,9 +1433,16 @@ mod tests {
                     admission: Arc::new(Mutex::new(admission)),
                     worker: None,
                 };
-                let bytes = serde_json::to_vec(&launch(1).wire_request()).unwrap();
+                let available = budget.available_permits();
+                let frame = RequestFrame {
+                    bytes: bytes.clone(),
+                    _reservation: budget
+                        .clone()
+                        .try_acquire_many_owned(bytes.len() as u32)
+                        .unwrap(),
+                };
                 let notify = |_, _| panic!("delayed request was admitted");
-                let request = launch_request(bytes, &server.admission, &notify);
+                let request = launch_request(frame, &server.admission, &notify);
                 tokio::pin!(request);
                 if shutdown {
                     std::future::poll_fn(|cx| {
@@ -1356,6 +1450,7 @@ mod tests {
                         std::task::Poll::Ready(())
                     })
                     .await;
+                    assert_eq!(budget.available_permits(), available - bytes.len());
                     assert!(server.close_if_idle());
                 }
                 let reply = timeout(HANDSHAKE_TIMEOUT, request).await.unwrap().unwrap();
@@ -1368,6 +1463,13 @@ mod tests {
             }
             drop(release);
             blocker.await.unwrap();
+            let _reclaimed = timeout(
+                HANDSHAKE_TIMEOUT,
+                budget.acquire_many(2 * bytes.len() as u32),
+            )
+            .await
+            .expect("cancelled decoders retained their frame reservations")
+            .unwrap();
         });
     }
 
