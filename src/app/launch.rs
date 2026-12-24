@@ -1,7 +1,6 @@
 mod sizing;
 
 use std::collections::HashMap;
-#[cfg(any(target_os = "linux", windows, test))]
 use std::ffi::OsString;
 use std::io;
 use std::panic::AssertUnwindSafe;
