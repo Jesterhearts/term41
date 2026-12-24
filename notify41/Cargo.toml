@@ -20,7 +20,8 @@ objc2-foundation         = { version = "0.3.2", default-features = false, featur
 objc2-user-notifications = { version = "0.3.2", default-features = false, features = ["UNNotificationAttachment", "UNNotificationContent", "UNNotificationRequest", "UNNotificationTrigger", "UNUserNotificationCenter", "block2", "std"] }
 
 [target."cfg(windows)".dependencies]
-windows = { version = "0.62.2", features = ["Data_Xml_Dom", "UI_Notifications"] }
+percent-encoding = "2.3.2"
+windows          = { version = "0.62.2", features = ["Data_Xml_Dom", "UI_Notifications"] }
 
 [lints]
 workspace = true

@@ -1,5 +1,7 @@
 use std::path::Path;
 
+use percent_encoding::NON_ALPHANUMERIC;
+use percent_encoding::utf8_percent_encode;
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::UI::Notifications::ToastNotification;
 use windows::UI::Notifications::ToastNotificationManager;
@@ -37,10 +39,21 @@ pub(super) fn show(
         node.AppendChild(&document.CreateTextNode(&text.as_str().into())?)?;
         binding.AppendChild(&node)?;
     }
-    if let Some(path) = icon {
+    if let Some(path) = icon.and_then(Path::to_str) {
+        let path = path
+            .strip_prefix(r"\\?\")
+            .unwrap_or(path)
+            .replace('\\', "/");
+        const ESCAPE: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
+            .remove(b'/')
+            .remove(b':')
+            .remove(b'.')
+            .remove(b'-')
+            .remove(b'_');
+        let uri = format!("file:///{}", utf8_percent_encode(&path, ESCAPE));
         let node = document.CreateElement(&"image".into())?;
         node.SetAttribute(&"placement".into(), &"appLogoOverride".into())?;
-        node.SetAttribute(&"src".into(), &HSTRING::from(path.as_os_str()))?;
+        node.SetAttribute(&"src".into(), &HSTRING::from(uri))?;
         binding.AppendChild(&node)?;
     }
     let toast = ToastNotification::CreateToastNotification(&document)?;
