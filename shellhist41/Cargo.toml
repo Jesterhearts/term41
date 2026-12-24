@@ -9,10 +9,10 @@ thiserror.workspace = true
 utils41             = { path = "../utils41", default-features = false }
 
 [target."cfg(unix)".dependencies]
-rustix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["event", "fs", "process"] }
 
 [target."cfg(windows)".dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Pipes"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Pipes", "Win32_System_Threading"] }
 
 [lints]
 workspace = true

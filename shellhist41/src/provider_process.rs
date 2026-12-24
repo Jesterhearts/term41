@@ -3,9 +3,10 @@ use std::ffi::OsStr;
 use std::io;
 use std::io::Read;
 use std::path::Path;
+use std::process::Child;
+use std::process::ChildStdout;
 use std::process::Command;
 use std::process::Stdio;
-use std::thread;
 use std::time::Duration;
 use std::time::Instant;
 
@@ -29,6 +30,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    let started = Instant::now();
     let program = Path::new(command.as_ref());
     let command_name = program.to_string_lossy().into_owned();
     let program = if program.is_absolute() {
@@ -85,7 +87,8 @@ where
     .map_err(ShellHistoryError::Command)?;
 
     let stdout = child.stdout.take().expect("child stdout is piped");
-    let result = wait_for_command(&mut child, command_name, timeout, stdout);
+    let remaining = timeout.saturating_sub(started.elapsed());
+    let result = wait_for_command(&mut child, command_name, remaining, stdout);
     if result.is_err() {
         let _ = child.kill();
         let _ = child.wait();
@@ -94,10 +97,10 @@ where
 }
 
 fn wait_for_command(
-    child: &mut std::process::Child,
+    child: &mut Child,
     command_name: String,
     timeout: Duration,
-    mut stdout: std::process::ChildStdout,
+    mut stdout: ChildStdout,
 ) -> Result<CommandOutput, ShellHistoryError> {
     let started = Instant::now();
     let timed_out = || ShellHistoryError::CommandTimedOut(command_name.clone());
@@ -114,6 +117,8 @@ fn wait_for_command(
     let mut bytes = Vec::new();
     let mut buf = [0; 16 * 1024];
     let mut eof = false;
+    #[cfg(unix)]
+    let exit_fd = provider_exit_fd(child);
     loop {
         let status = child.try_wait().map_err(ShellHistoryError::Command)?;
         if status.is_some_and(|status| !status.success()) {
@@ -128,7 +133,10 @@ fn wait_for_command(
             .ok_or_else(timed_out)?;
         if !eof {
             match read_provider_stdout(&mut stdout, &mut buf) {
-                Ok(0) => eof = true,
+                Ok(0) => {
+                    eof = true;
+                    continue;
+                }
                 Ok(n) if bytes.len() as u64 + n as u64 <= MAX_HISTORY_BYTES => {
                     bytes.extend_from_slice(&buf[..n]);
                     continue;
@@ -143,13 +151,114 @@ fn wait_for_command(
                 Err(error) => return Err(ShellHistoryError::Command(error)),
             }
         }
-        thread::sleep(CHILD_POLL_INTERVAL.min(remaining));
+        // Reading a descendant's inherited pipe and waiting for the direct
+        // child share a deadline. Stop polling either source once it finishes.
+        #[cfg(unix)]
+        let ready = wait_for_provider_activity(
+            (!eof).then_some(&stdout),
+            exit_fd.as_ref().filter(|_| status.is_none()),
+            status.is_some(),
+            remaining,
+        );
+        #[cfg(windows)]
+        let ready = wait_for_provider_activity(child, eof, status.is_some(), remaining);
+        match ready {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(ShellHistoryError::Command(error)),
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn provider_exit_fd(child: &Child) -> Option<std::os::fd::OwnedFd> {
+    use rustix::process::Pid;
+    use rustix::process::PidfdFlags;
+    use rustix::process::pidfd_open;
+
+    // The child has not been reaped, so its PID still identifies this process.
+    let pid = Pid::from_child(child);
+    pidfd_open(pid, PidfdFlags::empty()).ok()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn provider_exit_fd(_child: &Child) -> Option<std::os::fd::OwnedFd> {
+    None
+}
+
+#[cfg(unix)]
+fn wait_for_provider_activity(
+    stdout: Option<&ChildStdout>,
+    exit_fd: Option<&std::os::fd::OwnedFd>,
+    exited: bool,
+    remaining: Duration,
+) -> io::Result<()> {
+    use rustix::event::PollFd;
+    use rustix::event::PollFlags;
+    use rustix::event::Timespec;
+    use rustix::event::poll;
+
+    // Older kernels and restricted environments may not provide a pidfd.
+    let delay = if exited || exit_fd.is_some() {
+        // Some Unix systems only accept signed millisecond poll timeouts.
+        remaining.min(Duration::from_millis(i32::MAX as u64))
+    } else {
+        CHILD_POLL_INTERVAL.min(remaining)
+    };
+    let timeout = Timespec {
+        tv_sec: delay.as_secs() as i64,
+        tv_nsec: delay.subsec_nanos().into(),
+    };
+    let stdout = stdout.map(|pipe| PollFd::new(pipe, PollFlags::IN));
+    let exit = exit_fd.map(|fd| PollFd::new(fd, PollFlags::IN));
+    match (stdout, exit) {
+        (Some(stdout), Some(exit)) => poll(&mut [stdout, exit], Some(&timeout)),
+        (Some(fd), None) | (None, Some(fd)) => poll(&mut [fd], Some(&timeout)),
+        (None, None) => {
+            std::thread::sleep(delay);
+            return Ok(());
+        }
+    }
+    .map(|_| ())
+    .map_err(io::Error::from)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn wait_for_provider_activity(
+    child: &Child,
+    eof: bool,
+    exited: bool,
+    remaining: Duration,
+) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Foundation::WAIT_FAILED;
+    use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+    // The pipe has no readiness event for PeekNamedPipe. While it remains
+    // open, periodically check it even if we are already waiting for exit.
+    let delay = if eof {
+        remaining
+    } else {
+        CHILD_POLL_INTERVAL.min(remaining)
+    };
+    if exited {
+        std::thread::sleep(delay);
+        return Ok(());
+    }
+    let millis = delay.as_nanos().div_ceil(1_000_000);
+    let millis = millis.min((u32::MAX - 1) as u128) as u32;
+    // SAFETY: Child owns the process handle throughout the finite wait.
+    if unsafe { WaitForSingleObject(child.as_raw_handle(), millis) } == WAIT_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
 fn read_provider_stdout(
-    stdout: &mut std::process::ChildStdout,
+    stdout: &mut ChildStdout,
     buf: &mut [u8],
 ) -> io::Result<usize> {
     stdout.read(buf)
@@ -158,7 +267,7 @@ fn read_provider_stdout(
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn read_provider_stdout(
-    stdout: &mut std::process::ChildStdout,
+    stdout: &mut ChildStdout,
     buf: &mut [u8],
 ) -> io::Result<usize> {
     use std::os::windows::io::AsRawHandle;
@@ -226,18 +335,35 @@ mod tests {
 
     #[test]
     fn command_timeout_also_applies_to_stdout_after_child_exits() {
-        let mut child = Command::new("sh")
-            .args(["-c", "(sleep 1) & exit 0"])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdout = child.stdout.take().unwrap();
-        assert!(child.wait().unwrap().success());
-        let error = wait_for_command(
-            &mut child,
-            "sh".to_owned(),
-            Duration::from_millis(50),
-            stdout,
+        let error = run_command(
+            ShellHistoryContext::default(),
+            "sh",
+            ["-c", "sleep 2 & exit 0"],
+            Duration::from_millis(450),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ShellHistoryError::CommandTimedOut(_)));
+    }
+
+    #[test]
+    fn command_failure_is_reported_while_a_descendant_holds_stdout_open() {
+        let error = run_command(
+            ShellHistoryContext::default(),
+            "sh",
+            ["-c", "sleep 2 & exit 1"],
+            Duration::from_millis(450),
+        )
+        .unwrap_err();
+        assert!(matches!(error, ShellHistoryError::CommandFailed(_)));
+    }
+
+    #[test]
+    fn command_timeout_also_applies_to_child_exit_after_stdout_closes() {
+        let error = run_command(
+            ShellHistoryContext::default(),
+            "sh",
+            ["-c", "exec >&-; exec sleep 5"],
+            Duration::from_millis(100),
         )
         .unwrap_err();
         assert!(matches!(error, ShellHistoryError::CommandTimedOut(_)));

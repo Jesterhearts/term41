@@ -36,14 +36,19 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   __term41_percent_encode_path() {
     local __term41_input=$1
     local LC_ALL=C
+    if [[ $__term41_input != *[!A-Za-z0-9._~/-]* ]]; then
+      __term41_encoded=$__term41_input
+      return
+    fi
     local __term41_len=${#__term41_input}
     local __term41_offset __term41_chunk __term41_chunk_len
     local __term41_output __term41_i __term41_char __term41_hex
-    # Stream bounded chunks so each append copies at most one chunk's output.
+    local -a __term41_chunks=()
+    # Encode in bounded chunks, then join once into the caller's local variable.
     for ((__term41_offset = 0; __term41_offset < __term41_len; __term41_offset += 128)); do
       __term41_chunk=${__term41_input:__term41_offset:128}
       if [[ $__term41_chunk != *[!A-Za-z0-9._~/-]* ]]; then
-        printf '%s' "$__term41_chunk"
+        __term41_chunks+=("$__term41_chunk")
         continue
       fi
       __term41_output=
@@ -60,17 +65,20 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
             ;;
         esac
       done
-      printf '%s' "$__term41_output"
+      __term41_chunks+=("$__term41_output")
     done
+    builtin printf -v __term41_encoded '%s' "${__term41_chunks[@]}"
   }
 
   __term41_emit_cwd() {
     local __term41_logical=${PWD:-}
+    local __term41_encoded=
     if [[ $OSTYPE == msys* && -n $__term41_logical ]]; then
       __term41_logical="/$(/usr/bin/cygpath -m -- "$__term41_logical")"
     fi
     if [ -n "$__term41_logical" ]; then
-      printf '\033]7;file://localhost%s\007' "$(__term41_percent_encode_path "$__term41_logical")"
+      __term41_percent_encode_path "$__term41_logical"
+      printf '\033]7;file://localhost%s\007' "$__term41_encoded"
     fi
     local __term41_physical
     # Bash's builtin can re-resolve the cached logical path after a link swap.
@@ -91,11 +99,15 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
       if [[ $OSTYPE == msys* ]]; then
         __term41_physical="/$(/usr/bin/cygpath -m -- "$__term41_physical")"
       fi
-      printf '\033]133;P;file://localhost%s\007' "$(__term41_percent_encode_path "$__term41_physical")"
+      if [[ $__term41_physical != "$__term41_logical" ]]; then
+        __term41_percent_encode_path "$__term41_physical"
+      fi
+      printf '\033]133;P;file://localhost%s\007' "$__term41_encoded"
     fi
   }
 
   __term41_emit_history() {
+    local __term41_encoded
     if [[ ${HISTFILE:-} == /dev/null || ${HISTFILE:-} -ef /dev/null ]]; then
       printf '\033]133;H;disabled\007'
       return
@@ -108,7 +120,8 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
         fi
         if [[ $__term41_atuin == /* ]] &&
            { [[ $OSTYPE != msys* ]] || __term41_atuin="/$(/usr/bin/cygpath -am -- "$__term41_atuin")"; }; then
-          printf '\033]133;H;atuin;file://localhost%s\007' "$(__term41_percent_encode_path "$__term41_atuin")"
+          __term41_percent_encode_path "$__term41_atuin"
+          printf '\033]133;H;atuin;file://localhost%s\007' "$__term41_encoded"
           return
         fi
       fi
@@ -144,7 +157,8 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
     if [[ -n $__term41_marker && $__term41_marker != '#' ]]; then
       printf -v __term41_history_format '%s=%02X' "$__term41_history_format" "'$__term41_marker"
     fi
-    printf '\033]133;H;%s;file://localhost%s\007' "$__term41_history_format" "$(__term41_percent_encode_path "$__term41_history")"
+    __term41_percent_encode_path "$__term41_history"
+    printf '\033]133;H;%s;file://localhost%s\007' "$__term41_history_format" "$__term41_encoded"
   }
 
   __term41_prompt_command() {
@@ -252,14 +266,15 @@ if [ -z "${__TERM41_SHELL_INTEGRATION_INSTALLED:-}" ]; then
   }
 
   __term41_bash_history_start() {
-    local __term41_entry
+    local __term41_entry __term41_encoded
     local LC_ALL=C
     if [[ -n ${HISTIGNORE:-} ]]; then
       __term41_emit_osc133 'C;term41=;bash-history-filtered'
     elif __term41_entry=$(HISTTIMEFORMAT= builtin history 1 && printf .) &&
          [[ ${__term41_entry%$'\n.'} =~ ^[[:space:]]*[0-9]+[[:space:]][[:space:]](.*)$ ]] &&
          (( ${#BASH_REMATCH[1]} <= 8192 )); then
-      printf '\033]133;C;term41=;bash-history=%s\007' "$(__term41_percent_encode_path "${BASH_REMATCH[1]}")"
+      __term41_percent_encode_path "${BASH_REMATCH[1]}"
+      printf '\033]133;C;term41=;bash-history=%s\007' "$__term41_encoded"
     else
       __term41_emit_osc133 'C;term41=;bash-history-unknown'
     fi
@@ -1216,6 +1231,68 @@ type -t __term41_prompt_command"#,
             .collect();
         assert_eq!(completed, ["D;0", "D;1"]);
     }
+    #[cfg(unix)]
+    #[test]
+    fn bash_encodes_prompt_paths_in_place_and_reuses_equal_cwd_paths() {
+        let root = create_temp_dir().unwrap();
+        fs::create_dir(root.join("work %")).unwrap();
+        std::os::unix::fs::symlink("work %", root.join("link %")).unwrap();
+        let hook = write_hook(&root, "term41.bash", BASH_HOOK, "local").unwrap();
+        let script = r#"
+            set -eu
+            . "$1"
+            definition=$(declare -f __term41_percent_encode_path)
+            eval "${definition/__term41_percent_encode_path/__term41_original_encoder}"
+            calls=0
+            __term41_percent_encode_path() {
+              calls=$((calls + 1))
+              __term41_original_encoder "$@"
+            }
+
+            cd -- './work %'
+            HISTFILE=/dev/null
+            __term41_emit_cwd
+            [[ $calls == 1 ]]
+
+            cd -- '../link %'
+            set -o history
+            HISTFILE='history %' HISTSIZE=100 HISTFILESIZE=100 HISTTIMEFORMAT=
+            __term41_emit_cwd
+            [[ $calls == 4 ]]
+            unset HISTFILE
+        "#;
+        let output = std::process::Command::new("bash")
+            .args(["--noprofile", "--norc", "-c", script, "bash"])
+            .arg(hook)
+            .current_dir(&root)
+            .env_remove("BASH_ENV")
+            .env_remove("__TERM41_SHELL_INTEGRATION_INSTALLED")
+            .env_remove("ATUIN_SESSION")
+            .env_remove("ATUIN_HISTORY_ID")
+            .env_remove("histchars")
+            .output()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(output.status.success(), "{output:?}");
+
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let markers: Vec<_> = stdout.split_terminator('\x07').collect();
+        assert_eq!(markers.len(), 6, "{stdout:?}");
+        let logical = markers[0].strip_prefix("\x1b]7;file://localhost").unwrap();
+        assert!(logical.ends_with("/work%20%25"));
+        assert_eq!(markers[1], "\x1b]133;H;term41=local;disabled");
+        assert_eq!(
+            markers[2],
+            format!("\x1b]133;P;term41=local;file://localhost{logical}")
+        );
+        assert!(markers[3].ends_with("/link%20%25"), "{stdout:?}");
+        assert_eq!(
+            markers[4],
+            format!("\x1b]133;H;term41=local;bash;file://localhost{logical}/history%20%25")
+        );
+        assert_eq!(markers[5], markers[2]);
+    }
+
     #[cfg(unix)]
     #[test]
     #[ignore = "requires Bash on PATH; run the shell integration tests explicitly"]
