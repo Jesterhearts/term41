@@ -47,9 +47,42 @@ const START_WORKER: u8 = b'\n';
 const WORKER_ARG: &str = "--internal-lua-worker";
 const WORKER_DEADLINE: Duration = Duration::from_secs(3);
 const IDLE_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
-const MAX_MESSAGE_BYTES: u64 = 128 * 1024;
+const MAX_MESSAGE_BYTES: usize = 128 * 1024;
 
 type TimedReply = io::Result<(AsyncInstant, Option<ScriptOutput>)>;
+
+struct InputFrame(Vec<u8>);
+
+impl InputFrame {
+    fn encode(input: &ScriptInput) -> serde_json::Result<Self> {
+        let mut frame = Self(Vec::new());
+        serde_json::to_writer(&mut frame, input)?;
+        frame.0.push(b'\n');
+        Ok(frame)
+    }
+}
+
+impl Write for InputFrame {
+    fn write(
+        &mut self,
+        bytes: &[u8],
+    ) -> io::Result<usize> {
+        // The frame limit includes the newline. Limit the encoded bytes as
+        // they are written, since JSON escaping can grow a short input.
+        if bytes.len() + self.0.len() >= MAX_MESSAGE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "Lua worker snapshot exceeds the 128 KiB frame limit",
+            ));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 pub(super) trait Updates {
     async fn recv(&mut self) -> Option<ScriptInput>;
@@ -120,6 +153,7 @@ pub(super) async fn supervise_async(
     report: &impl Fn(ScriptOutput),
     input_consumed: &impl Fn(),
 ) -> io::Result<()> {
+    validate_source_length(source.len())?;
     let executable = executable.to_owned();
     let script_path = script_path.to_owned();
     let mut child =
@@ -212,17 +246,15 @@ async fn supervise_pipes(
 async fn write_inputs(
     mut input: ChildStdin,
     source: String,
-    requests: &mut pipe::Receiver<ScriptInput>,
+    requests: &mut pipe::Receiver<Arc<InputFrame>>,
 ) -> io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let length = u32::try_from(source.len()).map_err(io::Error::other)?;
     input.write_u32_le(length).await?;
     input.write_all(source.as_bytes()).await?;
     input.flush().await?;
-    while let Some(message) = requests.recv().await {
-        let mut bytes = serde_json::to_vec(&message)?;
-        bytes.push(b'\n');
-        input.write_all(&bytes).await?;
+    while let Some(frame) = requests.recv().await {
+        input.write_all(&frame.0).await?;
         input.flush().await?;
     }
     Ok(())
@@ -239,7 +271,7 @@ async fn read_outputs(
     loop {
         line.clear();
         let count = (&mut output)
-            .take(MAX_MESSAGE_BYTES + 1)
+            .take(MAX_MESSAGE_BYTES as u64 + 1)
             .read_until(b'\n', &mut line)
             .await?;
         if count == 0 {
@@ -261,17 +293,18 @@ async fn read_outputs(
 
 async fn supervise_channels(
     mut updates: impl Updates,
-    input_tx: &pipe::Sender<ScriptInput>,
+    input_tx: &pipe::Sender<Arc<InputFrame>>,
     output_rx: &mut pipe::Receiver<TimedReply>,
     report: &impl Fn(ScriptOutput),
     input_consumed: &impl Fn(),
 ) -> io::Result<()> {
     let mut next = None;
-    let mut last_input: Option<ScriptInput> = None;
+    let mut last_frame: Option<Arc<InputFrame>> = None;
     let mut next_periodic_update = None;
     let mut deadline = None;
     loop {
-        let can_send = deadline.is_none() && next.is_some();
+        let periodic_due = next_periodic_update.is_some_and(|at| at <= AsyncInstant::now());
+        let can_send = deadline.is_none() && (next.is_some() || periodic_due);
         let wake_at = deadline.or(next_periodic_update.filter(|_| !can_send));
         tokio::select! {
             biased;
@@ -298,7 +331,6 @@ async fn supervise_channels(
                 if deadline.is_some() {
                     return Err(worker_timeout());
                 }
-                next.clone_from(&last_input);
             }
             permit = input_tx.reserve(), if can_send => {
                 // Prefer the latest snapshot if it arrived while the worker
@@ -310,17 +342,35 @@ async fn supervise_channels(
                     io::ErrorKind::BrokenPipe,
                     "Lua worker input channel closed",
                 ))?;
-                let input = next.take().unwrap();
+                let frame = if let Some(input) = next.take() {
+                    match InputFrame::encode(&input) {
+                        Ok(frame) => Arc::new(frame),
+                        Err(error) => {
+                            // The previous frame describes an older snapshot.
+                            // Wait for a new one rather than replaying stale input.
+                            next_periodic_update = None;
+                            report(ScriptOutput {
+                                tab_id: input.tab_id,
+                                generation: input.generation,
+                                error: Some(error.to_string()),
+                                ..ScriptOutput::default()
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    Arc::clone(last_frame.as_ref().expect("periodic update has an input frame"))
+                };
                 let now = AsyncInstant::now();
-                permit.send(input.clone());
+                permit.send(Arc::clone(&frame));
                 // The first request loads the script. Run its first update
                 // immediately after it finishes loading.
-                next_periodic_update = Some(if last_input.is_none() {
+                next_periodic_update = Some(if last_frame.is_none() {
                     now
                 } else {
                     now + IDLE_UPDATE_INTERVAL
                 });
-                last_input = Some(input);
+                last_frame = Some(frame);
                 deadline = Some(now + WORKER_DEADLINE);
             }
             input = updates.recv() => {
@@ -364,6 +414,17 @@ fn worker_timeout() -> io::Error {
 }
 
 #[cfg(test)]
+fn decode_input_frame(frame: &InputFrame) -> ScriptInput {
+    let mut input = None;
+    read_messages(frame.0.as_slice(), |_, snapshot| {
+        input = Some(snapshot);
+        false
+    })
+    .unwrap();
+    input.unwrap()
+}
+
+#[cfg(test)]
 #[tokio::test(start_paused = true)]
 async fn lua_execution_budget_starts_with_the_first_forwarded_snapshot() {
     let (send_update, updates) = pipe::channel(1);
@@ -383,7 +444,8 @@ async fn lua_execution_budget_starts_with_the_first_forwarded_snapshot() {
         assert!(!consumed.get());
         assert!(worker_inputs.is_empty());
         send_update.send(ScriptInput::default()).await.unwrap();
-        assert_eq!(worker_inputs.recv().await.unwrap(), ScriptInput::default());
+        let frame = worker_inputs.recv().await.unwrap();
+        assert_eq!(decode_input_frame(&frame), ScriptInput::default());
         assert!(consumed.get());
         send_reply
             .try_send(Ok((AsyncInstant::now(), None)))
@@ -418,20 +480,24 @@ async fn periodic_lua_calls_get_a_full_budget_after_idle() {
                 .try_send(Ok((AsyncInstant::now(), Some(ScriptOutput::default()))))
                 .unwrap();
         };
-        assert_eq!(worker_inputs.recv().await.unwrap(), initial);
+        let frame = worker_inputs.recv().await.unwrap();
+        assert_eq!(decode_input_frame(&frame), initial);
         reply();
         let after_load = AsyncInstant::now();
-        assert_eq!(worker_inputs.recv().await.unwrap(), initial);
+        assert!(Arc::ptr_eq(&worker_inputs.recv().await.unwrap(), &frame));
         assert_eq!(AsyncInstant::now(), after_load);
         reply();
-        assert_eq!(worker_inputs.recv().await.unwrap(), initial);
+        assert!(Arc::ptr_eq(&worker_inputs.recv().await.unwrap(), &frame));
         assert!(AsyncInstant::now() >= after_load + IDLE_UPDATE_INTERVAL);
 
         send_update.try_send(changed.clone()).unwrap();
         tokio::time::sleep(WORKER_DEADLINE - Duration::from_millis(500)).await;
         assert!(worker_inputs.is_empty());
         reply();
-        assert_eq!(worker_inputs.recv().await.unwrap(), changed);
+        assert_eq!(
+            decode_input_frame(&worker_inputs.recv().await.unwrap()),
+            changed
+        );
         send_reply
             .try_send(Ok((AsyncInstant::now(), None)))
             .unwrap();
@@ -443,6 +509,72 @@ async fn periodic_lua_calls_get_a_full_budget_after_idle() {
     .unwrap();
     result.unwrap();
     assert_eq!(report_count.get(), 3);
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn an_oversized_snapshot_does_not_stop_the_worker_or_replay_stale_input() {
+    use std::cell::RefCell;
+
+    let (send_update, updates) = pipe::channel(1);
+    let (input_tx, mut worker_inputs) = pipe::channel(1);
+    let (send_reply, mut replies) = pipe::channel(1);
+    let reported = RefCell::new(Vec::new());
+    let report = |output| reported.borrow_mut().push(output);
+    let supervisor = supervise_channels(updates, &input_tx, &mut replies, &report, &|| {});
+
+    let worker = async {
+        let initial = ScriptInput::default();
+        send_update.try_send(initial.clone()).unwrap();
+        let frame = worker_inputs.recv().await.unwrap();
+        assert_eq!(decode_input_frame(&frame), initial);
+        let reply = || {
+            send_reply
+                .try_send(Ok((AsyncInstant::now(), Some(ScriptOutput::default()))))
+                .unwrap();
+        };
+        reply();
+        assert!(Arc::ptr_eq(&worker_inputs.recv().await.unwrap(), &frame));
+        reply();
+
+        let mut rejected = ScriptInput {
+            generation: 1,
+            tab_title: Some(String::new()),
+            ..initial
+        };
+        let overhead = InputFrame::encode(&rejected).unwrap().0.len();
+        let text = rejected.tab_title.as_mut().unwrap();
+        text.push_str(&"\0".repeat((MAX_MESSAGE_BYTES - overhead) / 6));
+        text.push_str(&"a".repeat((MAX_MESSAGE_BYTES - overhead) % 6));
+        let mut valid = rejected.clone();
+        valid.generation = 2;
+        rejected.tab_title.as_mut().unwrap().push('a');
+        send_update.try_send(rejected).unwrap();
+        tokio::time::sleep(WORKER_DEADLINE * 2).await;
+        assert!(worker_inputs.is_empty());
+        assert!(reported.borrow().iter().any(|output: &ScriptOutput| {
+            output.generation == 1
+                && output
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("frame limit"))
+        }));
+
+        send_update.try_send(valid.clone()).unwrap();
+        let frame = worker_inputs.recv().await.unwrap();
+        assert_eq!(frame.0.len(), MAX_MESSAGE_BYTES);
+        assert_eq!(decode_input_frame(&frame), valid);
+        send_reply
+            .try_send(Ok((AsyncInstant::now(), None)))
+            .unwrap();
+    };
+
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(supervisor, worker)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
 }
 
 #[cfg(test)]
@@ -527,6 +659,27 @@ mod pipe_tests {
         fs::write(&executable, format!("#!/bin/sh\n{body}\n")).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         executable
+    }
+
+    #[test]
+    fn supervision_rejects_oversized_source_before_starting_the_worker() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_send, updates) = mpsc::channel();
+        let error = supervise(
+            &directory.path().join("missing-worker"),
+            Path::new("test.lua"),
+            " ".repeat(super::super::MAX_SCRIPT_SOURCE_BYTES + 1),
+            ScriptPermissions::default(),
+            &updates,
+            &|_| panic!("unexpected script output"),
+            &|| {},
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("script exceeds the source size limit")
+        );
     }
 
     #[test]
@@ -742,15 +895,20 @@ fn read_source(mut input: impl Read) -> io::Result<String> {
     let mut length = [0; 4];
     input.read_exact(&mut length)?;
     let length = u32::from_le_bytes(length) as usize;
+    validate_source_length(length)?;
+    let mut source = vec![0; length];
+    input.read_exact(&mut source)?;
+    String::from_utf8(source).map_err(io::Error::other)
+}
+
+fn validate_source_length(length: usize) -> io::Result<()> {
     if length > super::MAX_SCRIPT_SOURCE_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "script exceeds the source size limit",
         ));
     }
-    let mut source = vec![0; length];
-    input.read_exact(&mut source)?;
-    String::from_utf8(source).map_err(io::Error::other)
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -800,7 +958,7 @@ fn read_messages<T: DeserializeOwned>(
     loop {
         line.clear();
         let count = (&mut reader)
-            .take(MAX_MESSAGE_BYTES + 1)
+            .take(MAX_MESSAGE_BYTES as u64 + 1)
             .read_until(b'\n', &mut line)?;
         if count == 0 {
             return Ok(());
@@ -815,7 +973,7 @@ fn read_messages<T: DeserializeOwned>(
 }
 
 fn validate_frame(line: &[u8]) -> io::Result<()> {
-    if line.len() as u64 > MAX_MESSAGE_BYTES || line.last() != Some(&b'\n') {
+    if line.len() > MAX_MESSAGE_BYTES || line.last() != Some(&b'\n') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid Lua worker frame length",
