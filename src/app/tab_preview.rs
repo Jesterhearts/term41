@@ -205,7 +205,7 @@ impl TabDragState {
     pub(super) fn update_desktop_tab_drag(
         &mut self,
         event_loop: &ActiveEventLoop,
-        windows: &WindowTable,
+        windows: &mut WindowTable,
         #[cfg(target_os = "linux")] x11: &mut X11State,
         id: WindowId,
         overlapping_bar: Option<DropTarget>,
@@ -270,14 +270,14 @@ impl TabDragState {
             .as_mut()
             .unwrap();
         if cursors.showing_window != Some(showing_window)
-            && let Some(window) = &windows.windows[&id].window
+            && let Some(host) = windows.by_id_mut(id)
         {
             let cursor = if showing_window {
                 &cursors.window_cursor
             } else {
                 &cursors.tab_cursor
             };
-            window.set_cursor(cursor.clone());
+            host.set_tab_drag_cursor(cursor.clone());
             cursors.showing_window = Some(showing_window);
         }
     }

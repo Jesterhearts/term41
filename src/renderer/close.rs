@@ -4,7 +4,10 @@ use super::RenderHost;
 use super::tab_ui::other_tab_ids;
 use super::tab_ui::window_close_needs_confirmation;
 use crate::app_events::WindowLifecycleEvent;
+use crate::window_host::CloseMessage;
 use crate::window_host::TabId;
+#[cfg(test)]
+use crate::window_host::TabLifecycleMessage;
 use crate::window_host::TabRecordingClose;
 use crate::window_host::WindowMessage;
 
@@ -92,7 +95,9 @@ impl RenderHost {
         }
         self.close.waiting_for_recordings = true;
         self.proxy
-            .send_event(WindowMessage::FinalizeTabRecordings(close));
+            .send_event(WindowMessage::Close(CloseMessage::FinalizeTabRecordings(
+                close,
+            )));
     }
 
     fn cancel_tab_closures(
@@ -100,7 +105,7 @@ impl RenderHost {
         tabs: Vec<TabId>,
     ) {
         self.proxy
-            .send_event(WindowMessage::CancelTabClosures(tabs));
+            .send_event(WindowMessage::Close(CloseMessage::CancelTabClosures(tabs)));
         self.sync_active_input_tab();
     }
 
@@ -116,10 +121,11 @@ impl RenderHost {
         }
         if self.confirm_close_sessions(confirmed) {
             self.close.waiting_for_recordings = true;
-            self.proxy
-                .send_event(WindowMessage::FinalizeRecordingsBeforeClose {
+            self.proxy.send_event(WindowMessage::Close(
+                CloseMessage::FinalizeWindowRecordings {
                     tabs: self.tabs.iter().map(|tab| tab.id).collect(),
-                });
+                },
+            ));
         }
     }
 
@@ -137,7 +143,9 @@ impl RenderHost {
         self.close.waiting_for_confirmation = needs_confirmation;
         if needs_confirmation {
             self.proxy
-                .send_event(WindowMessage::ShowCloseWindowConfirmation(live_tabs));
+                .send_event(WindowMessage::Close(CloseMessage::ShowWindowConfirmation(
+                    live_tabs,
+                )));
         }
         !needs_confirmation
     }
@@ -245,9 +253,10 @@ impl RenderHost {
     ) {
         if self.confirm_close_sessions(confirmed) {
             self.close.quit = Some(QuitReview::Recordings);
-            self.proxy.send_event(WindowMessage::ReviewQuitRecordings(
-                self.tabs.iter().map(|tab| tab.id).collect(),
-            ));
+            self.proxy
+                .send_event(WindowMessage::Close(CloseMessage::ReviewQuitRecordings(
+                    self.tabs.iter().map(|tab| tab.id).collect(),
+                )));
         }
     }
 
@@ -278,9 +287,10 @@ impl RenderHost {
         if self.close.quit == Some(QuitReview::Approved) {
             self.close.quit = Some(QuitReview::Committed);
             self.close.waiting_for_recordings = true;
-            self.proxy.send_event(WindowMessage::FinalizeQuitRecordings(
-                self.tabs.iter().map(|tab| tab.id).collect(),
-            ));
+            self.proxy
+                .send_event(WindowMessage::Close(CloseMessage::FinalizeQuitRecordings(
+                    self.tabs.iter().map(|tab| tab.id).collect(),
+                )));
         }
     }
 }
@@ -343,7 +353,9 @@ mod tests {
         renderer.handle_render_event(&RenderEvent::CloseTab(closing));
         let Ok(AppEvent::Window(
             _,
-            finalize @ WindowMessage::FinalizeTabRecordings(TabRecordingClose::Tab(id)),
+            finalize @ WindowMessage::Close(CloseMessage::FinalizeTabRecordings(
+                TabRecordingClose::Tab(id),
+            )),
         )) = messages.try_recv()
         else {
             panic!("expected the window to finalize the closing tab's recording");
@@ -370,21 +382,27 @@ mod tests {
         assert!(!renderer.should_exit);
         assert!(matches!(
             messages.try_recv(),
-            Ok(AppEvent::Window(_, WindowMessage::RemoveInputEndpoint(id))) if id == closing
+            Ok(AppEvent::Window(_, WindowMessage::Tab(TabLifecycleMessage::Remove(id)))) if id == closing
         ));
         let review = messages
             .try_iter()
             .find_map(|event| match event {
-                AppEvent::Window(_, review @ WindowMessage::ReviewQuitRecordings(_)) => {
-                    Some(review)
-                }
-                AppEvent::Window(_, WindowMessage::ShowCloseWindowConfirmation(_)) => {
+                AppEvent::Window(
+                    _,
+                    review @ WindowMessage::Close(CloseMessage::ReviewQuitRecordings(_)),
+                ) => Some(review),
+                AppEvent::Window(
+                    _,
+                    WindowMessage::Close(CloseMessage::ShowWindowConfirmation(_)),
+                ) => {
                     panic!("Quit reviewed the closing tab before it was removed");
                 }
                 _ => None,
             })
             .expect("expected a recording review for the remaining tab");
-        assert!(matches!(&review, WindowMessage::ReviewQuitRecordings(tabs) if tabs == &[keep]));
+        assert!(
+            matches!(&review, WindowMessage::Close(CloseMessage::ReviewQuitRecordings(tabs)) if tabs == &[keep])
+        );
         window.handle_message(review).unwrap();
         renderer.drain_render_events();
         assert!(matches!(
@@ -398,7 +416,7 @@ mod tests {
         renderer.handle_render_event(&RenderEvent::CommitQuitWindow);
         assert!(matches!(
             messages.try_recv(),
-            Ok(AppEvent::Window(_, WindowMessage::FinalizeQuitRecordings(tabs))) if tabs == [keep]
+            Ok(AppEvent::Window(_, WindowMessage::Close(CloseMessage::FinalizeQuitRecordings(tabs)))) if tabs == [keep]
         ));
     }
 
@@ -409,7 +427,7 @@ mod tests {
         renderer.request_close_window(None);
         assert!(matches!(
             messages.try_recv(),
-            Ok(AppEvent::Window(_, WindowMessage::ShowCloseWindowConfirmation(tabs))) if tabs == ids
+            Ok(AppEvent::Window(_, WindowMessage::Close(CloseMessage::ShowWindowConfirmation(tabs)))) if tabs == ids
         ));
         renderer.handle_render_event(&RenderEvent::ReviewQuitWindow);
         assert!(messages.try_recv().is_err());
@@ -432,7 +450,7 @@ mod tests {
         renderer.handle_render_event(&RenderEvent::ReviewQuitWindow);
         assert!(matches!(
             messages.try_recv(),
-            Ok(AppEvent::Window(_, WindowMessage::ShowCloseWindowConfirmation(tabs))) if tabs == ids
+            Ok(AppEvent::Window(_, WindowMessage::Close(CloseMessage::ShowWindowConfirmation(tabs)))) if tabs == ids
         ));
     }
 }

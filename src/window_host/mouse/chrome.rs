@@ -17,7 +17,6 @@ use crate::renderer;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabReorderDestination;
 use crate::window_host::InputState;
-use crate::window_host::LayoutMetrics;
 use crate::window_host::ModalInput;
 use crate::window_host::TabDrag;
 use crate::window_host::TabId;
@@ -25,9 +24,10 @@ use crate::window_host::WindowButton;
 use crate::window_host::WindowHost;
 use crate::window_host::WindowMetrics;
 use crate::window_host::command_editor_view_open_for_input_tab;
-use crate::window_host::layout_snapshot;
-use crate::window_host::send;
-use crate::window_host::update_tab_context_menu;
+use crate::window_host::geometry::LayoutMetrics;
+use crate::window_host::interaction::layout_snapshot;
+use crate::window_host::interaction::send;
+use crate::window_host::interaction::update_tab_context_menu;
 use crate::window_host::window_is_expanded;
 
 const MULTI_CLICK_WINDOW: Duration = Duration::from_millis(400);
@@ -167,7 +167,7 @@ pub(super) fn in_drop_bar(
     (x, y): (f64, f64),
 ) -> bool {
     (0.0..f64::from(window_size.0)).contains(&x)
-        && (0.0..f64::from(renderer41::layout::tab_bar_height(layout.cell_height))).contains(&y)
+        && (0.0..f64::from(layout.tab_bar_height())).contains(&y)
 }
 
 pub(crate) fn tab_drop_before(
@@ -220,16 +220,22 @@ fn resize_direction_at(
     }
 }
 
-pub(in crate::window_host) fn update_pointer(host: &WindowHost) {
+pub(in crate::window_host) fn update_pointer(host: &mut WindowHost) {
     let chrome = capture_pointer_chrome(host);
-    let hit = chrome.modal.is_none().then(|| pointer_hit_at(host, chrome));
-    update_pointer_for_hit(host, hit, chrome.in_tab_bar);
+    let (hit, icon) = if chrome.modal.is_none() {
+        let (hit, icon) = pointer_hit_at(host, chrome);
+        (Some(hit), icon)
+    } else {
+        (None, Default::default())
+    };
+    update_pointer_for_hit(host, hit, chrome.in_tab_bar, icon);
 }
 
 pub(super) fn update_pointer_for_hit(
-    host: &WindowHost,
+    host: &mut WindowHost,
     hit: Option<PointerHit>,
     in_tab_bar: bool,
+    terminal_icon: winit::window::CursorIcon,
 ) {
     #[cfg(target_os = "macos")]
     let direction: Option<winit::window::ResizeDirection> = None;
@@ -241,20 +247,12 @@ pub(super) fn update_pointer_for_hit(
         .and_then(|_| resize_direction_at(host.mouse.pos, host.metrics.window_size));
     let icon = if let Some(direction) = direction {
         direction.into()
-    } else if matches!(hit, Some(PointerHit::Other))
-        && !in_tab_bar
-        && let Some(tab) = host.input.active_tab
-        && let Some(target) = host.input.endpoints.get(&tab)
-    {
-        target.terminal.lock().modes.pointer
+    } else if matches!(hit, Some(PointerHit::Other)) && !in_tab_bar {
+        terminal_icon
     } else {
         winit::window::CursorIcon::Default
     };
-    #[cfg(test)]
-    host.mouse.last_cursor.set(Some(icon));
-    if let Some(window) = &host.window {
-        window.set_cursor(icon);
-    }
+    host.set_cursor_icon(icon);
 }
 
 fn permission_button_at(
@@ -329,14 +327,17 @@ fn snapshot(
     event: PointerEvent,
 ) -> PointerChromeSnapshot {
     let layout = LayoutMetrics::from(state);
-    let modal = state.active_modal();
+    let modal = host.modals.active_modal();
     let pos = host.mouse.pos;
-    let tab_bar_cell_height = state
+    let chrome_layout = state
         .presented_tab_bar
         .as_ref()
-        .map_or(layout.cell_height, |bar| bar.cell_height);
-    let in_tab_bar =
-        (pos.1.max(0.0) as u32) < renderer41::layout::tab_bar_height(tab_bar_cell_height);
+        .map_or(layout, |bar| LayoutMetrics {
+            cell_height: bar.cell_height,
+            tab_count: bar.slots.len(),
+            ..layout
+        });
+    let in_tab_bar = (0.0..f64::from(chrome_layout.tab_bar_height())).contains(&pos.1);
     let popup_hit = modal
         .is_none()
         .then(|| popup_hit_at(state, &host.metrics, pos))

@@ -89,7 +89,7 @@ impl WindowHost {
         &mut self,
         message: impl Into<String>,
     ) {
-        super::show_toast(self, message);
+        crate::window_host::interaction::show_toast(self, message);
     }
 
     pub(crate) fn set_lock_keys(
@@ -130,7 +130,7 @@ impl WindowHost {
         &self,
         event: RenderEvent,
     ) {
-        super::send(&self.render, event);
+        crate::window_host::interaction::send(&self.render, event);
     }
 
     pub(crate) fn send_transfer(

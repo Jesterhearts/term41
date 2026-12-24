@@ -21,6 +21,28 @@ struct PaletteLayout {
     footer_padding: usize,
 }
 
+impl PaletteLayout {
+    fn bounds(
+        &self,
+        cell_h: f32,
+    ) -> (f32, f32, f32, f32) {
+        let height =
+            (self.visible_rows + self.header_padding + self.footer_padding + 1) as f32 * cell_h;
+        (self.x, self.y, self.width, height)
+    }
+}
+
+pub fn command_palette_contains(
+    view: &CommandPaletteView,
+    cell: (f32, f32),
+    surface: (f32, f32),
+    tab_bar_h: f32,
+    (x, y): (f32, f32),
+) -> bool {
+    palette_layout(view, cell, surface, tab_bar_h)
+        .is_some_and(|panel| crate::layout::point_in_rect(x, y, panel.bounds(cell.1)))
+}
+
 pub fn command_palette_row_at(
     view: &CommandPaletteView,
     cell: (f32, f32),
@@ -158,7 +180,15 @@ pub fn command_palette(
     fonts: &mut font41::FontSystem,
 ) -> Overlay {
     let mut overlay = Overlay::default();
-    let Some(PaletteLayout {
+    let Some(panel) = palette_layout(
+        palette_view,
+        (layout.cell_w, layout.cell_h),
+        surface,
+        layout.tab_bar_h,
+    ) else {
+        return overlay;
+    };
+    let PaletteLayout {
         x: panel_x,
         y: panel_y,
         width: panel_w,
@@ -166,21 +196,12 @@ pub fn command_palette(
         first_row,
         visible_rows,
         header_padding,
-        footer_padding,
-    }) = palette_layout(
-        palette_view,
-        (layout.cell_w, layout.cell_h),
-        surface,
-        layout.tab_bar_h,
-    )
-    else {
-        return overlay;
-    };
+        ..
+    } = panel;
 
     let selected = palette_view
         .selected
         .min(palette_view.labels.len().saturating_sub(1));
-    let panel_h = (visible_rows + header_padding + footer_padding + 1) as f32 * layout.cell_h;
     let query_y = panel_y + header_padding as f32 * layout.cell_h;
     let text_x = panel_x
         + if panel_w > 2.0 * layout.cell_w {
@@ -190,7 +211,7 @@ pub fn command_palette(
         };
 
     let text_fg = style.text;
-    overlay.card((panel_x, panel_y, panel_w, panel_h), style);
+    overlay.card(panel.bounds(layout.cell_h), style);
     overlay.item(
         (panel_x, query_y, panel_w, layout.cell_h),
         style,

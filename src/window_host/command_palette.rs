@@ -2,12 +2,8 @@ use std::sync::Arc;
 
 use config41::keybindings::Action;
 
-use super::RenderRuntime;
-use super::TabId;
 use super::WindowHost;
 use super::fuzzy::FuzzyScorer;
-use super::interaction::advance_pending_modals;
-use super::interaction::prepare_modal_open;
 
 #[derive(Clone)]
 pub(crate) struct CommandPaletteItem {
@@ -42,40 +38,108 @@ impl CommandPaletteState {
             show_cursor: true,
         }
     }
-
-    pub(super) fn press_row(
-        &self,
-        row: usize,
-        tab: TabId,
-    ) -> CommandPalettePress {
-        CommandPalettePress {
-            row,
-            tab,
-            rows_version: self.rows_version.clone(),
-        }
-    }
-
-    pub(super) fn release_row(
-        &mut self,
-        row: usize,
-        press: CommandPalettePress,
-        active_tab: Option<TabId>,
-    ) -> Option<TabId> {
-        if active_tab != Some(press.tab)
-            || press.row != row
-            || !Arc::ptr_eq(&press.rows_version, &self.rows_version)
-        {
-            return None;
-        }
-        self.selected = row;
-        Some(press.tab)
-    }
 }
 
-pub(crate) struct CommandPalettePress {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PaletteOverlay {
+    Command,
+    WindowPicker,
+}
+
+pub(crate) struct PalettePress {
+    overlay: PaletteOverlay,
     row: usize,
-    tab: TabId,
-    rows_version: Arc<()>,
+    active_tab: Option<super::TabId>,
+    geometry: renderer41::card::ConsentGeometry,
+}
+
+fn palette_view(
+    host: &WindowHost,
+    overlay: PaletteOverlay,
+) -> Option<(
+    Arc<renderer41::CommandPaletteView>,
+    renderer41::card::ConsentGeometry,
+)> {
+    let state = host.render.input_state.lock();
+    let view = match overlay {
+        PaletteOverlay::Command => state.command_palette.as_ref(),
+        PaletteOverlay::WindowPicker => state.window_picker.as_ref(),
+    }?;
+    Some((
+        Arc::clone(view),
+        super::geometry::consent_geometry(&state, host.metrics.window_size),
+    ))
+}
+
+pub(super) fn palette_can_accept(
+    host: &WindowHost,
+    overlay: PaletteOverlay,
+) -> bool {
+    palette_view(host, overlay).is_some_and(|(view, geometry)| {
+        renderer41::overlay::command_palette_can_accept(
+            &view,
+            geometry.cell,
+            geometry.surface,
+            geometry.tab_bar_h,
+        )
+    })
+}
+
+pub(super) enum PaletteClick {
+    OutsidePress,
+    Row(usize),
+}
+
+pub(super) fn palette_click(
+    host: &mut WindowHost,
+    overlay: PaletteOverlay,
+    pressed: bool,
+) -> Option<PaletteClick> {
+    use super::state::OverlayMousePress;
+    let active_tab = host.input.active_tab;
+    let Some((view, geometry)) = palette_view(host, overlay) else {
+        host.mouse.overlay_mouse_press = None;
+        return None;
+    };
+    let point = (host.mouse.pos.0 as f32, host.mouse.pos.1 as f32);
+    let row = renderer41::overlay::command_palette_row_at(
+        &view,
+        geometry.cell,
+        geometry.surface,
+        geometry.tab_bar_h,
+        point,
+    );
+    if pressed {
+        host.mouse.overlay_mouse_press = row.map(|row| {
+            OverlayMousePress::Palette(PalettePress {
+                overlay,
+                row,
+                active_tab,
+                geometry,
+            })
+        });
+        if overlay == PaletteOverlay::WindowPicker
+            && row.is_none()
+            && !renderer41::overlay::command_palette_contains(
+                &view,
+                geometry.cell,
+                geometry.surface,
+                geometry.tab_bar_h,
+                point,
+            )
+        {
+            return Some(PaletteClick::OutsidePress);
+        }
+        return None;
+    }
+    let Some(OverlayMousePress::Palette(press)) = host.mouse.overlay_mouse_press.take() else {
+        return None;
+    };
+    (press.overlay == overlay
+        && press.active_tab == active_tab
+        && press.geometry == geometry
+        && row == Some(press.row))
+    .then_some(PaletteClick::Row(press.row))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -283,31 +347,17 @@ pub(crate) fn command_palette_selected_invocation(
     }))
 }
 
-pub(crate) fn command_palette_is_open(render: &RenderRuntime) -> bool {
-    render.input_state.lock().command_palette.is_some()
-}
-
 pub(crate) fn open_command_palette(host: &mut WindowHost) {
-    prepare_modal_open(host);
     host.modals.command_palette = Some(command_palette_view());
     publish_command_palette(host);
 }
 
 pub(crate) fn close_command_palette(host: &mut WindowHost) {
-    host.modals.command_palette = None;
-    publish_command_palette(host);
-    advance_pending_modals(host);
+    host.dismiss_command_palette();
 }
 
 pub(super) fn publish_command_palette(host: &mut WindowHost) {
-    let view = host
-        .modals
-        .command_palette
-        .as_ref()
-        .map(|palette| Arc::new(palette.render_view()));
-    host.render.input_state.lock().command_palette = view;
-    super::cancel_overlay_mouse_press(&mut host.mouse);
-    host.notify_interaction_changed();
+    host.sync_command_palette_view();
 }
 
 pub(crate) fn move_host_command_palette_selection(
@@ -356,8 +406,7 @@ pub(crate) fn accept_command_palette_selection(
 ) -> Option<CommandPaletteInvocation> {
     match command_palette_selected_invocation(host.modals.command_palette.as_ref()?)? {
         CommandPaletteAccept::Ready(invocation) => {
-            host.modals.command_palette = None;
-            publish_command_palette(host);
+            host.dismiss_command_palette();
             Some(invocation)
         }
         CommandPaletteAccept::NeedsArgument => {

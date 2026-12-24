@@ -7,6 +7,9 @@ use renderer41::PermissionModal;
 use terminal41::KittyFileRequest;
 use terminal41::PreparedKittyFile;
 use terminal41::io::clipboard::ClipboardApproval;
+use winit::keyboard::Key;
+use winit::keyboard::ModifiersState;
+use winit::keyboard::NamedKey;
 
 use super::PermissionDecision;
 use super::PermissionModalState;
@@ -16,9 +19,8 @@ use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
 use super::paste::resolve_raw_paste;
-use super::show_toast;
 use crate::window_host::interaction::PtyWriteKind;
-use crate::window_host::interaction::show_pty_write_error;
+use crate::window_host::interaction::show_toast;
 
 const UNVERIFIED_CLIPBOARD_READ: &str =
     "Clipboard read canceled: could not verify the foreground process";
@@ -26,7 +28,7 @@ const UNVERIFIED_CLIPBOARD_READ: &str =
 pub(crate) fn permission_approval_ready(host: &WindowHost) -> bool {
     let state = host.render.input_state.lock();
     state.permission_modal.as_ref().is_some_and(|modal| {
-        let geometry = super::interaction::consent_geometry(&state, host.metrics.window_size);
+        let geometry = super::geometry::consent_geometry(&state, host.metrics.window_size);
         modal.approval_ready(geometry, Instant::now())
     })
 }
@@ -56,14 +58,14 @@ pub(super) fn navigate_permission_modal_at(
     };
     let reviewed_bytes = {
         let mut state = host.render.input_state.lock();
-        let geometry = super::interaction::consent_geometry(&state, host.metrics.window_size);
+        let geometry = super::geometry::consent_geometry(&state, host.metrics.window_size);
         state
             .permission_modal
             .as_mut()
             .and_then(|view| view.navigate_with_review_progress(geometry, forward, now))
     };
     if let Some(reviewed_bytes) = reviewed_bytes {
-        super::cancel_overlay_mouse_press(&mut host.mouse);
+        crate::window_host::mouse::cancel_overlay_mouse_press(&mut host.mouse);
         if forward
             && let PermissionRequest::RawPaste {
                 requested_at,
@@ -82,19 +84,6 @@ pub(super) fn navigate_permission_modal_at(
         }
         host.notify_interaction_changed();
     }
-}
-
-pub(crate) fn update_permission_modal_view(
-    host: &mut WindowHost,
-    modal: Option<PermissionModal>,
-) {
-    if modal.is_some() {
-        super::prepare_modal_open(host);
-    } else {
-        super::cancel_overlay_mouse_press(&mut host.mouse);
-    }
-    host.render.input_state.lock().permission_modal = modal;
-    host.notify_interaction_changed();
 }
 
 pub(super) fn receive_permission_requests(
@@ -298,7 +287,7 @@ pub(super) fn finish_kitty_file_request(
     };
     target.terminal_thread.notify();
     if let Err(error) = queued {
-        show_pty_write_error(host, error, PtyWriteKind::Reply);
+        host.show_pty_write_error(error, PtyWriteKind::Reply);
     }
 }
 
@@ -368,7 +357,7 @@ fn queue_permission_request(
         }
         pending.push_back((tab_id, request));
     }
-    super::advance_pending_modals(host);
+    crate::window_host::modals::advance_pending_modals(host);
     false
 }
 
@@ -427,10 +416,7 @@ pub(super) fn show_permission_modal(
         |index| format!("Tab {}", index + 1),
     );
     host.modals.permission_modal = Some(PermissionModalState { tab_id, request });
-    update_permission_modal_view(
-        host,
-        Some(PermissionModal::new(format!("{title}: {detail}"))),
-    );
+    host.set_permission_view(PermissionModal::new(format!("{title}: {detail}")));
 }
 
 pub(crate) fn settle_permission_modal(
@@ -444,8 +430,7 @@ pub(crate) fn settle_permission_modal(
 }
 
 fn finish_permission_modal(host: &mut WindowHost) {
-    update_permission_modal_view(host, None);
-    super::advance_pending_modals(host);
+    host.dismiss_permission_view();
 }
 
 fn is_stale_raw_paste(
@@ -497,7 +482,27 @@ pub(crate) fn discard_tab_permissions(
     if dismissed {
         finish_permission_modal(host);
     } else {
-        super::advance_pending_modals(host);
+        crate::window_host::modals::advance_pending_modals(host);
+    }
+}
+
+pub(crate) fn permission_key_decision(
+    key: &Key,
+    modifiers: ModifiersState,
+) -> Option<PermissionDecision> {
+    let letter_allowed = !modifiers
+        .intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER);
+    match key {
+        Key::Character(text) if letter_allowed && text.eq_ignore_ascii_case("y") => {
+            Some(PermissionDecision::Allow)
+        }
+        Key::Character(text) if letter_allowed && text.eq_ignore_ascii_case("n") => {
+            Some(PermissionDecision::Deny)
+        }
+        Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape) => {
+            Some(PermissionDecision::Deny)
+        }
+        _ => None,
     }
 }
 
@@ -574,7 +579,7 @@ mod tests {
             );
         }
         for is_read in [true, true, false, true] {
-            crate::window_host::advance_pending_modals(&mut host);
+            crate::window_host::modals::advance_pending_modals(&mut host);
             assert!(matches!(
                 &host.modals.permission_modal.as_ref().unwrap().request,
                 PermissionRequest::Clipboard(approval, Some(3)) if approval.is_read() == is_read
@@ -607,13 +612,13 @@ mod tests {
             assert!(host.modals.permission_modal.is_none());
             assert_eq!(host.modals.queued_permission_requests.len(), 1);
 
-            crate::window_host::advance_pending_modals(&mut host);
+            crate::window_host::modals::advance_pending_modals(&mut host);
             assert!(host.modals.permission_modal.is_none());
             assert_eq!(host.modals.queued_permission_requests.len(), 1);
 
-            crate::window_host::dismiss_recording_popup(&mut host);
+            crate::window_host::recording::dismiss_recording_popup(&mut host);
             host.modals.confirmation = None;
-            crate::window_host::advance_pending_modals(&mut host);
+            crate::window_host::modals::advance_pending_modals(&mut host);
             assert!(host.modals.permission_modal.is_some());
             assert!(host.modals.queued_permission_requests.is_empty());
         }
@@ -843,6 +848,66 @@ mod tests {
         assert_eq!(
             host.render.input_state.lock().toast.as_ref().unwrap().text,
             "2 downloads dropped: approval queue is full"
+        );
+    }
+}
+
+#[cfg(test)]
+mod permission_key_tests {
+    use super::*;
+
+    #[test]
+    fn permission_keys_accept_y_in_either_case() {
+        assert_eq!(
+            permission_key_decision(&Key::Character("y".into()), ModifiersState::empty()),
+            Some(PermissionDecision::Allow)
+        );
+        assert_eq!(
+            permission_key_decision(&Key::Character("Y".into()), ModifiersState::SHIFT),
+            Some(PermissionDecision::Allow)
+        );
+    }
+
+    #[test]
+    fn permission_keys_ignore_unrelated_letters() {
+        assert_eq!(
+            permission_key_decision(&Key::Character("x".into()), ModifiersState::empty()),
+            None
+        );
+    }
+
+    #[test]
+    fn permission_keys_reject_shortcut_modifiers() {
+        for modifier in [
+            ModifiersState::CONTROL,
+            ModifiersState::ALT,
+            ModifiersState::SUPER,
+        ] {
+            for letter in ["Y", "N"] {
+                assert_eq!(
+                    permission_key_decision(
+                        &Key::Character(letter.into()),
+                        modifier | ModifiersState::SHIFT
+                    ),
+                    None
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn permission_keys_default_to_no_for_n_enter_and_escape() {
+        assert_eq!(
+            permission_key_decision(&Key::Character("n".into()), ModifiersState::empty()),
+            Some(PermissionDecision::Deny)
+        );
+        assert_eq!(
+            permission_key_decision(&Key::Named(NamedKey::Enter), ModifiersState::empty()),
+            Some(PermissionDecision::Deny)
+        );
+        assert_eq!(
+            permission_key_decision(&Key::Named(NamedKey::Escape), ModifiersState::empty()),
+            Some(PermissionDecision::Deny)
         );
     }
 }

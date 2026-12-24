@@ -32,6 +32,9 @@ use super::test_support;
 use crate::app_events::WindowLifecycleEvent;
 use crate::session;
 use crate::tab_transfer::Tab;
+use crate::window_host::SoftwareMessage;
+#[cfg(feature = "hardware-accelerated")]
+use crate::window_host::SurfaceMessage;
 use crate::window_host::TabId;
 use crate::window_host::WindowMessage;
 #[cfg(all(test, unix))]
@@ -129,7 +132,8 @@ impl RenderHost {
         let Some(prepared) = prepared else {
             drop(background);
             error!("gpu: initialization failed; continuing with software rendering");
-            self.proxy.send_event(WindowMessage::UseSoftwareRenderer);
+            self.proxy
+                .send_event(WindowMessage::Software(SoftwareMessage::Use));
             self.run_software_frames();
             return Ok(());
         };
@@ -138,15 +142,17 @@ impl RenderHost {
         #[cfg(target_os = "macos")]
         let surface = {
             let (reply, result) = mpsc::sync_channel(1);
-            self.proxy.send_event(WindowMessage::PrepareStartupSurface {
-                factory: prepared.surface_factory(),
-                reply,
-            });
+            self.proxy
+                .send_event(WindowMessage::Surface(SurfaceMessage::PrepareStartup {
+                    factory: prepared.surface_factory(),
+                    reply,
+                }));
             match result.recv() {
                 Ok(Some(surface)) => surface,
                 Ok(None) => {
                     drop(background);
-                    self.proxy.send_event(WindowMessage::UseSoftwareRenderer);
+                    self.proxy
+                        .send_event(WindowMessage::Software(SoftwareMessage::Use));
                     self.run_software_frames();
                     return Ok(());
                 }
@@ -165,7 +171,9 @@ impl RenderHost {
         }
         let (reply, released) = mpsc::sync_channel(1);
         self.proxy
-            .send_event(WindowMessage::ReleaseStartupSurface { reply });
+            .send_event(WindowMessage::Surface(SurfaceMessage::ReleaseStartup {
+                reply,
+            }));
         if released.recv().is_err() {
             return Ok(());
         }
@@ -334,7 +342,9 @@ impl RenderHost {
     ) -> bool {
         ready.store(false, Ordering::Relaxed);
         self.proxy
-            .send_event(WindowMessage::RequestHardwareRedraw(ready.clone()));
+            .send_event(WindowMessage::Surface(SurfaceMessage::RequestRedraw(
+                ready.clone(),
+            )));
         loop {
             if !self.session_tick() {
                 return false;
@@ -357,9 +367,9 @@ impl RenderHost {
         self.hardware.renderer = None;
         self.hardware.last_visible_images = Arc::new([]);
         self.proxy
-            .send_event(WindowMessage::RestoreSoftwareRenderer(Box::new(
+            .send_event(WindowMessage::Software(SoftwareMessage::Restore(Box::new(
                 self.font_system.fork(),
-            )));
+            ))));
         self.run_software_frames();
     }
 
@@ -369,7 +379,8 @@ impl RenderHost {
         prepare: impl FnOnce() -> Option<T> + Send + 'static,
     ) -> Option<T> {
         let preparation = start_gpu_preparation(prepare);
-        self.proxy.send_event(WindowMessage::TakeStartupTabs);
+        self.proxy
+            .send_event(WindowMessage::Surface(SurfaceMessage::TakeStartupTabs));
         let Ok(tabs) = startup_release_rx.recv() else {
             self.should_exit = true;
             return None;
@@ -856,7 +867,9 @@ fn first_paint_is_recorded_once_in_either_presenter_order() {
             }
             let (reply, released) = mpsc::sync_channel(1);
             window
-                .handle_message(WindowMessage::ReleaseStartupSurface { reply })
+                .handle_message(WindowMessage::Surface(SurfaceMessage::ReleaseStartup {
+                    reply,
+                }))
                 .unwrap();
             assert_eq!(released.try_recv(), Ok(()));
             assert_eq!(samples(), usize::from(software_first));

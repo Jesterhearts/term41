@@ -14,12 +14,12 @@ use super::history_deletion::apply_history_filter_matches;
 use super::history_deletion::filter_history_deletion;
 use super::history_deletion::history_deletion_preview;
 use super::history_deletion::scroll_history_deletion_rows;
-use super::show_toast;
 use super::state::Confirmation;
 use super::state::HistoryDeletionSlot;
-use super::update_history_confirmation_view;
 #[cfg(test)]
 use crate::history_runtime;
+use crate::window_host::CommandMessage;
+use crate::window_host::interaction::show_toast;
 
 #[cfg(test)]
 pub(crate) fn history_deletion_is_open(render: &RenderRuntime) -> bool {
@@ -30,27 +30,16 @@ pub(crate) fn history_deletion_is_open(render: &RenderRuntime) -> bool {
 }
 
 pub(super) fn history_deletion_is_opening(host: &WindowHost) -> bool {
-    matches!(
-        host.render.input_state.lock().history_deletion,
-        Some(HistoryDeletionSlot::Opening)
-    )
+    host.modals.history_deletion_opening
 }
 
-pub(super) fn cancel_history_lookup(host: &mut WindowHost) {
-    let mut state = host.render.input_state.lock();
-    if matches!(state.history_deletion, Some(HistoryDeletionSlot::Opening)) {
-        state.history_deletion = None;
-    }
-    host.modals.invalidate_history_lookup();
-}
-
-pub(super) fn publish_history_deletion(host: &WindowHost) {
+pub(super) fn publish_history_deletion(host: &mut WindowHost) {
     let view = host
         .modals
         .history_deletion
         .as_ref()
         .map(|history| HistoryDeletionSlot::Open(history.render_view()));
-    host.render.input_state.lock().history_deletion = view;
+    host.set_history_deletion_view(view);
 }
 
 pub(crate) fn update_history_deletion_query(
@@ -76,7 +65,6 @@ pub(crate) fn update_history_deletion_query(
     }
     start_history_deletion_filter(host);
     publish_history_deletion(host);
-    host.notify_interaction_changed();
 }
 
 fn start_history_deletion_filter(host: &mut WindowHost) {
@@ -96,7 +84,9 @@ fn start_history_deletion_filter(host: &mut WindowHost) {
     let proxy = host.render.event_proxy.clone();
     match runtime41::spawn_blocking_owned((job, scorer), move |(job, scorer)| {
         let result = filter_history_deletion(job, scorer);
-        proxy.send_event(WindowMessage::HistoryDeletionFiltered(generation, result));
+        proxy.send_event(WindowMessage::Command(
+            CommandMessage::HistoryDeletionFiltered(generation, result),
+        ));
     }) {
         Ok(_) => host.modals.history_filter_in_flight = Some(generation),
         Err((error, (_, scorer))) => {
@@ -139,8 +129,6 @@ pub(super) fn finish_history_deletion_filter(
                     host,
                     "Showing the best 4,000 matches. Narrow the filter to find others.",
                 );
-            } else {
-                host.notify_interaction_changed();
             }
         }
         Err(error) => {
@@ -162,14 +150,14 @@ pub(crate) fn scroll_host_history_deletion(
     host: &mut WindowHost,
     scroll: HistoryDeletionScroll,
 ) {
-    if !host
+    let Some(history) = host
         .modals
         .history_deletion
-        .as_ref()
-        .is_some_and(|history| history.load == HistoryDeletionLoad::Ready)
-    {
+        .as_mut()
+        .filter(|history| history.load == HistoryDeletionLoad::Ready)
+    else {
         return;
-    }
+    };
     let mut state = host.render.input_state.lock();
     let geometry = super::consent_geometry(&state, host.metrics.window_size);
     let Some(HistoryDeletionSlot::Open(view)) = state.history_deletion.as_mut() else {
@@ -190,19 +178,19 @@ pub(crate) fn scroll_host_history_deletion(
             scroll_history_deletion_rows(view, if forward { rows } else { -rows }, visible_rows);
         }
     }
+    // Keep the published acknowledgment, which a resize may have invalidated.
+    history.render = view.clone();
     drop(state);
+    super::mouse::cancel_overlay_mouse_press(&mut host.mouse);
     host.notify_interaction_changed();
 }
 
 pub(crate) fn open_clear_all_history_confirmation(host: &mut WindowHost) {
     host.modals.confirmation = Some(Confirmation::History(HistoryConfirmation::ClearAll));
-    update_history_confirmation_view(
-        host,
-        Some(HistoryConfirmationView::new(
-            "Clear all history?".to_owned(),
-            "Enter clears all persistent command history. Escape cancels.".to_owned(),
-        )),
-    );
+    host.set_history_confirmation_view(Some(HistoryConfirmationView::new(
+        "Clear all history?".to_owned(),
+        "Enter clears all persistent command history. Escape cancels.".to_owned(),
+    )));
 }
 
 pub(crate) fn open_clear_directory_history_confirmation(
@@ -230,26 +218,19 @@ pub(crate) fn open_clear_directory_history_confirmation(
     } else {
         format!("{cwd:?} ({physical:?})")
     };
-    update_history_confirmation_view(
-        host,
-        Some(HistoryConfirmationView::new(
-            "Clear directory history?".to_owned(),
-            format!("Enter clears persistent history for {directory}. Escape cancels."),
-        )),
-    );
+    host.set_history_confirmation_view(Some(HistoryConfirmationView::new(
+        "Clear directory history?".to_owned(),
+        format!("Enter clears persistent history for {directory}. Escape cancels."),
+    )));
 }
 
 pub(crate) fn open_history_deletion(host: &mut WindowHost) {
-    super::prepare_modal_open(host);
     host.modals.history_deletion = None;
-    let generation = host.modals.history_lookup_generation;
-    if queue_history_deletion_load(host, generation) {
-        host.render.input_state.lock().history_deletion = Some(HistoryDeletionSlot::Opening);
-        host.notify_interaction_changed();
-    } else {
-        publish_history_deletion(host);
+    host.set_history_deletion_view(Some(HistoryDeletionSlot::Opening));
+    let generation = host.modals.invalidate_history_lookup();
+    if !queue_history_deletion_load(host, generation) {
+        host.dismiss_history_deletion();
         show_toast(host, "Could not schedule persistent history lookup");
-        super::advance_pending_modals(host);
     }
 }
 
@@ -267,7 +248,9 @@ fn queue_history_deletion_load(
                     "Could not load persistent history".to_owned()
                 })
             });
-        proxy.send_event(WindowMessage::AllHistoryLoaded(generation, preview));
+        proxy.send_event(WindowMessage::Command(CommandMessage::AllHistoryLoaded(
+            generation, preview,
+        )));
     })
 }
 
@@ -292,8 +275,8 @@ pub(crate) fn refresh_history_deletion(host: &mut WindowHost) {
         Some(Confirmation::History(HistoryConfirmation::DeleteEntries(_)))
     ) {
         host.modals.confirmation = None;
-        update_history_confirmation_view(host, None);
-        super::advance_pending_modals(host);
+        host.set_history_confirmation_view(None);
+        crate::window_host::modals::advance_pending_modals(host);
     }
     if !queued {
         show_toast(host, "Could not schedule persistent history lookup");
@@ -332,7 +315,6 @@ pub(crate) fn show_history_deletion(
     if !history_deletion_is_opening(host) || generation != host.modals.history_lookup_generation {
         return;
     }
-    super::cancel_overlay_mouse_press(&mut host.mouse);
     match loaded {
         Ok(preview) if !preview.is_empty() => {
             let history = HistoryDeletionState::from(preview);
@@ -344,30 +326,21 @@ pub(crate) fn show_history_deletion(
                     host,
                     "Showing the newest 4,000 entries. Type to search all history.",
                 );
-            } else {
-                host.notify_interaction_changed();
             }
-            return;
         }
         Ok(_) => {
-            publish_history_deletion(host);
+            host.dismiss_history_deletion();
             show_toast(host, "Persistent history is empty");
         }
         Err(message) => {
-            publish_history_deletion(host);
+            host.dismiss_history_deletion();
             show_toast(host, message);
         }
     }
-    super::advance_pending_modals(host);
 }
 
 pub(crate) fn close_history_deletion(host: &mut WindowHost) {
-    host.modals.invalidate_history_lookup();
-    host.modals.history_deletion = None;
-    publish_history_deletion(host);
-    super::cancel_overlay_mouse_press(&mut host.mouse);
-    host.notify_interaction_changed();
-    super::advance_pending_modals(host);
+    host.dismiss_history_deletion();
 }
 
 pub(crate) fn submit_history_mutation(
@@ -383,7 +356,9 @@ pub(crate) fn submit_history_mutation(
         if result.is_ok() {
             proxy.history_changed();
         }
-        proxy.send_event(WindowMessage::HistoryMutationFinished(result));
+        proxy.send_event(WindowMessage::Command(
+            CommandMessage::HistoryMutationFinished(result),
+        ));
     });
     if !queued {
         show_toast(host, "Could not schedule persistent history change");
@@ -463,18 +438,15 @@ pub(crate) fn delete_displayed_history_entries(host: &mut WindowHost) {
     host.modals.confirmation = Some(Confirmation::History(HistoryConfirmation::DeleteEntries(
         selection,
     )));
-    update_history_confirmation_view(
-        host,
-        Some(HistoryConfirmationView::new(
-            format!("Delete {count} history entries?"),
-            if truncated {
-                "Enter deletes only the listed matches. More matches remain. Escape cancels."
-            } else {
-                "Enter deletes the listed matches. Escape cancels."
-            }
-            .to_owned(),
-        )),
-    );
+    host.set_history_confirmation_view(Some(HistoryConfirmationView::new(
+        format!("Delete {count} history entries?"),
+        if truncated {
+            "Enter deletes only the listed matches. More matches remain. Escape cancels."
+        } else {
+            "Enter deletes the listed matches. Escape cancels."
+        }
+        .to_owned(),
+    )));
 }
 
 #[cfg(test)]
@@ -485,7 +457,7 @@ pub(super) fn finish_pending_history_filters(
     while host.modals.history_filter_in_flight.is_some() {
         let crate::app_events::AppEvent::Window(
             _,
-            message @ WindowMessage::HistoryDeletionFiltered(..),
+            message @ WindowMessage::Command(CommandMessage::HistoryDeletionFiltered(..)),
         ) = events
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap()
@@ -505,6 +477,88 @@ mod tests {
     use super::super::history_deletion_view;
     use super::super::set_history_deletion_query;
     use super::*;
+    #[test]
+    fn history_scroll_and_text_pan_survive_republishing() {
+        let (mut host, _) = super::super::headless_host();
+        let root = tempfile::tempdir().unwrap();
+        let store = history41::open(&root.path().join("history.sqlite3")).unwrap();
+        for index in 0..20 {
+            history41::store_command(
+                &store,
+                history41::StoreCommandRequest {
+                    command: format!("echo {index} {}", "long argument ".repeat(12)),
+                    cwd: root.path().to_owned(),
+                    submitted_at: std::time::UNIX_EPOCH + std::time::Duration::from_secs(index + 1),
+                    retention: history41::HistoryRetention::default(),
+                    ignore_leading_space: true,
+                },
+            )
+            .unwrap();
+        }
+        host.metrics.window_size = (320, 224);
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_count = 1;
+        }
+        host.modals.history_deletion = Some(history_deletion_view(
+            history41::all_commands(&store).unwrap(),
+        ));
+        publish_history_deletion(&mut host);
+
+        scroll_host_history_deletion(&mut host, HistoryDeletionScroll::Lines(2));
+        scroll_host_history_deletion(
+            &mut host,
+            HistoryDeletionScroll::Text(renderer41::HistoryDeletionPan::Columns(8)),
+        );
+        let offsets = |host: &WindowHost| {
+            let state = host.render.input_state.lock();
+            let Some(HistoryDeletionSlot::Open(view)) = &state.history_deletion else {
+                panic!("history deletion view should be open");
+            };
+            (
+                view.scroll,
+                view.clone().pan_text(
+                    super::super::geometry::consent_geometry(&state, host.metrics.window_size),
+                    renderer41::HistoryDeletionPan::Edge { forward: false },
+                ),
+            )
+        };
+        assert_eq!(offsets(&host), (2, true));
+
+        publish_history_deletion(&mut host);
+        assert_eq!(offsets(&host), (2, true));
+    }
+
+    #[test]
+    fn refreshing_stale_history_wakes_the_renderer_while_loading() {
+        let (mut host, _) = super::super::headless_host();
+        let directory = tempfile::tempdir().unwrap();
+        let (events, _) = std::sync::mpsc::channel();
+        host.command.history_writer =
+            crate::history_runtime::SharedHistoryWriter::with_test_database(
+                directory.path().join("history.sqlite3"),
+                crate::app_events::WindowEventSender::Headless(events),
+            );
+        let mut history = history_deletion_view(Vec::new());
+        history.load = HistoryDeletionLoad::Stale;
+        host.modals.history_deletion = Some(history);
+        publish_history_deletion(&mut host);
+        host.render.thread_handle.take_redraw();
+
+        refresh_history_deletion(&mut host);
+        assert!(matches!(
+            host.modals
+                .history_deletion
+                .as_ref()
+                .map(|history| history.load),
+            Some(HistoryDeletionLoad::Pending(_))
+        ));
+        assert!(host.render.thread_handle.take_redraw());
+        host.command.history_writer.drain_and_join_for_test();
+    }
+
     #[cfg(all(test, unix))]
     #[test]
     fn clearing_directory_history_requires_a_verified_local_report() {

@@ -21,21 +21,20 @@ use super::PointerHit;
 use super::active_mouse_tab_is_presented;
 use super::chrome::PointerChromeSnapshot;
 use super::chrome::capture_pointer_chrome;
-use super::close_gutter_popup;
 use super::pointer_hit_at;
 use super::reporting::MouseReportScene;
 use super::reporting::mouse_modifiers;
 use super::reporting::mouse_report_position_on_live_scene;
 use super::reporting::mouse_report_scene;
-use crate::window_host::LayoutMetrics;
 use crate::window_host::ModalInput;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
+use crate::window_host::command_palette::move_host_command_palette_selection;
+use crate::window_host::geometry::LayoutMetrics;
 use crate::window_host::history_actions::HistoryDeletionScroll;
+use crate::window_host::history_actions::scroll_host_history_deletion;
 use crate::window_host::interaction::PtyWriteKind;
-use crate::window_host::interaction::show_pty_write_error;
-use crate::window_host::move_host_command_palette_selection;
-use crate::window_host::scroll_host_history_deletion;
+use crate::window_host::mouse::close_gutter_popup;
 
 // Limit PTY output per axis without reducing how far local scrolling can move.
 const MAX_WHEEL_REPORTS_PER_AXIS: u32 = 64;
@@ -93,7 +92,7 @@ fn route_wheel(
     if chrome.in_tab_bar
         || !active_mouse_tab_is_presented(host, chrome.last_presented_tab)
         || matches!(
-            pointer_hit_at(host, chrome),
+            pointer_hit_at(host, chrome).0,
             PointerHit::Find(_) | PointerHit::Popup(_) | PointerHit::Status
         )
     {
@@ -318,7 +317,7 @@ fn scroll_terminal(
         close_gutter_popup(&host.render, &host.input);
     }
     if let Err(error) = write_result {
-        show_pty_write_error(host, error, PtyWriteKind::Input);
+        host.show_pty_write_error(error, PtyWriteKind::Input);
         return;
     }
     host.notify_interaction_changed();
@@ -503,11 +502,11 @@ mod destination_tests {
     use terminal41::test_support::TestTerm;
 
     use super::*;
-    use crate::window_host::close_command_palette;
-    use crate::window_host::close_history_deletion;
+    use crate::window_host::command_palette::close_command_palette;
+    use crate::window_host::command_palette::open_command_palette;
     use crate::window_host::consent_geometry;
+    use crate::window_host::history_actions::close_history_deletion;
     use crate::window_host::history_deletion_view;
-    use crate::window_host::open_command_palette;
     use crate::window_host::select_input_tab;
     use crate::window_host::test_support::headless_host;
     use crate::window_host::test_support::reserve_remaining_input;
@@ -884,7 +883,7 @@ mod destination_tests {
         let mut history = history_deletion_view(history41::all_commands(&store).unwrap());
         crate::window_host::scroll_history_deletion_view(&mut history, 1, visible_rows);
         host.modals.history_deletion = Some(history);
-        crate::window_host::publish_history_deletion(&host);
+        crate::window_host::history_actions::publish_history_deletion(&mut host);
         let history_scroll = |host: &WindowHost| {
             let state = host.render.input_state.lock();
             let Some(crate::window_host::state::HistoryDeletionSlot::Open(view)) =

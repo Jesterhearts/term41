@@ -23,14 +23,14 @@ use super::PermissionRequest;
 use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
-use super::command_editor_config;
 use super::command_editor_input_allowed;
 use super::input::editor::EditorInputOrigin;
 use super::input::editor::handle_command_editor_input;
 use super::input::handle_search_key;
 use super::input::reset_viewport_and_invalidate;
 use super::keyboard::discard_unforwarded_input;
-use super::show_toast;
+use crate::window_host::command_runtime::command_editor_config;
+use crate::window_host::interaction::show_toast;
 use crate::window_host::state::MouseRuntime;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -231,8 +231,8 @@ pub(crate) fn request_editor_paste(
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return false;
     };
-    super::adopt_shell_input(target);
-    if !super::shell_editing_active(target)
+    crate::window_host::shell_editing::adopt_shell_input(target);
+    if !crate::window_host::shell_editing::shell_editing_active(target)
         || !command_editor_input_allowed(&target.terminal.lock())
     {
         return false;
@@ -678,7 +678,12 @@ pub(crate) fn finish_local_paste(
                 apply_search_paste(endpoint, &text, keys)
             }
             (PreparedLocalPaste::Editor(target, text), PendingPasteInput::Editor(actions)) => {
-                match super::insert_command_editor_paste(host, tab_id, text, Some(target)) {
+                match crate::window_host::command_runtime::insert_command_editor_paste(
+                    host,
+                    tab_id,
+                    text,
+                    Some(target),
+                ) {
                     Ok(EditorPasteOutcome::Applied) => {
                         replay_editor_actions(host, tab_id, target, std::mem::take(actions));
                         return;
@@ -698,7 +703,7 @@ pub(crate) fn finish_local_paste(
                         RawPasteReview::new(requested_at),
                     ));
                     endpoint.pending_local_paste = Some(pending);
-                    super::request_permission(
+                    crate::window_host::permissions::request_permission(
                         host,
                         tab_id,
                         PermissionRequest::RawPaste {
@@ -948,16 +953,23 @@ fn replay_editor_actions(
                 Some(target),
             ),
             DeferredEditorAction::Paste { text, target } => {
-                super::insert_command_editor_paste(host, tab_id, text, Some(target)).and_then(
-                    |outcome| match outcome {
-                        EditorPasteOutcome::Applied => Ok(true),
-                        EditorPasteOutcome::Queued => Err(EDITOR_PASTE_UNAVAILABLE),
-                    },
+                crate::window_host::command_runtime::insert_command_editor_paste(
+                    host,
+                    tab_id,
+                    text,
+                    Some(target),
                 )
+                .and_then(|outcome| match outcome {
+                    EditorPasteOutcome::Applied => Ok(true),
+                    EditorPasteOutcome::Queued => Err(EDITOR_PASTE_UNAVAILABLE),
+                })
             }
         };
         match result {
-            Ok(true) if super::shell_editing_active(&host.input.endpoints[&tab_id]) => {}
+            Ok(true)
+                if crate::window_host::shell_editing::shell_editing_active(
+                    &host.input.endpoints[&tab_id],
+                ) => {}
             Ok(false) => {
                 show_toast(
                     host,
@@ -1004,8 +1016,6 @@ mod tests {
     #[cfg(unix)]
     use super::super::keyboard::handle_key_release;
     #[cfg(unix)]
-    use super::super::settle_permission_modal;
-    #[cfg(unix)]
     use super::super::test_support::PTY_MARKER;
     #[cfg(unix)]
     use super::super::test_support::capture_pty_input;
@@ -1026,6 +1036,8 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::app_events::AppEvent;
+    #[cfg(unix)]
+    use crate::window_host::permissions::settle_permission_modal;
     #[cfg(unix)]
     use crate::window_host::test_support::attach_echo_pty;
     #[cfg(unix)]
@@ -1460,7 +1472,7 @@ mod tests {
             } else {
                 let state = host.render.input_state.lock();
                 let geometry =
-                    super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+                    super::super::geometry::consent_geometry(&state, host.metrics.window_size);
                 modal.acknowledge_if_readable(geometry, Instant::now() - timeout);
                 drop(state);
                 press_test_key(&mut host, Key::Character("y".into()), KeyCode::KeyY, false);
@@ -1542,7 +1554,7 @@ mod tests {
         let present = |host: &WindowHost, at| {
             let state = host.render.input_state.lock();
             let geometry =
-                super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+                super::super::geometry::consent_geometry(&state, host.metrics.window_size);
             let view = state.permission_modal.as_ref().unwrap();
             view.acknowledge_if_readable(geometry, at);
             view.layout(geometry).page.unwrap()
@@ -1975,7 +1987,10 @@ mod tests {
             }
             let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
             assert!(endpoint.pending_local_paste.is_none());
-            assert_eq!(super::super::shell_editing_active(endpoint), !native);
+            assert_eq!(
+                crate::window_host::shell_editing::shell_editing_active(endpoint),
+                !native
+            );
             if !native {
                 write_pty_marker(&mut endpoint.writer);
             }
@@ -2022,7 +2037,9 @@ mod tests {
             host.keyboard.modifiers = ModifiersState::empty();
             quote(&mut host);
             let endpoint = &host.input.endpoints[&tab];
-            assert!(super::super::shell_editing_active(endpoint));
+            assert!(crate::window_host::shell_editing::shell_editing_active(
+                endpoint
+            ));
             assert_eq!(
                 endpoint.command_editor.view(&Default::default()).text,
                 draft
@@ -2358,7 +2375,9 @@ mod tests {
             Some("\r".into()),
         );
         fixture.type_key(Key::Character("after enter".into()));
-        assert!(super::super::shell_editing_active(fixture.endpoint()));
+        assert!(crate::window_host::shell_editing::shell_editing_active(
+            fixture.endpoint()
+        ));
         assert_eq!(fixture.capture_input(), PTY_MARKER);
 
         fixture.deliver_clipboard_reply();
@@ -2411,7 +2430,7 @@ mod tests {
         processor.process_bytes(&mut terminal.lock(), b"\x1b[?2004h");
         let target = PasteTerminalState::capture(&terminal.lock(), fixture.endpoint());
         assert_eq!(
-            super::super::insert_command_editor_paste(
+            crate::window_host::command_runtime::insert_command_editor_paste(
                 &mut fixture.host,
                 fixture.tab,
                 "two".into(),
@@ -2439,7 +2458,7 @@ mod tests {
         let mut fixture = EditorPastePty::with_draft();
         fixture.request_paste("one");
         assert_eq!(
-            super::super::insert_command_editor_text(
+            crate::window_host::command_runtime::insert_command_editor_text(
                 &mut fixture.host,
                 fixture.tab,
                 "a ".repeat(MAX_EDITOR_PASTE_BYTES / 2 + 1),
@@ -2528,7 +2547,9 @@ mod tests {
                 ctrl_m(&mut fixture.host);
             }
             assert_eq!(fixture.capture_input(), PTY_MARKER);
-            assert!(super::super::shell_editing_active(fixture.endpoint()));
+            assert!(crate::window_host::shell_editing::shell_editing_active(
+                fixture.endpoint()
+            ));
         }
     }
 
@@ -2629,7 +2650,9 @@ mod tests {
         let endpoint = &host.input.endpoints[&tab];
         assert!(endpoint.pending_local_paste.is_none());
         assert!(endpoint.command_editor.is_empty());
-        assert!(!super::super::shell_editing_active(endpoint));
+        assert!(!crate::window_host::shell_editing::shell_editing_active(
+            endpoint
+        ));
         assert_eq!(read_pty_until(&mut reader, b"\x03", timeout), b"\x03");
 
         loop {
@@ -2709,7 +2732,10 @@ mod tests {
             let endpoint = &host.input.endpoints[&tab];
             assert!(endpoint.pending_local_paste.is_none());
             assert_eq!(endpoint.command_editor.is_empty(), replay);
-            assert_eq!(super::super::shell_editing_active(endpoint), !replay);
+            assert_eq!(
+                crate::window_host::shell_editing::shell_editing_active(endpoint),
+                !replay
+            );
             let first = if bracketed { b"\x1bpaused" } else { b"ppaused" };
             assert_eq!(read_pty_until(&mut reader, b"paused", timeout), first);
             let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
@@ -2718,7 +2744,9 @@ mod tests {
             press_ctrl_c(&mut host);
             let endpoint = &host.input.endpoints[&tab];
             assert!(endpoint.command_editor.is_empty());
-            assert!(!super::super::shell_editing_active(endpoint));
+            assert!(!crate::window_host::shell_editing::shell_editing_active(
+                endpoint
+            ));
             std::fs::write(&read, b"").unwrap();
             let suffix = if replay {
                 b"\x1b[99;5:1uindependent|\x1b[99;5:3u".as_slice()
@@ -2761,7 +2789,7 @@ mod tests {
             .enabled = true;
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
-        let insert = super::super::insert_command_editor_text;
+        let insert = crate::window_host::command_runtime::insert_command_editor_text;
         assert_eq!(
             insert(&mut host, tab, "draft".into()),
             Ok(EditorPasteOutcome::Applied)
@@ -2900,10 +2928,13 @@ mod tests {
             host.input.endpoints[&tab].terminal.lock().search().query(),
             "needleneedle"
         );
-        let mut palette = super::super::command_palette_view();
-        super::super::set_command_palette_query(&mut palette, "Paste".into());
+        let mut palette = crate::window_host::command_palette::command_palette_view();
+        crate::window_host::command_palette::set_command_palette_query(
+            &mut palette,
+            "Paste".into(),
+        );
         host.modals.command_palette = Some(palette);
-        super::super::publish_command_palette(&mut host);
+        crate::window_host::command_palette::publish_command_palette(&mut host);
         press_test_key(
             &mut host,
             Key::Named(NamedKey::Enter),

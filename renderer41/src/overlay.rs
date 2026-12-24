@@ -11,6 +11,7 @@ pub use command_completion::CompletionPaint;
 pub use command_completion::command_completion;
 pub use command_palette::command_palette;
 pub use command_palette::command_palette_can_accept;
+pub use command_palette::command_palette_contains;
 pub use command_palette::command_palette_row_at;
 use font41::FontSystem;
 use font41::attrs::CellAttrs;

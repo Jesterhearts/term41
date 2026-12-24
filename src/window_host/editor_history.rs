@@ -18,9 +18,10 @@ use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
 use super::WindowMessage;
-use super::refresh_command_editor_view;
-use super::show_toast;
 use crate::history_runtime;
+use crate::window_host::CommandMessage;
+use crate::window_host::command_runtime::refresh_command_editor_view;
+use crate::window_host::interaction::show_toast;
 
 /// Keep one merged snapshot for the active pair of history sources.
 #[derive(Default)]
@@ -268,7 +269,9 @@ fn persistent_history_entries(
                         .collect();
                     reuse_history_entries(Some(previous), entries)
                 });
-            proxy.send_event(WindowMessage::RecentHistoryLoaded { key, entries });
+            proxy.send_event(WindowMessage::Command(
+                CommandMessage::RecentHistoryLoaded { key, entries },
+            ));
         });
         if submitted {
             recent.load = RecentHistoryLoad::Pending;
@@ -398,7 +401,7 @@ pub(super) fn finish_shell_history_load(
             }
             return;
         }
-        let config = super::command_editor_config(&host.render);
+        let config = crate::window_host::command_runtime::command_editor_config(&host.render);
         if !config.deep_history_integration || config.max_history != limit {
             endpoint.shell_history.next_load = None;
             if !config.deep_history_integration {
@@ -470,7 +473,8 @@ mod tests {
         tab: TabId,
     ) -> CommandEditorContext {
         let terminal = host.input.endpoints[&tab].terminal.lock();
-        super::super::command_editor_view_context(&terminal).unwrap_or_default()
+        crate::window_host::command_editor::command_editor_view_context(&terminal)
+            .unwrap_or_default()
     }
 
     #[cfg(all(test, unix))]
@@ -712,7 +716,12 @@ mod tests {
                     AppEvent::Tab(tab, reply @ TabMessage::ShellHistoryLoaded { .. }) => {
                         host.handle_tab_message(tab, reply);
                     }
-                    AppEvent::Window(_, reply @ WindowMessage::RecentHistoryLoaded { .. }) => {
+                    AppEvent::Window(
+                        _,
+                        reply @ WindowMessage::Command(CommandMessage::RecentHistoryLoaded {
+                            ..
+                        }),
+                    ) => {
                         host.handle_message(reply).unwrap();
                     }
                     _ => panic!("expected a history reply"),
@@ -1049,14 +1058,18 @@ mod tests {
         )
             .as_bytes(),
         );
-        let AppEvent::Window(_, WindowMessage::RecentHistoryLoaded { key, .. }) =
-            events.recv_timeout(Duration::from_secs(5)).unwrap()
+        let AppEvent::Window(
+            _,
+            WindowMessage::Command(CommandMessage::RecentHistoryLoaded { key, .. }),
+        ) = events.recv_timeout(Duration::from_secs(5)).unwrap()
         else {
             panic!("expected directory history");
         };
         assert_eq!(key.cwd, first);
-        host.handle_message(WindowMessage::RecentHistoryLoaded { key, entries: None })
-            .unwrap();
+        host.handle_message(WindowMessage::Command(
+            CommandMessage::RecentHistoryLoaded { key, entries: None },
+        ))
+        .unwrap();
 
         let active_key = RecentHistoryKey {
             cwd: active,
@@ -1064,10 +1077,12 @@ mod tests {
             physical: true,
         };
         assert!(host.command.recent_history[&active_key].load == RecentHistoryLoad::Pending);
-        host.handle_message(WindowMessage::RecentHistoryLoaded {
-            key: active_key.clone(),
-            entries: None,
-        })
+        host.handle_message(WindowMessage::Command(
+            CommandMessage::RecentHistoryLoaded {
+                key: active_key.clone(),
+                entries: None,
+            },
+        ))
         .unwrap();
         assert!(host.command.recent_history[&active_key].load == RecentHistoryLoad::Idle);
     }

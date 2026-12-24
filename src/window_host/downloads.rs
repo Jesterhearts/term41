@@ -15,7 +15,7 @@ use super::PermissionRequest;
 use super::TabId;
 use super::WindowHost;
 use super::WindowMessage;
-use super::show_toast;
+use crate::window_host::interaction::show_toast;
 
 #[cfg(target_os = "linux")]
 mod linux_picker;
@@ -317,7 +317,7 @@ pub(super) fn finish_save(
                 show_toast(host, format!("File saved to {}", path.display()));
             }
             Ok(SaveOutcome::ConfirmSaveCopy { path, bytes }) => {
-                super::request_permission(
+                crate::window_host::permissions::request_permission(
                     host,
                     download.tab_id,
                     PermissionRequest::SaveDownloadCopy { path, bytes },
@@ -329,7 +329,7 @@ pub(super) fn finish_save(
             _ => {}
         }
     }
-    super::advance_pending_modals(host);
+    crate::window_host::modals::advance_pending_modals(host);
 }
 
 #[cfg(test)]
@@ -482,12 +482,12 @@ mod tests {
         let id = TabId(1);
         host.input.active_tab = Some(id);
         run_save_worker(&mut host, id, |_, _| panic!("test worker failure"));
-        super::super::request_permission(
+        crate::window_host::permissions::request_permission(
             &mut host,
             id,
             PermissionRequest::OpenLink("https://example.org".to_owned()),
         );
-        super::super::advance_pending_modals(&mut host);
+        crate::window_host::modals::advance_pending_modals(&mut host);
         assert!(host.modals.permission_modal.is_none());
         assert_eq!(host.modals.queued_permission_requests.len(), 1);
 
@@ -502,7 +502,7 @@ mod tests {
     #[test]
     fn an_existing_file_requires_approval_to_save_a_copy() {
         use super::super::PermissionDecision;
-        use super::super::settle_permission_modal;
+        use crate::window_host::permissions::settle_permission_modal;
 
         let (mut host, events) = super::super::headless_host();
         let id = TabId(1);
@@ -592,7 +592,7 @@ mod tests {
             Ok(SaveOutcome::Canceled)
         });
         super::super::events::activate_input_tab(&mut host, Some(new));
-        super::super::request_permission(
+        crate::window_host::permissions::request_permission(
             &mut host,
             new,
             PermissionRequest::ItermDownload(ItermDownload {

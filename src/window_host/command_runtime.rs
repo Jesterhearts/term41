@@ -14,7 +14,6 @@ use super::WindowHost;
 use super::WindowMessage;
 use super::command_editor_history_entries;
 use super::command_editor_view;
-use super::command_editor_view_context;
 use super::command_editor_view_open_for_input_tab;
 use super::paste::DeferredEditorAction;
 use super::paste::EDITOR_PASTE_UNAVAILABLE;
@@ -26,8 +25,55 @@ use super::path_completion::path_completion_request;
 use super::path_completion::start_path_completion;
 use super::shell_editing::ShellEditPolicy;
 use super::shell_editing::prepare_editor_paste;
-use super::show_toast;
 use crate::command_catalog::CatalogKey;
+use crate::window_host::CommandMessage;
+use crate::window_host::interaction::show_toast;
+
+impl WindowHost {
+    pub(in crate::window_host) fn handle_command_message(
+        &mut self,
+        message: CommandMessage,
+    ) {
+        match message {
+            CommandMessage::RecentHistoryLoaded { key, entries } => {
+                super::editor_history::finish_recent_history_load(self, key, entries);
+            }
+            CommandMessage::AllHistoryLoaded(generation, entries) => {
+                super::history_actions::show_history_deletion(self, generation, entries);
+            }
+            CommandMessage::HistoryDeletionFiltered(generation, view) => {
+                super::history_actions::finish_history_deletion_filter(self, generation, view);
+            }
+            CommandMessage::HistoryMutationFinished(result) => {
+                let message = result.unwrap_or_else(|message| message);
+                show_toast(self, message);
+            }
+            CommandMessage::CatalogLoaded(catalog) => {
+                self.command.catalogs.finish(catalog);
+                refresh_command_editor_view(self);
+            }
+            CommandMessage::EditorConfigChanged => {
+                for endpoint in self.input.endpoints.values_mut() {
+                    endpoint.command_editor.invalidate_completions();
+                }
+                // An input event may have published a view using the old config
+                // after the renderer cleared the candidates.
+                self.render
+                    .input_state
+                    .lock()
+                    .invalidate_command_editor_completion_views();
+                refresh_command_editor_view(self);
+            }
+            CommandMessage::PathCompletionLoaded {
+                tab_id,
+                generation,
+                result,
+            } => {
+                super::path_completion::finish_path_completion(self, tab_id, generation, result);
+            }
+        }
+    }
+}
 
 pub(super) fn command_editor_config(render: &RenderRuntime) -> Arc<CommandEditorConfig> {
     Arc::clone(&render.input_state.lock().command_editor_config)
@@ -49,24 +95,21 @@ pub(crate) fn set_command_editor_view(
     policy: super::shell_editing::ShellEditPolicy,
     expected: Option<PasteTerminalState>,
 ) -> Result<bool, &'static str> {
-    let sync_result = if let Some(view) = &mut view
+    let (sync_result, editor_active) = if let Some(view) = &mut view
         && let Some(target) = host.input.endpoints.get_mut(&tab_id)
     {
-        super::sync_shell_input(target, view, policy, expected)
+        let result =
+            crate::window_host::shell_editing::sync_shell_input(target, view, policy, expected);
+        (
+            result,
+            crate::window_host::shell_editing::shell_editing_active(target),
+        )
     } else {
-        Ok(false)
+        (Ok(false), false)
     };
     let restored_settings;
     let settings = match sync_result {
-        Ok(true)
-            if host
-                .input
-                .endpoints
-                .get(&tab_id)
-                .is_some_and(super::shell_editing_active) =>
-        {
-            settings
-        }
+        Ok(true) if editor_active => settings,
         Ok(_) => {
             view = None;
             None
@@ -91,8 +134,9 @@ pub(crate) fn set_command_editor_view(
         } else {
             state.command_editor_views.remove(&tab_id);
         }
+        super::interaction::remove_inactive_editors(&host.input, &mut state);
     }
-    host.notify_interaction_changed();
+    host.redraw_interaction(host.input.active_tab);
     sync_result
 }
 
@@ -149,11 +193,11 @@ pub(super) fn command_editor_settings_for_view(
         return None;
     }
     let target = host.input.endpoints.get_mut(&tab_id)?;
-    super::adopt_shell_input(target);
-    if !super::shell_editing_active(target) {
-        return None;
-    }
-    let context = command_editor_view_context(&target.terminal.lock())?;
+    let context = super::shell_editing::prompt_editor_snapshot(
+        target,
+        super::shell_editing::PromptEditorAccess::View,
+    )
+    .context?;
     prepare_command_editor_settings(host, tab_id, config, context, false)
 }
 
@@ -238,7 +282,9 @@ fn editor_command_words(
     host.command.catalogs.get_or_load(key, |key| {
         runtime41::spawn_blocking(move || {
             let catalog = crate::command_catalog::CommandCatalog::load(key);
-            proxy.send_event(WindowMessage::CommandCatalogLoaded(catalog));
+            proxy.send_event(WindowMessage::Command(CommandMessage::CatalogLoaded(
+                catalog,
+            )));
         })
         .is_ok()
     })
@@ -306,7 +352,7 @@ pub(crate) fn toggle_command_editor(host: &mut WindowHost) {
     };
     if !enabled {
         for target in host.input.endpoints.values_mut() {
-            super::suspend_shell_editing(target);
+            crate::window_host::shell_editing::suspend_shell_editing(target);
         }
     }
     refresh_command_editor_view(host);
@@ -323,7 +369,9 @@ pub(crate) fn toggle_command_editor(host: &mut WindowHost) {
             && !target.terminal.lock().has_seen_authenticated_shell_prompt()
     }) {
         "Command editor needs a new tab with shell hooks"
-    } else if active_target.is_some_and(super::shell_editing_suspended_at_current_prompt) {
+    } else if active_target
+        .is_some_and(crate::window_host::shell_editing::shell_editing_suspended_at_current_prompt)
+    {
         "Command editor: on, resumes at the next empty shell prompt"
     } else {
         "Command editor: on"

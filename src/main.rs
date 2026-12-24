@@ -8,6 +8,7 @@ mod file_log;
 mod history_runtime;
 mod instance;
 mod logging;
+mod notifications;
 mod output_recording;
 mod perf_ctrl_c;
 mod renderer;

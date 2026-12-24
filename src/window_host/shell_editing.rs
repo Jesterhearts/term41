@@ -1,9 +1,10 @@
 use std::ops::Range;
+use std::sync::Arc;
 
 use commands41::CommandEditorCursorStyle;
 use commands41::CommandLineView;
+use config41::CommandEditorConfig;
 use pty_pipe41::InputDelivery;
-use pty_pipe41::PtyWriter;
 use terminal41::ShellHistoryFile;
 use terminal41::ShellIntegrationPhase;
 use terminal41::Terminal;
@@ -11,13 +12,13 @@ use terminal41::Terminal;
 use super::CommandEditorContext;
 use super::InputEndpoint;
 use super::command_editor_input_allowed;
-use super::command_editor_input_context;
 use super::input::reset_viewport_and_invalidate;
 use super::paste::PASTE_TARGET_CHANGED;
 use super::paste::PasteTerminalState;
 use super::shell_edit::InsertionMode;
 use super::shell_edit::ShellEdit;
 use super::shell_edit::ShellEditError;
+use crate::window_host::command_editor::command_editor_input_context;
 
 #[derive(Default)]
 pub(crate) struct ShellEditing {
@@ -39,6 +40,10 @@ enum ShellEditOwnership {
 }
 
 impl ShellEditing {
+    pub(super) fn needs_editor_input(&self) -> bool {
+        self.submission.is_some() || self.has_fish_abbreviation_handoff()
+    }
+
     fn is_suspended(&self) -> bool {
         matches!(self.ownership, ShellEditOwnership::Suspended { .. })
     }
@@ -183,7 +188,7 @@ pub(crate) fn terminal_paste_pending(target: &InputEndpoint) -> bool {
     target
         .pending_local_paste
         .as_ref()
-        .is_some_and(|paste| paste.destination() == super::LocalPasteDestination::Terminal)
+        .is_some_and(|paste| paste.destination() == super::paste::LocalPasteDestination::Terminal)
 }
 
 pub(crate) fn adopt_shell_input(target: &mut InputEndpoint) {
@@ -196,6 +201,56 @@ pub(crate) fn adopt_shell_input(target: &mut InputEndpoint) {
         &mut target.command_editor,
         &mut target.shell_editing,
     );
+}
+
+pub(super) enum PromptEditorAccess {
+    Input,
+    View,
+}
+
+pub(super) struct PromptEditorSnapshot {
+    pub(super) context: Option<CommandEditorContext>,
+    pub(super) prompt: Option<u64>,
+}
+
+pub(super) fn prompt_editor_snapshot(
+    endpoint: &mut InputEndpoint,
+    access: PromptEditorAccess,
+) -> PromptEditorSnapshot {
+    let terminal = endpoint.terminal.lock();
+    if !terminal_paste_pending(endpoint) {
+        let adoption = shell_input_adoption(&terminal, &endpoint.shell_editing);
+        apply_shell_input_adoption(
+            adoption,
+            &mut endpoint.command_editor,
+            &mut endpoint.shell_editing,
+        );
+    }
+    let context = if shell_editing_active(endpoint) {
+        match access {
+            PromptEditorAccess::Input => command_editor_input_context(&terminal),
+            PromptEditorAccess::View => {
+                super::command_editor::command_editor_view_context(&terminal)
+            }
+        }
+    } else {
+        None
+    };
+    PromptEditorSnapshot {
+        context,
+        prompt: terminal.shell_prompt_id(),
+    }
+}
+
+pub(super) fn command_editor_ready(
+    endpoint: &InputEndpoint,
+    config: &CommandEditorConfig,
+) -> bool {
+    if !config.enabled {
+        return false;
+    }
+    let terminal = endpoint.terminal.lock();
+    command_editor_input_allowed(&terminal) && shell_editing_available(endpoint, &terminal)
 }
 
 pub(super) fn prepare_editor_paste(
@@ -410,31 +465,26 @@ fn write_shell_edit(
     }
 }
 
-pub(super) fn write_forwarded_shell_input<T>(
-    target: &mut InputEndpoint,
+pub(super) fn accept_forwarded_shell_input(
+    editing: &mut ShellEditing,
+    terminal: &Terminal,
     bytes: &[u8],
-    write: impl FnOnce(&mut PtyWriter) -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    // Ctrl+L only redraws. Other forwarded bindings may change the shell
-    // buffer, which cannot be reconstructed reliably from terminal cells.
-    if bytes.is_empty() || bytes == b"\x0c" {
-        return write(&mut target.writer);
+) {
+    // Ctrl+L only redraws. Other forwarded bindings can change the shell
+    // buffer.
+    if !bytes.is_empty() && bytes != b"\x0c" {
+        accept_shell_handoff(editing, terminal);
     }
-    write_shell_handoff(target, write)
 }
 
-pub(super) fn write_shell_handoff<T>(
-    target: &mut InputEndpoint,
-    write: impl FnOnce(&mut PtyWriter) -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    // A continuation can trigger shell confirmation as soon as it is queued.
-    // Hold the terminal lock until the accepted write updates the submission.
-    let terminal = target.terminal.lock();
-    let result = write(&mut target.writer)?;
-    invalidate_shell_submission(&mut target.shell_editing, &terminal);
-    // Later Escape keys belong to Fish once it has handled another native edit.
-    suspend_shell_editing_at(&mut target.shell_editing, terminal.shell_prompt_id());
-    Ok(result)
+pub(super) fn accept_shell_handoff(
+    editing: &mut ShellEditing,
+    terminal: &Terminal,
+) {
+    // Do this while the write still holds the terminal lock. Its reply can
+    // confirm a submission as soon as the parser gets the terminal back.
+    invalidate_shell_submission(editing, terminal);
+    suspend_shell_editing_at(editing, terminal.shell_prompt_id());
 }
 
 #[derive(Clone, Copy)]
@@ -485,38 +535,49 @@ fn sync_active_shell_input(
     policy: &ShellEditPolicy,
     expected: Option<PasteTerminalState>,
 ) -> Result<bool, ShellSyncAbort> {
-    let mode = capture_shell_sync_mode(target, expected)?;
-    let (text, cursor) = target.shell_editing.sent.as_ref().unwrap();
-    let plan = plan_shell_edit(mode, target.hooked_shell, (text, *cursor), view, policy)?;
+    // Large drafts can take longer to diff. Let the parser run while planning
+    // those edits, then revalidate the shell state before committing.
+    let shared_terminal = Arc::clone(&target.terminal);
+    let terminal = shared_terminal.lock();
+    let mode = capture_shell_sync_mode(target, &terminal, expected)?;
+    let (previous, cursor) = target
+        .shell_editing
+        .sent
+        .as_ref()
+        .expect("active editor has a draft");
+    let terminal = (previous.len() <= 4096 && view.text.len() <= 4096).then_some(terminal);
+    let plan = plan_shell_edit(mode, target.hooked_shell, (previous, *cursor), view, policy)?;
+    let mut terminal = terminal.unwrap_or_else(|| shared_terminal.lock());
     match plan {
         PlannedShellEdit::Write(plan) => {
-            commit_shell_edit(target, view, policy, expected, mode, plan)
+            commit_shell_edit(target, terminal, view, policy, expected, mode, plan)
         }
         PlannedShellEdit::KeepCursor(cursor) => {
             keep_shell_cursor(&mut target.command_editor, view, cursor);
-            reset_viewport_and_invalidate(&mut target.terminal.lock());
+            reset_viewport_and_invalidate(&mut terminal);
+            drop(terminal);
             confirm_shell_edit(target);
             Ok(true)
         }
         PlannedShellEdit::ClearDraft => {
-            handoff_shell_cancel(target, expected).map_err(ShellSyncAbort::Write)
+            commit_shell_cancel(target, &mut terminal, expected).map_err(ShellSyncAbort::Write)
         }
     }
 }
 
 fn capture_shell_sync_mode(
     target: &InputEndpoint,
+    terminal: &Terminal,
     expected: Option<PasteTerminalState>,
 ) -> Result<ShellSyncMode, ShellSyncAbort> {
-    let terminal = target.terminal.lock();
-    if paste_target_changed(expected, &terminal, target) {
+    if paste_target_changed(expected, terminal, target) {
         return Err(ShellSyncAbort::Write(PASTE_TARGET_CHANGED));
     }
     let prompt = terminal.shell_prompt_id();
     if prompt != target.shell_editing.prompt {
         return Err(ShellSyncAbort::PromptChanged);
     }
-    if !command_editor_input_allowed(&terminal) {
+    if !command_editor_input_allowed(terminal) {
         return Err(ShellSyncAbort::NotEditable);
     }
     Ok(ShellSyncMode {
@@ -634,6 +695,7 @@ fn plan_shell_edit(
 
 fn commit_shell_edit(
     target: &mut InputEndpoint,
+    mut terminal: parking_lot::MutexGuard<'_, Terminal>,
     view: &mut CommandLineView,
     policy: &ShellEditPolicy,
     expected: Option<PasteTerminalState>,
@@ -647,7 +709,6 @@ fn commit_shell_edit(
         replace,
         track_newline,
     } = plan;
-    let mut terminal = target.terminal.lock();
     if paste_target_changed(expected, &terminal, target) {
         return Err(ShellSyncAbort::Write(PASTE_TARGET_CHANGED));
     }
@@ -785,12 +846,12 @@ fn keep_shell_cursor(
     view.candidate_index = 0;
 }
 
-fn handoff_shell_cancel(
+fn commit_shell_cancel(
     target: &mut InputEndpoint,
+    terminal: &mut Terminal,
     expected: Option<PasteTerminalState>,
 ) -> Result<bool, &'static str> {
-    let mut terminal = target.terminal.lock();
-    if paste_target_changed(expected, &terminal, target) {
+    if paste_target_changed(expected, terminal, target) {
         return Err(PASTE_TARGET_CHANGED);
     }
     let prompt = target.shell_editing.prompt;
@@ -800,8 +861,7 @@ fn handoff_shell_cancel(
     if !write_shell_edit(&mut target.writer, &target.shell_editing, b"\x03") {
         return Err("Could not clear input: terminal input is full or closed");
     }
-    reset_viewport_and_invalidate(&mut terminal);
-    drop(terminal);
+    reset_viewport_and_invalidate(terminal);
     target.terminal_thread.notify();
     interrupt_shell_editor_at(target, prompt);
     Ok(false)
@@ -810,12 +870,17 @@ fn handoff_shell_cancel(
 pub(in crate::window_host) fn cancel_fish_abbreviation_handoff(
     target: &mut InputEndpoint
 ) -> Result<bool, &'static str> {
-    if !target.shell_editing.has_fish_abbreviation_handoff()
-        || target.terminal.lock().shell_prompt_id() != target.shell_editing.prompt
-    {
+    if !target.shell_editing.has_fish_abbreviation_handoff() {
         return Ok(false);
     }
-    handoff_shell_cancel(target, None)
+    let terminal = Arc::clone(&target.terminal);
+    let mut terminal = terminal.lock();
+    if terminal.shell_prompt_id() != target.shell_editing.prompt {
+        return Ok(false);
+    }
+    let result = commit_shell_cancel(target, &mut terminal, None);
+    drop(terminal);
+    result
         .map(|_| true)
         .inspect_err(|_| restore_shell_editor(target))
 }
@@ -851,14 +916,14 @@ pub(super) mod tests {
     #[cfg(unix)]
     use super::super::input::handle_ime_commit;
     #[cfg(unix)]
-    use super::super::insert_command_editor_text;
-    #[cfg(unix)]
     use super::super::paste::EditorPasteOutcome;
     #[cfg(unix)]
     use super::super::test_support::headless_host;
     #[cfg(unix)]
     use super::super::test_support::read_pty_until;
     use super::*;
+    #[cfg(unix)]
+    use crate::window_host::command_runtime::insert_command_editor_text;
     #[cfg(unix)]
     use crate::window_host::test_support::attach_echo_pty;
     #[cfg(unix)]

@@ -12,8 +12,7 @@ use super::RecordingPopupView;
 use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
-use super::interaction::advance_pending_modals;
-use super::interaction::prepare_modal_open;
+use super::modals::advance_pending_modals;
 use super::state::Confirmation;
 use super::state::RecordingPopupSlot;
 use super::state::RecordingStart;
@@ -25,6 +24,10 @@ use crate::output_recording::RecorderControl;
 use crate::output_recording::RecordingEnd;
 use crate::output_recording::RecordingResult;
 use crate::renderer::RenderEvent;
+#[cfg(test)]
+use crate::window_host::CloseMessage;
+#[cfg(test)]
+use crate::window_host::TabLifecycleMessage;
 
 #[derive(Default)]
 pub(crate) enum RecordingModalState {
@@ -81,19 +84,6 @@ fn blocks_recording_start(host: &WindowHost) -> bool {
         || host.modals.pending_close_confirmation.is_some()
 }
 
-fn update_recording_popup_view(
-    host: &mut WindowHost,
-    popup: Option<RecordingPopupSlot>,
-) {
-    if popup.is_some() {
-        prepare_modal_open(host);
-    } else {
-        super::cancel_overlay_mouse_press(&mut host.mouse);
-    }
-    host.render.input_state.lock().recording_popup = popup;
-    host.notify_interaction_changed();
-}
-
 pub(crate) fn show_recording_start_popup(
     host: &mut WindowHost,
     tab_id: TabId,
@@ -109,10 +99,7 @@ pub(crate) fn show_recording_start_popup(
         "Escape to cancel.".to_string(),
     ];
     host.modals.recording = RecordingModalState::PendingStart { tab_id, path };
-    update_recording_popup_view(
-        host,
-        Some(RecordingPopupSlot::Start(RecordingPopupView::new(lines))),
-    );
+    host.set_recording_popup_view(RecordingPopupSlot::Start(RecordingPopupView::new(lines)));
 }
 
 pub(crate) fn prepare_recording_start(
@@ -124,16 +111,15 @@ pub(crate) fn prepare_recording_start(
         return;
     }
     dismiss_recording_popup(host);
-    advance_pending_modals(host);
     if host.input.active_tab != Some(id) {
         return;
     }
     let Some(target) = host.input.endpoints.get_mut(&id) else {
-        super::show_toast(host, "The recording tab has closed");
+        crate::window_host::interaction::show_toast(host, "The recording tab has closed");
         return;
     };
     if recording_output_has_ended(target) {
-        super::show_toast(host, "Terminal output has closed");
+        crate::window_host::interaction::show_toast(host, "Terminal output has closed");
         return;
     }
     if target.recording_start != RecordingStart::Idle {
@@ -165,7 +151,7 @@ pub(crate) fn finish_recording_start(
             proxy.send_tab_event(id, TabMessage::RecordingFinished(result));
         }) {
             Ok(()) => {
-                super::show_toast(host, "Starting output recording");
+                crate::window_host::interaction::show_toast(host, "Starting output recording");
                 return;
             }
             Err(error) => format!("Could not start output recording: {error}"),
@@ -184,7 +170,7 @@ pub(crate) fn finish_recording_start(
         }
         _ => {}
     }
-    super::show_toast(host, failure);
+    crate::window_host::interaction::show_toast(host, failure);
 }
 
 fn recording_output_has_ended(endpoint: &super::InputEndpoint) -> bool {
@@ -195,7 +181,7 @@ pub(crate) fn finish_recording(
     host: &mut WindowHost,
     result: RecordingResult,
 ) {
-    super::show_toast(host, result.summary_message());
+    crate::window_host::interaction::show_toast(host, result.summary_message());
 }
 
 pub(crate) fn settle_close_recording(
@@ -292,7 +278,7 @@ fn show_recording_close_view(
     host: &mut WindowHost,
     view: RecordingPopupView,
 ) {
-    update_recording_popup_view(host, Some(RecordingPopupSlot::Close(view)));
+    host.set_recording_popup_view(RecordingPopupSlot::Close(view));
 }
 
 pub(crate) fn finalize_recordings_before_close(
@@ -400,8 +386,8 @@ fn approve_recording_close(
     session.confirmed_failures = session.failures.len();
     if matches!(session.target, RecordingCloseTarget::Quit(_)) {
         host.modals.recording = RecordingModalState::QuitApproved(session);
-        update_recording_popup_view(host, None);
-        super::send(&host.render, RenderEvent::QuitRecordingsApproved);
+        host.dismiss_recording_view();
+        crate::window_host::interaction::send(&host.render, RenderEvent::QuitRecordingsApproved);
         advance_pending_modals(host);
     } else {
         finalize_recordings(host, session);
@@ -428,7 +414,6 @@ pub(crate) fn reset_quit_recording_review(host: &mut WindowHost) {
         if matches!(session.target, RecordingCloseTarget::Quit(_)))
     {
         dismiss_recording_popup(host);
-        advance_pending_modals(host);
     }
 }
 
@@ -541,9 +526,8 @@ pub(crate) fn cancel_recording_close(host: &mut WindowHost) {
     } else {
         RenderEvent::CancelWindowClose
     };
-    super::send(&host.render, event);
+    crate::window_host::interaction::send(&host.render, event);
     dismiss_recording_popup(host);
-    advance_pending_modals(host);
 }
 
 fn close_after_recordings(
@@ -568,18 +552,23 @@ fn close_after_recordings(
             RenderEvent::CloseWindowAfterRecordings(tabs)
         }
     };
-    dismiss_recording_popup(host);
-    super::send(&host.render, close);
-    // Removing an endpoint advances the queue, but the renderer may have
-    // already removed every requested tab before completing this close.
+    clear_recording_popup(host);
+    crate::window_host::interaction::send(&host.render, close);
+    // Endpoint removal discards permissions for closing tabs. A surviving
+    // active tab can resume now, even if every target was already removed.
     if active_tab_survives {
         advance_pending_modals(host);
     }
 }
 
 pub(crate) fn dismiss_recording_popup(host: &mut WindowHost) {
+    clear_recording_popup(host);
+    advance_pending_modals(host);
+}
+
+fn clear_recording_popup(host: &mut WindowHost) {
     host.modals.recording = RecordingModalState::Idle;
-    update_recording_popup_view(host, None);
+    host.dismiss_recording_view();
 }
 
 pub(crate) fn handle_recording_popup_key(
@@ -610,7 +599,6 @@ pub(crate) fn handle_recording_popup_key(
         }
         (PendingStart { .. }, Key::Named(NamedKey::Escape)) => {
             dismiss_recording_popup(host);
-            advance_pending_modals(host);
         }
         (PendingClose(_), Key::Named(NamedKey::Enter)) => confirm_recording_close(host),
         (PendingClose(_), Key::Named(NamedKey::Escape)) => cancel_recording_close(host),
@@ -733,9 +721,9 @@ mod tests {
                 PreparedRecording::with_test_writer("quit.rec".into(), Vec::new()),
             );
 
-            host.handle_message(WindowMessage::ReviewQuitRecordings(vec![
-                recording, remaining,
-            ]))
+            host.handle_message(WindowMessage::Close(CloseMessage::ReviewQuitRecordings(
+                vec![recording, remaining],
+            )))
             .unwrap();
             let enter = Key::Named(NamedKey::Enter);
             acknowledge_recording_prompt(&host);
@@ -754,7 +742,7 @@ mod tests {
             else {
                 panic!("expected the recording to finish");
             };
-            host.handle_message(WindowMessage::RemoveInputEndpoint(recording))
+            host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(recording)))
                 .unwrap();
             let mut result = Some(result);
             if delivered_before_commit {
@@ -763,8 +751,10 @@ mod tests {
                 assert!(host.render.input_state.lock().recording_popup.is_none());
             }
 
-            host.handle_message(WindowMessage::FinalizeQuitRecordings(vec![remaining]))
-                .unwrap();
+            host.handle_message(WindowMessage::Close(CloseMessage::FinalizeQuitRecordings(
+                vec![remaining],
+            )))
+            .unwrap();
             if let Some(result) = result {
                 settle_close_recording(&mut host, &result, &result.summary_message());
             }
@@ -978,7 +968,7 @@ mod tests {
             .recorder
             .finish_session(TerminalOutputEnd::Pty(PtyOutputEnd::Eof));
         gate.started.recv_timeout(timeout).unwrap();
-        host.handle_message(WindowMessage::RemoveInputEndpoint(id))
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(id)))
             .unwrap();
 
         confirm_recording_close(&mut host);
@@ -1035,7 +1025,7 @@ mod tests {
         acknowledge_recording_prompt(&host);
 
         recorder.finish_session(TerminalOutputEnd::Pty(PtyOutputEnd::ReadFailed));
-        host.handle_message(WindowMessage::RemoveInputEndpoint(id))
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(id)))
             .unwrap();
         let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) =
             events.recv_timeout(Duration::from_secs(5)).unwrap()
@@ -1064,6 +1054,54 @@ mod tests {
         assert!(
             matches!(actions.try_recv(), Ok(RenderEvent::CloseWindowAfterRecordings(tabs)) if tabs == [id])
         );
+    }
+
+    #[test]
+    fn closing_window_discards_its_queued_permission_without_showing_it() {
+        use terminal41::test_support::TestTerm;
+
+        use crate::window_host::PermissionRequest;
+        use crate::window_host::WindowMessage;
+
+        let (mut host, _) = super::super::test_support::headless_host();
+        let (send, actions) = std::sync::mpsc::channel();
+        host.render.event_tx = send;
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+        }
+        let id = TabId(1);
+        let (endpoint, _pty, _reader) =
+            super::super::test_support::test_pty(id, TestTerm::new_80x24().inner, "exec cat");
+        host.input.endpoints.insert(id, endpoint);
+        host.input.active_tab = Some(id);
+        set_test_recording_close_prompt(&mut host, vec![id]);
+        super::super::permissions::request_permission(
+            &mut host,
+            id,
+            PermissionRequest::OpenLink("https://example.com".into()),
+        );
+        assert_eq!(host.modals.queued_permission_requests.len(), 1);
+        assert!(host.render.input_state.lock().permission_modal.is_none());
+
+        acknowledge_recording_prompt(&host);
+        assert!(handle_recording_popup_key(
+            &mut host,
+            &Key::Named(NamedKey::Enter)
+        ));
+        assert!(matches!(
+            actions.try_recv(),
+            Ok(RenderEvent::CloseWindowAfterRecordings(tabs)) if tabs == [id]
+        ));
+        assert!(host.render.input_state.lock().permission_modal.is_none());
+        assert!(host.modals.permission_modal.is_none());
+        assert_eq!(host.modals.queued_permission_requests.len(), 1);
+
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(id)))
+            .unwrap();
+        assert!(host.render.input_state.lock().permission_modal.is_none());
+        assert!(host.modals.queued_permission_requests.is_empty());
     }
 
     #[test]
@@ -1107,12 +1145,12 @@ mod tests {
             },
         );
 
-        host.handle_message(WindowMessage::RemoveInputEndpoint(keep))
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(keep)))
             .unwrap();
-        host.handle_message(WindowMessage::SetActiveInputTab {
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::SetActive {
             tab_id: Some(survivor),
             focus_request: None,
-        })
+        }))
         .unwrap();
         super::super::permissions::request_permission(
             &mut host,
@@ -1124,7 +1162,7 @@ mod tests {
         host.input.endpoints[&closing]
             .recorder
             .finish_session(TerminalOutputEnd::Pty(PtyOutputEnd::Eof));
-        host.handle_message(WindowMessage::RemoveInputEndpoint(closing))
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(closing)))
             .unwrap();
         let AppEvent::Tab(_, TabMessage::RecordingFinished(result)) =
             events.recv_timeout(Duration::from_secs(5)).unwrap()

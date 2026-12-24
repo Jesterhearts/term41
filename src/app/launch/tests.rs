@@ -2,6 +2,7 @@ use super::super::quit;
 use super::super::tests::add_quit_test_window;
 use super::sizing::CONFIGURE_SETTLE_TIME;
 use super::*;
+use crate::window_host::SoftwareMessage;
 
 #[test]
 fn initial_launch_failures_write_one_diagnostic_without_tracing() {
@@ -358,8 +359,9 @@ fn startup_click_cannot_activate_the_newly_visible_close_button() {
         let mut state = host.render.input_state.lock();
         state.cell_width = 8;
         state.cell_height = 16;
+        state.tab_count = 1;
     }
-    let layout = renderer41::build_tab_bar_layout(0, host.metrics.window_size.0 as f32, 8.0);
+    let layout = renderer41::build_tab_bar_layout(1, host.metrics.window_size.0 as f32, 8.0);
     let close = layout.buttons[2];
     let position = PhysicalPosition::new(f64::from(close.x + close.width / 2.0), 8.0);
     let device_id = DeviceId::dummy();
@@ -541,7 +543,7 @@ fn a_launch_waits_for_a_first_frame_and_consumes_presentation_once() {
     assert_eq!(window.launch_presentation_failure(), None);
     assert!(
         window
-            .handle_message(WindowMessage::UseSoftwareRenderer)
+            .handle_message(WindowMessage::Software(SoftwareMessage::Use))
             .is_err()
     );
 
@@ -586,8 +588,8 @@ fn software_restoration_failure_is_reported_after_the_first_frame() {
         .insert(address, PendingPresentation::Initial);
     window.startup.launch_presented = true;
     app.window_presented(address);
-    let result = window.handle_message(WindowMessage::RestoreSoftwareRenderer(Box::new(
-        FontSystem::new(None, 14.0, 1),
+    let result = window.handle_message(WindowMessage::Software(SoftwareMessage::Restore(
+        Box::new(FontSystem::new(None, 14.0, 1)),
     )));
     app.window_table.windows.insert(address.id, window);
     app.close_window(address.id, result);

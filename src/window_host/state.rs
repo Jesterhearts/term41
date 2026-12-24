@@ -31,7 +31,6 @@ use winit::event::MouseButton;
 use winit::keyboard::Key;
 use winit::keyboard::KeyLocation;
 use winit::keyboard::ModifiersState;
-use winit::keyboard::NamedKey;
 use winit::keyboard::PhysicalKey;
 use winit::window::Window;
 
@@ -52,36 +51,86 @@ use crate::tab_transfer::TabTransfer;
 
 /// Messages handled by a live window host on the event loop thread.
 pub(crate) enum WindowMessage {
-    CancelTabClosures(Vec<TabId>),
-    PreparedSoftwareBackground {
+    Software(SoftwareMessage),
+    #[cfg(feature = "hardware-accelerated")]
+    Surface(SurfaceMessage),
+    Tab(TabLifecycleMessage),
+    Command(CommandMessage),
+    Close(CloseMessage),
+    SetTitle(String),
+    RequestUserAttention,
+    InitialFontMetrics {
+        cell_width: u32,
+        cell_height: u32,
+        gutter: bool,
+    },
+    ShowToast(String),
+    DownloadFinished(
+        Arc<AtomicBool>,
+        std::io::Result<super::downloads::SaveOutcome>,
+    ),
+}
+
+pub(crate) enum SoftwareMessage {
+    PreparedBackground {
         path: PathBuf,
         opacity: f32,
         playback: image41::background::BackgroundPlayback,
         first: Arc<image41::background::BackgroundFrame>,
     },
-    SetTitle(String),
-    RequestUserAttention,
-    RequestStartupRedraw,
+    RequestRedraw,
+    Use,
     #[cfg(feature = "hardware-accelerated")]
-    RequestHardwareRedraw(Arc<AtomicBool>),
+    Restore(Box<font41::FontSystem>),
+    ScriptOutput(crate::renderer::script_status::SoftwareScriptOutput),
+    Background {
+        background: Option<(PathBuf, Option<image41::background::BackgroundPlayback>)>,
+        opacity: f32,
+        replace: bool,
+    },
+    Bell,
+    Layout {
+        fonts: Box<font41::FontSystem>,
+        gutter: bool,
+        new_tab_text: SmolStr,
+    },
+}
+
+#[cfg(feature = "hardware-accelerated")]
+pub(crate) enum SurfaceMessage {
+    #[cfg(feature = "hardware-accelerated")]
+    RequestRedraw(Arc<AtomicBool>),
     #[cfg(all(feature = "hardware-accelerated", target_os = "macos"))]
-    PrepareStartupSurface {
+    PrepareStartup {
         factory: renderer_hw41::SurfaceFactory,
         reply: mpsc::SyncSender<Option<renderer_hw41::PreparedSurface>>,
     },
     #[cfg(feature = "hardware-accelerated")]
     TakeStartupTabs,
     #[cfg(feature = "hardware-accelerated")]
-    ReleaseStartupSurface {
-        reply: mpsc::SyncSender<()>,
-    },
-    OpenInputTab {
+    ReleaseStartup { reply: mpsc::SyncSender<()> },
+}
+
+pub(crate) enum TabLifecycleMessage {
+    Open {
         focus_request: u64,
         tab_id: TabId,
         endpoint: Box<InputEndpoint>,
         start_terminal: crate::session::PendingTerminalWorker,
     },
-    RemoveInputEndpoint(TabId),
+    Remove(TabId),
+    SetActive {
+        tab_id: Option<TabId>,
+        focus_request: Option<u64>,
+    },
+    LaunchFailed {
+        focus_request: u64,
+        tab_id: Option<TabId>,
+        error: crate::session::LaunchFailure,
+    },
+}
+
+pub(crate) enum CommandMessage {
     RecentHistoryLoaded {
         key: RecentHistoryKey,
         entries: Option<Arc<[HistoryEntry]>>,
@@ -92,54 +141,22 @@ pub(crate) enum WindowMessage {
     ),
     HistoryDeletionFiltered(u64, super::history_deletion::HistoryFilterResult),
     HistoryMutationFinished(Result<String, String>),
-    CommandCatalogLoaded(CommandCatalog),
-    CommandEditorConfigChanged,
+    CatalogLoaded(CommandCatalog),
+    EditorConfigChanged,
     PathCompletionLoaded {
         tab_id: TabId,
         generation: u64,
         result: commands41::PathCompletionResult,
     },
-    SetActiveInputTab {
-        tab_id: Option<TabId>,
-        focus_request: Option<u64>,
-    },
-    NewInputTabFailed {
-        focus_request: u64,
-        tab_id: Option<TabId>,
-        error: crate::session::LaunchFailure,
-    },
-    UseSoftwareRenderer,
-    #[cfg(feature = "hardware-accelerated")]
-    RestoreSoftwareRenderer(Box<font41::FontSystem>),
-    SoftwareScriptOutput(crate::renderer::script_status::SoftwareScriptOutput),
-    SoftwareBackground {
-        background: Option<(PathBuf, Option<image41::background::BackgroundPlayback>)>,
-        opacity: f32,
-        replace: bool,
-    },
-    SoftwareBell,
-    SoftwareLayout {
-        fonts: Box<font41::FontSystem>,
-        gutter: bool,
-        new_tab_text: SmolStr,
-    },
-    InitialFontMetrics {
-        cell_width: u32,
-        cell_height: u32,
-        gutter: bool,
-    },
-    ShowCloseWindowConfirmation(Vec<TabId>),
+}
+
+pub(crate) enum CloseMessage {
+    CancelTabClosures(Vec<TabId>),
+    ShowWindowConfirmation(Vec<TabId>),
     ReviewQuitRecordings(Vec<TabId>),
     FinalizeQuitRecordings(Vec<TabId>),
-    FinalizeRecordingsBeforeClose {
-        tabs: Vec<TabId>,
-    },
+    FinalizeWindowRecordings { tabs: Vec<TabId> },
     FinalizeTabRecordings(TabRecordingClose),
-    ShowToast(String),
-    DownloadFinished(
-        Arc<AtomicBool>,
-        std::io::Result<super::downloads::SaveOutcome>,
-    ),
 }
 
 /// Worker replies addressed to a session follow it across window moves.
@@ -322,7 +339,7 @@ pub(crate) enum OverlayMousePress {
         renderer41::PermissionChoice,
         renderer41::card::ConsentGeometry,
     ),
-    Palette(super::command_palette::CommandPalettePress),
+    Palette(super::command_palette::PalettePress),
 }
 
 pub(crate) enum HistoryDeletionSlot {
@@ -336,7 +353,20 @@ pub(crate) enum RecordingPopupSlot {
     Close(RecordingPopupView),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordingPopupKind {
+    Start,
+    Close,
+}
+
 impl RecordingPopupSlot {
+    pub(super) fn kind(&self) -> RecordingPopupKind {
+        match self {
+            Self::Start(_) => RecordingPopupKind::Start,
+            Self::Close(_) => RecordingPopupKind::Close,
+        }
+    }
+
     pub(crate) fn view(&self) -> &RecordingPopupView {
         match self {
             Self::Start(view) | Self::Close(view) => view,
@@ -398,57 +428,6 @@ pub(crate) struct InputState {
     pub(crate) pending_bell: Option<TabId>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct LayoutMetrics {
-    pub(super) cell_width: u32,
-    pub(super) cell_height: u32,
-    pub(super) gutter_width: u32,
-    pub(super) tab_count: usize,
-}
-
-impl LayoutMetrics {
-    pub(super) fn tab_bar_height(self) -> u32 {
-        if self.tab_count == 0 {
-            0
-        } else {
-            renderer41::layout::tab_bar_height(self.cell_height)
-        }
-    }
-
-    pub(super) fn consent_geometry(
-        self,
-        (width, height): (u32, u32),
-    ) -> renderer41::card::ConsentGeometry {
-        renderer41::card::ConsentGeometry {
-            cell: (self.cell_width as f32, self.cell_height as f32),
-            surface: (width as f32, height as f32),
-            tab_bar_h: self.tab_bar_height() as f32,
-        }
-    }
-
-    pub(super) fn palette_geometry(
-        self,
-        (width, height): (u32, u32),
-    ) -> renderer41::card::ConsentGeometry {
-        renderer41::card::ConsentGeometry {
-            cell: (self.cell_width as f32, self.cell_height as f32),
-            surface: (width as f32, height as f32),
-            tab_bar_h: renderer41::layout::tab_bar_height(self.cell_height) as f32,
-        }
-    }
-}
-
-impl From<&InputState> for LayoutMetrics {
-    fn from(state: &InputState) -> Self {
-        Self {
-            cell_width: state.cell_width,
-            cell_height: state.cell_height,
-            gutter_width: state.gutter_width,
-            tab_count: state.tab_count,
-        }
-    }
-}
-
 impl InputState {
     pub(crate) fn clear_terminal_presentation(&mut self) {
         self.last_presented_tab = None;
@@ -499,30 +478,21 @@ impl InputState {
         }
     }
 
-    pub(super) fn active_modal(&self) -> Option<ModalInput> {
-        if self.permission_modal.is_some() {
-            Some(ModalInput::Permission)
-        } else if self.history_confirmation.is_some() {
-            Some(ModalInput::Confirmation)
-        } else if matches!(self.recording_popup, Some(RecordingPopupSlot::Close(_))) {
-            Some(ModalInput::Recording)
-        } else if self.window_picker.is_some() {
-            Some(ModalInput::WindowPicker)
-        } else if self.command_palette.is_some() {
-            Some(ModalInput::CommandPalette)
-        } else if self.history_deletion.is_some() {
-            Some(ModalInput::HistoryDeletion)
-        } else if self.recording_popup.is_some() {
-            Some(ModalInput::Recording)
-        } else {
-            None
-        }
+    fn rendered_modal(&self) -> Option<ModalInput> {
+        modal_priority(
+            self.permission_modal.is_some(),
+            self.history_confirmation.is_some(),
+            self.recording_popup.as_ref().map(RecordingPopupSlot::kind),
+            self.window_picker.is_some(),
+            self.command_palette.is_some(),
+            self.history_deletion.is_some(),
+        )
     }
 
     pub(crate) fn overlays(&self) -> renderer41::Overlays {
         use renderer41::Dialog;
 
-        let active = self.active_modal();
+        let active = self.rendered_modal();
         let dialog = match active {
             Some(ModalInput::Permission) => self.permission_modal.clone().map(Dialog::Permission),
             Some(ModalInput::Confirmation) => {
@@ -592,7 +562,7 @@ impl InputState {
     fn popups_cover_terminal(&self) -> bool {
         self.tab_context_menu.is_some()
             || self.gutter_popup.is_some()
-            || self.active_modal().is_some()
+            || self.rendered_modal().is_some()
     }
 }
 
@@ -630,6 +600,7 @@ impl WindowHost {
             startup: init.startup,
             input: InputRuntime {
                 job_monitor: Default::default(),
+                reset_job_watches: false,
                 pending_tab_focus: None,
                 new_tab_input: init.transferring_tab.map(|tab| NewTabInput {
                     transferring_tab: Some(tab),
@@ -670,6 +641,7 @@ pub(crate) struct StartupState {
 
 pub(crate) struct InputRuntime {
     pub(in crate::window_host) job_monitor: pty_pipe41::JobMonitor,
+    pub(super) reset_job_watches: bool,
     pub(crate) endpoints: HashMap<TabId, InputEndpoint>,
     pub(crate) closing_tabs: HashSet<TabId>,
     pub(crate) active_tab: Option<TabId>,
@@ -882,8 +854,7 @@ pub(crate) enum ForwardedKeyEncoding {
 
 #[derive(Default)]
 pub(crate) struct MouseRuntime {
-    #[cfg(test)]
-    pub(crate) last_cursor: std::cell::Cell<Option<winit::window::CursorIcon>>,
+    pub(crate) last_cursor: Option<winit::window::CursorIcon>,
     pub(in crate::window_host) pos: (f64, f64),
     pub(crate) position_known: bool,
     pub(in crate::window_host) mouse_buttons: MouseButtonState,
@@ -943,9 +914,11 @@ pub(crate) struct WindowMetrics {
 #[derive(Default)]
 pub(crate) struct ModalRuntime {
     pub(in crate::window_host) history_lookup_generation: u64,
-    pub(super) history_deletion: Option<super::HistoryDeletionState>,
+    pub(super) history_deletion: Option<super::history_deletion::HistoryDeletionState>,
+    pub(super) history_deletion_opening: bool,
+    pub(super) recording_popup: Option<RecordingPopupKind>,
     pub(crate) command_palette: Option<super::command_palette::CommandPaletteState>,
-    pub(super) window_picker: Option<super::WindowPicker>,
+    pub(super) window_picker: Option<super::window_picker::WindowPicker>,
     pub(super) history_filter_in_flight: Option<u64>,
     pub(super) history_filter_scorer: Option<super::fuzzy::FuzzyScorer>,
     pub(crate) recording: super::recording::RecordingModalState,
@@ -963,6 +936,30 @@ pub(super) struct PendingCloseConfirmation {
 }
 
 impl ModalRuntime {
+    pub(super) fn active_modal(&self) -> Option<ModalInput> {
+        modal_priority(
+            self.permission_modal.is_some(),
+            self.confirmation.is_some(),
+            self.recording_popup,
+            self.window_picker.is_some(),
+            self.command_palette.is_some(),
+            self.history_deletion_opening || self.history_deletion.is_some(),
+        )
+    }
+
+    pub(super) fn on_tab_removed(
+        &mut self,
+        tab_id: TabId,
+    ) -> (bool, bool) {
+        let picker_closed = self
+            .window_picker
+            .take_if(|picker| picker.tab_id() == tab_id)
+            .is_some();
+        let recording_closed = matches!(self.recording,
+            super::recording::RecordingModalState::PendingStart { tab_id: owner, .. } if owner == tab_id);
+        (picker_closed, recording_closed)
+    }
+
     pub(crate) fn invalidate_history_lookup(&mut self) -> u64 {
         self.history_lookup_generation = self.history_lookup_generation.wrapping_add(1);
         self.history_lookup_generation
@@ -986,10 +983,43 @@ pub(super) enum InputOverlay {
     GutterMenu,
 }
 
+fn modal_priority(
+    permission: bool,
+    confirmation: bool,
+    recording: Option<RecordingPopupKind>,
+    picker: bool,
+    palette: bool,
+    history: bool,
+) -> Option<ModalInput> {
+    if permission {
+        Some(ModalInput::Permission)
+    } else if confirmation {
+        Some(ModalInput::Confirmation)
+    } else if recording == Some(RecordingPopupKind::Close) {
+        Some(ModalInput::Recording)
+    } else if picker {
+        Some(ModalInput::WindowPicker)
+    } else if palette {
+        Some(ModalInput::CommandPalette)
+    } else if history {
+        Some(ModalInput::HistoryDeletion)
+    } else {
+        recording.map(|_| ModalInput::Recording)
+    }
+}
+
 pub(super) fn input_overlay(host: &WindowHost) -> Option<InputOverlay> {
-    let state = host.render.input_state.lock();
-    let modal = state.active_modal();
-    if let Some(modal) = modal {
+    if let Some(modal) = host.modals.active_modal() {
+        return Some(InputOverlay::Modal(modal));
+    }
+    input_overlay_from_state(&host.modals, &host.render.input_state.lock())
+}
+
+pub(super) fn input_overlay_from_state(
+    modals: &ModalRuntime,
+    state: &InputState,
+) -> Option<InputOverlay> {
+    if let Some(modal) = modals.active_modal() {
         Some(InputOverlay::Modal(modal))
     } else if state.tab_context_menu.is_some() {
         Some(InputOverlay::TabMenu)
@@ -1002,90 +1032,7 @@ pub(super) fn input_overlay(host: &WindowHost) -> Option<InputOverlay> {
 
 #[cfg(test)]
 pub(crate) fn modal_input_owner(host: &WindowHost) -> Option<ModalInput> {
-    match input_overlay(host) {
-        Some(InputOverlay::Modal(modal)) => Some(modal),
-        _ => None,
-    }
-}
-
-pub(crate) fn permission_key_decision(
-    key: &Key,
-    modifiers: ModifiersState,
-) -> Option<PermissionDecision> {
-    let letter_allowed = !modifiers
-        .intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER);
-    match key {
-        Key::Character(text) if letter_allowed && text.eq_ignore_ascii_case("y") => {
-            Some(PermissionDecision::Allow)
-        }
-        Key::Character(text) if letter_allowed && text.eq_ignore_ascii_case("n") => {
-            Some(PermissionDecision::Deny)
-        }
-        Key::Named(NamedKey::Enter) | Key::Named(NamedKey::Escape) => {
-            Some(PermissionDecision::Deny)
-        }
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-mod permission_key_tests {
-    use super::*;
-
-    #[test]
-    fn permission_keys_accept_y_in_either_case() {
-        assert_eq!(
-            permission_key_decision(&Key::Character("y".into()), ModifiersState::empty()),
-            Some(PermissionDecision::Allow)
-        );
-        assert_eq!(
-            permission_key_decision(&Key::Character("Y".into()), ModifiersState::SHIFT),
-            Some(PermissionDecision::Allow)
-        );
-    }
-
-    #[test]
-    fn permission_keys_ignore_unrelated_letters() {
-        assert_eq!(
-            permission_key_decision(&Key::Character("x".into()), ModifiersState::empty()),
-            None
-        );
-    }
-
-    #[test]
-    fn permission_keys_reject_shortcut_modifiers() {
-        for modifier in [
-            ModifiersState::CONTROL,
-            ModifiersState::ALT,
-            ModifiersState::SUPER,
-        ] {
-            for letter in ["Y", "N"] {
-                assert_eq!(
-                    permission_key_decision(
-                        &Key::Character(letter.into()),
-                        modifier | ModifiersState::SHIFT
-                    ),
-                    None
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn permission_keys_default_to_no_for_n_enter_and_escape() {
-        assert_eq!(
-            permission_key_decision(&Key::Character("n".into()), ModifiersState::empty()),
-            Some(PermissionDecision::Deny)
-        );
-        assert_eq!(
-            permission_key_decision(&Key::Named(NamedKey::Enter), ModifiersState::empty()),
-            Some(PermissionDecision::Deny)
-        );
-        assert_eq!(
-            permission_key_decision(&Key::Named(NamedKey::Escape), ModifiersState::empty()),
-            Some(PermissionDecision::Deny)
-        );
-    }
+    host.modals.active_modal()
 }
 
 #[derive(Clone, Copy)]
@@ -1179,79 +1126,80 @@ mod tests {
 
         let (mut host, _) = super::super::headless_host();
         super::super::window_picker::open_window_picker(&mut host, TabId(1), Vec::new());
-        let input_state = &host.render.input_state;
         let recording = RecordingPopupView::new(vec!["Save recording?".into()]);
         let confirmation = HistoryConfirmationView::new(
             "Close 2 terminal sessions?".into(),
             "Enter closes this window and its sessions. Escape cancels.".into(),
         );
-        {
-            let mut state = input_state.lock();
-            state.permission_modal = Some(PermissionModal::new("Access clipboard?".into()));
-            state.history_confirmation = Some(confirmation.clone());
-            state.command_palette = Some(Arc::new(
-                super::super::command_palette::command_palette_view().render_view(),
-            ));
-            state.history_deletion = Some(HistoryDeletionSlot::Open(
-                super::super::history_deletion_view(Vec::new()).render_view(),
-            ));
-            state.recording_popup = Some(RecordingPopupSlot::Start(recording.clone()));
-        }
+        host.set_recording_popup_view(RecordingPopupSlot::Start(recording.clone()));
+        host.modals.history_deletion = Some(super::super::history_deletion_view(Vec::new()));
+        crate::window_host::history_actions::publish_history_deletion(&mut host);
+        crate::window_host::command_palette::open_command_palette(&mut host);
+        host.modals.confirmation = Some(Confirmation::CloseWindow(vec![TabId(1), TabId(2)]));
+        host.set_history_confirmation_view(Some(confirmation.clone()));
+        host.modals.permission_modal = Some(PermissionModalState {
+            tab_id: TabId(1),
+            request: PermissionRequest::OpenLink("https://example.com".into()),
+        });
+        host.set_permission_view(PermissionModal::new("Access clipboard?".into()));
         let geometry = renderer41::card::ConsentGeometry {
             cell: (8.0, 16.0),
             surface: (800.0, 600.0),
             tab_bar_h: 16.0,
         };
         let now = Instant::now();
-        let overlays = || input_state.lock().overlays();
+        let overlays = |host: &WindowHost| host.render.input_state.lock().overlays();
 
         assert_eq!(modal_input_owner(&host), Some(ModalInput::Permission));
-        let permission = overlays();
+        let permission = overlays(&host);
         assert!(matches!(permission.dialog, Some(Dialog::Permission(_))));
         permission
             .resolve()
             .acknowledge_presentation(true, geometry, 0.0, now);
         assert!(!confirmation.was_presented_at(geometry));
         assert!(!recording.was_presented_at(geometry, 0.0));
-        input_state.lock().permission_modal = None;
+        host.modals.permission_modal = None;
+        host.dismiss_permission_view();
 
         assert_eq!(modal_input_owner(&host), Some(ModalInput::Confirmation));
-        let close = overlays();
+        let close = overlays(&host);
         assert!(matches!(close.dialog, Some(Dialog::Confirmation(_))));
         close
             .resolve()
             .acknowledge_presentation(true, geometry, 0.0, now);
         assert!(confirmation.was_presented_at(geometry));
         assert!(!recording.was_presented_at(geometry, 0.0));
-        input_state.lock().history_confirmation = None;
+        host.modals.confirmation = None;
+        host.set_history_confirmation_view(None);
 
         assert_eq!(modal_input_owner(&host), Some(ModalInput::WindowPicker));
         assert!(matches!(
-            overlays().dialog,
+            overlays(&host).dialog,
             Some(Dialog::Palette(view)) if !view.show_cursor
         ));
-        input_state.lock().window_picker = None;
+        host.modals.window_picker = None;
+        host.dismiss_window_picker_view();
 
         assert_eq!(modal_input_owner(&host), Some(ModalInput::CommandPalette));
         assert!(matches!(
-            overlays().dialog,
+            overlays(&host).dialog,
             Some(Dialog::Palette(view)) if view.show_cursor
         ));
-        input_state.lock().command_palette = None;
+        host.dismiss_command_palette();
 
         assert_eq!(modal_input_owner(&host), Some(ModalInput::HistoryDeletion));
         assert!(matches!(
-            overlays().dialog,
+            overlays(&host).dialog,
             Some(Dialog::HistoryDeletion(_))
         ));
-        input_state.lock().history_deletion = None;
+        host.dismiss_history_deletion();
 
         assert_eq!(modal_input_owner(&host), Some(ModalInput::Recording));
-        assert!(matches!(overlays().dialog, Some(Dialog::Recording(_))));
-        input_state.lock().recording_popup = None;
+        assert!(matches!(overlays(&host).dialog, Some(Dialog::Recording(_))));
+        host.dismiss_recording_view();
 
         assert_eq!(modal_input_owner(&host), None);
-        assert!(overlays().dialog.is_none());
+        assert!(overlays(&host).dialog.is_none());
     }
 
     #[test]

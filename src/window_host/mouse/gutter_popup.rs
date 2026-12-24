@@ -22,17 +22,17 @@ use crate::window_host::RenderRuntime;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
 use crate::window_host::WindowMetrics;
-use crate::window_host::clear_command_editor_selection_for_tab;
-use crate::window_host::command_editor_config;
-use crate::window_host::command_editor_settings_for_view;
+use crate::window_host::command_runtime::command_editor_config;
+use crate::window_host::command_runtime::insert_command_editor_paste;
 use crate::window_host::input::emit_popup_rerun_paste;
-use crate::window_host::insert_command_editor_paste;
+use crate::window_host::interaction::show_toast;
+use crate::window_host::interaction::update_gutter_popup;
 use crate::window_host::paste::EditorPasteOutcome;
 use crate::window_host::paste::PasteTerminalState;
+use crate::window_host::selection::clear_command_editor_selection_for_tab;
 use crate::window_host::selection::terminal_mouse_position;
 use crate::window_host::selection::terminal_scene_is_frozen;
-use crate::window_host::show_toast;
-use crate::window_host::update_gutter_popup;
+use crate::window_host::shell_editing::command_editor_ready;
 
 pub(crate) fn close_gutter_popup(
     render: &RenderRuntime,
@@ -207,8 +207,11 @@ pub(super) fn execute_popup_action(
                 return;
             };
             let config = command_editor_config(&host.render);
-            let editor_available =
-                command_editor_settings_for_view(host, tab_id, &config).is_some();
+            let editor_available = host
+                .input
+                .endpoints
+                .get(&tab_id)
+                .is_some_and(|endpoint| command_editor_ready(endpoint, &config));
             if let Some((text, target)) =
                 popup_rerun_paste(cmd, editor_available, expected.bracketed())
             {
@@ -302,7 +305,7 @@ pub(super) fn popup_hit_at(
         let layout = TabMenuLayout::new(
             menu.x,
             (state.cell_width as f32, state.cell_height as f32),
-            renderer41::layout::tab_bar_height(state.cell_height) as f32,
+            crate::window_host::geometry::LayoutMetrics::from(state).tab_bar_height() as f32,
             (metrics.window_size.0 as f32, metrics.window_size.1 as f32),
         );
         let (action, idx) = layout.item_at((x as f32, y as f32))?;
@@ -315,7 +318,7 @@ pub(super) fn popup_hit_at(
     let layout = GutterPopupLayout::new(
         state.gutter_popup.as_ref()?,
         (state.cell_width as f32, state.cell_height as f32),
-        renderer41::layout::tab_bar_height(state.cell_height) as f32,
+        crate::window_host::geometry::LayoutMetrics::from(state).tab_bar_height() as f32,
         state.gutter_width as f32,
         (window_w as f32, window_h as f32),
     );

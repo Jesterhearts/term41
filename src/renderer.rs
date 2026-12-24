@@ -68,9 +68,17 @@ use crate::session;
 use crate::tab_transfer::Tab;
 use crate::tab_transfer::TabAttachment;
 use crate::tab_transfer::TabTransfer;
+#[cfg(test)]
+use crate::window_host::CloseMessage;
+use crate::window_host::CommandMessage;
 use crate::window_host::InputState;
 use crate::window_host::RenderAction;
+use crate::window_host::SoftwareMessage;
+#[cfg(feature = "hardware-accelerated")]
+#[cfg(test)]
+use crate::window_host::SurfaceMessage;
 use crate::window_host::TabId;
+use crate::window_host::TabLifecycleMessage;
 use crate::window_host::WindowMessage;
 #[cfg(all(test, any(unix, feature = "hardware-accelerated")))]
 use crate::window_host::headless_host;
@@ -383,7 +391,8 @@ impl RenderHost {
         &mut self,
         startup_release_rx: &mpsc::Receiver<Vec<Tab>>,
     ) {
-        self.proxy.send_event(WindowMessage::UseSoftwareRenderer);
+        self.proxy
+            .send_event(WindowMessage::Software(SoftwareMessage::Use));
         let Ok(tabs) = startup_release_rx.recv() else {
             return;
         };
@@ -677,11 +686,12 @@ impl RenderHost {
         if self.hardware.renderer.is_some() {
             return;
         }
-        self.proxy.send_event(WindowMessage::SoftwareLayout {
-            fonts: Box::new(self.font_system.fork()),
-            gutter: self.config.gutter,
-            new_tab_text: self.config.new_tab_text.clone(),
-        });
+        self.proxy
+            .send_event(WindowMessage::Software(SoftwareMessage::Layout {
+                fonts: Box::new(self.font_system.fork()),
+                gutter: self.config.gutter,
+                new_tab_text: self.config.new_tab_text.clone(),
+            }));
     }
 
     // -- Event dispatch -----------------------------------------------------
@@ -708,10 +718,11 @@ impl RenderHost {
                 if let Some(idx) = self.tabs.iter().position(|tab| tab.id == *tab_id) {
                     self.activate_tab_idx(idx);
                 }
-                self.proxy.send_event(WindowMessage::SetActiveInputTab {
-                    tab_id: self.active_tab().map(|tab| tab.id),
-                    focus_request: Some(*focus_request),
-                });
+                self.proxy
+                    .send_event(WindowMessage::Tab(TabLifecycleMessage::SetActive {
+                        tab_id: self.active_tab().map(|tab| tab.id),
+                        focus_request: Some(*focus_request),
+                    }));
             }
             RenderEvent::ReorderTab {
                 tab_id,
@@ -836,13 +847,14 @@ impl RenderHost {
         }
         if let Some(path) = file.save(&playback)? {
             self.pasted_background_generation = Some(generation);
-            self.proxy
-                .send_event(WindowMessage::PreparedSoftwareBackground {
+            self.proxy.send_event(WindowMessage::Software(
+                SoftwareMessage::PreparedBackground {
                     path,
                     opacity: self.config.background_opacity,
                     playback,
                     first,
-                });
+                },
+            ));
         }
         Ok(())
     }
@@ -903,11 +915,12 @@ impl RenderHost {
                     .ok();
             (path, playback)
         });
-        self.proxy.send_event(WindowMessage::SoftwareBackground {
-            background,
-            opacity,
-            replace,
-        });
+        self.proxy
+            .send_event(WindowMessage::Software(SoftwareMessage::Background {
+                background,
+                opacity,
+                replace,
+            }));
     }
 
     /// Trigger the visual bell + urgent-attention paths that the configured
@@ -922,7 +935,8 @@ impl RenderHost {
             renderer.notify_bell();
             return;
         }
-        self.proxy.send_event(WindowMessage::SoftwareBell);
+        self.proxy
+            .send_event(WindowMessage::Software(SoftwareMessage::Bell));
     }
 
     fn reset_glyph_atlas(&mut self) {
@@ -1096,7 +1110,7 @@ impl RenderHost {
             input.invalidate_command_editor_completion_views();
         }
         self.proxy
-            .send_event(WindowMessage::CommandEditorConfigChanged);
+            .send_event(WindowMessage::Command(CommandMessage::EditorConfigChanged));
     }
 
     fn apply_config(
@@ -1132,7 +1146,7 @@ impl RenderHost {
         self.sync_input_state_with_editor_config(editor_sync);
         if editor_changed {
             self.proxy
-                .send_event(WindowMessage::CommandEditorConfigChanged);
+                .send_event(WindowMessage::Command(CommandMessage::EditorConfigChanged));
         }
         if gutter_changed {
             if !self.config.gutter {
@@ -1303,10 +1317,11 @@ impl RenderHost {
     }
 
     fn sync_active_input_tab(&self) {
-        self.proxy.send_event(WindowMessage::SetActiveInputTab {
-            tab_id: self.active_tab().map(|tab| tab.id),
-            focus_request: None,
-        });
+        self.proxy
+            .send_event(WindowMessage::Tab(TabLifecycleMessage::SetActive {
+                tab_id: self.active_tab().map(|tab| tab.id),
+                focus_request: None,
+            }));
     }
 
     fn activate_tab_idx(
@@ -1369,7 +1384,7 @@ impl RenderHost {
         self.script_presentation.forget_tab(tab.id);
         if close_endpoint {
             self.proxy
-                .send_event(WindowMessage::RemoveInputEndpoint(tab.id));
+                .send_event(WindowMessage::Tab(TabLifecycleMessage::Remove(tab.id)));
         }
         tab
     }
@@ -1408,7 +1423,10 @@ fn startup_snapshot_redraws_switch_to_the_renderer_at_tab_handoff() {
     route.notify_published_snapshot(&snapshots);
     assert!(matches!(
         messages.try_recv(),
-        Ok(AppEvent::Window(_, WindowMessage::RequestStartupRedraw))
+        Ok(AppEvent::Window(
+            _,
+            WindowMessage::Software(SoftwareMessage::RequestRedraw)
+        ))
     ));
     host.input.endpoints.insert(id, endpoint);
 
@@ -1432,7 +1450,7 @@ fn startup_snapshot_redraws_switch_to_the_renderer_at_tab_handoff() {
     );
     assert!(!messages.try_iter().any(|event| matches!(
         event,
-        AppEvent::Window(_, WindowMessage::RequestStartupRedraw)
+        AppEvent::Window(_, WindowMessage::Software(SoftwareMessage::RequestRedraw))
     )));
 }
 
@@ -1628,7 +1646,7 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
     window.handle_window_event(WindowEvent::CloseRequested, false);
     handle_until(
         &mut window,
-        &|message| matches!(message, WindowMessage::ShowCloseWindowConfirmation(tabs) if tabs == &[first, second]),
+        &|message| matches!(message, WindowMessage::Close(CloseMessage::ShowWindowConfirmation(tabs)) if tabs == &[first, second]),
     );
     crate::window_host::confirm_dialog(&mut window);
     assert!(matches!(
@@ -1647,7 +1665,7 @@ fn software_startup_closes_with_consent_and_recording_while_gpu_is_blocked() {
     crate::window_host::confirm_dialog(&mut window);
     handle_until(
         &mut window,
-        &|message| matches!(message, WindowMessage::FinalizeRecordingsBeforeClose { tabs } if tabs == &[first, second]),
+        &|message| matches!(message, WindowMessage::Close(CloseMessage::FinalizeWindowRecordings { tabs }) if tabs == &[first, second]),
     );
     let enter = Key::Named(NamedKey::Enter);
     assert!(crate::window_host::handle_recording_popup_key(
@@ -1736,7 +1754,7 @@ fn reload_preserves_startup_settings_while_gpu_preparation_is_blocked() {
         loop {
             if matches!(
                 messages.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap(),
-                AppEvent::Window(_, WindowMessage::SoftwareLayout { gutter, .. })
+                AppEvent::Window(_, WindowMessage::Software(SoftwareMessage::Layout { gutter, .. }))
                     if gutter == reload_gutter
             ) {
                 break;
@@ -1931,14 +1949,20 @@ fn delayed_clear_leaves_a_newer_committed_wallpaper_in_place() {
 
     assert!(!messages.try_iter().any(|event| matches!(
         event,
-        AppEvent::Window(_, WindowMessage::SoftwareBackground { .. })
+        AppEvent::Window(
+            _,
+            WindowMessage::Software(SoftwareMessage::Background { .. })
+        )
     )));
 
     renderer.handle_render_event(&RenderEvent::RestoreConfiguredBackground(3));
 
     assert!(messages.try_iter().any(|event| matches!(
         event,
-        AppEvent::Window(_, WindowMessage::SoftwareBackground { .. })
+        AppEvent::Window(
+            _,
+            WindowMessage::Software(SoftwareMessage::Background { .. })
+        )
     )));
 }
 
@@ -2028,7 +2052,10 @@ fn completion_catalog_update_preserves_script_status() {
     );
     assert!(messages.try_iter().any(|event| matches!(
         event,
-        AppEvent::Window(_, WindowMessage::CommandEditorConfigChanged)
+        AppEvent::Window(
+            _,
+            WindowMessage::Command(CommandMessage::EditorConfigChanged)
+        )
     )));
 }
 
@@ -2062,7 +2089,7 @@ fn a_redraw_releases_the_waiting_renderer_without_consuming_input() {
         done.send(renderer.wait_for_redraw(&ready)).unwrap();
     });
     let timeout = Duration::from_secs(5);
-    let AppEvent::Window(_, request @ WindowMessage::RequestHardwareRedraw(_)) =
+    let AppEvent::Window(_, request @ WindowMessage::Surface(SurfaceMessage::RequestRedraw(_))) =
         messages.recv_timeout(timeout).unwrap()
     else {
         panic!("expected a hardware redraw request");
@@ -2686,9 +2713,9 @@ fn background_transferred_tab_reconciles_its_grid_before_selection_ack() {
     renderer.handle_render_event(&RenderEvent::SetActiveTab(moved, 1));
     assert!(matches!(
         messages.try_recv(),
-        Ok(AppEvent::Window(_, WindowMessage::SetActiveInputTab {
+        Ok(AppEvent::Window(_, WindowMessage::Tab(TabLifecycleMessage::SetActive {
             tab_id: Some(id), focus_request: Some(1),
-        })) if id == moved
+        }))) if id == moved
     ));
     let tab = renderer.active_tab().unwrap();
     assert!(pty_matches_grid(tab, expected_grid));
@@ -2911,7 +2938,7 @@ fn window_close_counts_a_live_child_even_after_its_output_worker_fails() {
         renderer.handle_render_event(&requested);
         let message = messages.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(
-            matches!(message, AppEvent::Window(_, WindowMessage::ShowCloseWindowConfirmation(tabs)) if tabs == ids)
+            matches!(message, AppEvent::Window(_, WindowMessage::Close(CloseMessage::ShowWindowConfirmation(tabs))) if tabs == ids)
         );
         renderer.handle_render_event(&RenderEvent::CloseWindowConfirmationCanceled);
         if matches!(requested, RenderEvent::ReviewQuitWindow) {
@@ -2967,7 +2994,7 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
             renderer.request_close_window(None);
             assert!(matches!(
                 messages.try_recv(),
-                Ok(AppEvent::Window(_, WindowMessage::FinalizeRecordingsBeforeClose { tabs }))
+                Ok(AppEvent::Window(_, WindowMessage::Close(CloseMessage::FinalizeWindowRecordings { tabs })))
                     if tabs == [closing]
             ));
         }
@@ -2980,7 +3007,10 @@ fn confirmed_window_recording_close_does_not_reopen_confirmation_for_a_later_tab
     assert_eq!(renderer.active_tab_id, later);
     assert!(messages.try_iter().all(|message| !matches!(
         message,
-        AppEvent::Window(_, WindowMessage::ShowCloseWindowConfirmation(_))
+        AppEvent::Window(
+            _,
+            WindowMessage::Close(CloseMessage::ShowWindowConfirmation(_))
+        )
     )));
 }
 

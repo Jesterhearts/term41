@@ -17,19 +17,17 @@ use terminal41::view;
 use winit::event::MouseButton;
 
 use super::InputEndpoint;
-use super::LayoutMetrics;
-use super::LocalPasteDestination;
 use super::MouseReportPosition;
-use super::PermissionRequest;
 use super::SelectionAutoscroll;
 use super::SelectionCopySource;
 use super::TabId;
 use super::TabMessage;
 use super::WindowHost;
-use super::refresh_command_editor_view;
-use super::request_permission;
-use super::show_toast;
+use super::geometry::LayoutMetrics;
+use super::geometry::TerminalViewportGeometry;
 use crate::session::PresentedTerminalScene;
+use crate::window_host::command_runtime::refresh_command_editor_view;
+use crate::window_host::interaction::show_toast;
 use crate::window_host::state::MouseRuntime;
 
 const SELECTION_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(45);
@@ -273,16 +271,23 @@ pub(crate) fn finish_copy_selection(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SelectionPointer<'a> {
+    pub(super) mouse: &'a MouseRuntime,
+    pub(super) layout: LayoutMetrics,
+    pub(super) window_height: u32,
+}
+
 fn extend_presented_selection(
-    host: &WindowHost,
-    layout: LayoutMetrics,
+    pointer: SelectionPointer<'_>,
     selection: &CapturedSelection,
     snapshot: &Arc<terminal41::TermSnapshot>,
 ) -> Option<CapturedSelection> {
-    let (col, _, row) = captured_selection_cell(host, layout, snapshot)?;
+    let (col, _, row) = captured_cell(pointer, snapshot)?;
     selection.extend(snapshot.clone(), row, col, false)
 }
 
+#[cfg(test)]
 pub(super) fn extend_selection_to_mouse(
     host: &mut WindowHost,
     layout: LayoutMetrics,
@@ -293,61 +298,53 @@ pub(super) fn extend_selection_to_mouse(
     let Some(target) = host.input.endpoints.get(&tab_id) else {
         return false;
     };
-    // A drag on a captured scene can extend without waiting for the parser.
-    let captured_changed = target.route.with_presentation(|scene, captured| {
-        let selection = captured.as_ref()?;
-        let extended = scene
-            .and_then(|scene| extend_presented_selection(host, layout, selection, &scene.snapshot));
-        if let Some(extended) = extended {
-            *captured = Some(Arc::new(extended));
-            Some(true)
-        } else {
-            Some(false)
-        }
-    });
-    if let Some(changed) = captured_changed {
-        return changed;
-    }
-    let mut guard = target.terminal.lock();
-    let terminal = &mut *guard;
-    let pos = terminal_mouse_position(terminal, layout, host.metrics.window_size.1, host.mouse.pos);
-    let output_is_synchronized = terminal_output_is_synchronized(target, terminal);
+    let pointer = SelectionPointer {
+        mouse: &host.mouse,
+        layout,
+        window_height: host.metrics.window_size.1,
+    };
+    let mut terminal = target.terminal.lock();
     let changed = target.route.with_presentation(|scene, captured| {
-        extend_live_selection(
-            host,
-            target,
-            terminal,
-            layout,
-            (pos.col, pos.row),
-            scene,
-            captured,
-            output_is_synchronized,
-        )
+        extend_pointer_selection(pointer, target, &mut terminal, scene, captured)
     });
-    if !matches!(changed, SelectionExtension::Live) {
-        return matches!(changed, SelectionExtension::Captured);
+    drop(terminal);
+    if changed == SelectionExtension::Live {
+        clear_command_editor_selection_for_tab(host, tab_id);
     }
-    drop(guard);
-    clear_command_editor_selection_for_tab(host, tab_id);
-    true
+    changed != SelectionExtension::Unchanged
 }
 
-enum SelectionExtension {
+#[derive(PartialEq, Eq)]
+pub(super) enum SelectionExtension {
     Unchanged,
     Captured,
     Live,
 }
 
-fn extend_live_selection(
-    host: &WindowHost,
-    target: &super::InputEndpoint,
+pub(super) fn extend_pointer_selection(
+    pointer: SelectionPointer<'_>,
+    target: &InputEndpoint,
     terminal: &mut terminal41::Terminal,
-    layout: LayoutMetrics,
-    cell: (u32, u32),
     scene: Option<&PresentedTerminalScene>,
     captured: &mut Option<Arc<CapturedSelection>>,
-    output_is_synchronized: bool,
 ) -> SelectionExtension {
+    if let Some(selection) = captured.as_ref() {
+        let extended =
+            scene.and_then(|scene| extend_presented_selection(pointer, selection, &scene.snapshot));
+        if let Some(extended) = extended {
+            *captured = Some(Arc::new(extended));
+            return SelectionExtension::Captured;
+        }
+        return SelectionExtension::Unchanged;
+    }
+    let pos = terminal_mouse_position(
+        terminal,
+        pointer.layout,
+        pointer.window_height,
+        pointer.mouse.pos,
+    );
+    let cell = (pos.col, pos.row);
+    let output_is_synchronized = terminal_output_is_synchronized(target, terminal);
     let frozen =
         output_is_synchronized || scene.is_some_and(PresentedTerminalScene::is_synchronized);
     let mut new_sel = if frozen {
@@ -368,15 +365,15 @@ fn extend_live_selection(
             .selection()
             .is_some_and(|selection| selection.is_empty())
         {
-            host.mouse.live_drag_anchor.as_ref()
+            pointer.mouse.live_drag_anchor.as_ref()
         } else {
             live_capture = CapturedSelection::from_live(snapshot.clone(), terminal);
             live_capture
                 .as_ref()
-                .or(host.mouse.live_drag_anchor.as_ref().filter(|_| frozen))
+                .or(pointer.mouse.live_drag_anchor.as_ref().filter(|_| frozen))
         };
-        if let Some(extended) = selection
-            .and_then(|selection| extend_presented_selection(host, layout, selection, snapshot))
+        if let Some(extended) =
+            selection.and_then(|selection| extend_presented_selection(pointer, selection, snapshot))
         {
             let live_text = selection_text(new_sel.as_ref(), terminal.active());
             if frozen || extended.text() != live_text.as_deref() {
@@ -385,7 +382,7 @@ fn extend_live_selection(
                 return SelectionExtension::Captured;
             }
         } else if !frozen {
-            let Some((col, _, row)) = captured_selection_cell(host, layout, snapshot) else {
+            let Some((col, _, row)) = captured_cell(pointer, snapshot) else {
                 return SelectionExtension::Unchanged;
             };
             new_sel =
@@ -401,15 +398,15 @@ fn extend_live_selection(
 
 fn selection_autoscroll_direction(
     mouse_y: f64,
-    cell_height: u32,
+    layout: LayoutMetrics,
     viewport_rows: u32,
     cell_pitch: f32,
 ) -> Option<SelectionAutoscroll> {
-    if cell_height == 0 || viewport_rows == 0 {
+    if layout.cell_height == 0 || viewport_rows == 0 {
         return None;
     }
 
-    let tab_bar = renderer41::layout::tab_bar_height(cell_height);
+    let tab_bar = layout.tab_bar_height();
     let terminal_top = f64::from(tab_bar);
     let cell_height = f64::from(cell_pitch);
     let terminal_bottom = terminal_top + viewport_rows as f64 * cell_height;
@@ -430,33 +427,61 @@ fn current_selection_autoscroll_direction(
     layout: LayoutMetrics,
     modal_open: bool,
 ) -> Option<SelectionAutoscroll> {
-    if !host.mouse.left_drag_active
-        || !host.mouse.selection_drag_moved
-        || modal_open
-        || status_line_at_pointer(host, layout, host.mouse.pos.1)
-    {
+    if !host.mouse.left_drag_active || !host.mouse.selection_drag_moved || modal_open {
         return None;
     }
     let mouse_y = host.mouse.pos.1;
-    let cell_height = layout.cell_height;
     let target = host.input.active_endpoint()?;
     let terminal = target.terminal.lock();
     let (scene, captured) = target.route.presentation_snapshot();
-    if captured.is_none()
+    if pointer_over_status(
+        &terminal,
+        scene.as_ref(),
+        layout,
+        host.metrics.window_size.1,
+        mouse_y,
+    ) {
+        return None;
+    }
+    pointer_autoscroll_direction(
+        SelectionPointer {
+            mouse: &host.mouse,
+            layout,
+            window_height: host.metrics.window_size.1,
+        },
+        target,
+        &terminal,
+        scene.as_ref(),
+        captured.is_some(),
+    )
+}
+
+pub(super) fn pointer_autoscroll_direction(
+    pointer: SelectionPointer<'_>,
+    target: &InputEndpoint,
+    terminal: &terminal41::Terminal,
+    scene: Option<&PresentedTerminalScene>,
+    captured: bool,
+) -> Option<SelectionAutoscroll> {
+    let SelectionPointer {
+        mouse,
+        layout,
+        window_height,
+    } = pointer;
+    let mouse_y = mouse.pos.1;
+    if !captured
         && (terminal.selection().is_none()
-            || scene
-                .as_ref()
-                .is_some_and(PresentedTerminalScene::is_synchronized)
-            || terminal_output_is_synchronized(target, &terminal))
+            || scene.is_some_and(PresentedTerminalScene::is_synchronized)
+            || terminal_output_is_synchronized(target, terminal))
     {
         return None;
     }
     let viewport_rows = terminal.viewport().rows;
     selection_autoscroll_direction(
         mouse_y,
-        cell_height,
+        layout,
         viewport_rows,
-        terminal_cell_pitch(&terminal, cell_height, host.metrics.window_size.1),
+        TerminalViewportGeometry::live(layout, window_height, terminal).pitch_y,
     )
 }
 
@@ -466,11 +491,18 @@ pub(super) fn refresh_selection_autoscroll_direction(
     modal_open: bool,
 ) -> Option<SelectionAutoscroll> {
     let direction = current_selection_autoscroll_direction(host, layout, modal_open);
-    if host.mouse.selection_autoscroll_direction != direction {
-        host.mouse.selection_autoscroll_next = None;
-        host.mouse.selection_autoscroll_direction = direction;
-    }
+    set_selection_autoscroll_direction(&mut host.mouse, direction);
     direction
+}
+
+pub(super) fn set_selection_autoscroll_direction(
+    mouse: &mut MouseRuntime,
+    direction: Option<SelectionAutoscroll>,
+) {
+    if mouse.selection_autoscroll_direction != direction {
+        mouse.selection_autoscroll_next = None;
+        mouse.selection_autoscroll_direction = direction;
+    }
 }
 
 pub(crate) fn clear_selection_autoscroll(mouse: &mut MouseRuntime) {
@@ -557,7 +589,10 @@ pub(super) fn run_selection_autoscroll(
     }
     let (layout, modal_open) = {
         let state = host.render.input_state.lock();
-        (LayoutMetrics::from(&*state), state.active_modal().is_some())
+        (
+            LayoutMetrics::from(&*state),
+            host.modals.active_modal().is_some(),
+        )
     };
     let Some(direction) = refresh_selection_autoscroll_direction(host, layout, modal_open) else {
         clear_selection_autoscroll(&mut host.mouse);
@@ -677,199 +712,121 @@ fn begin_selection_drag(
         SelectionSurface::Live => {
             refresh_selection_autoscroll_direction(host, layout, false);
         }
-        SelectionSurface::Captured => super::clear_selection_autoscroll(&mut host.mouse),
+        SelectionSurface::Captured => {
+            crate::window_host::selection::clear_selection_autoscroll(&mut host.mouse)
+        }
     }
     host.notify_interaction_changed();
 }
 
-pub(super) fn handle_terminal_mouse_input(
+pub(super) fn start_terminal_selection(
     host: &mut WindowHost,
-    pressed: bool,
-    button: MouseButton,
     layout: LayoutMetrics,
     last_presented_tab: Option<TabId>,
-) {
-    if pressed && status_line_at_pointer(host, layout, host.mouse.pos.1) {
-        return;
-    }
-    match (button, pressed) {
-        (MouseButton::Left, true) => {
-            let Some(tab_id) = host.input.active_tab else {
-                return;
-            };
-            let Some(target) = host.input.endpoints.get(&tab_id) else {
-                return;
-            };
-            let mut terminal = target.terminal.lock();
-            let frozen = terminal_output_is_synchronized(target, &terminal);
-            let position = terminal_mouse_position(
-                &terminal,
-                layout,
-                host.metrics.window_size.1,
-                host.mouse.pos,
-            );
-            let (col, viewport_row) = (position.col, position.row);
-            let modifiers = host.keyboard.effective_modifiers();
-            let shift = modifiers.shift_key();
-            let press = target.route.with_presentation(|presented, captured| {
-                if host.window.is_some()
-                    && (last_presented_tab != Some(tab_id) || presented.is_none())
-                {
-                    return SelectionPress::AwaitingFrame;
-                }
-                if frozen
-                    || presented.is_some_and(|scene| {
-                        scene.is_synchronized()
-                            || !terminal.matches_render_snapshot(&scene.snapshot)
-                    })
-                    || shift && captured.is_some()
-                {
-                    let gesture = presented.and_then(|scene| {
-                        capture_mouse_press(
-                            host,
-                            layout,
-                            &terminal,
-                            &scene.snapshot,
-                            captured,
-                            shift,
-                        )
-                    });
-                    return SelectionPress::Captured(gesture);
-                }
-                captured.take();
-                SelectionPress::Live(presented.map(|scene| scene.snapshot.clone()))
+) -> Option<(TabId, String)> {
+    let tab_id = host.input.active_tab?;
+    let target = host.input.endpoints.get(&tab_id)?;
+    let mut terminal = target.terminal.lock();
+    let frozen = terminal_output_is_synchronized(target, &terminal);
+    let position = terminal_mouse_position(
+        &terminal,
+        layout,
+        host.metrics.window_size.1,
+        host.mouse.pos,
+    );
+    let (col, viewport_row) = (position.col, position.row);
+    let modifiers = host.keyboard.effective_modifiers();
+    let shift = modifiers.shift_key();
+    let press = target.route.with_presentation(|presented, captured| {
+        if host.window.is_some() && (last_presented_tab != Some(tab_id) || presented.is_none()) {
+            return SelectionPress::AwaitingFrame;
+        }
+        if frozen
+            || presented.is_some_and(|scene| {
+                scene.is_synchronized() || !terminal.matches_render_snapshot(&scene.snapshot)
+            })
+            || shift && captured.is_some()
+        {
+            let gesture = presented.and_then(|scene| {
+                capture_mouse_press(host, layout, &terminal, &scene.snapshot, captured, shift)
             });
-            let snapshot = match press {
-                SelectionPress::AwaitingFrame => {
-                    if let Some(window) = &host.window {
-                        window.request_redraw();
-                    }
-                    return;
-                }
-                SelectionPress::Captured(gesture) => {
-                    if let Some(gesture) = gesture {
-                        terminal.clear_selection();
-                        drop(terminal);
-                        begin_selection_drag(
-                            host,
-                            tab_id,
-                            gesture,
-                            SelectionSurface::Captured,
-                            layout,
-                        );
-                    }
-                    return;
-                }
-                SelectionPress::Live(snapshot) => snapshot,
-            };
-            let prompt = sticky_prompt_at_pointer(target, &terminal, viewport_row);
-            if modifiers.control_key() {
-                let link = if let Some(prompt) = &prompt {
-                    view::hyperlink_in_row(&prompt.row, &terminal.hyperlinks, col)
-                } else {
-                    view::rendered_hyperlink_at(
-                        terminal.active(),
-                        terminal.viewport(),
-                        &terminal.hyperlinks,
-                        terminal.on_alt_screen(),
-                        viewport_row,
-                        col,
-                    )
-                };
-                if let Some(url) = link.map(str::to_owned) {
-                    drop(terminal);
-                    if url.split_once("://").is_some_and(|(scheme, rest)| {
-                        !rest.is_empty()
-                            && (scheme.eq_ignore_ascii_case("https")
-                                || scheme.eq_ignore_ascii_case("http"))
-                    }) {
-                        request_permission(host, tab_id, PermissionRequest::OpenLink(url));
-                    }
-                    return;
-                }
+            return SelectionPress::Captured(gesture);
+        }
+        captured.take();
+        SelectionPress::Live(presented.map(|scene| scene.snapshot.clone()))
+    });
+    let snapshot = match press {
+        SelectionPress::AwaitingFrame => {
+            if let Some(window) = &host.window {
+                window.request_redraw();
             }
-            if shift
-                && let Some(selection) =
-                    extend_mouse_selection(target, &terminal, (col, viewport_row), true)
-            {
-                terminal.set_selection(Some(selection));
-                host.mouse.live_drag_anchor = snapshot.and_then(|snapshot| {
-                    terminal41::selection::CapturedSelection::from_live(snapshot, &terminal)
-                });
+            return None;
+        }
+        SelectionPress::Captured(gesture) => {
+            if let Some(gesture) = gesture {
+                terminal.clear_selection();
                 drop(terminal);
-                begin_selection_drag(
-                    host,
-                    tab_id,
-                    SelectionGesture::Extend,
-                    SelectionSurface::Live,
-                    layout,
-                );
-                return;
+                begin_selection_drag(host, tab_id, gesture, SelectionSurface::Captured, layout);
             }
-            let click = SelectionClick::at(&host.mouse, (col, viewport_row));
-            let mode = click.mode();
-            let selection = if let Some(prompt) = prompt {
-                start_document_selection(terminal.active(), prompt.rendered_row, col, mode)
-            } else {
-                start_rendered_selection(
-                    terminal.active(),
-                    terminal.viewport(),
-                    terminal.on_alt_screen(),
-                    col,
-                    viewport_row,
-                    mode,
-                )
-            };
-            host.mouse.live_drag_anchor =
-                snapshot
-                    .filter(|_| selection.is_some())
-                    .and_then(|snapshot| {
-                        let (col, _, row) = captured_selection_cell(host, layout, &snapshot)?;
-                        terminal41::selection::CapturedSelection::start(snapshot, row, col, mode)
-                    });
-            terminal.set_selection(selection);
-            drop(terminal);
-            begin_selection_drag(
-                host,
-                tab_id,
-                SelectionGesture::Start(click),
-                SelectionSurface::Live,
-                layout,
-            );
+            return None;
         }
-        (MouseButton::Left, false) => {}
-        (MouseButton::Middle, true) => {
-            if let Some(tab_id) = host.input.active_tab {
-                super::request_local_paste(
-                    host,
-                    tab_id,
-                    ClipboardKind::Primary,
-                    LocalPasteDestination::Terminal,
-                );
-            }
-        }
-        (MouseButton::Right, true) => {
-            if let Some(tab_id) = host.input.active_tab
-                && copy_active_selection_to_clipboard(
-                    host,
-                    tab_id,
-                    ClipboardKind::Clipboard,
-                    true,
-                    false,
-                )
-                .is_none()
-            {
-                super::request_local_paste(
-                    host,
-                    tab_id,
-                    ClipboardKind::Clipboard,
-                    LocalPasteDestination::Terminal,
-                );
-            }
-            host.notify_interaction_changed();
-        }
-        _ => {}
+        SelectionPress::Live(snapshot) => snapshot,
+    };
+    let prompt = sticky_prompt_at_pointer(target, &terminal, viewport_row);
+    if modifiers.control_key()
+        && let Some(url) =
+            super::mouse::terminal_hyperlink_at(&terminal, prompt.as_ref(), col, viewport_row)
+    {
+        return Some((tab_id, url.to_owned()));
     }
+    if shift
+        && let Some(selection) =
+            extend_mouse_selection(target, &terminal, (col, viewport_row), true)
+    {
+        terminal.set_selection(Some(selection));
+        host.mouse.live_drag_anchor = snapshot.and_then(|snapshot| {
+            terminal41::selection::CapturedSelection::from_live(snapshot, &terminal)
+        });
+        drop(terminal);
+        begin_selection_drag(
+            host,
+            tab_id,
+            SelectionGesture::Extend,
+            SelectionSurface::Live,
+            layout,
+        );
+        return None;
+    }
+    let click = SelectionClick::at(&host.mouse, (col, viewport_row));
+    let mode = click.mode();
+    let selection = if let Some(prompt) = prompt {
+        start_document_selection(terminal.active(), prompt.rendered_row, col, mode)
+    } else {
+        start_rendered_selection(
+            terminal.active(),
+            terminal.viewport(),
+            terminal.on_alt_screen(),
+            col,
+            viewport_row,
+            mode,
+        )
+    };
+    host.mouse.live_drag_anchor = snapshot
+        .filter(|_| selection.is_some())
+        .and_then(|snapshot| {
+            let (col, _, row) = captured_selection_cell(host, layout, &snapshot)?;
+            terminal41::selection::CapturedSelection::start(snapshot, row, col, mode)
+        });
+    terminal.set_selection(selection);
+    drop(terminal);
+    begin_selection_drag(
+        host,
+        tab_id,
+        SelectionGesture::Start(click),
+        SelectionSurface::Live,
+        layout,
+    );
+    None
 }
 
 enum SelectionPress {
@@ -944,37 +901,30 @@ pub(super) fn captured_selection_cell(
     layout: LayoutMetrics,
     snapshot: &terminal41::TermSnapshot,
 ) -> Option<(u32, u32, u32)> {
-    let LayoutMetrics {
-        cell_width: cell_w,
-        cell_height: cell_h,
-        gutter_width: gutter,
-        tab_count,
-    } = layout;
-    let tab_bar = layout.tab_bar_height();
-    let pitch = renderer41::layout::FrameLayout::snapshot_row_pitch(
-        cell_h,
-        tab_count > 0,
-        host.metrics.window_size.1,
+    captured_cell(
+        SelectionPointer {
+            mouse: &host.mouse,
+            layout,
+            window_height: host.metrics.window_size.1,
+        },
         snapshot,
-    );
-    let (x, y) = host.mouse.pos;
-    let terminal_bottom = f64::from(tab_bar) + f64::from(pitch) * f64::from(snapshot.viewport_rows);
-    if status_line_contains_y(snapshot.status_line_row, tab_bar, pitch, y)
-        || !host.mouse.left_drag_active && y >= terminal_bottom
+    )
+}
+
+fn captured_cell(
+    pointer: SelectionPointer<'_>,
+    snapshot: &terminal41::TermSnapshot,
+) -> Option<(u32, u32, u32)> {
+    let geometry =
+        TerminalViewportGeometry::presented(pointer.layout, pointer.window_height, snapshot);
+    let (_, y) = pointer.mouse.pos;
+    if geometry.status_contains(snapshot.status_line_row, y)
+        || !pointer.mouse.left_drag_active && y >= geometry.bottom()
     {
         return None;
     }
-    let (left, pitch_x) = renderer41::layout::terminal_columns(
-        cell_w,
-        gutter,
-        snapshot.viewport_cols,
-        snapshot.on_alt_screen,
-    );
-    let col =
-        font_grid_pixel((x as u32).saturating_sub(left), pitch_x, cell_w.max(1)) / cell_w.max(1);
-    let row = (((y.max(0.0) as u32).saturating_sub(tab_bar) as f32 + 0.5) / pitch) as u32;
-    let col = col.min(snapshot.viewport_cols.saturating_sub(1));
-    let display_row = row.min(snapshot.viewport_rows.saturating_sub(1));
+    let hit = geometry.mouse_position(pointer.mouse.pos);
+    let (col, display_row) = (hit.col, hit.row);
     let offset = renderer41::layout::terminal_block_y_offset_rows(&snapshot.rows, snapshot);
     let row = snapshot.rows.iter().find(|row| {
         row.screen_row < snapshot.viewport_rows
@@ -1047,134 +997,48 @@ fn next_click_count(
     }
 }
 
-/// Mouse protocols use the integer cell dimensions reported to the terminal.
-pub(super) fn font_grid_pixel(
-    pixel: u32,
-    pitch: f32,
-    nominal: u32,
-) -> u32 {
-    ((pixel as f64 + 0.5) * f64::from(nominal) / f64::from(pitch)) as u32
-}
-
-pub(super) fn mouse_report_position_from_pixels(
-    raw_x: u32,
-    raw_y: u32,
-    cell_w: u32,
-    cell_h: u32,
-    (gutter_w, pitch_x): (u32, f32),
-    cols: u32,
-    rows: u32,
-    terminal_row_offset: u32,
-    pitch_y: f32,
-) -> MouseReportPosition {
-    let cell_w = cell_w.max(1);
-    let cell_h = cell_h.max(1);
-    let cols = cols.max(1);
-    let rows = rows.max(1);
-    let tab_bar = renderer41::layout::tab_bar_height(cell_h);
-    let pixel_x = font_grid_pixel(raw_x.saturating_sub(gutter_w), pitch_x, cell_w)
-        .min(cols.saturating_mul(cell_w).saturating_sub(1));
-    let pixel_y = font_grid_pixel(raw_y.saturating_sub(tab_bar), pitch_y, cell_h)
-        .saturating_add(terminal_row_offset.saturating_mul(cell_h))
-        .min(rows.saturating_mul(cell_h).saturating_sub(1));
-
-    MouseReportPosition {
-        col: (pixel_x / cell_w).min(cols.saturating_sub(1)),
-        row: (pixel_y / cell_h).min(rows.saturating_sub(1)),
-        pixel_x,
-        pixel_y,
-    }
-}
-
 pub(super) fn terminal_mouse_position(
     terminal: &terminal41::Terminal,
-    LayoutMetrics {
-        cell_width: cell_w,
-        cell_height: cell_h,
-        gutter_width: gutter_w,
-        ..
-    }: LayoutMetrics,
+    layout: LayoutMetrics,
     window_height: u32,
-    (x, y): (f64, f64),
+    position: (f64, f64),
 ) -> MouseReportPosition {
-    let (left, pitch_x) = renderer41::layout::terminal_columns(
-        cell_w,
-        gutter_w,
-        terminal.viewport().cols,
-        terminal.on_alt_screen(),
-    );
-    mouse_report_position_from_pixels(
-        x.max(0.0) as u32,
-        y.max(0.0) as u32,
-        cell_w,
-        cell_h,
-        (left, pitch_x),
-        terminal.viewport().cols.max(1),
-        terminal.viewport().rows.max(1),
-        0,
-        terminal_cell_pitch(terminal, cell_h, window_height),
-    )
+    TerminalViewportGeometry::live(layout, window_height, terminal).mouse_position(position)
 }
 
-pub(crate) fn terminal_cell_pitch(
-    terminal: &terminal41::Terminal,
-    cell_h: u32,
-    window_height: u32,
-) -> f32 {
-    renderer41::layout::terminal_cell_pitch(
-        window_height.saturating_sub(renderer41::layout::tab_bar_height(cell_h)),
-        cell_h,
-        terminal41::view::total_rows(terminal.active(), terminal.viewport()),
-        terminal.search().is_active(),
-    )
-}
-
+#[cfg(test)]
 pub(super) fn status_line_at_pointer(
     host: &WindowHost,
     layout: LayoutMetrics,
     y: f64,
 ) -> bool {
-    let Some(target) = host
-        .input
-        .active_tab
-        .and_then(|tab| host.input.endpoints.get(&tab))
-    else {
+    let Some(endpoint) = host.input.active_endpoint() else {
         return false;
     };
-    let cell_h = layout.cell_height;
-    let tab_bar = layout.tab_bar_height();
-    let window_height = host.metrics.window_size.1;
-    if let Some(scene) = target.route.presented_scene().as_ref() {
-        let snapshot = &scene.snapshot;
-        let pitch = renderer41::layout::FrameLayout::snapshot_row_pitch(
-            cell_h,
-            layout.tab_count > 0,
-            window_height,
-            snapshot,
-        );
-        return status_line_contains_y(snapshot.status_line_row, tab_bar, pitch, y);
-    }
-    let terminal = target.terminal.lock();
-    let row = view::status_line_visible(terminal.active()).then_some(terminal.viewport().rows);
-    let pitch = renderer41::layout::terminal_cell_pitch(
-        window_height.saturating_sub(tab_bar),
-        cell_h,
-        view::total_rows(terminal.active(), terminal.viewport()),
-        terminal.search().is_active(),
-    );
-    status_line_contains_y(row, tab_bar, pitch, y)
+    let terminal = endpoint.terminal.lock();
+    let scene = endpoint.route.presented_scene();
+    pointer_over_status(
+        &terminal,
+        scene.as_ref(),
+        layout,
+        host.metrics.window_size.1,
+        y,
+    )
 }
 
-fn status_line_contains_y(
-    row: Option<u32>,
-    tab_bar: u32,
-    pitch: f32,
+pub(super) fn pointer_over_status(
+    terminal: &terminal41::Terminal,
+    scene: Option<&PresentedTerminalScene>,
+    layout: LayoutMetrics,
+    window_height: u32,
     y: f64,
 ) -> bool {
-    row.is_some_and(|row| {
-        let top = f64::from(tab_bar as f32 + pitch * row as f32);
-        (top..top + f64::from(pitch)).contains(&y)
-    })
+    if let Some(scene) = scene {
+        return TerminalViewportGeometry::presented(layout, window_height, &scene.snapshot)
+            .status_contains(scene.snapshot.status_line_row, y);
+    }
+    let row = view::status_line_visible(terminal.active()).then_some(terminal.viewport().rows);
+    TerminalViewportGeometry::live(layout, window_height, terminal).status_contains(row, y)
 }
 
 #[cfg(test)]
@@ -1183,29 +1047,42 @@ mod tests {
 
     #[test]
     fn selection_autoscroll_detects_terminal_edges() {
+        let layout = LayoutMetrics {
+            cell_width: 10,
+            cell_height: 20,
+            gutter_width: 0,
+            tab_count: 1,
+        };
         assert_eq!(
-            selection_autoscroll_direction(25.0, 20, 5, 20.0),
+            selection_autoscroll_direction(25.0, layout, 5, 20.0),
             Some(SelectionAutoscroll::Up)
         );
         assert_eq!(
-            selection_autoscroll_direction(49.0, 20, 5, 20.0),
+            selection_autoscroll_direction(49.0, layout, 5, 20.0),
             Some(SelectionAutoscroll::Up)
         );
-        assert_eq!(selection_autoscroll_direction(50.0, 20, 5, 20.0), None);
+        assert_eq!(selection_autoscroll_direction(50.0, layout, 5, 20.0), None);
         assert_eq!(
-            selection_autoscroll_direction(110.0, 20, 5, 20.0),
+            selection_autoscroll_direction(110.0, layout, 5, 20.0),
             Some(SelectionAutoscroll::Down)
         );
         assert_eq!(
-            selection_autoscroll_direction(135.0, 20, 5, 20.0),
+            selection_autoscroll_direction(135.0, layout, 5, 20.0),
             Some(SelectionAutoscroll::Down)
         );
     }
 
     #[test]
     fn selection_autoscroll_ignores_empty_viewports() {
-        assert_eq!(selection_autoscroll_direction(0.0, 0, 5, 22.5), None);
-        assert_eq!(selection_autoscroll_direction(0.0, 20, 0, 22.5), None);
+        let mut layout = LayoutMetrics {
+            cell_width: 10,
+            cell_height: 0,
+            gutter_width: 0,
+            tab_count: 1,
+        };
+        assert_eq!(selection_autoscroll_direction(0.0, layout, 5, 22.5), None);
+        layout.cell_height = 20;
+        assert_eq!(selection_autoscroll_direction(0.0, layout, 0, 22.5), None);
     }
 
     #[test]

@@ -9,20 +9,20 @@ use terminal41::view;
 use winit::event::MouseButton;
 
 use super::MouseHandling;
-use super::update_pointer;
+use crate::session::PresentedTerminalScene;
 use crate::window_host::InputEndpoint;
 use crate::window_host::KeyboardRuntime;
-use crate::window_host::LayoutMetrics;
+use crate::window_host::MouseDelivery;
 use crate::window_host::MouseReportPosition;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
+use crate::window_host::geometry::LayoutMetrics;
+use crate::window_host::geometry::TerminalViewportGeometry;
 use crate::window_host::interaction::PtyWriteKind;
-use crate::window_host::interaction::show_pty_write_error;
-use crate::window_host::selection::mouse_report_position_from_pixels;
-use crate::window_host::selection::status_line_at_pointer;
+use crate::window_host::mouse::update_pointer;
+use crate::window_host::selection::pointer_over_status;
 use crate::window_host::selection::sticky_prompt_at_pointer;
-use crate::window_host::selection::terminal_cell_pitch;
-use crate::window_host::selection::terminal_scene_is_frozen;
+use crate::window_host::selection::terminal_output_is_synchronized;
 
 pub(super) fn terminal_mouse_button(button: MouseButton) -> Option<TermMouseButton> {
     match button {
@@ -38,23 +38,20 @@ pub(crate) fn release_tab_mouse_buttons(
     tab: TabId,
 ) {
     for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
-        if host
-            .mouse
-            .reported_presses
-            .get(&button)
-            .is_some_and(|press| press.tab == tab)
+        if let std::collections::hash_map::Entry::Occupied(entry) =
+            host.mouse.reported_presses.entry(button)
+            && entry.get().tab == tab
         {
-            let press = host.mouse.reported_presses.remove(&button).unwrap();
+            let press = entry.remove();
             host.mouse.mouse_buttons.set(button, false);
             if let Some(button) = terminal_mouse_button(button) {
-                send_reported_mouse_button(
+                release_reported_mouse_button(
                     host,
                     tab,
                     button,
-                    MouseEventKind::Release,
                     press.last_position,
-                    Some(&press.delivery),
-                    Some(press.release),
+                    &press.delivery,
+                    press.release,
                 );
             }
         }
@@ -74,30 +71,27 @@ pub(super) fn report_mouse_press_to_app(
     let Some(target) = host.input.endpoints.get_mut(&tab) else {
         return MouseHandling::Unhandled;
     };
-    let pos = {
-        let terminal = target.terminal.lock();
-        if host.keyboard.effective_modifiers().shift_key() && !terminal.modes.reports_shift_mouse()
-        {
-            return MouseHandling::Unhandled;
-        }
-        let tracking = host::mouse_tracking_enabled(terminal.modes.mouse_tracking);
-        if mouse_report_scene(target, &terminal).blocks_local_input(tracking) {
-            // A click intended for the application must not turn into a local
-            // paste.
-            return MouseHandling::Handled;
-        }
-        if !tracking {
-            return MouseHandling::Unhandled;
-        }
-        mouse_report_position_on_live_scene(
-            target,
-            &terminal,
-            layout,
-            host.metrics.window_size.1,
-            host.mouse.pos,
-        )
-    };
-    let Some(pos) = pos else {
+    let shared_terminal = std::sync::Arc::clone(&target.terminal);
+    let mut terminal = shared_terminal.lock();
+    if host.keyboard.effective_modifiers().shift_key() && !terminal.modes.reports_shift_mouse() {
+        return MouseHandling::Unhandled;
+    }
+    let tracking = host::mouse_tracking_enabled(terminal.modes.mouse_tracking);
+    if mouse_report_scene(target, &terminal).blocks_local_input(tracking) {
+        // A click intended for the application must not turn into a local
+        // paste.
+        return MouseHandling::Handled;
+    }
+    if !tracking {
+        return MouseHandling::Unhandled;
+    }
+    let Some(pos) = mouse_report_position_on_live_scene(
+        target,
+        &terminal,
+        layout,
+        host.metrics.window_size.1,
+        host.mouse.pos,
+    ) else {
         return MouseHandling::Unhandled;
     };
     // A release can also cross a DEC locator filter. Reserve space for
@@ -106,19 +100,25 @@ pub(super) fn report_mouse_press_to_app(
     let release = match target.writer.reserve_write(MAX_MOUSE_REPORT_BYTES) {
         Ok(release) => release,
         Err(error) => {
-            show_pty_write_error(host, error, PtyWriteKind::Input);
+            drop(terminal);
+            host.show_pty_write_error(error, PtyWriteKind::Input);
             return MouseHandling::Handled;
         }
     };
-    if let Some(delivery) = send_reported_mouse_button(
-        host,
-        tab,
-        term_button,
-        MouseEventKind::Press,
-        pos,
+    let report = send_reported_mouse_button(
+        target,
+        &mut terminal,
+        mouse_report(
+            MouseEventKind::Press,
+            term_button,
+            pos,
+            mouse_modifiers(&host.keyboard),
+        ),
         None,
         None,
-    ) {
+    );
+    drop(terminal);
+    if let Some(delivery) = finish_mouse_report(host, tab, report) {
         host.mouse.reported_presses.insert(
             button,
             crate::window_host::ReportedMousePress {
@@ -132,18 +132,38 @@ pub(super) fn report_mouse_press_to_app(
     MouseHandling::Handled
 }
 
-pub(super) fn send_reported_mouse_button(
+pub(super) fn release_reported_mouse_button(
     host: &mut WindowHost,
     tab: TabId,
     button: TermMouseButton,
-    kind: MouseEventKind,
     pos: MouseReportPosition,
-    delivery: Option<&crate::window_host::MouseDelivery>,
-    reservation: Option<pty_pipe41::WriteReservation>,
-) -> Option<crate::window_host::MouseDelivery> {
+    delivery: &MouseDelivery,
+    reservation: pty_pipe41::WriteReservation,
+) {
     let mods = mouse_modifiers(&host.keyboard);
-    let target = host.input.endpoints.get_mut(&tab)?;
-    let input = HostInput::Mouse(HostMouse {
+    let Some(target) = host.input.endpoints.get_mut(&tab) else {
+        return;
+    };
+    let shared_terminal = std::sync::Arc::clone(&target.terminal);
+    let mut terminal = shared_terminal.lock();
+    let report = send_reported_mouse_button(
+        target,
+        &mut terminal,
+        mouse_report(MouseEventKind::Release, button, pos, mods),
+        Some(delivery),
+        Some(reservation),
+    );
+    drop(terminal);
+    finish_mouse_report(host, tab, report);
+}
+
+pub(super) fn mouse_report(
+    kind: MouseEventKind,
+    button: TermMouseButton,
+    pos: MouseReportPosition,
+    mods: MouseModifiers,
+) -> HostMouse {
+    HostMouse {
         kind,
         button,
         col: pos.col,
@@ -151,48 +171,50 @@ pub(super) fn send_reported_mouse_button(
         pixel_x: pos.pixel_x,
         pixel_y: pos.pixel_y,
         mods,
-    });
-    let (bytes, locator, pointer_changed) = {
-        let mut terminal = target.terminal.lock();
-        // The parser can switch screens between hit testing and encoding.
-        if kind != MouseEventKind::Release
-            && matches!(
-                mouse_report_scene(target, &terminal),
-                MouseReportScene::Stale { .. }
-            )
-        {
-            return None;
-        }
-        // A silent locator press must never generate an xterm drag or
-        // release if the application switches protocols while held.
-        let locator = matches!(
-            terminal.modes.mouse_tracking,
-            terminal41::MouseTracking::Locator { .. }
-        );
-        if delivery.is_some_and(|press| press.locator != locator) {
-            return None;
-        }
-        let before = terminal.modes.pointer;
-        let bytes = apply_host_input(&mut terminal, input).host_bytes;
-        (bytes, locator, before != terminal.modes.pointer)
-    };
-    // A one-shot locator can finish without another mouse motion. Refresh
-    // after dropping the terminal lock, even if writing the report fails.
-    if pointer_changed && host.input.active_tab == Some(tab) {
-        update_pointer(host);
     }
+}
+
+pub(super) struct MouseReportOutcome {
+    pub(super) delivery: std::io::Result<Option<MouseDelivery>>,
+    pub(super) pointer_changed: bool,
+    pub(super) wrote_bytes: bool,
+}
+
+pub(super) fn send_reported_mouse_button(
+    target: &mut InputEndpoint,
+    terminal: &mut terminal41::Terminal,
+    input: HostMouse,
+    delivery: Option<&MouseDelivery>,
+    reservation: Option<pty_pipe41::WriteReservation>,
+) -> MouseReportOutcome {
+    let locator = matches!(
+        terminal.modes.mouse_tracking,
+        terminal41::MouseTracking::Locator { .. }
+    );
+    // A silent locator press cannot turn into an xterm drag or release.
+    if delivery.is_some_and(|press| press.locator != locator) {
+        return MouseReportOutcome {
+            delivery: Ok(None),
+            pointer_changed: false,
+            wrote_bytes: false,
+        };
+    }
+    let kind = input.kind;
+    let before = terminal.modes.pointer;
+    let bytes = apply_host_input(terminal, HostInput::Mouse(input)).host_bytes;
+    let pointer_changed = before != terminal.modes.pointer;
     if bytes.is_empty() {
-        host.notify_interaction_changed();
-        // DECSLE can select releases without presses. Keep routing this
-        // button to its original tab even when the press wrote no bytes.
-        return (locator && kind == MouseEventKind::Press).then_some(
-            crate::window_host::MouseDelivery {
-                locator,
-                input: Default::default(),
-            },
-        );
+        // DECSLE can select releases without presses.
+        let delivery = (locator && kind == MouseEventKind::Press).then_some(MouseDelivery {
+            locator,
+            input: Default::default(),
+        });
+        return MouseReportOutcome {
+            delivery: Ok(delivery),
+            pointer_changed,
+            wrote_bytes: false,
+        };
     }
-    let target = host.input.endpoints.get_mut(&tab)?;
     let sent = if let Some(delivery) = delivery {
         let result = if let Some(reservation) = reservation {
             target
@@ -203,23 +225,44 @@ pub(super) fn send_reported_mouse_button(
         };
         result.map(|_| delivery.input.clone())
     } else {
-        crate::window_host::shell_editing::write_shell_handoff(target, |writer| {
-            writer.write_tracked(&bytes)
-        })
-    };
-    let sent = match sent {
-        Ok(delivery) => delivery,
-        Err(error) => {
-            show_pty_write_error(host, error, PtyWriteKind::Input);
-            return None;
+        let sent = target.writer.write_tracked(&bytes);
+        if sent.is_ok() {
+            crate::window_host::shell_editing::accept_shell_handoff(
+                &mut target.shell_editing,
+                terminal,
+            );
         }
+        sent
     };
-    target.terminal_thread.notify();
-    host.notify_interaction_changed();
-    Some(crate::window_host::MouseDelivery {
-        locator,
-        input: sent,
-    })
+    let wrote_bytes = sent.is_ok();
+    if wrote_bytes {
+        target.terminal_thread.notify();
+    }
+    MouseReportOutcome {
+        delivery: sent.map(|input| Some(MouseDelivery { locator, input })),
+        pointer_changed,
+        wrote_bytes,
+    }
+}
+
+pub(super) fn finish_mouse_report(
+    host: &mut WindowHost,
+    tab: TabId,
+    report: MouseReportOutcome,
+) -> Option<MouseDelivery> {
+    if report.pointer_changed && host.input.active_tab == Some(tab) {
+        update_pointer(host);
+    }
+    match report.delivery {
+        Ok(delivery) => {
+            host.notify_interaction_changed();
+            delivery
+        }
+        Err(error) => {
+            host.show_pty_write_error(error, PtyWriteKind::Input);
+            None
+        }
+    }
 }
 
 pub(crate) fn mouse_modifiers(keyboard: &KeyboardRuntime) -> MouseModifiers {
@@ -237,74 +280,34 @@ pub(crate) fn app_mouse_report_position_at(
     x: f64,
     y: f64,
 ) -> Option<MouseReportPosition> {
-    if status_line_at_pointer(host, layout, y) {
-        return None;
-    }
     let window_height = host.metrics.window_size.1;
     let target = host.input.active_endpoint()?;
     let terminal = target.terminal.lock();
-    app_mouse_report_position_for_target(target, &terminal, layout, window_height, (x, y))
+    let scene = target.route.presented_scene();
+    if pointer_over_status(&terminal, scene.as_ref(), layout, window_height, y)
+        || matches!(
+            mouse_report_scene_at(target, &terminal, scene.as_ref()),
+            MouseReportScene::Stale { .. }
+        )
+    {
+        return None;
+    }
+    mouse_report_position_on_live_scene(target, &terminal, layout, window_height, (x, y))
 }
 
-fn app_mouse_report_position_for_target(
+pub(super) fn mouse_report_position_on_live_scene(
     target: &InputEndpoint,
     terminal: &terminal41::Terminal,
     layout: LayoutMetrics,
     window_height: u32,
     position: (f64, f64),
 ) -> Option<MouseReportPosition> {
-    if matches!(
-        mouse_report_scene(target, terminal),
-        MouseReportScene::Stale { .. }
-    ) {
+    let geometry = TerminalViewportGeometry::live(layout, window_height, terminal);
+    if !geometry.contains(window_height, position) {
         return None;
     }
-    mouse_report_position_on_live_scene(target, terminal, layout, window_height, position)
-}
-
-pub(super) fn mouse_report_position_on_live_scene(
-    target: &InputEndpoint,
-    terminal: &terminal41::Terminal,
-    LayoutMetrics {
-        cell_width: cell_w,
-        cell_height: cell_h,
-        gutter_width: gutter_w,
-        ..
-    }: LayoutMetrics,
-    window_height: u32,
-    (x, y): (f64, f64),
-) -> Option<MouseReportPosition> {
-    let tab_bar = renderer41::layout::tab_bar_height(cell_h);
-    let available_h = window_height.saturating_sub(tab_bar);
-    let pitch = terminal_cell_pitch(terminal, cell_h, window_height);
-    let viewport = terminal.viewport();
-    let (left, pitch_x) = renderer41::layout::terminal_columns(
-        cell_w,
-        gutter_w,
-        viewport.cols,
-        terminal.on_alt_screen(),
-    );
-    if !(f64::from(left)..f64::from(gutter_w.saturating_add(cell_w.saturating_mul(viewport.cols))))
-        .contains(&x)
-        || !(f64::from(tab_bar)
-            ..f64::from(tab_bar)
-                + (f64::from(viewport.rows) * f64::from(pitch)).min(f64::from(available_h)))
-            .contains(&y)
-    {
-        return None;
-    }
-    let pos = mouse_report_position_from_pixels(
-        x as u32,
-        y as u32,
-        cell_w,
-        cell_h,
-        (left, pitch_x),
-        viewport.cols,
-        viewport.rows,
-        0,
-        pitch,
-    );
-    let report_pos = app_mouse_report_position_for_terminal(terminal, pos, cell_h)?;
+    let pos = geometry.mouse_position(position);
+    let report_pos = app_mouse_report_position_for_terminal(terminal, pos, layout.cell_height)?;
     if sticky_prompt_at_pointer(target, terminal, pos.row).is_some() {
         return None;
     }
@@ -332,9 +335,16 @@ pub(super) fn mouse_report_scene(
     // Tracking can change before a new frame is presented, even outside
     // synchronized output.
     let presented = target.route.presented_scene();
-    let Some(scene) = presented.as_ref() else {
-        drop(presented);
-        return if terminal_scene_is_frozen(target, terminal) {
+    mouse_report_scene_at(target, terminal, presented.as_ref())
+}
+
+fn mouse_report_scene_at(
+    target: &InputEndpoint,
+    terminal: &terminal41::Terminal,
+    scene: Option<&PresentedTerminalScene>,
+) -> MouseReportScene {
+    let Some(scene) = scene else {
+        return if terminal_output_is_synchronized(target, terminal) {
             MouseReportScene::Stale {
                 displayed_tracking: false,
             }
@@ -386,14 +396,12 @@ pub(crate) fn app_mouse_report_position_for_terminal(
 }
 
 pub(super) fn app_mouse_motion_at(
-    host: &WindowHost,
-    layout: LayoutMetrics,
-    position: (f64, f64),
+    target: &InputEndpoint,
+    terminal: &terminal41::Terminal,
+    scene: Option<&PresentedTerminalScene>,
+    pointer: crate::window_host::selection::SelectionPointer<'_>,
+    is_shift: bool,
 ) -> Option<(MouseReportPosition, (u32, u32))> {
-    let window_height = host.metrics.window_size.1;
-    let is_shift = host.keyboard.effective_modifiers().shift_key();
-    let target = host.input.active_endpoint()?;
-    let terminal = target.terminal.lock();
     let reports_mouse = if is_shift {
         terminal.modes.reports_shift_mouse()
     } else {
@@ -402,8 +410,19 @@ pub(super) fn app_mouse_motion_at(
     if !reports_mouse {
         return None;
     }
-    let pos =
-        app_mouse_report_position_for_target(target, &terminal, layout, window_height, position)?;
+    if matches!(
+        mouse_report_scene_at(target, terminal, scene),
+        MouseReportScene::Stale { .. }
+    ) {
+        return None;
+    }
+    let pos = mouse_report_position_on_live_scene(
+        target,
+        terminal,
+        pointer.layout,
+        pointer.window_height,
+        pointer.mouse.pos,
+    )?;
     let pixel_reporting = match terminal.modes.mouse_tracking {
         terminal41::MouseTracking::Locator { pixels, .. } => pixels,
         _ => terminal.modes.mouse_encoding == terminal41::MouseEncoding::SgrPixels,

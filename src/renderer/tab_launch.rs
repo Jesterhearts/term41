@@ -16,6 +16,9 @@ use crate::session::LaunchFailure;
 use crate::session::SessionSpawn;
 use crate::session::SessionSpawnGuard;
 use crate::session::run_guarded_spawn;
+#[cfg(test)]
+use crate::window_host::CloseMessage;
+use crate::window_host::TabLifecycleMessage;
 use crate::window_host::WindowMessage;
 
 #[derive(Default)]
@@ -162,11 +165,12 @@ impl RenderHost {
         // The window thread replays queued opens before acknowledging each
         // failure. Acknowledging the latest report also covers earlier ones.
         self.tab_launches.last_unhandled_failure = Some(focus_request);
-        self.proxy.send_event(WindowMessage::NewInputTabFailed {
-            focus_request,
-            tab_id,
-            error,
-        });
+        self.proxy
+            .send_event(WindowMessage::Tab(TabLifecycleMessage::LaunchFailed {
+                focus_request,
+                tab_id,
+                error,
+            }));
     }
 
     pub(super) fn finish_tab_launch_failure(
@@ -270,12 +274,13 @@ impl RenderHost {
 
         // The window thread installs the input endpoint and sets visibility
         // before the child can query its new terminal.
-        self.proxy.send_event(WindowMessage::OpenInputTab {
-            focus_request,
-            tab_id: id,
-            endpoint: Box::new(session.endpoint),
-            start_terminal: session.start_terminal,
-        });
+        self.proxy
+            .send_event(WindowMessage::Tab(TabLifecycleMessage::Open {
+                focus_request,
+                tab_id: id,
+                endpoint: Box::new(session.endpoint),
+                start_terminal: session.start_terminal,
+            }));
         // The older launch can replace the departed tab while a newer
         // focus request is unresolved. Publish the fallback after its endpoint.
         if first_tab && !requested_focus {
@@ -494,19 +499,24 @@ mod tests {
                     assert_eq!(renderer.active_tab_id, replacement);
                     assert!(messages.try_iter().all(|message| !matches!(
                         message,
-                        AppEvent::Window(_, WindowMessage::FinalizeRecordingsBeforeClose { .. })
+                        AppEvent::Window(
+                            _,
+                            WindowMessage::Close(CloseMessage::FinalizeWindowRecordings { .. })
+                        )
                     )));
                     continue;
                 }
                 assert!(!route.reported_exit.load(Ordering::Acquire));
-                let AppEvent::Window(_, failure @ WindowMessage::NewInputTabFailed { .. }) =
-                    messages.try_recv().unwrap()
+                let AppEvent::Window(
+                    _,
+                    failure @ WindowMessage::Tab(TabLifecycleMessage::LaunchFailed { .. }),
+                ) = messages.try_recv().unwrap()
                 else {
                     panic!("expected a tab launch failure");
                 };
                 assert!(matches!(
                     &failure,
-                    WindowMessage::NewInputTabFailed { error, .. }
+                    WindowMessage::Tab(TabLifecycleMessage::LaunchFailed { error, .. })
                         if (error.to_string() == TAB_SETUP_TIMED_OUT) == late
                 ));
                 window.handle_message(failure).unwrap();
@@ -525,7 +535,7 @@ mod tests {
             }
             assert!(matches!(
                 messages.try_recv(),
-                Ok(AppEvent::Window(_, WindowMessage::FinalizeRecordingsBeforeClose { tabs }))
+                Ok(AppEvent::Window(_, WindowMessage::Close(CloseMessage::FinalizeWindowRecordings { tabs })))
                     if tabs == [original]
             ));
             window
@@ -621,7 +631,7 @@ mod tests {
                 assert_eq!(renderer.active_tab_id, replacement);
                 assert!(messages.try_iter().any(|message| matches!(
                     message,
-                    AppEvent::Window(_, WindowMessage::OpenInputTab { tab_id, .. })
+                    AppEvent::Window(_, WindowMessage::Tab(TabLifecycleMessage::Open { tab_id, .. }))
                         if tab_id == replacement
                 )));
             } else {
@@ -787,9 +797,9 @@ mod tests {
         assert!(renderer.tab_launches.pending.is_none());
         assert!(matches!(
             messages.try_recv().unwrap(),
-            AppEvent::Window(_, WindowMessage::NewInputTabFailed {
+            AppEvent::Window(_, WindowMessage::Tab(TabLifecycleMessage::LaunchFailed {
                 focus_request: 7, error: LaunchFailure::NotStarted(message), ..
-            }) if message == TAB_SETUP_TIMED_OUT
+            })) if message == TAB_SETUP_TIMED_OUT
         ));
         let permits: Vec<_> = (1..MAX_TAB_LAUNCH_WORKERS)
             .map(|_| acquire_tab_launch_worker(&WORKERS).unwrap())
@@ -852,16 +862,18 @@ mod tests {
         renderer.tab_launches.pending = Some(pending);
         renderer.advance_tab_launches();
         assert!(renderer.tab_launches.pending.is_none());
-        let AppEvent::Window(_, failure @ WindowMessage::NewInputTabFailed { .. }) =
-            messages.try_recv().unwrap()
+        let AppEvent::Window(
+            _,
+            failure @ WindowMessage::Tab(TabLifecycleMessage::LaunchFailed { .. }),
+        ) = messages.try_recv().unwrap()
         else {
             panic!("expected a tab launch failure");
         };
         assert!(matches!(
             &failure,
-            WindowMessage::NewInputTabFailed {
+            WindowMessage::Tab(TabLifecycleMessage::LaunchFailed {
                 focus_request: 7, error: LaunchFailure::PossiblyStarted(message), ..
-            } if message == TAB_SETUP_TIMED_OUT
+            }) if message == TAB_SETUP_TIMED_OUT
         ));
         window.handle_message(failure).unwrap();
         assert!(
@@ -922,11 +934,11 @@ mod tests {
             match messages.recv_timeout(until.saturating_duration_since(Instant::now())) {
                 Ok(AppEvent::Window(
                     _,
-                    WindowMessage::NewInputTabFailed {
+                    WindowMessage::Tab(TabLifecycleMessage::LaunchFailed {
                         focus_request: 7,
                         error,
                         ..
-                    },
+                    }),
                 )) => {
                     break matches!(error, LaunchFailure::NotStarted(message) if message == TAB_SETUP_TIMED_OUT);
                 }
@@ -992,7 +1004,7 @@ mod tests {
             .find_map(|event| match event {
                 crate::app_events::AppEvent::Window(
                     _,
-                    WindowMessage::OpenInputTab { endpoint, .. },
+                    WindowMessage::Tab(TabLifecycleMessage::Open { endpoint, .. }),
                 ) => Some(endpoint),
                 _ => None,
             })

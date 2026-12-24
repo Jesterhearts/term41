@@ -11,6 +11,7 @@ use crate::scripting::ScriptOutput;
 use crate::scripting::ScriptRuntime;
 use crate::scripting::StatusText;
 use crate::tab_transfer::Tab;
+use crate::window_host::SoftwareMessage;
 use crate::window_host::TabId;
 use crate::window_host::WindowMessage;
 
@@ -106,7 +107,9 @@ impl ScriptPresentation {
             generation: self.script_status_generation,
         };
         if self.last_software_script.as_ref() != Some(&display) {
-            proxy.send_event(WindowMessage::SoftwareScriptOutput(display.clone()));
+            proxy.send_event(WindowMessage::Software(SoftwareMessage::ScriptOutput(
+                display.clone(),
+            )));
             self.last_software_script = Some(display);
         }
     }

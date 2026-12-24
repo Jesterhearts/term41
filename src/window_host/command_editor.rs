@@ -1,6 +1,5 @@
 use std::path::PathBuf;
 
-use clip41::ClipboardKind;
 use commands41::CommandEditor;
 use commands41::CommandEditorCursorStyle;
 use commands41::CommandLineView;
@@ -8,7 +7,6 @@ use commands41::EditorInput;
 use commands41::EditorSettings;
 use commands41::VimKey;
 use terminal41::Terminal;
-use winit::event::MouseButton;
 use winit::keyboard::Key;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
@@ -95,21 +93,6 @@ pub(crate) fn command_editor_input_context(terminal: &Terminal) -> Option<Comman
     command_editor_input_allowed(terminal)
         .then(|| command_editor_view_context(terminal))
         .flatten()
-}
-
-pub(crate) fn command_editor_mouse_paste_kind(
-    command_editor_open: bool,
-    pressed: bool,
-    button: MouseButton,
-) -> Option<ClipboardKind> {
-    if !command_editor_open || !pressed {
-        return None;
-    }
-    match button {
-        MouseButton::Right => Some(ClipboardKind::Clipboard),
-        MouseButton::Middle => Some(ClipboardKind::Primary),
-        _ => None,
-    }
 }
 
 pub(super) fn editor_paste_input(text: String) -> EditorInput {
@@ -350,26 +333,6 @@ mod command_editor_input_tests {
             &state,
             Some(second_tab)
         ));
-    }
-
-    #[test]
-    fn command_editor_mouse_paste_takes_over_when_open() {
-        assert_eq!(
-            command_editor_mouse_paste_kind(true, true, MouseButton::Right),
-            Some(ClipboardKind::Clipboard)
-        );
-        assert_eq!(
-            command_editor_mouse_paste_kind(true, true, MouseButton::Middle),
-            Some(ClipboardKind::Primary)
-        );
-        assert_eq!(
-            command_editor_mouse_paste_kind(false, true, MouseButton::Right),
-            None
-        );
-        assert_eq!(
-            command_editor_mouse_paste_kind(true, false, MouseButton::Right),
-            None
-        );
     }
 
     #[test]

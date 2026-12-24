@@ -28,7 +28,6 @@ use super::WindowHost;
 use super::paste::cancel_rejected_paste_submit;
 use super::paste::legacy_paste_submit_bytes;
 use crate::window_host::interaction::PtyWriteKind;
-use crate::window_host::interaction::show_pty_write_error;
 use crate::window_host::state::MouseRuntime;
 
 struct TerminalPress {
@@ -112,115 +111,142 @@ impl<'a> DesktopKeyEvent<'a> {
     }
 }
 
+pub(super) struct TerminalKeySnapshot {
+    pub(super) search_active: bool,
+    pub(super) keyboard_locked: bool,
+    pub(super) editor_owns_input: bool,
+    pub(super) editor_prompt: Option<u64>,
+    keyboard_modes: terminal41::KeyboardModes,
+    udk_bytes: Option<Vec<u8>>,
+    local_fn_control: Option<terminal41::LocalFunctionKeyControl>,
+}
+
+impl TerminalKeySnapshot {
+    pub(super) fn capture(
+        target: &InputEndpoint,
+        editor_enabled: bool,
+        key: Option<(&Key, ModifiersState)>,
+    ) -> Self {
+        let terminal = target.terminal.lock();
+        let search_active = terminal.search().is_active();
+        let editor_owns_input = !search_active
+            && super::input::editor::editor_owns_input(target, &terminal, editor_enabled);
+        Self {
+            search_active,
+            keyboard_locked: terminal.modes.keyboard_locked,
+            editor_owns_input,
+            editor_prompt: editor_owns_input
+                .then(|| terminal.shell_prompt_id())
+                .flatten(),
+            keyboard_modes: terminal.keyboard_modes(),
+            udk_bytes: key.and_then(|(key, modifiers)| {
+                terminal.user_defined_key(dec_udk_selector(key, modifiers)?)
+            }),
+            local_fn_control: key.and_then(|(key, modifiers)| {
+                terminal
+                    .local_function_key_control(dec_local_function_key_selector(key, modifiers)?)
+            }),
+        }
+    }
+}
+
 pub(super) fn forward_key_press(
     host: &mut WindowHost,
     tab_id: TabId,
+    snapshot: TerminalKeySnapshot,
     event: DesktopKeyEvent<'_>,
     native_text: Option<&str>,
     interrupt: bool,
     reject_paste_submit: bool,
 ) {
-    let Some(target) = host.input.endpoints.get(&tab_id) else {
+    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
         return;
     };
     let physical = event.physical;
-    let modifiers = host.keyboard.effective_modifiers();
-    if let Some(selector) = dec_udk_selector(event.key, modifiers) {
-        let bytes = target.terminal.lock().user_defined_key(selector);
-        if let Some(bytes) = bytes {
-            deliver_press(host, tab_id, physical, bytes.into(), None);
-            return;
-        }
-    }
-
-    if let Some(selector) = dec_local_function_key_selector(event.key, modifiers) {
-        let control = target.terminal.lock().local_function_key_control(selector);
-        if matches!(
-            control,
-            Some(
-                terminal41::LocalFunctionKeyControl::Local
-                    | terminal41::LocalFunctionKeyControl::Disabled
-            )
-        ) {
-            host.notify_interaction_changed();
-            return;
-        }
-    }
-
-    let modes = target.terminal.lock().keyboard_modes();
-    let encoding = ForwardedKeyEncoding::Terminal {
-        key: event.key.clone(),
-        key_without_modifiers: event.key_without_modifiers.clone(),
-        location: event.location,
-        native_option: native_text.is_some(),
-    };
-    let event = event.terminal_input(host.keyboard.lock_keys, KittyKeyEventType::Press);
-    let kitty_input = if let Some(text) = native_text {
-        event.with_native_option(text)
-    } else {
-        event
-    };
-    if let Some((bytes, release)) = kitty_encode_press(kitty_input, &modes) {
-        let press = TerminalPress {
-            encoding,
-            release,
-            interrupt,
-            ctrl_c_started: None,
-        };
-        deliver_press(host, tab_id, physical, bytes, Some(press));
+    let devices = (&mut host.keyboard, &mut host.mouse);
+    let written = if let Some(bytes) = snapshot.udk_bytes {
+        deliver_press(target, devices, tab_id, physical, bytes.into(), None)
+    } else if matches!(
+        snapshot.local_fn_control,
+        Some(
+            terminal41::LocalFunctionKeyControl::Local
+                | terminal41::LocalFunctionKeyControl::Disabled
+        )
+    ) {
+        host.notify_interaction_changed();
         return;
-    }
-
-    let legacy_input = desktop_legacy_input(event, native_text, &host.keyboard);
-    let ctrl_c_started = (cfg!(feature = "testonly-perf-ctrl-c")
-        && target.route.output_end.get().is_none()
-        && legacy_input.modifiers.control_key()
-        && legacy_control_byte(event.key, event.physical) == Some(0x03))
-    .then(Instant::now);
-    if let Some(bytes) = legacy_encode_key(legacy_input, &modes) {
-        // Legacy encoding can discard modifiers and leave a bare return.
-        if reject_paste_submit && legacy_paste_submit_bytes(&bytes) {
-            cancel_rejected_paste_submit(host, physical);
-            return;
-        }
-        let press = TerminalPress {
-            encoding,
-            release: None,
-            interrupt,
-            ctrl_c_started,
+    } else {
+        let modes = snapshot.keyboard_modes;
+        let encoding = ForwardedKeyEncoding::Terminal {
+            key: event.key.clone(),
+            key_without_modifiers: event.key_without_modifiers.clone(),
+            location: event.location,
+            native_option: native_text.is_some(),
         };
-        deliver_press(host, tab_id, physical, bytes, Some(press));
+        let event = event.terminal_input(devices.0.lock_keys, KittyKeyEventType::Press);
+        let kitty_input = if let Some(text) = native_text {
+            event.with_native_option(text)
+        } else {
+            event
+        };
+        if let Some((bytes, release)) = kitty_encode_press(kitty_input, &modes) {
+            let press = TerminalPress {
+                encoding,
+                release,
+                interrupt,
+                ctrl_c_started: None,
+            };
+            deliver_press(target, devices, tab_id, physical, bytes, Some(press))
+        } else {
+            let legacy_input = desktop_legacy_input(event, native_text, devices.0);
+            let ctrl_c_started = (cfg!(feature = "testonly-perf-ctrl-c")
+                && target.route.output_end.get().is_none()
+                && legacy_input.modifiers.control_key()
+                && legacy_control_byte(event.key, event.physical) == Some(0x03))
+            .then(Instant::now);
+            let Some(bytes) = legacy_encode_key(legacy_input, &modes) else {
+                return;
+            };
+            // Legacy encoding can discard modifiers and leave a bare return.
+            if reject_paste_submit && legacy_paste_submit_bytes(&bytes) {
+                cancel_rejected_paste_submit(host, physical);
+                return;
+            }
+            let press = TerminalPress {
+                encoding,
+                release: None,
+                interrupt,
+                ctrl_c_started,
+            };
+            deliver_press(target, devices, tab_id, physical, bytes, Some(press))
+        }
+    };
+    match written {
+        Ok(snapshot_tab) => host.redraw_after_forwarded_key(snapshot_tab),
+        Err(error) => host.show_pty_write_error(error, PtyWriteKind::Input),
     }
 }
 
 fn deliver_press(
-    host: &mut WindowHost,
+    target: &mut InputEndpoint,
+    devices: (&mut KeyboardRuntime, &mut MouseRuntime),
     tab_id: TabId,
     physical: PhysicalKey,
     bytes: EncodedKey,
     terminal: Option<TerminalPress>,
-) {
-    let target = host.input.endpoints.get_mut(&tab_id).unwrap();
-    let written = write_key_press(
+) -> std::io::Result<Option<TabId>> {
+    let (delivery, reservation, snapshot_tab) = write_key_press(
         target,
-        (&mut host.keyboard, &mut host.mouse),
+        (&mut *devices.0, &mut *devices.1),
         tab_id,
         &bytes,
         terminal.as_ref(),
-    );
-    let (delivery, reservation) = match written {
-        Ok(result) => result,
-        Err(error) => {
-            show_pty_write_error(host, error, PtyWriteKind::Input);
-            return;
-        }
-    };
-    let snapshot_tab = accepted_key(tab_id, &mut target.terminal.lock(), &bytes);
+    )?;
     let (encoding, release) = match terminal {
         Some(press) => (press.encoding, press.release.zip(reservation)),
         None => (ForwardedKeyEncoding::Sequence(bytes), None),
     };
-    host.keyboard.forwarded_keys.insert(
+    devices.0.forwarded_keys.insert(
         physical,
         ForwardedKey {
             tab_id,
@@ -229,7 +255,7 @@ fn deliver_press(
             release,
         },
     );
-    host.redraw_after_forwarded_key(snapshot_tab);
+    Ok(snapshot_tab)
 }
 
 fn accepted_key(
@@ -256,7 +282,7 @@ fn write_key_press(
     tab_id: TabId,
     bytes: &[u8],
     terminal: Option<&TerminalPress>,
-) -> std::io::Result<(InputDelivery, Option<WriteReservation>)> {
+) -> std::io::Result<(InputDelivery, Option<WriteReservation>, Option<TabId>)> {
     // Releases have no associated text. CSI, up to three Unicode key codes,
     // modifiers and the event type fit within 64 bytes.
     let (interrupt, release_bytes, ctrl_c_started) = terminal.map_or((false, 0, None), |press| {
@@ -268,16 +294,29 @@ fn write_key_press(
     } else {
         None
     };
-    let result = super::shell_editing::write_forwarded_shell_input(target, bytes, |writer| {
-        crate::perf_ctrl_c::record_ctrl_c_write(tab_id, ctrl_c_started, || {
-            if interrupt {
-                let release = writer.write_interrupt(bytes, release_bytes)?;
-                Ok((InputDelivery::default(), release))
-            } else {
-                Ok((writer.write_tracked(bytes)?, reservation))
-            }
-        })
+    let mut guard = target.terminal.lock();
+    let result = crate::perf_ctrl_c::record_ctrl_c_write(tab_id, ctrl_c_started, || {
+        let writer = &mut target.writer;
+        if interrupt {
+            let release = writer.write_interrupt(bytes, release_bytes)?;
+            Ok((InputDelivery::default(), release))
+        } else {
+            Ok((writer.write_tracked(bytes)?, reservation))
+        }
+    })
+    .map(|(delivery, reservation)| {
+        super::shell_editing::accept_forwarded_shell_input(
+            &mut target.shell_editing,
+            &guard,
+            bytes,
+        );
+        (
+            delivery,
+            reservation,
+            accepted_key(tab_id, &mut guard, bytes),
+        )
     });
+    drop(guard);
     if interrupt {
         if result.is_ok() {
             super::shell_editing::discard_interrupted_editor_paste(target);
@@ -346,7 +385,7 @@ pub(crate) fn handle_key_release(
             .writer
             .write_reserved_followup(&forwarded.delivery, reservation, &bytes)
     {
-        show_pty_write_error(host, error, PtyWriteKind::Input);
+        host.show_pty_write_error(error, PtyWriteKind::Input);
         return;
     }
     host.redraw_after_forwarded_key(None);
@@ -420,7 +459,17 @@ pub(super) fn forward_recorded_repeat(
                         interrupt: false,
                         ctrl_c_started: None,
                     };
-                    deliver_press(host, tab_id, physical, bytes, Some(press));
+                    match deliver_press(
+                        target,
+                        (&mut host.keyboard, &mut host.mouse),
+                        tab_id,
+                        physical,
+                        bytes,
+                        Some(press),
+                    ) {
+                        Ok(snapshot_tab) => host.redraw_after_forwarded_key(snapshot_tab),
+                        Err(error) => host.show_pty_write_error(error, PtyWriteKind::Input),
+                    }
                     return;
                 }
                 Some((bytes, None)) => Some(bytes),
@@ -437,14 +486,23 @@ pub(super) fn forward_recorded_repeat(
     let Some(bytes) = bytes else {
         return;
     };
-    let written = super::shell_editing::write_forwarded_shell_input(target, &bytes, |writer| {
-        writer.write_followup(&forwarded.delivery, &bytes, forwarded.release.is_some())
-    });
-    if let Err(error) = written {
-        show_pty_write_error(host, error, PtyWriteKind::Input);
+    let mut terminal = target.terminal.lock();
+    if let Err(error) =
+        target
+            .writer
+            .write_followup(&forwarded.delivery, &bytes, forwarded.release.is_some())
+    {
+        drop(terminal);
+        host.show_pty_write_error(error, PtyWriteKind::Input);
         return;
     }
-    let snapshot_tab = accepted_key(tab_id, &mut target.terminal.lock(), &bytes);
+    super::shell_editing::accept_forwarded_shell_input(
+        &mut target.shell_editing,
+        &terminal,
+        &bytes,
+    );
+    let snapshot_tab = accepted_key(tab_id, &mut terminal, &bytes);
+    drop(terminal);
     host.redraw_after_forwarded_key(snapshot_tab);
 }
 

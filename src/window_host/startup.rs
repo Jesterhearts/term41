@@ -3,13 +3,22 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+#[cfg(feature = "hardware-accelerated")]
+use config41::Config;
+#[cfg(feature = "hardware-accelerated")]
+use font41::FontSystem;
+#[cfg(feature = "hardware-accelerated")]
+use renderer_sw41::StartupPresenter;
 use winit::window::Window;
 
 use super::InputRuntime;
-use super::RenderRuntime;
+use super::InputState;
 use super::StartupState;
 use super::TabId;
 use super::WindowHost;
+use super::state::SoftwareMessage;
+#[cfg(feature = "hardware-accelerated")]
+use super::state::SurfaceMessage;
 use crate::app_events::WindowLifecycleEvent;
 use crate::renderer::frame_prep::PreparedTerminalFrame;
 use crate::renderer::frame_prep::frame_chrome;
@@ -18,6 +27,10 @@ use crate::renderer::frame_prep::prepare_terminal_frame;
 use crate::renderer::grid::fit_startup_tab;
 use crate::renderer::tab_presentation::FramePresentationState;
 use crate::renderer::tab_presentation::PresentedTabBar;
+#[cfg(test)]
+use crate::window_host::CloseMessage;
+#[cfg(test)]
+use crate::window_host::TabLifecycleMessage;
 
 pub(crate) const MAX_PRESENT_FAILURES: u8 = 3;
 
@@ -27,19 +40,19 @@ enum SoftwareScene {
     Background,
 }
 
-fn software_scene(host: &WindowHost) -> Option<SoftwareScene> {
-    startup_displayed_tab(&host.input, &host.render)
+fn software_scene(
+    input: &InputRuntime,
+    launch_presented: bool,
+    state: &InputState,
+) -> Option<SoftwareScene> {
+    startup_displayed_tab(input, state)
         .map(SoftwareScene::Terminal)
-        .or_else(|| {
-            host.startup
-                .launch_presented
-                .then_some(SoftwareScene::Background)
-        })
+        .or_else(|| launch_presented.then_some(SoftwareScene::Background))
 }
 
 fn startup_displayed_tab(
     input: &InputRuntime,
-    render: &RenderRuntime,
+    state: &InputState,
 ) -> Option<TabId> {
     if let Some(id) = input
         .active_tab
@@ -47,7 +60,6 @@ fn startup_displayed_tab(
     {
         return Some(id);
     }
-    let state = render.input_state.lock();
     let retained = || {
         state
             .tab_order
@@ -94,9 +106,6 @@ pub(crate) fn present_startup_frame(
     host: &mut WindowHost,
     window: &Arc<Window>,
 ) -> bool {
-    let Some(scene) = software_scene(host) else {
-        return false;
-    };
     if !host.startup.launch_presented && host.startup.present_failures >= MAX_PRESENT_FAILURES {
         return false;
     }
@@ -115,6 +124,22 @@ pub(crate) fn present_startup_frame(
     if size.width == 0 || size.height == 0 {
         return false;
     }
+    let (scene, presentation) = {
+        let mut state = host.render.input_state.lock();
+        let Some(scene) = software_scene(&host.input, host.startup.launch_presented, &state) else {
+            return false;
+        };
+        let presentation = if let SoftwareScene::Terminal(tab_id) = scene {
+            let editing_tab = host.input.active_tab.filter(|active| *active == tab_id);
+            Some((
+                FramePresentationState::capture(&mut state, editing_tab, false),
+                state.tab_order.clone(),
+            ))
+        } else {
+            None
+        };
+        (scene, presentation)
+    };
     let tab_id = match scene {
         SoftwareScene::Terminal(tab_id) => tab_id,
         SoftwareScene::Background => {
@@ -149,7 +174,9 @@ pub(crate) fn present_startup_frame(
             (id, snapshot)
         })
         .collect();
-    let mut snapshot = &snapshots[&tab_id];
+    let Some(mut snapshot) = snapshots.get(&tab_id) else {
+        return false;
+    };
     let startup_grid = host
         .startup
         .tabs
@@ -181,14 +208,9 @@ pub(crate) fn present_startup_frame(
                 .map(|status| (status, script.generation))
         }),
     );
-    let editing_tab = host.input.active_tab.filter(|active| *active == tab_id);
     let image_tooltips_possible = frame.image_tooltips_possible();
-    let (mut presentation, mut tab_order) = {
-        let mut state = host.render.input_state.lock();
-        (
-            FramePresentationState::capture(&mut state, editing_tab, image_tooltips_possible),
-            state.tab_order.clone(),
-        )
+    let Some((mut presentation, mut tab_order)) = presentation else {
+        return false;
     };
     frame.filter_interaction(&mut presentation);
     tab_order.retain(|id| snapshots.contains_key(id));
@@ -243,6 +265,9 @@ pub(crate) fn present_startup_frame(
                 .send_lifecycle_event(WindowLifecycleEvent::LaunchPresented);
         }
     }
+    if !success && image_tooltips_possible {
+        host.render.input_state.lock().image_tooltips_possible = true;
+    }
     finish_software_presentation(&mut host.startup, window, delay)
 }
 
@@ -288,6 +313,201 @@ fn present_retry_delay(
     }
 }
 
+pub(crate) fn request_due_startup_redraw(
+    startup: &mut StartupState,
+    window: Option<&Arc<Window>>,
+    now: Instant,
+) {
+    if startup.presenter.is_none() {
+        return;
+    }
+    let Some(when) = startup.next_redraw else {
+        return;
+    };
+    if now < when {
+        return;
+    }
+    startup.next_redraw = None;
+    if let Some(window) = window {
+        window.request_redraw();
+    }
+}
+
+impl WindowHost {
+    pub(in crate::window_host) fn handle_software_message(
+        &mut self,
+        message: SoftwareMessage,
+    ) -> Result<(), &'static str> {
+        match message {
+            SoftwareMessage::RequestRedraw => {
+                if self.startup.presenter.is_some()
+                    && let Some(window) = &self.window
+                {
+                    window.request_redraw();
+                }
+            }
+            SoftwareMessage::Use => {
+                self.startup.software_only = true;
+                if self.startup.presenter.is_none()
+                    || (!self.startup.launch_presented
+                        && self.startup.present_failures >= MAX_PRESENT_FAILURES)
+                {
+                    return Err("software: cannot create a drawing surface");
+                }
+                if let Some(tx) = self.startup.release_tx.take() {
+                    let _ = tx.send(std::mem::take(&mut self.startup.tabs));
+                }
+            }
+            #[cfg(feature = "hardware-accelerated")]
+            SoftwareMessage::Restore(fonts) => {
+                // Device loss can interrupt a wait for the next GPU frame.
+                self.render.frame_ready = None;
+                self.startup.software_only = true;
+                if let Some(window) = self.window.clone() {
+                    self.start_presenting(&window, *fonts, &config41::config());
+                }
+                if self.startup.presenter.is_none() {
+                    return Err("software: cannot restore a drawing surface");
+                }
+            }
+            SoftwareMessage::ScriptOutput(output) => {
+                self.startup.script_output = Some(output);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            SoftwareMessage::Background {
+                background,
+                opacity,
+                replace,
+            } => {
+                if let Some(presenter) = &mut self.startup.presenter {
+                    presenter
+                        .painter_mut()
+                        .set_background(background, opacity, replace);
+                }
+                finish_background_update(&mut self.startup, self.window.as_deref(), opacity);
+            }
+            SoftwareMessage::PreparedBackground {
+                path,
+                opacity,
+                playback,
+                first,
+            } => {
+                if let Some(presenter) = &mut self.startup.presenter {
+                    presenter
+                        .painter_mut()
+                        .set_prepared_background(path, opacity, playback, first);
+                }
+                finish_background_update(&mut self.startup, self.window.as_deref(), opacity);
+            }
+            SoftwareMessage::Bell => {
+                if let Some(presenter) = &mut self.startup.presenter {
+                    presenter.painter_mut().bell(Instant::now());
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            SoftwareMessage::Layout {
+                fonts,
+                gutter,
+                new_tab_text,
+            } => {
+                if let Some(presenter) = &mut self.startup.presenter {
+                    presenter.painter_mut().set_layout(*fonts, gutter);
+                    self.metrics.new_tab_text = new_tab_text;
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "hardware-accelerated")]
+impl WindowHost {
+    pub(super) fn handle_surface_message(
+        &mut self,
+        message: SurfaceMessage,
+    ) {
+        match message {
+            SurfaceMessage::RequestRedraw(ready) => {
+                // Arm on the event loop so a redraw already in dispatch
+                // cannot release a later frame.
+                self.render.frame_ready = Some(ready);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            SurfaceMessage::PrepareStartup { factory, reply } => {
+                let surface = self
+                    .window
+                    .as_ref()
+                    .and_then(|window| factory.create(window.clone()));
+                let _ = reply.send(surface);
+            }
+            SurfaceMessage::TakeStartupTabs => {
+                if let Some(tx) = self.startup.release_tx.take() {
+                    let _ = tx.send(std::mem::take(&mut self.startup.tabs));
+                }
+            }
+            SurfaceMessage::ReleaseStartup { reply } => {
+                info!(
+                    "Releasing startup surface: {} ms",
+                    self.startup.start_time.elapsed().as_millis()
+                );
+                self.startup.presenter = None;
+                self.startup.next_redraw = None;
+                for endpoint in self.input.endpoints.values() {
+                    endpoint.route.set_startup_redraw(None);
+                }
+                let _ = reply.send(());
+            }
+        }
+    }
+
+    #[cfg(feature = "hardware-accelerated")]
+    pub(crate) fn start_presenting(
+        &mut self,
+        window: &Arc<Window>,
+        fonts: FontSystem,
+        config: &Config,
+    ) {
+        let scale_factor = config
+            .dpi_scale
+            .map(f64::from)
+            .unwrap_or_else(|| window.scale_factor());
+        self.startup.presenter = StartupPresenter::new(
+            window.clone(),
+            fonts,
+            scale_factor,
+            config.gutter,
+            self.startup.app_started,
+        );
+        self.startup.present_failures = 0;
+        if present_startup_frame(self, window) {
+            window.request_redraw();
+        }
+    }
+}
+
+fn finish_background_update(
+    startup: &mut StartupState,
+    window: Option<&winit::window::Window>,
+    opacity: f32,
+) {
+    if opacity == 0.0 && startup.present_failures == 0 {
+        startup.next_redraw = None;
+    }
+    if let Some(window) = window {
+        window.request_redraw();
+    }
+}
+
 #[test]
 fn established_surfaces_keep_retrying_after_the_startup_failure_limit() {
     assert_eq!(
@@ -308,7 +528,14 @@ fn established_surfaces_keep_retrying_after_the_startup_failure_limit() {
 fn software_draws_background_between_tabs_only_after_launch_presentation() {
     let (mut host, _) = super::headless_host();
     let tab_id = TabId(1);
-    assert_eq!(software_scene(&host), None);
+    assert_eq!(
+        software_scene(
+            &host.input,
+            host.startup.launch_presented,
+            &host.render.input_state.lock()
+        ),
+        None
+    );
 
     let (endpoint, _pty, _reader) = super::test_pty(
         tab_id,
@@ -317,16 +544,37 @@ fn software_draws_background_between_tabs_only_after_launch_presentation() {
     );
     host.input.endpoints.insert(tab_id, endpoint);
     host.input.active_tab = Some(tab_id);
-    assert_eq!(software_scene(&host), Some(SoftwareScene::Terminal(tab_id)));
+    assert_eq!(
+        software_scene(
+            &host.input,
+            host.startup.launch_presented,
+            &host.render.input_state.lock()
+        ),
+        Some(SoftwareScene::Terminal(tab_id))
+    );
 
     host.render.input_state.lock().last_presented_tab = Some(tab_id);
     host.input.endpoints.remove(&tab_id);
     host.input.pending_tab_focus = Some(1);
-    assert_eq!(software_scene(&host), None);
+    assert_eq!(
+        software_scene(
+            &host.input,
+            host.startup.launch_presented,
+            &host.render.input_state.lock()
+        ),
+        None
+    );
     assert!(!host.startup.launch_presented);
 
     host.startup.launch_presented = true;
-    assert_eq!(software_scene(&host), Some(SoftwareScene::Background));
+    assert_eq!(
+        software_scene(
+            &host.input,
+            host.startup.launch_presented,
+            &host.render.input_state.lock()
+        ),
+        Some(SoftwareScene::Background)
+    );
     assert_eq!(host.input.pending_tab_focus, Some(1));
 }
 
@@ -594,7 +842,8 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     endpoint.recording_start = RecordingStart::Preparing;
     host.input.endpoints.insert(earlier, earlier_endpoint);
     host.input.endpoints.insert(recording, endpoint);
-    let displayed_tab = |host: &WindowHost| startup_displayed_tab(&host.input, &host.render);
+    let displayed_tab =
+        |host: &WindowHost| startup_displayed_tab(&host.input, &host.render.input_state.lock());
     {
         let mut state = host.render.input_state.lock();
         state.tab_count = 2;
@@ -603,7 +852,7 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
         state.cell_width = 8;
         state.cell_height = 16;
     }
-    super::activate_input_tab(&mut host, Some(recording));
+    crate::window_host::events::activate_input_tab(&mut host, Some(recording));
     assert_eq!(displayed_tab(&host), Some(recording));
     host.render.input_state.lock().last_presented_tab = Some(recording);
     super::events::queue_input_tab(&mut host, Default::default());
@@ -623,9 +872,11 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
             .has_queued_events()
     );
 
-    host.handle_message(WindowMessage::FinalizeRecordingsBeforeClose {
-        tabs: vec![earlier, recording],
-    })
+    host.handle_message(WindowMessage::Close(
+        CloseMessage::FinalizeWindowRecordings {
+            tabs: vec![earlier, recording],
+        },
+    ))
     .unwrap();
     assert_eq!(displayed_tab(&host), Some(recording));
     assert!(matches!(
@@ -654,39 +905,19 @@ fn recording_close_can_draw_while_new_tab_input_is_pending() {
     host.render.input_state.lock().tab_order = vec![earlier];
     assert_eq!(displayed_tab(&host), Some(earlier));
     host.render.input_state.lock().tab_order = vec![earlier, recording];
-    host.handle_message(WindowMessage::RemoveInputEndpoint(recording))
+    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(recording)))
         .unwrap();
     assert_eq!(displayed_tab(&host), Some(earlier));
     assert!(host.input.active_endpoint().is_none());
     let focus_request = host.input.pending_tab_focus.unwrap();
-    host.handle_message(WindowMessage::SetActiveInputTab {
+    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::SetActive {
         tab_id: Some(earlier),
         focus_request: Some(focus_request),
-    })
+    }))
     .unwrap();
     assert_eq!(host.input.active_tab, Some(earlier));
     assert_eq!(displayed_tab(&host), Some(earlier));
-    host.handle_message(WindowMessage::RemoveInputEndpoint(earlier))
+    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(earlier)))
         .unwrap();
     assert_eq!(displayed_tab(&host), None);
-}
-
-pub(crate) fn request_due_startup_redraw(
-    startup: &mut StartupState,
-    window: Option<&Arc<Window>>,
-    now: Instant,
-) {
-    if startup.presenter.is_none() {
-        return;
-    }
-    let Some(when) = startup.next_redraw else {
-        return;
-    };
-    if now < when {
-        return;
-    }
-    startup.next_redraw = None;
-    if let Some(window) = window {
-        window.request_redraw();
-    }
 }

@@ -13,24 +13,23 @@ use winit::keyboard::NamedKey;
 
 use super::is_standalone_modifier;
 use crate::window_host::InputEndpoint;
-use crate::window_host::LocalPasteDestination;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
-use crate::window_host::clear_terminal_selection_for_tab;
-use crate::window_host::command_editor_config;
 use crate::window_host::command_editor_input;
 use crate::window_host::command_editor_input_allowed;
-use crate::window_host::command_editor_input_context;
 use crate::window_host::command_editor_view;
+use crate::window_host::command_runtime::command_editor_config;
+use crate::window_host::command_runtime::prepare_command_editor_settings;
+use crate::window_host::command_runtime::set_command_editor_view;
 use crate::window_host::enqueue_persistent_command_history;
 use crate::window_host::ignored_command_editor_input_falls_through;
 use crate::window_host::keyboard::discard_unforwarded_input;
 use crate::window_host::paste::DeferredEditorAction;
+use crate::window_host::paste::LocalPasteDestination;
 use crate::window_host::paste::PasteTerminalState;
 use crate::window_host::paste::pending_editor_actions;
 use crate::window_host::plain_control_character_key;
-use crate::window_host::prepare_command_editor_settings;
-use crate::window_host::set_command_editor_view;
+use crate::window_host::selection::clear_terminal_selection_for_tab;
 use crate::window_host::shell_editing;
 use crate::window_host::shell_editing::ShellEditPolicy;
 
@@ -42,7 +41,7 @@ pub(in crate::window_host) enum EditorInputOrigin {
     ReplayedIme,
 }
 
-pub(super) fn editor_owns_input(
+pub(in crate::window_host) fn editor_owns_input(
     target: &InputEndpoint,
     terminal: &Terminal,
     enabled: bool,
@@ -101,6 +100,29 @@ pub(in crate::window_host) fn handle_command_editor_input(
     origin: EditorInputOrigin,
     expected: Option<PasteTerminalState>,
 ) -> Result<bool, &'static str> {
+    let config = command_editor_config(&host.render);
+    handle_command_editor_input_with_config(
+        host,
+        tab_id,
+        &config,
+        key,
+        modifiers,
+        produced_text,
+        origin,
+        expected,
+    )
+}
+
+pub(in crate::window_host) fn handle_command_editor_input_with_config(
+    host: &mut WindowHost,
+    tab_id: TabId,
+    config: &CommandEditorConfig,
+    key: &Key,
+    modifiers: ModifiersState,
+    produced_text: Option<&SmolStr>,
+    origin: EditorInputOrigin,
+    expected: Option<PasteTerminalState>,
+) -> Result<bool, &'static str> {
     if let Some((request, key)) = host
         .input
         .endpoints
@@ -126,7 +148,6 @@ pub(in crate::window_host) fn handle_command_editor_input(
     if defer_editor_key(target, &event) {
         return Ok(true);
     }
-    let config = command_editor_config(&host.render);
     if !config.enabled {
         return Ok(false);
     }
@@ -140,15 +161,16 @@ pub(in crate::window_host) fn handle_command_editor_input(
     ) else {
         return Ok(false);
     };
-    let paste_context = if let Some(expected) = expected {
+    let (context, prompt) = if let Some(expected) = expected {
         let Some((state, context)) = shell_editing::prepare_editor_paste(target, Some(expected))?
         else {
             return Ok(false);
         };
-        Some((context, state.prompt()))
+        (Some(context), state.prompt())
     } else {
-        shell_editing::adopt_shell_input(target);
-        None
+        let snapshot =
+            shell_editing::prompt_editor_snapshot(target, shell_editing::PromptEditorAccess::Input);
+        (snapshot.context, snapshot.prompt)
     };
     if !shell_editing::shell_editing_active(target) {
         return if matches!(input, EditorInput::Cancel) && !control_c {
@@ -164,22 +186,16 @@ pub(in crate::window_host) fn handle_command_editor_input(
             | EditorInput::Vim(VimKey::ArrowUp | VimKey::ArrowDown)
     );
     let multiline_arrow = history_arrow && shell_editing::has_multiline_draft(target);
-    let (context, prompt) = if let Some(paste_context) = paste_context {
-        paste_context
-    } else {
-        let terminal = host.input.endpoints[&tab_id].terminal.lock();
-        let Some(context) = command_editor_input_context(&terminal) else {
-            return if multiline_arrow {
-                Err("The shell prompt is not ready for Up/Down movement")
-            } else {
-                Ok(false)
-            };
+    let Some(context) = context else {
+        return if multiline_arrow {
+            Err("The shell prompt is not ready for Up/Down movement")
+        } else {
+            Ok(false)
         };
-        (context, terminal.shell_prompt_id())
     };
     let retry_path_completion = matches!(key, Key::Named(NamedKey::Tab));
     let Some(settings) =
-        prepare_command_editor_settings(host, tab_id, &config, context, retry_path_completion)
+        prepare_command_editor_settings(host, tab_id, config, context, retry_path_completion)
     else {
         return Ok(false);
     };
@@ -189,12 +205,22 @@ pub(in crate::window_host) fn handle_command_editor_input(
         control_c,
         history_arrow,
     };
-    let (view, write_error) =
-        match apply_editor_key(host, tab_id, &event, &edit, &config, &settings) {
-            AppliedEditorKey::Continue { view, write_error } => (view, write_error),
-            AppliedEditorKey::Handled => return Ok(true),
-            AppliedEditorKey::Forward => return Ok(false),
-        };
+    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
+        return Ok(false);
+    };
+    let (view, write_error) = match apply_editor_key(
+        target,
+        (&mut host.keyboard, &mut host.mouse),
+        tab_id,
+        &event,
+        &edit,
+        config,
+        &settings,
+    ) {
+        AppliedEditorKey::Continue { view, write_error } => (view, write_error),
+        AppliedEditorKey::Handled => return Ok(true),
+        AppliedEditorKey::Forward => return Ok(false),
+    };
     clear_terminal_selection_for_tab(host, tab_id);
     let allow_handoff = shell_handoff_allowed(origin, key, modifiers, multiline_arrow);
     let policy = editor_shell_policy(&edit.input, control_c, history_arrow, allow_handoff);
@@ -262,16 +288,17 @@ fn defer_editor_key(
 }
 
 fn apply_editor_key(
-    host: &mut WindowHost,
+    target: &mut InputEndpoint,
+    devices: (
+        &mut super::KeyboardRuntime,
+        &mut crate::window_host::state::MouseRuntime,
+    ),
     tab_id: TabId,
     event: &EditorKey<'_>,
     edit: &EditorEdit,
     config: &CommandEditorConfig,
     settings: &EditorSettings,
 ) -> AppliedEditorKey {
-    let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
-        return AppliedEditorKey::Forward;
-    };
     let editor_was_empty = target.command_editor.is_empty();
     let outcome = if matches!(
         edit.input,
@@ -291,7 +318,7 @@ fn apply_editor_key(
         )),
         EditOutcome::Canceled if edit.control_c => {
             let result = shell_editing::interrupt_shell_editor(target, edit.prompt, event.expected);
-            discard_unforwarded_input((&mut host.keyboard, &mut host.mouse), tab_id);
+            discard_unforwarded_input(devices, tab_id);
             if result.is_ok() {
                 target.terminal_thread.notify();
             }
@@ -416,7 +443,7 @@ mod tests {
 
         use terminal41::test_support::TestTerm;
 
-        use crate::window_host::insert_command_editor_text;
+        use crate::window_host::command_runtime::insert_command_editor_text;
         use crate::window_host::test_support::headless_host;
         use crate::window_host::test_support::read_pty_until;
         use crate::window_host::test_support::ready_echo_pty;

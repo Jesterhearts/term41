@@ -3,7 +3,6 @@ mod gutter_popup;
 mod reporting;
 mod wheel;
 
-#[cfg(test)]
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
@@ -27,6 +26,7 @@ use terminal41::MouseButton as TermMouseButton;
 use terminal41::MouseEventKind;
 #[cfg(test)]
 use terminal41::PasteMode;
+use terminal41::Terminal;
 #[cfg(test)]
 use terminal41::prompt::CommandBlockCommand;
 #[cfg(test)]
@@ -79,16 +79,15 @@ use self::reporting::app_mouse_report_position_at;
 use self::reporting::app_mouse_report_position_for_terminal;
 #[cfg(test)]
 use self::reporting::mouse_modifiers;
+use self::reporting::mouse_report;
+use self::reporting::release_reported_mouse_button;
 pub(super) use self::reporting::release_tab_mouse_buttons;
 use self::reporting::report_mouse_press_to_app;
 use self::reporting::send_reported_mouse_button;
 use self::reporting::terminal_mouse_button;
-#[cfg(test)]
 use super::InputEndpoint;
 #[cfg(test)]
 use super::KeyboardRuntime;
-use super::LayoutMetrics;
-use super::LocalPasteDestination;
 use super::ModalInput;
 #[cfg(test)]
 use super::MouseReportPosition;
@@ -99,30 +98,39 @@ use super::PopupRerunPasteTarget;
 use super::TabDrag;
 use super::TabId;
 use super::WindowHost;
-use super::command_editor_mouse_paste_kind;
 #[cfg(test)]
 use super::command_editor_view_open_for_input_tab;
-use super::copy_active_selection_to_clipboard;
-use super::extend_selection_to_mouse;
-#[cfg(test)]
-use super::layout_snapshot;
-use super::refresh_selection_autoscroll_direction;
+use super::selection::SelectionExtension;
+use super::selection::SelectionPointer;
 #[cfg(test)]
 use super::selection::captured_selection_cell;
-use super::selection::finish_mouse_selection;
-use super::selection::handle_terminal_mouse_input;
+use super::selection::extend_pointer_selection;
 #[cfg(test)]
-use super::selection::mouse_report_position_from_pixels;
+use super::selection::extend_selection_to_mouse;
+use super::selection::finish_mouse_selection;
+use super::selection::pointer_autoscroll_direction;
+use super::selection::pointer_over_status;
+use super::selection::set_selection_autoscroll_direction;
+use super::selection::start_terminal_selection;
+#[cfg(test)]
 use super::selection::status_line_at_pointer;
+use super::selection::terminal_output_is_synchronized;
+#[cfg(test)]
 use super::selection::terminal_scene_is_frozen;
-use super::settle_permission_modal;
-use super::stop_selection_drag;
-use super::update_tab_context_menu;
 use crate::app_events::WindowLifecycleEvent;
 #[cfg(test)]
 use crate::renderer::RenderEvent;
 #[cfg(test)]
 use crate::renderer::TabReorderDestination;
+use crate::session::PresentedTerminalScene;
+use crate::window_host::geometry::LayoutMetrics;
+#[cfg(test)]
+use crate::window_host::interaction::layout_snapshot;
+use crate::window_host::interaction::update_tab_context_menu;
+use crate::window_host::paste::LocalPasteDestination;
+use crate::window_host::permissions::settle_permission_modal;
+use crate::window_host::selection::copy_active_selection_to_clipboard;
+use crate::window_host::selection::stop_selection_drag;
 
 pub(crate) fn handle_cursor_moved(
     host: &mut WindowHost,
@@ -133,18 +141,11 @@ pub(crate) fn handle_cursor_moved(
     host.mouse.pos = (x, y);
     host.mouse.position_known = true;
     let (chrome, hover_changed) = capture_pointer_move(host);
-    if chrome.modal.is_some() {
+    if chrome.modal.is_some() || chrome.popup_hit.is_some() {
         host.mouse.last_motion_position = None;
-        update_pointer_for_hit(host, None, chrome.in_tab_bar);
-        if hover_changed {
-            host.redraw_pointer();
+        if chrome.modal.is_some() {
+            update_pointer_for_hit(host, None, chrome.in_tab_bar, Default::default());
         }
-        return;
-    }
-    let hit = pointer_hit_at(host, chrome);
-
-    if matches!(hit, PointerHit::Popup(_)) {
-        host.mouse.last_motion_position = None;
         if hover_changed {
             host.redraw_pointer();
         }
@@ -155,110 +156,155 @@ pub(crate) fn handle_cursor_moved(
         let in_bar =
             !over_another_bar && in_drop_bar(chrome.layout, host.metrics.window_size, (x, y));
         update_tab_drag(host, in_bar);
-        if in_bar && let Some(w) = &host.window {
-            w.set_cursor(winit::window::CursorIcon::Grabbing);
+        if in_bar {
+            host.set_cursor_icon(winit::window::CursorIcon::Grabbing);
         }
         host.redraw_pointer();
         return;
     }
 
-    update_pointer_for_hit(host, Some(hit), chrome.in_tab_bar);
-
-    if !active_mouse_tab_is_presented(host, chrome.last_presented_tab) {
-        host.mouse.last_motion_position = None;
-        if hover_changed {
-            host.redraw_pointer();
-        }
-        return;
+    let motion = move_terminal_pointer(host, chrome);
+    update_pointer_for_hit(host, Some(motion.hit), chrome.in_tab_bar, motion.icon);
+    if let Some(error) = motion.error {
+        host.show_pty_write_error(error, super::interaction::PtyWriteKind::Input);
     }
-
-    let over_status = matches!(hit, PointerHit::Status);
-    if over_status {
-        refresh_selection_autoscroll_direction(host, chrome.layout, false);
-    }
-
-    if !over_status && host.mouse.left_drag_active && extend_selection_to_mouse(host, chrome.layout)
-    {
-        host.mouse.selection_drag_moved = true;
-        refresh_selection_autoscroll_direction(host, chrome.layout, false);
+    if motion.changed {
         host.notify_interaction_changed();
-        return;
-    }
-
-    if hover_changed {
+    } else if hover_changed {
         host.redraw_pointer();
     }
-
-    if over_status || matches!(hit, PointerHit::Find(_)) {
-        host.mouse.last_motion_position = None;
-        return;
-    }
-
-    if let Some((pos, motion_position)) = app_mouse_motion_at(host, chrome.layout, (x, y)) {
-        if host.mouse.last_motion_position == Some(motion_position) {
-            return;
-        }
-        let buttons = &host.mouse.mouse_buttons;
-        let press = [
-            (MouseButton::Left, buttons.left),
-            (MouseButton::Middle, buttons.middle),
-            (MouseButton::Right, buttons.right),
-        ]
-        .into_iter()
-        .find_map(|(button, held)| {
-            let press = host.mouse.reported_presses.get(&button)?;
-            (held && Some(press.tab) == host.input.active_tab && !press.delivery.input.discarded())
-                .then_some((button, press.delivery.clone()))
-        });
-        let button = press
-            .as_ref()
-            .and_then(|(button, _)| terminal_mouse_button(*button))
-            .unwrap_or(TermMouseButton::None);
-        let Some(tab) = host.input.active_tab else {
-            return;
-        };
-        let sent = send_reported_mouse_button(
-            host,
-            tab,
-            button,
-            MouseEventKind::Motion,
-            pos,
-            press.as_ref().map(|(_, delivery)| delivery),
-            None,
-        );
-        if sent.is_some()
-            && let Some((button, _)) = press
-            && let Some(press) = host.mouse.reported_presses.get_mut(&button)
-        {
-            press.last_position = pos;
-        }
-        host.mouse.last_motion_position = sent.map(|_| motion_position);
-        return;
-    }
-
-    host.mouse.last_motion_position = None;
 }
 
-pub(crate) fn right_click_command_editor(host: &mut WindowHost) -> bool {
-    let Some(tab_id) = host.input.active_tab else {
-        return false;
-    };
-    if copy_active_selection_to_clipboard(host, tab_id, ClipboardKind::Clipboard, true, true)
-        .is_some()
-    {
-        return true;
-    }
-    super::request_editor_paste(host, tab_id, ClipboardKind::Clipboard)
+struct PointerMotion {
+    hit: PointerHit,
+    icon: winit::window::CursorIcon,
+    changed: bool,
+    error: Option<std::io::Error>,
 }
 
-pub(crate) fn paste_command_editor_selection(
+fn move_terminal_pointer(
     host: &mut WindowHost,
-    kind: ClipboardKind,
-) -> bool {
-    let Some(tab_id) = host.input.active_tab else {
-        return false;
+    chrome: PointerChromeSnapshot,
+) -> PointerMotion {
+    let mut motion = PointerMotion {
+        hit: PointerHit::Other,
+        icon: Default::default(),
+        changed: false,
+        error: None,
     };
-    super::request_editor_paste(host, tab_id, kind)
+    let ready = active_mouse_tab_is_presented(host, chrome.last_presented_tab);
+    let Some(tab) = host.input.active_tab else {
+        return motion;
+    };
+    let Some(target) = host.input.endpoints.get_mut(&tab) else {
+        return motion;
+    };
+    let pointer = SelectionPointer {
+        mouse: &host.mouse,
+        layout: chrome.layout,
+        window_height: host.metrics.window_size.1,
+    };
+    let modifiers = reporting::mouse_modifiers(&host.keyboard);
+    let shared_terminal = Arc::clone(&target.terminal);
+    let mut terminal = shared_terminal.lock();
+    let (selection, report, autoscroll) = target.route.with_presentation(|scene, captured| {
+        let snapshot = PointerTerminalSnapshot::capture(target, &terminal, scene, pointer);
+        motion.hit = terminal_pointer_hit(
+            tab,
+            chrome.layout,
+            host.metrics.window_size,
+            pointer.mouse.pos,
+            snapshot,
+        );
+        if !ready {
+            return (SelectionExtension::Unchanged, None, None);
+        }
+        if matches!(motion.hit, PointerHit::Status) {
+            return (SelectionExtension::Unchanged, None, None);
+        }
+        let selection = if pointer.mouse.left_drag_active {
+            extend_pointer_selection(pointer, target, &mut terminal, scene, captured)
+        } else {
+            SelectionExtension::Unchanged
+        };
+        let report = if selection == SelectionExtension::Unchanged
+            && !matches!(motion.hit, PointerHit::Find(_))
+        {
+            app_mouse_motion_at(target, &terminal, scene, pointer, modifiers.shift)
+        } else {
+            None
+        };
+        let autoscroll = if selection != SelectionExtension::Unchanged {
+            pointer_autoscroll_direction(pointer, target, &terminal, scene, captured.is_some())
+        } else {
+            None
+        };
+        (selection, report, autoscroll)
+    });
+    if matches!(motion.hit, PointerHit::Status) {
+        set_selection_autoscroll_direction(&mut host.mouse, None);
+    }
+    if selection != SelectionExtension::Unchanged {
+        set_selection_autoscroll_direction(&mut host.mouse, autoscroll);
+        host.mouse.selection_drag_moved = true;
+        motion.changed = true;
+    } else if let Some((position, motion_key)) = report {
+        if host.mouse.last_motion_position != Some(motion_key) {
+            let press = reported_motion_press(&host.mouse, tab);
+            let button = press
+                .and_then(|(button, _)| terminal_mouse_button(button))
+                .unwrap_or(TermMouseButton::None);
+            let report = send_reported_mouse_button(
+                target,
+                &mut terminal,
+                mouse_report(MouseEventKind::Motion, button, position, modifiers),
+                press.map(|(_, delivery)| delivery),
+                None,
+            );
+            motion.changed = report.wrote_bytes || report.pointer_changed;
+            match report.delivery {
+                Ok(Some(_)) => {
+                    if let Some((button, _)) = press
+                        && let Some(original) = host.mouse.reported_presses.get_mut(&button)
+                    {
+                        original.last_position = position;
+                    }
+                    host.mouse.last_motion_position = Some(motion_key);
+                }
+                Ok(None) => host.mouse.last_motion_position = None,
+                Err(error) => {
+                    host.mouse.last_motion_position = None;
+                    motion.error = Some(error);
+                }
+            }
+        }
+    } else {
+        host.mouse.last_motion_position = None;
+    }
+    motion.icon = terminal.modes.pointer;
+    drop(terminal);
+    if selection == SelectionExtension::Live {
+        super::selection::clear_command_editor_selection_for_tab(host, tab);
+    }
+    motion
+}
+
+fn reported_motion_press(
+    mouse: &super::state::MouseRuntime,
+    tab: TabId,
+) -> Option<(MouseButton, &super::MouseDelivery)> {
+    let buttons = &mouse.mouse_buttons;
+    [
+        (MouseButton::Left, buttons.left),
+        (MouseButton::Middle, buttons.middle),
+        (MouseButton::Right, buttons.right),
+    ]
+    .into_iter()
+    .find_map(|(button, held)| {
+        let press = mouse.reported_presses.get(&button)?;
+        (held && press.tab == tab && !press.delivery.input.discarded())
+            .then_some((button, &press.delivery))
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -283,7 +329,7 @@ pub(crate) fn handle_mouse_input(
             let position = if host.mouse.position_known
                 && host.input.active_tab == Some(press.tab)
                 && active_mouse_tab_is_presented(host, chrome.last_presented_tab)
-                && search_bar_tab_at_pointer(host, chrome.layout).is_none()
+                && !matches!(pointer_hit_at(host, chrome).0, PointerHit::Find(_))
             {
                 app_mouse_report_position_at(
                     host,
@@ -296,14 +342,13 @@ pub(crate) fn handle_mouse_input(
                 press.last_position
             };
             if let Some(button) = terminal_mouse_button(button) {
-                send_reported_mouse_button(
+                release_reported_mouse_button(
                     host,
                     press.tab,
                     button,
-                    MouseEventKind::Release,
                     position,
-                    Some(&press.delivery),
-                    Some(press.release),
+                    &press.delivery,
+                    press.release,
                 );
             }
             return;
@@ -359,7 +404,7 @@ pub(crate) fn handle_mouse_input(
     }
     let terminal_ready = !pressed || active_mouse_tab_is_presented(host, chrome.last_presented_tab);
     let hit = if terminal_ready {
-        pointer_hit_at(host, chrome)
+        pointer_hit_at(host, chrome).0
     } else {
         PointerHit::Other
     };
@@ -377,18 +422,88 @@ pub(crate) fn handle_mouse_input(
         || (pressed
             && report_mouse_press_to_app(host, chrome.layout, button, term_button)
                 == MouseHandling::Handled)
-        || handle_editor_mouse_input(host, chrome.editor_open, pressed, button)
-            == MouseHandling::Handled
     {
         return;
     }
-    handle_terminal_mouse_input(
+    if !pressed {
+        return;
+    }
+    match button {
+        MouseButton::Left => {
+            if let Some((tab, url)) =
+                start_terminal_selection(host, chrome.layout, chrome.last_presented_tab)
+                && url.split_once("://").is_some_and(|(scheme, rest)| {
+                    !rest.is_empty()
+                        && (scheme.eq_ignore_ascii_case("https")
+                            || scheme.eq_ignore_ascii_case("http"))
+                })
+            {
+                super::permissions::request_permission(
+                    host,
+                    tab,
+                    super::PermissionRequest::OpenLink(url),
+                );
+            }
+        }
+        MouseButton::Right | MouseButton::Middle => {
+            paste_or_copy_at_pointer(host, button, chrome.editor_open)
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn terminal_hyperlink_at<'a>(
+    terminal: &'a Terminal,
+    prompt: Option<&view::StickyPrompt<'a>>,
+    col: u32,
+    viewport_row: u32,
+) -> Option<&'a str> {
+    if let Some(prompt) = prompt {
+        view::hyperlink_in_row(&prompt.row, &terminal.hyperlinks, col)
+    } else {
+        view::rendered_hyperlink_at(
+            terminal.active(),
+            terminal.viewport(),
+            &terminal.hyperlinks,
+            terminal.on_alt_screen(),
+            viewport_row,
+            col,
+        )
+    }
+}
+
+fn paste_or_copy_at_pointer(
+    host: &mut WindowHost,
+    button: MouseButton,
+    editor_open: bool,
+) {
+    let Some(tab_id) = host.input.active_tab else {
+        return;
+    };
+    let kind = if button == MouseButton::Right {
+        ClipboardKind::Clipboard
+    } else {
+        ClipboardKind::Primary
+    };
+    if button == MouseButton::Right
+        && copy_active_selection_to_clipboard(host, tab_id, kind, true, editor_open).is_some()
+    {
+        host.notify_interaction_changed();
+        return;
+    }
+    if editor_open && crate::window_host::paste::request_editor_paste(host, tab_id, kind) {
+        host.notify_interaction_changed();
+        return;
+    }
+    crate::window_host::paste::request_local_paste(
         host,
-        pressed,
-        button,
-        chrome.layout,
-        chrome.last_presented_tab,
+        tab_id,
+        kind,
+        LocalPasteDestination::Terminal,
     );
+    if button == MouseButton::Right {
+        host.notify_interaction_changed();
+    }
 }
 
 fn active_mouse_tab_is_presented(
@@ -424,7 +539,7 @@ fn handle_modal_mouse_input(
     }
     match owner {
         ModalInput::Permission => handle_permission_mouse(host, chrome, pressed),
-        ModalInput::CommandPalette => handle_palette_mouse(host, chrome, pressed),
+        ModalInput::CommandPalette => handle_palette_mouse(host, pressed),
         _ => cancel_overlay_mouse_press(&mut host.mouse),
     }
 }
@@ -462,51 +577,27 @@ fn handle_permission_mouse(
 
 fn handle_palette_mouse(
     host: &mut WindowHost,
-    chrome: PointerChromeSnapshot,
     pressed: bool,
 ) {
-    use super::state::OverlayMousePress;
+    use super::command_palette::PaletteClick;
+    use super::command_palette::PaletteOverlay;
+    use super::command_palette::palette_click;
 
-    let geometry = chrome.layout.palette_geometry(host.metrics.window_size);
-    let row = host
-        .render
-        .input_state
-        .lock()
-        .command_palette
-        .as_ref()
-        .and_then(|view| {
-            renderer41::overlay::command_palette_row_at(
-                view,
-                geometry.cell,
-                geometry.surface,
-                geometry.tab_bar_h,
-                (host.mouse.pos.0 as f32, host.mouse.pos.1 as f32),
-            )
-        });
-    if pressed {
-        host.mouse.overlay_mouse_press = row
-            .zip(host.input.active_tab)
-            .zip(host.modals.command_palette.as_ref())
-            .map(|((row, tab), palette)| OverlayMousePress::Palette(palette.press_row(row, tab)));
+    let Some(PaletteClick::Row(row)) = palette_click(host, PaletteOverlay::Command, pressed) else {
         return;
+    };
+    let Some(tab) = host.input.active_tab else {
+        return;
+    };
+    let Some(palette) = host.modals.command_palette.as_mut() else {
+        return;
+    };
+    if palette.selected != row {
+        palette.selected = row;
+        host.sync_command_palette_view();
     }
-    let Some(OverlayMousePress::Palette(press)) = host.mouse.overlay_mouse_press.take() else {
-        return;
-    };
-    let Some((palette, row)) = host.modals.command_palette.as_mut().zip(row) else {
-        return;
-    };
-    let selected = palette.selected;
-    if let Some(tab) = palette.release_row(row, press, host.input.active_tab) {
-        if selected != row {
-            super::publish_command_palette(host);
-        }
-        super::handle_command_palette_key(
-            host,
-            tab,
-            &winit::keyboard::Key::Named(winit::keyboard::NamedKey::Enter),
-            winit::keyboard::ModifiersState::empty(),
-        );
+    if let Some(invocation) = super::command_palette::accept_command_palette_selection(host) {
+        super::actions::dispatch_action(host, invocation, tab);
     }
 }
 
@@ -583,7 +674,12 @@ fn handle_search_mouse_input(
                 .get(&tab_id)
                 .is_some_and(|target| target.terminal.lock().search().is_active())
         {
-            super::request_local_paste(host, tab_id, kind, LocalPasteDestination::Search);
+            crate::window_host::paste::request_local_paste(
+                host,
+                tab_id,
+                kind,
+                LocalPasteDestination::Search,
+            );
         }
     } else if button == MouseButton::Left && host.mouse.left_drag_active {
         return MouseHandling::Unhandled;
@@ -592,62 +688,19 @@ fn handle_search_mouse_input(
 }
 
 fn search_bar_tab_at_pointer(
-    host: &WindowHost,
+    tab: TabId,
     layout: LayoutMetrics,
+    window_size: (u32, u32),
+    pos: (f64, f64),
+    rows: Option<u32>,
 ) -> Option<TabId> {
-    let tab_id = host.input.active_tab?;
-    let target = host.input.endpoints.get(&tab_id)?;
-    let presented_rows = target
-        .route
-        .presented_scene()
-        .as_ref()
-        .filter(|scene| scene.snapshot.search_active)
-        .map(|scene| scene.snapshot.total_rows);
-    if presented_rows.is_some_and(|rows| search_bar_contains_pointer(host, layout, rows)) {
-        return Some(tab_id);
-    }
-    let terminal = target.terminal.lock();
-    (!terminal_scene_is_frozen(target, &terminal)
-        && terminal.search().is_active()
-        && search_bar_contains_pointer(
-            host,
-            layout,
-            view::total_rows(terminal.active(), terminal.viewport()),
-        ))
-    .then_some(tab_id)
-}
-
-fn search_bar_contains_pointer(
-    host: &WindowHost,
-    layout: LayoutMetrics,
-    rows: u32,
-) -> bool {
-    let cell_h = layout.cell_height;
-    let tab_bar = layout.tab_bar_height();
-    let available_h = host.metrics.window_size.1.saturating_sub(tab_bar);
-    let pitch = renderer41::layout::terminal_cell_pitch(available_h, cell_h, rows, true);
-    let bounds = renderer41::overlay::search_bar_y(rows, pitch, tab_bar as f32);
-    (0.0..f64::from(host.metrics.window_size.0)).contains(&host.mouse.pos.0)
-        && (f64::from(bounds.start)..f64::from(bounds.end)).contains(&host.mouse.pos.1)
-}
-
-fn handle_editor_mouse_input(
-    host: &mut WindowHost,
-    command_editor_open: bool,
-    pressed: bool,
-    button: MouseButton,
-) -> MouseHandling {
-    if let Some(kind) = command_editor_mouse_paste_kind(command_editor_open, pressed, button) {
-        let handled = match kind {
-            ClipboardKind::Clipboard => right_click_command_editor(host),
-            ClipboardKind::Primary => paste_command_editor_selection(host, ClipboardKind::Primary),
-        };
-        if handled {
-            host.notify_interaction_changed();
-            return MouseHandling::Handled;
-        }
-    }
-    MouseHandling::Unhandled
+    let rows = rows?;
+    let bar_height = layout.tab_bar_height();
+    let pitch = layout.row_pitch(window_size.1, rows, true);
+    let bounds = renderer41::overlay::search_bar_y(rows, pitch, bar_height as f32);
+    ((0.0..f64::from(window_size.0)).contains(&pos.0)
+        && (f64::from(bounds.start)..f64::from(bounds.end)).contains(&pos.1))
+    .then_some(tab)
 }
 
 pub(crate) fn execute_tab_menu_action(
@@ -683,41 +736,106 @@ enum PointerHit {
     Other,
 }
 
+#[derive(Clone, Copy)]
+struct PointerTerminalSnapshot {
+    displayed_search_rows: Option<u32>,
+    live_search_rows: Option<u32>,
+    over_status: bool,
+    alt_screen: bool,
+}
+
+impl PointerTerminalSnapshot {
+    fn capture(
+        target: &InputEndpoint,
+        terminal: &Terminal,
+        scene: Option<&PresentedTerminalScene>,
+        pointer: SelectionPointer<'_>,
+    ) -> Self {
+        let displayed_search_rows = scene
+            .filter(|scene| scene.snapshot.search_active)
+            .map(|scene| scene.snapshot.total_rows);
+        let live_search_rows = (terminal.search().is_active()
+            && !scene.is_some_and(PresentedTerminalScene::is_synchronized)
+            && !terminal_output_is_synchronized(target, terminal))
+        .then(|| view::total_rows(terminal.active(), terminal.viewport()));
+        Self {
+            displayed_search_rows,
+            live_search_rows,
+            over_status: pointer_over_status(
+                terminal,
+                scene,
+                pointer.layout,
+                pointer.window_height,
+                pointer.mouse.pos.1,
+            ),
+            alt_screen: scene.map_or_else(
+                || terminal.on_alt_screen(),
+                |scene| scene.snapshot.on_alt_screen,
+            ),
+        }
+    }
+}
+
 fn pointer_hit_at(
     host: &WindowHost,
     chrome: PointerChromeSnapshot,
-) -> PointerHit {
+) -> (PointerHit, winit::window::CursorIcon) {
     if let Some(hit) = chrome.popup_hit {
-        return PointerHit::Popup(hit);
+        return (PointerHit::Popup(hit), Default::default());
     }
-    let pos = host.mouse.pos;
-    let gutter_width = chrome.layout.gutter_width;
-    if let Some(tab_id) = search_bar_tab_at_pointer(host, chrome.layout) {
+    let Some(tab) = host.input.active_tab else {
+        return (PointerHit::Other, Default::default());
+    };
+    let Some(target) = host.input.endpoints.get(&tab) else {
+        return (PointerHit::Other, Default::default());
+    };
+    let terminal = target.terminal.lock();
+    let scene = target.route.presented_scene();
+    let pointer = SelectionPointer {
+        mouse: &host.mouse,
+        layout: chrome.layout,
+        window_height: host.metrics.window_size.1,
+    };
+    let snapshot = PointerTerminalSnapshot::capture(target, &terminal, scene.as_ref(), pointer);
+    (
+        terminal_pointer_hit(
+            tab,
+            chrome.layout,
+            host.metrics.window_size,
+            host.mouse.pos,
+            snapshot,
+        ),
+        terminal.modes.pointer,
+    )
+}
+
+fn terminal_pointer_hit(
+    tab: TabId,
+    layout: LayoutMetrics,
+    window_size: (u32, u32),
+    pos: (f64, f64),
+    snapshot: PointerTerminalSnapshot,
+) -> PointerHit {
+    if let Some(tab_id) = search_bar_tab_at_pointer(
+        tab,
+        layout,
+        window_size,
+        pos,
+        snapshot.displayed_search_rows,
+    )
+    .or_else(|| search_bar_tab_at_pointer(tab, layout, window_size, pos, snapshot.live_search_rows))
+    {
         PointerHit::Find(tab_id)
-    } else if status_line_at_pointer(host, chrome.layout, pos.1) {
+    } else if snapshot.over_status {
         PointerHit::Status
-    } else if (0.0..f64::from(gutter_width.min(host.metrics.window_size.0))).contains(&pos.0)
-        && (0.0..f64::from(host.metrics.window_size.1)).contains(&pos.1)
-        && !displayed_alt_screen(host)
+    } else if (0.0..f64::from(layout.gutter_width.min(window_size.0))).contains(&pos.0)
+        && (0.0..f64::from(window_size.1)).contains(&pos.1)
+        && !snapshot.alt_screen
     {
         PointerHit::Gutter
     } else {
         PointerHit::Other
     }
-}
-
-fn displayed_alt_screen(host: &WindowHost) -> bool {
-    let Some(target) = host
-        .input
-        .active_tab
-        .and_then(|tab| host.input.endpoints.get(&tab))
-    else {
-        return false;
-    };
-    if let Some(scene) = target.route.presented_scene().as_ref() {
-        return scene.snapshot.on_alt_screen;
-    }
-    target.terminal.lock().on_alt_screen()
 }
 
 #[cfg(test)]
@@ -947,38 +1065,6 @@ mod tests {
     }
 
     #[test]
-    fn extra_pixels_preserve_columns_and_adjust_rows() {
-        // After the gutter and tab bar, 43 x 65 pixels hold 4 x 3 cells.
-        let hit =
-            |x, y| mouse_report_position_from_pixels(x, y, 10, 20, (8, 10.0), 4, 3, 0, 65.0 / 3.0);
-        assert_eq!((hit(17, 51).col, hit(17, 51).row), (0, 0));
-        assert_eq!((hit(18, 52).col, hit(18, 52).row), (1, 1));
-        assert_eq!((hit(50, 94).col, hit(50, 94).row), (3, 2));
-    }
-
-    #[test]
-    fn mouse_position_adds_visible_terminal_row_offset() {
-        assert_eq!(
-            mouse_report_position_from_pixels(28, 30, 10, 20, (8, 10.0), 80, 24, 0, 20.0),
-            MouseReportPosition {
-                col: 2,
-                row: 0,
-                pixel_x: 20,
-                pixel_y: 0,
-            }
-        );
-        assert_eq!(
-            mouse_report_position_from_pixels(28, 30, 10, 20, (8, 10.0), 80, 24, 3, 20.0),
-            MouseReportPosition {
-                col: 2,
-                row: 3,
-                pixel_x: 20,
-                pixel_y: 60,
-            }
-        );
-    }
-
-    #[test]
     fn popup_copy_trims_observed_command() {
         let text = popup_copy_command_text(CommandBlockCommand {
             text: " cargo test \r".into(),
@@ -1127,9 +1213,9 @@ mod tests {
             state.cell_width = 8;
             state.cell_height = 16;
         }
-        crate::window_host::open_command_palette(&mut host);
+        crate::window_host::command_palette::open_command_palette(&mut host);
         let query = |host: &mut WindowHost, text: &str| {
-            crate::window_host::update_command_palette_query(host, |query| {
+            crate::window_host::command_palette::update_command_palette_query(host, |query| {
                 *query = text.to_owned()
             });
             host.modals.command_palette.as_ref().unwrap().items[0].action
@@ -1278,24 +1364,26 @@ mod tests {
         host.input.endpoints.insert(tab, endpoint);
         host.input.active_tab = Some(tab);
 
-        let position = MouseReportPosition {
-            col: 1,
-            row: 1,
-            pixel_x: 8,
-            pixel_y: 16,
-        };
-        assert!(
-            send_reported_mouse_button(
-                &mut host,
-                tab,
-                TermMouseButton::Left,
+        let target = host.input.endpoints.get_mut(&tab).unwrap();
+        let terminal = Arc::clone(&target.terminal);
+        let report = send_reported_mouse_button(
+            target,
+            &mut terminal.lock(),
+            mouse_report(
                 MouseEventKind::Press,
-                position,
-                None,
-                None,
-            )
-            .is_none()
+                TermMouseButton::Left,
+                MouseReportPosition {
+                    col: 1,
+                    row: 1,
+                    pixel_x: 8,
+                    pixel_y: 16,
+                },
+                mouse_modifiers(&host.keyboard),
+            ),
+            None,
+            None,
         );
+        assert!(reporting::finish_mouse_report(&mut host, tab, report).is_none());
         assert_eq!(
             host.render.input_state.lock().toast.as_ref().unwrap().text,
             "Terminal input was dropped: the queue is full"
@@ -1414,8 +1502,9 @@ mod tests {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
             state.cell_height = 16;
+            state.tab_count = 1;
         }
-        let layout = build_tab_bar_layout(0, host.metrics.window_size.0 as f32, 8.0);
+        let layout = build_tab_bar_layout(1, host.metrics.window_size.0 as f32, 8.0);
         let close = layout.buttons[2];
         host.mouse.pos = (f64::from(close.x + close.width / 2.0), 1.0);
 
@@ -1897,10 +1986,10 @@ mod tests {
 
         let text_y = f64::from(tab_bar + 40);
         handle_cursor_moved(&mut host, 20.0, text_y, false);
-        assert_eq!(host.mouse.last_cursor.get(), Some(CursorIcon::Text));
+        assert_eq!(host.mouse.last_cursor, Some(CursorIcon::Text));
         assert_eq!(host.mouse.last_motion_position, Some((1, 2)));
         handle_cursor_moved(&mut host, 20.0, f64::from(tab_bar + 56), false);
-        assert_eq!(host.mouse.last_cursor.get(), Some(CursorIcon::Default));
+        assert_eq!(host.mouse.last_cursor, Some(CursorIcon::Default));
         assert_eq!(host.mouse.last_motion_position, None);
         handle_cursor_moved(&mut host, 20.0, text_y, false);
         let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
@@ -2040,7 +2129,7 @@ mod tests {
         host.metrics.window_size = (76, 72);
         host.mouse.pos = (0.0, 30.0);
         assert!(matches!(
-            pointer_hit_at(&host, capture_pointer_chrome(&host)),
+            pointer_hit_at(&host, capture_pointer_chrome(&host)).0,
             PointerHit::Other
         ));
         for (x, col, pixel) in [(0, 0, 0), (8, 0, 7), (9, 1, 8), (75, 7, 63)] {
@@ -2063,7 +2152,7 @@ mod tests {
             b"\x1b[?1049l",
         );
         assert!(matches!(
-            pointer_hit_at(&host, capture_pointer_chrome(&host)),
+            pointer_hit_at(&host, capture_pointer_chrome(&host)).0,
             PointerHit::Gutter
         ));
         assert!(
@@ -2119,10 +2208,11 @@ mod tests {
         host.mouse.pos = (12.0, 2.0);
         handle_mouse_wheel(&mut host, 0.0, 1.0, false);
         host.mouse.pos = (12.0, f64::from(tab_bar + 8));
-        host.render.input_state.lock().history_deletion =
-            Some(crate::window_host::state::HistoryDeletionSlot::Opening);
+        host.set_history_deletion_view(Some(
+            crate::window_host::state::HistoryDeletionSlot::Opening,
+        ));
         handle_mouse_wheel(&mut host, 0.0, 1.0, false);
-        host.render.input_state.lock().history_deletion = None;
+        host.dismiss_history_deletion();
         process(b"\x1b[?1000h");
         handle_mouse_wheel(&mut host, 0.0, 1.0, false);
         host.keyboard.modifiers = ModifiersState::SHIFT;
@@ -2163,10 +2253,10 @@ mod tests {
         let tab_bar = renderer41::layout::tab_bar_height(16);
         host.metrics.window_size = (80, tab_bar + 48);
         host.mouse.pos = (12.0, f64::from(tab_bar + 24));
-        update_pointer(&host);
-        assert_eq!(host.mouse.last_cursor.get(), Some(CursorIcon::Crosshair));
+        update_pointer(&mut host);
+        assert_eq!(host.mouse.last_cursor, Some(CursorIcon::Crosshair));
         handle_mouse_input(&mut host, true, MouseButton::Left, false);
-        assert_eq!(host.mouse.last_cursor.get(), Some(CursorIcon::Text));
+        assert_eq!(host.mouse.last_cursor, Some(CursorIcon::Text));
     }
 
     #[cfg(unix)]
@@ -2370,7 +2460,7 @@ mod displayed_selection_tests {
         if resumes_editor {
             std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
                 .enabled = true;
-            crate::window_host::refresh_command_editor_view(&mut host);
+            crate::window_host::command_runtime::refresh_command_editor_view(&mut host);
             assert!(command_editor_view_open_for_input_tab(
                 &host.render.input_state.lock(),
                 Some(tab)
@@ -2555,13 +2645,7 @@ mod displayed_selection_tests {
 
         for _ in 0..2 {
             let chrome = capture_pointer_chrome(&host);
-            handle_terminal_mouse_input(
-                &mut host,
-                true,
-                MouseButton::Left,
-                chrome.layout,
-                chrome.last_presented_tab,
-            );
+            start_terminal_selection(&mut host, chrome.layout, chrome.last_presented_tab);
             assert!(host.mouse.left_drag_active);
             handle_mouse_input(&mut host, false, MouseButton::Left, false);
         }
@@ -2590,13 +2674,7 @@ mod displayed_selection_tests {
 
         host.mouse.last_click_time = None;
         let chrome = capture_pointer_chrome(&host);
-        handle_terminal_mouse_input(
-            &mut host,
-            true,
-            MouseButton::Left,
-            chrome.layout,
-            chrome.last_presented_tab,
-        );
+        start_terminal_selection(&mut host, chrome.layout, chrome.last_presented_tab);
         host.mouse.pos.0 = 9.0 * 8.0;
         let layout = layout_snapshot(&host.render);
         assert!(extend_selection_to_mouse(&mut host, layout));

@@ -10,8 +10,8 @@ use crate::window_host::WindowHost;
 use crate::window_host::input::InputTarget;
 use crate::window_host::input::handle_ime_commit_for_target;
 use crate::window_host::input::resolve_input_target;
+use crate::window_host::interaction::update_preedit;
 use crate::window_host::state::PendingPreedit;
-use crate::window_host::update_preedit;
 
 fn preedit_field(owner: ImeOwner) -> Option<PreeditField> {
     match owner {
@@ -36,7 +36,7 @@ fn preedit_field(owner: ImeOwner) -> Option<PreeditField> {
 }
 
 impl WindowHost {
-    pub(super) fn cancel_stale_ime_owner(
+    pub(in crate::window_host) fn cancel_stale_ime_owner(
         &mut self,
         recipient: ImeOwner,
     ) {

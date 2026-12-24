@@ -1056,7 +1056,7 @@ impl AppHost {
         if moved {
             self.drag.update_desktop_tab_drag(
                 event_loop,
-                &self.window_table,
+                &mut self.window_table,
                 #[cfg(target_os = "linux")]
                 &mut self.x11,
                 id,
@@ -1254,7 +1254,7 @@ impl ApplicationHandler<AppEvent> for AppHost {
             && self.server.as_ref().is_none_or(Server::close_if_idle)
         {
             self.shutdown_cleanup.warn_if_unfinished();
-            crate::window_host::shutdown_notifications();
+            crate::notifications::shutdown_notifications();
             clip41::shutdown_platform_workers();
             self.history_writer.shutdown();
             #[cfg(target_os = "macos")]

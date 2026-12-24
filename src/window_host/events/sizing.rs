@@ -1,12 +1,7 @@
 use std::sync::Arc;
 
-#[cfg(feature = "hardware-accelerated")]
-use config41::Config;
-#[cfg(feature = "hardware-accelerated")]
-use font41::FontSystem;
-#[cfg(feature = "hardware-accelerated")]
-use renderer_sw41::StartupPresenter;
 use renderer41::compute_gutter_width;
+use terminal41::view;
 use winit::dpi::PhysicalSize;
 use winit::error::OsError;
 use winit::event_loop::ActiveEventLoop;
@@ -16,14 +11,13 @@ use winit::window::Window;
 
 use super::tab_lifecycle::sync_window_visibility;
 use crate::renderer::RenderEvent;
-use crate::window_host::StartupState;
+use crate::window_host::TabId;
 use crate::window_host::WindowHost;
-use crate::window_host::interaction::grid_window_pixels;
-#[cfg(feature = "hardware-accelerated")]
-use crate::window_host::present_startup_frame;
-use crate::window_host::refresh_command_editor_view;
-use crate::window_host::send;
-use crate::window_host::update_hovered_tab_bar_button;
+use crate::window_host::command_runtime::refresh_command_editor_view;
+use crate::window_host::geometry::LayoutMetrics;
+use crate::window_host::interaction::layout_snapshot;
+use crate::window_host::interaction::send;
+use crate::window_host::interaction::update_hovered_tab_bar_button;
 
 pub(super) fn initial_window_dimensions(
     dimensions: config41::WindowDimensions,
@@ -37,7 +31,13 @@ pub(super) fn initial_window_dimensions(
         0
     };
     let (columns, rows) = dimensions.grid();
-    grid_window_pixels((columns, rows), (cell_width, cell_height), gutter_width)
+    LayoutMetrics {
+        cell_width,
+        cell_height,
+        gutter_width,
+        tab_count: 1,
+    }
+    .grid_pixels((columns, rows))
 }
 
 pub(crate) fn initial_window_size(
@@ -80,29 +80,11 @@ fn fit_whole_logical_size(
     )
 }
 
-pub(super) fn finish_software_background_update(
-    startup: &mut StartupState,
-    window: Option<&winit::window::Window>,
-    opacity: f32,
-) {
-    if opacity == 0.0 && startup.present_failures == 0 {
-        startup.next_redraw = None;
-    }
-    if let Some(window) = window {
-        window.request_redraw();
-    }
-}
-
 impl WindowHost {
     pub(crate) fn uses_whole_logical_pixels(window: &Window) -> bool {
         #[cfg(target_os = "linux")]
         {
-            use winit::raw_window_handle::HasWindowHandle;
-            use winit::raw_window_handle::RawWindowHandle;
-
-            window
-                .window_handle()
-                .is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
+            super::window_display_backend(window) == super::WindowDisplayBackend::Wayland
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -167,30 +149,6 @@ pub(crate) fn create_window(
 }
 
 impl WindowHost {
-    #[cfg(feature = "hardware-accelerated")]
-    pub(crate) fn start_presenting(
-        &mut self,
-        window: &Arc<Window>,
-        fonts: FontSystem,
-        config: &Config,
-    ) {
-        let scale_factor = config
-            .dpi_scale
-            .map(f64::from)
-            .unwrap_or_else(|| window.scale_factor());
-        self.startup.presenter = StartupPresenter::new(
-            window.clone(),
-            fonts,
-            scale_factor,
-            config.gutter,
-            self.startup.app_started,
-        );
-        self.startup.present_failures = 0;
-        if present_startup_frame(self, window) {
-            window.request_redraw();
-        }
-    }
-
     pub(crate) fn request_inner_size(
         &mut self,
         size: PhysicalSize<u32>,
@@ -241,7 +199,7 @@ impl WindowHost {
         update_hovered_tab_bar_button(&self.render, None);
         if self.metrics.window_size != size.into() {
             self.startup.present_failures = 0;
-            crate::window_host::cancel_overlay_mouse_press(&mut self.mouse);
+            crate::window_host::mouse::cancel_overlay_mouse_press(&mut self.mouse);
             self.render
                 .input_state
                 .lock()
@@ -256,6 +214,43 @@ impl WindowHost {
                 height: size.height,
             },
         );
+    }
+}
+
+pub(crate) fn window_is_expanded(window: &Window) -> bool {
+    window.is_maximized() || window.fullscreen().is_some()
+}
+
+pub(crate) fn request_window_grid_size(
+    host: &mut WindowHost,
+    cols: u32,
+    rows: u32,
+) {
+    let layout = layout_snapshot(&host.render);
+    let size = layout.grid_pixels((cols, rows));
+    host.request_inner_size(size.into());
+}
+
+pub(crate) fn request_window_size_for_tab(
+    host: &mut WindowHost,
+    tab_id: TabId,
+) {
+    if host.window.as_deref().is_some_and(window_is_expanded) {
+        return;
+    }
+    let Some(endpoint) = host.input.endpoints.get(&tab_id) else {
+        return;
+    };
+    let (cols, rows) = {
+        let terminal = endpoint.terminal.lock();
+        (
+            terminal.viewport().cols,
+            view::total_rows(terminal.active(), terminal.viewport()),
+        )
+    };
+    let layout = layout_snapshot(&host.render);
+    if !layout.fits_grid(host.metrics.window_size, (cols, rows)) {
+        host.request_inner_size(layout.grid_pixels((cols, rows)).into());
     }
 }
 
@@ -308,4 +303,19 @@ fn maximized_startup_preserves_the_windowed_size_for_restore() {
     assert_eq!(maximized.inner_size, Some(size));
     assert!(maximized.maximized);
     assert!(maximized.fullscreen.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn switching_tabs_only_resizes_when_the_current_window_does_not_fit_the_grid() {
+    let layout = LayoutMetrics {
+        cell_width: 8,
+        cell_height: 16,
+        gutter_width: 12,
+        tab_count: 1,
+    };
+    let size = (12 + 80 * 8 + 3, 24 + 24 * 16 + 5);
+    assert!(layout.fits_grid(size, (80, 24)));
+    assert!(!layout.fits_grid(size, (81, 24)));
+    assert!(!layout.fits_grid(size, (80, 23)));
 }

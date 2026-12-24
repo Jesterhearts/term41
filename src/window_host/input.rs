@@ -1,13 +1,19 @@
+#[cfg(test)]
+use crate::window_host::CommandMessage;
+#[cfg(test)]
+use crate::window_host::TabLifecycleMessage;
 use crate::window_host::interaction::PtyWriteKind;
-use crate::window_host::interaction::show_pty_write_error;
 pub(super) mod editor;
 mod modal;
 
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use config41::CommandEditorConfig;
 use config41::keybindings::Action;
+use config41::keybindings::Keybindings;
 use input_encoding41::kitty_encode_ime_commit;
 use input_encoding41::latin_shortcut_letter;
 use terminal41::HostInput;
@@ -15,6 +21,7 @@ use terminal41::PasteMode;
 use terminal41::Terminal;
 use terminal41::apply_host_input;
 use terminal41::view::SearchAction;
+use unicode_segmentation::UnicodeSegmentation;
 use winit::event::ElementState;
 use winit::event::KeyEvent;
 use winit::keyboard::Key;
@@ -26,12 +33,12 @@ use winit::keyboard::PhysicalKey;
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use self::editor::EditorInputOrigin;
-use self::editor::handle_command_editor_input;
+use self::editor::handle_command_editor_input_with_config;
+#[cfg(test)]
 pub(crate) use self::modal::handle_command_palette_key;
 #[cfg(test)]
 use self::modal::handle_history_deletion_key;
 use self::modal::handle_modal_input;
-use super::CommandPaletteInvocation;
 use super::ForwardedKeyEncoding;
 use super::ImeOwner;
 use super::InputEndpoint;
@@ -45,13 +52,9 @@ use super::PermissionRequest;
 use super::TabId;
 use super::WindowHost;
 use super::actions::dispatch_action;
-#[cfg(test)]
-use super::close_history_deletion;
 use super::enqueue_persistent_command_history;
-#[cfg(test)]
-use super::history_deletion_is_open;
-use super::input_overlay;
 use super::keyboard::DesktopKeyEvent;
+use super::keyboard::TerminalKeySnapshot;
 use super::keyboard::forward_key_press;
 use super::keyboard::forward_recorded_repeat;
 use super::keyboard::handle_key_release;
@@ -67,9 +70,15 @@ use super::paste::queue_search_key_during_paste;
 use super::plain_control_character_key;
 #[cfg(test)]
 pub(crate) use super::recording::handle_recording_popup_key;
-use super::refresh_command_editor_view_for_tab;
-use super::request_window_grid_size;
-use super::show_toast;
+use super::state::InputState;
+use crate::window_host::command_palette::CommandPaletteInvocation;
+use crate::window_host::command_runtime::refresh_command_editor_view_for_tab;
+use crate::window_host::events::sizing::request_window_grid_size;
+#[cfg(test)]
+use crate::window_host::history_actions::close_history_deletion;
+#[cfg(test)]
+use crate::window_host::history_actions::history_deletion_is_open;
+use crate::window_host::interaction::show_toast;
 
 pub(super) fn reset_viewport_and_invalidate(terminal: &mut Terminal) {
     terminal.set_viewport_offset(0);
@@ -145,10 +154,10 @@ pub(super) fn apply_window_effects(
         enqueue_persistent_command_history(host, request, key);
     }
     if let Some(error) = reply_error {
-        show_pty_write_error(host, error, PtyWriteKind::Reply);
+        host.show_pty_write_error(error, PtyWriteKind::Reply);
     }
     if let Some(message) = notification {
-        super::notifications::terminal_message(message);
+        crate::notifications::send(message);
     }
     for message in kitty_notifications.into_messages() {
         super::notifications::kitty_message(host, tab_id, message);
@@ -233,27 +242,67 @@ pub(super) fn retry_focus_reports(
         }
     }
     if let Some(error) = error {
-        show_pty_write_error(host, error, PtyWriteKind::Reply);
+        host.show_pty_write_error(error, PtyWriteKind::Reply);
     }
     deadline
+}
+
+enum QueryEdit<'a> {
+    Backspace,
+    Append(&'a str),
+}
+
+impl QueryEdit<'_> {
+    fn apply(
+        self,
+        query: &mut String,
+    ) {
+        match self {
+            Self::Append(text) => query.push_str(text),
+            Self::Backspace => {
+                if let Some((start, _)) = query.grapheme_indices(true).next_back() {
+                    query.truncate(start);
+                }
+            }
+        }
+    }
+}
+
+fn text_query_edit(
+    key: &Key,
+    modifiers: ModifiersState,
+    allow_modified_backspace: bool,
+) -> Option<QueryEdit<'_>> {
+    let modified =
+        modifiers.intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER);
+    match key {
+        Key::Named(NamedKey::Backspace) if !modified || allow_modified_backspace => {
+            Some(QueryEdit::Backspace)
+        }
+        Key::Named(NamedKey::Space) if !modified => Some(QueryEdit::Append(" ")),
+        Key::Character(text) if !modified => Some(QueryEdit::Append(text)),
+        _ => None,
+    }
 }
 
 fn search_query_key(
     key: &Key,
     modifiers: ModifiersState,
 ) -> Option<SearchAction<'_>> {
+    match text_query_edit(key, modifiers, false) {
+        Some(QueryEdit::Append(text)) => return Some(SearchAction::Append(text)),
+        Some(QueryEdit::Backspace) => return Some(SearchAction::Backspace),
+        None => {}
+    }
     if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER) {
         return None;
     }
-    Some(match key {
-        Key::Named(NamedKey::Escape) => SearchAction::Close,
-        Key::Named(NamedKey::Backspace) => SearchAction::Backspace,
-        Key::Named(NamedKey::Enter) if modifiers.shift_key() => SearchAction::Previous,
-        Key::Named(NamedKey::Enter) => SearchAction::Next,
-        Key::Named(NamedKey::Space) => SearchAction::Append(" "),
-        Key::Character(s) => SearchAction::Append(s),
-        _ => return None,
-    })
+    match key {
+        Key::Named(NamedKey::Escape) => Some(SearchAction::Close),
+        Key::Named(NamedKey::Enter) if modifiers.shift_key() => Some(SearchAction::Previous),
+        Key::Named(NamedKey::Enter) => Some(SearchAction::Next),
+        _ => None,
+    }
 }
 
 pub(super) fn handle_search_key(
@@ -332,18 +381,17 @@ fn handle_platform_key_press(
         key_without_modifiers,
         text,
         queued_preedit,
+        true,
     );
 }
 
 fn lookup_binding(
-    host: &WindowHost,
+    bindings: &Keybindings,
     key: &Key,
     key_without_modifiers: &Key,
     latin_key: Option<&Key>,
     modifiers: ModifiersState,
 ) -> Option<Action> {
-    let state = host.render.input_state.lock();
-    let bindings = &state.keybindings;
     bindings.lookup(key, modifiers).or_else(|| {
         #[cfg(not(target_os = "macos"))]
         let _ = key_without_modifiers;
@@ -375,7 +423,7 @@ pub(super) fn is_dedicated_new_tab_shortcut(
     let latin_key = latin_shortcut_letter(key.into(), physical.into())
         .map(|ch| Key::Character(ch.to_string().into()));
     lookup_binding(
-        host,
+        &host.render.input_state.lock().keybindings,
         key,
         key_without_modifiers,
         latin_key.as_ref(),
@@ -417,6 +465,7 @@ pub(super) fn handle_key_press(
         key_without_modifiers,
         text_with_all_modifiers,
         None,
+        false,
     );
 }
 
@@ -429,6 +478,7 @@ fn handle_key_press_with_preedit(
     key_without_modifiers: Key,
     text_with_all_modifiers: Option<smol_str::SmolStr>,
     queued_preedit: Option<bool>,
+    validate_ime_owner: bool,
 ) {
     let fresh_non_modifier = !repeat && !is_standalone_modifier(&key);
     let rejected_paste_submit = if fresh_non_modifier {
@@ -436,7 +486,34 @@ fn handle_key_press_with_preedit(
     } else {
         None
     };
-    let target = resolve_input_target(host);
+    let modifiers = host.keyboard.effective_modifiers();
+    let latin_key = latin_shortcut_letter((&key).into(), physical.into())
+        .map(|ch| Key::Character(ch.to_string().into()));
+    let routing = {
+        let state = host.render.input_state.lock();
+        KeyRoutingSnapshot {
+            overlay: input_overlay_from_state(host, &state),
+            editor_config: Arc::clone(&state.command_editor_config),
+            binding: lookup_binding(
+                &state.keybindings,
+                &key,
+                &key_without_modifiers,
+                latin_key.as_ref(),
+                modifiers,
+            ),
+        }
+    };
+    let (target, terminal) = resolve_target(
+        host,
+        routing.overlay,
+        &routing.editor_config,
+        Some((&key, modifiers)),
+    );
+    if validate_ime_owner
+        && !(queued_preedit.is_some() && host.keyboard.ime_owner == Some(ImeOwner::PendingTab))
+    {
+        host.cancel_stale_ime_owner(target.ime_owner(&host.input));
+    }
     if let InputTarget::Overlay(menu @ (InputOverlay::TabMenu | InputOverlay::GutterMenu)) = target
     {
         handle_menu_key_press(host, menu, &key, physical, repeat, fresh_non_modifier);
@@ -446,7 +523,6 @@ fn handle_key_press_with_preedit(
         return;
     }
     let owner = target.local_key_owner();
-    let modifiers = host.keyboard.effective_modifiers();
     let kitty_modifiers = kitty_event_modifiers(&key, &host.keyboard);
     let native_text = native_option_text(
         &key,
@@ -454,8 +530,6 @@ fn handle_key_press_with_preedit(
         text_with_all_modifiers.as_deref(),
         kitty_modifiers,
     );
-    let latin_key = latin_shortcut_letter((&key).into(), physical.into())
-        .map(|ch| Key::Character(ch.to_string().into()));
     let control_key = latin_key.as_ref().unwrap_or(&key);
     let interrupt_key =
         plain_control_character_key(control_key, modifiers, "c").then_some(control_key);
@@ -464,13 +538,7 @@ fn handle_key_press_with_preedit(
     } else {
         &key
     };
-    let binding = lookup_binding(
-        host,
-        &key,
-        &key_without_modifiers,
-        latin_key.as_ref(),
-        modifiers,
-    );
+    let binding = routing.binding;
     let Some(reject_paste_submit) = prepare_key_paste_guard(
         host,
         owner,
@@ -510,30 +578,29 @@ fn handle_key_press_with_preedit(
     } else {
         host.keyboard.local_keys.remove(&physical);
     }
-    let active_tab_id = if shortcut.is_some() {
-        host.input.active_tab
-    } else {
-        route_input(
-            host,
-            target,
-            local_key,
-            if native_text.is_some() {
-                InputSource::NativeOption
-            } else {
-                InputSource::Keyboard
-            },
-            text_with_all_modifiers.as_ref(),
-            queued_preedit,
-            interrupt_key,
-        )
-    };
-    let Some(active_tab_id) = active_tab_id else {
-        return;
-    };
     if let Some(action) = shortcut {
-        dispatch_key_shortcut(host, active_tab_id, physical, action);
+        if let Some(active_tab_id) = host.input.active_tab {
+            dispatch_key_shortcut(host, active_tab_id, physical, action);
+        }
         return;
     }
+
+    let Some(active_tab_id) = route_input(
+        host,
+        target,
+        &routing.editor_config,
+        local_key,
+        if native_text.is_some() {
+            InputSource::NativeOption
+        } else {
+            InputSource::Keyboard
+        },
+        text_with_all_modifiers.as_ref(),
+        queued_preedit,
+        interrupt_key,
+    ) else {
+        return;
+    };
 
     // Let local handlers process their repeats, but do not send an orphan
     // terminal repeat when no forwarded press owns the physical key.
@@ -541,9 +608,11 @@ fn handle_key_press_with_preedit(
         return;
     }
 
+    let Some(terminal) = terminal else { return };
     forward_key_press(
         host,
         active_tab_id,
+        terminal,
         DesktopKeyEvent {
             key: &key,
             key_without_modifiers: &key_without_modifiers,
@@ -572,9 +641,9 @@ fn handle_menu_key_press(
     host.keyboard.local_keys.remove(&physical);
     if !repeat && *key == Key::Named(NamedKey::Escape) {
         if menu == InputOverlay::TabMenu {
-            super::update_tab_context_menu(&host.render, None);
+            crate::window_host::interaction::update_tab_context_menu(&host.render, None);
         } else {
-            super::close_gutter_popup(&host.render, &host.input);
+            crate::window_host::mouse::close_gutter_popup(&host.render, &host.input);
         }
         host.notify_interaction_changed();
     }
@@ -712,7 +781,7 @@ pub(crate) fn handle_modifiers_changed(
             {
                 match send_dec_modifier_press(target, tab_id, key) {
                     Ok(press) => host.keyboard.dec_modifier_owners[index] = press,
-                    Err(error) => show_pty_write_error(host, error, PtyWriteKind::Input),
+                    Err(error) => host.show_pty_write_error(error, PtyWriteKind::Input),
                 }
             }
         } else if let Some(press) = host.keyboard.dec_modifier_owners[index].take() {
@@ -769,7 +838,7 @@ fn send_dec_modifier_release(
             &press.release_bytes,
         )
     {
-        show_pty_write_error(host, error, PtyWriteKind::Input);
+        host.show_pty_write_error(error, PtyWriteKind::Input);
     }
 }
 
@@ -861,12 +930,13 @@ pub(super) fn route_local_input(
     source: InputSource,
     produced_text: Option<&smol_str::SmolStr>,
 ) -> Option<TabId> {
-    let target = resolve_input_target(host);
+    let (target, config, _) = capture_input_target(host);
     let interrupt_key =
         plain_control_character_key(key, source.modifiers(&host.keyboard), "c").then_some(key);
     route_input(
         host,
         target,
+        &config,
         key,
         source,
         produced_text,
@@ -878,6 +948,7 @@ pub(super) fn route_local_input(
 fn route_input(
     host: &mut WindowHost,
     target: InputTarget,
+    editor_config: &CommandEditorConfig,
     key: &Key,
     source: InputSource,
     produced_text: Option<&smol_str::SmolStr>,
@@ -907,29 +978,50 @@ fn route_input(
             && !text.is_empty()
             && !text.chars().any(char::is_control)
     });
-    let produced_key = produced_text.map(|text| Key::Character(text.as_str().into()));
-    let field_key = produced_key.as_ref().unwrap_or(key);
-    let (tab_id, owner) = match target {
+    let (tab_id, owner, keyboard_locked, shell_handoff) = match target {
         InputTarget::Overlay(InputOverlay::Modal(modal)) => {
-            handle_modal_input(host, modal, key, field_key, modifiers, source);
+            let produced_key = produced_text.map(|text| Key::Character(text.as_str().into()));
+            handle_modal_input(
+                host,
+                modal,
+                key,
+                produced_key.as_ref().unwrap_or(key),
+                modifiers,
+                source,
+            );
             return None;
         }
-        InputTarget::Tab { id, owner, .. } => (id, owner),
+        InputTarget::Tab {
+            id,
+            owner,
+            keyboard_locked,
+            shell_handoff,
+            ..
+        } => (id, owner, keyboard_locked, shell_handoff),
         InputTarget::Overlay(_) | InputTarget::Unassigned => return None,
     };
 
     if matches!(owner, LocalKeyOwner::Find(_)) {
-        route_find_input(host, tab_id, field_key, modifiers);
+        let produced_key = produced_text.map(|text| Key::Character(text.as_str().into()));
+        route_find_input(
+            host,
+            tab_id,
+            produced_key.as_ref().unwrap_or(key),
+            modifiers,
+        );
         return None;
     }
-    let endpoint = host.input.endpoints.get_mut(&tab_id)?;
-    if endpoint.terminal.lock().modes.keyboard_locked {
+    if keyboard_locked {
         return None;
     }
     if interrupt_key.is_some()
+        && let Some(endpoint) = host.input.endpoints.get_mut(&tab_id)
         && cancel_paste_for_interrupt(endpoint, (&mut host.keyboard, &mut host.mouse), tab_id)
     {
         super::permissions::discard_stale_raw_paste_permissions(host);
+    }
+    if matches!(owner, LocalKeyOwner::Terminal(_)) && !shell_handoff {
+        return Some(tab_id);
     }
     let editor_origin = match source {
         InputSource::Keyboard | InputSource::NativeOption => EditorInputOrigin::Keyboard,
@@ -941,9 +1033,10 @@ fn route_input(
         Some(key) => (key, ModifiersState::CONTROL, None),
         None => (key, modifiers, produced_text),
     };
-    match handle_command_editor_input(
+    match handle_command_editor_input_with_config(
         host,
         tab_id,
+        editor_config,
         key,
         modifiers,
         produced_text,
@@ -989,6 +1082,8 @@ pub(super) enum InputTarget {
         id: TabId,
         owner: LocalKeyOwner,
         editor_prompt: Option<u64>,
+        keyboard_locked: bool,
+        shell_handoff: bool,
     },
     Unassigned,
 }
@@ -1017,6 +1112,7 @@ impl InputTarget {
                     id: tab,
                     owner,
                     editor_prompt,
+                    ..
                 },
                 _,
             ) => ImeOwner::Tab {
@@ -1030,36 +1126,74 @@ impl InputTarget {
     }
 }
 
-pub(super) fn resolve_input_target(host: &WindowHost) -> InputTarget {
-    if let Some(overlay) = input_overlay(host) {
-        return InputTarget::Overlay(overlay);
-    }
-    if let Some(id) = host.input.active_tab
-        && let Some((owner, editor_prompt)) = tab_input_owner(host, id)
-    {
-        return InputTarget::Tab {
-            id,
-            owner,
-            editor_prompt,
-        };
-    }
-    InputTarget::Unassigned
+struct KeyRoutingSnapshot {
+    overlay: Option<InputOverlay>,
+    editor_config: Arc<CommandEditorConfig>,
+    binding: Option<Action>,
 }
 
-fn tab_input_owner(
+fn input_overlay_from_state(
     host: &WindowHost,
-    tab: TabId,
-) -> Option<(LocalKeyOwner, Option<u64>)> {
-    let target = host.input.endpoints.get(&tab)?;
-    let editor_enabled = host.render.input_state.lock().command_editor_config.enabled;
-    let terminal = target.terminal.lock();
-    if terminal.search().is_active() {
-        return Some((LocalKeyOwner::Find(tab), None));
+    state: &InputState,
+) -> Option<InputOverlay> {
+    super::state::input_overlay_from_state(&host.modals, state)
+}
+
+pub(super) fn resolve_input_target(host: &WindowHost) -> InputTarget {
+    capture_input_target(host).0
+}
+
+fn capture_input_target(
+    host: &WindowHost
+) -> (
+    InputTarget,
+    Arc<CommandEditorConfig>,
+    Option<TerminalKeySnapshot>,
+) {
+    let (overlay, config) = {
+        let state = host.render.input_state.lock();
+        (
+            input_overlay_from_state(host, &state),
+            Arc::clone(&state.command_editor_config),
+        )
+    };
+    let (target, terminal) = resolve_target(host, overlay, &config, None);
+    (target, config, terminal)
+}
+
+fn resolve_target(
+    host: &WindowHost,
+    overlay: Option<InputOverlay>,
+    config: &CommandEditorConfig,
+    key: Option<(&Key, ModifiersState)>,
+) -> (InputTarget, Option<TerminalKeySnapshot>) {
+    if let Some(overlay) = overlay {
+        return (InputTarget::Overlay(overlay), None);
     }
-    if editor::editor_owns_input(target, &terminal, editor_enabled) {
-        return Some((LocalKeyOwner::Editor(tab), terminal.shell_prompt_id()));
-    }
-    Some((LocalKeyOwner::Terminal(tab), None))
+    let Some(id) = host.input.active_tab else {
+        return (InputTarget::Unassigned, None);
+    };
+    let Some(target) = host.input.endpoints.get(&id) else {
+        return (InputTarget::Unassigned, None);
+    };
+    let terminal = TerminalKeySnapshot::capture(target, config.enabled, key);
+    let owner = if terminal.search_active {
+        LocalKeyOwner::Find(id)
+    } else if terminal.editor_owns_input {
+        LocalKeyOwner::Editor(id)
+    } else {
+        LocalKeyOwner::Terminal(id)
+    };
+    (
+        InputTarget::Tab {
+            id,
+            owner,
+            editor_prompt: terminal.editor_prompt,
+            keyboard_locked: terminal.keyboard_locked,
+            shell_handoff: target.shell_editing.needs_editor_input(),
+        },
+        Some(terminal),
+    )
 }
 
 pub(crate) fn active_ime_owner(host: &WindowHost) -> ImeOwner {
@@ -1085,7 +1219,17 @@ pub(super) fn handle_ime_commit_for_target(
     }
     host.keyboard.rejected_paste_submit = None;
     let key = Key::Character(text.into());
-    let Some(tab_id) = route_input(host, target, &key, InputSource::Ime, None, None, None) else {
+    let config = super::command_runtime::command_editor_config(&host.render);
+    let Some(tab_id) = route_input(
+        host,
+        target,
+        &config,
+        &key,
+        InputSource::Ime,
+        None,
+        None,
+        None,
+    ) else {
         return;
     };
     let Some(target) = host.input.endpoints.get_mut(&tab_id) else {
@@ -1102,18 +1246,16 @@ pub(super) fn handle_ime_commit_for_target(
     };
     let encoded = reports_ime_text.then(|| kitty_encode_ime_commit(text, c1_mode));
     let bytes = encoded.as_deref().unwrap_or(text.as_bytes());
-    let written = super::shell_editing::write_forwarded_shell_input(target, bytes, |writer| {
-        writer.write(bytes)
-    });
-    if let Err(error) = written {
-        show_pty_write_error(host, error, PtyWriteKind::Input);
+    let mut terminal = target.terminal.lock();
+    if let Err(error) = target.writer.write(bytes) {
+        drop(terminal);
+        host.show_pty_write_error(error, PtyWriteKind::Input);
         return;
     }
-    {
-        let mut terminal = target.terminal.lock();
-        terminal.echo_keyboard_input(bytes);
-        reset_viewport_and_invalidate(&mut terminal);
-    }
+    super::shell_editing::accept_forwarded_shell_input(&mut target.shell_editing, &terminal, bytes);
+    terminal.echo_keyboard_input(bytes);
+    reset_viewport_and_invalidate(&mut terminal);
+    drop(terminal);
     target.terminal_thread.notify();
     host.notify_interaction_changed();
 }
@@ -1140,7 +1282,6 @@ mod tests {
     use super::super::history_actions::finish_pending_history_filters;
     #[cfg(unix)]
     use super::super::paste::request_editor_paste;
-    use super::super::send;
     #[cfg(target_os = "linux")]
     use super::super::test_support::BASH_PTY_PROMPT;
     #[cfg(target_os = "linux")]
@@ -1170,6 +1311,7 @@ mod tests {
     use crate::app_events::AppEvent;
     use crate::history_runtime;
     use crate::renderer::RenderEvent;
+    use crate::window_host::interaction::send;
     #[cfg(unix)]
     use crate::window_host::test_support::attach_echo_pty;
     #[cfg(unix)]
@@ -1494,11 +1636,15 @@ mod tests {
             state.tab_count = 1;
         }
         let url = format!("https://example.test/{}?tail=END", "a".repeat(4030));
-        super::super::request_permission(&mut host, tab, PermissionRequest::OpenLink(url));
+        crate::window_host::permissions::request_permission(
+            &mut host,
+            tab,
+            PermissionRequest::OpenLink(url),
+        );
         let view = |host: &WindowHost| {
             let state = host.render.input_state.lock();
             let geometry =
-                super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+                super::super::geometry::consent_geometry(&state, host.metrics.window_size);
             (state.permission_modal.clone().unwrap(), geometry)
         };
         let page = |host: &WindowHost| {
@@ -1542,13 +1688,18 @@ mod tests {
                 .find(|b| b.choice == choice)
                 .unwrap();
             let (x, y, w, h) = button.rect;
-            super::super::handle_cursor_moved(
+            crate::window_host::mouse::handle_cursor_moved(
                 host,
                 f64::from(x + w * 0.5),
                 f64::from(y + h * 0.5),
                 false,
             );
-            super::super::handle_mouse_input(host, pressed, winit::event::MouseButton::Left, false);
+            crate::window_host::mouse::handle_mouse_input(
+                host,
+                pressed,
+                winit::event::MouseButton::Left,
+                false,
+            );
         };
         let (_, total) = page(&host);
         assert!(total >= 3);
@@ -2051,8 +2202,10 @@ mod tests {
         term.process(b"\x1b]133;A\x07$ \x1b]133;B;term41=ime-test\x07");
         let id = TabId(1);
         let (mut endpoint, _pty, _reader) = test_pty(id, term.inner, "exec cat");
-        super::super::adopt_shell_input(&mut endpoint);
-        assert!(super::super::shell_editing_active(&endpoint));
+        crate::window_host::shell_editing::adopt_shell_input(&mut endpoint);
+        assert!(crate::window_host::shell_editing::shell_editing_active(
+            &endpoint
+        ));
         let reservations = reserve_remaining_input(&mut endpoint.writer);
         let (mut host, _) = headless_host();
         std::sync::Arc::make_mut(&mut host.render.input_state.lock().command_editor_config)
@@ -2061,7 +2214,7 @@ mod tests {
         host.input.active_tab = Some(id);
 
         handle_ime_commit(&mut host, "\u{754c}");
-        assert!(super::super::shell_editing_active(
+        assert!(crate::window_host::shell_editing::shell_editing_active(
             &host.input.endpoints[&id]
         ));
         assert_eq!(
@@ -2151,8 +2304,10 @@ mod tests {
                 crate::app_events::WindowEventSender::discarded_for_test(),
             );
         let load = |host: &mut WindowHost| {
-            let AppEvent::Window(_, message @ WindowMessage::AllHistoryLoaded(..)) =
-                events.recv_timeout(Duration::from_secs(5)).unwrap()
+            let AppEvent::Window(
+                _,
+                message @ WindowMessage::Command(CommandMessage::AllHistoryLoaded(..)),
+            ) = events.recv_timeout(Duration::from_secs(5)).unwrap()
             else {
                 panic!("expected a history lookup response");
             };
@@ -2198,6 +2353,76 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_history_after_resize_requires_a_fresh_frame() {
+        let (mut host, _) = headless_host();
+        let root = tempfile::tempdir().unwrap();
+        let store = history41::open(&root.path().join("history.sqlite3")).unwrap();
+        for index in 0..8 {
+            history41::store_command(
+                &store,
+                history_runtime::store_request(
+                    format!("echo {index} {}", "long argument ".repeat(12)),
+                    root.path().to_owned(),
+                    &config41::CommandEditorConfig::default(),
+                ),
+            )
+            .unwrap();
+        }
+        {
+            let mut state = host.render.input_state.lock();
+            state.cell_width = 8;
+            state.cell_height = 16;
+            state.tab_count = 1;
+        }
+        let mut history =
+            super::super::history_deletion_view(history41::all_commands(&store).unwrap());
+        super::super::set_history_deletion_query(&mut history, "echo".into());
+        host.modals.history_deletion = Some(history);
+        crate::window_host::history_actions::publish_history_deletion(&mut host);
+
+        let resize = |host: &mut WindowHost, width| {
+            host.handle_window_event(
+                WindowEvent::Resized(winit::dpi::PhysicalSize::new(width, 144)),
+                false,
+            );
+        };
+        let acknowledge = |host: &WindowHost| {
+            let state = host.render.input_state.lock();
+            let geometry = super::super::consent_geometry(&state, host.metrics.window_size);
+            let Some(renderer41::Dialog::HistoryDeletion(view)) = state.overlays().dialog else {
+                panic!("expected the history deletion dialog");
+            };
+            view.acknowledge_if_reviewable(geometry, Instant::now());
+        };
+        let press = |host: &mut WindowHost, key| {
+            assert!(handle_history_deletion_key(
+                host,
+                &Key::Named(key),
+                ModifiersState::empty(),
+            ));
+        };
+
+        resize(&mut host, 320);
+        for scroll in [NamedKey::ArrowDown, NamedKey::ArrowRight] {
+            acknowledge(&host);
+            resize(&mut host, 336);
+            resize(&mut host, 320);
+            press(&mut host, scroll);
+            press(&mut host, NamedKey::Enter);
+            assert!(host.modals.confirmation.is_none());
+        }
+
+        acknowledge(&host);
+        press(&mut host, NamedKey::Enter);
+        assert!(matches!(
+            host.modals.confirmation,
+            Some(super::super::state::Confirmation::History(
+                super::super::HistoryConfirmation::DeleteEntries(_)
+            ))
+        ));
+    }
+
+    #[test]
     fn history_deletion_requires_fresh_results_and_separate_consent() {
         use super::super::test_support::drain_history_writer;
 
@@ -2236,7 +2461,7 @@ mod tests {
         host.modals.history_deletion = Some(super::super::history_deletion_view(
             history41::all_commands(&store).unwrap(),
         ));
-        super::super::publish_history_deletion(&host);
+        crate::window_host::history_actions::publish_history_deletion(&mut host);
         let enter = |host: &mut WindowHost, repeat| {
             let key = Key::Named(NamedKey::Enter);
             handle_key_press(
@@ -2313,8 +2538,10 @@ mod tests {
         press(&mut host);
         assert!(host.modals.confirmation.is_none());
 
-        let AppEvent::Window(_, obsolete @ WindowMessage::HistoryDeletionFiltered(..)) =
-            events.recv_timeout(Duration::from_secs(5)).unwrap()
+        let AppEvent::Window(
+            _,
+            obsolete @ WindowMessage::Command(CommandMessage::HistoryDeletionFiltered(..)),
+        ) = events.recv_timeout(Duration::from_secs(5)).unwrap()
         else {
             panic!("expected the first filter reply");
         };
@@ -2368,7 +2595,10 @@ mod tests {
                 .expect("expected a history mutation result");
             match event {
                 AppEvent::HistoryChanged => {}
-                AppEvent::Window(_, WindowMessage::HistoryMutationFinished(result)) => {
+                AppEvent::Window(
+                    _,
+                    WindowMessage::Command(CommandMessage::HistoryMutationFinished(result)),
+                ) => {
                     result.expect("history mutation failed");
                     break;
                 }
@@ -2435,7 +2665,7 @@ mod tests {
                 if let AppEvent::Window(_, message) = event {
                     let loaded = matches!(
                         &message,
-                        WindowMessage::RecentHistoryLoaded { entries: Some(entries), .. }
+                        WindowMessage::Command(CommandMessage::RecentHistoryLoaded { entries: Some(entries), .. })
                             if entries.last().is_some_and(|entry| entry.command == newest)
                     );
                     host.handle_message(message).unwrap();
@@ -2529,8 +2759,10 @@ mod tests {
         );
 
         let load_history = |host: &mut WindowHost| {
-            let AppEvent::Window(_, message @ WindowMessage::AllHistoryLoaded(..)) =
-                events.recv_timeout(timeout).unwrap()
+            let AppEvent::Window(
+                _,
+                message @ WindowMessage::Command(CommandMessage::AllHistoryLoaded(..)),
+            ) = events.recv_timeout(timeout).unwrap()
             else {
                 panic!("expected history rows");
             };
@@ -2592,7 +2824,7 @@ mod tests {
         reviewed.acknowledge_if_reviewable(geometry, Instant::now());
         press(&mut host, NamedKey::Enter, KeyCode::Enter);
         assert!(host.modals.confirmation.is_some());
-        super::super::open_close_window_confirmation(&mut host, vec![id]);
+        crate::window_host::modals::open_close_window_confirmation(&mut host, vec![id]);
         assert!(host.modals.pending_close_confirmation.is_some());
         store("cargo test --workspace");
         assert!(matches!(
@@ -2678,7 +2910,7 @@ mod tests {
 
             host.keyboard.modifiers = modifiers;
             press(&mut host, key, code, None);
-            assert!(!super::super::shell_editing_active(
+            assert!(!crate::window_host::shell_editing::shell_editing_active(
                 &host.input.endpoints[&id]
             ));
             assert!(
@@ -2755,7 +2987,7 @@ mod tests {
                     }
                 }
             }
-            assert!(super::super::shell_editing_active(
+            assert!(crate::window_host::shell_editing::shell_editing_active(
                 &host.input.endpoints[&tab]
             ));
             {
@@ -2821,8 +3053,10 @@ mod tests {
             term.process(prompt);
             let (mut endpoint, _pty, mut reader) = ready_echo_pty(tab, term.inner);
             endpoint.hooked_shell = Some(shell);
-            super::super::adopt_shell_input(&mut endpoint);
-            assert!(super::super::shell_editing_active(&endpoint));
+            crate::window_host::shell_editing::adopt_shell_input(&mut endpoint);
+            assert!(crate::window_host::shell_editing::shell_editing_active(
+                &endpoint
+            ));
             assert!(endpoint.command_editor.is_empty());
             host.input.endpoints.insert(tab, endpoint);
             host.input.active_tab = Some(tab);
@@ -2841,7 +3075,7 @@ mod tests {
                 false,
             );
 
-            assert!(!super::super::shell_editing_active(
+            assert!(!crate::window_host::shell_editing::shell_editing_active(
                 &host.input.endpoints[&tab]
             ));
             assert_eq!(read_pty_until(&mut reader, b"\x1b[A", timeout), b"\x1b[A");
@@ -3111,7 +3345,7 @@ mod tests {
             press(&mut host, NamedKey::ArrowLeft, KeyCode::ArrowLeft);
         }
         press(&mut host, NamedKey::Tab, KeyCode::Tab);
-        assert!(super::super::shell_editing_active(
+        assert!(crate::window_host::shell_editing::shell_editing_active(
             &host.input.endpoints[&tab]
         ));
         let deadline = Instant::now() + timeout;
@@ -3121,7 +3355,12 @@ mod tests {
             let now = Instant::now();
             assert!(now < deadline, "path scan did not report an empty result");
             match events.recv_timeout(wake.saturating_duration_since(now)) {
-                Ok(AppEvent::Window(_, message @ WindowMessage::PathCompletionLoaded { .. })) => {
+                Ok(AppEvent::Window(
+                    _,
+                    message @ WindowMessage::Command(CommandMessage::PathCompletionLoaded {
+                        ..
+                    }),
+                )) => {
                     host.handle_message(message).unwrap();
                     if matches!(host.command.path_completions.source(tab), commands41::PathCompletionSource::Background(Some(result)) if result.is_empty())
                     {
@@ -3133,7 +3372,7 @@ mod tests {
             }
         }
         press(&mut host, NamedKey::Tab, KeyCode::Tab);
-        assert!(!super::super::shell_editing_active(
+        assert!(!crate::window_host::shell_editing::shell_editing_active(
             &host.input.endpoints[&tab]
         ));
         assert!(
@@ -3218,7 +3457,9 @@ mod tests {
             }
             let endpoint = host.input.endpoints.get_mut(&tab).unwrap();
             assert!(endpoint.command_editor.is_empty());
-            assert!(!super::super::shell_editing_active(endpoint));
+            assert!(!crate::window_host::shell_editing::shell_editing_active(
+                endpoint
+            ));
             assert!(
                 !host
                     .render
@@ -3227,8 +3468,10 @@ mod tests {
                     .command_editor_views
                     .contains_key(&tab)
             );
-            super::super::adopt_shell_input(endpoint);
-            assert!(!super::super::shell_editing_active(endpoint));
+            crate::window_host::shell_editing::adopt_shell_input(endpoint);
+            assert!(!crate::window_host::shell_editing::shell_editing_active(
+                endpoint
+            ));
             endpoint.writer.write(b"|").unwrap();
             let expected = if deferred {
                 format!("{paste}\x03|")
@@ -3244,8 +3487,10 @@ mod tests {
                 &mut endpoint.terminal.lock(),
                 b"\r\n\x1b]133;A\x07$ \x1b]133;B;term41=keyboard-test\x07",
             );
-            super::super::adopt_shell_input(endpoint);
-            assert!(super::super::shell_editing_active(endpoint));
+            crate::window_host::shell_editing::adopt_shell_input(endpoint);
+            assert!(crate::window_host::shell_editing::shell_editing_active(
+                endpoint
+            ));
         }
     }
 
@@ -3381,12 +3626,12 @@ mod tests {
     fn reloaded_completion_sources_invalidate_candidates_on_both_tabs() {
         use config41::Config;
 
-        use super::super::activate_input_tab;
-        use super::super::toggle_command_editor;
         use crate::renderer::test_support::apply_config;
         use crate::renderer::test_support::connect_renderer;
         use crate::renderer::test_support::deliver_window_messages;
         use crate::renderer::test_support::tab_from_pty;
+        use crate::window_host::command_runtime::toggle_command_editor;
+        use crate::window_host::events::activate_input_tab;
 
         let (mut host, messages) = headless_host();
         let active = TabId(1);
@@ -3623,7 +3868,9 @@ mod tests {
         for (prefix, continuation) in [("echo '", Some("finished'")), ("echo value |", None)] {
             bash.enter(prefix);
             bash.pump_until(Some("secondary> "));
-            assert!(!super::super::shell_editing_active(bash.endpoint()));
+            assert!(!crate::window_host::shell_editing::shell_editing_active(
+                bash.endpoint()
+            ));
             if let Some(continuation) = continuation {
                 bash.enter(continuation);
             } else {
@@ -3824,7 +4071,7 @@ mod tests {
                 press(&mut host, Key::Named(named), code, None);
             }
             assert_eq!(
-                super::super::shell_editing_active(&host.input.endpoints[&id]),
+                crate::window_host::shell_editing::shell_editing_active(&host.input.endpoints[&id]),
                 !handoff
             );
             press(&mut host, Key::Named(NamedKey::Enter), KeyCode::Enter, None);
@@ -3913,7 +4160,7 @@ mod tests {
     fn intermediate_compose_space_does_not_enter_local_text_fields() {
         let (mut host, _) = headless_host();
         host.input.active_tab = Some(TabId(1));
-        super::super::open_command_palette(&mut host);
+        crate::window_host::command_palette::open_command_palette(&mut host);
         let key = Key::Named(NamedKey::Space);
         let physical = PhysicalKey::Code(KeyCode::Space);
         for text in [None, Some("\u{a0}")] {
@@ -4071,7 +4318,7 @@ mod tests {
             expected
         );
 
-        super::super::open_command_palette(&mut host);
+        crate::window_host::command_palette::open_command_palette(&mut host);
         type_text(&mut host);
         assert_eq!(
             host.render
@@ -4086,7 +4333,7 @@ mod tests {
     }
 
     #[test]
-    fn backspace_removes_a_whole_grapheme_from_both_dialog_searches() {
+    fn modified_backspace_edits_modal_queries_but_not_find() {
         let (mut host, events) = headless_host();
         let root = tempfile::tempdir().unwrap();
         let store = history41::open(&root.path().join("history.sqlite3")).unwrap();
@@ -4103,8 +4350,8 @@ mod tests {
         .unwrap();
         let mut history =
             super::super::history_deletion_view(history41::all_commands(&store).unwrap());
-        let mut palette = super::super::command_palette_view();
-        super::super::set_command_palette_query(&mut palette, "copy".into());
+        let mut palette = crate::window_host::command_palette::command_palette_view();
+        crate::window_host::command_palette::set_command_palette_query(&mut palette, "copy".into());
         super::super::set_history_deletion_query(&mut history, "copy".into());
         let labels = palette.render_view().labels;
         let history_matches = history.displayed.clone();
@@ -4113,14 +4360,27 @@ mod tests {
 
         let backspace = Key::Named(NamedKey::Backspace);
         for combined in ["copy\u{1f1e8}\u{1f1e6}", "copye\u{301}"] {
-            super::super::set_command_palette_query(&mut palette, combined.into());
+            let mut terminal = TestTerm::new_80x24();
+            terminal.update_search(SearchAction::Open);
+            terminal.update_search(SearchAction::Append(combined));
+            assert!(handle_search_key(
+                &mut terminal,
+                &backspace,
+                ModifiersState::CONTROL
+            ));
+            assert_eq!(terminal.search().query(), combined);
+
+            crate::window_host::command_palette::set_command_palette_query(
+                &mut palette,
+                combined.into(),
+            );
             super::super::set_history_deletion_query(&mut history, combined.into());
             host.modals.command_palette = Some(palette);
             host.modals.history_deletion = Some(history);
-            super::super::publish_command_palette(&mut host);
-            super::super::publish_history_deletion(&host);
-            handle_command_palette_key(&mut host, TabId(1), &backspace, ModifiersState::empty());
-            handle_history_deletion_key(&mut host, &backspace, ModifiersState::empty());
+            crate::window_host::command_palette::publish_command_palette(&mut host);
+            crate::window_host::history_actions::publish_history_deletion(&mut host);
+            handle_command_palette_key(&mut host, TabId(1), &backspace, ModifiersState::CONTROL);
+            handle_history_deletion_key(&mut host, &backspace, ModifiersState::CONTROL);
             finish_pending_history_filters(&mut host, &events);
 
             palette = host.modals.command_palette.take().unwrap();
@@ -4276,15 +4536,21 @@ mod tests {
         press_ctrl_c(&mut host);
         let endpoint = &host.input.endpoints[&tab];
         assert_eq!(endpoint.terminal.lock().shell_prompt_id(), prompt);
-        assert!(super::super::shell_editing_active(endpoint));
+        assert!(crate::window_host::shell_editing::shell_editing_active(
+            endpoint
+        ));
         assert_eq!(
-            super::super::insert_command_editor_text(&mut host, tab, "draft".into()),
+            crate::window_host::command_runtime::insert_command_editor_text(
+                &mut host,
+                tab,
+                "draft".into()
+            ),
             Ok(super::super::paste::EditorPasteOutcome::Applied)
         );
         assert_eq!(read_pty_until(&mut reader, b"draft", timeout), b"draft");
 
         press_ctrl_c(&mut host);
-        assert!(!super::super::shell_editing_active(
+        assert!(!crate::window_host::shell_editing::shell_editing_active(
             &host.input.endpoints[&tab]
         ));
         assert_eq!(read_pty_until(&mut reader, b"\x03", timeout), b"\x03");
@@ -4437,10 +4703,10 @@ mod tests {
             Ok(RenderEvent::CloseTab(TabId(1)))
         ));
         assert!(host.input.active_tab.is_none());
-        host.handle_message(WindowMessage::SetActiveInputTab {
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::SetActive {
             tab_id: Some(TabId(1)),
             focus_request: None,
-        })
+        }))
         .unwrap();
         press(&mut host, false);
         assert!(actions.try_recv().is_err());
@@ -4455,10 +4721,10 @@ mod tests {
             Key::Character("x".into()),
             Some("x".into()),
         );
-        host.handle_message(WindowMessage::SetActiveInputTab {
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::SetActive {
             tab_id: Some(TabId(2)),
             focus_request: None,
-        })
+        }))
         .unwrap();
         host.keyboard.modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
         for _ in 0..3 {
@@ -4517,11 +4783,11 @@ mod tests {
             state.tab_count = 2;
         }
         let tabs = vec![TabId(1), TabId(2)];
-        super::super::open_close_window_confirmation(&mut host, tabs.clone());
+        crate::window_host::modals::open_close_window_confirmation(&mut host, tabs.clone());
         {
             let state = host.render.input_state.lock();
             let geometry =
-                super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+                super::super::geometry::consent_geometry(&state, host.metrics.window_size);
             let view = state.history_confirmation.as_ref().unwrap();
             view.acknowledge_if_readable(geometry, Instant::now());
             assert!(view.was_presented_at(geometry));
@@ -4632,7 +4898,7 @@ mod tests {
             state.tab_count = 2;
         }
         let tabs = vec![TabId(1), TabId(2)];
-        super::super::interaction::open_close_window_confirmation(&mut host, tabs.clone());
+        super::super::modals::open_close_window_confirmation(&mut host, tabs.clone());
         let enter = |host: &mut WindowHost| {
             let key = Key::Named(NamedKey::Enter);
             let physical = PhysicalKey::Code(KeyCode::Enter);
@@ -4650,7 +4916,7 @@ mod tests {
         let acknowledge = |host: &WindowHost| {
             let state = host.render.input_state.lock();
             let geometry =
-                super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+                super::super::geometry::consent_geometry(&state, host.metrics.window_size);
             state
                 .history_confirmation
                 .as_ref()
@@ -4685,7 +4951,7 @@ mod tests {
         {
             let state = host.render.input_state.lock();
             let geometry =
-                super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+                super::super::geometry::consent_geometry(&state, host.metrics.window_size);
             stale.acknowledge_if_readable(geometry, Instant::now());
         }
         enter(&mut host);
@@ -4713,11 +4979,15 @@ mod tests {
             let mut state = host.render.input_state.lock();
             state.cell_width = 8;
             state.cell_height = 16;
+            state.tab_count = 1;
         }
-        let mut palette = super::super::command_palette_view();
-        super::super::set_command_palette_query(&mut palette, "Toggle output recording".into());
+        let mut palette = crate::window_host::command_palette::command_palette_view();
+        crate::window_host::command_palette::set_command_palette_query(
+            &mut palette,
+            "Toggle output recording".into(),
+        );
         host.modals.command_palette = Some(palette);
-        super::super::publish_command_palette(&mut host);
+        crate::window_host::command_palette::publish_command_palette(&mut host);
 
         let physical = PhysicalKey::Code(KeyCode::Enter);
         let press = |host: &mut WindowHost, repeat| {
@@ -4733,7 +5003,11 @@ mod tests {
         press(&mut host, false);
         assert!(host.render.input_state.lock().recording_popup.is_some());
         let dir = tempfile::tempdir().unwrap();
-        super::super::show_recording_start_popup(&mut host, tab, dir.path().join("test-recording"));
+        crate::window_host::recording::show_recording_start_popup(
+            &mut host,
+            tab,
+            dir.path().join("test-recording"),
+        );
         press(&mut host, true);
         assert!(host.render.input_state.lock().recording_popup.is_some());
         assert!(
@@ -4748,7 +5022,7 @@ mod tests {
             {
                 let state = host.render.input_state.lock();
                 let geometry =
-                    super::super::interaction::consent_geometry(&state, host.metrics.window_size);
+                    super::super::geometry::consent_geometry(&state, host.metrics.window_size);
                 state
                     .recording_popup
                     .as_ref()

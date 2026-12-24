@@ -18,7 +18,13 @@ use crate::tab_transfer::TabAttachment;
 use crate::tab_transfer::TabDestination;
 use crate::tab_transfer::TabRestore;
 use crate::tab_transfer::TabTransfer;
+#[cfg(test)]
+use crate::window_host::CloseMessage;
+#[cfg(test)]
+use crate::window_host::SoftwareMessage;
 use crate::window_host::TabId;
+#[cfg(test)]
+use crate::window_host::TabLifecycleMessage;
 use crate::window_host::WindowHost;
 use crate::window_host::WindowMessage;
 use crate::window_host::open_window_picker;
@@ -1611,7 +1617,7 @@ mod tests {
         assert_eq!(target.take_request(), term41::Redraw::Snapshot);
         assert!(!transfer.target_events.try_iter().any(|event| matches!(
             event,
-            AppEvent::Window(_, WindowMessage::RequestStartupRedraw)
+            AppEvent::Window(_, WindowMessage::Software(SoftwareMessage::RequestRedraw))
         )));
     }
 
@@ -1891,14 +1897,16 @@ mod tests {
         for event in transfer.source_events.try_iter() {
             if let AppEvent::Window(_, message) = event {
                 match message {
-                    WindowMessage::FinalizeTabRecordings(TabRecordingClose::Tab(tab)) => {
+                    WindowMessage::Close(CloseMessage::FinalizeTabRecordings(
+                        TabRecordingClose::Tab(tab),
+                    )) => {
                         assert_eq!(tab, CLOSING);
                         assert!(pending_close.replace(message).is_none());
                     }
-                    WindowMessage::FinalizeTabRecordings(_) => {
+                    WindowMessage::Close(CloseMessage::FinalizeTabRecordings(_)) => {
                         panic!("the rejected tab must not start recording finalization");
                     }
-                    WindowMessage::CancelTabClosures(ref rejected) => {
+                    WindowMessage::Close(CloseMessage::CancelTabClosures(ref rejected)) => {
                         assert_eq!(rejected, &[MOVED]);
                         source.handle_message(message).unwrap();
                     }
@@ -1953,8 +1961,8 @@ mod tests {
         for event in transfer.source_events.try_iter() {
             if let AppEvent::Window(
                 _,
-                message @ (WindowMessage::FinalizeTabRecordings(_)
-                | WindowMessage::FinalizeRecordingsBeforeClose { .. }),
+                message @ (WindowMessage::Close(CloseMessage::FinalizeTabRecordings(_))
+                | WindowMessage::Close(CloseMessage::FinalizeWindowRecordings { .. })),
             ) = event
             {
                 source.handle_message(message).unwrap();
@@ -1962,7 +1970,8 @@ mod tests {
         }
         transfer.source_renderer.drain_render_events();
         for event in transfer.source_events.try_iter() {
-            if let AppEvent::Window(_, WindowMessage::RemoveInputEndpoint(tab)) = event {
+            if let AppEvent::Window(_, WindowMessage::Tab(TabLifecycleMessage::Remove(tab))) = event
+            {
                 source.take_input_endpoint(tab);
             }
         }
@@ -2128,7 +2137,7 @@ mod tests {
             .window_table
             .get_mut(transfer.destination)
             .unwrap();
-        let result = target.handle_message(WindowMessage::UseSoftwareRenderer);
+        let result = target.handle_message(WindowMessage::Software(SoftwareMessage::Use));
         assert!(result.is_err());
         transfer.app.close_window(transfer.destination.id, result);
         transfer.stop_target_renderer(target_renderer);
@@ -2222,7 +2231,11 @@ mod tests {
         crate::window_host::select_input_tab(source, NEIGHBOR);
         transfer.source_renderer.drain_render_events();
         for event in transfer.source_events.try_iter() {
-            if let AppEvent::Window(_, message @ WindowMessage::SetActiveInputTab { .. }) = event {
+            if let AppEvent::Window(
+                _,
+                message @ WindowMessage::Tab(TabLifecycleMessage::SetActive { .. }),
+            ) = event
+            {
                 source.handle_message(message).unwrap();
             }
         }

@@ -302,7 +302,7 @@ pub(super) fn attach_echo_pty(
 }
 
 #[cfg(unix)]
-pub(super) fn echo_editor_pty(
+pub(crate) fn echo_editor_pty(
     id: TabId
 ) -> (
     WindowHost,
@@ -429,7 +429,7 @@ pub(super) fn write_pty_marker(writer: &mut pty_pipe41::PtyWriter) {
 }
 
 #[cfg(unix)]
-pub(super) fn capture_pty_input(
+pub(crate) fn capture_pty_input(
     writer: &mut pty_pipe41::PtyWriter,
     reader: &mut pty_pipe41::PtyReader,
     timeout: std::time::Duration,

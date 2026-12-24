@@ -8,12 +8,14 @@ mod downloads;
 mod editor_history;
 mod events;
 mod fuzzy;
+mod geometry;
 mod history_actions;
 mod history_deletion;
 mod input;
 mod interaction;
 mod keyboard;
 mod lifecycle;
+mod modals;
 mod mouse;
 mod notifications;
 mod paste;
@@ -39,22 +41,13 @@ pub(crate) use actions::run_local_action;
 use command_editor::CommandEditorContext;
 use command_editor::command_editor_input;
 use command_editor::command_editor_input_allowed;
-use command_editor::command_editor_input_context;
-use command_editor::command_editor_mouse_paste_kind;
 use command_editor::command_editor_view;
-use command_editor::command_editor_view_context;
 pub(crate) use command_editor::command_editor_view_for_input_tab;
 use command_editor::command_editor_view_open_for_input_tab;
 use command_editor::ignored_command_editor_input_falls_through;
 use command_editor::plain_control_character_key;
-use command_palette::CommandPaletteArgument;
-use command_palette::CommandPaletteInvocation;
-#[cfg(test)]
-pub(crate) use command_palette::set_command_palette_query;
 #[cfg(test)]
 pub(crate) use command_palette::update_command_palette_query;
-use command_palette::*;
-use command_runtime::*;
 pub(crate) use downloads::downloads_in_progress;
 use editor_history::command_editor_history_entries;
 use editor_history::enqueue_persistent_command_history;
@@ -62,8 +55,8 @@ use editor_history::enqueue_persistent_command_history;
 pub(crate) use events::activate_input_tab;
 pub(crate) use events::create_window;
 pub(crate) use events::initial_window_size;
-use history_actions::*;
-use history_deletion::HistoryDeletionState;
+pub(crate) use events::sizing::window_is_expanded;
+pub(crate) use geometry::consent_geometry;
 #[cfg(test)]
 use history_deletion::history_deletion_view;
 #[cfg(test)]
@@ -74,23 +67,12 @@ use history_deletion::set_history_deletion_query;
 pub(crate) use input::apply_terminal_effects;
 #[cfg(test)]
 pub(crate) use input::handle_ime_commit;
-use input::*;
-#[cfg(all(test, unix, feature = "hardware-accelerated"))]
-pub(crate) use interaction::confirm_dialog;
-#[cfg(all(test, unix))]
-pub(crate) use interaction::consent_geometry;
-pub(crate) use interaction::send;
-pub(crate) use interaction::window_is_expanded;
-use interaction::*;
 use keyboard::handle_key_release;
+#[cfg(all(test, unix, feature = "hardware-accelerated"))]
+pub(crate) use modals::confirm_dialog;
 pub(crate) use mouse::finish_tab_drag;
 pub(crate) use mouse::tab_drop_before;
 pub(crate) use mouse::tab_drop_in_bar;
-use mouse::*;
-pub(crate) use notifications::shutdown_notifications;
-use paste::*;
-use path_completion::finish_path_completion;
-use permissions::*;
 #[cfg(test)]
 pub(crate) use recording::RecordingModalState;
 #[cfg(test)]
@@ -101,12 +83,11 @@ pub(crate) use recording::reset_quit_recording_review;
 #[cfg(test)]
 pub(crate) use recording::set_test_finishing_recordings;
 pub(crate) use recording::settle_close_recording;
-use recording::*;
-use selection::*;
-use shell_editing::*;
 pub(crate) use startup::MAX_PRESENT_FAILURES;
 pub(crate) use startup::present_startup_frame;
 use startup::request_due_startup_redraw;
+pub(crate) use state::CloseMessage;
+pub(crate) use state::CommandMessage;
 #[cfg(all(test, unix, feature = "hardware-accelerated"))]
 pub(crate) use state::Confirmation;
 use state::ForwardedKey;
@@ -119,7 +100,6 @@ use state::InputOverlay;
 use state::InputRuntime;
 pub(crate) use state::InputState;
 use state::KeyboardRuntime;
-use state::LayoutMetrics;
 use state::LocalKeyOwner;
 use state::ModalInput;
 use state::ModifierPress;
@@ -147,9 +127,13 @@ use state::SelectionCopySource;
 pub(crate) use state::SessionLaunchData;
 use state::SessionShellHistory;
 use state::ShellHistoryProvider;
+pub(crate) use state::SoftwareMessage;
 pub(crate) use state::StartupState;
+#[cfg(feature = "hardware-accelerated")]
+pub(crate) use state::SurfaceMessage;
 pub(crate) use state::TabDrag;
 pub(crate) use state::TabId;
+pub(crate) use state::TabLifecycleMessage;
 pub(crate) use state::TabMessage;
 pub(crate) use state::TabRecordingClose;
 use state::ToastView;
@@ -161,16 +145,14 @@ pub(crate) use state::WindowMetrics;
 use state::input_overlay;
 #[cfg(test)]
 use state::modal_input_owner;
-use state::permission_key_decision;
 pub(crate) use tab_preview::TabDropSlot;
 pub(crate) use tab_preview::tab_bar_entries;
-use window_picker::WindowPicker;
 use window_picker::handle_window_picker_key;
 use window_picker::handle_window_picker_mouse;
 pub(crate) use window_picker::open_window_picker;
 
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 #[cfg(all(test, unix))]

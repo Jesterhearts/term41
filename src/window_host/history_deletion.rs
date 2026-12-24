@@ -40,7 +40,7 @@ pub(crate) struct HistoryDeletionState {
     pub(crate) displayed: Arc<Vec<usize>>,
     source: Option<HistoryDeletionSource>,
     pub(super) truncated_matches: bool,
-    render: renderer41::HistoryDeletionView,
+    pub(super) render: renderer41::HistoryDeletionView,
 }
 
 pub(crate) struct HistoryDeletionSelection {
@@ -550,7 +550,7 @@ mod tests {
         let input_state = Arc::clone(&host.render.input_state);
         let entries = Arc::clone(&view.entries);
         host.modals.history_deletion = Some(view);
-        super::super::publish_history_deletion(&host);
+        crate::window_host::history_actions::publish_history_deletion(&mut host);
         super::super::history_actions::update_history_deletion_query(&mut host, |query| {
             assert!(input_state.try_lock().is_some());
             *query = "build".into();

@@ -7,30 +7,30 @@ use config41::keybindings::Action;
 use terminal41::view::ScrollTarget;
 use terminal41::view::SearchAction;
 
-use super::CommandPaletteArgument;
-use super::CommandPaletteInvocation;
 use super::InputEndpoint;
 use super::RecordingStart;
 use super::TabId;
 use super::WindowHost;
-use super::command_editor_is_open_for_tab;
-use super::copy_active_selection_to_clipboard;
-use super::open_clear_all_history_confirmation;
-use super::open_clear_directory_history_confirmation;
-use super::open_command_palette;
-use super::open_history_deletion;
 use super::paste::LocalPasteDestination;
 use super::paste::discard_search_paste;
 use super::paste::request_editor_paste;
 use super::paste::request_local_paste;
-use super::send;
-use super::show_recording_start_popup;
-use super::show_toast;
-use super::stop_selection_drag;
-use super::toggle_command_editor;
 use crate::app_events::WindowLifecycleEvent;
 use crate::output_recording::next_recording_path;
 use crate::renderer::RenderEvent;
+use crate::window_host::command_palette::CommandPaletteArgument;
+use crate::window_host::command_palette::CommandPaletteInvocation;
+use crate::window_host::command_palette::open_command_palette;
+use crate::window_host::command_runtime::command_editor_is_open_for_tab;
+use crate::window_host::command_runtime::toggle_command_editor;
+use crate::window_host::history_actions::open_clear_all_history_confirmation;
+use crate::window_host::history_actions::open_clear_directory_history_confirmation;
+use crate::window_host::history_actions::open_history_deletion;
+use crate::window_host::interaction::send;
+use crate::window_host::interaction::show_toast;
+use crate::window_host::recording::show_recording_start_popup;
+use crate::window_host::selection::copy_active_selection_to_clipboard;
+use crate::window_host::selection::stop_selection_drag;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RenderAction {
@@ -93,7 +93,7 @@ fn run_action(
             .event_proxy
             .send_lifecycle_event(WindowLifecycleEvent::PickTabDestination(tab_id)),
         Action::ClearAllHistory => open_clear_all_history_confirmation(host),
-        Action::ApplyHistoryLimits => super::interaction::review_limits(host),
+        Action::ApplyHistoryLimits => super::modals::review_limits(host),
         Action::ClearDirectoryHistory => open_clear_directory_history_confirmation(host, tab_id),
         Action::ClearHistoryEntries => open_history_deletion(host),
         Action::CloseActiveTab => super::events::request_close_tab(host, tab_id),
@@ -309,7 +309,7 @@ pub(crate) fn launch_from_endpoint(
                 .shell_filesystem_directory()
                 .map(std::path::Path::to_owned),
             initial: target.launch.directory.clone(),
-            home: super::session_completion_home(target),
+            home: crate::window_host::command_runtime::session_completion_home(target),
             argument,
         }),
     }

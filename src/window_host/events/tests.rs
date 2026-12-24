@@ -6,6 +6,8 @@ use winit::dpi::PhysicalSize;
 use winit::event::Ime;
 
 use super::*;
+use crate::window_host::CloseMessage;
+use crate::window_host::TabLifecycleMessage;
 
 #[cfg(unix)]
 #[test]
@@ -17,7 +19,7 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
     use winit::keyboard::PhysicalKey;
 
     use crate::window_host::LocalKeyOwner;
-    use crate::window_host::RecordingModalState;
+    use crate::window_host::recording::RecordingModalState;
     use crate::window_host::test_pty;
 
     let (mut host, _) = crate::window_host::headless_host();
@@ -34,7 +36,7 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
         WindowEvent::Ime(Ime::Preedit("unfinished".into(), None)),
         false,
     );
-    crate::window_host::show_recording_start_popup(&mut host, tab, "recording".into());
+    crate::window_host::recording::show_recording_start_popup(&mut host, tab, "recording".into());
     host.render.input_state.lock().gutter_popup = Some(renderer41::GutterPopup {
         tab_id: tab,
         text: Default::default(),
@@ -80,7 +82,7 @@ fn removing_a_tab_discards_its_gutter_popup_composition_recording_and_keys() {
     ));
     assert!(host.render.input_state.lock().preedit.is_some());
 
-    host.handle_message(WindowMessage::RemoveInputEndpoint(TabId(3)))
+    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(TabId(3))))
         .unwrap();
     assert!(host.render.input_state.lock().gutter_popup.is_some());
     assert!(host.render.input_state.lock().preedit.is_some());
@@ -171,11 +173,11 @@ fn a_failed_tab_launch_reports_the_discarded_input() {
     let (mut host, _) = crate::window_host::headless_host();
     open_input_tab(&mut host);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("queued".into())), false);
-    host.handle_message(WindowMessage::NewInputTabFailed {
+    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::LaunchFailed {
         focus_request: host.input.pending_tab_focus.unwrap(),
         tab_id: None,
         error: crate::session::LaunchFailure::NotStarted("test launch error".into()),
-    })
+    }))
     .unwrap();
     assert!(host.input.pending_tab_focus.is_none());
     assert!(host.input.new_tab_input.is_none());
@@ -215,11 +217,11 @@ mod ime_tests {
 
     use super::*;
     use crate::window_host::LocalKeyOwner;
-    use crate::window_host::close_command_palette;
+    use crate::window_host::command_palette::close_command_palette;
+    use crate::window_host::command_palette::open_command_palette;
     use crate::window_host::headless_host;
     use crate::window_host::history_deletion_view;
     use crate::window_host::input::handle_key_press;
-    use crate::window_host::open_command_palette;
     use crate::window_host::test_support::attach_echo_pty;
     use crate::window_host::test_support::capture_pty_input;
     use crate::window_host::test_support::read_pty_until;
@@ -266,8 +268,10 @@ mod ime_tests {
                 crate::window_host::RenderAction::CloseWindow
             ))
         ));
-        host.handle_message(WindowMessage::ShowCloseWindowConfirmation(tabs.clone()))
-            .unwrap();
+        host.handle_message(WindowMessage::Close(CloseMessage::ShowWindowConfirmation(
+            tabs.clone(),
+        )))
+        .unwrap();
         let input = host.input.new_tab_input.as_ref().unwrap();
         assert!(matches!(
             input.events.as_slice(),
@@ -284,14 +288,14 @@ mod ime_tests {
 
         let focus_request = host.input.pending_tab_focus.unwrap();
         let (endpoint, _pty, mut reader) = ready_echo_pty(tab, TestTerm::new_80x24().inner);
-        host.handle_message(WindowMessage::OpenInputTab {
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Open {
             focus_request,
             tab_id: tab,
             endpoint: Box::new(endpoint),
             start_terminal: crate::session::PendingTerminalWorker::for_test(
                 crate::session::TestTerminalStart::Ready,
             ),
-        })
+        }))
         .unwrap();
         assert!(actions.try_iter().any(
             |event| matches!(event, RenderEvent::SpawnNewTab(_, next) if next != focus_request)
@@ -379,14 +383,14 @@ mod ime_tests {
             Some(original)
         );
 
-        host.handle_message(WindowMessage::OpenInputTab {
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Open {
             focus_request: host.input.pending_tab_focus.unwrap(),
             tab_id: launched,
             endpoint: Box::new(launched_endpoint),
             start_terminal: crate::session::PendingTerminalWorker::for_test(
                 crate::session::TestTerminalStart::Ready,
             ),
-        })
+        }))
         .unwrap();
 
         assert!(host.render.input_state.lock().tab_context_menu.is_none());
@@ -502,7 +506,7 @@ mod ime_tests {
         let timeout = Duration::from_secs(5);
 
         host.modals.history_deletion = Some(history_deletion_view(Vec::new()));
-        crate::window_host::publish_history_deletion(&host);
+        crate::window_host::history_actions::publish_history_deletion(&mut host);
 
         let preedit = || WindowEvent::Ime(Ime::Preedit("界".into(), Some((3, 3))));
         let commit = || WindowEvent::Ime(Ime::Commit("界".into()));
@@ -543,12 +547,17 @@ mod ime_tests {
                 Some(Dialog::HistoryDeletion(view)) if view.query().is_empty()
             ));
         }
-        host.render.input_state.lock().history_confirmation = Some(
-            renderer41::HistoryConfirmationModal::new("Review".into(), "Confirm".into()),
-        );
+        host.modals.confirmation = Some(crate::window_host::state::Confirmation::CloseWindow(
+            Vec::new(),
+        ));
+        host.set_history_confirmation_view(Some(renderer41::HistoryConfirmationModal::new(
+            "Review".into(),
+            "Confirm".into(),
+        )));
         assert!(host.render.input_state.lock().overlays().preedit.is_none());
         host.handle_window_event(commit(), false);
-        host.render.input_state.lock().history_confirmation = None;
+        host.modals.confirmation = None;
+        host.set_history_confirmation_view(None);
         assert!(
             host.modals
                 .history_deletion
@@ -645,14 +654,14 @@ mod ime_tests {
         );
 
         let (endpoint, _new_pty, mut new_reader) = spawn(new);
-        host.handle_message(WindowMessage::OpenInputTab {
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Open {
             focus_request,
             tab_id: new,
             endpoint: Box::new(endpoint),
             start_terminal: crate::session::PendingTerminalWorker::for_test(
                 crate::session::TestTerminalStart::Ready,
             ),
-        })
+        }))
         .unwrap();
         assert_eq!(host.input.active_tab, Some(new));
         assert_eq!(
@@ -712,14 +721,14 @@ mod ime_tests {
         assert!(host.input.new_tab_input.as_ref().unwrap().preedit.is_none());
 
         for (tab_id, endpoint) in [(first, first_endpoint), (second, second_endpoint)] {
-            host.handle_message(WindowMessage::OpenInputTab {
+            host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Open {
                 focus_request: host.input.pending_tab_focus.unwrap(),
                 tab_id,
                 endpoint: Box::new(endpoint),
                 start_terminal: crate::session::PendingTerminalWorker::for_test(
                     crate::session::TestTerminalStart::Ready,
                 ),
-            })
+            }))
             .unwrap();
         }
         assert_eq!(host.input.active_tab, Some(second));
@@ -816,25 +825,25 @@ mod ime_tests {
             WindowEvent::Ime(Ime::Preedit("界".into(), Some((3, 3)))),
             false,
         );
-        host.handle_message(WindowMessage::OpenInputTab {
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Open {
             focus_request: host.input.pending_tab_focus.unwrap(),
             tab_id: first,
             endpoint: Box::new(first_endpoint),
             start_terminal: crate::session::PendingTerminalWorker::for_test(
                 crate::session::TestTerminalStart::Ready,
             ),
-        })
+        }))
         .unwrap();
         assert_eq!(host.keyboard.ime_owner, Some(ImeOwner::PendingTab));
         assert!(host.render.input_state.lock().overlays().preedit.is_none());
-        host.handle_message(WindowMessage::OpenInputTab {
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Open {
             focus_request: host.input.pending_tab_focus.unwrap(),
             tab_id: second,
             endpoint: Box::new(second_endpoint),
             start_terminal: crate::session::PendingTerminalWorker::for_test(
                 crate::session::TestTerminalStart::OpenSearch(second_terminal),
             ),
-        })
+        }))
         .unwrap();
         let preedit = host.render.input_state.lock().overlays().preedit.unwrap();
         assert_eq!(preedit.field, PreeditField::Find);
@@ -881,14 +890,14 @@ mod ime_tests {
             },
         );
 
-        host.handle_message(WindowMessage::OpenInputTab {
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Open {
             focus_request,
             tab_id: failed,
             endpoint: Box::new(endpoint),
             start_terminal: crate::session::PendingTerminalWorker::for_test(
                 crate::session::TestTerminalStart::Unavailable,
             ),
-        })
+        }))
         .unwrap();
 
         let RenderEvent::SpawnNewTab(launch, next) = actions.try_recv().unwrap() else {
@@ -960,14 +969,14 @@ mod ime_tests {
         open_input_tab(&mut host);
         host.handle_window_event(WindowEvent::Ime(Ime::Preedit("stale".into(), None)), false);
         host.handle_window_event(WindowEvent::Focused(false), false);
-        host.handle_message(WindowMessage::OpenInputTab {
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Open {
             focus_request: host.input.pending_tab_focus.unwrap(),
             tab_id,
             endpoint: Box::new(endpoint),
             start_terminal: crate::session::PendingTerminalWorker::for_test(
                 crate::session::TestTerminalStart::Ready,
             ),
-        })
+        }))
         .unwrap();
         host.handle_window_event(WindowEvent::Focused(true), false);
         host.handle_window_event(WindowEvent::Ime(Ime::Preedit(String::new(), None)), false);
@@ -1137,14 +1146,14 @@ fn removing_a_tab_dismisses_only_its_menu_and_window_picker() {
         hovered_item: None,
     });
 
-    host.handle_message(WindowMessage::RemoveInputEndpoint(other_id))
+    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(other_id)))
         .unwrap();
     {
         let state = host.render.input_state.lock();
         assert!(state.window_picker.is_some());
         assert!(state.tab_context_menu.is_some());
     }
-    host.handle_message(WindowMessage::RemoveInputEndpoint(tab_id))
+    host.handle_message(WindowMessage::Tab(TabLifecycleMessage::Remove(tab_id)))
         .unwrap();
     let state = host.render.input_state.lock();
     assert!(state.window_picker.is_none());
@@ -1174,7 +1183,7 @@ fn recording_close_keys_bypass_pending_tab_input() {
         host.keyboard
             .local_keys
             .insert(physical, LocalKeyOwner::Modal(ModalInput::Recording));
-        crate::window_host::dismiss_recording_popup(&mut host);
+        crate::window_host::recording::dismiss_recording_popup(&mut host);
         assert!(!host.should_buffer_tab_key(physical, ElementState::Pressed, true, false));
         assert!(!host.should_buffer_tab_key(physical, ElementState::Released, false, false));
         handle_key_release(&mut host, physical);
@@ -1218,13 +1227,18 @@ fn confirmation_ime_commits_do_not_enter_the_pending_tab_queue() {
     let (mut host, _) = crate::window_host::headless_host();
     open_input_tab(&mut host);
     host.handle_window_event(WindowEvent::Ime(Ime::Preedit("before".into(), None)), false);
-    host.render.input_state.lock().history_confirmation = Some(
-        renderer41::HistoryConfirmationModal::new("Review".into(), "Confirm".into()),
-    );
+    host.modals.confirmation = Some(crate::window_host::state::Confirmation::CloseWindow(
+        Vec::new(),
+    ));
+    host.set_history_confirmation_view(Some(renderer41::HistoryConfirmationModal::new(
+        "Review".into(),
+        "Confirm".into(),
+    )));
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("before".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("direct".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Preedit("during".into(), None)), false);
-    host.render.input_state.lock().history_confirmation = None;
+    host.modals.confirmation = None;
+    host.set_history_confirmation_view(None);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("during".into())), false);
     host.handle_window_event(WindowEvent::Ime(Ime::Commit("fresh".into())), false);
 
@@ -1264,11 +1278,11 @@ fn a_timed_out_tab_launch_retries_queued_opens_but_not_terminal_input() {
     assert!(events.try_recv().is_err());
 
     let fail = |host: &mut WindowHost, focus_request| {
-        host.handle_message(WindowMessage::NewInputTabFailed {
+        host.handle_message(WindowMessage::Tab(TabLifecycleMessage::LaunchFailed {
             focus_request,
             tab_id: None,
             error: crate::session::LaunchFailure::NotStarted("tab setup timed out".into()),
-        })
+        }))
         .unwrap();
     };
     fail(&mut host, stalled);

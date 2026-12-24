@@ -20,6 +20,23 @@ use winit::keyboard::Key;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 
+use super::command_palette::close_command_palette;
+use super::command_palette::open_command_palette;
+use super::mouse::handle_cursor_moved;
+use super::mouse::handle_mouse_input;
+use super::mouse::handle_mouse_wheel;
+#[cfg(unix)]
+use super::paste::LocalPasteDestination;
+#[cfg(unix)]
+use super::paste::expire_local_pastes;
+#[cfg(unix)]
+use super::paste::request_local_paste;
+#[cfg(unix)]
+use super::permissions::request_permission;
+#[cfg(unix)]
+use super::recording::show_recording_start_popup;
+#[cfg(unix)]
+use super::selection::copy_active_selection_to_clipboard;
 #[cfg(unix)]
 use super::test_support::capture_pty_input;
 #[cfg(unix)]
@@ -29,6 +46,12 @@ use super::*;
 use crate::tab_transfer::TabAttachment;
 #[cfg(unix)]
 use crate::tab_transfer::TabTransfer;
+use crate::window_host::CommandMessage;
+#[cfg(feature = "hardware-accelerated")]
+use crate::window_host::SoftwareMessage;
+#[cfg(feature = "hardware-accelerated")]
+use crate::window_host::SurfaceMessage;
+use crate::window_host::TabLifecycleMessage;
 
 #[test]
 fn osc52_trace_omits_allowed_and_denied_clipboard_contents() {
@@ -80,8 +103,10 @@ fn frame_permission_is_consumed_once_and_preserves_snapshot_wakes() {
 
     let (mut host, _) = headless_host();
     let ready = Arc::new(AtomicBool::new(false));
-    host.handle_message(WindowMessage::RequestHardwareRedraw(ready.clone()))
-        .unwrap();
+    host.handle_message(WindowMessage::Surface(SurfaceMessage::RequestRedraw(
+        ready.clone(),
+    )))
+    .unwrap();
     host.render.thread_handle.notify_snapshot();
     assert!(!ready.load(Ordering::Acquire));
     host.handle_window_event(WindowEvent::RedrawRequested, false);
@@ -103,13 +128,17 @@ fn frame_permission_is_consumed_once_and_preserves_snapshot_wakes() {
 #[cfg(feature = "hardware-accelerated")]
 fn software_fallback_cancels_an_outstanding_hardware_redraw() {
     let (mut host, _) = headless_host();
-    host.handle_message(WindowMessage::RequestHardwareRedraw(Default::default()))
-        .unwrap();
+    host.handle_message(WindowMessage::Surface(SurfaceMessage::RequestRedraw(
+        Default::default(),
+    )))
+    .unwrap();
     let fonts = font41::FontSystem::new(None, 16.0, 1);
     // A headless host cannot create the replacement surface.
     assert!(
-        host.handle_message(WindowMessage::RestoreSoftwareRenderer(Box::new(fonts)))
-            .is_err()
+        host.handle_message(WindowMessage::Software(SoftwareMessage::Restore(Box::new(
+            fonts
+        ))))
+        .is_err()
     );
     assert!(host.render.frame_ready.is_none());
 }
@@ -258,8 +287,13 @@ fn recording_close_review_takes_over_the_palette_until_escape() {
     let opened = loop {
         renderer.drain_render_events();
         if let Some(message) = messages.try_iter().find_map(|event| match event {
-            AppEvent::Window(_, message @ WindowMessage::OpenInputTab { .. }) => Some(message),
-            AppEvent::Window(_, WindowMessage::NewInputTabFailed { error, .. }) => {
+            AppEvent::Window(_, message @ WindowMessage::Tab(TabLifecycleMessage::Open { .. })) => {
+                Some(message)
+            }
+            AppEvent::Window(
+                _,
+                WindowMessage::Tab(TabLifecycleMessage::LaunchFailed { error, .. }),
+            ) => {
                 panic!("could not launch a new tab: {error}");
             }
             _ => None,
@@ -302,12 +336,14 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
     let entries = history41::all_commands(&store).unwrap();
     assert_eq!(entries.len(), 1);
     let preview = super::history_deletion::history_deletion_preview(&store).unwrap();
+    host.set_history_deletion_view(Some(super::state::HistoryDeletionSlot::Opening));
     let stale = host.modals.invalidate_history_lookup();
-    host.render.input_state.lock().history_deletion =
-        Some(crate::window_host::state::HistoryDeletionSlot::Opening);
     open_command_palette(&mut host);
-    host.handle_message(WindowMessage::AllHistoryLoaded(stale, Ok(preview.clone())))
-        .unwrap();
+    host.handle_message(WindowMessage::Command(CommandMessage::AllHistoryLoaded(
+        stale,
+        Ok(preview.clone()),
+    )))
+    .unwrap();
     {
         let state = host.render.input_state.lock();
         assert!(matches!(
@@ -319,11 +355,13 @@ fn a_late_history_reply_cannot_open_over_the_palette() {
     assert_eq!(modal_input_owner(&host), Some(ModalInput::CommandPalette));
 
     close_command_palette(&mut host);
+    host.set_history_deletion_view(Some(super::state::HistoryDeletionSlot::Opening));
     let current = host.modals.invalidate_history_lookup();
-    host.render.input_state.lock().history_deletion =
-        Some(crate::window_host::state::HistoryDeletionSlot::Opening);
-    host.handle_message(WindowMessage::AllHistoryLoaded(current, Ok(preview)))
-        .unwrap();
+    host.handle_message(WindowMessage::Command(CommandMessage::AllHistoryLoaded(
+        current,
+        Ok(preview),
+    )))
+    .unwrap();
     assert!(matches!(
         host.render.input_state.lock().overlays().dialog,
         Some(renderer41::Dialog::HistoryDeletion(_))
@@ -339,10 +377,12 @@ fn a_failed_history_read_keeps_cached_entries_and_delays_retries() {
         limit: 10,
         physical: false,
     };
-    host.handle_message(WindowMessage::RecentHistoryLoaded {
-        key: key.clone(),
-        entries: None,
-    })
+    host.handle_message(WindowMessage::Command(
+        CommandMessage::RecentHistoryLoaded {
+            key: key.clone(),
+            entries: None,
+        },
+    ))
     .unwrap();
     let recent = &host.command.recent_history[&key];
     assert!(recent.entries.is_empty());
@@ -353,29 +393,35 @@ fn a_failed_history_read_keeps_cached_entries_and_delays_retries() {
         Some([commands41::HistoryEntry::external("retained")].into()),
         None,
     ] {
-        host.handle_message(WindowMessage::RecentHistoryLoaded {
-            key: key.clone(),
-            entries,
-        })
+        host.handle_message(WindowMessage::Command(
+            CommandMessage::RecentHistoryLoaded {
+                key: key.clone(),
+                entries,
+            },
+        ))
         .unwrap();
     }
     assert_eq!(
         host.command.recent_history[&key].entries[0].command,
         "retained"
     );
-    host.handle_message(WindowMessage::RecentHistoryLoaded {
-        key: key.clone(),
-        entries: Some(Default::default()),
-    })
+    host.handle_message(WindowMessage::Command(
+        CommandMessage::RecentHistoryLoaded {
+            key: key.clone(),
+            entries: Some(Default::default()),
+        },
+    ))
     .unwrap();
     assert!(host.command.recent_history[&key].entries.is_empty());
 
     host.command.recent_history.get_mut(&key).unwrap().load = super::RecentHistoryLoad::Pending;
     host.invalidate_persistent_history();
-    host.handle_message(WindowMessage::RecentHistoryLoaded {
-        key: key.clone(),
-        entries: Some([commands41::HistoryEntry::external("stale")].into()),
-    })
+    host.handle_message(WindowMessage::Command(
+        CommandMessage::RecentHistoryLoaded {
+            key: key.clone(),
+            entries: Some([commands41::HistoryEntry::external("stale")].into()),
+        },
+    ))
     .unwrap();
     let recent = &host.command.recent_history[&key];
     assert!(recent.entries.is_empty());
@@ -547,7 +593,7 @@ fn closing_selected_tabs_drains_their_recordings_and_keeps_other_tabs() {
         }
         renderer.drain_render_events();
         deliver_window_messages(&mut host, &events);
-        super::confirm_recording_close(&mut host);
+        crate::window_host::recording::confirm_recording_close(&mut host);
         assert!(matches!(
             host.modals.recording,
             RecordingModalState::Finishing(_)
@@ -904,20 +950,21 @@ fn terminal_mouse_protocol_ignores_chrome_and_unmatched_releases() {
     {
         let mut state = host.render.input_state.lock();
         state.tab_order = vec![id];
+        state.tab_count = 1;
         state.cell_width = 8;
         state.cell_height = 16;
     }
     host.mouse.pos = (16.0, 2.0);
-    super::handle_mouse_wheel(&mut host, 0.0, -1.0, false);
-    super::handle_mouse_input(&mut host, true, MouseButton::Right, false);
+    crate::window_host::mouse::handle_mouse_wheel(&mut host, 0.0, -1.0, false);
+    crate::window_host::mouse::handle_mouse_input(&mut host, true, MouseButton::Right, false);
     host.mouse.pos = (16.0, 32.0);
-    super::handle_mouse_input(&mut host, false, MouseButton::Right, false);
+    crate::window_host::mouse::handle_mouse_input(&mut host, false, MouseButton::Right, false);
     let writer = &mut host.input.endpoints.get_mut(&id).unwrap().writer;
     writer.write(b"marker").unwrap();
     assert_eq!(read_pty_until(&mut reader, b"marker", timeout), b"marker");
 
-    super::update_tab_context_menu(&host.render, None);
-    super::handle_mouse_wheel(&mut host, 0.0, -1.0, false);
+    crate::window_host::interaction::update_tab_context_menu(&host.render, None);
+    crate::window_host::mouse::handle_mouse_wheel(&mut host, 0.0, -1.0, false);
     host.input
         .endpoints
         .get_mut(&id)
@@ -945,6 +992,7 @@ fn outside_middle_press_dismisses_tab_menu_without_reporting_the_click() {
     {
         let mut state = host.render.input_state.lock();
         state.tab_order = vec![id];
+        state.tab_count = 1;
         state.cell_width = 8;
         state.cell_height = 16;
         state.tab_context_menu = Some(renderer41::TabContextMenu {
@@ -1413,7 +1461,8 @@ fn session_stops_posting_startup_redraws_at_gpu_handoff() {
 
     let (release, tabs) = std::sync::mpsc::sync_channel(1);
     host.startup.release_tx = Some(release);
-    host.handle_message(WindowMessage::TakeStartupTabs).unwrap();
+    host.handle_message(WindowMessage::Surface(SurfaceMessage::TakeStartupTabs))
+        .unwrap();
     assert!(tabs.try_recv().unwrap().is_empty());
 
     for _ in 0..3 {
@@ -1424,15 +1473,17 @@ fn session_stops_posting_startup_redraws_at_gpu_handoff() {
             .try_iter()
             .filter(|event| matches!(
                 event,
-                AppEvent::Window(_, WindowMessage::RequestStartupRedraw)
+                AppEvent::Window(_, WindowMessage::Software(SoftwareMessage::RequestRedraw))
             ))
             .count(),
         3
     );
 
     let (reply, released) = std::sync::mpsc::sync_channel(1);
-    host.handle_message(WindowMessage::ReleaseStartupSurface { reply })
-        .unwrap();
+    host.handle_message(WindowMessage::Surface(SurfaceMessage::ReleaseStartup {
+        reply,
+    }))
+    .unwrap();
     assert_eq!(released.try_recv(), Ok(()));
     for _ in 0..3 {
         notify_snapshot_ready(&route.view.lock());

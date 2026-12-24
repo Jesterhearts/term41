@@ -4,6 +4,7 @@ use winit::event::ElementState;
 use winit::event::WindowEvent;
 use winit::keyboard::PhysicalKey;
 
+use super::sizing::request_window_size_for_tab;
 use crate::renderer::RenderEvent;
 use crate::renderer::TabReorderDestination;
 use crate::window_host::ImeOwner;
@@ -12,18 +13,78 @@ use crate::window_host::NewTabEvent;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
 use crate::window_host::actions::launch_from_endpoint;
-use crate::window_host::discard_tab_permissions;
+use crate::window_host::command_runtime::refresh_command_editor_view;
 use crate::window_host::input::report_terminal_focus;
 use crate::window_host::input::resolve_input_target;
+use crate::window_host::interaction::InteractionResetScope;
 use crate::window_host::interaction::PtyWriteKind;
-use crate::window_host::interaction::show_pty_write_error;
-use crate::window_host::refresh_command_editor_view;
-use crate::window_host::request_window_size_for_tab;
-use crate::window_host::send;
-use crate::window_host::show_toast;
-use crate::window_host::update_preedit;
+use crate::window_host::interaction::send;
+use crate::window_host::interaction::show_toast;
+use crate::window_host::permissions::discard_tab_permissions;
+use crate::window_host::state::TabLifecycleMessage;
 
 impl WindowHost {
+    pub(in crate::window_host) fn handle_tab_lifecycle_message(
+        &mut self,
+        message: TabLifecycleMessage,
+    ) {
+        match message {
+            TabLifecycleMessage::Open {
+                focus_request,
+                tab_id,
+                endpoint,
+                start_terminal,
+            } => {
+                self.input.endpoints.insert(tab_id, *endpoint);
+                self.update_monitor_size(true);
+                let input = self.finish_tab_focus(focus_request, Some(tab_id));
+                sync_tab_visibility(&self.input, tab_id);
+                if let Err(error) = start_terminal.start() {
+                    self.handle_tab_launch_failure(
+                        "Could not start terminal",
+                        crate::session::LaunchFailure::PossiblyStarted(error.to_string()),
+                        input,
+                    );
+                    // The renderer must see replacement requests before the
+                    // failed tab is removed, which can leave the window empty.
+                    send(&self.render, RenderEvent::DiscardFailedTab(tab_id));
+                    return;
+                }
+                self.replay_pending_tab_input(tab_id, input);
+            }
+            TabLifecycleMessage::Remove(tab_id) => {
+                self.take_input_endpoint(tab_id);
+            }
+            TabLifecycleMessage::SetActive {
+                tab_id,
+                focus_request,
+            } => {
+                if let Some(focus_request) = focus_request {
+                    let should_fit = self.input.pending_tab_focus == Some(focus_request)
+                        && self.input.active_tab == tab_id;
+                    self.finish_tab_focus(focus_request, tab_id);
+                    if should_fit && let Some(id) = tab_id {
+                        request_window_size_for_tab(self, id);
+                    }
+                } else if self.input.pending_tab_focus.is_none() {
+                    activate_input_tab(self, tab_id);
+                }
+            }
+            TabLifecycleMessage::LaunchFailed {
+                focus_request,
+                tab_id,
+                error,
+            } => {
+                let input = self.finish_tab_focus(focus_request, tab_id);
+                self.handle_tab_launch_failure("Could not open tab", error, input);
+                send(
+                    &self.render,
+                    RenderEvent::TabLaunchFailureHandled(focus_request),
+                );
+            }
+        }
+    }
+
     pub(super) fn begin_tab_focus(&mut self) -> u64 {
         let mut state = self.render.input_state.lock();
         state.tab_focus_generation += 1;
@@ -194,9 +255,16 @@ impl WindowHost {
         // Denial can send a Kitty reply to the child before the endpoint moves.
         discard_tab_permissions(self, tab_id);
         let mut endpoint = self.input.endpoints.remove(&tab_id);
+        if self.input.reset_job_watches
+            && let Some(watch) = endpoint
+                .as_mut()
+                .and_then(|endpoint| endpoint.job_watch.as_mut())
+        {
+            *watch = Default::default();
+        }
         self.input.closing_tabs.remove(&tab_id);
         if self.input.active_tab == Some(tab_id) {
-            crate::window_host::cancel_overlay_mouse_press(&mut self.mouse);
+            crate::window_host::mouse::cancel_overlay_mouse_press(&mut self.mouse);
         }
         self.keyboard
             .local_keys
@@ -206,35 +274,24 @@ impl WindowHost {
         if cancel_preedit {
             self.keyboard.ime_owner = Some(ImeOwner::Canceled);
         }
-        let cancel_recording = matches!(
-            self.modals.recording,
-            crate::window_host::recording::RecordingModalState::PendingStart { tab_id: owner, .. } if owner == tab_id
-        );
+        let (picker_closed, cancel_recording) = self.modals.on_tab_removed(tab_id);
         if self.input.window_focused
             && self.input.active_tab == Some(tab_id)
             && let Some(endpoint) = endpoint.as_mut()
             && let Err(error) = report_terminal_focus(endpoint, false, Instant::now())
         {
-            show_pty_write_error(self, error, PtyWriteKind::Reply);
+            self.show_pty_write_error(error, PtyWriteKind::Reply);
         }
-        let picker_closed = self
-            .modals
-            .window_picker
-            .take_if(|picker| picker.tab_id() == tab_id)
-            .is_some();
         let (dismissed_overlay, dismissed_gutter) = {
             let mut state = self.render.input_state.lock();
             state.command_editor_views.remove(&tab_id);
             let menu = state.tab_context_menu.take_if(|menu| menu.tab_id == tab_id);
-            if picker_closed {
-                state.window_picker = None;
-            }
             let gutter = state.gutter_popup.take_if(|popup| popup.tab_id == tab_id);
             if cancel_preedit {
                 state.preedit = None;
             }
             (
-                menu.is_some() || picker_closed || gutter.is_some() || cancel_preedit,
+                menu.is_some() || gutter.is_some() || cancel_preedit,
                 gutter.is_some(),
             )
         };
@@ -243,13 +300,13 @@ impl WindowHost {
         }
         self.startup.tabs.retain(|tab| tab.id != tab_id);
         if cancel_recording {
-            crate::window_host::dismiss_recording_popup(self);
+            crate::window_host::recording::dismiss_recording_popup(self);
         } else if dismissed_overlay {
-            crate::window_host::cancel_overlay_mouse_press(&mut self.mouse);
+            crate::window_host::mouse::cancel_overlay_mouse_press(&mut self.mouse);
             self.notify_interaction_changed();
         }
-        if cancel_recording || picker_closed {
-            crate::window_host::advance_pending_modals(self);
+        if picker_closed {
+            self.dismiss_window_picker_view();
         }
         endpoint
     }
@@ -357,30 +414,20 @@ pub(super) fn set_input_tab(
     });
     if previous != tab_id {
         crate::window_host::paste::note_input_after_paste(host);
-        crate::window_host::cancel_history_lookup(host);
-        crate::window_host::cancel_overlay_mouse_press(&mut host.mouse);
-        crate::window_host::close_gutter_popup(&host.render, &host.input);
-        crate::window_host::stop_selection_drag(&mut host.mouse);
-        host.mouse.last_motion_position = None;
-        host.mouse.wheel.reset();
-        host.mouse.last_click_cell = None;
-        host.mouse.last_click_time = None;
+        host.reset_transient_interaction(InteractionResetScope::TabSwitch);
         if matches!(
             host.modals.recording,
             crate::window_host::recording::RecordingModalState::PendingStart { .. }
         ) {
-            crate::window_host::dismiss_recording_popup(host);
+            crate::window_host::recording::dismiss_recording_popup(host);
         }
     }
     host.input.active_tab = tab_id;
     if previous != tab_id {
         crate::window_host::mouse::update_pointer(host);
-        if host.keyboard.ime_owner.is_some() {
-            if matches!(host.keyboard.ime_owner, Some(ImeOwner::Tab { tab, .. }) if Some(tab) != tab_id)
-            {
-                host.keyboard.ime_owner = Some(ImeOwner::Canceled);
-            }
-            update_preedit(host, None);
+        if matches!(host.keyboard.ime_owner, Some(ImeOwner::Tab { tab, .. }) if Some(tab) != tab_id)
+        {
+            host.keyboard.ime_owner = Some(ImeOwner::Canceled);
         }
         if host.input.window_focused {
             report_tab_focus(host, previous, false);
@@ -522,6 +569,7 @@ pub(super) fn set_window_focus(
 ) {
     if host.input.window_focused != focused {
         host.input.window_focused = focused;
+        host.input.reset_job_watches |= focused;
         let active_tab = host.input.active_tab;
         report_tab_focus(host, active_tab, focused);
     }
@@ -535,7 +583,7 @@ pub(super) fn report_tab_focus(
     if let Some(endpoint) = tab_id.and_then(|id| host.input.endpoints.get_mut(&id))
         && let Err(error) = report_terminal_focus(endpoint, focused, Instant::now())
     {
-        show_pty_write_error(host, error, PtyWriteKind::Reply);
+        host.show_pty_write_error(error, PtyWriteKind::Reply);
     }
 }
 

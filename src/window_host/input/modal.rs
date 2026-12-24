@@ -1,33 +1,32 @@
-use unicode_segmentation::UnicodeSegmentation;
 use winit::keyboard::Key;
 use winit::keyboard::ModifiersState;
 use winit::keyboard::NamedKey;
 
 use super::InputSource;
+use super::text_query_edit;
 use crate::window_host as host;
 use crate::window_host::ModalInput;
 use crate::window_host::PermissionDecision;
 use crate::window_host::PermissionRequest;
 use crate::window_host::TabId;
 use crate::window_host::WindowHost;
-use crate::window_host::accept_command_palette_selection;
 use crate::window_host::actions::dispatch_action;
-use crate::window_host::cancel_confirmation;
-use crate::window_host::close_command_palette;
-use crate::window_host::close_history_deletion;
-use crate::window_host::command_palette_is_open;
-use crate::window_host::complete_host_command_palette_selection;
-use crate::window_host::confirm_dialog;
-use crate::window_host::delete_displayed_history_entries;
+use crate::window_host::command_palette::accept_command_palette_selection;
+use crate::window_host::command_palette::close_command_palette;
+use crate::window_host::command_palette::complete_host_command_palette_selection;
+use crate::window_host::command_palette::move_host_command_palette_selection;
+use crate::window_host::command_palette::update_command_palette_query;
 use crate::window_host::history_actions::HistoryDeletionScroll;
-use crate::window_host::move_host_command_palette_selection;
-use crate::window_host::permission_key_decision;
+use crate::window_host::history_actions::close_history_deletion;
+use crate::window_host::history_actions::delete_displayed_history_entries;
+use crate::window_host::history_actions::scroll_host_history_deletion;
+use crate::window_host::history_actions::update_history_deletion_query;
+use crate::window_host::modals::cancel_confirmation;
+use crate::window_host::modals::confirm_dialog;
+use crate::window_host::permissions::permission_key_decision;
+use crate::window_host::permissions::settle_permission_modal;
 use crate::window_host::plain_control_character_key;
 use crate::window_host::recording::handle_recording_popup_key;
-use crate::window_host::scroll_host_history_deletion;
-use crate::window_host::settle_permission_modal;
-use crate::window_host::update_command_palette_query;
-use crate::window_host::update_history_deletion_query;
 
 pub(super) fn handle_modal_input(
     host: &mut WindowHost,
@@ -120,7 +119,7 @@ pub(super) fn handle_history_deletion_key(
     key: &Key,
     modifiers: ModifiersState,
 ) -> bool {
-    if host::history_deletion_is_opening(host) {
+    if crate::window_host::history_actions::history_deletion_is_opening(host) {
         if *key == Key::Named(NamedKey::Escape) {
             close_history_deletion(host);
         }
@@ -161,7 +160,7 @@ pub(super) fn handle_history_deletion_key(
             scroll_host_history_deletion(host, HistoryDeletionScroll::Page { forward: true })
         }
         _ => {
-            if let Some(edit) = query_edit(key, modifiers) {
+            if let Some(edit) = text_query_edit(key, modifiers, true) {
                 update_history_deletion_query(host, |query| edit.apply(query));
             }
         }
@@ -175,7 +174,7 @@ pub(crate) fn handle_command_palette_key(
     key: &Key,
     modifiers: ModifiersState,
 ) -> bool {
-    if !command_palette_is_open(&host.render) {
+    if host.modals.command_palette.is_none() {
         return false;
     }
 
@@ -200,7 +199,7 @@ pub(crate) fn handle_command_palette_key(
             accept_command_palette_selection(host)
         }
         _ => {
-            if let Some(edit) = query_edit(key, modifiers) {
+            if let Some(edit) = text_query_edit(key, modifiers, true) {
                 update_command_palette_query(host, |query| edit.apply(query));
             }
             None
@@ -209,58 +208,13 @@ pub(crate) fn handle_command_palette_key(
 
     if let Some(invocation) = action {
         dispatch_action(host, invocation, tab_id);
-        host::advance_pending_modals(host);
     }
     true
 }
 
 fn visible_command_palette_selection(host: &WindowHost) -> bool {
-    let state = host.render.input_state.lock();
-    let geometry = host::LayoutMetrics::from(&*state).palette_geometry(host.metrics.window_size);
-    state.command_palette.as_ref().is_some_and(|view| {
-        renderer41::overlay::command_palette_can_accept(
-            view,
-            geometry.cell,
-            geometry.surface,
-            geometry.tab_bar_h,
-        )
-    })
-}
-
-enum QueryEdit<'a> {
-    Backspace,
-    Append(&'a str),
-}
-
-impl QueryEdit<'_> {
-    fn apply(
-        self,
-        query: &mut String,
-    ) {
-        match self {
-            Self::Append(text) => query.push_str(text),
-            Self::Backspace => {
-                if let Some((start, _)) = query.grapheme_indices(true).next_back() {
-                    query.truncate(start);
-                }
-            }
-        }
-    }
-}
-
-fn query_edit(
-    key: &Key,
-    modifiers: ModifiersState,
-) -> Option<QueryEdit<'_>> {
-    if *key == Key::Named(NamedKey::Backspace) {
-        return Some(QueryEdit::Backspace);
-    }
-    if modifiers.intersects(ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SUPER) {
-        return None;
-    }
-    match key {
-        Key::Named(NamedKey::Space) => Some(QueryEdit::Append(" ")),
-        Key::Character(text) => Some(QueryEdit::Append(text)),
-        _ => None,
-    }
+    super::super::command_palette::palette_can_accept(
+        host,
+        super::super::command_palette::PaletteOverlay::Command,
+    )
 }

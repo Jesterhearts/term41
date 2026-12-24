@@ -13,7 +13,8 @@ use commands41::PathCompletionSource;
 use super::TabId;
 use super::WindowHost;
 use super::WindowMessage;
-use super::refresh_command_editor_view;
+use crate::window_host::CommandMessage;
+use crate::window_host::command_runtime::refresh_command_editor_view;
 
 pub(super) fn path_completion_request(
     host: &WindowHost,
@@ -286,11 +287,13 @@ pub(super) fn start_path_completion(
         now,
         PathCompletionRequest::scan_until_cached,
         move |tab_id, generation, result| {
-            proxy.send_event(WindowMessage::PathCompletionLoaded {
-                tab_id,
-                generation,
-                result,
-            });
+            proxy.send_event(WindowMessage::Command(
+                CommandMessage::PathCompletionLoaded {
+                    tab_id,
+                    generation,
+                    result,
+                },
+            ));
         },
     ) {
         warn!("could not start path completion: {error}");
@@ -342,20 +345,20 @@ mod tests {
     use winit::keyboard::ModifiersState;
     use winit::keyboard::NamedKey;
 
-    #[cfg(unix)]
-    use super::super::command_editor_config;
-    #[cfg(unix)]
-    use super::super::command_editor_settings_for_view;
     use super::super::command_editor_view;
-    #[cfg(unix)]
-    use super::super::command_editor_view_context;
-    #[cfg(unix)]
-    use super::super::prepare_command_editor_settings;
     #[cfg(unix)]
     use super::super::test_support::headless_host;
     #[cfg(unix)]
     use super::super::test_support::test_pty;
     use super::*;
+    #[cfg(unix)]
+    use crate::window_host::command_editor::command_editor_view_context;
+    #[cfg(unix)]
+    use crate::window_host::command_runtime::command_editor_config;
+    #[cfg(unix)]
+    use crate::window_host::command_runtime::command_editor_settings_for_view;
+    #[cfg(unix)]
+    use crate::window_host::command_runtime::prepare_command_editor_settings;
     #[cfg(all(test, unix))]
     #[test]
     fn fish_path_completion_uses_the_same_quoting_for_the_scan_and_editor() {
@@ -507,18 +510,20 @@ mod tests {
             match events.recv_timeout(Duration::from_secs(5)).unwrap() {
                 crate::app_events::AppEvent::Window(
                     _,
-                    WindowMessage::CommandCatalogLoaded(loaded),
+                    WindowMessage::Command(CommandMessage::CatalogLoaded(loaded)),
                 ) => {
                     catalog = Some(loaded);
                 }
                 crate::app_events::AppEvent::Window(
                     _,
-                    WindowMessage::RecentHistoryLoaded { key, entries },
+                    WindowMessage::Command(CommandMessage::RecentHistoryLoaded { key, entries }),
                 ) => {
                     assert_eq!(key.cwd, first);
                     assert!(key.physical);
-                    host.handle_message(WindowMessage::RecentHistoryLoaded { key, entries })
-                        .unwrap();
+                    host.handle_message(WindowMessage::Command(
+                        CommandMessage::RecentHistoryLoaded { key, entries },
+                    ))
+                    .unwrap();
                 }
                 _ => panic!("expected a command catalog or history result"),
             }
@@ -526,8 +531,10 @@ mod tests {
         let catalog = catalog.unwrap();
         assert!(catalog.names().iter().any(|name| name == "tool-one"));
         assert!(!catalog.names().iter().any(|name| name == "tool-two"));
-        host.handle_message(WindowMessage::CommandCatalogLoaded(catalog))
-            .unwrap();
+        host.handle_message(WindowMessage::Command(CommandMessage::CatalogLoaded(
+            catalog,
+        )))
+        .unwrap();
         let cached =
             prepare_command_editor_settings(&mut host, id, &config, context, false).unwrap();
         assert!(cached.command_words.iter().any(|name| name == "tool-one"));

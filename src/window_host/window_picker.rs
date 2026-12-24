@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use winit::event::MouseButton;
 use winit::keyboard::Key;
 use winit::keyboard::NamedKey;
@@ -7,9 +5,10 @@ use winit::keyboard::NamedKey;
 use super::TabDestination;
 use super::TabId;
 use super::WindowHost;
-use super::interaction::advance_pending_modals;
-use super::interaction::layout_snapshot;
-use super::interaction::prepare_modal_open;
+use super::command_palette::PaletteClick;
+use super::command_palette::PaletteOverlay;
+use super::command_palette::palette_can_accept;
+use super::command_palette::palette_click;
 use crate::app_events::WindowAddress;
 use crate::app_events::WindowLifecycleEvent;
 
@@ -46,60 +45,36 @@ pub(crate) fn open_window_picker(
     id: TabId,
     windows: Vec<(WindowAddress, String)>,
 ) {
-    prepare_modal_open(host);
     host.modals.command_palette = None;
     host.modals.window_picker = Some(WindowPicker {
         id,
         windows,
         selected: 0,
     });
-    host.render.input_state.lock().command_palette = None;
     publish_window_picker(host);
 }
 
 pub(super) fn publish_window_picker(host: &mut WindowHost) {
-    let view = host
-        .modals
-        .window_picker
-        .as_ref()
-        .map(|picker| Arc::new(picker.render_view()));
-    host.render.input_state.lock().window_picker = view;
-    super::cancel_overlay_mouse_press(&mut host.mouse);
-    host.notify_interaction_changed();
+    host.sync_window_picker_view();
 }
 
 pub(crate) fn handle_window_picker_key(
     host: &mut WindowHost,
     key: &Key,
 ) -> bool {
-    let Some(picker) = host.modals.window_picker.as_mut() else {
+    let Some(picker) = host.modals.window_picker.as_ref() else {
         return false;
     };
     match key {
         Key::Named(NamedKey::Escape) => finish_window_picker(host, None),
         Key::Named(NamedKey::Enter) => {
-            let geometry = layout_snapshot(&host.render).palette_geometry(host.metrics.window_size);
-            let can_accept = host
-                .render
-                .input_state
-                .lock()
-                .window_picker
-                .as_ref()
-                .is_some_and(|view| {
-                    renderer41::overlay::command_palette_can_accept(
-                        view,
-                        geometry.cell,
-                        geometry.surface,
-                        geometry.tab_bar_h,
-                    )
-                });
-            if can_accept {
-                let selected = picker.selected;
-                finish_window_picker(host, Some(selected));
+            if palette_can_accept(host, PaletteOverlay::WindowPicker) {
+                finish_window_picker(host, Some(picker.selected));
             }
         }
         Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown | NamedKey::Tab)
-            if picker.windows.len() > 1 =>
+            if let Some(picker) = host.modals.window_picker.as_mut()
+                && picker.windows.len() > 1 =>
         {
             let step = if *key == Key::Named(NamedKey::ArrowUp) {
                 picker.windows.len() - 1
@@ -119,27 +94,18 @@ pub(crate) fn handle_window_picker_mouse(
     pressed: bool,
     button: MouseButton,
 ) -> bool {
-    if host.modals.window_picker.is_none() {
+    let Some(picker) = host.modals.window_picker.as_ref() else {
         return false;
-    }
-    if pressed && button == MouseButton::Left {
-        let geometry = layout_snapshot(&host.render).palette_geometry(host.metrics.window_size);
-        let selected = host
-            .render
-            .input_state
-            .lock()
-            .window_picker
-            .as_ref()
-            .and_then(|view| {
-                renderer41::overlay::command_palette_row_at(
-                    view,
-                    geometry.cell,
-                    geometry.surface,
-                    geometry.tab_bar_h,
-                    (host.mouse.pos.0 as f32, host.mouse.pos.1 as f32),
-                )
-            });
-        finish_window_picker(host, selected);
+    };
+    let destinations = picker.windows.len();
+    if button == MouseButton::Left {
+        match palette_click(host, PaletteOverlay::WindowPicker, pressed) {
+            Some(PaletteClick::OutsidePress) => finish_window_picker(host, None),
+            Some(PaletteClick::Row(row)) if row < destinations => {
+                finish_window_picker(host, Some(row));
+            }
+            _ => {}
+        }
     }
     true
 }
@@ -148,7 +114,9 @@ fn finish_window_picker(
     host: &mut WindowHost,
     selected: Option<usize>,
 ) {
-    let picker = host.modals.window_picker.take().unwrap();
+    let Some(picker) = host.modals.window_picker.take() else {
+        return;
+    };
     if let Some(&(window, _)) = selected.and_then(|selected| picker.windows.get(selected)) {
         host.render
             .event_proxy
@@ -160,8 +128,7 @@ fn finish_window_picker(
                 },
             ));
     }
-    publish_window_picker(host);
-    advance_pending_modals(host);
+    host.dismiss_window_picker_view();
 }
 
 #[cfg(test)]
@@ -170,6 +137,7 @@ fn enter_only_moves_the_tab_when_a_destination_is_visible() {
     let (mut host, events) = super::test_support::headless_host();
     host.render.input_state.lock().cell_width = 8;
     host.render.input_state.lock().cell_height = 16;
+    host.render.input_state.lock().tab_count = 1;
     let window = host.render.event_proxy.address();
     open_window_picker(&mut host, TabId(1), vec![(window, "Other window".into())]);
     let tab_bar = renderer41::layout::tab_bar_height(16);
@@ -192,4 +160,106 @@ fn enter_only_moves_the_tab_when_a_destination_is_visible() {
             WindowLifecycleEvent::MoveTab(..)
         ))
     ));
+}
+
+#[cfg(test)]
+#[test]
+fn outside_click_dismisses_the_picker_even_without_destinations() {
+    use super::mouse::handle_cursor_moved;
+    use super::mouse::handle_mouse_input;
+
+    let (mut host, events) = super::test_support::headless_host();
+    let tab = TabId(1);
+    host.input.active_tab = Some(tab);
+    host.metrics.window_size = (360, 240);
+    {
+        let mut state = host.render.input_state.lock();
+        state.cell_width = 8;
+        state.cell_height = 16;
+        state.tab_count = 1;
+    }
+    let window = host.render.event_proxy.address();
+    let row = f64::from(renderer41::layout::tab_bar_height(16)) + 5.0 * 16.0 + 1.0;
+    for windows in [vec![(window, "Other window".into())], Vec::new()] {
+        open_window_picker(&mut host, tab, windows);
+        handle_cursor_moved(&mut host, 180.0, row - 16.0, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert!(host.modals.window_picker.is_some());
+        assert!(events.try_recv().is_err());
+
+        handle_cursor_moved(&mut host, 5.0, row, false);
+        handle_mouse_input(&mut host, true, MouseButton::Left, false);
+        assert!(host.modals.window_picker.is_none());
+        assert!(host.render.input_state.lock().window_picker.is_none());
+        handle_mouse_input(&mut host, false, MouseButton::Left, false);
+        assert!(events.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn picker_moves_only_when_a_press_and_release_hit_the_same_row() {
+    use winit::event::WindowEvent;
+
+    use super::mouse::handle_cursor_moved;
+    use super::mouse::handle_mouse_input;
+
+    let (mut host, events) = super::test_support::headless_host();
+    let tab = TabId(1);
+    host.input.active_tab = Some(tab);
+    host.metrics.window_size = (360, 240);
+    {
+        let mut state = host.render.input_state.lock();
+        state.cell_width = 8;
+        state.cell_height = 16;
+        state.tab_count = 1;
+    }
+    let window = host.render.event_proxy.address();
+    let other_window = WindowAddress {
+        generation: window.generation.wrapping_add(1),
+        ..window
+    };
+    open_window_picker(
+        &mut host,
+        tab,
+        vec![(window, "First".into()), (other_window, "Second".into())],
+    );
+    let bar = f64::from(renderer41::layout::tab_bar_height(16));
+    let first = bar + 5.0 * 16.0 + 1.0;
+    let second = first + 16.0;
+
+    handle_cursor_moved(&mut host, 180.0, first, false);
+    handle_mouse_input(&mut host, true, MouseButton::Left, false);
+    assert!(events.try_recv().is_err());
+    handle_cursor_moved(&mut host, 180.0, second, false);
+    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    assert!(events.try_recv().is_err());
+
+    handle_mouse_input(&mut host, true, MouseButton::Left, false);
+    handle_cursor_moved(&mut host, 5.0, second, false);
+    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    assert!(host.modals.window_picker.is_some());
+    assert!(events.try_recv().is_err());
+
+    handle_cursor_moved(&mut host, 180.0, second, false);
+    handle_mouse_input(&mut host, true, MouseButton::Left, false);
+    host.handle_window_event(
+        WindowEvent::CursorLeft {
+            device_id: winit::event::DeviceId::dummy(),
+        },
+        false,
+    );
+    handle_cursor_moved(&mut host, 180.0, second, false);
+    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    assert!(events.try_recv().is_err());
+
+    handle_mouse_input(&mut host, true, MouseButton::Left, false);
+    assert!(events.try_recv().is_err());
+    handle_mouse_input(&mut host, false, MouseButton::Left, false);
+    assert!(
+        matches!(events.try_recv(), Ok(crate::app_events::AppEvent::WindowLifecycle(
+        _, WindowLifecycleEvent::MoveTab(id, TabDestination::Existing { window: destination, .. })
+    )) if id == tab && destination == other_window)
+    );
 }
