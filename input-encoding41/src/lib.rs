@@ -12,6 +12,8 @@ pub use kitty::KittyKeyIdentity;
 pub use kitty::kitty_encode_ime_commit;
 pub use kitty::kitty_encode_input;
 pub use kitty::kitty_encode_press;
+pub use kitty::kitty_encode_release;
+pub use kitty::kitty_encode_repeat;
 pub use legacy::function_key_tilde_code;
 pub use legacy::legacy_control_byte;
 pub use legacy::legacy_encode_key;
@@ -22,7 +24,8 @@ pub use shortcuts::latin_shortcut_letter;
 use vte_mode41::C1Mode;
 use vte_mode41::KeyboardModes;
 
-/// Encode a normalized event using the active keyboard protocol.
+/// Encode an isolated event using the active keyboard protocol.
+/// Use [`encode_tracked_key_event`] for a stream of key presses and releases.
 pub fn encode_key_event(
     input: KittyInput<'_>,
     modes: &KeyboardModes,
@@ -30,6 +33,35 @@ pub fn encode_key_event(
     if !modes.vt52
         && let Some(bytes) = kitty_encode_input(input, modes.kitty, modes.c1)
     {
+        return Some(bytes);
+    }
+    legacy_encode_key(input, modes)
+}
+
+/// Encode an event and update the press identity for this physical key.
+/// Callers must keep a separate identity per held key and send any returned
+/// bytes.
+pub fn encode_tracked_key_event(
+    input: KittyInput<'_>,
+    modes: &KeyboardModes,
+    press: &mut Option<KittyKeyIdentity>,
+) -> Option<Vec<u8>> {
+    let encoded = match input.event_type {
+        KittyKeyEventType::Press => {
+            *press = None;
+            if modes.vt52 {
+                None
+            } else {
+                kitty_encode_press(input, modes.kitty, modes.c1)
+            }
+        }
+        KittyKeyEventType::Repeat => kitty_encode_repeat(input, *press, modes),
+        KittyKeyEventType::Release => {
+            return kitty_encode_release(press.take()?, input.modifiers, input.lock_keys, modes);
+        }
+    };
+    if let Some((bytes, new_identity)) = encoded {
+        *press = new_identity.or(*press);
         return Some(bytes);
     }
     legacy_encode_key(input, modes)
@@ -115,5 +147,59 @@ mod tests {
             encode_key_event(press, &terminal.inner.keyboard_modes()).unwrap(),
             b"\t"
         );
+    }
+
+    #[test]
+    fn tracked_press_releases_with_the_current_modifiers_in_either_order() {
+        let mut terminal = TestTerm::new_80x24();
+        terminal.process(b"\x1b[>3u");
+        let modes = terminal.inner.keyboard_modes();
+        let key = Key::Character("a".into());
+        let input = KittyInput {
+            key: &key,
+            key_without_modifiers: &key,
+            text: Some("a"),
+            physical: PhysicalKey::Code(KeyCode::KeyA),
+            location: KeyLocation::Standard,
+            modifiers: ModifiersState::CONTROL,
+            lock_keys: KittyKeys::empty(),
+            event_type: KittyKeyEventType::Press,
+        };
+        for (modifiers, expected) in [
+            (ModifiersState::empty(), b"\x1b[97;1:3u"),
+            (ModifiersState::CONTROL, b"\x1b[97;5:3u"),
+        ] {
+            let mut press = None;
+            assert_eq!(
+                encode_tracked_key_event(input, &modes, &mut press).unwrap(),
+                b"\x1b[97;5:1u"
+            );
+            let release = KittyInput {
+                modifiers,
+                event_type: KittyKeyEventType::Release,
+                ..input
+            };
+            assert_eq!(
+                encode_tracked_key_event(release, &modes, &mut press).unwrap(),
+                expected
+            );
+            assert!(encode_tracked_key_event(release, &modes, &mut press).is_none());
+        }
+
+        let mut press = None;
+        let plain = KittyInput {
+            modifiers: ModifiersState::empty(),
+            ..input
+        };
+        assert_eq!(
+            encode_tracked_key_event(plain, &modes, &mut press).unwrap(),
+            b"a"
+        );
+        assert!(press.is_none());
+        let release = KittyInput {
+            event_type: KittyKeyEventType::Release,
+            ..input
+        };
+        assert!(encode_tracked_key_event(release, &modes, &mut press).is_none());
     }
 }

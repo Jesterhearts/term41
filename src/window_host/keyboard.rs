@@ -1,10 +1,11 @@
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use input_encoding41::KittyInput;
 use input_encoding41::KittyKeyEventType;
 use input_encoding41::KittyKeyIdentity;
 use input_encoding41::kitty_encode_press;
+use input_encoding41::kitty_encode_release;
+use input_encoding41::kitty_encode_repeat;
 use input_encoding41::legacy_control_byte;
 use input_encoding41::legacy_encode_key;
 use pty_pipe41::InputDelivery;
@@ -47,7 +48,7 @@ pub(super) fn forward_key_press(
         return;
     };
     let physical = event.physical;
-    let modifiers = host.keyboard.modifiers;
+    let modifiers = effective_keyboard_modifiers(&host.keyboard);
     if let Some(selector) = dec_udk_selector(event.key, modifiers) {
         let bytes = target.terminal.lock().user_defined_key(selector);
         if let Some(bytes) = bytes {
@@ -99,7 +100,7 @@ pub(super) fn forward_key_press(
 
     let legacy_input = desktop_legacy_input(event, native_key.as_ref(), &host.keyboard);
     let ctrl_c_started = (cfg!(feature = "testonly-perf-ctrl-c")
-        && !target.route.output_drained.load(Ordering::Acquire)
+        && target.route.output_end.get().is_none()
         && legacy_input.modifiers.control_key()
         && legacy_control_byte(key, physical) == Some(0x03))
     .then(Instant::now);
@@ -270,18 +271,14 @@ pub(crate) fn handle_key_release(
         return;
     };
     let modes = target.terminal.lock().keyboard_modes();
-    if modes.vt52
-        || !modes
-            .kitty
-            .contains(terminal41::KittyFlags::REPORT_EVENT_TYPES)
-    {
-        return;
-    }
     let mut modifiers = kitty_event_modifiers(&key, &host.keyboard);
     if native_option {
         modifiers.remove(ModifiersState::ALT);
     }
-    let bytes = identity.release(modifiers, host.keyboard.lock_keys, modes.kitty, modes.c1);
+    let Some(bytes) = kitty_encode_release(identity, modifiers, host.keyboard.lock_keys, &modes)
+    else {
+        return;
+    };
     if let Err(error) =
         target
             .writer
@@ -342,40 +339,33 @@ pub(super) fn forward_recorded_repeat(
             } else {
                 event
             };
-            let encoded = if modes.vt52 {
-                None
-            } else if modes
-                .kitty
-                .contains(terminal41::KittyFlags::REPORT_EVENT_TYPES)
-                && let Some((identity, _)) = &forwarded.release
+            let identity = forwarded.release.as_ref().map(|(identity, _)| *identity);
+            if identity.is_some()
+                && *native_option
+                && modes
+                    .kitty
+                    .contains(terminal41::KittyFlags::REPORT_EVENT_TYPES)
             {
-                if *native_option {
-                    kitty_input.modifiers.remove(ModifiersState::ALT);
+                kitty_input.modifiers.remove(ModifiersState::ALT);
+            }
+            let encoded = match kitty_encode_repeat(kitty_input, identity, &modes) {
+                Some((bytes, Some(identity))) => {
+                    let press = TerminalPress {
+                        encoding: ForwardedKeyEncoding::Terminal {
+                            key: press_key.clone(),
+                            key_without_modifiers: key_without_modifiers.clone(),
+                            location: *location,
+                            native_option: native_key.is_some(),
+                        },
+                        release: Some(identity),
+                        interrupt: false,
+                        ctrl_c_started: None,
+                    };
+                    deliver_press(host, tab_id, physical, bytes, Some(press));
+                    return;
                 }
-                Some(identity.repeat(kitty_input, modes.kitty, modes.c1))
-            } else {
-                // A repeat can enter Kitty reporting after a raw press if the
-                // modifiers or terminal mode changed while the key was held.
-                kitty_input.event_type = KittyKeyEventType::Press;
-                match kitty_encode_press(kitty_input, modes.kitty, modes.c1) {
-                    Some((bytes, Some(identity))) => {
-                        let press = TerminalPress {
-                            encoding: ForwardedKeyEncoding::Terminal {
-                                key: press_key.clone(),
-                                key_without_modifiers: key_without_modifiers.clone(),
-                                location: *location,
-                                native_option: native_key.is_some(),
-                            },
-                            release: Some(identity),
-                            interrupt: false,
-                            ctrl_c_started: None,
-                        };
-                        deliver_press(host, tab_id, physical, bytes, Some(press));
-                        return;
-                    }
-                    Some((bytes, None)) => Some(bytes),
-                    None => None,
-                }
+                Some((bytes, None)) => Some(bytes),
+                None => None,
             };
             encoded.or_else(|| {
                 legacy_encode_key(
@@ -897,6 +887,79 @@ mod tests {
         assert_eq!(
             capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
             b"\x02\x02b|"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dec_function_keys_use_physical_modifiers_before_window_notifications() {
+        use winit::event::ElementState;
+
+        let (mut host, _) = headless_host();
+        let tab = TabId(1);
+        let mut term = TestTerm::new_80x24();
+        let config = config41::Config {
+            feature_permissions: config41::FeaturePermissions {
+                udks: config41::ProgramAllowlist::AllowAll,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        term.apply_settings((&config).into());
+        term.process(b"\x1bP1;1|17/55444B\x1b\\\x1b[0;3*}");
+        let (_pty, mut reader) = attach_echo_pty(&mut host, tab, term.inner);
+
+        for (function, code, modifier, modifier_code) in [
+            (
+                NamedKey::F1,
+                KeyCode::F1,
+                NamedKey::Shift,
+                KeyCode::ShiftLeft,
+            ),
+            (
+                NamedKey::F2,
+                KeyCode::F2,
+                NamedKey::Control,
+                KeyCode::ControlLeft,
+            ),
+            (NamedKey::F3, KeyCode::F3, NamedKey::Alt, KeyCode::AltLeft),
+            (
+                NamedKey::F4,
+                KeyCode::F4,
+                NamedKey::Super,
+                KeyCode::SuperLeft,
+            ),
+            (
+                NamedKey::F6,
+                KeyCode::F6,
+                NamedKey::Shift,
+                KeyCode::ShiftLeft,
+            ),
+        ] {
+            if function != NamedKey::F6 {
+                press_test_key(&mut host, Key::Named(function), code, false);
+                handle_key_release(&mut host, code.into());
+            }
+            sync_modifier_key_from_keyboard_event(
+                &mut host.keyboard,
+                modifier_code.into(),
+                &Key::Named(modifier),
+                ElementState::Pressed,
+            );
+            press_test_key(&mut host, Key::Named(function), code, false);
+            handle_key_release(&mut host, code.into());
+            sync_modifier_key_from_keyboard_event(
+                &mut host.keyboard,
+                modifier_code.into(),
+                &Key::Named(modifier),
+                ElementState::Released,
+            );
+        }
+
+        let writer = &mut host.input.endpoints.get_mut(&tab).unwrap().writer;
+        assert_eq!(
+            capture_pty_input(writer, &mut reader, Duration::from_secs(5)),
+            b"\x1b[1;2P\x1b[1;5Q\x1b[1;3R\x1bOSUDK|"
         );
     }
 

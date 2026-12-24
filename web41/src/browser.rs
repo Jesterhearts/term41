@@ -1,6 +1,10 @@
+use std::collections::HashMap;
+
 use input_encoding41::KittyInput;
 use input_encoding41::KittyKeyEventType;
-use input_encoding41::encode_key_event;
+use input_encoding41::KittyKeyIdentity;
+use input_encoding41::encode_tracked_key_event;
+use input_encoding41::kitty_encode_release;
 use input_encoding41::legacy_control_byte;
 use terminal41::HostInput;
 use terminal41::HostMouse;
@@ -32,6 +36,8 @@ pub struct BrowserTerminal {
     canvas: HtmlCanvasElement,
     ctx: CanvasRenderingContext2d,
     pixels: CanvasPixels,
+    kitty_presses: HashMap<String, KittyKeyIdentity>,
+    lock_keys: KittyKeys,
 }
 #[wasm_bindgen]
 impl BrowserTerminal {
@@ -49,6 +55,8 @@ impl BrowserTerminal {
             canvas,
             ctx,
             pixels: CanvasPixels::default(),
+            kitty_presses: HashMap::new(),
+            lock_keys: KittyKeys::empty(),
         })
     }
 
@@ -136,8 +144,18 @@ impl BrowserTerminal {
         &mut self,
         focused: bool,
     ) {
-        self.app
-            .host(HostInput::FocusChanged { focused }, Instant::now())
+        let now = Instant::now();
+        if !focused {
+            let modes = self.app.terminal.keyboard_modes();
+            for (_, press) in self.kitty_presses.drain() {
+                if let Some(bytes) =
+                    kitty_encode_release(press, ModifiersState::empty(), self.lock_keys, &modes)
+                {
+                    self.app.input(&bytes, now);
+                }
+            }
+        }
+        self.app.host(HostInput::FocusChanged { focused }, now)
     }
 
     pub fn hidden(
@@ -151,7 +169,24 @@ impl BrowserTerminal {
         &mut self,
         event: KeyboardEvent,
     ) -> bool {
-        let Some(bytes) = encode(&event, &self.app.terminal) else {
+        let code = event.code();
+        let physical = PhysicalKey::from_key_code_attribute_value(&code);
+        self.lock_keys
+            .set(KittyKeys::CAPS_LOCK, event.get_modifier_state("CapsLock"));
+        self.lock_keys
+            .set(KittyKeys::NUM_LOCK, event.get_modifier_state("NumLock"));
+        let mut press = self.kitty_presses.remove(&code);
+        let bytes = encode(
+            &event,
+            &self.app.terminal,
+            physical,
+            self.lock_keys,
+            &mut press,
+        );
+        if let Some(press) = press {
+            self.kitty_presses.insert(code, press);
+        }
+        let Some(bytes) = bytes else {
             return false;
         };
         self.app.input(&bytes, Instant::now());
@@ -237,7 +272,45 @@ impl BrowserTerminal {
 fn encode(
     e: &KeyboardEvent,
     term: &terminal41::Terminal,
+    physical: PhysicalKey,
+    lock_keys: KittyKeys,
+    press: &mut Option<KittyKeyIdentity>,
 ) -> Option<Vec<u8>> {
+    let mut modifiers = ModifiersState::empty();
+    modifiers.set(ModifiersState::SHIFT, e.shift_key());
+    modifiers.set(ModifiersState::ALT, e.alt_key());
+    modifiers.set(ModifiersState::CONTROL, e.ctrl_key());
+    modifiers.set(ModifiersState::SUPER, e.meta_key());
+    let modes = term.keyboard_modes();
+    if e.type_() == "keyup" {
+        return kitty_encode_release(press.take()?, modifiers, lock_keys, &modes);
+    }
+    let (key, base) = logical_keys(e)?;
+    let location = match e.location() {
+        1 => KeyLocation::Left,
+        2 => KeyLocation::Right,
+        3 => KeyLocation::Numpad,
+        _ => KeyLocation::Standard,
+    };
+    let event_type = if e.repeat() {
+        KittyKeyEventType::Repeat
+    } else {
+        KittyKeyEventType::Press
+    };
+    let input = KittyInput {
+        key: &key,
+        key_without_modifiers: &base,
+        text: key.to_text(),
+        physical,
+        location,
+        modifiers,
+        lock_keys,
+        event_type,
+    };
+    encode_tracked_key_event(input, &modes, press)
+}
+
+fn logical_keys(e: &KeyboardEvent) -> Option<(Key, Key)> {
     let key = e.key();
     let named = match key.as_str() {
         "Enter" => NamedKey::Enter,
@@ -273,56 +346,11 @@ fn encode(
         "PageDown" => NamedKey::PageDown,
         _ => {
             let character = character_key(&key)?;
-            return encode_event(
-                e,
-                term,
-                character,
-                Key::Character(key.to_lowercase().into()),
-            );
+            return Some((character, Key::Character(key.to_lowercase().into())));
         }
     };
-    encode_event(e, term, Key::Named(named), Key::Named(named))
+    Some((Key::Named(named), Key::Named(named)))
 }
 fn character_key(text: &str) -> Option<Key> {
     (text.chars().count() == 1).then(|| Key::Character(text.into()))
-}
-fn encode_event(
-    e: &KeyboardEvent,
-    term: &terminal41::Terminal,
-    key: Key,
-    base: Key,
-) -> Option<Vec<u8>> {
-    let physical = PhysicalKey::from_key_code_attribute_value(&e.code());
-    let location = match e.location() {
-        1 => KeyLocation::Left,
-        2 => KeyLocation::Right,
-        3 => KeyLocation::Numpad,
-        _ => KeyLocation::Standard,
-    };
-    let mut modifiers = ModifiersState::empty();
-    modifiers.set(ModifiersState::SHIFT, e.shift_key());
-    modifiers.set(ModifiersState::ALT, e.alt_key());
-    modifiers.set(ModifiersState::CONTROL, e.ctrl_key());
-    modifiers.set(ModifiersState::SUPER, e.meta_key());
-    let mut lock_keys = KittyKeys::empty();
-    lock_keys.set(KittyKeys::CAPS_LOCK, e.get_modifier_state("CapsLock"));
-    lock_keys.set(KittyKeys::NUM_LOCK, e.get_modifier_state("NumLock"));
-    let event_type = if e.type_() == "keyup" {
-        KittyKeyEventType::Release
-    } else if e.repeat() {
-        KittyKeyEventType::Repeat
-    } else {
-        KittyKeyEventType::Press
-    };
-    let input = KittyInput {
-        key: &key,
-        key_without_modifiers: &base,
-        text: key.to_text(),
-        physical,
-        location,
-        modifiers,
-        lock_keys,
-        event_type,
-    };
-    encode_key_event(input, &term.keyboard_modes())
 }

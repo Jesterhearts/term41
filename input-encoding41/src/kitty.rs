@@ -1,4 +1,5 @@
 use vte_mode41::C1Mode;
+use vte_mode41::KeyboardModes;
 use vte_mode41::KittyFlags;
 use vte_mode41::KittyKeys;
 use winit::keyboard::Key;
@@ -94,6 +95,38 @@ pub fn kitty_encode_press(
             .contains(KittyFlags::REPORT_EVENT_TYPES)
             .then_some(identity),
     ))
+}
+
+/// Repeat a reported key, or start reporting with a press if its original
+/// press was sent as raw bytes. Only a new report returns a new identity.
+pub fn kitty_encode_repeat(
+    mut input: KittyInput<'_>,
+    press: Option<KittyKeyIdentity>,
+    modes: &KeyboardModes,
+) -> Option<(Vec<u8>, Option<KittyKeyIdentity>)> {
+    if modes.vt52 {
+        return None;
+    }
+    if let Some(identity) = press
+        && modes.kitty.contains(KittyFlags::REPORT_EVENT_TYPES)
+    {
+        return Some((identity.repeat(input, modes.kitty, modes.c1), None));
+    }
+    input.event_type = KittyKeyEventType::Press;
+    kitty_encode_press(input, modes.kitty, modes.c1)
+}
+
+/// Release a previously reported key if the current mode still reports events.
+pub fn kitty_encode_release(
+    press: KittyKeyIdentity,
+    modifiers: ModifiersState,
+    lock_keys: KittyKeys,
+    modes: &KeyboardModes,
+) -> Option<Vec<u8>> {
+    if modes.vt52 || !modes.kitty.contains(KittyFlags::REPORT_EVENT_TYPES) {
+        return None;
+    }
+    Some(press.release(modifiers, lock_keys, modes.kitty, modes.c1))
 }
 
 // Reduce platform key data to the identities used by the protocol.

@@ -102,6 +102,12 @@ function mount({ BrowserTerminal }) {
     input.value = "";
     request();
   });
+  function virtualKey(key) {
+    const init = { key, code: key };
+    if (!app.key(new KeyboardEvent("keydown", init))) return false;
+    app.key(new KeyboardEvent("keyup", init));
+    return true;
+  }
   listen(input, "beforeinput", (e) => {
     // Deleting from the empty proxy does not produce an input event.
     // A handled physical Backspace already cancels the browser edit.
@@ -112,11 +118,7 @@ function mount({ BrowserTerminal }) {
       input.value !== ""
     )
       return;
-    if (
-      app.key(
-        new KeyboardEvent("keydown", { key: "Backspace", code: "Backspace" }),
-      )
-    ) {
+    if (virtualKey("Backspace")) {
       e.preventDefault();
       request();
     }
@@ -134,41 +136,46 @@ function mount({ BrowserTerminal }) {
       text === "\n" &&
       (e.inputType === "insertLineBreak" || e.inputType === "insertParagraph")
     ) {
-      app.key(new KeyboardEvent("keydown", { key: "Enter", code: "Enter" }));
+      virtualKey("Enter");
     } else {
       app.text(text);
     }
     request();
   });
-  for (const type of ["keydown", "keyup"])
-    listen(input, type, (e) => {
+  function forwardKey(e) {
+    if (app.key(e)) {
+      e.preventDefault();
+      request();
+    }
+  }
+  // Only tracked presses can emit releases. Their shortcut modifiers may
+  // have changed since keydown.
+  listen(input, "keyup", forwardKey);
+  listen(input, "keydown", (e) => {
+    if (
+      composing ||
+      e.isComposing ||
+      e.keyCode === 229 ||
+      e.metaKey ||
+      e.altKey ||
+      /^F\d+$/.test(e.key) ||
+      (e.shiftKey && e.key === "Tab")
+    )
+      return;
+    // Only intercept the local cancel and erase-line shortcuts.
+    if (e.ctrlKey) {
+      if (e.shiftKey) return;
+      const byte = app.control_byte(e);
+      if (byte !== 0x03 && byte !== 0x15) return;
       if (
-        composing ||
-        e.isComposing ||
-        e.keyCode === 229 ||
-        e.metaKey ||
-        e.altKey ||
-        /^F\d+$/.test(e.key) ||
-        (e.shiftKey && e.key === "Tab")
+        byte === 0x03 &&
+        (app.has_selection() || window.getSelection()?.toString())
       )
         return;
-      // Only intercept the local cancel and erase-line shortcuts.
-      if (e.ctrlKey) {
-        if (e.shiftKey) return;
-        const byte = app.control_byte(e);
-        if (byte !== 0x03 && byte !== 0x15) return;
-        if (
-          byte === 0x03 &&
-          (app.has_selection() || window.getSelection()?.toString())
-        )
-          return;
-      }
-      if (e.key === "Escape" && type === "keydown") cancel();
-      if (app.key(e)) {
-        e.preventDefault();
-        request();
-      }
-    });
+    }
+    if (e.key === "Escape") cancel();
+    forwardKey(e);
+  });
   listen(panel, "pointerdown", () => input.focus({ preventScroll: true }));
   listen(canvas, "contextmenu", (e) => {
     if (app.mouse_active()) e.preventDefault();
