@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from contextlib import contextmanager, nullcontext
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -90,6 +91,43 @@ class BenchmarkFloodTests(unittest.TestCase):
         with mock.patch.object(bench_input.time, "sleep"):
             self.assertEqual(bench_input.receive(events, "interrupt"), 498958)
             self.assertEqual(bench_input.receive(events, "key"), 500000)
+
+    def test_trial_ignores_queued_duplicates_from_earlier_submissions(self):
+        events = BytesIO(
+            b"key 999999\nkey 1000000\nkey 1000000\nkey 2000000\n"
+            b"interrupt 2999999\nkey 5000000\n"
+        )
+        progress = bench_input.FloodProgress(500, 100)
+        progress.observe(1000, 100.1)
+        args = SimpleNamespace(samples=2, hz=60)
+        with (
+            mock.patch.object(
+                bench_input, "monitor_flood", return_value=nullcontext(progress)
+            ),
+            mock.patch.object(bench_input.time, "sleep"),
+            mock.patch.object(
+                bench_input.time,
+                "perf_counter_ns",
+                side_effect=[1_000_000, 3_000_000],
+            ),
+            mock.patch("builtins.print") as printed,
+        ):
+            bench_input.measure_input_trial(
+                args, events, Path("events.bytes"), mock.Mock(), "key", "a"
+            )
+        self.assertEqual(events.read(), b"")
+        self.assertIn(
+            "key ms: median 1.000, p95 2.000, max 2.000;", printed.call_args.args[0]
+        )
+
+    def test_receive_keeps_one_deadline_while_discarding_stale_records(self):
+        events = BytesIO(b"key 5\nkey 5\nkey 10\n")
+        with (
+            mock.patch.object(bench_input.time, "monotonic", side_effect=[0, 1, 2, 3]),
+            self.assertRaisesRegex(TimeoutError, "Missing complete key event"),
+        ):
+            bench_input.receive(events, "key", not_before_ns=10)
+        self.assertEqual(events.read(), b"key 10\n")
 
     def test_receive_rejects_overlong_incomplete_record(self):
         events = mock.Mock()

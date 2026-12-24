@@ -238,24 +238,28 @@ def send(server, window, symbol, control=False):
     server.flush()
 
 
-def receive(events, expected):
+def receive(events, expected, not_before_ns=0):
     deadline = time.monotonic() + 3
     line = bytearray()
     while time.monotonic() < deadline:
         line.extend(events.readline(EVENT_MAX_BYTES + 1 - len(line)))
         if len(line) > EVENT_MAX_BYTES:
             raise RuntimeError(f"Oversized {expected} event record")
-        if line.endswith(b"\n"):
-            break
-        time.sleep(0.0003)
-    else:
-        raise TimeoutError(f"Missing complete {expected} event")
-    kind, separator, timestamp = line.rstrip(b"\n").partition(b" ")
-    if not separator or not timestamp.isdigit():
-        raise RuntimeError(f"Invalid {expected} event record: {bytes(line)!r}")
-    if kind != expected.encode("ascii"):
-        raise RuntimeError(f"Expected {expected}, received {bytes(kind)!r}")
-    return int(timestamp)
+        if not line.endswith(b"\n"):
+            time.sleep(0.0003)
+            continue
+        kind, separator, timestamp = line.rstrip(b"\n").partition(b" ")
+        if not separator or not timestamp.isdigit():
+            raise RuntimeError(f"Invalid {expected} event record: {bytes(line)!r}")
+        recorded_ns = int(timestamp)
+        # A previous submission can leave duplicate records queued.
+        if recorded_ns < not_before_ns:
+            line.clear()
+            continue
+        if kind != expected.encode("ascii"):
+            raise RuntimeError(f"Expected {expected}, received {bytes(kind)!r}")
+        return recorded_ns
+    raise TimeoutError(f"Missing complete {expected} event")
 
 
 def flood_progress(path):
@@ -330,7 +334,8 @@ def measure_input_trial(args, events, progress, submit, kind, symbol):
                 time.sleep(0.037)
                 start = time.perf_counter_ns()
                 submit(symbol, kind == "interrupt")
-                values.append((receive(events, kind) - start) / 1e6)
+                recorded = receive(events, kind, not_before_ns=start)
+                values.append((recorded - start) / 1e6)
         except (OSError, RuntimeError) as error:
             failure = error
 
