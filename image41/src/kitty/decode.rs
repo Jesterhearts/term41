@@ -122,6 +122,10 @@ pub fn try_decode_file_payload_with_limits(
     payload_limit: usize,
     decoded_limit: usize,
 ) -> Result<DecodedImage, DecodeError> {
+    let temporary = matches!(cmd.transmission, b't' | b's');
+    if temporary && cmd.is_malformed() {
+        return Err(InvalidData);
+    }
     // Raw transfers declare their pixel size before we open the file.
     if matches!(cmd.format, 24 | 32) {
         raw_rgba_bytes(cmd, decoded_limit)?;
@@ -131,7 +135,7 @@ pub fn try_decode_file_payload_with_limits(
     } else {
         payload_limit.min(decoded_limit)
     };
-    if matches!(cmd.transmission, b't' | b's') {
+    if temporary {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         if delete {
             #[cfg(any(target_os = "macos", windows))]
@@ -596,6 +600,23 @@ mod tests {
         assert!(decode_file_payload_from_path(&cmd, &path, true, 3).is_none());
         let oversized = parse_command(b"t=t,f=32,s=1,v=1,O=1,S=5");
         assert!(decode_file_payload_from_path(&oversized, &path, true, 8).is_none());
+        for header in [
+            "t=t,f=32,s=1bad,v=1",
+            "t=t,f=32,s=1,v=1bad",
+            "t=t,f=32bad,s=1,v=1",
+            "t=t,f=32,s=1,v=1, s=1",
+            "t=t,f=32,s=1,v=1,v",
+            "t=t,f=32,s=4294967296,s=1,v=1",
+            "t=t,f=24,f=32,s=1,v=1",
+        ] {
+            let cmd = parse_command(format!("{header},O=1,S=4").as_bytes());
+            assert!(cmd.is_malformed(), "{header}");
+            assert!(
+                decode_file_payload_from_path(&cmd, &path, true, 4).is_none(),
+                "{header}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), [0, 12, 34, 56, 255]);
+        }
         #[cfg(unix)]
         {
             let link = path.with_extension("link");

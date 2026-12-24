@@ -171,25 +171,24 @@ pub fn parse_command(payload: &[u8]) -> KittyCommand {
         }
     }
 
-    // A successful temporary transfer removes its source. Do not turn a
-    // malformed range or an ambiguous medium into a destructive operation.
+    // A successful temporary transfer removes its source, so do not infer
+    // its medium, range, or pixel layout from malformed fields.
     if matches!(cmd.transmission, b't' | b's') {
-        let mut seen = [false; 3];
+        const KEYS: [&[u8; 1]; 6] = [b"t", b"S", b"O", b"f", b"s", b"v"];
+        let mut seen = [false; KEYS.len()];
         for field in control.split(|&byte| byte == b',') {
             let mut parts = field.splitn(2, |&b| b == b'=');
             let key = parts.next().unwrap_or_default();
-            let Some(index) = [b"t", b"S", b"O"]
-                .iter()
-                .position(|&id| id == key.trim_ascii())
-            else {
+            let Some(index) = KEYS.iter().position(|&id| id == key.trim_ascii()) else {
                 continue;
             };
             let value = parts.next().unwrap_or_default();
-            if key.len() != 1
-                || seen[index]
-                || (index == 0 && value.len() != 1)
-                || (index != 0 && parse_decimal_u32(value).is_none())
-            {
+            let valid_value = if key == b"t" {
+                value.len() == 1
+            } else {
+                parse_decimal_u32(value).is_some()
+            };
+            if key.len() != 1 || seen[index] || !valid_value {
                 cmd.action = 0;
                 break;
             }
@@ -485,6 +484,15 @@ mod tests {
         assert_eq!(cmd.parent_placement_id, 4);
         assert_eq!(cmd.relative_col_offset, -2);
         assert_eq!(cmd.relative_row_offset, 6);
+    }
+
+    #[test]
+    fn temporary_media_checks_complete_pixel_layout_fields() {
+        assert!(parse_command(b"f=32bad,s=1,v=1,t=s").is_malformed());
+        assert!(parse_command(b"f=100,s=bad,t=t").is_malformed());
+        assert!(!parse_command(b"t=t,s=1,v=1").is_malformed());
+        assert!(!parse_command(b"t=s,f=100").is_malformed());
+        assert!(!parse_command(b"f=32bad,s=1,v=1").is_malformed());
     }
 
     #[test]
