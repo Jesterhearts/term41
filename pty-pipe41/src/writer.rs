@@ -333,12 +333,12 @@ impl WriterQueue {
             extend_with_budget(&mut deferred.bytes, data, available);
             return Ok(EnqueueOutcome::Deferred(deferred.delivery.clone()));
         }
-        // Keep unused owned data and callbacks with the caller so rejection
-        // and deferral drop them after unlocking.
+        // Keep unused owned data and callbacks with the caller so they drop
+        // after unlocking.
         self.push(
-            std::mem::take(data),
-            kind == InputKind::Reply,
-            permitted.take(),
+            data,
+            kind,
+            permitted,
             held_delivery.cloned().unwrap_or_default(),
             available,
         );
@@ -424,9 +424,9 @@ impl WriterQueue {
             );
         } else {
             self.push(
-                Cow::Borrowed(data),
-                false,
-                None,
+                &mut Cow::Borrowed(data),
+                InputKind::Immediate,
+                &mut None,
                 InputDelivery::default(),
                 data.len(),
             );
@@ -537,16 +537,20 @@ impl WriterQueue {
 
     fn push(
         &mut self,
-        bytes: Cow<'_, [u8]>,
-        reply: bool,
-        permitted: Option<Box<dyn Fn() -> bool + Send>>,
+        bytes: &mut Cow<'_, [u8]>,
+        kind: InputKind,
+        permitted: &mut Option<Box<dyn Fn() -> bool + Send>>,
         delivery: InputDelivery,
         available: usize,
     ) {
         if bytes.is_empty() {
             return;
         }
-        if let Cow::Borrowed(bytes) = bytes
+        let reply = kind == InputKind::Reply;
+        // Focus reports are owned but usually only three bytes. Batch them
+        // with adjacent input so a blocked child does not queue one chunk per
+        // transition.
+        if (kind == InputKind::Focus || matches!(bytes, Cow::Borrowed(_)))
             && let Some(last) = self.chunks.back_mut()
             && last.reply == reply
             && permitted.is_none()
@@ -562,9 +566,9 @@ impl WriterQueue {
             self.bytes += last.queue_bytes() - previous;
         } else {
             let chunk = WriterChunk {
-                bytes: bytes.into_owned(),
+                bytes: std::mem::take(bytes).into_owned(),
                 reply,
-                permitted,
+                permitted: permitted.take(),
                 paste: None,
                 delivery,
             };
@@ -1877,6 +1881,56 @@ pub(crate) mod tests {
             b"12345678abc"
         );
         respond.send(Ok(11)).unwrap();
+    }
+
+    #[test]
+    fn owned_focus_reports_batch_in_order_while_output_is_blocked() {
+        let (mut writer, attempted, respond) = stepped_writer(MAX_READ_CHUNK);
+        writer.write(b"before").unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"before");
+        writer.begin_deferred_write().unwrap();
+        writer.write(b"held").unwrap();
+        let mut expected = Vec::new();
+        for _ in 0..4096 {
+            writer.write_focus_report(b"\x1b[I".to_vec()).unwrap();
+            writer.write_focus_report(b"\x1b[O".to_vec()).unwrap();
+            expected.extend_from_slice(b"\x1b[I\x1b[O");
+        }
+        assert_eq!(writer.queue.lock().chunks.len(), 1);
+
+        writer.write_reply(b"reply").unwrap();
+        writer.write_focus_report(b"\x1b[I".to_vec()).unwrap();
+        writer.finish_deferred_paste(b"paste", false).unwrap();
+        respond.send(Ok(6)).unwrap();
+        for bytes in [expected.as_slice(), b"reply", b"\x1b[I", b"paste", b"held"] {
+            assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), bytes);
+            respond.send(Ok(bytes.len())).unwrap();
+        }
+    }
+
+    #[test]
+    fn growing_a_focus_batch_preserves_interactive_headroom_and_reservations() {
+        let (mut writer, attempted, respond) = stepped_writer(32);
+        writer.write(b"x").unwrap();
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), b"x");
+        let release = writer.reserve_write(8).unwrap();
+        writer.write_focus_report(b"\x1b[I\x1b[O".to_vec()).unwrap();
+        writer.write_focus_report(b"\x1b[I\x1b[O".to_vec()).unwrap();
+        writer.write_focus_report(b"\x1b[I".to_vec()).unwrap();
+        assert_eq!(
+            writer
+                .write_focus_report(b"\x1b[O".to_vec())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        writer.write(b"keypress").unwrap();
+        writer.write_reserved(release, b"released", true).unwrap();
+
+        respond.send(Ok(1)).unwrap();
+        let bytes = b"\x1b[I\x1b[O\x1b[I\x1b[O\x1b[Ikeypressreleased";
+        assert_eq!(attempted.recv_timeout(TEST_TIMEOUT).unwrap(), bytes);
+        respond.send(Ok(bytes.len())).unwrap();
     }
 
     #[test]
