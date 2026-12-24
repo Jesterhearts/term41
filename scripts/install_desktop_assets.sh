@@ -19,8 +19,12 @@ Options:
                        forms append --terminal-uri %u for desktop launches.
     --data-home DIR    XDG data directory to install into.
                        Defaults to XDG_DATA_HOME if absolute, otherwise ~/.local/share.
-    --uninstall        Remove the installed desktop file and icon assets.
+    --uninstall        Remove unchanged desktop assets recorded by this installer.
     -h, --help         Show this help text.
+
+Existing files from older installs have no ownership record. Install leaves them
+in place and reports conflicts, and uninstall leaves them alone. To migrate,
+review and move the old files out of the way before installing again.
 EOF
 }
 
@@ -168,29 +172,71 @@ refresh_caches() {
     fi
 }
 
-backup_asset() {
-    backup_from=$1
-    backup_to=$2
-    if [ -d "$backup_from" ]; then
-        die "expected a file at $backup_from"
+asset_hash() {
+    # Hash stdin so the output format is independent of the file name.
+    checksum=$(sha256sum < "$1") || return 1
+    printf '%s\n' "${checksum%% *}"
+}
+
+read_ownership() {
+    ownership_file="$1/.term41-desktop-assets.v1"
+    ownership_hash=
+    desktop_hash=
+    legacy_hash=
+    svg_hash=
+    png_hash=
+    if [ ! -e "$ownership_file" ] && [ ! -L "$ownership_file" ]; then
+        return
     fi
-    if [ -L "$backup_from" ] || [ -f "$backup_from" ]; then
-        cp -pP -- "$backup_from" "$backup_to"
-    elif [ -e "$backup_from" ]; then
-        die "expected a regular file or symbolic link at $backup_from"
+    [ ! -L "$ownership_file" ] && [ -f "$ownership_file" ] \
+        || die "expected a regular ownership file at $ownership_file"
+    ownership_hash=$(asset_hash "$ownership_file") || die "could not read $ownership_file"
+    # The record stores four digests in a fixed order, with no file paths.
+    {
+        IFS=' ' read -r desktop_hash legacy_hash svg_hash png_hash extra \
+            || die "invalid desktop asset ownership record: $ownership_file"
+        if [ -n "$extra" ] || IFS='' read -r trailing || [ -n "$trailing" ]; then
+            die "invalid desktop asset ownership record: $ownership_file"
+        fi
+    } < "$ownership_file"
+    for fingerprint in "$desktop_hash" "$legacy_hash" "$svg_hash" "$png_hash"; do
+        [ "${#fingerprint}" -eq 64 ] || die "invalid desktop asset ownership record: $ownership_file"
+        case "$fingerprint" in
+            *[!0123456789abcdef]*) die "invalid desktop asset ownership record: $ownership_file" ;;
+        esac
+    done
+}
+
+asset_is_owned() {
+    [ -n "$2" ] && [ ! -L "$1" ] && [ -f "$1" ] \
+        && current_hash=$(asset_hash "$1") && [ "$current_hash" = "$2" ]
+}
+
+check_asset() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        asset_is_owned "$1" "$2" || die "will not replace unowned or modified file: $1"
     fi
 }
 
 publish_asset() {
-    : > "$1.replacing"
-    mv -fT -- "$1" "$2"
+    # Keep the published inode identifiable during rollback, even if mv fails.
+    ln -T -- "$1" "$1.published"
+    if [ -e "$2" ] || [ -L "$2" ]; then
+        check_asset "$2" "$3"
+        cp -pP -- "$2" "$1.previous"
+        check_asset "$2" "$3"
+        mv -fT -- "$1" "$2"
+    else
+        # Do not replace a file created after the existence check.
+        ln -T -- "$1" "$2"
+    fi
 }
 
 restore_asset() {
-    if [ ! -f "$1.replacing" ]; then
+    if ! [ "$1.published" -ef "$2" ] || ! asset_is_owned "$2" "$3"; then
         return 0
     fi
-    if [ -e "$1.previous" ] || [ -L "$1.previous" ]; then
+    if [ -f "$1.previous" ]; then
         mv -fT -- "$1.previous" "$2"
     else
         rm -f -- "$2"
@@ -208,35 +254,39 @@ install_desktop_assets() {
     [ -f "$icon_svg" ] || die "missing icon asset: $icon_svg"
     [ -f "$icon_png" ] || die "missing icon asset: $icon_png"
 
-    desktop_dir="$data_home/applications"
-    svg_icon_dir="$data_home/icons/hicolor/scalable/apps"
-    png_icon_dir="$data_home/icons/hicolor/128x128/apps"
-
     mkdir -p -- "$desktop_dir" "$svg_icon_dir" "$png_icon_dir"
+    check_asset "$desktop_dest" "$desktop_hash"
+    check_asset "$legacy_dest" "$legacy_hash"
+    check_asset "$svg_dest" "$svg_hash"
+    check_asset "$png_dest" "$png_hash"
 
     (
         staging=$(mktemp -d "$desktop_dir/.term41.XXXXXXXX")
         svg_stage=
         png_stage=
+        ownership_stage=
         desktop="$staging/$app_id.desktop"
         legacy="$staging/$app_name.desktop"
-        desktop_dest="$desktop_dir/$app_id.desktop"
-        legacy_dest="$desktop_dir/$app_name.desktop"
-        svg_dest="$svg_icon_dir/$icon_name.svg"
-        png_dest="$png_icon_dir/$icon_name.png"
-        committed=false
+        new_desktop_hash=
+        new_legacy_hash=
+        new_svg_hash=
+        new_png_hash=
         # shellcheck disable=SC2329 # Called by the EXIT trap.
         cleanup() {
             rollback_ok=true
-            if [ "$committed" = false ]; then
-                restore_asset "$legacy" "$legacy_dest" || rollback_ok=false
-                restore_asset "$desktop" "$desktop_dest" || rollback_ok=false
+            # Publishing the ownership record commits the transaction.
+            if [ -z "$ownership_stage" ] || ! [ "$ownership_stage/record.published" -ef "$ownership_file" ]; then
+                restore_asset "$legacy" "$legacy_dest" "$new_legacy_hash" || rollback_ok=false
+                restore_asset "$desktop" "$desktop_dest" "$new_desktop_hash" || rollback_ok=false
                 if [ -n "$png_stage" ]; then
-                    restore_asset "$png_stage/icon" "$png_dest" || rollback_ok=false
+                    restore_asset "$png_stage/icon" "$png_dest" "$new_png_hash" || rollback_ok=false
                 fi
                 if [ -n "$svg_stage" ]; then
-                    restore_asset "$svg_stage/icon" "$svg_dest" || rollback_ok=false
+                    restore_asset "$svg_stage/icon" "$svg_dest" "$new_svg_hash" || rollback_ok=false
                 fi
+            fi
+            if [ -n "$ownership_stage" ]; then
+                rm -rf -- "$ownership_stage"
             fi
             if [ "$rollback_ok" = true ]; then
                 rm -rf -- "$staging" ${svg_stage:+"$svg_stage"} ${png_stage:+"$png_stage"}
@@ -249,6 +299,7 @@ install_desktop_assets() {
         trap 'exit 1' HUP INT TERM
         svg_stage=$(mktemp -d "$svg_icon_dir/.term41.XXXXXXXX")
         png_stage=$(mktemp -d "$png_icon_dir/.term41.XXXXXXXX")
+        ownership_stage=$(mktemp -d "$data_home/.term41-ownership.XXXXXXXX")
         write_desktop_file "$desktop" "$exec_command"
         # Keep existing pins launchable without adding a second menu entry.
         cp -- "$desktop" "$legacy"
@@ -258,15 +309,17 @@ install_desktop_assets() {
         fi
         copy_asset "$icon_svg" "$svg_stage/icon"
         copy_asset "$icon_png" "$png_stage/icon"
-        backup_asset "$desktop_dest" "$desktop.previous"
-        backup_asset "$legacy_dest" "$legacy.previous"
-        backup_asset "$svg_dest" "$svg_stage/icon.previous"
-        backup_asset "$png_dest" "$png_stage/icon.previous"
-        publish_asset "$svg_stage/icon" "$svg_dest"
-        publish_asset "$png_stage/icon" "$png_dest"
-        publish_asset "$desktop" "$desktop_dest"
-        publish_asset "$legacy" "$legacy_dest"
-        committed=true
+        new_desktop_hash=$(asset_hash "$desktop")
+        new_legacy_hash=$(asset_hash "$legacy")
+        new_svg_hash=$(asset_hash "$svg_stage/icon")
+        new_png_hash=$(asset_hash "$png_stage/icon")
+        (umask 077; printf '%s %s %s %s\n' "$new_desktop_hash" "$new_legacy_hash" \
+            "$new_svg_hash" "$new_png_hash" > "$ownership_stage/record")
+        publish_asset "$svg_stage/icon" "$svg_dest" "$svg_hash"
+        publish_asset "$png_stage/icon" "$png_dest" "$png_hash"
+        publish_asset "$desktop" "$desktop_dest" "$desktop_hash"
+        publish_asset "$legacy" "$legacy_dest" "$legacy_hash"
+        publish_asset "$ownership_stage/record" "$ownership_file" "$ownership_hash"
     )
 
     refresh_caches "$data_home"
@@ -276,19 +329,24 @@ install_desktop_assets() {
     info "Installed $png_icon_dir/$icon_name.png"
 }
 
+remove_asset() {
+    if asset_is_owned "$1" "$2"; then
+        rm -f -- "$1"
+        info "Removed $1"
+    elif [ -e "$1" ] || [ -L "$1" ]; then
+        printf '%s\n' "Keeping unowned or modified file: $1" >&2
+    fi
+}
+
 uninstall_desktop_assets() {
-    data_home=$1
-
-    desktop_file="$data_home/applications/$app_id.desktop"
-    svg_icon="$data_home/icons/hicolor/scalable/apps/$icon_name.svg"
-    png_icon="$data_home/icons/hicolor/128x128/apps/$icon_name.png"
-
-    rm -f -- "$desktop_file" "$data_home/applications/$app_name.desktop" "$svg_icon" "$png_icon"
+    remove_asset "$desktop_dest" "$desktop_hash"
+    remove_asset "$legacy_dest" "$legacy_hash"
+    remove_asset "$svg_dest" "$svg_hash"
+    remove_asset "$png_dest" "$png_hash"
+    if [ -n "$ownership_hash" ]; then
+        remove_asset "$ownership_file" "$ownership_hash"
+    fi
     refresh_caches "$data_home"
-
-    info "Removed $desktop_file"
-    info "Removed $svg_icon"
-    info "Removed $png_icon"
 }
 
 lock_desktop_assets() {
@@ -356,9 +414,17 @@ main() {
     fi
 
     lock_desktop_assets "$data_home"
+    desktop_dir="$data_home/applications"
+    svg_icon_dir="$data_home/icons/hicolor/scalable/apps"
+    png_icon_dir="$data_home/icons/hicolor/128x128/apps"
+    desktop_dest="$desktop_dir/$app_id.desktop"
+    legacy_dest="$desktop_dir/$app_name.desktop"
+    svg_dest="$svg_icon_dir/$icon_name.svg"
+    png_dest="$png_icon_dir/$icon_name.png"
+    read_ownership "$data_home"
 
     if [ "$uninstall" = "true" ]; then
-        uninstall_desktop_assets "$data_home"
+        uninstall_desktop_assets
         exit 0
     fi
 

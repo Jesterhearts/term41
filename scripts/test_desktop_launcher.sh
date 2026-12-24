@@ -2,7 +2,7 @@
 set -eu
 
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-scratch=$(mktemp -d)
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/term41-desktop-test.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
 executable="$scratch/version=1%2 with space/term41"
@@ -37,7 +37,9 @@ cargo_root="$scratch/custom install root=1%2"
 cargo_home="$scratch/custom cargo home"
 fixture_home="$scratch/home"
 mkdir -p "$installer_path" "$cargo_root/bin" "$cargo_home/bin" "$fixture_home/.cargo/bin"
-for tool in awk cat chmod cp dirname install ln mkdir mktemp mv rm sh; do
+export HOME="$fixture_home"
+export XDG_CONFIG_HOME="$scratch/config" XDG_CACHE_HOME="$scratch/cache"
+for tool in awk cat chmod cp dirname install ln mkdir mktemp mv rm sha256sum sh; do
     ln -s "$(command -v "$tool")" "$installer_path/$tool"
 done
 export TERM41_REAL_FLOCK
@@ -115,6 +117,9 @@ check_launchers "$fixture_home/.cargo/bin/term41"
 
 svg=icons/hicolor/scalable/apps/term41.svg
 png=icons/hicolor/128x128/apps/term41.png
+desktop=applications/com.jesterhearts.term41.desktop
+legacy=applications/term41.desktop
+ownership=.term41-desktop-assets.v1
 lock_name=.term41-desktop-assets.lock
 (
     unsafe_data="$scratch/unsafe-lock"
@@ -151,11 +156,11 @@ lock_name=.term41-desktop-assets.lock
 )
 (
     cd "$scratch"
-    export XDG_DATA_HOME=relative-data
+    relative_data=relative-data
     fallback="$fixture_home/.local/share"
 
-    install_with_cargo_paths --exec '/bin/true'
-    test ! -e "$XDG_DATA_HOME"
+    XDG_DATA_HOME="$relative_data" install_with_cargo_paths --exec '/bin/true'
+    test ! -e "$relative_data"
     for file in applications/com.jesterhearts.term41.desktop applications/term41.desktop "$svg" "$png"; do
         test -f "$fallback/$file"
     done
@@ -168,58 +173,125 @@ lock_name=.term41-desktop-assets.lock
         test -f "$fallback/$file"
     done
 
-    install_with_cargo_paths --data-home "$XDG_DATA_HOME" --exec '/bin/true'
+    install_with_cargo_paths --data-home "$relative_data" --exec '/bin/true'
     fallback_lock="$fallback/$lock_name"
     lock_inode=$(stat -c '%d:%i' "$fallback_lock")
     printf 'keep lock contents\n' > "$fallback_lock"
-    install_with_cargo_paths --uninstall
+    XDG_DATA_HOME="$relative_data" install_with_cargo_paths --uninstall
     test "$(stat -c '%d:%i' "$fallback_lock")" = "$lock_inode"
     grep -Fx 'keep lock contents' "$fallback_lock"
     for file in applications/com.jesterhearts.term41.desktop applications/term41.desktop "$svg" "$png"; do
         test ! -e "$fallback/$file"
-        test -f "$XDG_DATA_HOME/$file"
+        test -f "$relative_data/$file"
     done
 
-    install_with_cargo_paths --data-home "$XDG_DATA_HOME" --uninstall
+    install_with_cargo_paths --data-home "$relative_data" --uninstall
     for file in applications/com.jesterhearts.term41.desktop applications/term41.desktop "$svg" "$png"; do
-        test ! -e "$XDG_DATA_HOME/$file"
+        test ! -e "$relative_data/$file"
     done
 )
 (
     plain_data="$scratch/newline-data"
-    export XDG_DATA_HOME="$plain_data
+    newline_data="$plain_data
 "
     install_with_cargo_paths --data-home "$plain_data" --exec '/bin/true'
-    install_with_cargo_paths --exec '/bin/true'
+    XDG_DATA_HOME="$newline_data" install_with_cargo_paths --exec '/bin/true'
     for file in applications/com.jesterhearts.term41.desktop applications/term41.desktop "$svg" "$png"; do
-        test -f "$XDG_DATA_HOME/$file"
+        test -f "$newline_data/$file"
     done
 
-    install_with_cargo_paths --uninstall
+    XDG_DATA_HOME="$newline_data" install_with_cargo_paths --uninstall
     for file in applications/com.jesterhearts.term41.desktop applications/term41.desktop "$svg" "$png"; do
-        test ! -e "$XDG_DATA_HOME/$file"
+        test ! -e "$newline_data/$file"
         test -f "$plain_data/$file"
     done
 )
-printf 'previous SVG\n' > "$XDG_DATA_HOME/$svg"
-printf 'previous PNG\n' > "$XDG_DATA_HOME/$png"
+(
+    # Old installers wrote these exact bytes without recording ownership.
+    for conflict in "$desktop" "$legacy" "$svg" "$png"; do
+        legacy_data="$scratch/legacy-data"
+        mkdir -p "$legacy_data/$(dirname "$conflict")"
+        cp "$XDG_DATA_HOME/$conflict" "$legacy_data/$conflict"
+        if install_with_cargo_paths --data-home "$legacy_data" --exec '/bin/true' \
+            2>"$scratch/legacy-conflict"; then
+            echo "The installer replaced an untracked asset: $conflict" >&2
+            exit 1
+        fi
+        grep -F "will not replace unowned or modified file: $legacy_data/$conflict" "$scratch/legacy-conflict"
+        test ! -e "$legacy_data/$ownership"
+        for file in "$desktop" "$legacy" "$svg" "$png"; do
+            if [ "$file" != "$conflict" ]; then
+                test ! -e "$legacy_data/$file"
+            fi
+        done
+        install_with_cargo_paths --data-home "$legacy_data" --uninstall
+        cmp "$XDG_DATA_HOME/$conflict" "$legacy_data/$conflict"
+        rm "$legacy_data/$conflict"
+    done
+)
+(
+    modified_data="$scratch/modified-data"
+    install_with_cargo_paths --data-home "$modified_data" --exec '/bin/true'
+    printf '%s\n' 'X-Local-Edit=true' >> "$modified_data/$desktop"
+    printf '%s\n' 'custom SVG' > "$modified_data/$svg"
+    mv "$modified_data/$png" "$scratch/replacement.png"
+    ln -s "$scratch/replacement.png" "$modified_data/$png"
+    for file in "$desktop" "$legacy" "$svg" "$ownership"; do
+        cp "$modified_data/$file" "$modified_data/$file.before"
+    done
+    if install_with_cargo_paths --data-home "$modified_data" --exec '/bin/false'; then
+        echo 'The installer accepted a modified launcher' >&2
+        exit 1
+    fi
+    for file in "$desktop" "$legacy" "$svg" "$ownership"; do
+        cmp "$modified_data/$file" "$modified_data/$file.before"
+    done
+    rm "$modified_data/$desktop"
+    if install_with_cargo_paths --data-home "$modified_data" --exec '/bin/false'; then
+        echo 'The installer accepted a modified icon' >&2
+        exit 1
+    fi
+    test ! -e "$modified_data/$desktop"
+    rm "$modified_data/$svg"
+    if install_with_cargo_paths --data-home "$modified_data" --exec '/bin/false'; then
+        echo 'The installer accepted a replacement icon symlink' >&2
+        exit 1
+    fi
+    test -L "$modified_data/$png"
+    cp "$modified_data/$svg.before" "$modified_data/$svg"
+    mv "$modified_data/$desktop.before" "$modified_data/$desktop"
+    install_with_cargo_paths --data-home "$modified_data" --uninstall
+    grep -Fx 'X-Local-Edit=true' "$modified_data/$desktop"
+    cmp "$modified_data/$svg" "$modified_data/$svg.before"
+    test -L "$modified_data/$png"
+    cmp "$root/resources/icon.png" "$scratch/replacement.png"
+    test ! -e "$modified_data/$legacy"
+    test ! -e "$modified_data/$ownership"
+)
 (
     fifo_data="$scratch/fifo-asset"
     fifo="$fifo_data/$png"
     mkdir -p "$(dirname "$fifo")"
     mkfifo "$fifo"
     status=0
-    timeout --kill-after=1 5 sh "$installer" --data-home "$fifo_data" --exec '/bin/true' \
+    timeout --kill-after=1 5 env PATH="$installer_path" sh "$installer" --data-home "$fifo_data" --exec '/bin/true' \
         > "$scratch/fifo-output" 2>&1 || status=$?
     test "$status" -eq 1
-    grep -F "expected a regular file or symbolic link at $fifo" "$scratch/fifo-output"
+    grep -F "will not replace unowned or modified file: $fifo" "$scratch/fifo-output"
     test -p "$fifo"
     test ! -e "$fifo_data/$svg"
     flock -n "$fifo_data/$lock_name" true
 )
-for file in "applications/com.jesterhearts.term41.desktop" "applications/term41.desktop" "$svg" "$png"; do
+for file in "$desktop" "$legacy" "$svg" "$png" "$ownership"; do
     cp "$XDG_DATA_HOME/$file" "$XDG_DATA_HOME/$file.previous"
 done
+
+upgrade_repo="$scratch/upgrade-repo"
+mkdir -p "$upgrade_repo/scripts" "$upgrade_repo/resources"
+ln -s "$installer" "$upgrade_repo/scripts/install_desktop_assets.sh"
+upgrade_installer="$upgrade_repo/scripts/install_desktop_assets.sh"
+printf 'new SVG\n' > "$upgrade_repo/resources/icon.svg"
+printf 'new PNG\n' > "$upgrade_repo/resources/icon.png"
 
 mkdir "$scratch/bin"
 export TERM41_REAL_INSTALL
@@ -234,11 +306,11 @@ done
 exec "$TERM41_REAL_INSTALL" "$@"
 EOF
 chmod +x "$scratch/bin/install"
-if PATH="$scratch/bin:$PATH" sh "$installer" --exec '/bin/true'; then
+if PATH="$scratch/bin:$installer_path" sh "$upgrade_installer" --exec '/bin/true'; then
     echo 'The installer accepted a failed second icon copy' >&2
     exit 1
 fi
-for file in "applications/com.jesterhearts.term41.desktop" "applications/term41.desktop" "$svg" "$png"; do
+for file in "$desktop" "$legacy" "$svg" "$png" "$ownership"; do
     cmp "$XDG_DATA_HOME/$file" "$XDG_DATA_HOME/$file.previous"
 done
 
@@ -253,22 +325,38 @@ esac
 exec "$TERM41_REAL_MV" "$@"
 EOF
 chmod +x "$scratch/rename-bin/mv"
-if PATH="$scratch/rename-bin:$PATH" sh "$installer" --exec '/bin/true'; then
+if PATH="$scratch/rename-bin:$installer_path" sh "$upgrade_installer" --exec '/bin/true'; then
     echo 'The installer accepted a failed second icon replacement' >&2
     exit 1
 fi
-for file in "applications/com.jesterhearts.term41.desktop" "applications/term41.desktop" "$svg" "$png"; do
+for file in "$desktop" "$legacy" "$svg" "$png" "$ownership"; do
+    cmp "$XDG_DATA_HOME/$file" "$XDG_DATA_HOME/$file.previous"
+done
+
+cat > "$scratch/rename-bin/mv" <<'EOF'
+#!/usr/bin/env sh
+case "${3-}:${4-}" in
+    */record:*/.term41-desktop-assets.v1) exit 1 ;;
+esac
+exec "$TERM41_REAL_MV" "$@"
+EOF
+if PATH="$scratch/rename-bin:$installer_path" sh "$upgrade_installer" --exec '/bin/true'; then
+    echo 'The installer accepted a failed ownership record replacement' >&2
+    exit 1
+fi
+for file in "$desktop" "$legacy" "$svg" "$png" "$ownership"; do
     cmp "$XDG_DATA_HOME/$file" "$XDG_DATA_HOME/$file.previous"
 done
 
 if command -v desktop-file-validate >/dev/null 2>&1; then
+    ln -s "$(command -v desktop-file-validate)" "$installer_path/desktop-file-validate"
     for data in "$XDG_DATA_HOME" "$scratch/fresh"; do
-        if sh "$installer" --data-home "$data" --exec '/bin/true %Z'; then
+        if install_with_cargo_paths --data-home "$data" --exec '/bin/true %Z'; then
             echo 'The installer accepted an invalid field code' >&2
             exit 1
         fi
     done
-    for file in "applications/com.jesterhearts.term41.desktop" "applications/term41.desktop" "$svg" "$png"; do
+    for file in "$desktop" "$legacy" "$svg" "$png" "$ownership"; do
         cmp "$XDG_DATA_HOME/$file" "$XDG_DATA_HOME/$file.previous"
         test ! -e "$scratch/fresh/$file"
     done
@@ -289,7 +377,7 @@ case "${3-}:${4-}" in
 esac
 exec "$TERM41_REAL_MV" "$@"
 EOF
-PATH="$scratch/rename-bin:$PATH" timeout --kill-after=1 10 sh "$installer" --exec '/bin/false' &
+timeout --kill-after=1 10 env PATH="$scratch/rename-bin:$installer_path" sh "$installer" --exec '/bin/false' &
 failed_install=$!
 timeout 5 cat "$TERM41_RENAME_READY"
 lock_status=0
@@ -298,7 +386,7 @@ if [ "$lock_status" -ne 73 ]; then
     echo 'The paused installer does not own the transaction lock' >&2
     exit 1
 fi
-timeout --kill-after=1 10 sh "$installer" --exec '/bin/true' &
+timeout --kill-after=1 10 env PATH="$installer_path" sh "$installer" --exec '/bin/true' &
 successful_install=$!
 if ! timeout --kill-after=1 5 sh -c 'printf "release\n" > "$TERM41_RENAME_RELEASE"'; then
     echo 'Could not release the paused installer' >&2
@@ -315,4 +403,11 @@ if [ "$failed_status" -ne 1 ]; then
 fi
 for id in com.jesterhearts.term41 term41; do
     grep -Fx 'Exec=/bin/true' "$XDG_DATA_HOME/applications/$id.desktop"
+done
+PATH="$installer_path" sh "$upgrade_installer" --exec '/bin/false'
+cmp "$upgrade_repo/resources/icon.svg" "$XDG_DATA_HOME/$svg"
+cmp "$upgrade_repo/resources/icon.png" "$XDG_DATA_HOME/$png"
+install_with_cargo_paths --uninstall
+for file in "$desktop" "$legacy" "$svg" "$png" "$ownership"; do
+    test ! -e "$XDG_DATA_HOME/$file"
 done
