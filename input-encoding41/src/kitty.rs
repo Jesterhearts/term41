@@ -172,17 +172,18 @@ fn encode_protocol_event(
             shifted,
             base,
         } => {
+            let has_non_shift_modifier =
+                mod_bits & !(KittyKeys::SHIFT.bits() | LOCK_MODIFIERS) != 0;
             if disambiguate
                 && let Some(code) = input.keypad
                 && (all_as_escape
                     || report_events
+                    || has_non_shift_modifier
                     || !produces_text
                     || matches!(code, 57399..=57408))
             {
                 (KittyKeyIdentity::csi_u(code), true)
             } else {
-                let has_non_shift_modifier =
-                    mod_bits & !(KittyKeys::SHIFT.bits() | LOCK_MODIFIERS) != 0;
                 if !(all_as_escape
                     || disambiguate && has_non_shift_modifier
                     || report_events && !produces_text)
@@ -1252,6 +1253,32 @@ mod tests {
             assert_eq!(
                 identity.release(ModifiersState::empty(), KittyKeys::empty(), mode),
                 format!("\x1b[{code};1:3u").as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn disambiguated_control_numpad_add_uses_keypad_identity_with_or_without_text() {
+        let key = char_key("+");
+        for text in [None, Some("+")] {
+            let input = KittyInput {
+                key: &key,
+                key_without_modifiers: &key,
+                text,
+                location: KeyLocation::Numpad,
+                physical: PhysicalKey::Code(KeyCode::NumpadAdd),
+                modifiers: ModifiersState::CONTROL,
+                lock_keys: KittyKeys::empty(),
+                event_type: KittyKeyEventType::Press,
+            };
+            assert_eq!(
+                kitty_encode_input(
+                    input,
+                    KittyFlags::DISAMBIGUATE_ESCAPE_CODES,
+                    C1Mode::SevenBit
+                )
+                .as_deref(),
+                Some(b"\x1b[57413;5u".as_slice())
             );
         }
     }
